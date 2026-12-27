@@ -52,14 +52,6 @@ pub struct World {
     pub at: String,
 }
 
-impl Drop for World {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("a world of the failed case: {}", self.at);
-        }
-    }
-}
-
 pub const DRIVE_BOUND: usize = PASS_BOUND;
 
 struct Exits;
@@ -226,6 +218,7 @@ impl World {
         let sessions = self.sessions.get_or_init(|| Arc::new(Sessions::new()));
         let (ports, sessions) = (self.ports.ports(), sessions.clone());
         let (script, submitted) = (script.clone(), self.run_tasks.clone());
+        let at = self.at.clone();
         self.runner.on_submit(Box::new(move |task| {
             let mut tasks = submitted.lock().unwrap_or_else(PoisonError::into_inner);
             tasks.push(task);
@@ -234,7 +227,7 @@ impl World {
             if waits(&*ports.record_store, task).is_empty() {
                 script.document = r#"{"act":"replay"}"#.into();
             }
-            Box::new(Looped::new(&sessions, &ports, to, task, Some(script)).ending(ends))
+            Box::new(Looped::new(&sessions, &ports, to, task, Some(script)).ending(ends, &at))
         }));
     }
 
@@ -266,7 +259,8 @@ impl World {
     pub fn step_until(&mut self, last: impl Fn(&PassKind) -> bool) -> Vec<PassKind> {
         let mut passes = Vec::new();
         while !passes.last().is_some_and(&last) {
-            assert!(passes.len() < PASS_BOUND, "no such pass in {PASS_BOUND}");
+            let within = passes.len() < PASS_BOUND;
+            assert!(within, "{}: no such pass in {PASS_BOUND}", self.at);
             passes.push(self.step());
         }
         passes

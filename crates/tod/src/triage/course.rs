@@ -937,6 +937,33 @@ mod tests {
     }
 
     #[test]
+    fn an_intent_of_exactly_the_bound_is_requested_with_all_its_bytes() {
+        let most = vec![b'j'; usize::try_from(JUDGMENT_BYTES_MAX).unwrap()];
+        let mut own = intent("report");
+        own.payload_hash = ContentHash::of(&most);
+        let inputs = beside(own.id, &most);
+        let step = woken_beside(inputs, &[own], &[], &[event(1)]).1;
+        assert!(
+            step == sent("report", &most),
+            "the intent is not sent whole"
+        );
+    }
+
+    #[test]
+    fn of_two_unsettled_judgments_the_first_in_the_contexts_order_is_requested() {
+        let stored = intent("report");
+        let mut marked = intent(&verdict());
+        marked.state = OperationState::Dispatched;
+        for (rows, expected) in [
+            ([marked.clone(), stored.clone()], sent(&verdict(), b"")),
+            ([stored.clone(), marked.clone()], sent("report", b"stored")),
+        ] {
+            let step = woken_beside(intended(&stored), &rows, &[], &[event(1)]).1;
+            assert_eq!(step, expected, "{rows:?}");
+        }
+    }
+
+    #[test]
     fn an_intent_bound_for_the_owner_ends_the_run_whatever_bytes_were_read() {
         let to = DestinationId::new(OWNER).unwrap();
         let task = task(Serves::Finding(finding()));
@@ -973,8 +1000,9 @@ mod tests {
             }
         }
         for state in [OperationState::Failed, OperationState::Unknown] {
-            let own = own(&verdict(), state);
-            let step = woken_beside(intended(&own), std::slice::from_ref(&own), &[], &[event(1)]).1;
+            let mut own = stored.clone();
+            own.state = state;
+            let step = woken_beside(intended(&own), &[own], &[], &[event(1)]).1;
             assert_eq!(step, Move::Exit, "{state:?}");
         }
     }
@@ -1094,17 +1122,22 @@ mod tests {
     fn a_session_cut_at_the_call_cap_ends_the_run_and_plain_has_no_cap() {
         assert_eq!(behind_a_session(Event::Cut).1, Move::Exit);
         assert_eq!(reading().call_cap(), Some(32));
+        let mut plain = Plain::default();
+        assert_eq!(plain.call_cap(), None);
+        let wake = context(Serves::Goal, &[], &[event(1)]);
+        assert_eq!(plain.next(wake), Move::Session);
+        assert_eq!(plain.next(ended(REPLAY)), Move::Exit);
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn a_session_of_the_most_calls_fits_the_turn_cap_of_the_service() {
         let turns = super::SESSION_CALLS_MAX + 4;
         let most = crate::serve::run::LIMITS.turns;
         assert!(
             turns <= most,
             "the calls, a context, a read, a judgment and a finish"
         );
-        let mut plain = Plain::default();
-        assert_eq!(plain.call_cap(), None);
-        let wake = context(Serves::Goal, &[], &[event(1)]);
-        assert_eq!(plain.next(wake), Move::Session);
-        assert_eq!(plain.next(ended(REPLAY)), Move::Exit);
     }
 
     #[test]

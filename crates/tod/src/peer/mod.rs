@@ -3,6 +3,7 @@ pub mod host;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -60,8 +61,9 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Move {
     Ask(RunRequest),
-    /// `Shell::start` takes the run's one `Hosting`. If `hosting` starts as `None`, every `Move::Session` returns
-    /// `Ended::OutsideTest`. Once `Shell::start` has taken it, a later `Move::Session` returns `Ended::NoStep`.
+    /// If `run_course` receives `None` as `hosting`, the first call to `Shell::start` returns
+    /// `State::Exit(Ended::OutsideTest)`. If it receives `Some(hosting)`, the first call to `Shell::start` calls
+    /// `hosting.start()`, and a second call returns `State::Exit(Ended::NoStep)`.
     Session,
     /// For `Move::Exit`, `Shell::hand` returns `State::Exit(Ended::Stepped)` if the event is
     /// `Event::Reply(RunReply::Stepped)`, and `State::Exit(Ended::NoStep)` otherwise.
@@ -76,9 +78,7 @@ pub(crate) fn finish(pending: Vec<EventId>) -> Move {
 pub trait Course {
     fn next(&mut self, event: Event) -> Move;
 
-    fn call_cap(&self) -> Option<u32> {
-        None
-    }
+    fn call_cap(&self) -> Option<u32>;
 }
 
 enum State<H: Hosting> {
@@ -120,7 +120,7 @@ pub fn run_course<H: Hosting>(
     hosting: Option<H>,
     course: &mut dyn Course,
 ) -> Ended {
-    let hosting = Some(hosting);
+    let hosting = hosting.map_or(Slot::Absent, Slot::Ready);
     let mut shell = Shell { course, hosting };
     let mut state = Shell::ask(&mut host, &RunRequest::WakeContext, State::AwaitContext);
     loop {
@@ -238,11 +238,21 @@ impl Course for Plain {
             _ => Move::Exit,
         }
     }
+
+    fn call_cap(&self) -> Option<u32> {
+        None
+    }
+}
+
+enum Slot<H> {
+    Absent,
+    Ready(H),
+    Taken,
 }
 
 struct Shell<'a, H> {
     course: &'a mut dyn Course,
-    hosting: Option<Option<H>>,
+    hosting: Slot<H>,
 }
 
 impl<H: Hosting> Shell<'_, H> {
@@ -271,11 +281,10 @@ impl<H: Hosting> Shell<'_, H> {
     }
 
     fn start(&mut self) -> State<H> {
-        let Some(hosting) = self.hosting.take() else {
-            return State::Exit(Ended::NoStep);
-        };
-        let Some(hosting) = hosting else {
-            return State::Exit(Ended::OutsideTest);
+        let hosting = match mem::replace(&mut self.hosting, Slot::Taken) {
+            Slot::Ready(hosting) => hosting,
+            Slot::Absent => return State::Exit(Ended::OutsideTest),
+            Slot::Taken => return State::Exit(Ended::NoStep),
         };
         match hosting.start() {
             Ok((input, output, child)) => State::Serving(Session {
@@ -377,6 +386,10 @@ mod tests {
         fn next(&mut self, _: Event) -> Move {
             self.0.pop().unwrap_or(Move::Exit)
         }
+
+        fn call_cap(&self) -> Option<u32> {
+            None
+        }
     }
 
     #[test]
@@ -438,6 +451,10 @@ mod tests {
             assert_ne!(first, self.0.get(), "{event:?}");
             self.1.push(event);
             if first { Move::Session } else { Move::Exit }
+        }
+
+        fn call_cap(&self) -> Option<u32> {
+            None
         }
     }
 

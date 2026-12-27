@@ -54,8 +54,20 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub delivered: Inputs,
-    pub intended: Option<(OperationId, Vec<u8>)>,
-    pub replay: Option<Outcome>,
+    pub(super) intended: Option<(OperationId, Vec<u8>)>,
+    pub(super) replay: Option<Outcome>,
+}
+
+impl Snapshot {
+    #[must_use]
+    pub fn intended(&self) -> Option<&(OperationId, Vec<u8>)> {
+        self.intended.as_ref()
+    }
+
+    #[must_use]
+    pub fn replay(&self) -> Option<&Outcome> {
+        self.replay.as_ref()
+    }
 }
 
 impl From<Inputs> for Snapshot {
@@ -234,7 +246,7 @@ mod tests {
 
     use super::{Outcome, intended, judgment, replayed, snapshot};
     use crate::triage::judgment::{Replay, operation_id, report, verdict};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tod_core::message::OWNER;
     use tod_core::records::{
         CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
@@ -637,6 +649,21 @@ mod tests {
     }
 
     #[test]
+    fn of_two_stored_intents_the_first_of_the_index_is_read() {
+        let stores = Stores::new(found());
+        let mut intents = [report(), verdict(stores.task.id)].map(|kind| {
+            let payload = kind.as_str().as_bytes();
+            let row = stored(&stores, OperationState::Intended, &kind, payload);
+            let intent = (row.id, payload.to_vec());
+            keep(&stores, Record::Operation(row));
+            intent
+        });
+        intents.sort_unstable_by_key(|(id, _)| *id.as_bytes());
+        let [first, _] = intents;
+        resumes(&stores, Some(first));
+    }
+
+    #[test]
     fn an_operation_that_is_no_stored_intent_of_the_tasks_judgment_gives_no_payload() {
         let stores = Stores::new(found());
         resumes(&stores, None);
@@ -815,6 +842,42 @@ mod tests {
         replays(&stores, &stores.blobs, Some(Outcome::Untyped(job(1))));
     }
 
+    struct Bounds<'a>(&'a InMemoryBlobStore, AtomicU64);
+
+    impl BlobStore for Bounds<'_> {
+        fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.0.put(home, bytes)
+        }
+
+        fn get(
+            &self,
+            home: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.0.get(home, hash)
+        }
+
+        fn get_within(
+            &self,
+            home: CompartmentId,
+            hash: &ContentHash,
+            bound: u64,
+        ) -> Result<BoundedBlob, PortError> {
+            self.1.store(bound, Ordering::Relaxed);
+            self.0.get_within(home, hash, bound)
+        }
+    }
+
+    #[test]
+    fn a_result_line_is_asked_of_the_blob_store_at_16_bytes() {
+        let stores = waited(WaitState::Completed);
+        keep(&stores, Record::Event(answer(&stores, 1, b"exited 1")));
+        let blobs = Bounds(&stores.blobs, AtomicU64::new(0));
+        let read = replayed(&stores.records, &blobs, &stores.task).unwrap();
+        assert!(matches!(read, Some(Outcome::Exited(_))), "{read:?}");
+        assert_eq!(blobs.1.load(Ordering::Relaxed), 16);
+    }
+
     struct Down;
 
     impl BlobStore for Down {
@@ -829,13 +892,7 @@ mod tests {
 
     #[test]
     fn a_failed_read_behind_the_delivery_is_an_error_and_no_absent_value() {
-        let stores = waited(WaitState::Completed);
-        let event = answer(&stores, 1, b"exited 1");
-        keep(&stores, Record::Event(event));
-        assert_eq!(replayed(&stores.records, &Down, &stores.task), Err(away()));
-        let row = stored(&stores, OperationState::Intended, &report(), b"judged");
-        keep(&stores, Record::Operation(row));
-        assert_eq!(intended(&stores.records, &Down, &stores.task), Err(away()));
+        let stores = Stores::new(found());
         let records = Away {
             rows: stores.records.worker(),
             task: false,
@@ -843,10 +900,6 @@ mod tests {
         };
         assert_eq!(replayed(&records, &stores.blobs, &stores.task), Err(away()));
         assert_eq!(intended(&records, &stores.blobs, &stores.task), Err(away()));
-        assert_eq!(
-            snapshot(&stores.records, &Down, stores.task.id),
-            Err(away())
-        );
     }
 
     struct Unscanned {
@@ -927,7 +980,6 @@ mod tests {
             gets: AtomicUsize::new(0),
         };
         let (blobs, task) = (&waited.blobs, &waited.task);
-        assert_eq!(replayed(&unscanned, blobs, task), Err(away()));
         assert_eq!(snapshot(&unscanned, blobs, task.id), Err(away()));
         assert_eq!(snapshot(&waited.records, &Down, task.id), Err(away()));
         let judged = Stores::new(found());

@@ -1,3 +1,5 @@
+use std::mem;
+
 use tod_core::records::{
     CorrelationId, EventStatus, Operation, OperationId, OperationState, Task, TaskState, Trigger,
     WaitState,
@@ -25,6 +27,7 @@ pub struct Outcome {
 pub struct Run<'a> {
     pub world: World,
     drawn: &'a Drawn,
+    pushed: bool,
 }
 
 pub type States = (Option<TaskState>, Option<WaitState>, Option<OperationState>);
@@ -36,7 +39,12 @@ impl<'a> Run<'a> {
         world.hire();
         world.host_replays(drawn.script(), None);
         world.deliver(&drawn.envelope);
-        Self { world, drawn }
+        let pushed = false;
+        Self {
+            world,
+            drawn,
+            pushed,
+        }
     }
 
     /// Steps the worker until its store handle refuses a commit, or until it is idle with no job left to finish.
@@ -48,13 +56,17 @@ impl<'a> Run<'a> {
             }
             match self.job() {
                 Some((job, WaitState::Open)) if idle => {
+                    let again = mem::replace(&mut self.pushed, true);
+                    let at = &self.world.at;
+                    assert!(!again, "{at}: the job's result is owed a second time");
                     self.world.finish(job, "exited 1");
                 }
                 _ if idle => return,
                 _ => {}
             }
         }
-        panic!("the drive ends within {DRIVE_BOUND} passes");
+        let at = &self.world.at;
+        panic!("{at}: the drive ends within {DRIVE_BOUND} passes");
     }
 
     pub fn restart(&mut self) {

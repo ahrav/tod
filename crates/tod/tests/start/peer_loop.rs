@@ -1083,10 +1083,10 @@ fn the_triage_launch_reads_each_blob_ahead_of_the_session_directory() {
         blobs.session.exists(),
         "the launch made no session directory"
     );
-    assert_eq!(read.intended, Some((id, b"stored".to_vec())));
+    assert_eq!(read.intended(), Some(&(id, b"stored".to_vec())));
     let (event, exit) = (completion.id, 1);
     let exited = Outcome::Exited(Replay { job, event, exit });
-    assert_eq!(read.replay, Some(exited));
+    assert_eq!(read.replay(), Some(&exited));
     let behind = blobs.behind.into_inner();
     let behind = behind.unwrap_or_else(PoisonError::into_inner);
     assert_eq!(

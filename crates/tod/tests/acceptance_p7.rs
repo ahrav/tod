@@ -392,11 +392,16 @@ mod acceptance {
             }
 
             impl Case {
+                #[track_caller]
+                fn idles(&mut self) {
+                    self.world.step_until(|pass| *pass == PassKind::Idle);
+                }
+
                 fn unrelated(&mut self, stream: &mut Stream) {
                     for drawn in Drawn::unrelated(stream) {
                         self.world.host(drawn.script.clone());
                         self.world.deliver(&drawn.envelope);
-                        self.world.step_to_idle();
+                        self.idles();
                     }
                 }
 
@@ -432,7 +437,7 @@ mod acceptance {
                     assert_eq!(passes.last(), Some(&parks), "{}", self.at);
                     let event = self.stored(&drawn.key);
                     assert_eq!(event.status, EventStatus::Pending, "{}", self.at);
-                    self.world.step_to_idle();
+                    self.idles();
                     parked
                 }
 
@@ -512,7 +517,7 @@ mod acceptance {
                 #[track_caller]
                 fn finishes(&mut self, parked: &Parked, line: &str) -> EventId {
                     let key = self.world.finish(parked.job, line);
-                    self.world.step_to_idle();
+                    self.idles();
                     self.settled(parked, WaitState::Completed);
                     let completion = self.stored(key.as_str());
                     let handled = (completion.status, completion.task);
@@ -570,7 +575,7 @@ mod acceptance {
                 assert_eq!(status, EventStatus::Pending, "{}", case.at);
                 case.world.host_replays(new.script(), Some(Ended::Stepped));
                 assert!(case.world.past_the_lease(parked.task), "{}", case.at);
-                case.world.step_to_idle();
+                case.idles();
                 let replay = (parked.job, case.stored(key.as_str()).id, 1);
                 let payload = new.reproduced(parked.event, replay);
                 case.reported(&new, &parked, &payload);
@@ -587,7 +592,7 @@ mod acceptance {
                 let parked = case.parks(&new);
                 let deadline = case.world.waits(parked.task)[0].0.deadline;
                 case.world.set_clock(deadline);
-                case.world.step_to_idle();
+                case.idles();
                 case.settled(&parked, WaitState::TimedOut);
                 case.reported(&new, &parked, &new.report(parked.event));
             }
@@ -606,7 +611,7 @@ mod acceptance {
                 let report = case.reported(&new, &parked, &new.report(parked.event));
                 let posted = case.world.posted();
                 case.world.deliver(&near.envelope);
-                case.world.step_to_idle();
+                case.idles();
                 case.repeats(&near, report);
                 case.submitted_once(&new, parked.job);
                 assert_eq!(case.world.posted(), posted, "{}", case.at);
@@ -623,7 +628,7 @@ mod acceptance {
                 let parked = case.parks(&first);
                 case.world.host(second.script.clone());
                 case.world.deliver(&second.envelope);
-                case.world.step_to_idle();
+                case.idles();
                 let event = case.stored(&second.key);
                 let task = event.task.expect("a bound event");
                 let report = case.id(&second, task, "report");
@@ -646,8 +651,21 @@ mod acceptance {
                 new.script.as_mut().expect("a script").bodies.truncate(1);
                 let body = &new.script().bodies[0];
                 let mut clean = Run::new(world, &new, &at);
+                clean.world.host_replays(new.script(), Some(Ended::Stepped));
                 clean.drive();
                 let (sites, expected) = (clean.world.store().commits(), clean.outcome());
+                let task = clean.task().expect("a task").id;
+                let (job, _) = clean.job().expect("a wait");
+                let clean = Case {
+                    at: at.clone(),
+                    world: clean.world,
+                };
+                let event = clean.stored(&new.key).id;
+                let completion = clean.stored(&job.to_string());
+                assert_eq!(completion.status, EventStatus::Handled, "{at}");
+                let parked = Parked { task, event, job };
+                let payload = new.reproduced(event, (job, completion.id, 1));
+                clean.reported(&new, &parked, &payload);
                 assert_eq!(clean.world.posted(), [body.clone(), body.clone()], "{at}");
 
                 let recovers = |run: &mut Run, at: &str| {

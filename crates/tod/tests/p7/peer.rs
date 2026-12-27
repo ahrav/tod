@@ -146,6 +146,7 @@ pub struct Looped {
     over: Receiver<()>,
     thread: Option<JoinHandle<Ended>>,
     ends: Option<Ended>,
+    at: String,
 }
 
 impl Looped {
@@ -176,11 +177,12 @@ impl Looped {
             over,
             thread: Some(thread),
             ends: Some(Ended::Stepped),
+            at: String::new(),
         }
     }
 
-    pub fn ending(mut self, ends: Option<Ended>) -> Self {
-        self.ends = ends;
+    pub fn ending(mut self, ends: Option<Ended>, at: &str) -> Self {
+        (self.ends, self.at) = (ends, at.into());
         self
     }
 
@@ -204,7 +206,7 @@ impl ScriptedPeer for Looped {
             Err(RecvTimeoutError::Disconnected) => {
                 let ended = self.join();
                 if self.ends.is_some() {
-                    assert_eq!(ended, self.ends, "the loop's end");
+                    assert_eq!(ended, self.ends, "the loop's end {}", self.at);
                 }
                 PeerMove::Exit
             }

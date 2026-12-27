@@ -18,6 +18,9 @@ task's compartment. Each blob is read under the task's own compartment. Neither 
 only where the row's id is one of the two ids that the task's judgments have at the row's destination. A row bound for the
 owner gives none: the kernel stores its own envelope there, and a request with those bytes would be wrapped again.
 
+Reads (c) and (d) each list one page of two rows, the operations and the waits. A row past the second is not read. The
+task's judgments have two ids and a task makes one tool call, so its own rows fit the page.
+
 **Read (d)** gives an exit code only where exactly one event carries the wait's correlation id, names the task, stands in
 its compartment and is `Handled`, and where its line types. Every other case with a `Completed` wait is "untyped", and no
 blob of a foreign event is read. A read that a store fails is an error of the launch, as it is for read (a), and gives none
@@ -44,9 +47,8 @@ from bytes that the replayed build writes. The log is also refused once the inst
 | `Dispatched` | the same kind is requested with an empty payload |
 
 The course compares the bytes with the `payload_hash` of the row in the wake context, and refuses bytes past
-`JUDGMENT_BYTES_MAX` and a row bound for the owner, whose hash the context blanks. The fields of `Snapshot` are public, so
-a caller could else finish the task with bytes that no run judged, and the kernel would store their hash over the row's.
-The compare is with the context's row and not with a later state of the store.
+`JUDGMENT_BYTES_MAX` and a row bound for the owner, whose hash the context blanks. The kernel would store the hash of other
+bytes over the row's. The compare is with the context's row and not with a later state of the store.
 
 Behind an answer that reads `Confirmed` the course finishes the task and lists the context's pending events. `Failed` and `Unknown`, and an
 operation outside the two ids, end the run ahead of these rows.
@@ -66,6 +68,13 @@ where `None` is a delivery that the course cannot use. The next ticket joins two
 that take it then keep their lines." The first sentence stands. The second ends: a type of its own holds the joined reads,
 so the unit rows that build an `Inputs` keep their lines.
 
+The fields `intended` and `replay` are visible inside the module `triage` alone, and a caller outside it reads them by the
+methods of the same names. So a `Snapshot` that such a caller holds has either value from the reads of a launch alone. The
+wake context holds neither the completion event nor the exit code, so a caller that could set them could have a report
+state a run that no record holds. The course keeps its compares: a `Snapshot` of another task, or one read ahead of a
+change of a row, can still reach it. The field `delivered` is public, and a caller can build one. The course checks its
+event, its finding and its bundle, and takes the delivery's key and payload hash as they are.
+
 **The course derives a bundle's finding again.** At a wake with no open wait and no operation of the task it compares the
 bundle's `finding` with the finding that the build, the seed and the invariant give, beside the compare with the finding
 that the task serves, and ends the run where either differs. `typed` compares the same where host code reads the delivery.
@@ -83,6 +92,16 @@ The fresh worker starts one millisecond past the lease's expiry where the task h
 instance live. A restart behind the deadline can settle the wait with no result, and the report then states no
 reproduction. No leg holds that case.
 
+**What the sweep does not reach.** Each is a limit of what this case observes.
+
+- It kills the first worker of each world once, and no leg stops the fresh worker's store handle. The landed case
+  `acceptance::p3::fresh_worker_finishes_from_the_record` holds two kills in one run for the kernel under a scripted peer,
+  and not for the triage course.
+- It pushes the job's result at an idle pass and once in each world, so no site lies in a run that takes the result in
+  ahead of its park. The case `a_completion_taken_in_ahead_of_the_park_is_used_once` holds that timing with no kill.
+- Its script ends in `new`, so the one stored judgment that it recovers is a `report`. The unit row
+  `an_unsettled_judgment_is_requested_again_under_its_own_kind_with_its_bytes_where_intended` holds both kinds.
+
 **The sentences of ticket 522 that this decision ends,** from
 `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`, which keeps its bytes:
 
@@ -93,6 +112,18 @@ reproduction. No leg holds that case.
 - "It compares the bundle's `finding` alone. That the build, the seed and the invariant derive that finding is checked
   where host code types the delivery, in `typed`, and not again here." The course now checks both.
 
-`522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` says "A finish behind a judgment of the same run
-lists that one event." It stands for a judgment that the run's own session or a host rule gave. Behind a stored judgment
-that the run sent again, the finish lists every pending event of the context, as row W2 does.
+`522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` keeps its bytes too, and four of its sentences end
+or narrow:
+
+- "`delivered` in `crates/tod/src/triage/inputs.rs` is that read, and it commits nothing." The second half stands. The read
+  is now `arrived` in that file. `snapshot` reads the task's row once and calls `arrived`, `intended` and `replayed`.
+  `delivered` stands under `cfg(test)` and gives that member of a `Snapshot`.
+- "`launch` in `crates/tod/src/triage/session.rs` makes the read, calls `session::launch` with the bytes of
+  `crates/tod/goal/triage.md` as the prompt, and returns the peer's words with the inputs for the course." It now makes the
+  three reads and returns the words with a `Snapshot`.
+- "The course uses them only where the wake context's pending events are exactly the one event that the inputs typed." It
+  stands for the typed delivery and for the replay's outcome. The bytes of read (c) are used ahead of that compare, under
+  the conditions above, and with any count of pending events.
+- "A finish behind a judgment of the same run lists that one event." It stands for a judgment that the run's own session
+  or a host rule gave. Behind a stored judgment that the run sent again, the finish lists every pending event of the
+  context, as row W2 does.

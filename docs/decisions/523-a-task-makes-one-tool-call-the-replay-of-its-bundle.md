@@ -43,6 +43,11 @@ reads the result. A second wake context in the same run would be judged on input
 hold no result. The cost is one grant with no step, at most once a task: up to one lease term, or the restart bound's rest
 where that grant reaches the bound.
 
+**A refused tool call ends the run with no step.** The course asks no call twice. Where the kernel refuses ahead of its
+commit, as for a paused store or an instance that cannot be provisioned, no wait stands, and the next grant pays a session
+that can ask the replay again. Where the sandbox answers the submit with `Refused` or `Unavailable`, the kernel cancels the
+stored wait, and the next session is judged with no replay.
+
 **The command** is byte 1, the sandbox port's `COMMAND_V1`, then the build, one space and the seed's decimal digits. A
 build passes with 1 to 256 bytes, the first an ASCII letter or digit, the rest ASCII letters, digits, `.`, `_` and `-`.
 The first byte's rule closes a path step and an option, `..` and `-rf`. `command` in `crates/tod/src/triage/replay.rs`
@@ -64,7 +69,7 @@ prompt.
   judgment is stored while the answer stays the same. The prompt says that host code makes one such run for a delivery. A
   later increment that hands a session the standing ends this.
 - A session that answers `quiet` behind a run that failed leaves a suppression, and its payload names no run. The wait and
-  its completion event stay in the store.
+  its completion event stay in the store. A unit row holds the suppression, and no case holds that both rows stay.
 
 **An answer names the row that was asked.** The course compares the operation id of each answer with the id that it asked
 for: the row behind the read of the finding's report, and the effect behind a judgment. A confirmed row at another id ends
@@ -76,11 +81,16 @@ review.
 - `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`: "The course reads no wait, makes no tool call and
   holds no call cap." It now does all three. That file's sentence that "The triage course repeats no request." stands, for
   the tool call and the park too.
-- The same file, on #509's "Three requests and no other.": "The triage course also sends `Read` and `RequestEffect`." It
-  now also sends `RunTool`.
+- The same file, on the sentence of #509's companion "Three requests and no other.": "The triage course also sends `Read`
+  and `RequestEffect`." It now also sends `RunTool`.
+- The same file's table under "The first row that applies decides at a wake". Each row stands only where no wait of the task
+  is open, since an open wait parks ahead of them all. Its row W9, "a bundle, for a task that serves the bundle's
+  finding", also needs a finding that the bundle's build, seed and invariant derive and, behind a `Completed` wait, a
+  result that was read.
 - `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`: "A wake with no operation of the task and no such
   agreement ends with no step, and the next launch reads again." It stands where no wait of the task is open. An open wait
   parks, whatever the inputs hold.
 - `522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md`: "At a wake with a bundle and no operation of the task,
   the course asks one keyed read ahead of any session: the operation id of a `report` for the task's finding at the private
-  destination." It stands where no wait of the task is open and the result of a `Completed` wait was read.
+  destination." It stands where no wait of the task is open and the result of a `Completed` wait was read. Its table gives
+  the suppression `repeat` for "an operation that stands `Confirmed`". That row now also needs the id that was asked.
