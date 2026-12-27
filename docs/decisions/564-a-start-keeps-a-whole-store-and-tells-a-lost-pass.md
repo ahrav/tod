@@ -40,19 +40,23 @@ The states, measured outside the repository on a device that reports writes as d
    `Error::Log`, as a failed advice does.
 3. **The first read.** `tod_store_sqlite::read_held` judges each held store by the four reads of entries 482 and 493,
    ahead of the first advice. The first word ends the step with `Error::Told`, which holds the main file and the word.
-   The step has then made no advice and no cut.
+   The step has then made no advice and no cut. A read that could not judge a pair ends nothing, and the step notes it for
+   that store.
 4. **Store by store,** in the list's order: the advice on the main file, the advice on the log, and the read again
    through the same descriptors. Where that read answers `index`, the step takes the log's digest again.
-   - *Equal, so the log held.* The step has seen a lost pass. It reads the store's two leases back, and where either is
-     no write lease it ends with `Error::Held` and cuts nothing. Else it cuts the store's index to three bytes.
+   - *Equal, so the log held.* Where the first read judged the pair silent, the step has seen a lost pass. It reads the
+     store's two leases back, and where either is no write lease it ends with `Error::Held` and cuts nothing. Else it cuts
+     the store's index to three bytes. Where the first read could not judge the pair, the step makes no read back here and
+     no cut, and `read_pairs` answers for that store behind the step.
    - *Unequal, so the log moved.* The step ends with `Error::Moved`, which holds the main file, with no read back and no
      cut.
 
    At any other word, and at none, the step goes on to the next store, whatever the log did.
 5. **The read back** of every lease, and the release, as entry 386 has them.
 
-**The rule of the cut.** The step cuts at the word `index` behind its own drop, over a log whose bytes held, under both
-leases read back, and nowhere else. The cut sets the length of the regular file at the name `-shm` to three bytes. An
+**The rule of the cut.** The step cuts at the word `index` behind its own drop, over a log whose bytes held, in a store
+whose first read judged the pair silent, under both leases read back, and nowhere else. The cut sets the length of the
+regular file at the name `-shm` to three bytes. An
 index that is absent, is no regular file, has more than one link or holds at most three bytes is left. The cut opens the
 name with the flags of the reads, `tod_store_sqlite::READ_FLAGS`, which on Linux follow no link in the last part of the
 path and wait at no pipe. It writes only where the opened file has the device and the inode of the entry that it looked at,
@@ -62,9 +66,14 @@ behind it goes unseen. On a Linux architecture for which the constant holds no f
 `Error::Uncut`. A failed cut ends the step with `Error::Uncut`, which holds the main file.
 
 **The read.** `read_held` takes the open descriptors of a main file and its log with the main file's path. It opens
-neither file again, finds the index by name, and answers as `read_pair` does. Both hand their descriptors to one private
-function, `read_files`, and `read_pair` keeps its answer for every pair. `HostFns` gains no member: `HostFns::drop_logs` hands
-the adapter's function to the step.
+neither file again, finds the index by name, and gives the answer of `read_pair` inside a `Some`. Both hand their
+descriptors to one private function, `read_files`, and `read_pair` keeps its answer for every pair. `HostFns` gains no
+member: `HostFns::drop_logs` hands the adapter's function to the step.
+
+`read_held` answers `None` where it could not judge the pair: a clone, a read of the metadata, an open of the index or a
+read of a page failed, an entry other than a regular file has the index's name, or the main file's page size or the log
+gives no walk. A pair whose rows the fourth read does not know, such as the spool's and a compartment's, and a pair past
+that read's budget count as judged, since `cover`, `index` and `tail` were silent over them.
 
 **The order of a start** stays the landed one on both roads: the step, `HostFns::read_pairs`, the open. Where the step
 cut, `index` finds no count in `read_pairs`, and the store's own open makes the index anew from the log.
@@ -81,32 +90,44 @@ turns `Told` into the refusal that it makes of an answer of `read_pairs`, so a w
 `the main file and its log are not of one life (<read>)`. `cover` and `rows` keep the landed text,
 `; lay the whole directory of one copy`. The two others go on:
 
-- `index`: `: a page that the index counts as copied does not stand in the main file as its frame in the log holds it; if no hand put these files back and no earlier refusal said that this store's log does not stand on the volume, the volume lost writes of the main file, and the log still holds each frame that was compared: take this store's -shm file away and start again; else lay the whole directory of one copy`
+- `index`: `: a page that the index counts as copied does not stand in the main file as its frame in the log holds it; the volume lost writes of the main file, or the files were put back from copies of two ages; lay the whole directory of one copy`
 - `tail`: `: the main file does not hold the pages that the last whole pass of this log wrote, and events handled ahead of that pass may be absent from this volume; the volume lost writes, or the files were put back from copies of two ages; lay the whole directory of one copy`
 
 A log that moved has a text of its own, whole:
 
     the log of <main> does not stand on the volume as this start first read it; the volume lost writes, and events handled behind them may be absent from this volume; lay the whole directory of one copy
 
-A failed cut prints `the cut of the index of <main>: <kind>`.
+A failed cut prints `the cut of the index of <main>: <kind>` and names no act.
 
-**The ground of the act in the `index` text.** On the device, with the index files taken away, state 2 came up in 12 of 12,
-and the volume lacked 0 of 7,555 events. The act needs two conditions, and the text names both: no file was laid by hand,
-since on a laying the act would open two ages as one store, and no earlier refusal told a log that moved, since such a log
-can lack frames.
+**The act by hand left every text.** The ticket's Scope item 4 words another text for `index`, and an earlier form of this
+entry held it: under two conditions the operator takes the store's `-shm` file away and starts again. The conditions were
+that no hand had put the files back and that no earlier refusal had told a log that moved. By the decision panel's ruling
+on finding C1 of the change's first review round the act left every text of the program and of the runbook, and the text
+above replaces the ticket's. Whichever read prints it, it sends the operator to the whole directory of one copy.
 
-The two conditions do not show that the log is whole. One run of the step compares the log with itself by its two digests,
-and nothing else does. So both conditions can hold over a log that lost frames: where the files' pages had left the cache
-ahead of the first read, as behind a restart of the host or a new mount, and where an earlier start or word was killed, or
-ended with `Error::Log`, between the advice on the log and the second digest. A killed start leaves no line. An operator
-who takes the index away there gets what "A log that moved" counts under "Limits". The ticket fixes the text, so it stands
-here as built.
+The reason is that the two conditions do not show that the log is whole. One run of the step compares the log with itself
+by its two digests, and nothing else does. So both conditions hold over a log that lost frames where the files' pages had
+left the cache ahead of the first read, as behind a restart of the host or a new mount; where a word meets the pair in
+`read_pairs` alone; and where an earlier start or word was killed, or ended with `Error::Log`, between the advice on the
+log and the second digest. A killed start leaves no line. With the index away the engine replays the frames that are left
+over newer pages. Of 72 such layings on the rig of files 6 came up healthy with pages of two ages and 24 as a whole older
+store with no line. "A log that moved" under "Limits" holds the other counts.
 
-**The procedure follows the text.** In `docs/runbook/a-start-refused-by-the-word-rows.md` the word `index` leaves the
-sentence that sends a line to steps 1, 3, 6 and 7. A refusal by `index` for which one of the two conditions fails takes
-those steps, whatever file it names, there and where steps 5 and 7 read a line. `docs/runbook/README.md` lists the file so.
-In `docs/runbook/the-replacement-word.md` the row that quotes the text of `rows` holds for `index` and `tail` too, and
-tells the act of an `index` line whose two conditions hold from the act of every other.
+**What a read can show of the log.** The ticket's Scope item 9, and this entry in that earlier form, said that no read can
+tell whether the log is whole. That sentence is taken back. The index's header holds the count of frames that the engine
+admitted, at bytes 16 to 19. A valid run of frames shorter than that count shows lost frames. A run at least that long
+shows the log whole only as of that index, which the engine never syncs, so the index can itself be old. No read of this
+change compares the two.
+
+**What the text gives up and what the step keeps.** A store in state 2 whose files are read cold needs a whole copy, as
+with the step of entry 386, although its log holds every frame. The warm start over state 2 comes up by the step's own
+cut.
+
+**The procedure follows the text.** In `docs/runbook/a-start-refused-by-the-word-rows.md` a line with `index` takes steps
+1, 3, 6 and 7, whatever file it names, as a line with `cover` or `tail` does: the stop of the unit, the read of the
+holders and the copy aside, the laying of one whole copy, and the checked start. `docs/runbook/README.md` lists the file
+so. In `docs/runbook/the-replacement-word.md` the row that quotes the text of `rows` holds for `index` and `tail` too. No
+page names an act by hand on a `-shm` file.
 
 ## Why the step refuses no sound pair, takes no laying at its read and cuts soundly
 
@@ -116,7 +137,8 @@ tells the act of an `index` line whose two conditions hold from the act of every
   "Limits".
 - **Over a log that moved** `index` does not tell which file is behind: the log can lack frames that the main file holds,
   or the main file can lack a pass. So the step cuts nothing and refuses.
-- **Over a log that held** the first read judged the log that the first digest read, and it was silent. Between that
+- **Over a log that held,** in a store whose first read judged the pair, that read judged the log that the first digest
+  read, and it was silent. Between that
   silence and the word `index` the advice on the main file alone stands. So at a page that a counted frame names, the
   volume's main file lacks the image that the cached one held, and the log, as the page cache gives it, holds that image in
   a valid frame. Pages that only an earlier lost pass wrote are no part of this judgment: see "Limits". Nor is a page of
@@ -141,7 +163,7 @@ over copies of a store's files.
   that nothing tells. On the rig of files 503 and 684 of 1,140 earlier events were held behind the refusal. The device's
   figures stand in the table above.
 - **The switch.** The step keeps a main file's cached pages where the store's log holds no byte, and drops them where the
-  log holds one and the first read is silent. Both are limits.
+  log holds one and the first read gives no word. Both are limits.
 - **Shapes that no read tells,** read from the code and not measured, but where a count is named. A log that a lost
   truncating pass emptied is passed by, and the loss comes at a later mount: on the device up in 9 of 9, then 245 of
   5,539 events lost, with each run healthy. Four shapes leave `tail` no frame: a lost pass that a later pass covered
@@ -151,10 +173,8 @@ over copies of a store's files.
   keeps the one whole copy there until the kernel reclaims it. Only a stored mark of what a pass recorded tells these
   shapes.
 - **State 2 behind a new mount, ahead of the first start,** is refused by `index`, as with the step of entry 386: 3 of 3 on
-  the device. The new text's first act holds where the log is whole, and no read of the step tells that there. The index's
-  header holds the count of frames that the engine admitted, at bytes 16 to 19, and the step does not compare it with the
-  log. A shorter run of valid frames would show lost frames. A run at least that long would show the log whole as of that
-  index alone, which the engine never syncs.
+  the device. The text sends the operator to a whole copy, although the log there holds every frame: see "What a read can
+  show of the log".
 - **A main file whose pages left the cache ahead of the first read.** Where the kernel dropped a page of the main file whose
   write the volume lost, while newer pages of the log and the index stay, the first read judges a pair of two moments. In
   state 1 `tail` can speak there at a page that a left-over frame names, and in state 2 `index` at a page that a counted
@@ -172,14 +192,14 @@ over copies of a store's files.
   over damaged events in 2, and the step of entry 386 was up in 3 of 7. The step of this entry comes up where the former
   did, and refuses where `index` speaks over a log that moved.
 
-  A later start reads the files from the volume and is refused by `index`, whose text sends such a store to a copy by its
-  condition. An operator who takes the index away all the same gets what the rig of files laid. Of 72 layings in which the
+  A later start reads the files from the volume and is refused by `index`, whose text sends the operator to a whole copy.
+  The rig of files laid what follows where the index is taken away all the same. Of 72 layings in which the
   volume kept a later write of the main file, 6 were healthy with two ages, 24 were a whole older store with no line, 18
   were refused by the store's own open and 24 by `tail`. Where the loss ran from a moment on, the store of that moment
   came up: 23 of 23.
 - **A step that ends inside a store's turn** leaves the index's count beside the volume's main file. A failed advice of the
   log, a lost lease at the read back, a failed cut and a failed read for the second digest end it so, and by reading a kill
-  does. Where that volume lost a pass, the next start is refused by `index`, in the new text: on the rig of files 12 of 12
+  does. Where that volume lost a pass, the next start is refused by `index`: on the rig of files 12 of 12
   behind a lost lease and 12 of 12 behind the failed advice, in state 2. Between the two advices such an end also leaves a
   cached log there. In state 1's laying the next start then refuses a sound volume by `tail`, 12 of 12, until those pages
   leave.
@@ -195,11 +215,14 @@ over copies of a store's files.
   the log leaves, the store opens from the log as the volume holds it, with no refusal, and what "A log that moved" counts
   can follow. A spool that a word cut and did not open waits so for the next start (read, not laid). Where a device reports
   its write errors, the advice drops a clean cached page that the volume lacks, so `rows` can refuse a record store whose log holds the frames.
-- **A read that fails** is silent, as in entry 482. Behind a first read that could not read, a second read's `index` over a
-  log that held earns a cut over a pair that no read judged. The step of entry 386 comes up over such a pair behind one
-  failed read (read, not laid). Where both reads fail, as at the process's limit of descriptors, the step drops both files'
-  pages with no judgment and no cut, and `read_pairs` then judges the volume's bytes: state 2 is refused by `index`, in the
-  text that names its act (read, not laid).
+- **A read that fails** gives no word, as in entry 482. The ticket's Scope item 9 says that behind a first read that could
+  not read, a second read's `index` over a log that held earns a cut over a pair that no read judged. This entry replaces
+  that sentence: the cut is a write, and a write follows a judged read, so the step cuts nothing there and `read_pairs`
+  refuses the store by `index`. The trade: a first read that fails once over state 2 at a warm start now ends in a refusal
+  that sends to a whole copy, where the form before cut the index and came up. A case of S12 holds it. Where both reads
+  fail, as at the process's limit of descriptors, the step drops both files' pages with no judgment and no cut, and
+  `read_pairs` then judges the volume's bytes: state 2 is refused by `index` (read, not laid). No case makes a page fail
+  under the fourth read through `read_held`; a case of that read alone holds its error.
 - **The time of a start.** Each log that holds bytes is read whole for its digest, and once more where the read behind the
   advices answers `index`. That holds for a log of any length, one of more than the 2^20 frames that the reads walk
   included. The step and `read_pairs` walk it three times, less where a word ends the start. Of the main file the reads
@@ -233,10 +256,12 @@ over copies of a store's files.
 | A cut at another word than `index` | State 3: 1,167 of 6,305 earlier events absent from the volume, with the count of the index the one thing that a cut takes away |
 | A cut ahead of the leases | The case S16: the index of a store that a second handle holds would be cut |
 | A cut without the read back ahead of it | The leg of a lost lease in `a_log_of_one_byte_...`: the index would be cut where an open met a lease |
+| A cut behind a first read that could not judge the pair | The case `a_first_read_that_could_not_judge_...`: a write over a pair that no read judged |
+| An act by hand on the `-shm` file in the text of `index`, under two conditions | The decision panel's ruling on finding C1, with the same 72 layings |
 | The read by the main file's and the log's names | The read's own opens break the step's leases, so the read back refuses each start whose log holds bytes: the cases S8 and `alone_behind_a_kill_...` |
 
-A stored mark of what a pass recorded, a repair of a lost pass from the page cache, and the runbook's steps for the act of
-the `index` text and for a log that moved are no part of this change.
+A stored mark of what a pass recorded, a repair of a lost pass from the page cache, and the runbook's steps for a log that
+moved are no part of this change.
 
 ## The sentences of landed files
 
@@ -247,7 +272,7 @@ Each sentence stands whole, with what holds now. The three files keep their byte
 - Lines 4 and 5: "A start obtains write leases before it asks the kernel to drop cached log pages." It asks for the main
   file's cached pages too, and reads each held pair ahead of the first advice.
 - Lines 4 and 5: "After it advises the logs, it opens the stores only if every lease still reports a write lease." It also
-  needs a first read that is silent, a log that did not move where the later read answers `index`, and a cut that did not
+  needs a first read that gives no word, a log that did not move where the later read answers `index`, and a cut that did not
   fail.
 - Lines 27 to 29: "`stores::drop_logs(mains, sole, advise, leased)` takes the host's functions as plain function pointers,
   so `crates/tod/src/stores.rs` names no host crate; both callers reach it through `HostFns::drop_logs`, which hands in the
@@ -301,8 +326,8 @@ Each sentence stands whole, with what holds now. The three files keep their byte
   writes to the main file the volume lost, where the log held.
 - Lines 170 and 171: "Where the process's limit of descriptors ends an open, nothing is proven and nothing is dropped." It
   holds for the opens of `sole`. Each read of the step needs three descriptors more, for its clones of the two leased ones
-  and for the index. At a limit that leaves fewer, each read of the step is silent and the step drops the pages all the
-  same: see "A read that fails".
+  and for the index. At a limit that leaves fewer, each read of the step judges nothing, and the step drops the pages all
+  the same and cuts nothing: see "A read that fails".
 
 **Entry 482, ended:**
 
@@ -314,13 +339,14 @@ Each sentence stands whole, with what holds now. The three files keep their byte
   stand. The text stands for `cover` and `rows`, and `index` and `tail` have the texts above.
 - Line 208: "`<read>` is the word that the function answers, and no caller matches on one by name." The step matches on
   `index`, and the text of a refusal is chosen by the word.
-- Lines 215 and 216: "The operator lays the whole data directory of one copy and starts again." At `index` the text names
-  another act first, under its two conditions.
 - Line 321, the row of the line: "a store's main file and log are of two lives" with "`stores:
   /r/var/tod/data/records/store.db: the main file and its log are not of one life (cover); lay the whole directory of one
   copy`; the same with `stores` and a compartment file's path, with `spool` and `/r/var/tod/data/spool/spool.db`, and with
   `index` or `tail` in the place of `cover`". The row stands for `cover`, and for `rows` by entry 493. With `index` or
   `tail` the line ends in that word's text.
+
+Lines 215 and 216 stand: "The operator lays the whole data directory of one copy and starts again." The ticket counts this
+sentence among those that the change ends. By the ruling on finding C1 every text sends the operator there.
 
 **Entry 482, widened:**
 
@@ -380,12 +406,16 @@ or reads a clock.
 |---|---|
 | S10 | state 1: the start comes up, each event ahead of the moment reads by key, and each behind it is absent. Two cases more: with the volume's main file laid ahead of the first read, two starts are refused by `tail` with no advice; behind an advice that failed on the log, the next start is refused by `tail` |
 | S11 | a log that moved: the start is refused with the text of `Moved`, whole, the next one with the text of `index`, and the index keeps its bytes |
-| S12 | state 2: the start comes up and every event reads by key. One case more: behind a lease that was lost ahead of the cut, the next start is refused by `index`, and the index keeps its bytes |
+| S12 | state 2: the start comes up and every event reads by key. Two cases more: behind a lease that was lost ahead of the cut, the next start is refused by `index`; where the first read could not judge the pair, since a link had the index's name until the advice, the same start is refused by `index`. In both the index keeps its bytes |
 | S13 | state 3, behind 1 commit and behind 3: two starts are refused with the text of `tail`, whole, and the index keeps its bytes |
 | S14, two cases | the spool in state 2: `HostFns::drop_logs` and `read_pairs` over a word's list answer nothing and leave an index of three bytes, and the start behind them reads every event. With an index that the process cannot write, the start is refused with the text of `Uncut`, the reason `spool` and the spool's main file; where the process can write a file of mode 0400 that case fails unless `TOD_SERVE_WAIVED_ARMS` lists the key `uncut-index` |
 | S15 | `pause` of the binary over the spool's files as the volume holds them in states 2 and 3: status 1 with the text of `index` and of `tail`, whole, and no file changed. One case more: with a link at a compartment's log name the step proves nothing, and `read_pairs` alone refuses the word by the record store's `cover`, ahead of the spool's `tail` |
 | S16 | with the system's `sole` and `leased`: while a second handle on the spool's main file stands, `Held`, no advice and every byte kept; behind its close the index is cut |
+| S17, three cases | a log whose valid frames are fewer than the index's admitted count, beside the main file of a whole pass, with no refusal for a log that moved ahead of it. It is met by the first read of a start, with no advice; by `read_pairs` in the binary's word `status`, behind a step that proves nothing; and by the start behind one that ended at the log's advice once the volume's bytes stood. Each is refused with the text of `index`, whole, and the index keeps its bytes |
 | `a_log_of_one_byte_...` of `crates/tod/src/stores.rs` | the order of the step's calls, each of its ends, and each index that the cut leaves |
+| `a_first_read_that_could_not_judge_...` of `crates/tod/src/stores.rs` | of two held stores that `index` tells behind the advices over equal digests, the one whose first read could not judge the pair has no read back ahead of a cut, no cut and its index as it was, and the other is cut; over a log that moved such a store ends the step with `Moved` |
 | `the_cut_writes_...` of `crates/tod/src/stores.rs` | behind the look at the index, a link to it, a link to another file, another file and a pipe at its name each end the cut with an error; a second link and a shorter length leave it; the index back at its name is cut |
 | `a_digest_tells_...` of `crates/tod/src/stores.rs` | the digest tells a change of the first and of the last byte of a log of two pieces |
 | A22 of `crates/tod-store-sqlite/src/tests.rs` | `read_held` answers as `read_pair` does over a laying of each of the four words, over their sound pairs and over a log of 32 bytes, with both names taken away |
+| A23 of `crates/tod-store-sqlite/src/tests.rs` | over a record store and over a store whose rows the fourth read does not know, `read_held` answers `Some(None)` where each file reads and where no index stands, and `None` where the main file or the log does not read and where a link has the index's name |
+| `a_page_that_the_rows_cannot_load_...` of `crates/tod-store-sqlite/src/tests.rs` | a page of the main file that does not load is an error of the fourth read |

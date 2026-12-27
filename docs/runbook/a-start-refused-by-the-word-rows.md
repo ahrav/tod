@@ -15,14 +15,8 @@ A start's line stands in the unit's journal at the level of an information line,
 `journalctl -r -o cat -u <unit>` prints the newest line first. With `-o cat` a start's line opens with `tod serve: `,
 while each line of the plain form opens with the date, the host and the program's name (measured).
 
-With `cover` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take steps 1, 3,
-6 and 7. A refusal by `index`, whatever file it names, names its own act where no file was laid by hand and no earlier
-refusal said that this store's log does not stand on the volume, and those steps are for files put back from copies. Such
-a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
-
-Read the word in the brackets ahead of the file: a line with `index` on any file goes by the sentence on `index`, and every
-other refusal by `index`, such as one behind a line that said that this store's log does not stand on the volume, takes
-steps 1, 3, 6 and 7.
+With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
+steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
 
 Behind a refusal by `tail`, or one that says that a store's log does not stand on the volume, run no word and no start of a
 build older than the one that refused on that root until a whole copy is laid.
@@ -221,9 +215,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
 **The line of a refusal,** at this word and at the start of step 7, is read so:
 
-- It holds `are not of one life`: a failed check. A line with `(index)` goes first by the paragraphs on `index` in "The
-  state", which can name another act. The answer `no` of step 2 speaks of `<data>/records` alone, so for a file of the
-  spool or of the blob store ask whether a hand laid that store's files.
+- It holds `are not of one life`: a failed check.
 - Status 3, or a line that ends with one of these: a program holds the root or one of its files.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of the command below,
@@ -605,12 +597,9 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** the act that a refusal by `index` names, the longer texts of `index` and `tail`, and a refusal behind the
-cut of another store's index, which no play of
-these lines met; on a device that loses writes 12 of 12 starts came up with the index files taken away behind a lost pass
-whose log held, which is no play of these lines and says nothing on files laid by hand or on a log that moved
-(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the holders with root's rights,
-which the host of the play at the head does not grant; in
+**Not measured:** the longer texts of `index` and `tail`, and a refusal behind the cut of another store's index, which no
+play of these lines met (`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the
+holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
 the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
 statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the
