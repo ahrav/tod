@@ -27,8 +27,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed
   program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`. The queued-request
   cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's shutdown. The case
-  `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` asserts nothing where
-  `unshare` gives no user and process namespace, and says so on standard error.
+  `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails where `unshare` gives
+  no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists the key
+  `link-own-procfs`; it is then passed over with a line on standard error.
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or

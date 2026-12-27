@@ -16,6 +16,14 @@ use crate::peer_loop::{QUIET, Sessions};
 
 const OWN: &str = "user:[4026531837]\nmnt:[4026531841]\nnet:[4026531840]\npid:[4026531836]\n";
 const LINK: &str = "user:[4026532705]\nmnt:[4026532706]\nnet:[4026532709]\npid:[4026532711]\n";
+const OUT_OF_FORM: [(usize, &str); 6] = [
+    (1, "\n"),
+    (0, "user:[]\n"),
+    (0, "user:[04026532705]\n"),
+    (0, "user:[+4026532705]\n"),
+    (0, "user:4026532705\n"),
+    (0, " user:[4026532705]\n"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
@@ -201,19 +209,14 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
         lines.concat()
     };
     let mut refused: Vec<String> = (0..4).map(|at| with(at, own[at])).collect();
+    refused.extend(OUT_OF_FORM.map(|(at, line)| with(at, line)));
     refused.extend([
-        with(1, "\n"),
         [lines[1], lines[0], lines[2], lines[3]].concat(),
         [LINK, "uts:[9]\n"].concat(),
         [LINK, "\n"].concat(),
         lines[..3].concat(),
         LINK.trim_end().to_owned(),
-        with(0, "user:[]\n"),
         with(0, "user:[04026531837]\n"),
-        with(0, "user:[04026532705]\n"),
-        with(0, "user:[+4026532705]\n"),
-        with(0, "user:4026532705\n"),
-        with(0, " user:[4026532705]\n"),
         with(0, "cgroup:[4026532705]\n"),
     ]);
     let ended = (Ended::NoStep, opened(&[Entry::Ended]));
@@ -329,6 +332,9 @@ fn a_byte_behind_a_names_bracket_and_a_number_out_of_its_form_end_the_link_on_ea
     };
     for at in 0..4 {
         for form in forms(lines[at]) {
+            if OUT_OF_FORM.contains(&(at, &*form)) {
+                continue;
+            }
             let link = placed(&lines, at, &form);
             let frames = [names(&link), session()].concat();
             assert_eq!(hosted(Some(OWN), Some(frames)), ended, "{link:?}");

@@ -146,6 +146,14 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
     });
 }
 
+fn unadmitted_behind(answer: &[u8], port: u16) {
+    let mut live = Live::new("live-unadmitted", Some(port), staying());
+    live.reported();
+    let written = live.answers.write_all(answer);
+    written.expect("the peer's bytes");
+    live.refused(UNADMITTED);
+}
+
 #[test]
 fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_port() {
     within(|| {
@@ -158,11 +166,7 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
             b"\x04\x00\x00\x00\x00",
         ];
         for answer in answers {
-            let mut live = Live::new("live-unadmitted", Some(port), staying());
-            live.reported();
-            let written = live.answers.write_all(answer);
-            written.expect("the peer's bytes");
-            live.refused(UNADMITTED);
+            unadmitted_behind(answer, port);
         }
         let mut live = Live::new("live-taken", Some(port), staying());
         live.reported();
@@ -177,11 +181,7 @@ fn a_live_link_takes_no_empty_frame_of_another_kind_as_its_answer() {
         let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port of the case");
         let port = held.local_addr().expect("the port").port();
         for kind in [0, 1, 2, 5, 255] {
-            let mut live = Live::new("live-other-kind", Some(port), staying());
-            live.reported();
-            let written = live.answers.write_all(&[kind, 0, 0, 0, 0]);
-            written.expect("the peer's bytes");
-            live.refused("tod link: the peer admitted no session");
+            unadmitted_behind(&[kind, 0, 0, 0, 0], port);
         }
     });
 }
@@ -198,8 +198,9 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
     let mounted = wrapper("--map-current-user", &["--mount-proc"]);
     let probe = Command::new("unshare").args(&mounted).arg("true").output();
     if !probe.is_ok_and(|probe| probe.status.success()) {
-        eprintln!(
-            "this host gives the process no user and process namespace with a procfs of its own, so the case asserts nothing"
+        support::waived(
+            "link-own-procfs",
+            "this host gives the process no user and process namespace with a procfs of its own, so the two refusals behind a wrapper and the names under that procfs go unread",
         );
         return;
     }
@@ -234,26 +235,11 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
 
 fn live_under(value: &str, port: u16) -> Live {
     let case = Case::new("live-value");
-    let [session, place] = ["session", "place"].map(|at| case.root().join(at));
-    fs::create_dir(&session).expect("the session directory");
-    fs::create_dir(&place).expect("the working place");
-    fs::write(session.join("prompt.md"), "Say what failed.").expect("the prompt");
-    let (given, answers) = io::pipe().expect("a pipe");
-    let (frames, taken) = io::pipe().expect("a pipe");
-    let (errors, written) = io::pipe().expect("a pipe");
-    let mut link = Command::new(env!("CARGO_BIN_EXE_tod"));
-    link.arg("link").args([session, place]);
+    let mut link = placed(&case);
     link.args(["--port", &port.to_string()]);
     link.args(agent::pairs()).arg("--").args(staying());
     link.env(VARIABLE, value);
-    link.stdin(given).stdout(taken).stderr(written);
-    Live {
-        child: Child::grouped(link, "link"),
-        case,
-        answers,
-        frames,
-        errors,
-    }
+    Live::of(case, link)
 }
 
 #[test]
