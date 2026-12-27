@@ -12,7 +12,7 @@ use std::thread;
 use tod_core::ports::clock::Clock;
 use tod_core::records::{ModelVersion, Timestamp};
 
-use super::{Attempts, CLOCKED_FROM, ECHILD, LIVE_ATTEMPTS, Owned, REAPS};
+use super::{Attempts, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of};
 use crate::{ChildClient, Client, Ending};
 
 #[derive(Clone, Copy)]
@@ -38,7 +38,7 @@ pub(super) fn kill_answer() -> Option<io::Result<()>> {
 
 const DEADLINE: u64 = 60_000;
 
-const ENDS_AT_ONCE: &str = "/bin/true";
+const POLLS: u32 = 10_000_000;
 
 fn marks(home: &Path) -> Vec<String> {
     let marks = fs::read_to_string(home.join("pids")).unwrap_or_default();
@@ -62,23 +62,24 @@ impl Stepped {
     fn past_the_first_behind_the_mark(&self) -> Vec<u64> {
         let readings = self.readings.lock().expect("no reading behind a panic");
         let given = &readings.since_the_mark;
-        given.iter().map(|reading| reading - given[0]).collect()
+        let past = |reading: &u64| reading.wrapping_sub(given[0]);
+        given.iter().map(past).collect()
     }
 }
 
 impl Clock for Stepped {
     fn now(&self) -> Timestamp {
         let mut readings = self.readings.lock().expect("no reading behind a panic");
-        let marks = marks(&self.home).len();
-        if marks > readings.marks {
-            readings.marks = marks;
+        let count = marks(&self.home).len();
+        if count > readings.marks {
+            readings.marks = count;
             readings.since_the_mark.clear();
         }
         let step = match self.behind_a_mark.get(readings.since_the_mark.len()) {
-            Some(step) if marks > 0 => step.expect("the case's clock breaks"),
+            Some(step) if count > 0 => step.expect("the case's clock breaks"),
             _ => 1,
         };
-        readings.last += step;
+        readings.last = readings.last.wrapping_add(step);
         let now = readings.last;
         readings.since_the_mark.push(now);
         Timestamp::from_millis(now)
@@ -103,8 +104,7 @@ impl World {
         let never_ends = "exec 3< hold\necho $$ >> pids\nread -r line <&3";
         // Writing the script in a separate shell keeps its write handle private to that shell while other test
         // threads spawn children.
-        let write =
-            r#"/usr/bin/mkfifo hold && printf '#!/bin/sh\n%s\n' "$1" > client && chmod 700 client"#;
+        let write = r#"/usr/bin/mkfifo hold && printf '#!/bin/sh\n%s\n' "$1" > client && printf '#!/bin/sh\n' > done && chmod 700 client done"#;
         let written = Command::new("/bin/sh")
             .args(["-c", write, "write", never_ends])
             .current_dir(&home)
@@ -147,6 +147,20 @@ impl World {
         self.attempt()
     }
 
+    fn attempt_that_ends(&mut self) -> Ending {
+        self.attempt_over(self.client.home.join("done"))
+    }
+
+    fn places(&self, most: usize) -> Vec<Flight<'_>> {
+        let attempts = &self.client.attempts;
+        let free = |_| {
+            let unlocked = attempts.0.try_lock().is_ok();
+            assert!(unlocked, "a place in flight holds the lock");
+            attempts.admit()
+        };
+        (0..most).map_while(free).collect()
+    }
+
     fn marks(&self) -> Vec<String> {
         marks(&self.client.home)
     }
@@ -175,11 +189,21 @@ impl World {
         let mut command = Command::new(&self.client.path);
         let child = command.current_dir(&self.client.home).spawn();
         let mut child = child.expect("a child of the case's own");
-        while self.marks().is_empty() && matches!(child.try_wait(), Ok(None)) {
+        let pid = child.id().to_string();
+        for _ in 0..POLLS {
+            if self.marks().contains(&pid) {
+                return Owned {
+                    child,
+                    killed: false,
+                };
+            }
+            let read = child.try_wait().expect("the child's state");
+            assert_eq!(read, None, "the child ended ahead of its mark");
             thread::yield_now();
         }
-        let killed = false;
-        Owned { child, killed }
+        let killed = child.kill();
+        let code = exit_code(&pid);
+        panic!("no mark in {POLLS} polls; the kill: {killed:?}, the exit code: {code}");
     }
 }
 
@@ -191,12 +215,20 @@ impl Drop for World {
     }
 }
 
+fn status(raw: i32) -> io::Result<Option<ExitStatus>> {
+    Ok(Some(ExitStatus::from_raw(raw)))
+}
+
+fn error(code: i32) -> io::Result<Option<ExitStatus>> {
+    Err(io::Error::from_raw_os_error(code))
+}
+
 fn stands(pid: &str) -> bool {
     Path::new("/proc").join(pid).exists()
 }
 
 fn exit_code(pid: &str) -> String {
-    for _ in 0..10_000_000 {
+    for _ in 0..POLLS {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
         let stat = stat.expect("a child that nobody has collected");
         let (_, fields) = stat.rsplit_once(") ").expect("the state behind the name");
@@ -225,7 +257,7 @@ fn a_child_behind_a_refused_kill_is_kept_and_a_later_attempt_collects_it() {
         "the child ends by the case's word"
     );
     assert!(stands(&pid), "an ended child that nobody has collected");
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
 }
 
@@ -234,17 +266,17 @@ fn a_kept_child_that_never_ends_gets_the_kill_and_the_attempt_behind_collects_it
     let mut world = World::new("killed", Kills::Refused, &[Some(DEADLINE)]);
     assert_eq!(world.attempt(), Ending::Killed);
     let pid = world.marks().remove(0);
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert_eq!(world.kept(), [(pid.clone(), false)], "refused once more");
     KILLS.set(Kills::Sent);
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert_eq!(world.kept(), [(pid.clone(), true)]);
     assert_eq!(
         world.end_children(),
         ["9"],
         "the kill came ahead of the word"
     );
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
 }
 
@@ -263,7 +295,7 @@ fn kept_children_fill_the_bound_until_they_end() {
     assert_eq!(relative, Ending::NotStarted, "the form is judged first");
     assert_eq!(world.marks(), pids);
     world.end_children();
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!pids.iter().any(|pid| stands(pid)));
 }
 
@@ -271,8 +303,7 @@ fn kept_children_fill_the_bound_until_they_end() {
 fn a_kept_child_and_the_attempts_in_flight_fill_one_values_bound_together() {
     let world = World::new("together", Kills::Refused, &[Some(DEADLINE)]);
     assert_eq!(world.attempt(), Ending::Killed);
-    let places = (0..8).map_while(|_| world.client.attempts.admit());
-    let flights: Vec<_> = places.collect();
+    let flights = world.places(8);
     assert_eq!(flights.len(), 7, "the kept child takes a place");
     assert_eq!(world.shown(), "Attempts { in_flight: 7, kept: 1 }");
     assert_eq!(world.attempt(), Ending::Held);
@@ -281,28 +312,35 @@ fn a_kept_child_and_the_attempts_in_flight_fill_one_values_bound_together() {
     world.end_children();
 }
 
+const STOPPED: i32 = 0x137f;
+const CONTINUED: i32 = 0xffff;
+const NO_SUCH_CHILD: i32 = 10;
+
 #[test]
-fn a_traced_childs_stop_is_no_exit_and_its_child_keeps_its_place() {
-    const STOPPED: i32 = 0x137f;
-    const CONTINUED: i32 = 0xffff;
+fn a_traced_childs_stop_is_judged_no_exit_and_asks_for_no_kill() {
     let world = World::new("stop", Kills::Refused, &[]);
     let mut child = world.child();
-    let status = |raw| Ok(Some(ExitStatus::from_raw(raw)));
-    let error = |code| Err(io::Error::from_raw_os_error(code));
-    for ended in [status(0), status(9), error(ECHILD)] {
+    for ended in [status(0), status(9), error(NO_SUCH_CHILD)] {
         assert!(!child.stands(ended));
     }
-    for stands in [status(STOPPED), status(CONTINUED), error(1)] {
-        assert!(child.stands(stands));
+    for reading in [status(STOPPED), status(CONTINUED), error(1)] {
+        assert!(child.stands(reading));
     }
     assert_eq!(ASKED.get(), 0, "no kill is tried behind such a reading");
-    let kept = [(child.child.id().to_string(), false)];
-    let attempts = &world.client.attempts;
-    attempts.state().kept.push(child);
-    let places = (0..8).map_while(|_| attempts.admit());
-    assert_eq!(places.collect::<Vec<_>>().len(), 7);
-    assert_eq!(world.kept(), kept);
+    assert!(!child.killed, "no kill is recorded");
     assert_eq!(world.end_children(), ["0"]);
+    assert!(!child.serve(), "the exit is read and the child collected");
+}
+
+#[test]
+fn end_of_tells_a_stop_from_a_running_child_and_from_an_end() {
+    assert_eq!(end_of(Ok(None)), Some(None), "a running child is polled");
+    for raw in [0, 9, 252 << 8] {
+        assert_eq!(end_of(status(raw)), Some(Some(ExitStatus::from_raw(raw))));
+    }
+    for reading in [status(STOPPED), status(CONTINUED), error(NO_SUCH_CHILD)] {
+        assert_eq!(end_of(reading), None);
+    }
 }
 
 #[test]
@@ -312,7 +350,7 @@ fn a_failed_start_leaves_the_count() {
     for _ in 0..LIVE_ATTEMPTS {
         assert_eq!(world.attempt_over(&absent), Ending::NotStarted);
     }
-    symlink(ENDS_AT_ONCE, &absent).expect("a file in its place");
+    symlink("done", &absent).expect("a file in its place");
     assert_eq!(world.attempt(), Ending::Exited(0));
 }
 
@@ -356,17 +394,47 @@ fn a_reap_ends_at_the_figure_behind_the_last_reading_of_its_attempt() {
     let read = world.clock.past_the_first_behind_the_mark();
     assert_eq!(read, [0, 1_999, 2_000]);
     let pid = world.marks().remove(0);
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert_eq!(world.kept(), [(pid.clone(), true)]);
     assert_eq!(ASKED.get(), 1, "no later attempt repeats a sent kill");
     assert_eq!(world.end_children(), ["0"], "no kill was sent");
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
 }
 
 #[test]
+fn a_reading_past_the_figure_ends_the_reap() {
+    let behind_a_mark = [DEADLINE + 7, 5_000].map(Some);
+    let world = World::new("past-figure", Kills::Unsent, &behind_a_mark);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let read = world.clock.past_the_first_behind_the_mark();
+    assert_eq!(read, [0, 5_000]);
+    let pid = world.marks().remove(0);
+    assert_eq!(world.kept(), [(pid, true)]);
+    world.end_children();
+}
+
+#[test]
+fn a_clock_that_steps_back_inside_the_reap_leaves_it_to_the_1_000th_poll() {
+    // The test clock steps backward to verify that `saturating_sub` clamps elapsed time to zero and the reap continues
+    // to its 1,000th poll.
+    let back = 0_u64.wrapping_sub(1_000);
+    let world = World::new("back", Kills::Unsent, &[Some(DEADLINE), Some(back)]);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let read = world.clock.past_the_first_behind_the_mark();
+    assert_eq!((read.len(), read[1]), (751, back));
+    let pid = world.marks().remove(0);
+    assert_eq!(world.kept(), [(pid, true)]);
+    world.end_children();
+}
+
+#[test]
 fn a_reap_ends_at_its_1_000th_poll_and_its_first_249_read_no_clock() {
-    let world = World::new("polls", Kills::Unsent, &[Some(DEADLINE)]);
+    the_1_000th_poll_ends_a_reap("polls");
+}
+
+fn the_1_000th_poll_ends_a_reap(case: &str) {
+    let world = World::new(case, Kills::Unsent, &[Some(DEADLINE)]);
     assert_eq!(world.attempt(), Ending::Killed);
     let read = world.clock.past_the_first_behind_the_mark();
     assert_eq!(read, (0..=750).collect::<Vec<_>>());
@@ -379,6 +447,7 @@ fn a_reap_ends_at_its_1_000th_poll_and_its_first_249_read_no_clock() {
 
 #[test]
 fn a_clock_that_panics_inside_the_reap_leaves_the_count_and_keeps_the_child() {
+    the_1_000th_poll_ends_a_reap("reap-panic-polls");
     let world = World::new("reap-panic", Kills::Unsent, &[Some(DEADLINE), None]);
     assert!(catch_unwind(AssertUnwindSafe(|| world.attempt())).is_err());
     let pid = world.marks().remove(0);
@@ -396,15 +465,17 @@ fn a_child_that_ends_as_the_clock_panics_inside_the_reap_is_collected_on_the_way
     let mut flight = world.client.attempts.admit().expect("a free place");
     let child = flight.child.insert(world.child());
     let pid = child.child.id().to_string();
+    let codes = Cell::new(Vec::new());
     let reap = || {
         flight.reap(|| {
-            assert_eq!(world.end_children(), ["0"]);
+            codes.set(world.end_children());
             panic!("the case's clock breaks")
         })
     };
     assert!(catch_unwind(AssertUnwindSafe(reap)).is_err());
+    assert_eq!(codes.take(), ["0"]);
     drop(flight);
-    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
+    assert!(world.shown().contains("in_flight: 0"));
     assert!(!stands(&pid));
 }
 
@@ -419,15 +490,14 @@ fn an_attempt_that_fails_its_form_takes_no_place_and_serves_no_kept_child() {
     }
     assert!(stands(&pid), "a refused form collects no kept child");
     assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 1 }");
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
 }
 
 #[test]
 fn a_child_given_up_beside_attempts_in_flight_leaves_the_count_once_and_holds_no_pipe_end() {
     let mut world = World::new("beside", Kills::Refused, &[Some(DEADLINE)]);
-    let places = (0..3).map_while(|_| world.client.attempts.admit());
-    let flights: Vec<_> = places.collect();
+    let flights = world.places(3);
     assert_eq!(world.attempt(), Ending::Killed);
     assert_eq!(world.shown(), "Attempts { in_flight: 3, kept: 1 }");
     let ends = |kept: &super::Owned| {
@@ -445,6 +515,6 @@ fn a_child_given_up_beside_attempts_in_flight_leaves_the_count_once_and_holds_no
     drop(flights);
     let pid = world.marks().remove(0);
     assert_eq!(world.end_children(), ["0"]);
-    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
 }

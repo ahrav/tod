@@ -17,6 +17,7 @@ The given values stay four.
 
 **What this narrows.** In the same entry:
 
+- "It starts the platform's command-line client once for each attempt." An attempt that ends `Held` starts no client.
 - "On every way out, a panic of the clock among them, the child's state is read, the child is killed where it still
   runs, and its exit is then polled every millisecond, at most 1,000 times." From the 250th poll on, the clock can end
   the polls earlier.
@@ -37,12 +38,17 @@ In `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`:
 
 - "It returns an `Exchange`: how the client ended (`Exited(status)`, `Killed` or `NotStarted`), its output and its error
   text." The endings are now four, with `Held`.
+- "No lock is held while `attempt` runs, so a second `forward` or `call` under the id of an exchange in flight answers
+  `Invalid` at once." `ChildClient::attempt` now takes the lock of its `attempts` at its admission and again where it
+  leaves the count. The answer under a spent id stands.
 - "So a code that the table does not list charges the hold, and the seam's implementor returns `NotStarted` only where
   it sent nothing." The same duty holds for `Held`.
 
 In `544-a-region-s-budget-admits-a-call-before-its-child-starts.md`:
 
 - "The ticket that constructs the adapter sets any limit on callers at the same time." The client value now sets one.
+- "A call counts as started at the reading that records it. The child starts a moment later, on the same thread." A call
+  that ends `Held` counts as started there too, and no child starts.
 - "`Overloaded` reads the same for a full budget here and for a service that is not ready." It also reads the same for a
   held call. The fault's detail tells the three apart, to the port's caller alone.
 
@@ -71,11 +77,12 @@ that has exited is collected and its entry goes. One that runs and whose kill ne
 thread serves the entries: a kept child is rare, and a thread would be one more thing to own.
 
 **What counts as an exit.** A place falls free only behind an exit code, a signal that ended the child, or the error
-`ECHILD`, which says that the system holds no such child. The wait of an attempt reads a status the same way. A child
-that asked to be traced reports its stops to the host process as well, and std keeps the first status it reads. Such a
-child stands, so it is kept and counted. No kill is recorded for it, since std's kill then does nothing, and its
-attempt's reap ends at its first reading, as behind a refused kill. A state read that fails with another error also
-keeps the child's place.
+`ECHILD`, which says that the system holds no such child. The wait of an attempt takes an exit code or such a signal as
+the child's end. At any other status, and where the state read fails, it gives up at once, and the attempt ends
+`Killed`. A child that asked to be traced reports its stops to the host process as well, and std keeps the first status
+it reads. Such a child stands, so it is kept and counted. No kill is recorded for it, since std's kill then does
+nothing, and its attempt's reap ends at its first reading, as behind a refused kill. A state read that fails with
+another error also keeps the child's place.
 
 **The end of a reap.** Behind a kill that succeeded, the child's exit is polled every millisecond. The reap ends at the
 first of three:
@@ -123,13 +130,18 @@ that outlives them is kept.
   window and then reads the budget's refusal instead.
 - A child whose stop std has kept as its status holds its place for the value's life too, also once it has exited: no
   later attempt collects it or kills it. The platform's client is not known to ask for a trace.
-- No case starts a traced child, since the call that asks for a trace needs `unsafe` or a dependency. A case gives the
-  judgement of a reading each kind of status and error, and none observes that the wait of an attempt uses it.
+- No case starts a traced child, since the call that asks for a trace needs `unsafe` or a dependency. Two cases give
+  each kind of status and error to the two judgements of a reading: whether a child keeps its place, and whether a wait
+  goes on. None observes that a wait, a reap or a later attempt judges a real stop that way.
 - A panic of the clock inside the reap leaves the child to the 1,000 polls of a way out by a panic. The polls made ahead
   of that panic are not counted among them, so the child's state is then read up to 2,000 times behind its kill.
-- No case observes a panic of the clock inside the reap.
-- No case observes the 1,000 polls of a way out by a panic, nor that they read no clock. In a wrong build that ends a
-  reap by the figure alone, such a case would never end.
+- No case counts the 1,000 polls of a way out by a panic, so a build that ends them at the 250th turns no case red. Two
+  cases observe the rest of that way. In one, the clock panics inside the reap, the child outlives the polls and is
+  kept, and a further reading of that clock would abort the case. In the other, the reap's look at the figure panics
+  once the child has ended, and the way out collects the child.
+- No case makes the start of a thread fail. So none observes that an attempt takes its three pipe ends ahead of its
+  first thread: the case that reads the pipe ends of an entry runs an attempt whose three threads started. None observes
+  either that the figure counts from an earlier reading where an attempt gives up ahead of its deadline.
 - No case observes that the bound's check and its count stand under one lock, nor that a child leaves the count and
   becomes an entry under one lock. Calls that overlap would show a build without that by chance alone.
 - The three threads of a child's pipes stay uncounted until the ticket behind this one. A process that the client
@@ -141,5 +153,9 @@ that outlives them is kept.
 - The bound is one client value's. A process that builds two values has two bounds.
 - The gap between a reading of the child's state and its kill, which entry 544 names for a host that ignores `SIGCHLD`,
   also stands ahead of the kill that a later attempt sends. There, a kept child's id can also pass to another child of
-  the host process before a later attempt reads it, and the kill then reaches that child.
-- Tod's trace stores the class alone, so it does not show how many calls the bound refused.
+  the host process before a later attempt reads it, and the kill then reaches that child. A host that sets
+  `SA_NOCLDWAIT`, or that has another waiter on the adapter's children, opens the same gap. The doc of `ChildClient`
+  asks the host for neither.
+- Tod's trace stores the class alone, so it does not show how many calls the bound refused. The crate does not record
+  how a reap ended or how many polls it took. A host run that revises one of the three figures takes both from outside
+  the crate.

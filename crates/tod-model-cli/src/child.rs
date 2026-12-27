@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use tod_core::ports::clock::Clock;
 use tod_core::records::ModelVersion;
 
-use crate::attempts::{Attempts, Flight, POLL, REAP_MS, ended};
+use crate::attempts::{Attempts, Flight, POLL, REAP_MS, end_of};
 use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
 
 const ARGUMENTS: [&str; 15] = [
@@ -56,7 +56,9 @@ pub(crate) fn fits_model(text: &str) -> bool {
     !text.is_empty() && !text.starts_with('-') && !text.contains('\0') && !text.contains("://")
 }
 
-/// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
+/// While `ChildClient` holds a child, including between calls when `attempts` keeps it, the host must keep the default
+/// `SIGCHLD` action, keep `SA_NOCLDWAIT` clear and leave `ChildClient` as that child's only waiter. `try_wait` can then
+/// read the child's exit status after its exit, and a later attempt's `try_wait` or `kill` still targets the kept child.
 pub struct ChildClient {
     /// `start` returns `Err(Ending::NotStarted)` when `path` or `home` is relative, `fits_region(region)` or
     /// `fits_model(model.as_str())` is `false`, or `spawn` fails.
@@ -101,8 +103,7 @@ impl ChildClient {
         let error = hold(error, ERROR_HELD)?;
         let deadline = last.saturating_add(self.deadline_ms);
         loop {
-            if let Some(status) = child.try_wait().ok()?
-                && ended(status)
+            if let Some(status) = end_of(child.try_wait())?
                 && written.is_finished()
                 && output.is_finished()
                 && error.is_finished()

@@ -50,6 +50,8 @@ impl Attempts {
     }
 
     fn admit(&self) -> Option<Flight<'_>> {
+        // `admit` holds the state lock across the capacity check and `in_flight += 1`, so at most one concurrent caller
+        // takes the last place.
         let mut state = self.state();
         state.kept.retain_mut(Owned::serve);
         if state.in_flight + state.kept.len() >= LIVE_ATTEMPTS {
@@ -66,16 +68,24 @@ impl Attempts {
     pub(crate) fn start(&self, command: &mut Command) -> Result<Flight<'_>, Ending> {
         let mut flight = self.admit().ok_or(Ending::Held)?;
         let child = command.spawn().map_err(|_| Ending::NotStarted)?;
-        let killed = false;
-        flight.child = Some(Owned { child, killed });
+        flight.child = Some(Owned {
+            child,
+            killed: false,
+        });
         Ok(flight)
     }
 }
 
 /// Returns `false` for a traced child's stop or continue. std caches that status, returns it from each later `try_wait`
 /// and treats each later `Child::kill` as a no-op.
-pub(crate) fn ended(status: ExitStatus) -> bool {
+fn terminated(status: ExitStatus) -> bool {
     status.code().is_some() || status.signal().is_some()
+}
+
+/// `end_of` returns `Some(None)` for a running child, `Some(Some(status))` for an ended child, and `None` when
+/// `try_wait` failed or returned a traced child's stop or continue.
+pub(crate) fn end_of(read: io::Result<Option<ExitStatus>>) -> Option<Option<ExitStatus>> {
+    read.ok().filter(|status| status.is_none_or(terminated))
 }
 
 struct Owned {
@@ -84,18 +94,20 @@ struct Owned {
 }
 
 impl Owned {
+    /// `serve` returns `true` while the child must stay in `kept`. It calls `kill` on a running child on each call until
+    /// one `kill` succeeds.
     fn serve(&mut self) -> bool {
         let read = self.child.try_wait();
         self.stands(read)
     }
 
     fn stands(&mut self, read: io::Result<Option<ExitStatus>>) -> bool {
-        let runs = matches!(read, Ok(None));
-        if runs && !self.killed {
-            self.killed = kill(&mut self.child).is_ok();
-        }
         match read {
-            Ok(status) => !status.is_some_and(ended),
+            Ok(None) => {
+                self.killed = self.killed || kill(&mut self.child).is_ok();
+                true
+            }
+            Ok(Some(status)) => !terminated(status),
             Err(error) => error.raw_os_error() != Some(ECHILD),
         }
     }
@@ -146,6 +158,8 @@ impl Drop for Flight<'_> {
             // `drop` can run during unwinding, when a second panic would abort the process.
             self.reap(|| false);
         }
+        // Holding the lock across both updates lets `admit` count a remaining child in exactly one of `in_flight` and
+        // `kept`.
         let mut state = self.attempts.state();
         state.in_flight -= 1;
         state.kept.extend(self.child.take());
