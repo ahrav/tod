@@ -35,6 +35,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -439,6 +440,7 @@ impl SqliteStore {
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes.
+    /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `open` returns `OpenError::CommitsBehindFailingFrame` before rewriting the log prefix.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
@@ -672,7 +674,8 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `frames == 0` and `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
+    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
+    /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `compare` returns `OpenError::CommitsBehindFailingFrame` before `rewrite_prefix` rewrites the log prefix.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
@@ -1316,28 +1319,79 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
         return Err(REFUSED);
     }
     let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
-    if frames == 0 {
-        if length < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0)
-            .map_err(OpenError::io(SYNC_LOG))?;
-        return whole_header(&head).then_some(()).ok_or(REFUSED);
-    }
     let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
-    if copied > frames || length < end {
+    if frames > 0 && (copied > frames || length < end) {
+        return Err(REFUSED);
+    }
+    if frames == 0 && length < 32 {
+        return Ok(());
+    }
+    let mut head = [0; 32];
+    log.read_exact_at(&mut head, 0)
+        .map_err(OpenError::io(SYNC_LOG))?;
+    if !whole_header(&head) {
         return Err(REFUSED);
     }
     let salts = &header[32..40];
-    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
-    let Some(sum) = written else {
-        return Err(REFUSED);
+    let sum = match frames {
+        0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
+        _ => [word(24), word(28)],
     };
-    if sum != [word(24), word(28)] {
+    if head[16..24] == *salts && later_commit(log, end..length, frame, &head, sum)? {
+        let log = sidecar(main, "-wal");
+        return Err(OpenError::CommitsBehindFailingFrame { log });
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
+    if written != Some(sum) {
         return Err(REFUSED);
     }
     sync(log).map_err(OpenError::io(SYNC_LOG))
+}
+
+/// The most recent failing frame determines how many subsequent passing frames with `mark` set trigger `Ok(true)`: one
+/// if the failing frame has `mark` set, two otherwise.
+/// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
+fn later_commit(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+    sum: [u32; 2],
+) -> Result<bool, OpenError> {
+    let big = header[3] & 1 == 1;
+    let end = behind.end - (behind.end - behind.start) % frame;
+    let frame = usize::try_from(frame).unwrap_or(PIECE);
+    let span = (PIECE / frame).max(1) * frame;
+    let mut piece = vec![0; span];
+    let mut sums = [sum; 2];
+    let mut own_mark_ahead: Option<bool> = None;
+    for at in (behind.start..end).step_by(span) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(span));
+        log.read_exact_at(&mut piece, at)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        for each in piece.chunks_exact(frame) {
+            let chain = |sum| checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            let words = each.as_chunks::<4>().0;
+            let (numbered, mark) = (words[0] != [0; 4], words[1] != [0; 4]);
+            let stored = [words[4], words[5]].map(u32::from_be_bytes);
+            let (salted, next) = (each[8..16] == header[16..24], chain(sums[0]));
+            if !(numbered && salted && (next == stored || chain(sums[1]) == stored)) {
+                sums = [stored, next];
+                own_mark_ahead = Some(!mark);
+                continue;
+            }
+            sums = [stored; 2];
+            match own_mark_ahead {
+                Some(true) if mark => own_mark_ahead = Some(false),
+                Some(false) if mark => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `index_header` reads the header through the index descriptor held by the store file's `SHARES` entry.
