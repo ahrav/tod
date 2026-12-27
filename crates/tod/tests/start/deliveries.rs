@@ -9,8 +9,8 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{GateCounts, Stepper};
 use tod::serve::stop::Stop;
 use tod::serve::wire::service_ports;
-use tod_core::ports::record_store::RecordKind;
-use tod_core::records::{Alert, Event, EventStatus, SourceId, Timestamp, WorkerId};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::records::{Alert, Event, EventStatus, Key, SourceId, Timestamp, WorkerId};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
 
@@ -192,6 +192,43 @@ fn each_row_s_unread_is_read_from_its_own_source() {
     let reads = reads.lock().expect("the reads").clone();
     assert_eq!(reads, [[Value::from(1), 0.into()]], "ahead of the take-in");
     client.finish();
+    case.finish();
+}
+
+#[test]
+fn each_row_s_bound_and_old_work_are_read_from_its_own_cursor() {
+    let (case, clock) = (Case::new("start-bound"), StoreClock::at(START));
+    let (stepped, stored, layout) = (clock.clone(), clock.clone(), case.layout());
+    let phases: Vec<Phase<'static>> = vec![
+        Box::new(|door| {
+            word(door, "pause");
+            posted(door, &HELD[..1]);
+            posted(door, &TRIAGE[1..]);
+        }),
+        Box::new(move |_| stepped.advance(ALERT_PERIOD)),
+        Box::new(move |door| {
+            let health = door.health();
+            let ages = members(&health, "oldest_pending_age_ms");
+            assert_eq!(ages, [ALERT_PERIOD, ALERT_PERIOD].map(Value::from));
+            assert_eq!(members(&health, "old_work"), [true, true].map(Value::from));
+            let records = support::open_records(&layout, &stored);
+            let (mut cursor, _) = configured::registered(&records, "triage");
+            let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+            let version = row.expect("a read").expect("the cursor").version();
+            cursor.pending_after_ms = ALERT_PERIOD;
+            let raised = Record::SourceCursor(cursor);
+            let raised = Transaction::new().put(raised, Expect::Version(version));
+            records.commit(raised).expect("the raised bound");
+        }),
+        Box::new(|door| {
+            let health = door.health();
+            let bounds = members(&health, "pending_after_ms");
+            assert_eq!(bounds, [ALERT_PERIOD, ALERT_PERIOD - 1].map(Value::from));
+            assert_eq!(members(&health, "old_work"), [false, true].map(Value::from));
+        }),
+    ];
+    let names = configured::names();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
     case.finish();
 }
 

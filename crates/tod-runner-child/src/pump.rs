@@ -142,6 +142,11 @@ impl Run {
         self.grace
     }
 
+    /// `finish` releases the state lock before `child::end`, and `write` releases it before the pipe write.
+    pub(crate) fn reaped(&self) -> bool {
+        self.lock().reaped
+    }
+
     #[cfg(test)]
     pub(crate) fn pid(&self) -> Option<u32> {
         self.lock().child.as_ref().map(Child::id)

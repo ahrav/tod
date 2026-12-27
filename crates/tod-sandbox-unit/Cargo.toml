@@ -1,0 +1,12 @@
+[package]
+name = "tod-sandbox-unit"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's durable sandbox and compute adapter: one directory that holds every instance and every accepted job, read at each call, with a pass that closes each job with one result."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+tod-core = { path = "../tod-core" }

@@ -117,6 +117,10 @@ bytes.
   stop it, and retry replace-spool`.
 - `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: "`sources`: one object for the source `intake`".
   A configured service lists two, `triage` and then `intake`.
+- `570-the-source-of-the-health-document-states-the-bound-on-pendin.md`: "The one object of `sources` in the answer of
+  `GET /v1/health` gains two members", and "`pending_after_ms`: the `pending_after_ms` of the source cursor of `intake`,
+  as the pass read it." On a configured service each of the two objects holds both members. Each object's bound comes from
+  the cursor of its own source, and its `old_work` from that bound and that source's pending events.
 - `219-health-reports-producer-failures.md`: "The service holds one flag for the intake route of its own process,
   `append_failed`.", and `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "The endpoint's `status`
   prints the same two values as the last two fields of the `spool` line". The service holds a kind and a time for each
@@ -214,7 +218,7 @@ None stands under a judged prefix.
 | `the_sources_read_the_environment_by_the_closed_list_alone`, in `serve.rs` and in `serve_parts.rs` | the closed list gains the nine names, and the planted count its nine zeros |
 | `no_command_names_an_item_of_the_child_process_runner` | the list gains `serve/agent.rs` |
 | `the_entry_takes_no_runner_and_no_peer` | the entry's type gains the nine values, `Host` its member `on_launch` |
-| each whole listing of `Wired`: four in `serve.rs`, one in `shadow.rs` | the member `agent` |
+| each whole listing of `Wired`: four in `serve.rs`, one in `shadow.rs`, and the literal in `endpoints.rs` | the member `agent` |
 | each call of `tod::serve::entry` and of `tod::serve::start`, and `start_under` in the case on core dumps | the added argument, nine unset values |
 | the `Host` literal of `tests/service/support.rs` | `on_launch`, the identity |
 
@@ -228,6 +232,9 @@ under its `restarts` alert, and the event stays pending. A case hands a child of
 ## Limits
 
 - The held source grows by one stored event for each accepted body of another feed, and nothing drains it.
+- On a configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
+  older than that cursor's bound, and keeps it, since the event stays pending. No old-work alert is raised for `intake`
+  there. A reader judges a configured service's old work on the row `triage`.
 - A `dst` body that types as neither a bundle nor an empty delivery is held and gets no line.
 - A fresh root knows no delivery of the root kept aside. A `dst` delivery that the standing root handled, and that its
   sender sends again to the fresh root, is an event there with a task of its own.

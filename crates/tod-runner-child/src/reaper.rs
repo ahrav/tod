@@ -127,9 +127,11 @@ mod tests {
     use tod_core::ports::runner::{RunEnd, RunPoll};
 
     use super::{COLLECTED, Handed, PACE, REFUSALS, UNKILLABLE};
+    use crate::ChildRunner;
     use crate::child::{self, Launch, Status, Wait};
     use crate::pump::Run;
     use crate::roles::{self, Identity};
+    use crate::tests::{N, idle_run, repeats, run_id, stopped_behind};
 
     const FINAL: &str = "the killed child reported a stop: it is dead or dying, and its process entry stays until the host exits";
     const OVERRUN: &str = "the killed child outlasted the end bound; the adapter finishes its reap";
@@ -626,5 +628,32 @@ mod tests {
             Ok(RunPoll::Ended(RunEnd::Stopped)),
             "a poll behind the collection reads the run's end"
         );
+    }
+
+    #[test]
+    fn a_run_whose_child_the_reaper_holds_joins_the_window_once_it_is_collected() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let id = run_id(0);
+        let (run, own) = idle_run(&runner, id);
+        child::refuse_kill(own.pid(), true);
+        let refused = RefusedKill(own.pid());
+        run.close(RunEnd::Stopped);
+        run.abandon();
+        assert_eq!(run.pid(), None, "the run handed its child over");
+        stopped_behind(&runner, 1..N + 4);
+        repeats(&runner, id);
+        let polled = Arc::clone(&run);
+        let polled = roles::guarded("a poll", move || polled.poll());
+        let overrun = PortError::new(PortErrorKind::Unavailable, OVERRUN);
+        assert_eq!(polled, Err(overrun), "a poll reads the unfinished end");
+        assert!(!own.gone() && !roles::exited(own.pid()), "the child stands");
+
+        drop(refused);
+        roles::await_gone(own, "the reaper collects the child behind the refusal");
+        assert_eq!(marked(&run), RunPoll::Ended(RunEnd::Stopped));
+        stopped_behind(&runner, N + 4..2 * N + 3);
+        repeats(&runner, id);
+        stopped_behind(&runner, 2 * N + 3..2 * N + 4);
+        idle_run(&runner, id);
     }
 }

@@ -20,7 +20,7 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
-use crate::model::MAX_ANSWER_LEN;
+use crate::model::{KeptRun, MAX_ANSWER_LEN};
 use crate::{Kernel, KernelError};
 
 pub(super) struct Answer {
@@ -52,12 +52,12 @@ pub(super) enum Policy {
 /// is true from the first such call that the limit did not refuse until a reload finds no wait of the set
 /// `Open`.
 pub(super) struct Rule {
-    run_id: RunId,
     policy: Option<Arc<Policy>>,
     waits: Vec<Joined>,
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
     budgeted: bool,
+    kept: KeptRun,
 }
 
 /// A wait of the run's set. `settled` turns true once a load found it settled or stored with another task, so
@@ -78,12 +78,12 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 impl Rule {
     pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
         Self {
-            run_id,
             policy,
             waits: Vec::new(),
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
+            kept: KeptRun::of(run_id),
         }
     }
 
@@ -157,14 +157,17 @@ impl Rule {
         kernel: &Kernel,
         task: TaskId,
         budget: Cost,
-        charged_call: impl FnOnce(RunId, Option<Cost>) -> (Result<ModelOutcome, KernelError>, Cost),
+        charged_call: impl FnOnce(
+            &mut KeptRun,
+            Option<Cost>,
+        ) -> (Result<ModelOutcome, KernelError>, Cost),
     ) -> Result<ModelOutcome, Refused> {
         if !self.reload(kernel, task).map_err(Refused::ByRelay)? {
             let limit = Some(Cost::from_billionths(u64::MAX));
-            return verb(charged_call(self.run_id, limit).0);
+            return verb(charged_call(&mut self.kept, limit).0);
         }
         let limit = (budget.billionths() > 0).then(|| rest(budget, self.charged));
-        let (outcome, charge) = charged_call(self.run_id, limit);
+        let (outcome, charge) = charged_call(&mut self.kept, limit);
         if !matches!(outcome, Ok(ModelOutcome::OverLimit)) {
             self.charged = sum(self.charged, charge);
             self.budgeted = true;
@@ -333,8 +336,8 @@ fn model(
     else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
-    let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
-        kernel.charged_model_call(lease, run, policy, bytes, limit)
+    let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
+        kernel.charged_model_call(lease, kept.run(), policy, bytes, limit)
     })?;
     handed(outcome, then)
 }
@@ -361,8 +364,8 @@ fn provider(
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
-    let outcome = rule.call(kernel, lease.task, *wait_budget, |run, limit| {
-        let (classed, charge) = kernel.charged_provider_call(lease, run, policy, body, limit);
+    let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
+        let (classed, charge) = kernel.charged_provider_call(lease, policy, body, limit, kept);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
             outcome

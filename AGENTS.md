@@ -28,7 +28,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`; in
   `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
-  shutdown.
+  shutdown. The case in `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs
+  `localhost` to give `127.0.0.1` and port 2773 free on each loopback address of `localhost`, where two runs on one host
+  can meet, and it fails on a refused bind unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`, with which it
+  asserts nothing.
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
