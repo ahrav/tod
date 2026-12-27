@@ -69,17 +69,7 @@ mod configured {
     use crate::descriptors::{Refusal, child_runner};
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
-        let [
-            agent,
-            env,
-            wrap,
-            model,
-            cap,
-            regions,
-            units,
-            price_in,
-            price_out,
-        ] = names;
+        let [agent, env, wrap, model, cap, regions, units, input, output] = names;
         needed("TOD_AGENT", agent, program)?;
         if env.is_some() {
             needed("TOD_AGENT_ENV", env, pairs)?;
@@ -98,8 +88,8 @@ mod configured {
         })?;
         let values = Values {
             budget: units.get(),
-            price_in: needed("TOD_PRICE_IN", price_in, count)?,
-            price_out: needed("TOD_PRICE_OUT", price_out, count)?,
+            price_in: needed("TOD_PRICE_IN", input, count)?,
+            price_out: needed("TOD_PRICE_OUT", output, count)?,
             framing: FRAMING,
             regions,
             window_ms: NonZeroU64::new(WINDOW_MS).expect("the window is above 0"),
