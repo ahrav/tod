@@ -26,8 +26,9 @@ runner, so no file of a port changes. The threads of the runner call it behind f
 - A run takes the function that stands at its `submit`. Where a request is ready or the run has ended by the time the
   function is set, `submit` calls it once itself, with neither its own lock nor the run's held, so no act goes without a
   word.
-- The function runs on the runner's threads and must return at once: one that blocks or panics stops the thread that
-  called it. It can run behind the runner's drop. The host's wake is a send that never waits.
+- The function runs on the runner's threads or, by the item above, on the thread that calls `submit`, which on a
+  service is the loop's. It must return at once: one that blocks or panics stops the thread that called it. It can run
+  behind the runner's drop. The host's wake is a send that never waits.
 - An act of a port call gives no word, since its caller holds the answer.
 
 `Agent::made` keeps the runner's type inside `serve/agent.rs`: `Made::on_ready` takes the host's `Wake`, the one that
@@ -65,8 +66,8 @@ the handler's does, under the same guard. It calls no wake, since the step follo
 |---|---|
 | the record store's time does not read | no pass of the adapter; the loop goes on, and a fault that the store latched ends it behind the step |
 | `sweep` | no arrival; the loop goes on, and the next pass tries again |
-| an append | the result stays unsent and is handed over at the next pass. The row of `triage` shows the kind |
-| an append of unknown outcome | the result stays unsent. Such an answer closes the producer's handle, so the loop ends behind the step by the landed rule, and the next start hands the result over. Where the append had landed, the intake drops the repeat |
+| an append | the result stays unsent and is handed over at the next pass. The row of `triage` shows the kind until a later append of that source lands. Where the error closed the producer's handle, the loop ends behind the step by the landed rule, and the next start hands the result over |
+| an append of unknown outcome | such an answer closes the producer's handle, so the same follows. Where the append had landed, the intake drops the repeat |
 | `sent` behind a landed append | the loop ends as it does on a fault of a store: status 1, `unhealthy` with `stores`, and one line that names the directory. The step of that pass is not made. The next start appends the result once more, and the intake drops the repeat |
 | the process, between the append and `sent` | the same repeat at the next start |
 
@@ -81,28 +82,34 @@ the first program that writes under it.
 
 ## Limits
 
-- **An empty record stops every replay (L21, wider).** The adapter syncs nothing. A host lost just behind a `provision`
-  can leave an instance's `record` empty. `held` then fails for every owner and each pass of the adapter fails, so no
-  result is handed over. A tool call answers `Unavailable` ahead of its wait's commit: no wait is stored, the run ends
-  with no step, and the restart bound grants the task again. Each such grant runs a session and pays its calls, up to
-  eight, and then the `restarts` alert names the task. The service reads `healthy` meanwhile. It ends when a hand writes
-  the file `ended` beside that record. The chaos stage of the deployment's ticket reads it, with a host
-  lost just behind a `provision`.
+- **An empty record stops every replay (L21, wider).** The adapter syncs nothing. A host lost just behind a
+  `provision` can leave an instance's `record` empty. `held` then fails for every owner and each pass of the adapter
+  fails, so no result is handed over. A tool call answers `Unavailable` ahead of its wait's commit: no wait is stored,
+  the run ends with no step, and the restart bound grants the task again. Each such grant runs a session and pays its
+  calls. Behind eight of them the `restarts` alert names the task, and it is granted again behind each rest, which
+  grows from 300 s to 9,600 s, inside the scope's cap. The service reads `healthy` meanwhile. It ends when a hand
+  writes the file `ended` beside that record. The chaos stage of the deployment's ticket reads it, with a host lost
+  just behind a `provision`.
 - **The pass grows with every replay ever made (L21).** No name of an instance or a job is removed, and each pass of
   the loop lists all of them. On one aarch64 host with a warm cache a pass over 100 ended instances with their sent
   jobs took 0.93 ms, over 1,000 10.9 ms and over 5,000 55.4 ms, the median of 21 each. A cold cache was not read. A
   triage task makes at most one replay. The stress stage of the deployment's ticket reads the growth, and a pass that
   takes a named share of the loop's time brings a removal or an index back.
-- **A failed pass leaves no line.** The error of `sweep` is dropped. A wait that was stored ahead of the failure
-  times out, and a call made behind it shows as the limit above says.
+- **A failed pass leaves no line.** The error of `sweep` is dropped. A stored wait times out. A call whose own read of
+  the directory fails stores none, as the limit above says.
 - **A result can arrive ahead of its own run's park.** `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md`
-  states what follows: "**A refused park ends the run with no step.** A worker's take-in can settle the wait between the
-  tool call and the park, and the kernel refuses a park with no open wait." and "The cost is one grant with no step, at
-  most once a task: up to one lease term, or the restart bound's rest where that grant reaches the bound." This change
-  makes the state reachable on a service, since the pass behind a tool call appends its result. It needs 1,000 ms of
-  store time between the worker's last take-in and the park. The peer leaves its line with the word `host`, the wait
-  settles once, and a later run reads it. The landed case `a_completion_taken_in_ahead_of_the_park_is_used_once` holds
-  the sequence. No line of the course changes here: that case stands under a judged prefix and pins the refused park.
+  states what follows, and the paragraph stands: "**A refused park ends the run with no step.** A worker's take-in can
+  settle the wait between the tool call and the park, and the kernel refuses a park with no open wait. The course asks
+  nothing further. Behind the lease's expiry a fresh launch reads the result. A second wake context in the same run
+  would be judged on inputs that were read ahead of the run and hold no result. The cost is one grant with no step, at
+  most once a task: up to one lease term, or the restart bound's rest where that grant reaches the bound." What this
+  change adds is its reach. No code closed a job before, so on a service the state could not arise. Now the pass
+  behind a tool call appends its result, and 1,000 ms of store time between the worker's last take-in and the park
+  bring it about. The wait settles once, and the peer leaves its line with the word `host`. Two landed cases hold the
+  course, `a_completion_taken_in_ahead_of_the_park_is_used_once` and `a_replay_is_one_tool_call_and_then_one_park`,
+  and keep every byte. A cure would need a read of the wait, a request by which a run reads a completion, and a second
+  session in one run or a judgment with none behind the replay. A measured count of such grants on a deployment brings
+  it back, or the first job that starts for a tool call.
 - **An instance whose end cannot be marked fails the pass.** Where the directory cannot be written, as an instance at
   mode 0500 for a user with no privilege, `sweep` answers `Unavailable` at each pass. That chaos stage reads it too.
 - **`Compute::release` has no caller** in the kernel or the service. The first one brings the adapter's form back to the
