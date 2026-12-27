@@ -34,7 +34,9 @@ a service none of them reaches a launch.
 - So is a value that holds the name of #509's test variable. The launch refuses that name in a pair and the peer's
   parser refuses it in a wrapper word, each at every session, so a service with such a value would start none.
 - So is a value of `TOD_UNIT_WRAP` whose first word no unit takes, whatever the root and the program are: a path with a
-  byte or a part that the unit's spelling does not admit, or one at or below a fixed cover of the unit.
+  byte or a part that the unit's spelling does not admit, or one at or below a fixed cover of the unit. The start hands
+  that word to the unit's rule as the shown path too, so it also refuses `/var`, `/dev` and `/dev/null`, each above a
+  fixed cover or above the stand-in `data` and `agent` of `hosted`, a path at or below those two, and a home itself.
 
 ## The paths the start resolves, and the roots it does not refuse
 

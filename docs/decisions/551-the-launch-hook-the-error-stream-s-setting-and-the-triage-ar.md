@@ -154,6 +154,8 @@ The landed files keep their bytes.
 - `550-the-agent-s-names-the-construction-site-and-its-working-figu.md`: "The first three values are judged and dropped
   here." The launch uses them. And: "The site hands an empty goal until the launch's ticket hands the goal file in, and
   no call is made under that version." The site hands the goal file's bytes in.
+- The same file, the row of `TOD_UNIT_WRAP` in its table: "| `TOD_UNIT_WRAP` | as `TOD_AGENT` | yes |". The wrapper's
+  first word is also one that a session's unit takes, judged by the unit's own rule at the start.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "The construction site hands the runner a
   launch that `tod-runner-child` refuses ahead of any process. So a configured service starts no session and makes no
   provider call." It starts one `tod peer` for each grant of a task of `triage`.
