@@ -1,8 +1,26 @@
 # The unit's network namespace authenticates the caller of the link's listener
 Area: Sessions
 
-**The ruling.** Not recorded yet. The decision panel rules on the unit as built. Until its ruling stands here with its
-date, the pull request stays a draft, no line of it lands and no session of a real program starts.
+**The ruling.** The decision panel ruled on 27 December 2026, at its second asking, on the unit as built at
+`03ff1e1e3c7a`: the form is admitted, two of three seats. In a live launch the network namespace of the session's unit
+is the caller's authentication of the link's listener, with the four open points and the limits that this file states.
+
+- *The vote that held.* One seat held, at both askings. It asked that a live start wait until the listener verifies a
+  client certificate of the session's own by mutual TLS, with the key in a signer on the host. That change is not
+  built. A signer on the host cannot tell the launched program from another process of the service user in the unit,
+  so the change names no caller that the namespace admits and the certificate refuses. A credential that the link
+  makes is a secret of Tod's own under the policy's sentence quoted below.
+- *What brings the hold back.* A reading on a host in which a caller outside the unit reaches the listener, or a
+  mechanism of the platform that gives one process of a unit a credential that no other process of the unit's user can
+  read.
+- *What binds from here.* A commit of this pull request after `bf73eeae` that changes a production line returns to the
+  decision panel. No session of a real program runs on a deployment before that deployment's host-run lines of #533
+  are read, the anonymous client's line DH-3 among them.
+- *Between the panel's reading and this record.* The branch took the default branch in `99cfffbf`, and one production
+  statement followed it in `f87ca18a`: a refused start of a session's unit passes `Cause::Unit` to the landed `close`,
+  which changes no part of the form the panel read. A reader that built no line of that merge read its joined lines at
+  `bf73eeae` and planted nine wrong builds, each of which turned a case red; it found that no turn runs ahead of the
+  compare of the names and that the port word and the limit word both reach the link's one bind.
 
 **The question.** #509 left it open as OQ-C5: "whether the namespace is the caller's authentication in the policy's
 sense is a decision of its own, recorded before any code path starts a session outside a test". The project's security
@@ -66,3 +84,8 @@ variable.
 **What was weighed.** A token in the program's words or pairs would stand on a command line or in a file, which the
 policy keeps secrets out of, and it would admit no fewer processes. A listener on a socket file needs a program that
 takes one, and the placed program takes an address. A check of the peer's credentials on a TCP socket does not exist.
+
+The policy says:
+"Tod's code mints no secret of its own and implements no authentication protocol of its own: it uses the platform's mechanisms and open-source libraries that implement them."
+A credential handed to the program refuses no caller that the namespace admits, since each process that can send a
+request as the program can also read a value that the program holds.
