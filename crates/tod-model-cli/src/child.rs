@@ -46,7 +46,7 @@ const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
 
-pub(crate) fn fits_region(text: &str) -> bool {
+pub fn fits_region(text: &str) -> bool {
     let label = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     (1..=63).contains(&text.len())
         && text.bytes().all(label)
@@ -56,7 +56,7 @@ pub(crate) fn fits_region(text: &str) -> bool {
         && !text.contains("-fips")
 }
 
-pub(crate) fn fits_model(text: &str) -> bool {
+pub fn fits_model(text: &str) -> bool {
     !text.is_empty() && !text.starts_with('-') && !text.contains('\0') && !text.contains("://")
 }
 

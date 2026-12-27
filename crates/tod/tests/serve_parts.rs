@@ -654,7 +654,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 8] = [
+    const READS: [(&str, &str); 17] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -666,6 +666,15 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT_ENV\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_UNIT_WRAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_SPEND_CAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL_REGIONS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_REGION_UNITS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -801,7 +810,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -3222,6 +3231,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             append_failure_kind: None,
             append_failure_age_ms: None,
             unread: Some(0),
+            pending_after_ms: Some(60_000),
+            old_work: at_ms.map(|_| false),
             refused_direct: 0,
             refused_verified: 0,
             passes: 0,
@@ -3287,6 +3298,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             append_failure_kind: None,
             append_failure_age_ms: None,
             unread: Some(0),
+            pending_after_ms: Some(60_000),
+            old_work: None,
             refused_direct: 0,
             refused_verified: 0,
             passes: 0,

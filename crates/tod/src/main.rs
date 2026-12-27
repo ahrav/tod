@@ -107,7 +107,18 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_TLS_CERT"),
                 std::env::var_os("TOD_FRONT_CERT"),
             ];
-            return ExitCode::from(tod::serve::start(words, &root, values));
+            let agent = [
+                std::env::var_os("TOD_AGENT"),
+                std::env::var_os("TOD_AGENT_ENV"),
+                std::env::var_os("TOD_UNIT_WRAP"),
+                std::env::var_os("TOD_MODEL"),
+                std::env::var_os("TOD_SPEND_CAP"),
+                std::env::var_os("TOD_MODEL_REGIONS"),
+                std::env::var_os("TOD_REGION_UNITS"),
+                std::env::var_os("TOD_PRICE_IN"),
+                std::env::var_os("TOD_PRICE_OUT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values, agent));
         }
         Ok(Line::Version) => {
             let line = format!(
