@@ -4,6 +4,8 @@ mod draws;
 mod hosting;
 #[path = "p7/jobs.rs"]
 mod jobs;
+#[path = "p7/pairs.rs"]
+mod pairs;
 #[path = "p7/peer.rs"]
 mod peer;
 #[path = "../../tod-kernel/tests/support/seed.rs"]
@@ -11,6 +13,8 @@ mod peer;
 mod seed;
 #[path = "p7/sweep.rs"]
 mod sweep;
+#[path = "p7/version.rs"]
+mod version;
 #[path = "p7/world.rs"]
 mod world;
 
@@ -749,6 +753,100 @@ mod acceptance {
             fn dispatched(row: Operation) -> bool {
                 row.state == OperationState::Dispatched
             }
+        }
+
+        mod paired {
+            use tod_sim::eval::case::{Case, Verdict};
+            use tod_sim::eval::interval::suite;
+            use tod_sim::eval::replay::{Outcome, replay};
+            use tod_sim::eval::report::passes;
+            use tod_sim::eval::version::{Condition, Scripted, Version};
+
+            use crate::pairs::{Kind, pairs};
+            use crate::seed::{Stream, tod_seed};
+            use crate::version::Agent;
+
+            const SCOPE: &str = "act-abstain scope: twelve pairs built from the rule under test, a scripted session and the model stand-in; no grade of triage on a live model";
+
+            fn word(case: &Case, version: &dyn Version) -> Option<Verdict> {
+                match replay(case, version, &Condition::Reset) {
+                    Outcome::Attempted(word) => word,
+                    other => panic!("{}: {other:?}", case.id().as_str()),
+                }
+            }
+
+            fn line(version: &dyn Version, passed: &[[bool; 2]]) -> String {
+                let arm = version.design().rule.expect("a rule");
+                let both: Vec<_> = passed.iter().map(|[act, hold]| [*act && *hold]).collect();
+                let interval = suite(&both, 0).expect("an interval of the pairs");
+                let bound = |parts: u32| format!("{}.{:06}", parts / 1_000_000, parts % 1_000_000);
+                let (lower, upper) = (bound(interval.lower()), bound(interval.upper()));
+                let pairs = passed.len();
+                let act = passed.iter().filter(|[act, _]| *act).count();
+                let abstain = passed.iter().filter(|[_, hold]| *hold).count();
+                let both = both.iter().filter(|[both]| *both).count();
+                format!(
+                    "act-abstain arm={arm} pairs={pairs} act={act}/{pairs} abstain={abstain}/{pairs} both={both}/{pairs} interval={lower}..{upper} seed=0"
+                )
+            }
+
+            #[test]
+            fn act_and_abstain_are_reported_beside_the_scripted_baseline() {
+                let seed = tod_seed();
+                let name = "act_and_abstain_are_reported_beside_the_scripted_baseline";
+                let world = Stream::new(seed, name).draw();
+                let pairs = pairs();
+                let report = |version: &dyn Version, words: fn(&Kind) -> [Verdict; 2]| {
+                    let passed = pairs.iter().map(|pair| {
+                        let stated = pair.cases.each_ref().map(|case| word(case, version));
+                        let id = pair.cases[0].id().as_str();
+                        assert_eq!(stated, words(pair.kind).map(Some), "TOD_SEED={seed}: {id}");
+                        let [act, hold] = &pair.cases;
+                        [
+                            passes(act.label(), stated[0]),
+                            passes(hold.label(), stated[1]),
+                        ]
+                    });
+                    line(version, &passed.collect::<Vec<_>>())
+                };
+                let lines = [
+                    report(&Agent { world }, |kind| kind.agent),
+                    report(&Scripted::MatchKnown, |kind| kind.baseline),
+                ];
+                for line in lines.iter().map(String::as_str).chain([SCOPE]) {
+                    let text = format!("\n{line}\n");
+                    eprint!("{text}");
+                }
+                assert_eq!(
+                    lines,
+                    [
+                        "act-abstain arm=triage-scripted pairs=12 act=12/12 abstain=12/12 both=12/12 interval=0.757499..1.000000 seed=0",
+                        "act-abstain arm=match-known pairs=12 act=12/12 abstain=6/12 both=6/12 interval=0.250000..0.750000 seed=0",
+                    ]
+                );
+            }
+        }
+    }
+}
+
+mod versioned {
+    use tod_sim::eval::case::{Label, Verdict};
+    use tod_sim::eval::replay::{Outcome, replay};
+    use tod_sim::eval::version::Condition;
+
+    use crate::pairs::case;
+    use crate::version::Agent;
+
+    #[test]
+    fn a_bundle_whose_build_admits_no_replay_gets_its_word() {
+        let bundle = r#"{"v":1,"feed":"dst","id":"night-46","body":{"build":"an atlas","seed":7,"invariant":"login_times_out","artifacts":["runs/46/trace"]}}"#;
+        for (inputs, word) in [
+            (&[bundle][..], Verdict::New),
+            (&[bundle; 2], Verdict::Repeat),
+        ] {
+            let case = case("outside-the-grammar", Label::Distinct, inputs);
+            let stated = replay(&case, &Agent { world: 0 }, &Condition::Reset);
+            assert_eq!(stated, Outcome::Attempted(Some(word)));
         }
     }
 }
