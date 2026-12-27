@@ -21,7 +21,7 @@ use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
 const PLACED: &str = "the registration names another compartment, grant or publish set";
-const OTHER_CAP: &str = "TOD_SPEND_CAP and the cap of the stored triage scope, 9000000000, differ";
+const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
 
 fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")

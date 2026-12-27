@@ -120,7 +120,7 @@ fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_conf
     let mut least = configured::names();
     least[6] = Some("3025".into());
     let least = judged(least).expect("a configured service");
-    assert_eq!(least.values.budget, 3_025, "one call of one token fits");
+    assert_eq!(least.values.budget, 3_025, "the least count in form");
 }
 
 fn wired(case: &Case, names: Names) -> Option<Wired> {

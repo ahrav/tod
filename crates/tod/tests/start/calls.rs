@@ -199,10 +199,10 @@ fn one_provider_call_ends_at_the_service_s_deadline() {
     let made = made(&case, client, &clock);
     let call = std::thread::spawn(move || forwarded(&made, 1));
     let reads = || clock.reads.load(Ordering::SeqCst);
-    until(|| begun.exists());
+    until(|| call.is_finished() || begun.exists());
     clock.at.store(START + 44_999, Ordering::SeqCst);
     let read = reads();
-    until(|| reads() > read + 3);
+    until(|| call.is_finished() || reads() > read + 3);
     assert!(!call.is_finished(), "the call stands ahead of its deadline");
     clock.at.store(START + 45_000, Ordering::SeqCst);
     let read = reads();

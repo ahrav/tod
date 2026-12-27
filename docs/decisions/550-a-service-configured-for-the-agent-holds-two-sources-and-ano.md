@@ -28,15 +28,17 @@ The id is the word that `--destination` takes, and no landed text gave the sink 
 **The root.** A first configured start registers both pairs in the staged store, ahead of the stop point `Registered` and
 of the rename. A configured start on a root that holds `intake` alone checks that registration, adds the `triage` pair in
 one commit with both rows expected absent, and checks again. It changes no stored row. The pair is added behind the
-reads of the keys, the bind and the runner's descriptor check, so a start that one of them refuses leaves the root as
-it stood. A later configured start writes no row of the registration.
+reads of the keys, the bind and the runner's descriptor check, so a start that one of them refuses leaves a standing
+root as it stood. A fresh root holds both pairs from its rename on, which stands ahead of those three. A later
+configured start writes no row of the registration.
 
 **The check.** `registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`. Any other
 set is refused in the landed words. For the `triage` scope the whole authority is compared, so a further read grant or a
-further publish id is refused. The start then compares the stored cap with the configured one. A cap that differs, and a
-start with no configuration on a root that holds the `triage` scope, end `unhealthy` with `stores` and the line
-`TOD_SPEND_CAP and the cap of the stored triage scope, <cap>, differ`, where `<cap>` is the stored one in billionths of
-a dollar.
+further publish id is refused. The start then compares the stored cap with the configured one, behind the bind and the
+descriptor check, so a refusal of one of those names its own reason first. A cap that differs, and a start with no
+configuration on a root that holds the `triage` scope, end `unhealthy` with `stores` and the line `TOD_SPEND_CAP is
+unset or differs from the stored triage cap, <cap>`, where `<cap>` is the stored one in billionths of a dollar, or
+`unread`.
 
 **The words over a stopped root.** `wire::judged` admits both registrations and compares no cap. `tod status` and the
 operator endpoint raise and print the stale and old-work alerts of `triage` alone where the store holds that source.

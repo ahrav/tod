@@ -296,8 +296,8 @@ fn extended(layout: &Layout, opened: &Opened, ids: Ids<'_>, stops: &Stops) -> Re
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());
     }
-    let cap = stored.map_or(0, tod_core::records::Cost::billionths);
-    let found = format!("TOD_SPEND_CAP and the cap of the stored triage scope, {cap}, differ");
+    let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
+    let found = format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}");
     let records = data.join(stores::RECORDS);
     Err(Refusal::new(Reason::Stores, records.display(), found))
 }

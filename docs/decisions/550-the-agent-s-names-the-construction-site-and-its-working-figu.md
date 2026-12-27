@@ -91,6 +91,8 @@ turn cap above that.
 - A cap under the quote of one call passes the start, and the kernel then denies each call. The root keeps that cap, so
   the cure is a fresh root.
 - `TOD_AGENT_ENV` is the one optional name, so a start that lost it prints no line.
+- A count of units just above the floor of `TOD_REGION_UNITS` passes the start and refuses each call whose body it does
+  not hold too.
 - `TOD_MODEL` may hold a space or a control character, as `fits_model` lets it. What the platform answers to such a name
   was not read.
 - No case of the repository steps the wall clock under the adapter's clock. The case on the deadline hands the site a
