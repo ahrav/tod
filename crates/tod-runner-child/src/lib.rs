@@ -1304,11 +1304,6 @@ mod tests {
         assert_eq!(repeated, (Ok(Submitted::Duplicate), 0));
     }
 
-    fn refused_call<T: std::fmt::Debug>(made: &Result<T, PortError>, detail: &str) -> bool {
-        matches!(made, Err(error) if error.kind() == PortErrorKind::Refused
-            && error.detail() == detail)
-    }
-
     #[test]
     fn the_window_holds_each_live_run_and_the_last_reaped_runs() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
@@ -1316,15 +1311,18 @@ mod tests {
         idle_run(&runner, first);
         stopped_behind(&runner, 1..N + 1);
         let burst = [N + 1, N + 2, N + 3].map(run_id);
-        for id in burst {
+        for id in [burst[1], burst[2], burst[0]] {
             idle_run(&runner, id);
         }
-        for id in burst {
+        for id in burst.into_iter().rev() {
             let stopped = call(&runner, "a stop", move |runner| runner.stop(id, task()));
             assert_eq!(stopped, Ok(()));
         }
         idle_run(&runner, last);
-        assert_eq!(super::lock(&runner.starts).ended.len(), ENDED_RUNS_KEPT);
+        let window = super::lock(&runner.starts).ended.clone();
+        assert_eq!(window.len(), ENDED_RUNS_KEPT);
+        let newest = window.range(ENDED_RUNS_KEPT - burst.len()..);
+        assert!(newest.eq(&burst), "a burst joins by id: {window:?}");
         assert_eq!(
             format!("{runner:?}"),
             format!("ChildRunner {{ runs: {}, .. }}", N + 2)
@@ -1350,6 +1348,8 @@ mod tests {
             })
         };
         let ended = Ok(RunPoll::Ended(RunEnd::Stopped));
+        let refused = |detail| PortError::new(PortErrorKind::Refused, detail);
+        let free = "no run of this task under this id";
         stopped_behind(&runner, 2..5);
         repeats(&runner, first);
         assert_eq!(stop(first), Ok(()));
@@ -1363,9 +1363,9 @@ mod tests {
             let foreign = call(&runner, "a submit for another task", move |runner| {
                 runner.submit(id, another)
             });
-            assert!(refused_call(&foreign, "no run of this task under this id"));
+            assert_eq!(foreign, Err(refused(free)));
             assert_eq!(poll(id), ended);
-            assert!(refused_call(&answer(id), "the run has ended"));
+            assert_eq!(answer(id), Err(refused("the run has ended")));
             assert_eq!(stop(id), Ok(()));
         }
 
@@ -1380,10 +1380,9 @@ mod tests {
         stopped_behind(&runner, N + 4..N + 6);
         assert_eq!(poll(second), ended, "no submit stands behind the Nth end");
         repeats(&runner, first);
-        let free = "no run of this task under this id";
-        assert!(refused_call(&poll(second), free));
-        assert!(refused_call(&answer(second), free));
-        assert!(refused_call(&stop(second), free));
+        assert_eq!(poll(second), Err(refused(free)));
+        assert_eq!(answer(second), Err(refused(free)));
+        assert_eq!(stop(second), Err(refused(free)));
     }
 
     #[test]
@@ -1394,12 +1393,12 @@ mod tests {
         let seams = ClockAndRefusal(own.pid());
         child::refuse_kill(own.pid(), true);
         let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
-        assert!(unavailable(&stopped, REFUSED_END), "{stopped:?}");
+        let refused_end = PortError::new(PortErrorKind::Unavailable, REFUSED_END);
+        assert_eq!(stopped, Err(refused_end.clone()));
         stopped_behind(&runner, 1..N + 4);
         repeats(&runner, id);
         let poll = || call(&runner, "a poll", move |runner| runner.poll(id, task()));
-        let polled = poll();
-        assert!(unavailable(&polled, REFUSED_END), "{polled:?}");
+        assert_eq!(poll(), Err(refused_end));
         assert!(standing(own), "the child stands with its run");
 
         child::refuse_kill(own.pid(), false);

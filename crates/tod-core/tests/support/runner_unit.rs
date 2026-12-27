@@ -1594,6 +1594,11 @@ fn answers_as_free(runner: &InMemoryRunner, run: CorrelationId) {
 }
 
 #[test]
+fn the_window_keeps_the_figure_of_its_decision() {
+    assert_eq!(ENDED_RUNS_KEPT, 64, "a changed figure is a decision file");
+}
+
+#[test]
 fn the_window_holds_each_live_run_and_the_last_ended_runs() {
     for (runner, dropped, window) in [
         (InMemoryRunner::dropping_ended_logs(), 3, ENDED_RUNS_KEPT),
@@ -1729,4 +1734,29 @@ fn a_run_stopped_inside_its_move_joins_the_window_at_the_moves_return() {
     answers_as_ended(&runner, run, RunEnd::Stopped);
     stopped_behind(&runner, 2 * N..2 * N + 1);
     answers_as_free(&runner, run);
+}
+
+#[test]
+fn a_run_stopped_inside_a_move_that_panics_keeps_its_entry_beside_a_full_window() {
+    let runner = Arc::new(InMemoryRunner::dropping_ended_logs());
+    let run = id(0, 1);
+    let weak = Arc::downgrade(&runner);
+    runner.on_submit(Box::new(move |_| {
+        Box::new(StopsThenPanics {
+            runner: Weak::clone(&weak),
+            run,
+        })
+    }));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        runner.answer(run, task(), 1, RunReply::Stepped)
+    }))
+    .expect_err("the peer's panic leaves the answer");
+    let message = panic.downcast_ref::<&str>();
+    assert_eq!(message, Some(&"the peer panics after its stop"));
+    stopped_behind(&runner, 0..N + 1);
+    answers_as_ended(&runner, run, RunEnd::Stopped);
+    assert_eq!(runner.runs().len(), ENDED_RUNS_KEPT + 1);
 }

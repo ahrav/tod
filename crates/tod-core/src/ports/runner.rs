@@ -192,12 +192,16 @@ struct State {
     armed: Armed,
     order: Vec<CorrelationId>,
     runs: BTreeMap<CorrelationId, Run>,
+    /// When set, a run's end empties its log and `keep_ended` records the run in `ended`.
     drops_ended_logs: bool,
     /// The ended runs that `keep_ended` recorded, oldest first.
     ended: VecDeque<CorrelationId>,
 }
 
 impl State {
+    /// `stop` calls `keep_ended` for a run it ends between moves; `settle` calls it for a run that ended during its move.
+    /// When `drops_ended_logs` is true, `keep_ended` appends each ended run to `ended` once, after `stop` or `settle`
+    /// finishes reading the run's entry.
     fn keep_ended(&mut self, run: CorrelationId) {
         if !self.drops_ended_logs {
             return;
@@ -284,8 +288,8 @@ fn run_of(
 }
 
 impl InMemoryRunner {
-    /// The runner drops each run's log when the run ends and retains at most the `ENDED_RUNS_KEPT` most recently ended
-    /// runs.
+    /// The runner drops each run's log when the run ends. It retains every live run and the last `ENDED_RUNS_KEPT` runs
+    /// it recorded as ended.
     #[must_use]
     pub fn dropping_ended_logs() -> Self {
         let runner = Self::default();
@@ -347,9 +351,9 @@ impl InMemoryRunner {
             let run = state
                 .runs
                 .get_mut(&correlation)
-                .expect("an accepted run keeps its record");
-            let ended_peer = if matches!(run.phase, Phase::Moving) {
-                match step {
+                .expect("a run keeps its record while its move runs");
+            let ended_peer = match run.phase {
+                Phase::Moving => match step {
                     PeerMove::Ask(request) => {
                         run.asked += 1;
                         run.phase = Phase::Asked {
@@ -368,12 +372,11 @@ impl InMemoryRunner {
                         run.end(RunEnd::Exited, drops_log);
                         Some(peer)
                     }
-                }
-            } else {
+                },
                 // `stop` ended the run while the move ran.
-                Some(peer)
+                Phase::Live | Phase::Asked { .. } | Phase::Ended(_) => Some(peer),
             };
-            if ended_peer.is_some() {
+            if matches!(run.phase, Phase::Ended(_)) {
                 state.keep_ended(correlation);
             }
             ended_peer
@@ -505,13 +508,20 @@ impl Runner for InMemoryRunner {
             if !drops_log {
                 record.log.push(RunEvent::Stopped);
             }
-            let between_moves = matches!(record.phase, Phase::Live | Phase::Asked { .. });
-            if !matches!(record.phase, Phase::Ended(_)) {
-                record.end(RunEnd::Stopped, drops_log);
-            }
+            let joins = match record.phase {
+                Phase::Live | Phase::Asked { .. } => {
+                    record.end(RunEnd::Stopped, drops_log);
+                    true
+                }
+                // When `stop` ends a run during a peer move, `settle` reads the run's entry before calling `keep_ended`.
+                Phase::Moving => {
+                    record.end(RunEnd::Stopped, drops_log);
+                    false
+                }
+                Phase::Ended(_) => false,
+            };
             let peer = record.peer.take();
-            // When `stop` ends a run during a peer move, `settle` reads the run's entry before calling `keep_ended`.
-            if between_moves {
+            if joins {
                 state.keep_ended(run);
             }
             peer

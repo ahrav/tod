@@ -11,7 +11,7 @@ window answers as before: `submit` answers `Duplicate` to the run's task and `Re
 cause, `answer` `Refused` with "the run has ended", and `stop` `Ok`. An id past the window is free, as an id under
 which no run was accepted: `poll`, `answer` and `stop` answer `Refused`, and a `submit` answers `New` and starts one
 peer. A run stays through N - 1 later ends and leaves at the Nth; in the child-process runner an end counts at its
-join.
+join. An ended run that has yet to join stands beside the window; the two join rules below say when a run joins.
 
 ## The figure
 
@@ -29,8 +29,8 @@ A changed figure is a decision file.
 
 ## The two join rules
 
-**In memory, on the service's runner alone.** The window stands on a runner made by
-`InMemoryRunner::dropping_ended_logs()`. A run joins at its end: where its peer's move is `Exit`, and where `stop`
+**In memory, on a runner made by `InMemoryRunner::dropping_ended_logs()`.** The service and the simulation's worker
+role make their runner by it. A run joins at its end: where its peer's move is `Exit`, and where `stop`
 ends a run between two moves. Where `stop` ends a run while its peer's move runs, the run joins when that move
 returns, since the returning move reads the run's entry, and a `submit` of a freed id could have started a second
 run under it. The oldest run past N leaves the map and the order list. A runner made by `default()` keeps every
@@ -46,7 +46,10 @@ counts at its join and not at its instant. `poll`, `answer` and `stop` keep thei
 is the one call that recurs: the reaper thread can reap a run behind the last call that names it.
 
 The locks are taken in one order: the launch's, the map's, a run's state. No path takes the map's lock or the
-launch's lock while it holds a run's state.
+launch's lock while it holds a run's state. No path holds a run's state across a wait on the child or on a pipe, and
+a wait on the run's condition variable releases it. The join visits each entry of the map and reads the state of each
+run that is not yet in the window, so a `poll`, `answer` or `stop` can wait at its lookup for the join, and never for
+a child or a pipe.
 
 ## The sentences that narrow
 
@@ -73,7 +76,7 @@ The sentences of earlier entries, each narrowed for the runner alone:
 
 - `76-a-submit-port-s-acceptance-history-is-one-adapter-value-s.md`: "The repeat rule of `Submitted` holds within the
   acceptance history of one adapter value, for each of the three submit ports: the runner, model access and the
-  sandbox." The runner's history is its live runs and its window.
+  sandbox." The runner's history is its live runs, its window and each ended run that has yet to join.
 - `76-the-runner-polls-answers-and-stops-a-run-with-a-scripted-pee.md`: "The trait's doc states each call's rule by
   the state of the run's id: requests are numbered from 1 in the peer's order, a request stays outstanding and equal at every poll until an answer under its number is accepted, a
   repeated answer delivers nothing, `stop` ends the run as `Stopped` and drops an unanswered request, and an end
@@ -86,8 +89,9 @@ The sentences of earlier entries, each narrowed for the runner alone:
   memory now drops the oldest reaped run past N.
 - The same entry: "The map of accepted runs has a lock of its own, taken for a lookup or an insert alone, so `poll`,
   `answer` and `stop` of an accepted run proceed while another submission starts its child." `submit` also takes that
-  lock for the join, which reads each run's state and removes the oldest entries. No child starts under it, so the
-  three calls still proceed.
+  lock for the join, which reads the state of each run outside the window and removes the oldest entries. No child
+  starts under it, and no run's state is held across a wait on a child or a pipe, so the three calls still proceed
+  while a child starts.
 - `184-a-run-belongs-to-the-task-of-its-accepted-submit.md`: "The rule holds for a live run and for an ended one,
   within one adapter value, as the repeat rule does." For an ended run it holds inside the window.
 - `184-the-worker-names-its-lease-s-task-on-every-runner-call.md`: "The ground: the runner keeps each run under its id

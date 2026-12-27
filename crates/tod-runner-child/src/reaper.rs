@@ -644,11 +644,8 @@ mod tests {
         repeats(&runner, id);
         let polled = Arc::clone(&run);
         let polled = roles::guarded("a poll", move || polled.poll());
-        assert!(
-            matches!(&polled, Err(error) if error.kind() == PortErrorKind::Unavailable
-                && error.detail() == OVERRUN),
-            "a poll reads the unfinished end: {polled:?}"
-        );
+        let overrun = PortError::new(PortErrorKind::Unavailable, OVERRUN);
+        assert_eq!(polled, Err(overrun), "a poll reads the unfinished end");
         assert!(!own.gone() && !roles::exited(own.pid()), "the child stands");
 
         drop(refused);

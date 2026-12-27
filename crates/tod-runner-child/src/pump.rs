@@ -142,6 +142,7 @@ impl Run {
         self.grace
     }
 
+    /// `finish` releases the state lock before `child::end`, and `write` releases it before the pipe write.
     pub(crate) fn reaped(&self) -> bool {
         self.lock().reaped
     }
