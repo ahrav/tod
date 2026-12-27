@@ -1,10 +1,9 @@
 use tod_core::port_error::PortError;
-use tod_core::ports::compute::Compute;
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{CorrelationId, DeliveryKey, EventKind, Timestamp};
 
 use crate::UnitDirectory;
-use crate::store::{RESULT, SENT, has, line, mark, refused, unavailable};
+use crate::store::{ENDED, RESULT, SENT, has, line, mark, refused, unavailable};
 
 const NOT_STARTED: &[u8] = b"not started: no command";
 const TOOL_RESULT: &str = "tool-result";
@@ -12,9 +11,9 @@ const TOOL_RESULT: &str = "tool-result";
 impl UnitDirectory {
     /// Each successful `sweep` returns an arrival for each job that [`sent`](Self::sent) has yet to mark.
     pub fn sweep(&self, now: Timestamp) -> Result<Vec<Arrival>, PortError> {
-        for (_, live) in self.live()? {
-            if live.until <= now {
-                self.release(live.instance)?;
+        for (number, _, until) in self.live()? {
+            if until <= now {
+                mark(&self.instance(number), ENDED)?;
             }
         }
         let mut arrivals = Vec::new();

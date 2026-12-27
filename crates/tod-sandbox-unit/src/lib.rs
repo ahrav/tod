@@ -40,8 +40,12 @@ impl Compute for UnitDirectory {
 
     fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
         let mut live = self.live()?;
-        live.retain(|&(holder, _)| holder == owner);
-        Ok(live.into_iter().map(|(_, held)| held).collect())
+        live.retain(|&(_, holder, _)| holder == owner);
+        let held = live.into_iter().map(|(number, _, until)| LiveInstance {
+            instance: Instance::new(number),
+            until,
+        });
+        Ok(held.collect())
     }
 
     fn release(&self, instance: Instance) -> Result<(), PortError> {
