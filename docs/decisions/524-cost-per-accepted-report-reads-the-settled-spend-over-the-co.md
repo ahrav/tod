@@ -127,5 +127,6 @@ service still owes the bound on the removal) and
 `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` ("its own callers are cases": this bench reaches the
 triage launch through `crates/tod/tests/p7/peer.rs`).
 
-**The ruling.** The decision panel rules on the changed meaning and on the six changed lines of `crates/tod/tests/eval.rs` as
-built. This entry names the ruling with its date before the merge.
+**The ruling.** On 27 December 2026 the decision panel admitted, by 2 of 2 seats, the changed meaning of the measure
+`cost_per_accepted_report`, the six changed lines of `crates/tod/tests/eval.rs` and the two gaps of the campaign's measures
+file as built.
