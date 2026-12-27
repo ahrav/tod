@@ -134,10 +134,8 @@ fn act(read: &str) -> &'static str {
     match read {
         "index" => {
             ": a page that the index counts as copied does not stand in the main file as its frame in the log \
-             holds it; if no hand put these files back and no earlier refusal said that this store's log does \
-             not stand on the volume, the volume lost writes of the main file, and the log still holds each \
-             frame that was compared: take this store's -shm file away and start again; else lay the whole \
-             directory of one copy"
+             holds it; the volume lost writes of the main file, or the files were put back from copies of two \
+             ages; lay the whole directory of one copy"
         }
         "tail" => {
             ": the main file does not hold the pages that the last whole pass of this log wrote, and events \
@@ -286,7 +284,7 @@ pub fn drop_logs(
     sole: fn(&Path) -> io::Result<Option<File>>,
     advise: fn(&File) -> io::Result<bool>,
     leased: fn(&File) -> io::Result<bool>,
-    read: fn(&File, &File, &Path) -> Option<&'static str>,
+    read: fn(&File, &File, &Path) -> Option<Option<&'static str>>,
 ) -> Result<(), Error> {
     let mut held = Vec::new();
     for main in mains {
@@ -309,27 +307,33 @@ pub fn drop_logs(
     for (main, _, log_lease) in &held {
         digests.push(digest(log_lease).map_err(|error| log_error(main, error))?);
     }
+    let mut judged = Vec::new();
     for (main, main_lease, log_lease) in &held {
-        if let Some(word) = read(main_lease, log_lease, main) {
+        let found = read(main_lease, log_lease, main);
+        if let Some(Some(word)) = found {
             return Err(Error::Told((*main).clone(), word));
         }
+        judged.push(found.is_some());
     }
     let read_back = |main: &PathBuf, main_lease, log_lease| {
         let both = leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false);
         both.then_some(()).ok_or_else(|| Error::Held(main.clone()))
     };
-    for ((main, main_lease, log_lease), first) in held.iter().zip(digests) {
+    let firsts = digests.into_iter().zip(judged);
+    for ((main, main_lease, log_lease), (first, judged)) in held.iter().zip(firsts) {
         for lease in [main_lease, log_lease] {
             advise(lease).map_err(|error| log_error(main, error))?;
         }
-        if read(main_lease, log_lease, main) != Some("index") {
+        if read(main_lease, log_lease, main) != Some(Some("index")) {
             continue;
         }
         if digest(log_lease).map_err(|error| log_error(main, error))? != first {
             return Err(Error::Moved((*main).clone()));
         }
-        read_back(main, main_lease, log_lease)?;
-        cut_index(main).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
+        if judged {
+            read_back(main, main_lease, log_lease)?;
+            cut_index(main).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
+        }
     }
     for (main, main_lease, log_lease) in &held {
         read_back(main, main_lease, log_lease)?;
@@ -1707,7 +1711,7 @@ mod tests {
                 false => Ok(true),
             }
         };
-        let read: fn(&File, &File, &Path) -> Option<&'static str> = |main, log, path| {
+        let read: fn(&File, &File, &Path) -> Option<Option<&'static str>> = |main, log, path| {
             let mut plan = PLAN.get();
             let of_short = SHORT.with_borrow(|short| path == short);
             let parts = match of_short {
@@ -1720,10 +1724,10 @@ mod tests {
                 let [word, next] = plan.words;
                 plan.words = [next, None];
                 PLAN.set(plan);
-                return word;
+                return Some(word);
             }
             called("read the next".to_owned());
-            None
+            Some(None)
         };
         let taken = || std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
         let step = |mains: &[PathBuf], plan: Plan| {
@@ -1990,7 +1994,7 @@ mod tests {
             |_| Ok(true),
             |_, _, _| {
                 READS.set(READS.get() + 1);
-                (READS.get() == 2).then_some("index")
+                Some((READS.get() == 2).then_some("index"))
             },
         );
         assert_eq!(READS.get(), 2, "one read ahead of the advices, one behind");
@@ -2002,6 +2006,88 @@ mod tests {
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
         case.remove(&[log, index, main], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    thread_local! {
+        static STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn stepped(call: &str, file: &File) {
+        STEPS.with_borrow_mut(|steps| steps.push(format!("{call} {}", part(file))));
+    }
+
+    #[test]
+    fn a_first_read_that_could_not_judge_a_pair_earns_no_read_back_and_no_cut() {
+        let case = scratch("unjudged-pair");
+        let [unjudged, judged] = ["a.db", "b.db"].map(|name| case.path().join(name));
+        let files = |main: &Path| ["", "-wal", "-shm"].map(|end| super::beside(main, end));
+        for main in [&unjudged, &judged] {
+            let [main, log, index] = files(main);
+            fs::write(main, "").expect("a main file");
+            fs::write(log, "x").expect("a log of one byte");
+            fs::write(index, [7; 200]).expect("an index");
+        }
+        SHORT.set(unjudged.clone());
+        NEXT.set(judged.clone());
+        let answer = super::drop_logs(
+            &[unjudged.clone(), judged.clone()],
+            |path| File::open(path).map(Some),
+            |file| {
+                stepped("advise", file);
+                Ok(true)
+            },
+            |file| {
+                stepped("leased", file);
+                Ok(true)
+            },
+            |main, _, _| {
+                let advice = format!("advise {}", part(main));
+                let behind = STEPS.with_borrow(|steps| steps.contains(&advice));
+                stepped("read", main);
+                match (behind, part(main)) {
+                    (true, _) => Some(Some("index")),
+                    (false, "main") => None,
+                    (false, _) => Some(None),
+                }
+            },
+        );
+        assert_eq!(answer, Ok(()));
+        let index = |main: &Path| fs::read(super::beside(main, "-shm")).expect("the index");
+        assert_eq!(index(&unjudged), [7; 200], "the store that no read judged");
+        assert_eq!(
+            index(&judged),
+            [7; 3],
+            "the store that a read judged silent"
+        );
+        let steps = [
+            &["read main", "read next main"][..],
+            &["advise main", "advise log", "read main"],
+            &["advise next main", "advise next log", "read next main"],
+            &["leased next main", "leased next log"],
+            &["leased main", "leased log"],
+            &["leased next main", "leased next log"],
+        ];
+        assert_eq!(STEPS.take(), steps.concat());
+
+        let moved = super::drop_logs(
+            std::slice::from_ref(&unjudged),
+            |path| File::open(path).map(Some),
+            |_| Ok(true),
+            |file| panic!("a read back of {file:?}"),
+            |_, _, path| {
+                let log = super::beside(path, "-wal");
+                let first = fs::read(&log).expect("the log") == b"x";
+                fs::write(&log, "y").expect("another byte in the log");
+                (!first).then_some(Some("index"))
+            },
+        );
+        assert_eq!(moved, Err(Error::Moved(unjudged.clone())));
+        assert_eq!(index(&unjudged), [7; 200], "a log that moved");
+        case.remove(
+            &[files(&unjudged), files(&judged)].concat(),
+            &[case.path().to_path_buf()],
+        )
+        .expect("the case's names are removed");
     }
 
     #[test]

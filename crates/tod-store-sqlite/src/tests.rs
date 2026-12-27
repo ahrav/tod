@@ -12739,7 +12739,7 @@ mod directory_sync {
                 let header = main.first_chunk().expect("the header");
                 let counts = rows::read(header, &pair, &valid, budget);
                 remove(&dir);
-                counts
+                counts.expect("each page loads")
             }
 
             #[test]
@@ -13683,11 +13683,76 @@ mod directory_sync {
                         fs::remove_file(path).expect("take the name away");
                     }
                     for turn in ["first", "second"] {
-                        let read = read_held(&held[0], &held[1], &main);
+                        let read = read_held(&held[0], &held[1], &main).expect("a judged pair");
                         assert_eq!(read, word, "row {at}: the {turn} read");
                     }
                     remove(&dir);
                 }
+            }
+
+            #[test]
+            fn a23_a_held_pair_that_the_read_could_not_judge_is_told_from_a_silent_one() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-unjudged", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let records = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let (_, wide) = lives_of(&wide_store(65_536), 3, Second::Passes, write_wide);
+                for (kind, files) in [("a record store", records), ("another store", wide)] {
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let (index, moved) = (dir.join(format!("{FILE_NAME}-shm")), dir.join("moved"));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let unread = [&main, &log].map(|path| {
+                        let file = File::options().write(true).open(path);
+                        file.expect("a descriptor that reads nothing")
+                    });
+                    let read = |stands: &File, logged: &File| read_held(stands, logged, &main);
+                    let silent = Some(None);
+                    assert_eq!(read(&held[0], &held[1]), silent, "{kind}: each file reads");
+                    assert_eq!(read(&unread[0], &held[1]), None, "{kind}: the main file");
+                    assert_eq!(read(&held[0], &unread[1]), None, "{kind}: the log");
+                    fs::rename(&index, &moved).expect("move the index");
+                    assert_eq!(read(&held[0], &held[1]), silent, "{kind}: no index");
+                    symlink(&moved, &index).expect("a link at the index's name");
+                    assert_eq!(read(&held[0], &held[1]), None, "{kind}: a linked index");
+                    fs::rename(&moved, &index).expect("move the index back over the link");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-unread-page", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let files = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let dir = image(&files.main, &files.log, &files.index);
+                let main = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(dir.join(FILE_NAME));
+                let pair = Pair {
+                    main: main.expect("the main file"),
+                    log: File::open(super::log(&dir)).expect("the log"),
+                    size: 4_096,
+                    pages: u64::try_from(files.main.len() / PAGE).expect("a count of pages"),
+                };
+                let valid = walk(&pair.log, 4_096, 1 << 20).expect("a walk").valid;
+                let header = files.main.first_chunk().expect("the header");
+                let read = || {
+                    let counts = rows::read(header, &pair, &valid, rows::BUDGET);
+                    let counts = counts.map(|counts| counts.is_some_and(|counts| counts.found > 0));
+                    counts.map_err(|error| error.kind())
+                };
+                assert_eq!(read(), Ok(true), "each page loads");
+                for length in [4_096, 0] {
+                    pair.main.set_len(length).expect("a shorter main file");
+                    let failed = Err(std::io::ErrorKind::UnexpectedEof);
+                    assert_eq!(read(), failed, "a main file of {length} bytes");
+                }
+                remove(&dir);
             }
         }
     }

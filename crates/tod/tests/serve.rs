@@ -9951,11 +9951,9 @@ mod the_status_judges_a_root_as_a_start_does {
     const FAILED: &str = "tod status: the stores did not open: ";
     const OWN: u64 = tod_core::records::FORM_LEVEL.get();
     const INDEX: &str = "the main file and its log are not of one life (index): a page that the index counts as \
-                         copied does not stand in the main file as its frame in the log holds it; if no hand put \
-                         these files back and no earlier refusal said that this store's log does not stand on the \
-                         volume, the volume lost writes of the main file, and the log still holds each frame that \
-                         was compared: take this store's -shm file away and start again; else lay the whole \
-                         directory of one copy";
+                         copied does not stand in the main file as its frame in the log holds it; the volume lost \
+                         writes of the main file, or the files were put back from copies of two ages; lay the \
+                         whole directory of one copy";
     const TAIL: &str = "the main file and its log are not of one life (tail): the main file does not hold the \
                         pages that the last whole pass of this log wrote, and events handled ahead of that pass \
                         may be absent from this volume; the volume lost writes, or the files were put back from \
@@ -11234,6 +11232,33 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         #[test]
+        fn s12_a_start_whose_first_read_could_not_judge_a_lost_pass_is_refused_by_index() {
+            let records = Records::new("lost-writes-pass-unjudged");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..20);
+            let before = records.image();
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            holds(&main, &before.0[0], &cached.0[1]);
+            let [index, aside] = ["-shm", "-aside"].map(|end| beside(&main, end));
+            fs::rename(&index, &aside).expect("the index leaves its name");
+            std::os::unix::fs::symlink(&aside, &index).expect("a link at the index's name");
+            let late = HostFns {
+                advise: |file| {
+                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                    if !path.to_string_lossy().ends_with("-wal") {
+                        fs::rename(beside(&path, "-aside"), beside(&path, "-shm"))?;
+                    }
+                    from_the_volume(file)
+                },
+                ..fns()
+            };
+            refuses(&case, late, &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
         fn s13_a_lost_pass_behind_a_log_that_started_anew_refuses_the_start() {
             for more in [1, 3] {
                 let records = Records::new(&format!("lost-writes-anew-{more}"));
@@ -11377,6 +11402,85 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
             assert!(ran.stdout.is_empty(), "{ran:?}");
             assert!(bytes_under(&data) == laid, "the word changed a file");
+            case.finish();
+        }
+
+        /// `shortened` returns the pre-commit log padded with zeros to its length after 12 more commits.
+        fn shortened(name: &str) -> (Case, PathBuf, Image, Vec<u8>) {
+            let records = Records::new(name);
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let mut log = fs::read(log_of(&records.main)).expect("the log");
+            records.commit(15..27);
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            let [_, logged, index] = &cached.0;
+            assert!(log[..32] == logged[..32], "one log");
+            let frames = log[32..].as_chunks::<{ 24 + 4_096 }>().0.iter();
+            let kept = frames.take_while(|frame| frame[8..16] == log[16..24]);
+            let kept = u32::try_from(kept.count()).expect("a count of frames");
+            let admitted = u32::from_ne_bytes(index[16..20].try_into().expect("four bytes"));
+            assert!(0 < kept && kept < admitted, "{kept} frames of {admitted}");
+            log.resize(logged.len(), 0);
+            (case, main, cached, log)
+        }
+
+        #[test]
+        fn s17_a_start_whose_first_read_meets_a_shortened_log_is_sent_to_a_whole_copy() {
+            let (case, main, cached, log) = shortened("lost-writes-short-start");
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            let unadvised = HostFns {
+                advise: |file| panic!("an advice on {file:?}"),
+                ..fns()
+            };
+            refuses(&case, unadvised, &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s17_a_status_word_whose_pair_read_meets_a_shortened_log_is_sent_to_a_whole_copy() {
+            let (case, main, _, log) = shortened("lost-writes-short-status");
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            let data = case.layout().data().to_path_buf();
+            let compartment = data.join("blobs").join(format!("{}.db", "0".repeat(32)));
+            fs::write(&compartment, "").expect("a compartment's main file");
+            let laid = bytes_under(&data);
+            let link = log_of(&compartment);
+            std::os::unix::fs::symlink(&main, &link).expect("a link at its log's name");
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            let proven = HostFns::system().drop_logs(&mains);
+            assert_eq!(proven, Ok(()), "a step that proves nothing");
+            let ran = status(&case);
+            fs::remove_file(&link).expect("the link is removed");
+            let line = format!("{FAILED}stores: {}: {INDEX}\n", main.display());
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            assert!(bytes_under(&data) == laid, "the word changed a file");
+            case.finish();
+        }
+
+        #[test]
+        fn s17_a_start_behind_a_comparison_that_ended_over_a_shortened_log_is_sent_to_a_whole_copy()
+        {
+            let (case, main, cached, log) = shortened("lost-writes-short-ended");
+            holds(&main, &cached.0[0], &log);
+            let ending = HostFns {
+                advise: |file| {
+                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                    from_the_volume(file)?;
+                    match path.to_string_lossy().ends_with("-wal") {
+                        true => Err(io::ErrorKind::TimedOut.into()),
+                        false => Ok(true),
+                    }
+                },
+                ..fns()
+            };
+            let ended = format!("the advice on the log of {}: timed out", main.display());
+            refuses(&case, ending, &main, &cached.0[2], &ended);
+            let stands = fs::read(log_of(&main)).expect("the log");
+            assert!(stands == log, "the volume's log behind the advice");
+            refuses(&case, fns(), &main, &cached.0[2], INDEX);
             case.finish();
         }
 
