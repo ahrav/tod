@@ -83,7 +83,14 @@ In K the count that the kernel stores for the task goes from 1 to 0 by the step 
 that the worker's marks bring the place and that the 14th counted claim meets no guard. It is one schedule, and 14 as the
 most of every schedule stays unproven.
 
-Each wrong build was planted alone in a scratch copy, over the 312 cases of the package's module `engine`. A row of the table
+The two tables leave out three more new rows of `engine/tests/passed_tasks.rs`.
+`a_task_opened_again_in_the_phase_of_its_late_first_claim_keeps_its_place_there` has a second late claim behind a first one
+that ended behind a start.
+`the_text_of_the_run_s_cap_names_a_place_more_of_the_fault_phase_behind_the_liveness_start` reads claim 15 for the fault phase
+in a text written in the liveness phase. `a_place_of_one_run_gives_the_same_task_of_the_next_run_none` makes a late first
+claim in one run, and in the next run the guard marks that task's 14th claim.
+
+Each wrong build was planted alone in a scratch copy, over the 315 cases of the package's module `engine`. A row of the table
 is one build. *Landed* counts the red rows that #500 landed, the moved row aside.
 
 | The wrong build | Red among M to K | Landed |
@@ -228,7 +235,7 @@ orders of two workers as well. In the paragraph behind it:
 > The guard reads the core's constants, so a kernel ticket that moves the figure turns red the row that asserts 13 and the
 > six rows whose bounds are literals at 13.
 
-The three new rows that read the guard's sentence are red then too, since their text holds 15 and 13 as literals.
+The four new rows that read the guard's sentence are red then too, since their text holds 15 and 13 as literals.
 
 > The row that asserts 13 is red on both, every failing line of either kernel fails by `rest.early`, and no verdict differs from
 > that of a guard at a fixed 13. The price of the derived count: a kernel that holds both faults passes 455 of 110,592 edited
@@ -258,11 +265,11 @@ more ahead of its mark now. Under the unit rows' tables:
 
 > Eleven of the 34 rows read `most_claims`, two of them through the helper `stop`.
 
-Sixteen of 39 do.
+Nineteen of 42 do.
 
 > Six of the eleven also state a bound that holds at a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558.
 
-At a `PER_WAKE` of 28 those are 911, 823, 763, 1,482, 719 and the cap of 2,614. They hold as they stood, and three of the
+At a `PER_WAKE` of 28 those are 911, 823, 763, 1,482, 719 and the cap of 2,614. They hold as they stood, and four of the
 new rows state a text that holds at 13 alone. Of the moved row:
 
 > a claim whose operation is lost behind the start, then 13 claims
