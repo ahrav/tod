@@ -6,7 +6,7 @@ use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{CommitError, Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Hold, Key, PayloadRef, RunId,
-    ScopeId, Task, TaskState, TraceEntry, TraceId,
+    ScopeId, Spend, Task, TaskState, TraceEntry, TraceId,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::trace::{
@@ -346,6 +346,19 @@ impl Kernel {
 
 type Reply = Result<ModelAnswer, ModelError>;
 
+/// `EndWrite` distinguishes an acknowledged commit from a read-back after `PortErrorKind::OutcomeUnknown` and from a
+/// refusal.
+enum EndWrite {
+    /// `Settled` records an acknowledged joint commit of the entry and the spend row from `settled_row`.
+    Settled,
+    /// `Alone` records an acknowledged entry-only commit.
+    Alone,
+    ReadBack,
+    /// `Written::Taken` yields `Refused(Some(Key::TraceEntry(id)))`, `Written::Guarded(key)` yields `Refused(Some(key))`
+    /// and `Written::Fenced` yields `Refused(None)`.
+    Refused(Option<Key>),
+}
+
 struct Turn<'a> {
     kernel: &'a Kernel,
     lease: &'a Lease,
@@ -548,12 +561,11 @@ impl Turn<'_> {
     }
 
     /// `end` commits the `label` entry in one transaction with the spend row from `settled_row`. `end` replans after a
-    /// spend-row conflict and attempts the joint commit at most `ATTEMPTS` times. When `plan` yields no row or every
-    /// attempt conflicts, `end` commits the entry alone.
+    /// spend-row conflict and attempts the joint commit at most `ATTEMPTS` times. When `settled_row` yields no row, or
+    /// all `ATTEMPTS` joint commits encounter spend-row conflicts, `end` returns the result of `alone()`.
     ///
-    /// When `end` returns `Ok((Written::New, flag))`, `flag` is `true` exactly when `commit(row)` returned
-    /// `Ok(Written::New)`. `flag` is `false` when the entry committed alone, or when `stands()` and
-    /// `plan() == Ok(None)` held after `PortErrorKind::OutcomeUnknown`.
+    /// If `Err(failed)` reaches the `attempt == 1` check, `end` returns `Err(failed)` on the first attempt and calls
+    /// `alone()` on later attempts.
     ///
     /// See `docs/decisions/563-a-call-s-end-entry-commits-with-the-settle-of-its-hold.md`.
     fn end(
@@ -562,38 +574,64 @@ impl Turn<'_> {
         context: &TraceContext,
         payload: &[u8],
         absent: &[TraceId],
-    ) -> Result<(Written, bool), KernelError> {
+    ) -> Result<EndWrite, KernelError> {
         let (kernel, id) = (self.kernel, self.id(label));
         let stored = self.put(payload)?;
         let hold = Settlement::Reserved(&self.hold);
-        let plan = || kernel.settled_row(self.scope, &hold, context.cost);
-        let commit = |row: Transaction| {
+        let commit = |row: Transaction, applied: EndWrite| {
             let guarded = absent
                 .iter()
                 .fold(row, |tx, &id| tx.check(Key::TraceEntry(id), Expect::Absent));
             let wrote = kernel.commit_entry(id, context, label.kind(), stored, &guarded);
-            wrote.map_err(kind_only)
+            Ok(match wrote.map_err(kind_only)? {
+                Written::New => applied,
+                Written::Taken => EndWrite::Refused(Some(Key::TraceEntry(id))),
+                Written::Guarded(key) => EndWrite::Refused(Some(key)),
+                Written::Fenced => EndWrite::Refused(None),
+            })
         };
-        let stands = || {
-            let entry = kernel.run_entry(id, self.task, self.run, label);
-            matches!(entry, Ok(Some(entry)) if entry.cost == context.cost
-                && entry.payload_ref == PayloadRef::Stored(stored))
+        let alone = || commit(Transaction::new(), EndWrite::Alone);
+        let released = || {
+            let row = kernel.load::<Spend>(&Key::Spend(self.scope));
+            matches!(row, Ok(Some((row, _))) if !row.holds.contains(&self.hold))
         };
-        for _ in 1..=ATTEMPTS {
-            let Ok(Some(row)) = plan() else { break };
-            match commit(row) {
-                Ok(Written::Guarded(Key::Spend(_))) => {}
-                Err(KernelError::Trace(TraceError::Port(error)))
-                    if error.kind() == PortErrorKind::OutcomeUnknown
-                        && stands()
-                        && plan() == Ok(None) =>
-                {
-                    return Ok((Written::New, false));
+        for attempt in 1..=ATTEMPTS {
+            let Ok(Some(row)) = kernel.settled_row(self.scope, &hold, context.cost) else {
+                break;
+            };
+            let failed = match commit(row, EndWrite::Settled) {
+                Ok(EndWrite::Refused(Some(Key::Spend(_)))) => continue,
+                Ok(wrote) => return Ok(wrote),
+                Err(failed) => failed,
+            };
+            if matches!(&failed, KernelError::Trace(TraceError::Port(error))
+                if error.kind() == PortErrorKind::OutcomeUnknown)
+            {
+                match kernel.run_entry(id, self.task, self.run, label) {
+                    Ok(Some(entry))
+                        if entry.cost == context.cost
+                            && entry.payload_ref == PayloadRef::Stored(stored)
+                            && released() =>
+                    {
+                        return Ok(EndWrite::ReadBack);
+                    }
+                    Ok(Some(_)) | Err(KernelError::WrongTask) => return Err(failed),
+                    Ok(None) | Err(_) => {}
                 }
-                wrote => return wrote.map(|wrote| (wrote, true)),
             }
+            if attempt == 1 {
+                return Err(failed);
+            }
+            let ends = ENDS.map(|end| self.id(end));
+            return match alone() {
+                Ok(EndWrite::Alone) => Ok(EndWrite::Alone),
+                Ok(EndWrite::Refused(Some(Key::TraceEntry(met)))) if !ends.contains(&met) => {
+                    Ok(EndWrite::Refused(Some(Key::TraceEntry(met))))
+                }
+                _ => Err(failed),
+            };
         }
-        commit(Transaction::new()).map(|wrote| (wrote, false))
+        alone()
     }
 
     fn settle(
@@ -627,7 +665,7 @@ impl Turn<'_> {
         let wrote = if label == TraceLabel::Output {
             let absent: Vec<TraceId> = next.into_iter().chain([fault, late]).collect();
             match write(label, &absent) {
-                Ok((Written::Guarded(Key::TraceEntry(met)), _)) if Some(met) == next => {
+                Ok(EndWrite::Refused(Some(Key::TraceEntry(met)))) if Some(met) == next => {
                     write(TraceLabel::LateOutput, &[output, fault])
                 }
                 result => result,
@@ -637,20 +675,18 @@ impl Turn<'_> {
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
         let settled = match &wrote {
-            Ok((Written::New, settled)) => *settled,
-            _ => {
+            Ok(EndWrite::Settled) => true,
+            Ok(EndWrite::Alone | EndWrite::ReadBack) => false,
+            Ok(EndWrite::Refused(_)) | Err(_) => {
                 let hold = Settlement::Reserved(&self.hold);
                 matches!(kernel.settle_applied(self.scope, hold, asked), Ok(true))
             }
         };
         let charge = if settled { asked } else { self.hold.amount };
         *charged = charge;
-        match wrote?.0 {
-            Written::New => {}
-            Written::Taken | Written::Guarded(_) | Written::Fenced => {
-                let refused = PortError::new(PortErrorKind::Refused, "");
-                return Err(KernelError::Trace(TraceError::Port(refused)));
-            }
+        if let EndWrite::Refused(_) = wrote? {
+            let refused = PortError::new(PortErrorKind::Refused, "");
+            return Err(KernelError::Trace(TraceError::Port(refused)));
         }
         Ok(match sent {
             Ok(answer) => {

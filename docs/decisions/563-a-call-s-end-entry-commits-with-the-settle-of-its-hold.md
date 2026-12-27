@@ -12,53 +12,94 @@ three commits and a faulted turn four.
 
 It puts the entry under `Expect::Absent` and the spend row at the version the plan read, and it checks the ids absent that
 the entry's own commit checked: the two sibling end ids, and for an `output` the next position's `input` id. It carries no
-fence, as neither of the two commits did, so a call that was sent is stored and charged once whatever became of its lease.
+fence, as neither of the two commits did, so the loss of a lease refuses no end commit.
 `Kernel::settled_row` in `crates/tod-kernel/src/spend/mod.rs` plans the row for the end commit and for `settle_applied`
 alike. So the rule of `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md` for the hold that a turn placed stands
-once: the first hold of the row under the call's id must equal that hold. Where the table below says that the row holds no
-hold that the turn placed, `settled_row` gave no row: the row or the hold is gone, or the hold stands behind another hold of
-its id. `dead_holds::a_returning_call_behind_a_second_hold_of_its_id_settles_nothing` lays the last of these.
+once: the first hold of the row under the call's id must equal that hold. Where the table below says that the row gives no
+hold to settle, `settled_row` gave no row: the row or the hold is gone, or the hold stands behind another hold of its id.
+`dead_holds::a_returning_call_behind_a_second_hold_of_its_id_settles_nothing` lays the last of these.
 
-What each outcome leaves, with "the charge" for the outcome's cost and "the amount" for the hold's:
+Each try plans the row, reads the store's clock for the entry's `created_at` and commits. A *first try* has no spend-row
+conflict ahead of it in its own `Turn::end`. A *later try* has at least one. What each outcome leaves, with "the charge" for
+the outcome's cost and "the amount" for the hold's:
 
 | The end commit | What follows | The caller reads |
 |---|---|---|
 | applies | nothing | the outcome with the charge |
 | conflicts on the spend row's key | a plan from a fresh read; each end commit is tried eight times at most | the last try's answer |
-| has no row to carry: the row's read or its plan fails, the row holds no hold that the turn placed, or eight tries conflicted | the entry commits alone, and no settle follows | the outcome with the amount |
+| has no row to carry: the row's read or its plan fails, the row gives no hold to settle, or eight tries conflicted | the entry commits alone, and no settle follows | the outcome with the amount |
 | conflicts on the next `input` id | the late output, in an end commit of its own | that commit's answer |
-| conflicts on the entry's id or a sibling's, or is refused in another definite way | the settle alone, at the charge | the refused error, as before |
-| has an unknown outcome, and the call's own entry stands and the row holds no hold that the turn placed | nothing | the outcome with the amount |
-| has an unknown outcome in every other state | the settle alone, at the charge | the unknown error, as before |
+| conflicts on the entry's id or a sibling's | the settle alone, at the charge | the refused error; as before at a first try |
+| has an unknown outcome, the call's own entry stands, and no hold of the whole row equals the turn's hold | nothing | the outcome with the amount |
+| has an unknown outcome, and another entry stands at the id, or the call's own beside the turn's hold or an unread row | the settle alone, at the charge | the unknown error; as before at a first try |
+| fails in another way at a first try: an unknown outcome with no entry read at the id, or a definite refusal | the settle alone, at the charge | the try's error, as before |
+| fails in that way at a later try | the entry commits alone, and no settle follows | the outcome with the amount |
+| has no commit, since the first try's read of the store's clock failed | the settle alone, at the charge | the clock's error with the port's own kind, as before |
+| has no commit, since a later try's read of the store's clock failed | the entry commits alone behind a second read of the clock, and no settle follows | the outcome with the amount |
 
-An entry that commits alone and meets the next `input` id is followed by the late output too. Where it fails in another way,
-or the put of the entry's blob fails, the settle follows alone at the charge and the caller reads the error, as before. Where
-the caller would read an answer, the release guard still stands ahead of it, and where the guard fails the caller reads the
-guard's error. No path of the end commit settles at nothing where the outcome has a charge, and none adds a `Contended`.
+"As before" is the answer that two commits gave. "The settle alone" is one attempt at the charge by `settle_applied`, under the
+rule on the first hold, so it charges no peer's hold.
 
-**The one answer that changes.** An end entry whose commit applied and whose reply was lost read as an error, with the
-answer paid and stored. `Turn::end` now reads the entry back. It takes the entry for the call's own where the task, the run,
-the kind, the cost and the payload are the call's, and it also requires that the row holds no hold that the turn placed.
-Then the caller reads its outcome, with the amount as the charge. That is the figure a settle with a lost reply reported
-already. Under an open wait the amount joins the run's charged sum, where the error added the charge. An entry that a peer
-put at the id with another payload stays the peer's, and the caller reads the error.
+**The entry alone behind a failed try.** `Turn::end` commits it once, under `Expect::Absent` with the end commit's absence
+checks. It uses the blob that the call of `Turn::end` put, and the model port takes no second send. Where it applies, no settle
+follows. A hold that stood stays, and a run's start clears a provider call's at the entry's cost. Where the entry alone meets
+the next `input` id, the late output follows in an end commit of its own. Where it meets a taken id of its position, or fails,
+the caller reads the error of the try that failed, and the settle follows alone at the charge. So a try that was answered as
+unknown and lands between the read-back and the entry alone is stored and charged once, and the caller reads the unknown error.
+An entry that committed alone takes the id, so a try that lands behind it conflicts and charges nothing. `Turn::end` does not
+read the entry alone back: where its own reply is lost, the entry stands, the hold is settled and the caller reads the error.
+
+An entry that commits alone with no failed try ahead of it, and meets the next `input` id, is followed by the late output too.
+Where it fails in another way, or the put of the entry's blob fails, the settle follows alone at the charge and the caller
+reads that error. Where the caller would read an answer, the release guard still stands ahead of it, and where the guard fails
+the caller reads the guard's error. No path of the end commit settles at nothing where the outcome has a charge, and none adds
+a `Contended`.
+
+`Turn::end` names what it saw by the private type `EndWrite`: the acknowledged end commit, the entry alone, the read-back of the
+table's sixth row, or a refusal with the key in conflict. `EndWrite::Alone` says nothing of the hold, which can be gone or stand
+behind another hold of its id. `EndWrite::ReadBack` says what the two rows showed and names no writer.
+
+**The two answers that change.**
+
+1. *A lost reply is read back.* An end entry whose commit applied and whose reply was lost read as an error, with the answer
+   paid and stored. `Turn::end` now reads the entry back behind an unknown outcome, at a first try and at a later one. It takes
+   the entry for the call's own where the task, the run, the kind, the cost and the payload are the call's. It then reads the
+   spend row, and no hold of the whole row may equal the turn's hold, in its id, its amount, its time and its call. A plan of
+   `settled_row` is no such proof: it gives no row where another hold of the id stands ahead of the turn's hold. The caller
+   reads the outcome, with the amount as the charge. That is the figure a settle with a lost reply reported already. Under an
+   open wait the amount joins the run's charged sum, where the error added the charge. In every other state the caller reads
+   the unknown error. An entry that a peer put at the id with another payload stays the peer's.
+2. *A later try can lose what the first commit had stored.* With two commits the entry stood ahead of every conflict on the
+   spend row. Now a peer can move the row under a first try, and the entry waits for a later try or for the entry alone. Where
+   the later try fails and the entry alone fails too, the caller reads the later try's error, and the trace can hold no end
+   entry. Where a peer's entry lands at the call's id or a sibling's between two tries, the call is refused or reads the later
+   try's error, and where the next `input` lands there, the answer is stored as a `late-output`. The charge can differ too:
+   behind a failed read of the clock the entry alone reports the amount, where the old settle read no clock and could apply at
+   the charge.
 
 **What the one transaction costs.** On a scope whose spend row peers move, an end entry stands behind up to eight refused
-commits, where it stood at its first. A late output has eight tries of its own behind those of the output. Between two tries
-no end entry stands, and two things can fall there:
+commits, where it stood at its first. A late output has eight tries of its own behind those of the output. No end entry stands
+in three states:
 
-- A death leaves *end unknown*, where it left the entry.
-- A try whose outcome is unknown and which did not apply, or a failed read of the clock, ends in the settle alone. The scope
-  pays the charge, the caller reads the error and the trace holds the `request` entry alone. With two commits the entry stood
-  ahead of a second try, and a failed store cost the settle alone.
+- A death between two tries leaves *end unknown*, where it left the entry.
+- A first try that fails unapplied ends in the settle alone, as before.
+- A later try that fails unapplied, and whose entry alone fails unapplied too, ends in the settle alone.
 
-`acceptance::p5::an_end_commit_that_fails_unapplied_is_settled_alone` holds the second of the two, for a first try, a try
-behind a peer's hold, an entry that commits alone and a late output.
+In the last two the scope can pay the charge while the trace holds the `request` entry alone. So the entry alone stores an answer
+for a worker that lives long enough to commit it, on a store that takes that commit.
+
+The cases stand under `acceptance::p5::`. `an_end_commit_that_fails_unapplied_is_settled_alone` fails a first try, a later try, an
+entry that commits alone and a late output. `an_end_entry_whose_try_fails_behind_a_peer_s_hold_commits_alone` reads the entry, the
+row, the commits, the send and the answer of a later try, under a release guard that passes and one that is fenced.
+`a_lone_end_entry_that_meets_a_peer_s_entry_hands_on_the_next_input_alone`,
+`a_failed_try_that_lands_ahead_of_its_lone_entry_reads_its_own_error` and
+`a_clock_that_fails_behind_a_peer_s_hold_ends_its_try_ahead_of_a_commit` hold what the entry alone meets.
+`a_matching_entry_beside_the_turn_s_standing_hold_is_no_read_back` holds the rule on the whole row.
 
 A settle that applies alone moves the spend row, so an end commit that lands behind it conflicts and stores no entry. In the
 SQLite store a later recovery of the file can apply a transaction whose sync failed inside `COMMIT`
-(`38-after-a-failed-sync-inside-commit.md`). The handle that answered `Unavailable` there refuses the settle too, so the
-recovery lands the entry and the charge together, or the hold stands.
+(`38-after-a-failed-sync-inside-commit.md`). The handle that answered `Unavailable` there refuses the entry alone and the settle
+too, so the recovery lands the entry and the charge together, or the hold stands.
 
 **No end commit is refused for the row's length.** `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md` has a
 row that is `TooLarge` at level 3. The call's own hold was put at level 3 within `MAX_BODY_LEN`, and so was each later put of
@@ -164,7 +205,7 @@ In `547-a-provider-call-that-contends-behind-its-send-answers-outcom.md`:
 - "The answer's entry is an `output`, or a `late-output` in a run that mixed the two model verbs, as
   `241-provider-call-is-a-second-caller-of-the-model-access-port.md` has it, and a hold whose settle does not apply stands as
   `241-a-dead-run-s-hold-is-left-standing.md` says." It stands. A hold can also stand beside an end entry that committed
-  alone, with no settle tried.
+  alone, with no settle behind it.
 
 In `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`:
 
@@ -187,15 +228,16 @@ In `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`:
   as `Written::Fenced`." `Kernel::commit_entry` reports so for a key that its transaction puts too.
 - "A `settle_spend` error never reaches the caller: before the send the path drops it and returns the earlier error, and after
   the send it becomes the hold's amount as the charge." It stands for a settle that follows alone. The end commit carries the
-  settle too, and an unknown outcome of it that is not read back reaches the caller as the unknown error.
+  settle too, and an unknown outcome of it reaches the caller as the unknown error where it is not read back and no entry
+  commits alone behind it.
 
 In the other entries of ticket 80 and of ticket 84:
 
 - `80-store-late-answers-outside-prompt-history.md`: "The turn sends once and attempts settlement once, including when the
   late write fails." It settles at most once. The refused output and the late output are an end commit each, and a settle
   alone follows a late write that fails. And "A taken output, fault or late-output key or a failed write still returns a trace
-  error." It stands, but for a late output whose end commit's reply was lost and which was read back: the call goes on to the
-  release guard with its answer.
+  error." It stands, but where an end commit's reply was lost and its entry was read back, and where an entry committed alone
+  behind a failed try: the call goes on with its outcome.
 - `80-the-request-commit-admits-the-model-send.md`: "These guards use the existing commits, so a completed turn takes five
   commits." It takes four, and an answer's guard is the fifth.
 - `80-what-a-verb-puts-gains-the-trace-entries-of-the-model-path.md`: "`begin_run` puts one `TraceEntry`, the checkpoint,
