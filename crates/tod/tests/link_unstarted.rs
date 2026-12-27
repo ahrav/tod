@@ -32,6 +32,7 @@ fn the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor() {
     let link = Link {
         session: "session".into(),
         place: "place".into(),
+        limit: None,
         pairs: Vec::new(),
         program: "/bin/true".into(),
         words: Vec::new(),

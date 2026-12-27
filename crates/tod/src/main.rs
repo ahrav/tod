@@ -83,12 +83,24 @@ fn main() -> ExitCode {
             let image = drill::kill::image();
             let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
             if let Some(line) = ended.line() {
-                let _ = writeln!(err, "{line}");
+                let _ = err.write_all(format!("{line}\n").as_bytes());
             }
             match ended {
                 Ended::Stepped => Exit::Ran,
-                Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+                Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => {
+                    Exit::Failed
+                }
             }
+        }
+        Ok(Line::Serve(words)) => {
+            drop((out, err));
+            let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let values = [
+                std::env::var_os("TOD_TLS_KEY"),
+                std::env::var_os("TOD_TLS_CERT"),
+                std::env::var_os("TOD_FRONT_CERT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values));
         }
         Ok(Line::Version) => {
             let line = format!(
@@ -193,10 +205,12 @@ fn main() -> ExitCode {
             }
             Ok(Leased::Served(opened)) => {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
+                let mut spooled = status::read(&opened.spool, None, None);
+                spooled.form_level = opened.records.form_level();
                 let beside = operator::Beside {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
-                    spooled: Some(status::read(&opened.spool, None, None)),
+                    spooled: Some(spooled),
                 };
                 operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
@@ -251,7 +265,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
         return Err(Unopened::Refused(refusal));
     }
-    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
+    let stores = stores::open_as_found(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }
 

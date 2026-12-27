@@ -1,4 +1,4 @@
-//! This module preserves the level 1 wire layouts of `Event` and `TraceEntry`.
+//! This module preserves the level 1 wire layouts of `Event`, `TraceEntry` and `Spend`.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -7,8 +7,8 @@ use super::{Bounded, FormError, MAX_BODY_LEN, whole};
 use crate::ports::record_store::RecordKind;
 use crate::records::{
     Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId, Event,
-    EventId, EventKind, EventStatus, InstructionVersion, ModelVersion, PayloadRef, RunId,
-    SchemaVersion, ScopeId, SubjectId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
+    EventId, EventKind, EventStatus, Hold, InstructionVersion, ModelVersion, PayloadRef, RunId,
+    SchemaVersion, ScopeId, Spend, SubjectId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -37,6 +37,23 @@ struct TraceEntryLevel1 {
     instruction_version: Option<InstructionVersion>,
     payload_ref: PayloadRef,
     cost: Cost,
+    scope: ScopeId,
+    compartment: CompartmentId,
+    created_at: Timestamp,
+    schema_version: SchemaVersion,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HoldLevel1 {
+    correlation: CorrelationId,
+    amount: Cost,
+    reserved_at: Timestamp,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpendLevel1 {
+    settled: Cost,
+    holds: Vec<HoldLevel1>,
     scope: ScopeId,
     compartment: CompartmentId,
     created_at: Timestamp,
@@ -140,5 +157,36 @@ pub(super) fn trace_entry(tag: u64, rest: &[u8], bytes: &[u8]) -> Result<TraceEn
         ended_at: None,
         component: None,
         outcome: None,
+    })
+}
+
+pub(super) fn spend(tag: u64, rest: &[u8], bytes: &[u8]) -> Result<Spend, FormError> {
+    let SpendLevel1 {
+        settled,
+        holds,
+        scope,
+        compartment,
+        created_at,
+        schema_version: _,
+    } = frozen(
+        RecordKind::Spend,
+        tag,
+        rest,
+        bytes,
+        |value: &SpendLevel1| value.schema_version,
+    )?;
+    let unlinked = |hold: HoldLevel1| Hold {
+        correlation: hold.correlation,
+        amount: hold.amount,
+        reserved_at: hold.reserved_at,
+        call: None,
+    };
+    Ok(Spend {
+        settled,
+        holds: holds.into_iter().map(unlinked).collect(),
+        scope,
+        compartment,
+        created_at,
+        schema_version: RecordKind::Spend.level(),
     })
 }

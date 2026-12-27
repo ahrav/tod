@@ -10,8 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use tod::peer::Ended;
-use tod::peer::{HostSide, Hosting, run_course};
+use tod::peer::{self, Cause, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
 use tod::triage::course::Triage;
 use tod::triage::inputs::{Inputs, Snapshot};
@@ -140,11 +139,27 @@ impl HostSide for Turns {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Ended {
+    Stepped,
+    NoResult(Cause),
+}
+
+impl Ended {
+    const fn of(self, task: TaskId) -> peer::Ended {
+        match self {
+            Self::Stepped => peer::Ended::Stepped,
+            Self::NoResult(cause) => peer::Ended::NoResult(task, cause),
+        }
+    }
+}
+
 pub struct Looped {
+    task: TaskId,
     asked: Receiver<RunRequest>,
     replies: Option<Sender<RunReply>>,
     over: Receiver<()>,
-    thread: Option<JoinHandle<Ended>>,
+    thread: Option<JoinHandle<peer::Ended>>,
     ends: Option<Ended>,
     at: String,
 }
@@ -172,6 +187,7 @@ impl Looped {
             run_course(host, script, &mut course)
         });
         Self {
+            task,
             asked,
             replies: Some(answers),
             over,
@@ -186,7 +202,7 @@ impl Looped {
         self
     }
 
-    fn join(&mut self) -> Option<Ended> {
+    fn join(&mut self) -> Option<peer::Ended> {
         self.replies = None;
         let thread = self.thread.take()?;
         let over = self.over.recv_timeout(GUARD);
@@ -205,8 +221,9 @@ impl ScriptedPeer for Looped {
             Ok(request) => PeerMove::Ask(request),
             Err(RecvTimeoutError::Disconnected) => {
                 let ended = self.join();
-                if self.ends.is_some() {
-                    assert_eq!(ended, self.ends, "the loop's end {}", self.at);
+                if let Some(ends) = self.ends {
+                    let expected = Some(ends.of(self.task));
+                    assert_eq!(ended, expected, "the loop's end {}", self.at);
                 }
                 PeerMove::Exit
             }

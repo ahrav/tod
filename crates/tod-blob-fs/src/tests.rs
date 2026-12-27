@@ -895,6 +895,92 @@ fn a_cell_of_another_type_is_refused_and_repaired() {
     }
 }
 
+#[test]
+fn a_read_within_a_bound_refuses_a_cell_of_another_type_and_a_put_repairs_it() {
+    let strict = crate::file::LAYOUT
+        .lines()
+        .next()
+        .and_then(|line| line.strip_suffix(';'))
+        .expect("the blob table's text");
+    let loose = strict.replace("data BLOB NOT NULL) STRICT", "data)");
+    assert_ne!(loose, strict, "the loosened table takes any cell");
+    for (name, kind, cell, len) in [
+        ("null", "null", "NULL", None),
+        ("text", "text", "'text'", Some(4)),
+        ("integer", "integer", "7", Some(1)),
+        ("real", "real", "1.5", Some(3)),
+        ("same", "text", "'payload same'", Some(12)),
+    ] {
+        let at = compartment(17);
+        let (dir, root) = stored(
+            &format!("a_read_within_a_cell_of_another_type_{name}"),
+            at,
+            b"other",
+        );
+        let bytes = format!("payload {name}").into_bytes();
+        let hash = ContentHash::of(&bytes);
+        let key = &hash.as_bytes()[..];
+        let path = open(&root).path(at);
+        rewrite_schema(&path, &loose);
+        rusqlite::Connection::open(&path)
+            .expect("open the loosened file")
+            .execute(
+                &format!("INSERT INTO blob (hash, data) VALUES (?1, {cell})"),
+                [key],
+            )
+            .expect("plant a cell of another type");
+        rewrite_schema(&path, strict);
+        let store = open(&root);
+        let within = |hash: &ContentHash, bound| {
+            store
+                .get_within(at, hash, bound)
+                .map_err(|error| (error.kind(), error.detail().to_owned()))
+        };
+        let stands = || -> String {
+            store.lock().open[&at]
+                .connection
+                .query_row(
+                    "SELECT typeof(data) FROM blob WHERE hash = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .expect("read the cell's type")
+        };
+        let refused = Err((MISMATCH.0, MISMATCH.1.to_owned()));
+        for bound in [len.unwrap_or(0), len.map_or(1, |len| len + 1), u64::MAX] {
+            assert_eq!(within(&hash, bound), refused, "{name} within {bound}");
+        }
+        for (bound, len) in len.into_iter().flat_map(|len| [(len - 1, len), (0, len)]) {
+            assert_eq!(
+                within(&hash, bound),
+                Ok(BoundedBlob::Longer(len)),
+                "{name} within {bound}"
+            );
+        }
+        assert_eq!(stands(), kind, "{name}: no read changes the cell");
+        assert_eq!(
+            within(&ContentHash::of(b"absent"), 0),
+            Ok(BoundedBlob::Absent),
+            "{name}: a key with no row"
+        );
+        assert_eq!(
+            within(&ContentHash::of(b"other"), 5),
+            Ok(BoundedBlob::Within(b"other".to_vec())),
+            "{name}: the handle reads on"
+        );
+        assert_eq!(store.fault(), None, "{name}");
+        assert_eq!(store.put(at, &bytes), Ok(hash), "{name}");
+        assert_eq!(stands(), "blob", "{name}: the put repairs the row");
+        assert_eq!(
+            within(&hash, bytes.len() as u64),
+            Ok(BoundedBlob::Within(bytes.clone())),
+            "{name}: the repaired row"
+        );
+        drop(store);
+        dir.finish();
+    }
+}
+
 /// The hash index still maps `ContentHash::of(named)` to the row after `misindex` replaces its hash and data
 /// with `key` and `bytes`.
 fn misindex(path: &Path, named: &[u8], key: &ContentHash, bytes: &[u8]) -> i64 {

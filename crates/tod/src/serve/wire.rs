@@ -45,6 +45,8 @@ use super::{
     setup,
 };
 #[cfg(feature = "listener-https")]
+use crate::connections::{INTAKE, TRACKER, store_admitted};
+#[cfg(feature = "listener-https")]
 use crate::stores::{self, Lock, Unlocked};
 
 pub struct Fixed {
@@ -247,7 +249,9 @@ fn open(
     let spool = layout.data().join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?;
+    let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
+    store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
+        .map_err(refused(Reason::Connections, layout.data().display()))?;
     Ok((opened, entropy, producer))
 }
 
@@ -259,7 +263,7 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
     let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
-    let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
+    let opened = super::setup::judge_as_found(&data, uid, &clock, lease, fns)?;
     registered_in(&data, &opened, &Publish::new(), None)?;
     Ok(opened)
 }

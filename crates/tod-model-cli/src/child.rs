@@ -1,0 +1,202 @@
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use tod_core::ports::clock::Clock;
+use tod_core::records::{ModelVersion, Timestamp};
+
+use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
+
+const ARGUMENTS: [&str; 15] = [
+    "bedrock-runtime",
+    "invoke-model",
+    "--body",
+    "fileb:///dev/stdin",
+    "--content-type",
+    "application/json",
+    "--accept",
+    "application/json",
+    "--output",
+    "off",
+    "--no-cli-pager",
+    "--cli-error-format",
+    "json",
+    "--cli-read-timeout",
+    "0",
+];
+
+const ENVIRONMENT: [(&str, &str); 7] = [
+    ("AWS_CONFIG_FILE", "/dev/null"),
+    ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+    ("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1"),
+    ("AWS_METADATA_SERVICE_TIMEOUT", "1"),
+    ("AWS_MAX_ATTEMPTS", "1"),
+    ("AWS_CLI_SESSION_ID_DISABLED", "true"),
+    ("BOTO_CONFIG", "/dev/null"),
+];
+
+const POLL: Duration = Duration::from_millis(1);
+
+const REAPS: u32 = 1_000;
+
+const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
+
+const ERROR_HELD: usize = 16 * 1024 + 1;
+
+pub(crate) fn fits_region(text: &str) -> bool {
+    let label = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    (1..=63).contains(&text.len())
+        && text.bytes().all(label)
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+        && !text.contains("fips-")
+        && !text.contains("-fips")
+}
+
+pub(crate) fn fits_model(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with('-') && !text.contains('\0') && !text.contains("://")
+}
+
+/// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
+pub struct ChildClient {
+    /// `start` returns `None` when `path` or `home` is relative, `fits_region(region)` or `fits_model(model.as_str())`
+    /// is `false`, or `spawn` fails.
+    pub path: PathBuf,
+    /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
+    pub home: PathBuf,
+    pub deadline_ms: u64,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// `Started::drop` attempts to terminate the child and polls for its exit up to `REAPS` times.
+struct Started(Child);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(None)) || self.0.kill().is_err() {
+            return;
+        }
+        for _ in 0..REAPS {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+impl ChildClient {
+    fn start(&self, region: &str, model: &ModelVersion) -> Option<Started> {
+        let absolute = self.path.is_absolute() && self.home.is_absolute();
+        if !absolute || !fits_region(region) || !fits_model(model.as_str()) {
+            return None;
+        }
+        let child = Command::new(&self.path)
+            .args(ARGUMENTS)
+            .args(["--region", region, "--model-id", model.as_str()])
+            .arg("/dev/stdout")
+            .env_clear()
+            .envs(ENVIRONMENT)
+            .env("HOME", &self.home)
+            .current_dir(&self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        child.ok().map(Started)
+    }
+
+    fn wait(&self, child: &mut Child, begun: Timestamp, body: &[u8]) -> Option<Exchange> {
+        let (mut input, body) = (child.stdin.take()?, body.to_vec());
+        let write = move || input.write_all(&body);
+        let written = thread::Builder::new().spawn(write).ok()?;
+        let output = hold(child.stdout.take()?, OUTPUT_HELD)?;
+        let error = hold(child.stderr.take()?, ERROR_HELD)?;
+        let deadline = begun.as_millis().saturating_add(self.deadline_ms);
+        loop {
+            if let Some(status) = child.try_wait().ok()?
+                && written.is_finished()
+                && output.is_finished()
+                && error.is_finished()
+            {
+                written.join().ok()?.ok()?;
+                return Some(Exchange {
+                    ending: status.code().map_or(Ending::Killed, Ending::Exited),
+                    output: output.join().ok()?.ok()?,
+                    error: error
+                        .join()
+                        .ok()?
+                        .ok()
+                        .filter(|held| held.len() < ERROR_HELD),
+                });
+            }
+            let now = self.clock.now().as_millis();
+            if now >= deadline {
+                return None;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+fn hold(
+    mut pipe: impl Read + Send + 'static,
+    most: usize,
+) -> Option<JoinHandle<io::Result<Vec<u8>>>> {
+    let reading = move || {
+        let mut held = Vec::new();
+        pipe.by_ref().take(most as u64).read_to_end(&mut held)?;
+        io::copy(&mut pipe, &mut io::sink())?;
+        Ok(held)
+    };
+    thread::Builder::new().spawn(reading).ok()
+}
+
+impl Client for ChildClient {
+    fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange {
+        let bare = |ending| Exchange {
+            ending,
+            output: Vec::new(),
+            error: None,
+        };
+        let begun = self.clock.now();
+        let Some(mut started) = self.start(region, model) else {
+            return bare(Ending::NotStarted);
+        };
+        let ended = self.wait(&mut started.0, begun, body);
+        ended.unwrap_or_else(|| bare(Ending::Killed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_error_reader_returns_only_the_bounded_prefix() {
+        let bytes = vec![b'e'; 1 << 20];
+        let held = hold(io::Cursor::new(bytes), ERROR_HELD)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.len(), 16_385);
+    }
+
+    #[test]
+    fn a_read_that_fails_behind_some_bytes_gives_its_error_and_no_bytes() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let pipe = io::Cursor::new(b"held").chain(Failing);
+        let read = hold(pipe, ERROR_HELD).unwrap().join().unwrap();
+        let read = read.map_err(|error| error.kind());
+        assert_eq!(read, Err(io::ErrorKind::ConnectionReset));
+    }
+}

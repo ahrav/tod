@@ -568,6 +568,7 @@ impl Worker {
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
+        let _ = self.kernel.clear_dead_holds(lease, run_id);
         Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 
