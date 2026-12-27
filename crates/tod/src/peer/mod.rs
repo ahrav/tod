@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use tod_core::records::{EventId, TaskId};
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
-use tod_core::verbs::{Step, StepEnd};
+use tod_core::verbs::{Step, StepEnd, WakeContext};
 
 use crate::link::{FrameFault, LinkFrame, TurnEnd, names, read_link, read_names, write_answer};
 use document::{Act, check};
@@ -96,13 +96,41 @@ impl Cause {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Context(WakeContext),
+    Reply(RunReply),
+    Ended(TurnEnd, Vec<u8>),
+    Refused(RunRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Move {
+    Ask(RunRequest),
+    /// `Shell::start` takes the run's one `Hosting`; a later `Move::Session` returns `Ended::OutsideTest`.
+    Session,
+    /// For `Move::Exit`, `Shell::hand` returns its argument `exit`. `Shell::settle` passes
+    /// `State::Exit(Ended::Stepped)` as `exit` if the reply is `RunReply::Stepped`.
+    Exit,
+}
+
+pub(crate) fn finish(pending: Vec<EventId>) -> Move {
+    let step = Step::new(pending, Vec::new(), Vec::new(), StepEnd::Finish);
+    Move::Ask(RunRequest::CommitStep(step))
+}
+
+pub trait Course {
+    fn next(&mut self, event: Event) -> Move;
+}
+
 enum State<H: Hosting> {
-    AwaitContext(Option<H>),
+    AwaitContext,
     AwaitNames(Session<H>, io::Result<Vec<u8>>),
     Serving(Session<H>),
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
-    Finishing(Asked),
+    Broken(Cause),
+    AwaitReply(RunRequest),
     NoResult(Cause),
     Exit(Ended),
 }
@@ -126,24 +154,46 @@ impl Asked {
     }
 }
 
-pub fn run<H: Hosting>(mut host: impl HostSide, hosting: Option<H>) -> Ended {
-    let mut course = Course::default();
-    let mut state = Course::open(&mut host, hosting);
+pub fn run<H: Hosting>(host: impl HostSide, hosting: Option<H>) -> Ended {
+    run_course(host, hosting, &mut Plain::default())
+}
+
+pub fn run_course<H: Hosting>(
+    mut host: impl HostSide,
+    hosting: Option<H>,
+    course: &mut dyn Course,
+) -> Ended {
+    let mut shell = Shell {
+        course,
+        hosting,
+        task: None,
+    };
+    let mut state = Shell::open(&mut host);
     loop {
         state = match state {
-            State::AwaitContext(hosting) => course.take_context(&mut host, hosting),
+            State::AwaitContext => shell.take_context(&mut host),
             State::AwaitNames(session, own) => session.admit(own),
             State::Serving(session) => session.serve(&mut host),
-            State::InCall(session, call) => session
-                .answer(&mut host, call)
-                .unwrap_or_else(Course::refused),
+            State::InCall(session, call) => {
+                session.answer(&mut host, call).unwrap_or_else(|refusal| {
+                    let exit = State::NoResult(Cause::Call(refusal));
+                    shell.hand(&mut host, Event::Refused(refusal), exit)
+                })
+            }
             State::EndTaken(session, end, document) => match session.end_behind_frame() {
-                Ok(()) => course.judge(&mut host, end, &document),
-                Err(cause) => State::NoResult(cause),
+                Ok(()) => {
+                    let exit = State::NoResult(Cause::Turn(end));
+                    shell.hand(&mut host, Event::Ended(end, document), exit)
+                }
+                Err(cause) => State::Broken(cause),
             },
-            State::Finishing(step) => Course::settle(&mut host, step),
+            State::Broken(cause) => {
+                let failed = Event::Ended(TurnEnd::Failed, Vec::new());
+                shell.hand(&mut host, failed, State::NoResult(cause))
+            }
+            State::AwaitReply(asked) => shell.settle(&mut host, &asked),
             State::NoResult(cause) => {
-                let task = course.task.expect("a task behind the context");
+                let task = shell.task.expect("a task behind the context");
                 return Ended::NoResult(task, cause);
             }
             State::Exit(ended) => return ended,
@@ -208,7 +258,7 @@ impl<H: Hosting> Session<H> {
 
     fn close(self, cause: Cause) -> State<H> {
         self.end();
-        State::NoResult(cause)
+        State::Broken(cause)
     }
 
     fn end(self) {
@@ -232,32 +282,71 @@ impl<H: Hosting> Session<H> {
 }
 
 #[derive(Default)]
-struct Course {
-    task: Option<TaskId>,
+pub struct Plain {
     pending: Vec<EventId>,
+    repeated: bool,
 }
 
-impl Course {
-    fn open<H: Hosting>(host: &mut impl HostSide, hosting: Option<H>) -> State<H> {
+impl Course for Plain {
+    fn next(&mut self, event: Event) -> Move {
+        match event {
+            Event::Context(context) => {
+                (self.pending, self.repeated) = (context.pending_events, false);
+                Move::Session
+            }
+            Event::Ended(end, document) if check(end, &document) == Ok(Act::Quiet) => {
+                finish(self.pending.clone())
+            }
+            Event::Reply(RunReply::Refused(RunRefusal::Busy)) if !self.repeated => {
+                self.repeated = true;
+                finish(self.pending.clone())
+            }
+            _ => Move::Exit,
+        }
+    }
+}
+
+struct Shell<'a, H> {
+    course: &'a mut dyn Course,
+    hosting: Option<H>,
+    task: Option<TaskId>,
+}
+
+impl<H: Hosting> Shell<'_, H> {
+    fn open(host: &mut impl HostSide) -> State<H> {
         match host.send(&RunRequest::WakeContext) {
-            Ok(()) => State::AwaitContext(hosting),
+            Ok(()) => State::AwaitContext,
             Err(_) => State::Exit(Ended::NoStep),
         }
     }
 
-    fn take_context<H: Hosting>(
-        &mut self,
-        host: &mut impl HostSide,
-        hosting: Option<H>,
-    ) -> State<H> {
+    fn ask(host: &mut impl HostSide, request: RunRequest) -> State<H> {
+        match host.send(&request) {
+            Ok(()) => State::AwaitReply(request),
+            Err(_) => State::NoResult(Cause::Host),
+        }
+    }
+
+    fn take_context(&mut self, host: &mut impl HostSide) -> State<H> {
         let Ok(Some(RunReply::WakeContext(context))) = host.reply() else {
             return State::Exit(Ended::NoStep);
         };
-        let Some(hosting) = hosting else {
+        self.task = Some(context.task.id);
+        self.hand(host, Event::Context(context), State::Exit(Ended::NoStep))
+    }
+
+    fn hand(&mut self, host: &mut impl HostSide, event: Event, exit: State<H>) -> State<H> {
+        match self.course.next(event) {
+            Move::Ask(request) => Self::ask(host, request),
+            Move::Session => self.start(),
+            Move::Exit => exit,
+        }
+    }
+
+    fn start(&mut self) -> State<H> {
+        let Some(hosting) = self.hosting.take() else {
             return State::Exit(Ended::OutsideTest);
         };
-        self.task = Some(context.task.id);
-        self.pending = context.pending_events;
         let own = hosting.own_names();
         match hosting.start() {
             Ok((input, output, child)) => {
@@ -275,41 +364,17 @@ impl Course {
         }
     }
 
-    fn refused<H: Hosting>(refusal: RunRefusal) -> State<H> {
-        State::NoResult(Cause::Call(refusal))
-    }
-
-    fn judge<H: Hosting>(
-        &mut self,
-        host: &mut impl HostSide,
-        end: TurnEnd,
-        document: &[u8],
-    ) -> State<H> {
-        match check(end, document) {
-            Ok(Act::Quiet) => {
-                let pending = std::mem::take(&mut self.pending);
-                let step = Step::new(pending, Vec::new(), Vec::new(), StepEnd::Finish);
-                Self::step(host, Asked::first(RunRequest::CommitStep(step)))
-            }
-            Err(_) => State::NoResult(Cause::Turn(end)),
-        }
-    }
-
-    fn step<H: Hosting>(host: &mut impl HostSide, step: Asked) -> State<H> {
-        match host.send(&step.request) {
-            Ok(()) => State::Finishing(step),
-            Err(_) => State::NoResult(Cause::Host),
-        }
-    }
-
-    fn settle<H: Hosting>(host: &mut impl HostSide, step: Asked) -> State<H> {
-        match host.reply() {
-            Ok(Some(RunReply::Stepped)) => State::Exit(Ended::Stepped),
-            Ok(Some(RunReply::Refused(RunRefusal::Busy))) if !step.repeated => {
-                Self::step(host, step.again())
-            }
+    fn settle(&mut self, host: &mut impl HostSide, asked: &RunRequest) -> State<H> {
+        let Ok(Some(reply)) = host.reply() else {
+            return State::NoResult(Cause::Host);
+        };
+        let exit = match (asked, &reply) {
+            (_, RunReply::Stepped) => State::Exit(Ended::Stepped),
+            (RunRequest::Read(_), RunReply::Record(_))
+            | (RunRequest::RequestEffect(_), RunReply::Effect(..)) => State::Exit(Ended::NoStep),
             _ => State::NoResult(Cause::Host),
-        }
+        };
+        self.hand(host, Event::Reply(reply), exit)
     }
 }
 
@@ -344,4 +409,234 @@ fn piped(command: &mut Command) -> io::Result<(ChildStdin, ChildStdout, Child)> 
     let input = child.stdin.take().expect("a piped input");
     let output = child.stdout.take().expect("a piped output");
     Ok((input, output, child))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::{self, Cursor, ErrorKind, Read, Sink};
+    use std::rc::Rc;
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Duration;
+
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{
+        CompartmentId, DestinationId, EffectKind, Key, OperationId, OperationState, ScopeId,
+        Serves, Task, TaskId, Timestamp,
+    };
+    use tod_core::run::{RunRefusal, RunReply, RunRequest};
+    use tod_core::verbs::{EffectRequest, WakeContext};
+
+    use super::{
+        Cause, Course, Ended, Event, HostSide, Hosting, LinkProcess, Move, finish, run_course,
+    };
+    use crate::link::{TurnEnd, write_call, write_end};
+
+    fn context() -> WakeContext {
+        let at = Timestamp::from_millis(5);
+        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
+        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
+        WakeContext::new(row, vec![], vec![], vec![], vec![])
+    }
+
+    fn guarded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, ended) = channel();
+        thread::spawn(move || done.send(run()));
+        let ended = ended.recv_timeout(Duration::from_secs(60));
+        ended.unwrap_or_else(|error| {
+            panic!("the peer's loop returns inside the hang guard: {error}")
+        })
+    }
+
+    struct Answers(Vec<RunReply>);
+
+    impl HostSide for Answers {
+        fn send(&mut self, _: &RunRequest) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn reply(&mut self) -> io::Result<Option<RunReply>> {
+            Ok(self.0.pop())
+        }
+    }
+
+    struct Moves(Vec<Move>);
+
+    impl Course for Moves {
+        fn next(&mut self, _: Event) -> Move {
+            self.0.pop().unwrap_or(Move::Exit)
+        }
+    }
+
+    #[test]
+    fn a_run_reads_stepped_only_where_the_course_exits_behind_that_reply() {
+        let asked = [Move::Ask(RunRequest::WakeContext)];
+        let ended = |replies: &[RunReply], moves: &[Move]| {
+            let replies = [replies, &[RunReply::WakeContext(context())]].concat();
+            let none: Option<LinkProcess> = None;
+            let mut course = Moves(moves.to_vec());
+            guarded(move || run_course(Answers(replies), none, &mut course))
+        };
+        assert_eq!(ended(&[], &[]), Ended::NoStep);
+        let host = Ended::NoResult(context().task.id, Cause::Host);
+        assert_eq!(ended(&[RunReply::Model(vec![])], &asked), host);
+        assert_eq!(ended(&[RunReply::Stepped], &asked), Ended::Stepped);
+        let (twice, last) = ([asked.clone(), asked].concat(), RunReply::Model(vec![]));
+        assert_eq!(ended(&[last, RunReply::Stepped], &twice), host);
+        assert_eq!(ended(&[], &[Move::Session]), Ended::OutsideTest);
+    }
+
+    #[test]
+    fn a_course_that_exits_behind_the_kind_of_reply_it_asked_for_reads_no_step() {
+        let row = context().task;
+        let to = DestinationId::new("reports").unwrap();
+        let kind = EffectKind::new("report").unwrap();
+        let id = OperationId::derive(row.compartment, row.id, row.serves, &kind, &to);
+        let read = Move::Ask(RunRequest::Read(Key::Task(row.id)));
+        let effect = EffectRequest::new(kind, to, vec![]);
+        let effect = Move::Ask(RunRequest::RequestEffect(effect));
+        let host = Ended::NoResult(row.id, Cause::Host);
+        let record = RunReply::Record(Record::Task(row));
+        let unknown = RunReply::Effect(id, OperationState::Unknown);
+        let denied = RunReply::Refused(RunRefusal::Denied);
+        for (asked, reply, expected) in [
+            (&read, &record, Ended::NoStep),
+            (&effect, &unknown, Ended::NoStep),
+            (&read, &unknown, host),
+            (&effect, &record, host),
+            (&read, &denied, host),
+            (&effect, &denied, host),
+            (&finish(vec![]), &record, host),
+            (&finish(vec![]), &unknown, host),
+        ] {
+            let replies = vec![reply.clone(), RunReply::WakeContext(context())];
+            let mut course = Moves(vec![asked.clone()]);
+            let none: Option<LinkProcess> = None;
+            let ended = guarded(move || run_course(Answers(replies), none, &mut course));
+            assert_eq!(ended, expected, "{asked:?} {reply:?}");
+        }
+    }
+
+    struct Scripted {
+        written: Vec<u8>,
+        behind: Option<ErrorKind>,
+        waited: Option<ErrorKind>,
+        ended: Rc<Cell<bool>>,
+    }
+
+    struct Output(Cursor<Vec<u8>>, Option<ErrorKind>);
+
+    impl Read for Output {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            match (self.0.read(into)?, self.1) {
+                (0, Some(kind)) => Err(kind.into()),
+                (read, _) => Ok(read),
+            }
+        }
+    }
+
+    impl Hosting for Scripted {
+        type Input = Sink;
+        type Output = Output;
+        type Child = (Option<ErrorKind>, Rc<Cell<bool>>);
+
+        fn start(self) -> io::Result<(Sink, Output, Self::Child)> {
+            let output = Output(Cursor::new(self.written), self.behind);
+            Ok((io::sink(), output, (self.waited, self.ended)))
+        }
+
+        fn end((waited, ended): Self::Child) -> io::Result<()> {
+            ended.set(true);
+            waited.map_or(Ok(()), |kind| Err(kind.into()))
+        }
+    }
+
+    struct Seen(Rc<Cell<bool>>, Vec<Event>);
+
+    impl Course for Seen {
+        fn next(&mut self, event: Event) -> Move {
+            let first = matches!(event, Event::Context(_));
+            assert_ne!(first, self.0.get(), "{event:?}");
+            self.1.push(event);
+            if first { Move::Session } else { Move::Exit }
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_session_reaches_the_course_behind_the_wait_for_the_child() {
+        let seen = |written: &[u8], behind, waited, reply: Option<RunReply>, cause| {
+            let written = written.to_vec();
+            let (run, mut events) = guarded(move || {
+                let ended = Rc::new(Cell::new(false));
+                let hosting = Scripted {
+                    written,
+                    behind,
+                    waited,
+                    ended: ended.clone(),
+                };
+                let mut replies: Vec<_> = reply.into_iter().collect();
+                replies.push(RunReply::WakeContext(context()));
+                let mut course = Seen(ended, vec![]);
+                let run = run_course(Answers(replies), Some(hosting), &mut course);
+                (run, course.1)
+            });
+            assert_eq!(run, Ended::NoResult(context().task.id, cause));
+            events.split_off(1)
+        };
+        let (mut end, mut call) = (vec![], vec![]);
+        write_end(&mut end, TurnEnd::EndTurn, b"{}").unwrap();
+        write_call(&mut call, b"x").unwrap();
+        let (longer, broken) = ([&*end, b"x"].concat(), Some(ErrorKind::ConnectionReset));
+        let framed = [Event::Ended(TurnEnd::EndTurn, b"{}".to_vec())];
+        let failed = [Event::Ended(TurnEnd::Failed, vec![])];
+        let refused = [Event::Refused(RunRefusal::Denied)];
+        let denied = Some(RunReply::Refused(RunRefusal::Denied));
+        let turn = Cause::Turn(TurnEnd::EndTurn);
+        let call_denied = Cause::Call(RunRefusal::Denied);
+        assert_eq!(seen(&end, None, None, None, turn), framed);
+        assert_eq!(seen(&[], None, None, None, Cause::Link), failed);
+        assert_eq!(seen(&longer, None, None, None, Cause::Frame), failed);
+        assert_eq!(seen(&end, broken, None, None, Cause::Link), failed);
+        assert_eq!(seen(&end, None, broken, None, Cause::Link), failed);
+        assert_eq!(seen(&call, None, None, None, Cause::Host), failed);
+        assert_eq!(seen(&call, None, None, denied, call_denied), refused);
+    }
+
+    struct Frames(Vec<u8>);
+
+    impl Hosting for Frames {
+        type Input = io::Sink;
+        type Output = io::Cursor<Vec<u8>>;
+        type Child = ();
+
+        fn start(self) -> io::Result<(io::Sink, io::Cursor<Vec<u8>>, ())> {
+            Ok((io::sink(), io::Cursor::new(self.0), ()))
+        }
+
+        fn end((): ()) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_call_and_a_session_that_broke_reach_the_course() {
+        let at = Timestamp::from_millis(5);
+        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).unwrap());
+        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
+        let context = WakeContext::new(row, vec![], vec![], vec![], vec![]);
+        let mut call = Vec::new();
+        write_call(&mut call, b"one").unwrap();
+        let denied = RunReply::Refused(RunRefusal::Denied);
+        for (frames, replies) in [
+            (call, vec![RunReply::Stepped, denied]),
+            (Vec::new(), vec![RunReply::Stepped]),
+        ] {
+            let replies = [replies, vec![RunReply::WakeContext(context.clone())]].concat();
+            let mut course = Moves(vec![Move::Ask(RunRequest::WakeContext), Move::Session]);
+            let ended =
+                guarded(move || run_course(Answers(replies), Some(Frames(frames)), &mut course));
+            assert_eq!(ended, Ended::Stepped);
+        }
+    }
 }
