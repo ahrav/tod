@@ -1510,6 +1510,30 @@ mod joined_binds {
         Worker::new(ports, runner, vec![rig.source.clone()], limits).unwrap()
     }
 
+    fn deepen(rig: &Rig, depth: usize) {
+        let mut child = rig.scope;
+        for _ in 1..depth {
+            let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            rig.put(Record::Scope(rig.scope_record(
+                child,
+                Some(parent),
+                &[rig.scope],
+            )));
+            rig.put(Record::Scope(rig.scope_record(parent, None, &[rig.scope])));
+            child = parent;
+        }
+    }
+
+    fn deliver_later_to(rig: &Rig, scope: ScopeId) {
+        let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+        let Record::SourceCursor(mut cursor) = cursor.into_record() else {
+            panic!("a source cursor under a cursor key");
+        };
+        (cursor.scope, cursor.compartment) = (scope, CompartmentId::of(scope));
+        rig.put(Record::SourceCursor(cursor));
+        rig.ports.clock().set(Timestamp::from_millis(START + 1));
+    }
+
     type GuardsAndPuts = (usize, usize);
 
     struct Page {
@@ -1523,17 +1547,7 @@ mod joined_binds {
     impl Page {
         fn of(count: usize, depth: usize) -> Self {
             let rig = Rig::new();
-            let mut child = rig.scope;
-            for _ in 1..depth {
-                let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
-                rig.put(Record::Scope(rig.scope_record(
-                    child,
-                    Some(parent),
-                    &[rig.scope],
-                )));
-                rig.put(Record::Scope(rig.scope_record(parent, None, &[rig.scope])));
-                child = parent;
-            }
+            deepen(&rig, depth);
             Self::over(rig, count)
         }
 
@@ -1859,19 +1873,59 @@ mod joined_binds {
                 scope.paused_at = paused.then(|| rig.at());
                 rig.put(Record::Scope(scope));
             }
-            let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
-            let Record::SourceCursor(mut cursor) = cursor.into_record() else {
-                panic!("a source cursor under a cursor key");
-            };
-            (cursor.scope, cursor.compartment) = (second, CompartmentId::of(second));
-            rig.put(Record::SourceCursor(cursor));
-            rig.ports.clock().set(Timestamp::from_millis(START + 1));
+            deliver_later_to(&rig, second);
             let mut page = Page::over(rig, 20);
             page.events.extend(first);
             assert_eq!(page.worker.take_in().bound, bound, "{leg}");
             assert_eq!(page.applied()[1..], commits, "{leg}");
             page.holds(bound, leg);
         }
+    }
+
+    #[test]
+    fn a_page_of_two_unbound_events_binds_by_one_commit() {
+        let mut page = Page::of(2, 1);
+        assert_eq!(page.worker.take_in().bound, 2);
+        assert_eq!(page.applied(), [(0, 1), (2, 6)]);
+        assert_eq!(page.attempts(), (2, vec![]));
+        page.holds(2, "a page of two");
+    }
+
+    #[test]
+    fn a_plan_whose_new_guard_passes_the_bound_starts_the_next_group() {
+        let rig = Rig::new();
+        deepen(&rig, 3);
+        let first: Vec<_> = (0..19)
+            .map(|n| rig.take_in(arrival(&format!("first-{n}"))))
+            .collect();
+        let second = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::Scope(rig.scope_record(second, None, &[second])));
+        deliver_later_to(&rig, second);
+        let mut page = Page::over(rig, 2);
+        page.events.extend(first);
+        assert_eq!(page.worker.take_in().bound, 21);
+        assert_eq!(
+            page.applied()[1..],
+            [(4, 57), (2, 6)],
+            "three puts more would make 64, and the new guard makes 65"
+        );
+        assert_eq!(page.attempts(), (3, vec![]));
+        page.holds(21, "a new guard at the fit");
+    }
+
+    #[test]
+    fn a_group_planned_again_takes_the_event_whose_first_plan_failed() {
+        let mut page = Page::of(64, 1);
+        let failed = Key::Event(page.events[5]);
+        let kind = PortErrorKind::Unavailable;
+        page.store.fail_get_of(failed.clone(), kind);
+        page.behind_the_cursor(page.store_scope_writes(1));
+        assert_eq!(page.worker.take_in().bound, 64);
+        assert_eq!(page.store.ran().read_faults, 1, "the fault fired");
+        assert_eq!(page.attempts(), (6, store_scope_conflicts(1)));
+        assert_eq!(page.applied()[1..], [(2, 60), (2, 60), (2, 60), (2, 12)]);
+        assert_eq!(page.store.reads(&failed), 2);
+        page.holds(64, "a failed plan and its group's refused commit");
     }
 
     #[test]
