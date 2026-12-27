@@ -185,6 +185,13 @@ mod tests {
             let line = cost_line(Cost::from_billionths(settled), reports);
             assert_eq!(line, None, "{settled} over {reports}");
         }
+        for micros in (1..1_000).filter(|micros| micros % 10 != 0) {
+            let settled = Cost::from_billionths(micros * 1_000);
+            let expected = format!(
+                r#"tod-measure {{"measure": "cost_per_accepted_report", "value": 0.000{micros:03}}}"#
+            );
+            assert_eq!(cost_line(settled, 1), Some(expected));
+        }
     }
 
     #[test]

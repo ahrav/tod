@@ -841,7 +841,7 @@ mod acceptance {
                     report(&Scripted::MatchKnown, |kind| kind.baseline),
                 ];
                 for line in lines.iter().map(String::as_str).chain([SCOPE]) {
-                    let text = format!("\n{line}\n");
+                    let text = format!("{line}\n");
                     eprint!("{text}");
                 }
                 assert_eq!(
@@ -864,6 +864,23 @@ mod measure {
     use crate::cost::read;
     use crate::pairs::{Pair, pairs};
     use crate::version::BODY;
+
+    #[test]
+    fn the_paired_report_writes_three_records_to_standard_error() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acceptance::p7::paired::act_and_abstain_are_reported_beside_the_scripted_baseline",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let records = String::from_utf8(child.stderr).unwrap();
+        assert!(child.status.success(), "{records}");
+        assert_eq!(records.lines().count(), 3, "{records:?}");
+        assert!(records.lines().all(|line| line.starts_with("act-abstain ")));
+        assert!(records.ends_with('\n'));
+    }
 
     fn price_of_a_call() -> u64 {
         let request = ProviderRequest {
@@ -893,6 +910,16 @@ mod measure {
             read(pairs, &mut out);
             assert_eq!(String::from_utf8(out), Ok(format!("{line}\n")));
         }
+    }
+
+    #[test]
+    fn an_output_error_after_a_short_write_fails_the_reading() {
+        let mut prefix = [0; 8];
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read(&pairs()[..1], &mut prefix.as_mut_slice());
+        }));
+        assert!(failed.is_err());
+        assert_eq!(&prefix, b"tod-meas");
     }
 
     #[test]

@@ -42,8 +42,10 @@ costs nothing, so a run that settled no spend gives no reading.
 and add a second call site of the worker's pass, which a source check of the service forbids. The bench file mounts it by
 path with the world, the pairs and the version. The bench's table in the manifest keeps its bytes and names no feature.
 
-**A failed run** panics. The bench's hook writes the panic as one line on standard error, standard output stays empty, and
-the process ends with a failure status. No case runs the bench's `main` as a child:
+**A failed run** panics. The bench's hook writes the panic as one line on standard error, and the process ends with a
+failure status. The bench computes the whole line before writing it. A failure during computation leaves standard output
+empty. If standard output accepts a prefix and then fails, the prefix remains; a reader accepts a measurement only after
+a successful exit and a complete line. No case runs the bench's `main` as a child:
 `measure::the_bench_reads_the_settled_spend_over_the_confirmed_reports` runs `read` over a writer.
 
 **What leaves the library.** `BUDGETS`, `budget_line` and `print_budget_line` leave. The unit case
