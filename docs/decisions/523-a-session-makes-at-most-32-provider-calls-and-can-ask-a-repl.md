@@ -60,6 +60,10 @@ writes it from typed values. The job's raw result line stands in no payload.
   `Plain` alone repeats its step." It stands for every call that has a send left, and so for each call under `Plain`. A
   first `Busy` that answers send 32 of a triage session gets no repeat.
 - The same file's table of the four events that the loop hands over. `Cut` is a fifth.
+- The same file: "Under the triage course `Ended::NoStep` is also the ending of three ways out behind the wake context."
+  With this ticket five ways out end so: those three, the cut and a second `Session` move. The first of the three names "an
+  operation that is not `Confirmed`". By row W3 of this ticket the course requests a `Dispatched` row again, and an
+  `Intended` row whose stored bytes the launch read.
 
 For the act `replay` these end:
 

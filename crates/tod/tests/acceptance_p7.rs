@@ -557,7 +557,7 @@ mod acceptance {
                 let failure = Failure::draw(&mut draw);
                 let new = Drawn::said_new(&mut draw, &failure);
                 case.unrelated(&mut draw);
-                let parked = case.asks_a_replay(&new, Ended::NoStep);
+                let parked = case.asks_a_replay(&new, Ended::NoResult(tod::peer::Cause::Host));
                 let key = case.world.finish(parked.job, "exited 1");
                 let now = case.world.now().as_millis();
                 case.world.set_clock(Timestamp::from_millis(now + 1_000));
