@@ -306,6 +306,71 @@ fn a_course_hears_one_failed_turn_for_a_session_refused_at_its_names_and_none_fo
     }
 }
 
+#[test]
+fn a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_their_compare() {
+    use tod::peer::{Course, Event, Move, run_course};
+
+    struct Capped(u32, Vec<Event>);
+
+    impl Course for Capped {
+        fn next(&mut self, event: Event) -> Move {
+            let first = matches!(event, Event::Context(_));
+            self.1.push(event);
+            if first { Move::Session } else { Move::Exit }
+        }
+
+        fn call_cap(&self) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
+    let own: Vec<&str> = OWN.split_inclusive('\n').collect();
+    let equal = [lines[0], lines[1], lines[2], own[3]].concat();
+    let calls = |count: usize| frame(|frame| write_call(frame, b"body")).repeat(count);
+    let served = |turns: usize| {
+        let written = |answer: &[u8]| Entry::Wrote(frame(|frame| write_answer(frame, answer)));
+        let asked = Entry::Sent(RunRequest::ProviderCall(b"body".to_vec()));
+        let turns = (0..turns).flat_map(|_| [asked.clone(), written(b"answer")]);
+        let ended = turns.chain([Entry::Ended]);
+        [written(b"")].into_iter().chain(ended).collect::<Vec<_>>()
+    };
+    let RunReply::WakeContext(woken) = context() else {
+        panic!("the reply that holds a context");
+    };
+    let cut = (Event::Cut, Ended::NoStep);
+    let quiet = Event::Ended(TurnEnd::EndTurn, QUIET.as_bytes().to_vec());
+    let ended = (quiet, unfinished(Cause::Turn(TurnEnd::EndTurn)));
+    let failed = Event::Ended(TurnEnd::Failed, Vec::new());
+    let refused = (failed, unfinished(Cause::Unit));
+    let (same, spent) = (&*equal, [calls(1), session()].concat());
+    for (cap, own, link, behind, turns, (event, end)) in [
+        (2, Some(OWN), LINK, calls(3), Some(2), cut.clone()),
+        (2, Some(OWN), LINK, spent, Some(2), ended),
+        (0, Some(OWN), LINK, calls(1), Some(0), cut),
+        (0, Some(OWN), same, calls(1), None, refused.clone()),
+        (0, None, LINK, calls(1), None, refused),
+    ] {
+        let rest = turns.map_or_else(|| vec![Entry::Ended], served);
+        let log = Log::default();
+        let unit = ScriptedUnit {
+            log: log.clone(),
+            own,
+            frames: Some([names(link), behind].concat()),
+            reads: true,
+        };
+        let answer = RunReply::Model(b"answer".to_vec());
+        let replies = [context(), answer.clone(), answer.clone(), answer];
+        let mut course = Capped(cap, Vec::new());
+        let found = run_course(Host(log.clone(), replies.into()), Some(unit), &mut course);
+        let heard = [Event::Context(woken.clone()), event];
+        assert_eq!(course.1, heard, "a cap of {cap}, {own:?}, {link:?}");
+        assert_eq!(found, end, "a cap of {cap}, {own:?}, {link:?}");
+        let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*log, opened(&rest), "a cap of {cap}, {own:?}, {link:?}");
+    }
+}
+
 struct LiveLink {
     words: Vec<OsString>,
     own: Vec<u8>,
