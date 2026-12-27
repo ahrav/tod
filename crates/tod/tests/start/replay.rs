@@ -430,3 +430,83 @@ fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next
     drop((board, stepper, file, wired));
     case.finish();
 }
+
+#[test]
+fn a_failed_mark_ends_the_loop_ahead_of_that_pass_s_step() {
+    let (case, clock) = (Case::new("start-unstepped"), StoreClock::at(START));
+    let leaves = watched(sandbox(&case.layout()), false, |sandbox| {
+        fs::rename(sandbox, sandbox.with_file_name("aside")).expect("the directory leaves");
+    });
+    let steps = Arc::new(AtomicUsize::new(0));
+    let (away, counted) = (sandbox(&case.layout()), Arc::clone(&steps));
+    let stops = support::stops(move |stop| {
+        if matches!(stop, Stop::Stepped(_)) && !away.exists() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        leaves(stop);
+    });
+    let status = served(
+        case.root(),
+        &clock,
+        on_launch(),
+        vec![posts()],
+        stops,
+        &Slot::default(),
+    );
+    assert_eq!(status, 1, "the failed mark ends the loop");
+    assert!(!sandbox(&case.layout()).exists(), "the directory left");
+    let steps = steps.load(Ordering::SeqCst);
+    assert_eq!(steps, 0, "steps behind the failed mark");
+    case.finish();
+}
+
+#[test]
+fn a_paused_store_s_result_is_handed_over_and_the_loop_s_append_calls_no_wake() {
+    configured::close_inherited();
+    let (case, clock) = (Case::new("start-paused"), StoreClock::at(START));
+    let wired = configured::wired(&case, configured::names(), on_launch());
+    let wired = wired.expect("the configured root wires");
+    let jobs = wired.agent.as_ref().and_then(|made| made.jobs.clone());
+    let jobs = jobs.expect("the adapter");
+    let instance = jobs.provision(task(), Timestamp::from_millis(START + 1));
+    let submitted = jobs.submit(instance.expect("an instance"), run_id(1), &[COMMAND_V1]);
+    submitted.expect("the job is recorded");
+    drop(wired);
+    support::pause(&case.layout(), &clock);
+    let (keys, wakes) = (support::keys(), Arc::new(AtomicUsize::new(0)));
+    let (client, counted) = (Client::new(&keys), Arc::clone(&wakes));
+    let wait = configured::wait(&keys, Vec::new());
+    let mut host = support::host(&clock, wait, support::no_stops());
+    host.wake = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    host.on_launch = on_launch();
+    let status = configured::entry(case.root(), host, &client.program(), configured::names());
+    assert_eq!(status, 0);
+    assert_eq!(appended(&case.layout()), 1, "the result alone");
+    assert_eq!(job(&sandbox(&case.layout())), ["job", "result", "sent"]);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "a paused store runs no task"
+    );
+    client.finish();
+    case.finish();
+}
+
+#[test]
+fn a_start_that_is_refused_or_not_configured_makes_no_sandbox_directory() {
+    configured::close_inherited();
+    let case = Case::new("start-sandbox-none");
+    let start = |names| configured::wired(&case, names, on_launch());
+    let dir = sandbox(&case.layout());
+    let unconfigured = start(tod::serve::agent::Names::default()).is_some();
+    assert!(unconfigured, "an unconfigured start");
+    assert!(!dir.exists(), "an unconfigured start makes none");
+    let refused = start(configured::names()).is_none();
+    assert!(refused, "the root holds intake alone");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    assert!(!dir.exists(), "a refused root is left as it stood");
+    case.finish();
+}

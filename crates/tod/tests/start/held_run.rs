@@ -138,3 +138,56 @@ fn the_runner_gives_a_word_where_a_reply_is_lost() {
     drop(runner);
     case.finish();
 }
+
+#[test]
+fn a_run_keeps_the_function_of_its_submit_and_that_function_can_poll_the_runner() {
+    let case = Case::new("start-called");
+    let gate = gate(&case, "gate");
+    let role = gate.to_str().expect("a UTF-8 path");
+    let host = peer::Host::new(peer::launch(PART, role, 0, GRACE));
+    let (polls, polled) = mpsc::channel();
+    let own = Arc::downgrade(&host.0);
+    host.0.on_ready(|| {});
+    host.0.on_ready(move || {
+        let polled = own.upgrade().map(|runner| runner.poll(run_id(1), task()));
+        let _ = polls.send(polled);
+    });
+    assert_eq!(host.submit(run_id(1)), Ok(Submitted::New));
+    let (later, words) = mpsc::channel();
+    host.0.on_ready(move || {
+        let _ = later.send(());
+    });
+    open(&gate);
+    let polled = polled.recv_timeout(HANG_GUARD);
+    let polled = polled.expect("the function of the submit polls the runner");
+    let request = RunRequest::WakeContext;
+    assert_eq!(polled, Some(Ok(RunPoll::Asked { seq: 1, request })));
+    let later = words.try_recv();
+    assert_eq!(later, Err(mpsc::TryRecvError::Empty), "the later function");
+    drop(host);
+    case.finish();
+}
+
+const UNREAD: &str = "held_run::unread";
+
+#[test]
+fn unread() {
+    peer::play(|_, _| {
+        Part::Peer(Box::new(|peer: &mut Peer| {
+            peer.write_raw(&[0; tod_runner_child::wire::HEADER_LEN]);
+        }))
+    });
+}
+
+#[test]
+fn a_request_that_does_not_read_gives_a_word() {
+    let host = peer::Host::new(peer::launch(UNREAD, "", 0, GRACE));
+    let (ready, word) = mpsc::channel();
+    host.0.on_ready(move || {
+        let _ = ready.send(());
+    });
+    assert_eq!(host.submit(run_id(1)), Ok(Submitted::New));
+    let word = word.recv_timeout(HANG_GUARD);
+    word.expect("the word of a request that does not read");
+    assert_eq!(host.poll(run_id(1)), Ok(RunPoll::Ended(RunEnd::Broken)));
+}
