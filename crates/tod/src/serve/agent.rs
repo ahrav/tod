@@ -65,7 +65,7 @@ mod configured {
     use std::path::{Path, PathBuf};
 
     use tod_core::ports::clock::Clock;
-    use tod_model_cli::{ChildClient, ModelCli, fits_model, fits_region};
+    use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
@@ -137,6 +137,7 @@ mod configured {
                 home: home.to_path_buf(),
                 deadline_ms: DEADLINE_MS,
                 clock: clock.clone(),
+                attempts: Attempts::default(),
             });
             let version = version(b"", MAX_OUTPUT);
             Ok(Made {

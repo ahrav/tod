@@ -10,7 +10,7 @@ use tod::serve::agent::{self, Agent, Names, OnLaunch};
 use tod::serve::wire::{self, Wired};
 use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
-use tod_model_cli::Values;
+use tod_model_cli::{REAP_MS, Values};
 
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
@@ -190,7 +190,7 @@ fn the_instruction_version_names_the_goal_and_the_output_limit() {
 
 #[test]
 fn the_deadline_with_the_client_s_start_and_reap_stands_under_the_kernel_s_bound_on_a_call() {
-    let (deadline, start_and_reap) = (agent::DEADLINE_MS, 1_000);
+    let (deadline, start_and_reap) = (agent::DEADLINE_MS, 1_000 + REAP_MS);
     let bound = tod_kernel::CALL_BOUND_MS;
     assert!(deadline + start_and_reap <= bound, "{deadline} {bound}");
 }
