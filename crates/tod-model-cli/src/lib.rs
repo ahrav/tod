@@ -1,21 +1,26 @@
 #![forbid(unsafe_code)]
 
+mod budget;
+mod child;
 mod ended;
 mod form;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::json;
 use tod_core::port_error::PortError;
+use tod_core::ports::clock::Clock;
 use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, ProviderRequest, Submitted,
     Usage,
 };
 use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
+use budget::Budget;
+pub use child::ChildClient;
 pub use ended::MAX_ANSWER_LEN;
 use ended::{Object, Part};
 
@@ -74,14 +79,21 @@ pub struct Values {
     pub price_out: NonZeroU64,
     /// The most input tokens the service counts beyond a body's bytes.
     pub framing: u64,
-    /// The first entry in `regions` selects the request region. An empty `regions` list causes `exchange` to return
-    /// `unsent("no region is given")` before attempting the request.
+    /// `Budget::admit` picks the first entry of `regions` with the smallest `held(region)`. An empty `regions` makes
+    /// `Budget::admit` return `unsent("no region is given")`.
     pub regions: Vec<String>,
+    /// Each region admits up to `budget` units per `window_ms`. A call's units are the bytes of its prompt (`call`) or
+    /// its body (`forward`), plus `framing` and its output limit.
+    pub budget: u64,
+    /// A call's units count against its region's `budget` until the clock passed to `ModelCli::new` reads at least
+    /// `window_ms` milliseconds past admission.
+    pub window_ms: NonZeroU64,
 }
 
 pub struct ModelCli {
     values: Values,
     client: Box<dyn Client>,
+    budget: Budget,
     spent: Mutex<BTreeSet<CorrelationId>>,
     submitted: Mutex<BTreeSet<CorrelationId>>,
 }
@@ -98,10 +110,11 @@ fn insert(ids: &Mutex<BTreeSet<CorrelationId>>, id: CorrelationId) -> bool {
 
 impl ModelCli {
     #[must_use]
-    pub fn new(values: Values, client: Box<dyn Client>) -> Self {
+    pub fn new(values: Values, client: Box<dyn Client>, clock: Arc<dyn Clock>) -> Self {
         Self {
             values,
             client,
+            budget: Budget::new(clock),
             spent: Mutex::default(),
             submitted: Mutex::default(),
         }
@@ -118,16 +131,27 @@ impl ModelCli {
         fresh.ok_or_else(|| unsent("the correlation id is spent"))
     }
 
+    fn admit(&self, model: &ModelVersion, len: u64, max_output: u32) -> Result<&str, ModelError> {
+        if !child::fits_model(model.as_str()) {
+            return Err(unsent("the model reference is outside its form"));
+        }
+        let mut regions = self.values.regions.iter();
+        if !regions.all(|region| child::fits_region(region)) {
+            return Err(unsent("a given region is outside its form"));
+        }
+        let units = len
+            .checked_add(self.values.framing)
+            .and_then(|input| input.checked_add(u64::from(max_output)))
+            .ok_or_else(|| unsent("the call is above a region's whole budget"))?;
+        self.budget.admit(&self.values, units)
+    }
+
     fn exchange<C: DeserializeOwned>(
         &self,
         model: &ModelVersion,
         body: &[u8],
-        quote: Cost,
+        (region, quote): (&str, Cost),
     ) -> Result<(ModelAnswer, Vec<C>), ModelError> {
-        let regions = &self.values.regions;
-        let region = regions
-            .first()
-            .ok_or_else(|| unsent("no region is given"))?;
         let exchange = self.client.attempt(region, model, body);
         let cost = |usage: Usage| self.price(usage.input, usage.output).min(quote);
         match exchange.ending {
@@ -192,6 +216,7 @@ impl ModelAccess for ModelCli {
         let body = prompt_body(prompt, breakpoints, max_output)
             .ok_or_else(|| unsent("a part of the prompt is no UTF-8 text"))?;
         let quote = self.quote(model, prompt.len() as u64, max_output);
+        let quote = (self.admit(model, prompt.len() as u64, max_output)?, quote);
         let (mut answer, parts) = self.exchange::<Object<Part>>(model, &body, quote)?;
         answer.output = ended::joined(&answer.output, &parts)
             .ok_or_else(|| ended::fault(Ending::Exited(0), &[]))?;
@@ -213,6 +238,7 @@ impl ModelAccess for ModelCli {
             return Err(unsent("the body is outside the form"));
         }
         let quote = self.quote(model, body.len() as u64, max_output);
+        let quote = (self.admit(model, body.len() as u64, max_output)?, quote);
         let (answer, _) = self.exchange::<IgnoredAny>(model, body, quote)?;
         Ok(answer)
     }

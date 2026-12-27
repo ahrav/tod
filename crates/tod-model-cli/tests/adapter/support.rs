@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
+use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ProviderRequest};
 use tod_core::records::{CorrelationId, ModelVersion, Timestamp};
 use tod_model_cli::{Client, Ending, Exchange, ModelCli, Values};
@@ -78,14 +79,20 @@ pub fn answered(output: impl AsRef<[u8]>) -> Exchange {
     }
 }
 
-pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
-    let values = Values {
+pub fn values(regions: &[&str]) -> Values {
+    Values {
         price_in: NonZeroU64::new(15_000).expect("a price"),
         price_out: NonZeroU64::new(75_000).expect("a price"),
         framing: 64,
         regions: regions.iter().map(|&region| region.to_owned()).collect(),
-    };
-    ModelCli::new(values, Box::new(client.clone()))
+        budget: u64::MAX,
+        window_ms: NonZeroU64::MIN,
+    }
+}
+
+pub fn adapter(client: &Scripted, regions: &[&str]) -> ModelCli {
+    let clock = InMemoryClock::ticking(Timestamp::from_millis(1));
+    ModelCli::new(values(regions), Box::new(client.clone()), Arc::new(clock))
 }
 
 pub fn model() -> ModelVersion {
