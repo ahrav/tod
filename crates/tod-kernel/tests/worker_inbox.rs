@@ -2020,6 +2020,29 @@ mod joined_binds {
     }
 
     #[test]
+    fn the_binds_of_a_page_end_and_read_no_event_once_more_than_their_plans() {
+        let paused = Page::of(2, 1);
+        paused.rig.pause();
+        let legs = [
+            ("a page of two", Page::of(2, 1), 0, 1, 2),
+            ("a paused page of two", paused, 0, 1, 0),
+            ("a row the group refuses", Page::of(21, 1), 20, 2, 21),
+            ("a chain that no bind fits", Page::of(2, 62), 0, 4, 0),
+        ];
+        for (leg, mut page, at, reads, bound) in legs {
+            let key = Key::Event(page.events[at]);
+            for _ in 0..reads {
+                page.store.before_get(key.clone(), || {});
+            }
+            let over = move || panic!("{leg}: event {at} is read more than {reads} times");
+            page.store.before_get(key.clone(), over);
+            assert_eq!(page.worker.take_in().bound, bound, "{leg}");
+            assert_eq!(page.store.reads(&key), reads, "{leg}");
+            page.holds(bound, leg);
+        }
+    }
+
+    #[test]
     fn a_refused_group_is_planned_again_with_the_event_whose_plan_failed() {
         let mut page = Page::of(64, 1);
         let failed = Key::Event(page.events[5]);
