@@ -98,9 +98,10 @@ takes the byte order and the salts from that header, so its verdict rests on a w
 the review. A frame whose page or mark changed keeps the stored sum from which its writer went on, so the walk goes on
 from that one. Over a frame that lost its stored sum, the writer's sum is the one computed. Behind two neighbouring
 frames that each lost their stored sum, the third sum alone is the writer's, and a sole later commit chains from it. No
-sound log chains through the third sum, since a frame whose first 8 bytes and page stand as written while its stored sum
-does not is no state that a kill or a power cut leaves. Three neighbouring frames that each lost their stored sum are a
-limit.
+sound log is refused through the third sum: a frame whose first 8 bytes and page stand as written while its stored sum
+does not is no state that a kill or a power cut leaves. One exception is read, not laid: a commit in flight that writes
+equal bytes over a failed commit's frames. The mark behind such frames is that commit's own, and the log opens. Three
+neighbouring frames that each lost their stored sum are a limit.
 
 ## Why
 
