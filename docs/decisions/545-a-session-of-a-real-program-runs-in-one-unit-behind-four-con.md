@@ -71,10 +71,25 @@ the procfs. The link goes on behind exactly one value. At any other count, at a 
 read, it writes `tod link: /proc did not read as the link's own process table` and exits with the failed status: it
 writes no frame, binds nothing and starts nothing. The link under the test variable reads no such file.
 
-The check reads what is mounted at `/proc` when the link starts, and nothing later or elsewhere. It does not show that
-no other procfs stands at another path. It reads no capability either. A wrapper that maps the user to root in a user
-namespace of its own, as `unshare --user --map-root-user` does, leaves the program authority over the mounts. The
-program could then unmount that procfs and uncover the host's table. This was read in the kernel's source and not run.
+The check reads what is mounted at `/proc` when the link starts, and nothing later or elsewhere.
+
+**The capabilities.** The wrapper has a second duty: it hands its command no capability. It maps the current user, as
+`unshare --user --map-current-user` does, or it drops its capabilities behind its mounts and ahead of the words. A
+wrapper that maps the user to root in a user namespace of its own, as `unshare --user --map-root-user` does, leaves the
+program authority over the mounts. The program could then unmount the wrapper's procfs and uncover the host's process
+table. That table opens writes that the kernel guards by the file's owner alone, such as `oom_score_adj`, and entries
+that every user may read, such as `cmdline`. This was read in the kernel's source and not run.
+
+So the link also reads the lines `CapPrm` and `CapEff` of that status text, behind the check of the process table and
+ahead of its frame. It goes on only where both lines stand and each holds exactly one hexadecimal number, zero.
+Otherwise it writes `tod link: the link holds a capability` and exits with the failed status: it writes no frame, binds
+nothing and starts nothing. A deployment whose wrapper words map root starts no session until those words change.
+
+The check shows one thing: the program holds at its start no capability by which it could unmount the procfs at `/proc`.
+That rests on `NoNewPrivileges=yes` of the unit's list, which keeps the start of the program from adding one. The two
+cases that hold the word list as a literal pin that word. The link does not read its `NoNewPrivs` line, since the
+workspace's live cases start the link outside a unit. A procfs at another path is not judged, and this is no proof of
+containment.
 
 **The new words.** #509's grammar holds the two directories, the pairs, `--` and the program. A new word is an option of
 two words, `--<name>` and its value, directly behind the two directories. Every line with one was refused before, since

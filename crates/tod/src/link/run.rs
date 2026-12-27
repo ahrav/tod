@@ -16,6 +16,7 @@ use crate::serve::setup::SINK_FLAGS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unstarted {
     Processes,
+    Capability,
     Unadmitted,
     Prompt,
     Listener,
@@ -27,6 +28,7 @@ impl Unstarted {
     pub const fn line(self) -> &'static str {
         match self {
             Self::Processes => "tod link: /proc did not read as the link's own process table",
+            Self::Capability => "tod link: the link holds a capability",
             Self::Unadmitted => "tod link: the peer admitted no session",
             Self::Prompt => "tod link: the prompt did not read",
             Self::Listener => "tod link: the listener did not bind",
@@ -69,6 +71,9 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
 fn admitted(status: &str, output: &mut impl Write, input: &mut impl Read) -> Result<(), Unstarted> {
     if !names::own_table(status) {
         return Err(Unstarted::Processes);
+    }
+    if !names::no_capability(status) {
+        return Err(Unstarted::Capability);
     }
     let reported = names::own().and_then(|own| write_names(output, &own));
     if reported.is_ok() && read_answer(input).is_ok_and(|answer| answer.is_empty()) {

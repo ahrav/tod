@@ -186,17 +186,16 @@ fn a_live_link_takes_no_empty_frame_of_another_kind_as_its_answer() {
     });
 }
 
-const NAMESPACES: [&str; 5] = [
-    "--user",
-    "--map-root-user",
-    "--pid",
-    "--fork",
-    "--kill-child",
-];
+const NAMESPACES: [&str; 3] = ["--pid", "--fork", "--kill-child"];
 
 #[test]
 fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone() {
-    let mounted = [&NAMESPACES[..], &["--mount-proc"]].concat();
+    let wrapper = |user: &'static str, own: &[&'static str]| {
+        [&["--user", user], &NAMESPACES[..], own].concat()
+    };
+    let outer = wrapper("--map-current-user", &[]);
+    let rooted = wrapper("--map-root-user", &["--mount-proc"]);
+    let mounted = wrapper("--map-current-user", &["--mount-proc"]);
     let probe = Command::new("unshare").args(&mounted).arg("true").output();
     if !probe.is_ok_and(|probe| probe.status.success()) {
         eprintln!(
@@ -214,8 +213,10 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
             wrapped.args(link.get_args()).env_remove(VARIABLE);
             Live::of(case, wrapped)
         };
-        let outer = behind("live-outer-procfs", &NAMESPACES);
+        let outer = behind("live-outer-procfs", &outer);
         outer.refused("tod link: /proc did not read as the link's own process table");
+        let rooted = behind("live-rooted", &rooted);
+        rooted.refused("tod link: the link holds a capability");
         let mut live = behind("live-own-procfs", &mounted);
         let names = read_names(&mut live.frames).expect("the link's first frame");
         let names = String::from_utf8(names).expect("four names");

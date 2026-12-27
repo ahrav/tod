@@ -32,6 +32,18 @@ pub fn own_table(status: &str) -> bool {
     matches!(first, Some(Ok(_))) && ids.next().is_none()
 }
 
+/// `no_capability` returns `true` when the `CapPrm` and `CapEff` fields in `/proc/self/status` each contain one
+/// hexadecimal number and both numbers are zero.
+#[must_use]
+pub fn no_capability(status: &str) -> bool {
+    ["CapPrm:", "CapEff:"].iter().all(|name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        let mut sets = line.unwrap_or_default().split_whitespace();
+        let zero = |set: &str| set.bytes().all(|digit| digit == b'0');
+        sets.next().is_some_and(zero) && sets.next().is_none()
+    })
+}
+
 fn numbers(names: &[u8]) -> Option<[u64; 4]> {
     let mut lines = std::str::from_utf8(names).ok()?.split_inclusive('\n');
     let mut numbers = [0; 4];
