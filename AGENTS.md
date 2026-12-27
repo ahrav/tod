@@ -25,8 +25,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   It passes where the host also lets a process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a
   process of the same user (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in
   `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed
-  program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`. The queued-request
-  cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's shutdown.
+  program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`; in
+  `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. The
+  queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
+  shutdown.
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
@@ -35,8 +37,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
-  descriptor check, whose feature no default build of `tod` holds
+- `cargo nextest run -p tod --features runner-child --test start`, the cases behind the feature `runner-child`, which
+  no default build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer` and the wired
+  cases of a session
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`
