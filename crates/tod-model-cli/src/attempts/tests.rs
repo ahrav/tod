@@ -1,19 +1,24 @@
-use std::cell::Cell;
-use std::fs::{self, File};
+use std::cell::{Cell, RefCell};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::symlink;
+use std::num::NonZeroU64;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use tod_core::ports::clock::Clock;
-use tod_core::records::{ModelVersion, Timestamp};
+use tod_core::ports::model_access::{ModelAccess, ModelFault, ProviderRequest};
+use tod_core::records::{CorrelationId, Cost, ModelVersion, Timestamp};
 
-use super::{Attempts, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of};
-use crate::{ChildClient, Client, Ending};
+use super::{
+    Attempts, Bytes, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of, failed_start,
+};
+use crate::child::hold;
+use crate::{ChildClient, Client, Ending, ModelCli, Values};
 
 #[derive(Clone, Copy)]
 enum Kills {
@@ -25,6 +30,16 @@ enum Kills {
 thread_local! {
     static KILLS: Cell<Kills> = const { Cell::new(Kills::Sent) };
     static ASKED: Cell<u32> = const { Cell::new(0) };
+    static NEXT_START: Cell<Option<i32>> = const { Cell::new(None) };
+    static BUFFERS: RefCell<Vec<Weak<Bytes>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn start_error() -> Option<io::Error> {
+    NEXT_START.take().map(io::Error::from_raw_os_error)
+}
+
+pub(super) fn list(buffer: &Weak<Bytes>) {
+    BUFFERS.with_borrow_mut(|buffers| buffers.push(buffer.clone()));
 }
 
 pub(super) fn kill_answer() -> Option<io::Result<()>> {
@@ -137,6 +152,16 @@ impl World {
         }
     }
 
+    fn script(&self, name: &str, text: &str) -> PathBuf {
+        let write = r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#;
+        let written = Command::new("/bin/sh")
+            .args(["-c", write, "write", name, text])
+            .current_dir(&self.client.home)
+            .status();
+        assert!(written.is_ok_and(|status| status.success()));
+        self.client.home.join(name)
+    }
+
     fn attempt(&self) -> Ending {
         let model = ModelVersion::new("model-1").expect("a valid label");
         self.client.attempt("region-a", &model, b"").ending
@@ -167,7 +192,7 @@ impl World {
 
     fn kept(&self) -> Vec<(String, bool)> {
         let state = self.client.attempts.state();
-        let kept = state.kept.iter();
+        let kept = state.kept.iter().flat_map(|kept| &kept.child);
         kept.map(|kept| (kept.child.id().to_string(), kept.killed))
             .collect()
     }
@@ -509,7 +534,8 @@ fn a_child_given_up_beside_attempts_in_flight_leaves_the_count_once_and_holds_no
         ]
     };
     let state = world.client.attempts.state();
-    let held: Vec<_> = state.kept.iter().map(ends).collect();
+    let kept = state.kept.iter().flat_map(|kept| &kept.child);
+    let held: Vec<_> = kept.map(ends).collect();
     drop(state);
     assert_eq!(held, [[false; 3]], "the entry holds no pipe end");
     drop(flights);
@@ -517,4 +543,153 @@ fn a_child_given_up_beside_attempts_in_flight_leaves_the_count_once_and_holds_no
     assert_eq!(world.end_children(), ["0"]);
     assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
     assert!(!stands(&pid));
+}
+
+fn model() -> ModelVersion {
+    ModelVersion::new("model-1").expect("a valid label")
+}
+
+fn seen(mut ready: impl FnMut() -> bool) {
+    let came = (0..POLLS).any(|_| {
+        thread::yield_now();
+        ready()
+    });
+    assert!(came, "nothing came in {POLLS} polls");
+}
+
+#[test]
+fn an_attempt_whose_pipes_outlive_its_child_leaves_one_entry_and_no_buffer() {
+    let holds = r#"exec 3< hold
+while [ -d /proc/$$ ]; do :; done
+echo $$ >> pids
+read -r line <&3"#;
+    let output = format!("( {holds} ) &");
+    let input = format!("exec 4<&0 0< /dev/null\n( {holds} ) > /dev/null 2>&1 &");
+    let long = vec![b' '; 200_000];
+    for (case, script, body, end, threads) in [
+        ("holds-output", &output, &[][..], Some(DEADLINE), 2),
+        ("holds-input", &input, &long[..], Some(DEADLINE), 1),
+        ("holds-panic", &output, &[][..], None, 2),
+    ] {
+        let mut world = World::new(case, Kills::Sent, &[end]);
+        world.client.path = world.script("holder", script);
+        let attempt = || world.client.attempt("region-a", &model(), body).ending;
+        let ending = catch_unwind(AssertUnwindSafe(attempt)).ok();
+        assert_eq!(ending, end.map(|_| Ending::Killed), "{case}");
+        let alive: Vec<_> = BUFFERS.take().iter().map(Weak::strong_count).collect();
+        assert_eq!(alive, [0; 3], "{case}: no buffer behind the return");
+        let one = "Attempts { in_flight: 0, kept: 1 }";
+        assert_eq!(world.shown(), one, "{case}");
+        assert!(world.kept().is_empty(), "{case}: the child is collected");
+        let blocked = || {
+            let state = world.client.attempts.state();
+            let threads = state.kept[0].threads.iter();
+            threads.filter(|thread| !thread.is_finished()).count()
+        };
+        seen(|| blocked() == threads);
+        drop(world.client.attempts.admit());
+        assert_eq!(world.shown(), one, "{case}: the pipe is still held");
+        (&world.hold)
+            .write_all(b"\n")
+            .expect("the hold takes a line");
+        seen(|| blocked() == 0);
+        drop(world.client.attempts.admit());
+        assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
+    }
+}
+
+#[test]
+fn a_thread_that_waits_in_its_read_holds_no_byte_once_its_attempt_let_the_buffer_go() {
+    let (reader, mut writer) = io::pipe().expect("a pipe");
+    let pipe = hold(reader, 1_024).expect("a thread");
+    let buffer = BUFFERS.take().remove(0);
+    let bytes = |buffer: &Bytes| buffer.lock().expect("no panic under the lock").clone();
+    writer.write_all(b"held").expect("the pipe takes the bytes");
+    seen(|| bytes(&buffer.upgrade().expect("the attempt's own")) == b"held");
+    let appending = buffer.upgrade().expect("the attempt's own");
+    let thread = pipe.release();
+    assert_eq!(bytes(&appending), b"", "an append's handle keeps no byte");
+    drop(appending);
+    seen(|| buffer.strong_count() == 0);
+    let further = vec![b'f'; 1_048_576];
+    writer.write_all(&further).expect("the thread reads on");
+    assert_eq!(buffer.strong_count(), 0);
+    assert!(!thread.is_finished(), "the thread waits for the pipe's end");
+    drop(writer);
+    assert!(thread.join().is_ok_and(|read| read.is_ok()));
+}
+
+fn refused(world: &World, path: &Path) -> (ModelFault, String) {
+    let client = ChildClient {
+        path: path.to_owned(),
+        home: world.client.home.clone(),
+        deadline_ms: DEADLINE,
+        clock: world.clock.clone(),
+        attempts: Attempts::default(),
+    };
+    let values = Values {
+        price_in: NonZeroU64::MIN,
+        price_out: NonZeroU64::MIN,
+        framing: 0,
+        regions: vec!["region-a".to_owned()],
+        budget: u64::MAX,
+        window_ms: NonZeroU64::MIN,
+    };
+    let adapter = ModelCli::new(values, Box::new(client), world.clock.clone());
+    let request = ProviderRequest {
+        body: br#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[]}"#,
+        model: &model(),
+        max_output: 16,
+    };
+    let id = CorrelationId::mint(Timestamp::from_millis(1), 1).expect("an id");
+    let error = adapter.forward(id, &request).expect_err("no answer");
+    let charge = error.fault().charge(Cost::from_billionths(123));
+    assert_eq!(charge.billionths(), 0);
+    (error.fault(), error.detail().to_owned())
+}
+
+#[test]
+fn a_start_that_fails_for_a_passing_shortage_is_held_and_takes_no_place() {
+    let mut world = World::new("passing", Kills::Sent, &[]);
+    for _ in 0..LIVE_ATTEMPTS {
+        NEXT_START.set(Some(11));
+        assert_eq!(world.attempt_that_ends(), Ending::Held);
+    }
+    assert_eq!(world.attempt_that_ends(), Ending::Exited(0));
+    let marks = world.script("marks", "echo $$ >> pids");
+    NEXT_START.set(Some(11));
+    let held = "the host held the call ahead of its client's start".to_owned();
+    assert_eq!(refused(&world, &marks), (ModelFault::Overloaded, held));
+    assert!(world.marks().is_empty(), "no client started");
+}
+
+#[test]
+fn a_file_with_no_permission_to_run_is_not_started_and_reads_invalid() {
+    let mut world = World::new("permission", Kills::Sent, &[]);
+    let marks = world.script("marks", "echo $$ >> pids");
+    fs::set_permissions(&marks, Permissions::from_mode(0o600)).expect("the file's mode");
+    assert_eq!(world.attempt_over(&marks), Ending::NotStarted);
+    let invalid = "the client did not start or refused its input".to_owned();
+    assert_eq!(refused(&world, &marks), (ModelFault::Invalid, invalid));
+    assert!(world.marks().is_empty(), "no client started");
+}
+
+#[test]
+fn four_numbers_alone_hold_a_failed_start() {
+    let ending = |number| failed_start(&io::Error::from_raw_os_error(number));
+    let held: Vec<_> = (0..200)
+        .filter(|&number| ending(number) == Ending::Held)
+        .collect();
+    assert_eq!(held, [11, 12, 23, 24]);
+    for lasting in [2, 13, 8, 26] {
+        assert_eq!(ending(lasting), Ending::NotStarted, "{lasting}");
+    }
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
+        let ending = failed_start(&kind.into());
+        assert_eq!(
+            ending,
+            Ending::NotStarted,
+            "{kind}, an error with no number"
+        );
+    }
 }
