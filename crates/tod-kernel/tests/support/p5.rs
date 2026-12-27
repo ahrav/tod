@@ -141,6 +141,21 @@ impl<S: RecordStore> RecordStore for Logged<S> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        if end_entry(&transaction).is_some()
+            && transaction
+                .puts()
+                .iter()
+                .any(|put| matches!(put.record(), Record::Spend(_)))
+        {
+            let rule = "an end commit puts its entry under Absent and the Spend row at a version";
+            assert!(
+                transaction.puts().iter().all(|put| match put.record() {
+                    Record::Spend(_) => matches!(put.expect(), Expect::Version(_)),
+                    _ => put.expect() == Expect::Absent,
+                }),
+                "{rule}: {transaction:?}"
+            );
+        }
         if std::mem::take(&mut *locked(&self.refuse)) {
             locked(&self.refused).push(transaction);
             return Err(CommitError::Unavailable);
@@ -323,12 +338,6 @@ fn judge_end(
     before: &Spend,
     row: &Spend,
 ) {
-    let rule = "an end commit puts its entry under Absent and the Spend row at a version";
-    let kept = transaction.puts().iter().all(|put| match put.record() {
-        Record::Spend(_) => matches!(put.expect(), Expect::Version(_)),
-        _ => put.expect() == Expect::Absent,
-    });
-    assert!(kept, "{rule}: {transaction:?}");
     let hold = judge_settle(before, row);
     assert_eq!(
         before.settle(hold.correlation, entry.cost),
@@ -341,16 +350,21 @@ fn judge_end(
         "an end commit settles a hold placed under its entry's task"
     );
     let id = |label, position| run_entry_id(entry.run, label, position);
-    let position = (0..MOST_POSITIONS).find(|&position| id(label, position) == entry.id);
-    let position = position.expect("an end entry stands at a position of its run");
-    if let Some(call) = hold.call {
+    let position = if let Some((run, position)) = hold.call {
         let rule = "a hold that names its call names its end entry's run and position";
-        assert_eq!(call, (entry.run, position), "{rule}");
-    }
+        assert_eq!((run, id(label, position)), (entry.run, entry.id), "{rule}");
+        position
+    } else {
+        (0..MOST_POSITIONS)
+            .find(|&position| id(label, position) == entry.id)
+            .expect("an end entry stands at a position of its run")
+    };
     let siblings = ENDS.into_iter().filter(|end| *end != label);
     let mut absent: Vec<_> = siblings.map(|end| id(end, position)).collect();
-    if label == TraceLabel::Output {
-        absent.push(id(TraceLabel::Input, position + 1));
+    if label == TraceLabel::Output
+        && let Some(next) = position.checked_add(1)
+    {
+        absent.push(id(TraceLabel::Input, next));
     }
     let guards = transaction.guards();
     let checked = absent.iter().all(|&id| {

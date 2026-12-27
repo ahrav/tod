@@ -795,6 +795,43 @@ mod judge_controls {
     use super::*;
 
     #[test]
+    fn the_judge_accepts_the_position_named_by_a_provider_hold() {
+        for position in [65_536, u64::MAX] {
+            let mut draws = stream("the_judge_accepts_the_position_named_by_a_provider_hold");
+            let case = Case::new(policy_at_64(&mut draws), ROOMY);
+            let (rig, handle, run) = (&case.rig, case.handle(), case.run);
+            let lease = handle.worker.lease(rig, case.scope);
+            handle.kernel().begin_run(&lease, run, &[]).unwrap();
+            let mut entry = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+            let mut held = Hold::new(rig.correlation(), Cost::from_billionths(1), rig.at());
+            held.call = Some((run, position));
+            let empty = Spend::new(case.scope, entry.compartment, rig.at());
+            let mut row = empty.clone();
+            row.holds.push(held);
+            let reserve = Transaction::new()
+                .fence(lease.task, lease.token)
+                .check(Key::Scope(case.scope), Expect::Version(1))
+                .put(Record::Spend(row), Expect::Absent);
+            let store = &handle.worker.store;
+            store.commit(reserve).unwrap();
+            let id = |label, pos| run_entry_id(run, label, pos);
+            entry.id = id(TraceLabel::Output, position);
+            entry.kind = TraceLabel::Output.kind();
+            entry.cost = NOTHING;
+            let mut tx = Transaction::new().put(Record::Spend(empty), Expect::Version(1));
+            for label in [TraceLabel::Fault, TraceLabel::LateOutput] {
+                tx = tx.check(Key::TraceEntry(id(label, position)), Expect::Absent);
+            }
+            if let Some(next) = position.checked_add(1) {
+                tx = tx.check(Key::TraceEntry(id(TraceLabel::Input, next)), Expect::Absent);
+            }
+            store
+                .commit(tx.put(Record::TraceEntry(entry), Expect::Absent))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn the_judge_refuses_each_end_commit_out_of_its_shape() {
         let mut draws = stream("the_judge_refuses_each_end_commit_out_of_its_shape");
         let policy = policy_at_64(&mut draws);
@@ -886,14 +923,7 @@ mod judge_controls {
                 end = end.put(Record::TraceEntry(entry), Expect::Absent);
             }
 
-            let bare = Hooked::over(Rig::new().worker_store());
-            case.observer.watch(&bare);
-            let store = if breaks == "no version" {
-                &*bare
-            } else {
-                second.worker.hooked()
-            };
-            match catch_unwind(AssertUnwindSafe(|| store.commit(end))) {
+            match catch_unwind(AssertUnwindSafe(|| second.worker.store.commit(end))) {
                 Ok(applied) => assert_eq!((breaks, applied), ("nothing", Ok(()))),
                 Err(said) => {
                     let said = said.downcast_ref::<String>().expect("the rule's message");

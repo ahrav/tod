@@ -70,8 +70,9 @@ behind another hold of its id. `EndWrite::ReadBack` says what the two rows showe
    spend row, and no hold of the whole row may equal the turn's hold, in its id, its amount, its time and its call. A plan of
    `settled_row` is no such proof: it gives no row where another hold of the id stands ahead of the turn's hold. The caller
    reads the outcome, with the amount as the charge. That is the figure a settle with a lost reply reported already. Under an
-   open wait the amount joins the run's charged sum, where the error added the charge. In every other state the caller reads
-   the unknown error. An entry that a peer put at the id with another payload stays the peer's.
+   open wait the amount joins the run's charged sum, where the error added the charge. If the read-back finds no entry or
+   cannot read its id, a first try returns the unknown error. A later try attempts the entry alone as described above.
+   An entry that a peer put at the id with another payload stays the peer's.
 2. *A later try can lose what the first commit had stored.* With two commits the entry stood ahead of every conflict on the
    spend row. Now a peer can move the row under a first try, and the entry waits for a later try or for the entry alone. Where
    the later try fails and the entry alone fails too, the caller reads the later try's error, and the trace can hold no end
@@ -133,16 +134,16 @@ The `Observer` of `crates/tod-kernel/tests/support/p5.rs` held "a transaction th
 
 - two puts: one end entry under `Expect::Absent`, and one spend row at a version;
 - the row is the row before it with one hold settled at the entry's cost, and nothing else of it changed;
-- the hold was placed under the entry's task, and a hold that names its call names the entry's run and position. The judge
-  finds the position of every end entry by a search over 0 to 65,535, a bound of the judge and none of the kernel;
-- the guards are exactly the absence checks of the entry's two sibling end ids and, for an `output`, of the next `input` id.
+- the hold was placed under the entry's task. For a provider hold, the judge checks the run and derives the expected entry
+  id directly from the hold's position. For an unnamed hold it searches positions 0 to 65,535 for the entry id;
+- the guards are exactly the absence checks of the entry's two sibling end ids and, for an `output` with a successor
+  position, of the next `input` id.
 
 The judge refuses an end commit with a further record, a fence or a further check, a settle of a hold of another task or of
-another provider call, a spend put with no version, and an end entry beside a put that adds a hold. It sees applied commits
-alone, and a store applies no put under `Expect::Absent` over a row that stands, so a build that puts the row with no version
-fails by its counts and its standing holds. The case `the_judge_refuses_each_end_commit_out_of_its_shape` of
-`acceptance_p5_model.rs` lays each of these refusals, one broken part a leg, and hands the judge the put with no version
-through a store that holds no row.
+another provider call, a spend put with no version, and an end entry beside a put that adds a hold. The fixture checks the
+two put expectations before the store can return a conflict. The observer checks the change to the spend row after the
+store applies the transaction. `the_judge_refuses_each_end_commit_out_of_its_shape` submits the malformed transactions
+against the existing spend row.
 
 A model turn's hold and a hold of `reserve_spend` name no call. Such a hold skips the rule on the run and the position, and
 every other rule binds it. So the judge cannot tell a call's own hold from another hold of its task that names no call and
