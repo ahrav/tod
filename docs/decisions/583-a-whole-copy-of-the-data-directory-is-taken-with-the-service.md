@@ -6,7 +6,11 @@ The first start of a build at form level 3 raises a standing record store from l
 the one way back to an earlier build. This entry decides the rules of the runbook's page on that start,
 `docs/runbook/a-first-start-that-raises-the-record-store.md`, and of its page on a copy,
 `docs/runbook/a-copy-of-the-data-directory.md`. A point is a point of the page named. *Played* and *measured* are the
-rows of 27 December 2026 that the two pages give, with their setting under "What was measured".
+rows of 27 December 2026 that the two pages give, with their setting under "What was measured". A session that built
+neither page played both at `dc315488ed94`: 18 plays, 397 acts, 353 at their good end, 39 at another end that the page
+names, 4 at neither and 1 unrun at a password prompt. The lines of the pages that changed behind that play are commands
+that it ran, ends that it read, or sentences that send an operator to a stop or to a record, and they were not played
+again.
 
 ## The rules of a copy
 
@@ -26,7 +30,9 @@ rows of 27 December 2026 that the two pages give, with their setting under "What
   line on this is the operator's knowledge of who wrote to the copy and no judgment of the copy.
 - **In a new root `var` and `var/tod` are made at mode 0700 as the service's user, and the mark of a root under restore
   stands there for the whole of the copy (point 4).** The mark is laid ahead of the copy, since the copy lands at the name
-  that a start opens. It is taken away only once the flush and the read back have reached their good ends. The new root
+  that a start opens. It is taken away only once the flush and the read back have reached their good ends. One of the two
+  roots serves: where the new root's unit is started, the unit of the old root stays stopped, and where the old root serves
+  on, its taking closes as point 3 says. The new root
   and each directory above it stay the deployment's duty
   (`216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`). The rule on modes words for an operator
   what `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md` asks of a deployment: "The deployment starts

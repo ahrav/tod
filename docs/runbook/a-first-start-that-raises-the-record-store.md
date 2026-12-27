@@ -81,18 +81,22 @@ ahead of the raise:
   read sound, so the copy of point 3 is not one that step 6 asks for. A good end judges no copy, and it reads neither the
   blob store nor the spool.
 - The room for a laying: where step 6 says that act 3 writes every byte, its comparison of `df -h` with `du -sh`, with the
-  copy of point 3 as `$copy`. It keeps no room free, so step 6 reads it again.
+  copy of point 3 as `$copy`. It keeps no room free, so step 6 reads it again. Where step 6's `xfs_info` prints
+  `reflink=1` and its `df` prints one filesystem, the comparison is not due: write that down as the end of this read, with
+  the two prints, and go on.
 
 ## 5. The first start
 
 **This start cannot be taken back, and a refused one counts as raised too.** Behind it the one way back is point 7, which
 loses everything committed behind the copy. Where the raise is to wait, say so here, behind the good ends of point 4:
-leave the unit's program as it is and start the unit by step 7 (not played). A later raise begins at "Set the names".
+leave the unit's program as it is and start the unit by step 7 (second play). A later raise begins at "Set the names".
 
 Change the unit's program to the new build. No landed line gives that command: read that the `version` of the `tod` that
-the unit starts prints `form_level=3`. That is the program that the manager holds for the unit, and an edited unit file
-counts only once the manager has loaded it (`daemon-reload`, `systemctl(1)`). Then start the unit by the commands of
-step 7, and read it as started healthy there. These lines write no start by hand.
+the unit starts prints `form_level=3`. That is the program that the manager holds for the unit:
+`systemctl show -p ExecStart <unit>` prints its path behind `path=`. An edited unit file counts only once the manager has
+loaded it (`daemon-reload`, `systemctl(1)`), and on a stopped unit that command printed an edited drop-in's program ahead
+of `daemon-reload` too (second play). So have the manager load the edit first, and then read the path. Then start
+the unit by the commands of step 7, and read it as started healthy there. These lines write no start by hand.
 
 - **Started healthy:** the start has raised the store (`open`, `crates/tod/src/serve/setup.rs`), and the procedure ends
   here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
@@ -113,18 +117,29 @@ status word tells it by `form_level` where it prints its `store` line: at status
 
 ## 6. The earlier build on a raised, stopped root
 
-A start ends at status 1 with the first line. `tod status` and `tod replace-spool` end at status 1 with the second, and
-`tod pause`, `tod resume` and `tod cancel` with the third, each with its own word for `<word>`. The lines were read at
-`42252c27a131`: the `Display` of `stores::Error`, `crates/tod/src/stores.rs`, behind the openings of `main`,
+The process of a start ends at status 1 with the first line. Read that by step 7: `MainPID=0`, `health.json` at
+`unhealthy` with the reason `stores`, and the line in the journal. `systemctl start` itself ended at status 0 on a unit
+of `Type=exec`, at each refused start of the second play. `tod status` and `tod replace-spool` end at status 1 with the
+second line, and `tod pause`, `tod resume` and `tod cancel` with the third, each with its own word for `<word>`. The lines
+were read at `42252c27a131`: the `Display` of `stores::Error`, `crates/tod/src/stores.rs`, behind the openings of `main`,
 `crates/tod/src/main.rs`, of `said`, `crates/tod/src/serve.rs`, and of `Refusal::new`, `crates/tod/src/serve/health.rs`.
 
     tod serve: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
     tod <word>: the stores did not open: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
     tod <word>: the stores did not open: the record store's form level 3 is newer than this binary's form level 2
 
-In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. Behind any of these
-lines stop the unit by step 1. Then take point 5 again where the new build is to run, or point 7 where the earlier one
-is.
+In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. No act of this page
+asks for one of them here. Their forms are those of check 3 of step 5, of step 6 and of `the-replacement-word.md`, with
+the earlier build's `tod`:
+
+    env -u TOD_FRONT_FOR tod status "$data"
+    env -u TOD_FRONT_FOR tod pause "$data"
+    env -u TOD_FRONT_FOR tod resume "$data"
+    env -u TOD_FRONT_FOR tod cancel "$data" <task id of 32 lowercase hexadecimal digits>
+    tod replace-spool "$data"
+
+Behind any of the three lines stop the unit by step 1. Then take point 5 again where the new build is to run, or point 7
+where the earlier one is.
 
 ## 7. The way back, by the copy alone
 
@@ -134,11 +149,12 @@ with the spool." These lines give no other way back.
 
 1. Stop the unit by step 1.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
-   and a start of the new build raises the laid copy. No landed line gives that command: read that the `version` of the
-   `tod` that the unit starts, as the manager holds it (point 5), prints `form_level=2`.
+   and a start of the new build raises the laid copy. No landed line gives that command: read, by the command of point 5,
+   that the `version` of the `tod` that the unit starts prints `form_level=2`.
 3. Take step 6 as it stands, with the copy of point 3, behind the stop that point 3 of `a-copy-of-the-data-directory.md`
    puts ahead of step 6. Where it says "at the refusal", read "at the stop of item 1 above". Its status word, by the
-   earlier build, prints `store form_level=2` (played).
+   earlier build, prints `store form_level=2` (played). A word of the earlier build that ended at status 1 on the raised
+   root (point 6) is not replayed there.
 4. Start the unit by step 7.
 
 ## Cleanup
@@ -158,8 +174,37 @@ behind its open of the stores. The rows that the text marks so, or gives as "in 
 program of their own: builds of `7ca134c7b9d6` and `7ff3483cc338` ended 48 words and 8 starts a run on raised roots with
 the text of point 6.
 
-**Not played:** this page under a unit; a fed root; a start that served; the flush session; the room check; a served root
-beside a kept copy by reference, and the room it takes; a removal; the reads of point 2 ahead of the stop, and the two
-behind the good end of point 4; a start of the earlier build behind the new build's word; step 6's two `sqlite3` reads,
-its pause, resume and cancels; the way back with the keys counted; the drain; a kill behind the raise's commit; a refusal
-at point 4; a read of the holders with root's rights.
+*The second play:* on 27 December 2026 a session that built neither page played this page and the page of a copy at
+`dc315488ed94`, by release builds of `42252c27a131` (the earlier build) and of `dc315488ed94` (the new build). Each act
+was a script that holds the page's command. "What was measured" of `a-copy-of-the-data-directory.md` gives the counts of
+both pages. The setting: one host (aarch64, one XFS volume with `reflink=1`, systemd 252, `sqlite3` 3.40.0), units of the
+user's manager with `Type=exec`, the stress stage's synthetic feed, and roots of 1 to 3 MB. 136 of the acts are this
+page's: 120 at the good end and 16 at another end that the page names. No quoted line differed from what a binary
+printed. The text marks what it took from this play as "second play". A row is one run where it gives no count:
+
+- **The reads ahead of the stop (point 2): 9 acts, all good,** in three passes: both `version` lines, and the first
+  command of step 4 at status 0 with no line.
+- **The two reads behind the word (point 4): 21 acts, all good,** in three passes: check 1 printed `ok`. `xfs_info` printed
+  `reflink=1` and the copy stood on the same file system, so the comparison was not due. It was run all the same.
+- **A raise put off (point 5): 7 acts, all good.** The earlier build, started behind the new build's word, read healthy
+  twice.
+- **The word and the first start (points 4 and 5): 18 acts, all good,** in two runs. The word ended at status 0 with
+  `store form_level=2 layout=4`. The start read healthy twice, 62 s apart. The new build's word on the root stopped again
+  printed `store form_level=3 layout=4`.
+- **The earlier build on the raised, stopped root (point 6): 25 acts, 9 good, 16 at another named end,** in two runs. The
+  five words, in the forms of point 6 with 32 zeros as the task id, and the start ended with the lines of point 6, letter
+  for letter. No file of `<data>` changed, and the start changed `health.json` alone. Step 7 read the start as point 6
+  says. `systemctl start` ended at status 0 at each of the 8 refused starts of the second play, on both pages, and the
+  journal held `Main process exited, code=exited, status=1/FAILURE`.
+- **The way back (point 7): 56 acts, all good,** in two runs. The five acts of step 6 ended at status 0, the earlier
+  build's word printed `store form_level=2 layout=4`, check 1 printed `ok`, and the start read healthy twice. Of the keys
+  answered 202 ahead of the copy, 1,200 of 1,200 and 1,425 of 1,425 were handled once. Of those answered behind it, 400
+  of 400 and 1,000 of 1,000 were absent. One probe beside the acts said again the cancel that point 6 had refused: it
+  ended at status 1 with `tod cancel: <id>: no task stands at the id`, the end at which step 6 keeps the unit stopped.
+- **The program that the manager holds (points 5 and 7).** `systemctl show -p ExecStart` ended at status 0. Its rows, and
+  the probe on a stopped unit, stand on the page of a copy, as does the removal of a copy aside.
+
+**Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`; a read of the holders with root's rights; a
+host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`
+among them; a pause, resume or cancel at status 0; a refused start of the new build under a unit on this page; the drain;
+the room that a kept copy by reference takes later.

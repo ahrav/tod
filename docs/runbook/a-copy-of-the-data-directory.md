@@ -27,6 +27,9 @@ the good end and the mount-point rules of step 6, act 1:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
+Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
+only where the record names every program that can reach the root and each of them is stopped. Otherwise stop.
+
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
 
@@ -91,6 +94,10 @@ raise: go there. Otherwise it is:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
+Run the `tod` that the unit starts (`README.md`): `systemctl show -p ExecStart <unit>` prints its path behind `path=`. On
+a stopped unit it printed an edited drop-in's program ahead of `daemon-reload` (second play), so that path need not be the
+program that last ran.
+
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
 - **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. A line that holds
@@ -125,8 +132,9 @@ answers a later command with a line on `new`, run this one again and then that c
 point in its last column. `xfs_info <mount point>` ends at status 0 on XFS: at any other end take another `<new>`.
 
 No landed line gives the unit that starts there, *the new unit*: read instead that
-`systemctl show -p WorkingDirectory <the new unit>` prints `<new>` behind `WorkingDirectory=`. Take step 1 on the new
-unit to its good end, and hold off whatever starts it until step 7 does. Then take point 1 on `<root>` and its own unit.
+`systemctl show -p WorkingDirectory <the new unit>` prints `<new>` behind `WorkingDirectory=`. Where it prints another
+path, or anything else, stop. Take step 1 on the new unit to its good end, and hold off whatever starts it until step 7
+does. Then take point 1 on `<root>` and its own unit.
 
 Then, as the user that the service runs as:
 
@@ -153,22 +161,29 @@ other end: stop.
     : "${new:?}" && rmdir "$new/var/tod/restoring"
 
 This name holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as discarded, leave its
-mark standing, and take this point again with another `<new>`.
+mark standing or lay it again where it is gone, and take this point again with another `<new>`.
 
 **Which root serves.** The two roots hold one state at the copy. Where both serve, an unfinished task can run in both, and
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
 
-A start there is step 7's, for the new unit, with the names set for `<new>`: it stands in the place of `<root>` in the
-command of "Set the names". Where the two directories stand at 0755, as a mask can leave them without `-m`, `tod status`
-reads status 0 on the copy and a start ends at status 1 with this line, then with the same line for `<new>/var/tod`
-(played on both builds; `make_owned_dir`, `crates/tod/src/stores.rs`; `unmade`, `crates/tod/src/serve/setup.rs`):
+- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped.
+- **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
+  on `<data>` ahead of the start of the unit of `<root>`.
+
+A start on `<new>` is step 7's, for the new unit, with the names set for `<new>`: it stands in the place of `<root>` in
+the command of "Set the names". Where the two directories stand at 0755, as a mask can leave them without `-m`,
+`tod status` reads status 0 on the copy and the process of a start ends at status 1 with this line, then with the same
+line for `<new>/var/tod` (played on both builds; `make_owned_dir`, `crates/tod/src/stores.rs`; `unmade`,
+`crates/tod/src/serve/setup.rs`):
 
     tod serve: root: <new>/var: a directory, mode 0755, user <uid>: permission denied
 
-The cure is `chmod 0700` on the directory that the line names. Such a start writes no health file
-(`docs/decisions/304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`), so read its line in the journal.
+The cure is `chmod 0700` on the directory that the line names, and then the start again. The refused start writes no
+`health.json` (`docs/decisions/304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`), so step 7's read of
+it ends at status 1 with `No such file or directory` (second play). Read the line in the journal then, by "The lines of
+this start" of step 7.
 
 ## 5. A copy that is discarded
 
@@ -207,6 +222,40 @@ on scratch directories of one host (aarch64, XFS): the command that makes a new 
 the mark away, each at status 0. Over a `var` that stands or is a link the first ended at status 1 and made nothing. No
 start and no word ran there.
 
+*The second play:* on 27 December 2026 a session that built neither this page nor the page of the raise played both at
+`dc315488ed94`, by release builds of that commit (form level 3) and of `42252c27a131` (level 2). Each act was a script
+that holds the page's command. 18 plays, 397 acts: 353 ended at the good end, 39 at another end that the page names, 4 at
+neither, and 1 stayed unrun at a password prompt. No quoted line differed from what a binary printed. The setting: one
+host (aarch64, one XFS volume with `reflink=1`, systemd 252, `cp` 8.32, `diff` 3.8, `fuser` of PSmisc 23.4), units of the
+user's manager with `Type=exec`, the stress stage's synthetic feed, and roots of 1 to 3 MB. 261 of the acts are this
+page's: 233 good, 23 at another named end, 4 at neither, 1 unrun. The text marks what it took from this play as "second
+play". A row is one run where it gives no count:
+
+- **The copy beside `<data>` (points 1 to 3): 106 acts, 105 good, 1 unrun.** Five copies on two roots: four of a drained
+  root of 800 to 1,400 keys, one of a root stopped under 200 posts a second, with 487 pending and 5 unread. Each `cp`
+  ended at status 0 with the path, each `syncfs` gave the prompt back with no line, and each read back ended at status 0
+  with no line. The unrun act is the read of the holders with root's rights. Without them it ended at status 1 with no
+  line, 10 times of 10, and the session went on.
+- **The word that closes the taking (point 3): 15 acts, all good,** in two runs. `systemctl show -p ExecStart` ended at
+  status 0, `tod status` by the path that it printed ended at status 0, and the start read healthy twice. The print on a
+  stopped unit ahead of `daemon-reload` is one probe beside the acts.
+- **The start on a new root (point 4): 101 acts, 91 good, 10 at another named end.** Behind the modes of point 4 the start
+  read healthy twice, and 1,600 of 1,600 keys were handled once there. With `var` and `var/tod` at 0755, once by the new
+  build and once by the earlier one, `tod status` on the copy ended at status 0. The start was refused with the line of
+  point 4 for `<new>/var`, behind `chmod 0700` with the same line for `<new>/var/tod`, and read healthy twice behind the
+  second `chmod`. Step 7's read of `health.json` behind these four refusals gave the 4 acts at neither end.
+- **The mark of a new root (point 4): 13 acts, 6 good, 7 at another named end.** Under the mark, ahead of the copy and
+  behind its read back, `tod status` ended at status 1 with `tod status: the stores did not open`, and the start's line was
+  `tod serve: stores: <new>/var/tod/restoring: the mark of a root under restore`. The read back run again behind them
+  ended at status 0 with no line. `rmdir` behind the flush and the read back ended at status 0.
+- **The new unit and its volume (point 4): 15 acts, all good.** Step 1 on three units that were never started, and
+  `xfs_info` ahead of the copy.
+- **Two refusals: 6 acts, each at the named end.** `mkdir` over a `var` that stood ended at status 1 and made nothing, 2
+  acts. Both read backs with a name unset ended at status 1 with `<name>: parameter null or not set`, 4 acts, and no
+  `diff` was started.
+- **The removal of a copy aside (Cleanup): 1 act, good.** The operand of `flock` and of `rm` was the recorded path, typed
+  out.
+
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.
 
@@ -224,7 +273,7 @@ ran the service's library entry by a test program of their own.
   healthy with 40 of 960 named blobs absent and no line. The first procedure's row "Five failed layings", at
   `7ca134c7b9d6`.
 
-**Not played:** this page under a unit; a fed root, and the time of its read back; a start that served; the flush session;
-the room check; a served root beside a kept copy by reference, and the room it takes; a removal; a refusal at the word of
-point 3, and the acts behind it; a start or a word that the mark of a new root refuses; step 6's two `sqlite3` reads, its
-pause, resume and cancels; a read of the holders with root's rights.
+**Not played:** the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of the holders with root's
+rights; a host restart; a kill; a refusal at the word of point 3, one that holds `are not of one life` among them, and the
+acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read
+back on a fed root; the room that a kept copy by reference takes later.
