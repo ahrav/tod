@@ -256,6 +256,10 @@ fn a_course_hears_one_failed_turn_for_a_session_refused_at_its_names_and_none_fo
             self.1.push((event, log.clone()));
             if first { Move::Session } else { Move::Exit }
         }
+
+        fn call_cap(&self) -> Option<u32> {
+            None
+        }
     }
 
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
