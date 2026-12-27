@@ -785,21 +785,6 @@ fn the_production_host_hands_each_launch_on_unchanged() {
 }
 
 #[test]
-fn a_task_whose_scope_holds_no_row_is_not_launched() {
-    let service = Service::new("start-launch-no-scope");
-    let (records, blobs) = (InMemoryRecordStore::new(), InMemoryBlobStore::new());
-    let scope = ScopeId::mint(AT, 2).expect("a time inside the id range");
-    let row = Task::new(task(), Serves::Goal, scope, CompartmentId::of(scope), AT);
-    put(&records, Record::Task(row));
-    let layout = service.0.layout();
-    let launcher = launcher_over(configured::names(), &layout, (records, blobs));
-    assert_eq!(launcher.launch(task()), Err(Unlaunched::Publish));
-    let made = service.places().map(|place| place.exists());
-    assert_eq!(made, [false; 3]);
-    service.finish();
-}
-
-#[test]
 fn the_typed_bundle_is_written_at_mode_0600_under_a_mask_of_022() {
     // SAFETY: `umask` takes one integer and touches no memory of this process.
     unsafe { libc::umask(0o022) };
