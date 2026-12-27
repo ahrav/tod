@@ -1470,7 +1470,8 @@ fn read_files(main: File, log: File, index: &Path) -> Option<Option<&'static str
     }
     let counts = rows::read(&header, &pair, &valid, rows::BUDGET).ok()?;
     let told = counts.is_some_and(|counts| counts.tell());
-    Some(told.then_some("rows"))
+    let word = told.then_some("rows");
+    (word.is_some() || count <= valid.frames.len()).then_some(word)
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if

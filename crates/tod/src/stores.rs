@@ -134,7 +134,7 @@ fn act(read: &str) -> &'static str {
     match read {
         "index" => {
             ": a page that the index counts as copied does not stand in the main file as its frame in the log \
-             holds it; the volume lost writes of the main file, or the files were put back from copies of two \
+             holds it; the volume lost writes, or the files were put back from copies of two \
              ages; lay the whole directory of one copy"
         }
         "tail" => {
@@ -321,6 +321,7 @@ pub fn drop_logs(
     };
     let firsts = digests.into_iter().zip(judged);
     for ((main, main_lease, log_lease), (first, judged)) in held.iter().zip(firsts) {
+        read_back(main, main_lease, log_lease)?;
         for lease in [main_lease, log_lease] {
             advise(lease).map_err(|error| log_error(main, error))?;
         }
@@ -1740,7 +1741,9 @@ mod tests {
             let calls = calls.iter().map(|call| (*call).to_owned());
             soles(&short).into_iter().chain(calls).collect()
         };
-        let read_twice = ["read", "advise main", "advise log", "read"];
+        let backs = ["leased main 200", "leased log 200"];
+        let turn = [&backs[..], &["advise main", "advise log", "read"]].concat();
+        let read_twice = [&["read"][..], &turn].concat();
         let one = std::slice::from_ref(&short);
 
         fs::write(&index, [7; 200]).expect("an index");
@@ -1749,7 +1752,6 @@ mod tests {
             Plan::default(),
         );
         assert_eq!(answer, Ok(()));
-        let backs = ["leased main 200", "leased log 200"];
         assert_eq!(calls, behind(&[&read_twice[..], &backs].concat()));
 
         let second = |word| Plan {
@@ -1782,7 +1784,7 @@ mod tests {
             kept(word);
         }
 
-        for (call, count) in [("advise main", 2), ("advise log", 3)] {
+        for (call, count) in [("advise main", 4), ("advise log", 5)] {
             let plan = Plan {
                 failed_at: Some(call),
                 ..second("index")
@@ -1801,7 +1803,11 @@ mod tests {
             };
             let (answer, calls) = step(one, plan);
             assert_eq!(answer, Err(Error::Moved(short.clone())), "{changed_at}");
-            assert_eq!(calls, behind(&read_twice), "{changed_at}: no read back");
+            assert_eq!(
+                calls,
+                behind(&read_twice),
+                "{changed_at}: no later read back"
+            );
             kept(changed_at);
         }
 
@@ -1812,7 +1818,7 @@ mod tests {
             };
             let (answer, calls) = step(one, lost);
             assert_eq!(answer, Err(Error::Held(short.clone())), "{part}: lost");
-            assert_eq!(calls, behind(&[&read_twice[..], &backs[..count]].concat()));
+            assert_eq!(calls, behind(&read_twice[..=count]), "{part}: no advice");
             kept("a lost lease");
             let mains = [next.clone(), short.clone()];
             let (answer, _) = step(&mains, lost);
@@ -1840,18 +1846,29 @@ mod tests {
         assert_eq!(calls, behind(&[&read_twice[..], &backs, &cut].concat()));
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
 
-        let of_short = [&read_twice[1..], &backs].concat();
+        let of_short = [&turn[..], &backs].concat();
         let of_next = ["advise next main", "advise next log", "read the next"];
         let next_cut = ["leased next main 3", "leased next log 3"];
+        let next_backs = ["leased next main 200", "leased next log 200"];
         let turns = [
             (
                 [&short, &next],
-                [&["read", "read the next"][..], &of_short, &of_next],
+                [
+                    &["read", "read the next"][..],
+                    &of_short,
+                    &next_cut,
+                    &of_next,
+                ],
                 [cut, next_cut],
             ),
             (
                 [&next, &short],
-                [&["read the next", "read"][..], &of_next, &of_short],
+                [
+                    &["read the next", "read"][..],
+                    &next_backs,
+                    &of_next,
+                    &of_short,
+                ],
                 [next_cut, cut],
             ),
         ];
@@ -2040,7 +2057,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_read_that_could_not_judge_a_pair_earns_no_read_back_and_no_cut() {
+    fn a_first_read_that_could_not_judge_a_pair_earns_no_read_back_ahead_of_a_cut_and_no_cut() {
         let case = scratch("unjudged-pair");
         let [unjudged, judged] = ["a.db", "b.db"].map(|name| case.path().join(name));
         let files = |main: &Path| ["", "-wal", "-shm"].map(|end| super::beside(main, end));
@@ -2084,7 +2101,9 @@ mod tests {
         );
         let steps = [
             &["read main", "read next main"][..],
+            &["leased main", "leased log"],
             &["advise main", "advise log", "read main"],
+            &["leased next main", "leased next log"],
             &["advise next main", "advise next log", "read next main"],
             &["leased next main", "leased next log"],
             &["leased main", "leased log"],
@@ -2096,7 +2115,10 @@ mod tests {
             std::slice::from_ref(&unjudged),
             |path| File::open(path).map(Some),
             |_| Ok(true),
-            |file| panic!("a read back of {file:?}"),
+            |file| {
+                stepped("leased", file);
+                Ok(true)
+            },
             |_, _, path| {
                 let log = super::beside(path, "-wal");
                 let first = fs::read(&log).expect("the log") == b"x";
@@ -2105,6 +2127,7 @@ mod tests {
             },
         );
         assert_eq!(moved, Err(Error::Moved(unjudged.clone())));
+        assert_eq!(STEPS.take(), ["leased main", "leased log"]);
         assert_eq!(index(&unjudged), [7; 200], "a log that moved");
 
         fs::write(super::beside(&judged, "-shm"), [7; 200]).expect("an index");
@@ -2123,15 +2146,61 @@ mod tests {
             },
         );
         assert_eq!(unread, Ok(()), "a second read that could not judge");
-        let steps = ["read next main", "read next main"];
+        let read = ["read next main"];
         let backs = ["leased next main", "leased next log"];
-        assert_eq!(STEPS.take(), [steps, backs].concat());
+        let steps = [&read[..], &backs, &read, &backs].concat();
+        assert_eq!(STEPS.take(), steps);
         assert_eq!(index(&judged), [7; 200], "no cut at such a read");
         case.remove(
             &[files(&unjudged), files(&judged)].concat(),
             &[case.path().to_path_buf()],
         )
         .expect("the case's names are removed");
+    }
+
+    thread_local! {
+        static LOST: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
+
+    #[test]
+    fn a_lease_that_is_lost_behind_the_advices_ends_the_step_ahead_of_the_cut() {
+        let case = scratch("late-lease");
+        let main = case.path().join("a.db");
+        let [log, index] = ["-wal", "-shm"].map(|end| super::beside(&main, end));
+        fs::write(&main, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        fs::write(&index, [7; 200]).expect("an index");
+        SHORT.set(main.clone());
+        let backs = ["leased main", "leased log"];
+        for (lost, count) in [("main", 1), ("log", 2)] {
+            LOST.set(lost);
+            let answer = super::drop_logs(
+                std::slice::from_ref(&main),
+                |path| File::open(path).map(Some),
+                |file| {
+                    stepped("advise", file);
+                    Ok(true)
+                },
+                |file| {
+                    let advised =
+                        STEPS.with_borrow(|steps| steps.contains(&"advise log".to_owned()));
+                    stepped("leased", file);
+                    Ok(!advised || part(file) != LOST.get())
+                },
+                |main, _, _| {
+                    let first = STEPS.with_borrow(Vec::is_empty);
+                    stepped("read", main);
+                    Some((!first).then_some("index"))
+                },
+            );
+            assert_eq!(answer, Err(Error::Held(main.clone())), "{lost}");
+            let turn = ["advise main", "advise log", "read main"];
+            let steps = [&["read main"][..], &backs, &turn, &backs[..count]];
+            assert_eq!(STEPS.take(), steps.concat(), "{lost}");
+            assert_eq!(fs::read(&index).expect("the index"), [7; 200], "{lost}");
+        }
+        case.remove(&[log, index, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 
     #[test]

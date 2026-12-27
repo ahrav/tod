@@ -13739,6 +13739,22 @@ mod directory_sync {
             }
 
             #[test]
+            fn a25_a_held_pair_whose_index_counts_more_frames_than_its_log_holds_is_not_judged() {
+                let (_, passed) = lives(3, Second::Passes);
+                for (copied, answer) in [(3_u32, Some(None)), (4, None)] {
+                    let mut index = passed.index.clone();
+                    index[96..100].copy_from_slice(&copied.to_ne_bytes());
+                    let dir = image(&passed.main, &passed.log, &index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    let of_three = format!("{copied} copied of 3 frames");
+                    assert_eq!((read, read_pair(&main)), (answer, None), "{of_three}");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
             fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
                 let clock = rising();
                 let (dir, _, tree) = seed("rows-unread-page", &clock);

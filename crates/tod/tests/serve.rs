@@ -9952,8 +9952,8 @@ mod the_status_judges_a_root_as_a_start_does {
     const OWN: u64 = tod_core::records::FORM_LEVEL.get();
     const INDEX: &str = "the main file and its log are not of one life (index): a page that the index counts as \
                          copied does not stand in the main file as its frame in the log holds it; the volume lost \
-                         writes of the main file, or the files were put back from copies of two ages; lay the \
-                         whole directory of one copy";
+                         writes, or the files were put back from copies of two ages; lay the whole directory of \
+                         one copy";
     const TAIL: &str = "the main file and its log are not of one life (tail): the main file does not hold the \
                         pages that the last whole pass of this log wrote, and events handled ahead of that pass \
                         may be absent from this volume; the volume lost writes, or the files were put back from \
@@ -11005,6 +11005,11 @@ mod the_status_judges_a_root_as_a_start_does {
             })
         }
 
+        fn counted(file: &File) -> io::Result<bool> {
+            ADVICES.set(ADVICES.get() + 1);
+            from_the_volume(file)
+        }
+
         fn fns() -> HostFns {
             HostFns {
                 sole: |path| {
@@ -11229,26 +11234,47 @@ mod the_status_judges_a_root_as_a_start_does {
             (case, main, before, cached)
         }
 
-        #[test]
-        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
-            let (case, main, ..) = lost_pass("lost-writes-pass", 0);
+        fn reads_every_event(case: Case, main: &Path) {
             let opened = judged(&case).expect("the start comes up");
             let every: Vec<u64> = (0..20).collect();
             assert_eq!(present(&opened, 0..20), every);
             drop(opened);
-            sound(&main);
+            sound(main);
             case.finish();
         }
 
         #[test]
-        fn s12_a_start_behind_a_lease_that_was_lost_ahead_of_the_cut_is_refused_by_index() {
-            let (case, main, _, cached) = lost_pass("lost-writes-pass-lease", 0);
+        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
+            let (case, main, ..) = lost_pass("lost-writes-pass", 0);
+            reads_every_event(case, &main);
+        }
+
+        #[test]
+        fn s12_a_lease_lost_ahead_of_a_store_s_turn_ends_the_start_with_no_advice_and_the_next_one_comes_up()
+         {
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-turn", 0);
             let unleased = HostFns {
+                advise: counted,
                 leased: |_| Ok(false),
                 ..fns()
             };
             let found = format!("no sole lease stood on {} or its log", main.display());
             refuses(&case, unleased, &main, &cached.0[2], &found);
+            assert_eq!(ADVICES.get(), 0, "no advice behind the lost lease");
+            reads_every_event(case, &main);
+        }
+
+        #[test]
+        fn s12_a_start_behind_a_lease_that_was_lost_behind_the_advices_is_refused_by_index() {
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-lease", 0);
+            let unleased = HostFns {
+                advise: counted,
+                leased: |_| Ok(ADVICES.get() == 0),
+                ..fns()
+            };
+            let found = format!("no sole lease stood on {} or its log", main.display());
+            refuses(&case, unleased, &main, &cached.0[2], &found);
+            assert_eq!(ADVICES.get(), 2, "the main file and its log");
             refuses(&case, fns(), &main, &cached.0[2], INDEX);
             case.finish();
         }
@@ -11409,6 +11435,14 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
+        /// `pages` returns the page numbers of the leading frames of `log` that carry the salts of its header.
+        fn pages(log: &[u8]) -> Vec<u32> {
+            let frames = log[32..].as_chunks::<{ 24 + 4_096 }>().0.iter();
+            let kept = frames.take_while(|frame| frame[8..16] == log[16..24]);
+            let page = |frame: &[u8; 24 + 4_096]| *frame.first_chunk().expect("four bytes");
+            kept.map(|frame| u32::from_be_bytes(page(frame))).collect()
+        }
+
         /// `shortened` returns the pre-commit log padded with zeros to its length after 12 more commits.
         fn shortened(name: &str) -> (Case, PathBuf, Image, Vec<u8>) {
             let records = Records::new(name);
@@ -11421,9 +11455,7 @@ mod the_status_judges_a_root_as_a_start_does {
             let (case, main, cached) = records.killed();
             let [_, logged, index] = &cached.0;
             assert!(log[..32] == logged[..32], "one log");
-            let frames = log[32..].as_chunks::<{ 24 + 4_096 }>().0.iter();
-            let kept = frames.take_while(|frame| frame[8..16] == log[16..24]);
-            let kept = u32::try_from(kept.count()).expect("a count of frames");
+            let kept = u32::try_from(pages(&log).len()).expect("a count of frames");
             let admitted = u32::from_ne_bytes(index[16..20].try_into().expect("four bytes"));
             assert!(0 < kept && kept < admitted, "{kept} frames of {admitted}");
             log.resize(logged.len(), 0);
@@ -11485,6 +11517,49 @@ mod the_status_judges_a_root_as_a_start_does {
             let stands = fs::read(log_of(&main)).expect("the log");
             assert!(stands == log, "the volume's log behind the advice");
             refuses(&case, fns(), &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s18_a_log_that_was_short_ahead_of_the_first_digest_earns_no_cut_and_is_refused_by_index()
+        {
+            let records = Records::new("lost-writes-short-silent");
+            records.commit(0..60);
+            let second = rusqlite::Connection::open(&records.main).expect("a second connection");
+            let emptied = second.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            assert_eq!(emptied, Ok(0), "a log of no byte");
+            drop(second);
+            let row = records.store.get(&Key::SourceCursor(support::source()));
+            let row = row.expect("a read").expect("the source's row");
+            let again = Expect::Version(row.version());
+            let again = Transaction::new().put(row.record().clone(), again);
+            records.store.commit(again).expect("the source's row again");
+            let moment = records.image();
+            records.commit(60..64);
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            let (kept, every) = (pages(&moment.0[1]), pages(&cached.0[1]));
+            assert!(cached.0[1].starts_with(&moment.0[1]), "one log");
+            let (stand, lost) = every.split_at(kept.len());
+            let apart = lost.iter().all(|page| !stand.contains(page));
+            assert!(apart && !kept.is_empty() && !lost.is_empty(), "{every:?}");
+            let [_, mut log, _] = moment.0.clone();
+            log.resize(cached.0[1].len(), 0);
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            holds(&main, &moment.0[0], &log);
+            assert_eq!(tod_store_sqlite::read_pair(&main), None, "the cached pair");
+            let counting = HostFns {
+                advise: counted,
+                ..fns()
+            };
+            refuses(&case, counting, &main, &cached.0[2], INDEX);
+            assert_eq!(ADVICES.get(), 2, "the first read gave no word");
+            let stands = fs::read(log_of(&main)).expect("the log");
+            assert!(stands == log, "the log ahead of the start and behind it");
+            let found = tod_store_sqlite::read_pair(&main);
+            assert_eq!(found, Some("index"), "the pair behind the advices");
             case.finish();
         }
 

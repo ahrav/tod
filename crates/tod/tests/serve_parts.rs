@@ -5418,15 +5418,23 @@ mod the_set_ups_syncs {
         };
         let (opened, seen) = step_set_up(&case);
         let opened = opened.expect("the set-up comes up");
-        let leased = files.iter().map(|file| Seen::Sole(file.clone(), Ok(true)));
+        let sole = |at: usize| Seen::Sole(files[at].clone(), Ok(true));
         let six = (sorted(&files), leases(&ids));
-        let advised = leased_files.map(|file| Seen::Advised(file, six.0.clone(), six.1.clone()));
-        let read = ids.map(|id| Seen::ReadBack(id, Ok(true)));
+        let advised = |at: usize, held: &(Vec<PathBuf>, Vec<String>)| {
+            Seen::Advised(leased_files[at], held.0.clone(), held.1.clone())
+        };
+        let read = |at: usize| Seen::ReadBack(ids[at], Ok(true));
+        let turn = |main: usize, held| {
+            let backs = [main, main + 1].map(read);
+            backs
+                .into_iter()
+                .chain([main, main + 1].map(|at| advised(at, held)))
+        };
         let expected: Vec<Seen> = opening(&case)
             .into_iter()
-            .chain(leased)
-            .chain(advised)
-            .chain(read)
+            .chain((0..6).map(sole))
+            .chain([0, 2, 4].into_iter().flat_map(|main| turn(main, &six)))
+            .chain((0..6).map(read))
             .collect();
         assert_eq!(seen, expected);
         let held = own_files(&files);
@@ -5450,15 +5458,12 @@ mod the_set_ups_syncs {
         let (opened, seen) = step_set_up(&case);
         let opened = opened.expect("a later start");
         let two = (sorted(&files[..2]), leases(&ids[..2]));
-        let compartment = [
-            Seen::Sole(files[0].clone(), Ok(true)),
-            Seen::Sole(files[1].clone(), Ok(true)),
-            Seen::Advised(leased_files[0], two.0.clone(), two.1.clone()),
-            Seen::Advised(leased_files[1], two.0, two.1),
-            Seen::ReadBack(ids[0], Ok(true)),
-            Seen::ReadBack(ids[1], Ok(true)),
-        ];
-        let expected: Vec<Seen> = opening(&case).into_iter().chain(compartment).collect();
+        let expected: Vec<Seen> = opening(&case)
+            .into_iter()
+            .chain((0..2).map(sole))
+            .chain(turn(0, &two))
+            .chain((0..2).map(read))
+            .collect();
         assert_eq!(seen, expected, "a later start: the compartment's log alone");
         drop(opened);
         case.finish(&[], &[]);
@@ -5519,10 +5524,10 @@ mod the_set_ups_syncs {
             (plain, refused, standing, Some(Reason::Stores), 1),
             (plain, spool_refused, standing, Some(Reason::Spool), 6),
             (plain, unasked, standing, None, 6),
-            (plain, taken, lost, Some(Reason::Stores), 6),
-            (plain, taken, failed, Some(Reason::Stores), 6),
-            (plain, taken, spool_lost, Some(Reason::Spool), 6),
-            (plain, taken, spool_log_lost, Some(Reason::Spool), 6),
+            (plain, taken, lost, Some(Reason::Stores), 0),
+            (plain, taken, failed, Some(Reason::Stores), 0),
+            (plain, taken, spool_lost, Some(Reason::Spool), 4),
+            (plain, taken, spool_log_lost, Some(Reason::Spool), 4),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
