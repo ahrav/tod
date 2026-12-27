@@ -836,3 +836,238 @@ fn four_numbers_alone_hold_a_failed_start() {
         assert_eq!(failed_start(kind.into()), Ending::NotStarted, "{kind}");
     }
 }
+
+#[test]
+fn a_held_start_beside_places_in_flight_leaves_the_last_place_to_the_call_behind_it() {
+    let mut world = World::new("held-beside", Kills::Sent, &[]);
+    world.client.path = world.client.home.join("done");
+    let flights = world.places(LIVE_ATTEMPTS - 1);
+    NEXT_START.set(Some(11));
+    assert_eq!(world.attempt(), Ending::Held);
+    assert_eq!(world.shown(), "Attempts { in_flight: 7, kept: 0 }");
+    assert_eq!(world.attempt(), Ending::Exited(0), "the last place is free");
+    drop(flights);
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
+}
+
+struct Appending {
+    panics: bool,
+    ends: Option<(File, PathBuf)>,
+    readings: Mutex<u32>,
+    taken: Mutex<Vec<(Arc<Bytes>, usize)>>,
+}
+
+impl Clock for Appending {
+    fn now(&self) -> Timestamp {
+        *self.readings.lock().expect("no panic under the lock") += 1;
+        let listed = BUFFERS.with_borrow(Vec::clone);
+        let mut taken = self.taken.lock().expect("no panic under the lock");
+        if listed.len() == 3 && taken.is_empty() {
+            let len = |buffer: &Bytes| buffer.lock().expect("no panic under the lock").len();
+            let own = |buffer: &Weak<Bytes>| buffer.upgrade().expect("the attempt's own");
+            let held: Vec<_> = listed.iter().map(own).collect();
+            seen(|| len(&held[1]) == 7);
+            taken.extend(held.into_iter().map(|buffer| {
+                let read = len(&buffer);
+                (buffer, read)
+            }));
+            drop(taken);
+            assert!(!self.panics, "the case's clock breaks");
+            if let Some((hold, home)) = &self.ends {
+                let mut hold: &File = hold;
+                hold.write_all(b"\n").expect("the hold takes a line");
+                let pid = marks(home).remove(0);
+                seen(|| !stands(&pid));
+                return Timestamp::from_millis(1_000);
+            }
+        }
+        let past = if listed.is_empty() { 0 } else { DEADLINE };
+        Timestamp::from_millis(1_000 + past)
+    }
+}
+
+impl Appending {
+    fn emptied(&self, case: &str) {
+        BUFFERS.take();
+        let taken = self.taken.lock().expect("no panic under the lock");
+        let read: Vec<_> = taken.iter().map(|(_, read)| *read).collect();
+        assert_eq!(
+            read,
+            [0, 7, 16_385],
+            "{case}: each buffer at the last reading"
+        );
+        let left = |(buffer, _): &(Arc<Bytes>, usize)| {
+            let bytes = buffer.lock().expect("no panic under the lock");
+            (bytes.len(), bytes.capacity())
+        };
+        let left: Vec<_> = taken.iter().map(left).collect();
+        assert_eq!(
+            left,
+            [(0, 0); 3],
+            "{case}: an append's handle keeps no byte"
+        );
+    }
+}
+
+const WRITES: &str = r#"exec 3< hold
+echo $$ >> pids
+while read -r word; do :; done
+/bin/cat long >&2
+echo answer
+read -r line <&3"#;
+
+fn writes(world: &World) -> PathBuf {
+    let long = world.client.home.join("long");
+    fs::write(long, vec![b'e'; 200_000]).expect("a text past the pipe's buffer");
+    world.script("writes", WRITES)
+}
+
+#[test]
+fn an_attempt_with_no_answer_empties_each_buffer_under_a_handle_that_an_append_holds() {
+    for (case, panics) in [("emptied", false), ("emptied-panic", true)] {
+        let mut world = World::new(case, Kills::Sent, &[]);
+        let (ends, taken) = (None, Mutex::default());
+        let clock = Arc::new(Appending {
+            panics,
+            ends,
+            readings: Mutex::default(),
+            taken,
+        });
+        world.client.clock = clock.clone();
+        world.client.path = writes(&world);
+        BUFFERS.take();
+        let attempt = || world.client.attempt("region-a", &model(), b"body\n").ending;
+        let ending = catch_unwind(AssertUnwindSafe(attempt)).ok();
+        assert_eq!(ending, (!panics).then_some(Ending::Killed), "{case}");
+        clock.emptied(case);
+        let pid = world.marks().remove(0);
+        assert!(world.kept().is_empty(), "{case}: the child is collected");
+        assert!(!stands(&pid), "{case}");
+        seen(|| world.unfinished() == 0);
+        drop(world.client.attempts.admit());
+        assert_eq!(
+            world.shown(),
+            "Attempts { in_flight: 0, kept: 0 }",
+            "{case}"
+        );
+    }
+}
+
+fn again(switch: &str, value: &Path, shell: &str, case: &str) {
+    let ended = Command::new("/bin/sh")
+        .args(["-c", shell])
+        .arg(std::env::current_exe().expect("the test binary"))
+        .arg(format!("attempts::tests::{case}"))
+        .env(switch, value)
+        .output()
+        .expect("the case's own process");
+    let shown = String::from_utf8_lossy(&ended.stdout);
+    let passed = ended.status.success() && shown.contains("test result: ok. 1 passed");
+    assert!(passed, "{:?}: {shown}", ended.status);
+}
+
+#[test]
+fn an_attempt_whose_wait_fails_empties_each_buffer_under_a_handle_that_an_append_holds() {
+    const IGNORED: &str = "TOD_MODEL_CLI_CHILD_SIGNAL_IGNORED";
+    let case =
+        "an_attempt_whose_wait_fails_empties_each_buffer_under_a_handle_that_an_append_holds";
+    let Some(home) = std::env::var_os(IGNORED).map(PathBuf::from) else {
+        let world = World::new("failed-wait", Kills::Sent, &[]);
+        writes(&world);
+        let ignored = r#"trap '' CHLD && exec "$0" --exact "$1""#;
+        again(IGNORED, &world.client.home, ignored, case);
+        let pid = world.marks().remove(0);
+        assert!(!stands(&pid), "the host collected the child");
+        return;
+    };
+    let hold = home.join("hold");
+    let hold = File::options().read(true).write(true).open(hold);
+    let hold = hold.expect("the case's pipe");
+    let clock = Arc::new(Appending {
+        panics: false,
+        ends: Some((hold, home.clone())),
+        readings: Mutex::default(),
+        taken: Mutex::default(),
+    });
+    let client = ChildClient {
+        path: home.join("writes"),
+        home,
+        deadline_ms: DEADLINE,
+        clock: clock.clone(),
+        attempts: Attempts::default(),
+    };
+    BUFFERS.take();
+    let ending = client.attempt("region-a", &model(), b"body\n").ending;
+    assert_eq!(ending, Ending::Killed, "a wait that fails gives no answer");
+    let readings = *clock.readings.lock().expect("no panic under the lock");
+    assert_eq!(readings, 2, "the attempt ends at its failed wait");
+    clock.emptied(case);
+    seen(|| {
+        drop(client.attempts.admit());
+        format!("{:?}", client.attempts) == "Attempts { in_flight: 0, kept: 0 }"
+    });
+}
+
+fn resident_kb() -> usize {
+    let status = fs::read_to_string("/proc/self/status").expect("the process's own status");
+    let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let kb = resident.and_then(|line| line.split_whitespace().next());
+    kb.and_then(|kb| kb.parse().ok()).expect("a size in kB")
+}
+
+#[test]
+fn a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go() {
+    const MOST: usize = 64 << 20;
+    const HALF_KB: usize = 32 << 10;
+    let part = vec![b'h'; 1 << 20];
+    let (reader, mut writer) = io::pipe().expect("a pipe");
+    let mut feed = || {
+        for _ in 0..MOST / part.len() {
+            writer.write_all(&part).expect("the thread reads on");
+        }
+    };
+    let ahead = resident_kb();
+    let pipe = hold(reader, MOST).expect("a thread");
+    let buffer = BUFFERS.take().remove(0);
+    feed();
+    let len = |buffer: Arc<Bytes>| buffer.lock().expect("no panic under the lock").len();
+    seen(|| buffer.upgrade().map(len) == Some(MOST));
+    let held = resident_kb();
+    assert!(
+        held >= ahead + HALF_KB,
+        "the held bytes stand in the process"
+    );
+    let thread = pipe.release();
+    feed();
+    let behind = resident_kb();
+    assert!(
+        behind < ahead + HALF_KB,
+        "{ahead} kB ahead, {behind} kB behind"
+    );
+    drop(writer);
+    assert!(thread.join().is_ok_and(|read| read.is_ok()));
+}
+
+#[test]
+fn a_reader_that_the_host_refuses_memory_ends_with_the_error() {
+    const LIMITED: &str = "TOD_MODEL_CLI_READER_LIMITED";
+    if std::env::var_os(LIMITED).is_none() {
+        let limited = r#"ulimit -c 0 && ulimit -v 1048576 && exec "$0" --exact "$1""#;
+        let case = "a_reader_that_the_host_refuses_memory_ends_with_the_error";
+        again(LIMITED, Path::new(""), limited, case);
+        return;
+    }
+    let (reader, mut writer) = io::pipe().expect("a pipe");
+    let pipe = hold(reader, usize::MAX).expect("a thread");
+    let buffer = BUFFERS
+        .take()
+        .remove(0)
+        .upgrade()
+        .expect("the attempt's own");
+    *buffer.lock().expect("no panic under the lock") = vec![0; 512 << 20];
+    drop(buffer);
+    writer.write_all(b"r").expect("the pipe takes the byte");
+    let read = pipe.join().expect("no panic of the thread");
+    let read = read.map(|held| held.len()).map_err(|error| error.kind());
+    assert_eq!(read, Err(io::ErrorKind::OutOfMemory));
+}
