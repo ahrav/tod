@@ -27,6 +27,13 @@ is the caller's authentication of the link's listener, with the four open points
   run ends as before: no result, `Cause::Unit`, the line of the word `unit`, no step. A later course finds such a session among its failed turns, where the event
   does not tell it from a cut link; the cause stands in the run's ending alone. The decision panel read the joined head on 27 December 2026 and admitted it, two of
   two seats. A reader that built none of the join planted ten wrong builds there; two passed every standing case, and `0682d5fe` adds the case that turns both red.
+  Behind the join with issue 522's branch the branch took issue 523's branch (`1736f40c`), by hand at one place of the peer's module. `Shell::start` builds the session with its course's
+  cap of calls, in the words of issue 523, and then makes this ticket's choice between `AwaitNames` and `Serving`. The merge holds one production line that neither parent held. A session
+  in a unit runs under its course's cap. The exchange of the names sends the host nothing and counts against no cap. `Session::call` alone tests and lowers the cap, so no session reaches
+  it ahead of the compare of its names, and a session refused at its names is still one failed turn. At this head the shipped path runs the plain course, whose cap is none, and test code
+  alone makes the triage course, so no shipped run joins a unit with a cap yet. A first `Busy` repeat takes a second call off the cap, in a unit as outside one. A reader that built none
+  of this join planted seven wrong joins there. Three passed every standing case of the targets it ran, each on the way of a session that opens with its names under a cap, and `d5adc8f6`
+  adds the case that all three turn red. The decision panel has not ruled on this join. By the binding above it returns there ahead of the pull request's landing.
 
 **The question.** #509 left it open as OQ-C5: "whether the namespace is the caller's authentication in the policy's
 sense is a decision of its own, recorded before any code path starts a session outside a test". The project's security
