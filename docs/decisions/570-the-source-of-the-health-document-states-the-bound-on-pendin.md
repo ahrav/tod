@@ -5,10 +5,12 @@ The one object of `sources` in the answer of `GET /v1/health` gains two members,
 `unread`:
 
 - `pending_after_ms`: the `pending_after_ms` of the source cursor of `intake`, as the pass read it. This is the bound
-  past which the kernel calls a pending event old work.
+  past which the kernel calls a pending event old work. It is a JSON number over the whole range of an unsigned 64-bit
+  integer, and a reader of 64-bit floats can round one above 2^53 - 1.
 - `old_work`: `true` where the pass read an oldest pending event and `at_ms` less that event's time is more than
-  `pending_after_ms`; `false` where that age is at or under the bound, and where the pass read the store's clock, the
-  cursor with its scope and `intake_health` and nothing is pending.
+  `pending_after_ms`; `false` where that age is at or under the bound, and where nothing is pending, the pass read the
+  store's clock and `intake_health`, and the cursor with its scope read as a root scope. The service compares in 64
+  bits, whatever number type its reader holds.
 
 The document stays at `v` 1. The top level keeps its fifteen members and the gate its two, and no landed member moves
 or changes its value. The entry `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` lets the service
@@ -31,11 +33,26 @@ read, and the handler reads no store, as before.
 A pause is not exempt. Under a pause of the store and under a pause of the source's scope the verdict follows the same
 rule, beside `paused` and the state `paused`.
 
+The verdict counts the store's time and is as old as the document that holds it:
+
+- While the store stands ahead of the host each age holds still, and the verdict with it. An event that was past the
+  bound ahead of that span still reads `true`, and one taken in over the span reads `false` however long it waits by the
+  host's clock.
+- The handler answers the last posted document, so the last verdict stands for as long as a pass does not end, and a
+  pass's own time has no bound.
+
+The reader's rules of `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` hold for `old_work` as they
+hold for the ages: `store_ahead_ms` for a store ahead of the host, and `passes` across two reads of one process that lie
+further apart than the idle period. A `store_ahead_ms` of 0 does not show that the store's time moves: behind a
+backward step of the system's clock under a live process it reads 0 while `host_ms` and `at_ms` stand still and `passes`
+rises.
+
 ## Nulls
 
-- `pending_after_ms` is null where the read of the cursor and its scope fails. `state` reads `unreadable` beside it, as
-  before.
-- `old_work` is null where that read, the read of the store's clock or `intake_health` fails.
+- `pending_after_ms` is null where the cursor of `intake` or its scope does not read as a root scope: a read that fails,
+  an absent row, a row of another kind, or a scope that `setup::intake_root` does not take, such as one with a parent.
+  `state` reads `unreadable` beside it, as before.
+- `old_work` is null there, and where the read of the store's clock or `intake_health` fails.
 
 Each null stands as a member. A null `old_work` says that the pass has no verdict, and a reader does not take it for
 `false`.
@@ -62,9 +79,9 @@ spool holds unread has no age either, so `old_work` can read `false` while `unre
 2. The verdict is the pass's own and not the stored alert's: at one instant the onset in the cursor and the old-work
    note can say otherwise than `old_work`.
 
-A document without the two members comes from an earlier build, and a null comes from a pass that could not read. A
-reader of an earlier build keeps judging the age against a figure of its own, and so does a deployment's alarm for as
-long as the first limit holds.
+A document without the two members comes from an earlier build, and a null comes from a pass that lacked what the member
+needs. A reader of an earlier build keeps judging the age against a figure of its own, and so does a deployment's alarm
+for as long as the first limit holds.
 
 ## The sentences this entry extends or narrows
 
@@ -82,30 +99,37 @@ Each quoted text keeps its bytes where it stands.
   of #417 added "`unread`, behind the two members that the entry of #370 added". The list now gains
   `pending_after_ms` and `old_work`, behind `unread`.
 - The same file: "A figure whose read fails at a pass reads null in that document, and `state` then reads
-  `unreadable`" holds for both members, for the reads of the store's clock, the cursor with its scope, and
-  `intake_health`. "An empty source's null `oldest_pending_age_ms` is no failed read" stands, and `old_work` reads
-  `false` beside that null where the pass also read the cursor with its scope.
+  `unreadable`" holds for each member for its own reads: for `pending_after_ms` the cursor with its scope, and for
+  `old_work` that pair, the store's clock and `intake_health`. Both also read null beside `unreadable` where that pair
+  reads and is no root scope. "An empty source's null `oldest_pending_age_ms` is no failed read" stands, and `old_work`
+  reads `false` beside that null where the pass also read the store's clock and the pair is a root scope.
 - `417-the-health-document-counts-the-spool-s-unread-deliveries.md`: "The member stands last in the source, behind
   `append_failure_age_ms`" is narrowed: `unread` keeps its place and the two members stand behind it.
 - `223-every-start-calls-the-connections-writer-outside-the-build-o.md`: "so a deployment's alarm reads the age" stands.
-  The bound of 120 s that it names is that alarm's own and not `pending_after_ms`.
+  The bound of 120 s that it names is not `pending_after_ms`. The repository records a bound of that figure as the one
+  that #209 sets for a host on `oldest_pending_age` under the load `burst` (`220-what-each-load-s-figures-claim.md`),
+  which is a criterion of that load and no threshold of an alarm.
 - `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`: "The health document gains no member." is a
   sentence on that change, and this entry names it so that it is not read as a rule.
 
 ## The cases
 
-Four cases in `figures_of_a_pass` of `crates/tod/tests/endpoints.rs` hold the rules above, over the stepper and a store
+Five cases in `figures_of_a_pass` of `crates/tod/tests/endpoints.rs` hold the rules above, over the stepper and a store
 whose clock the case moves, with a stored bound of 20,000 ms:
 
-- `the_source_shows_the_cursors_bound_and_reads_old_work_1_ms_past_it`: the stored bound, the comparison at the bound and
-  1 ms past it, and no stored onset.
+- `the_source_shows_the_cursors_bound_and_reads_old_work_1_ms_past_it`: the stored bound, the comparison at the bound, also
+  beside a stored onset, and 1 ms past it with no stored onset. At both ages the kernel's own `Kernel::status` holds an
+  old-work alert exactly where `old_work` reads `true`.
 - `an_empty_source_reads_no_old_work_beside_a_stored_onset_with_no_further_store_call`: `false` where nothing is pending,
-  also beside a stored onset, in nine store calls a pass, as before this change; and null there behind a failed read of
-  the clock or of the cursor's scope.
-- `old_work_reads_true_under_each_pause_and_the_loop_leaves_the_health_file`: both pauses, and the file's bytes behind a
-  pass of the loop.
-- `a_failed_read_of_the_clock_the_summary_or_the_cursors_root_reads_null_old_work`: the nulls beside a pending event, and
-  the same nine store calls where no read fails.
+  also beside a stored onset, under a pause of the source's scope and in the state `stale`, in nine store calls a pass, as
+  before this change; and null there behind a failed read of the clock or of the cursor's scope.
+- `old_work_reads_true_under_each_pause_and_the_loop_leaves_the_health_file`: both pauses at the bound and past it, and the
+  loop's own document and the file's bytes past the bound under each pause and under none.
+- `old_work_reads_true_beside_a_stale_source_a_stored_failure_and_a_refused_append`: both members in the states `stale` and
+  `unreadable` where no read of the pass failed.
+- `a_failed_read_of_the_clock_the_summary_or_the_cursors_root_reads_null_old_work`: the nulls beside a pending event and a
+  stored onset, the values that stand behind a failed read of the store's pause or of the spool, a bound that changes
+  between two passes, and the same nine store calls where no read fails.
 
 Each also reads `status` and `reason` as the last write of the health file left them.
 

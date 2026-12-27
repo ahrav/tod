@@ -1882,7 +1882,7 @@ mod ep_11_health_is_the_last_pass {
             append_failure_kind: None,
             append_failure_age_ms: None,
             unread: Some(2),
-            pending_after_ms: Some(13),
+            pending_after_ms: Some(0),
             old_work: Some(true),
             refused_direct: 3,
             refused_verified: 2,
@@ -1894,7 +1894,7 @@ mod ep_11_health_is_the_last_pass {
         let last = concat!(
             r#""sources":[{"source":"intake","state":"busy","accepted":11,"pending":7,"#,
             r#""oldest_pending_age_ms":5,"append_failure_kind":null,"append_failure_age_ms":null,"#,
-            r#""unread":2,"pending_after_ms":13,"old_work":true}],"#,
+            r#""unread":2,"pending_after_ms":0,"old_work":true}],"#,
             r#""gate":{"refused_direct":3,"refused_verified":2}}"#,
         );
         assert!(
@@ -2604,7 +2604,9 @@ mod figures_of_a_pass {
     use tod::serve::health::{Figures, Status};
     use tod::serve::run::{Faults, GateCounts};
     use tod::serve::setup;
-    use tod_core::records::{Budget, Cost, Scope, ScopeId, SourceCursor};
+    use tod_core::records::{
+        Alert, Budget, Cost, IntakeFailure, Scope, ScopeId, SourceCursor, WorkerId,
+    };
 
     const BOUND: u64 = 20_000;
 
@@ -2663,7 +2665,11 @@ mod figures_of_a_pass {
     }
 
     fn settled(case: &Case, clock: &StoreClock) -> Wired {
-        let mut wired = support::wired(case, clock);
+        settled_with(case, clock, &support::keys())
+    }
+
+    fn settled_with(case: &Case, clock: &StoreClock, keys: &support::Keys) -> Wired {
+        let mut wired = support::wired_with(case.root(), clock, keys);
         let written = wired.health.write(Status::Healthy);
         written.expect("the settled write");
         recursored(&wired, |cursor| cursor.pending_after_ms = BOUND);
@@ -2683,6 +2689,51 @@ mod figures_of_a_pass {
         assert_eq!(document["status"], "healthy", "the word of the last write");
         assert!(null(document, "reason"), "the reason of the last write");
         intake(document)
+    }
+
+    fn kernels_own(wired: &Wired, clock: &StoreClock) -> (&'static str, bool) {
+        let worker = WorkerId::mint(Timestamp::from_millis(0), 1).expect("a worker's id");
+        let ports = support::operator_ports(&wired.layout, clock);
+        let status = tod_kernel::Kernel::new(ports, worker).status();
+        let status = status.expect("the fleet's status");
+        let [intake] = &status.sources[..] else {
+            panic!("one source");
+        };
+        let old = status.alerts.iter().any(|standing| {
+            matches!(&standing.alert, Alert::OldWork { source, .. } if *source == intake.source)
+        });
+        (intake.state.as_str(), old)
+    }
+
+    fn first_step_of_the_loop(wired: &mut Wired) -> serde_json::Value {
+        let health = wired.layout.health().to_path_buf();
+        let file = std::fs::read(&health).expect("the health file");
+        let stepper = stepper(wired, &Calls::default());
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        let (step, steps) = mpsc::channel();
+        let (shown, during) = (board.shown.clone(), health.clone());
+        let hook = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let during = std::fs::read(&during).expect("the health file");
+                step.send((shown.bytes(), during))
+                    .expect("the case holds the steps");
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), hook);
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its first wait");
+        let (document, during) = steps.try_recv().expect("a first step");
+        assert_eq!(during, file, "the file's bytes at the loop's first step");
+        let behind = std::fs::read(&health).expect("the health file");
+        assert_eq!(behind, file, "the file's bytes behind the loop");
+        let document: serde_json::Value =
+            serde_json::from_slice(&document).expect("the loop's document");
+        assert_eq!(
+            document["passes"], 1,
+            "the document of the loop's first pass"
+        );
+        document
     }
 
     fn source_row(layout: &Layout, position: i64) {
@@ -2853,6 +2904,13 @@ mod figures_of_a_pass {
         one_pending_under_a_pause(&wired, &clock);
         support::resume(&wired.layout, &clock);
         clock.advance(BOUND);
+        let onset = |at| recursored(&wired, |cursor| cursor.pending_alert_at = at);
+        onset(Some(Timestamp::from_millis(START)));
+        let document = published(&wired, &figures(&wired));
+        let source = still_healthy(&document);
+        assert_eq!(source["oldest_pending_age_ms"], BOUND);
+        assert_eq!(source["old_work"], false, "a stored onset at the bound");
+        onset(None);
         for (age, old) in [(BOUND, false), (BOUND + 1, true)] {
             let document = published(&wired, &figures(&wired));
             let source = still_healthy(&document);
@@ -2860,6 +2918,7 @@ mod figures_of_a_pass {
             assert_eq!(source["state"], "busy", "under the stale bound");
             assert_eq!(source["pending_after_ms"], BOUND, "the stored figure");
             assert_eq!(source["old_work"], old, "at an age of {age} ms");
+            assert_eq!(kernels_own(&wired, &clock), ("busy", old), "the kernel");
             clock.advance(1);
         }
         let (cursor, _) = setup::intake_root(&*wired.opened.records).expect("the registration");
@@ -2886,18 +2945,26 @@ mod figures_of_a_pass {
             assert_eq!(source["pending_after_ms"], BOUND);
             assert_eq!(source["old_work"], false, "the stored onset: {onset:?}");
         }
-        let old_work = || {
+        let read = || {
             let read = stepper.figures(&wired.opened.spool, GateCounts::default());
-            read.old_work
+            (read.state, read.old_work)
         };
-        calls.fail_now();
-        assert_eq!(old_work(), None, "an empty source behind the store's clock");
-        calls.fail_get(Key::Scope(support::registered(&*wired.opened.records)));
+        assert_eq!(read(), ("quiet", Some(false)));
+        let paused = |at| rescoped(&wired, |scope| scope.paused_at = at);
+        paused(Some(Timestamp::from_millis(START)));
         assert_eq!(
-            old_work(),
-            None,
-            "an empty source behind the cursor's scope"
+            read(),
+            ("paused", Some(false)),
+            "a pause between two passes"
         );
+        paused(None);
+        clock.advance(setup::STALE_AFTER_MS + 1);
+        assert_eq!(read(), ("stale", Some(false)), "an empty, stale source");
+        let failed = ("unreadable", None);
+        calls.fail_now();
+        assert_eq!(read(), failed, "an empty source behind the store's clock");
+        calls.fail_get(Key::Scope(support::registered(&*wired.opened.records)));
+        assert_eq!(read(), failed, "an empty source behind the cursor's scope");
         drop(stepper);
         drop(wired);
         case.finish();
@@ -2909,34 +2976,68 @@ mod figures_of_a_pass {
         let clock = StoreClock::at(START);
         let mut wired = settled(&case, &clock);
         one_pending_under_a_pause(&wired, &clock);
-        clock.advance(BOUND + 1);
-        let paused = |document: &serde_json::Value, store: bool| {
+        let read = |document: &serde_json::Value, store: bool, state: &str, old: bool| {
             let source = still_healthy(document);
             assert_eq!(document["paused"], store, "the store's own pause");
-            assert_eq!(source["state"], "paused");
-            assert_eq!(source["old_work"], true);
+            assert_eq!(source["state"], state);
+            assert_eq!(source["old_work"], old);
         };
-        paused(&published(&wired, &figures(&wired)), true);
-        let file = std::fs::read(wired.layout.health()).expect("the health file");
-        let stepper = stepper(&wired, &Calls::default());
-        let faults = Faults::of(&wired.opened, &wired.producer);
-        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
-        let (wait, stops) = support::guarded(support::done_at_first_wait(), support::no_stops());
-        let health = &mut wired.health;
-        let ended = support::looped(stepper, &faults, wait, &stops, health, &board);
-        assert_eq!(ended, 0, "the loop ends at its first wait");
-        let behind = std::fs::read(wired.layout.health()).expect("the health file");
-        assert_eq!(behind, file, "the file's bytes behind the loop's pass");
-        let shown: serde_json::Value =
-            serde_json::from_slice(&board.shown.bytes()).expect("the loop's document");
-        assert_eq!(shown["passes"], 1, "the document behind the loop's pass");
-        paused(&shown, true);
+        let bound = |wired: &Wired, at| recursored(wired, |cursor| cursor.pending_after_ms = at);
+        clock.advance(BOUND);
+        read(&published(&wired, &figures(&wired)), true, "paused", false);
+        clock.advance(1);
+        read(&published(&wired, &figures(&wired)), true, "paused", true);
+        assert_eq!(kernels_own(&wired, &clock), ("paused", true));
+        read(&first_step_of_the_loop(&mut wired), true, "paused", true);
         support::resume(&wired.layout, &clock);
         rescoped(&wired, |scope| {
             scope.paused_at = Some(Timestamp::from_millis(START))
         });
-        paused(&published(&wired, &figures(&wired)), false);
-        drop((faults, board, wired));
+        bound(&wired, BOUND + 1);
+        read(&published(&wired, &figures(&wired)), false, "paused", false);
+        bound(&wired, BOUND);
+        read(&published(&wired, &figures(&wired)), false, "paused", true);
+        assert_eq!(kernels_own(&wired, &clock), ("paused", true));
+        read(&first_step_of_the_loop(&mut wired), false, "paused", true);
+        rescoped(&wired, |scope| scope.paused_at = None);
+        read(&first_step_of_the_loop(&mut wired), false, "busy", true);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn old_work_reads_true_beside_a_stale_source_a_stored_failure_and_a_refused_append() {
+        let case = Case::new("figures-bound-states");
+        let clock = StoreClock::at(START);
+        let keys = support::keys();
+        let wired = settled_with(&case, &clock, &keys);
+        one_pending_under_a_pause(&wired, &clock);
+        support::resume(&wired.layout, &clock);
+        let age = setup::STALE_AFTER_MS + 1;
+        clock.advance(age);
+        let read = |document: &serde_json::Value, state: &str, append: Option<&str>| {
+            let source = still_healthy(document);
+            assert_eq!(source["state"], state);
+            assert_eq!(source["append_failure_kind"], serde_json::json!(append));
+            assert_eq!(source["oldest_pending_age_ms"], age);
+            assert_eq!(source["pending_after_ms"], BOUND, "beside `{state}`");
+            assert_eq!(source["old_work"], true, "beside `{state}`");
+        };
+        read(&published(&wired, &figures(&wired)), "stale", None);
+        let failed = |failure| recursored(&wired, |cursor| cursor.last_failure = failure);
+        let now = Timestamp::from_millis(clock.now());
+        failed(Some(IntakeFailure::new(now, Calls::planted())));
+        read(&published(&wired, &figures(&wired)), "unreadable", None);
+        failed(None);
+        let served = Served::from_wired(&case, &keys, wired, quiet());
+        let base = i64::try_from(START << 20).expect("a base");
+        source_row(&served.layout, base + (1 << 20));
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        served.board.post(&served.stepper, &served.health);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        read(&document, "unreadable", Some("refused"));
+        served.close();
         case.finish();
     }
 
@@ -2968,6 +3069,14 @@ mod figures_of_a_pass {
         let ahead = calls.count();
         assert_eq!(read(), all, "no read failed");
         assert_eq!(calls.count() - ahead, 9, "the store calls of one pass");
+        let stored = |at| recursored(&wired, |cursor| cursor.pending_after_ms = at);
+        stored(BOUND + 1);
+        let raised = members("paused", age, age, Some(false));
+        assert_eq!(read(), raised, "a bound stored between two passes");
+        stored(BOUND);
+        recursored(&wired, |cursor| {
+            cursor.pending_alert_at = Some(Timestamp::from_millis(START));
+        });
         let failed = |age, bound, old| members("unreadable", age, bound, old);
         calls.fail_now();
         assert_eq!(read(), failed(None, bound, None), "the store's clock");
@@ -2975,10 +3084,25 @@ mod figures_of_a_pass {
         assert_eq!(read(), failed(None, bound, None), "the pending summary");
         calls.fail_get(Key::Scope(ScopeId::STORE));
         assert_eq!(read(), failed(age, bound, Some(true)), "the store's pause");
+        stored(BOUND + 1);
+        assert_eq!(
+            read(),
+            failed(age, age, Some(false)),
+            "the same, at the bound"
+        );
+        stored(BOUND);
         calls.fail_get(Key::Scope(support::registered(&*wired.opened.records)));
         assert_eq!(read(), failed(age, None, None), "the cursor's scope");
         calls.fail_get(Key::SourceCursor(support::source()));
         assert_eq!(read(), failed(None, None, None), "the cursor");
+        let connection = orphan(&wired.layout);
+        let document = published(&wired, &figures(&wired));
+        let source = still_healthy(&document);
+        assert!(null(source, "accepted"), "the spool did not read");
+        assert_eq!(source["state"], "unreadable");
+        assert_eq!(source["pending_after_ms"], BOUND);
+        assert_eq!(source["old_work"], true, "the spool");
+        drop(connection);
         drop(stepper);
         drop(wired);
         case.finish();

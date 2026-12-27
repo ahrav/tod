@@ -3223,7 +3223,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             append_failure_age_ms: None,
             unread: Some(0),
             pending_after_ms: Some(60_000),
-            old_work: Some(false),
+            old_work: at_ms.map(|_| false),
             refused_direct: 0,
             refused_verified: 0,
             passes: 0,
