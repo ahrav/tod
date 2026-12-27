@@ -58,7 +58,7 @@ one more seam of the entry.
   itself stands under the unit's cover of the homes. Each session leaves the line with the word `link`. A deployment
   names the file itself.
 - Where the path does not stand at the start, or an upgrade removes the file it led to, each session leaves the line
-  with the word `unit` until the service starts again.
+  with the word `unit` until a file stands again at the path that the start handed on.
 
 ## The launch walks no tree
 
@@ -75,8 +75,9 @@ which a deployment's lines DH-4 and DH-5 of issue 533 read.
 The launch holds the rule without resting on them. `cleared` in `crates/tod/src/serve/launch.rs` runs ahead of
 `session::launch`. It removes `prompt.md` and `bundle.json` from the session directory by name and then each of the two
 directories by the call that removes an empty one. Any other entry fails the launch with that entry, and what a link
-among them leads to, unharmed. A link in the place of one of the two directories fails it too. So
-`session::launch` finds both paths absent, and its `remove_dir_all` removes nothing on a service.
+among them leads to, unharmed. A link in the place of one of the two directories fails it too. So `session::launch`
+finds both paths absent, and its `remove_dir_all` removes nothing on a service. The two directories leave ahead of the
+host reads, so a launch that fails at a read leaves the task with neither. The next launch makes both anew.
 
 - *What this bounds.* A launch makes the same few calls whatever stands in the two directories. `ChildRunner::submit`
   calls it under the lock of its starts and in the worker's pass, so the time of a removal would stand there. No tree is

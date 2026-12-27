@@ -13,7 +13,6 @@ use tod_runner_child::{ChildRunner, Launch};
 
 use peer::{guarded, run_id, task_of};
 
-/// Each child writes the id in its launch to the case's pipe and then reads its input to the end.
 struct Hooked {
     runner: Arc<ChildRunner>,
     calls: Arc<Mutex<Vec<TaskId>>>,

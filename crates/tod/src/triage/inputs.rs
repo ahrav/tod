@@ -85,8 +85,8 @@ impl From<Inputs> for Snapshot {
     }
 }
 
-/// The most bytes of a typed bundle with its locators, of a stored judgment and of a replay's result, summed. No locator
-/// stands in the file, whose JSON form writes a byte of the judgment in up to four.
+/// `INPUTS_MAX` sums the size bounds for the typed bundle including its locators, the stored judgment, and the replay
+/// result.
 pub const INPUTS_MAX: u64 = 164_368;
 
 type Handed = (

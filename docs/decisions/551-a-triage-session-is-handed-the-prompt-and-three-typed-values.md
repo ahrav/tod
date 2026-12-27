@@ -37,9 +37,10 @@ no unit shows it to a program: `551-the-launch-hook-the-error-stream-s-setting-a
 
 ## What a sender's words can bring about
 
-The build and the invariant are a sender's text, of at most 256 bytes each. Host code reads them as data. The goal
-file says that they are a sender's and no instruction, and a program can follow them all the same. What such a program
-could do is bounded as follows.
+The build and the invariant are a sender's text, of at most 256 bytes each. Host code reads them as data. The goal file
+says that they are a sender's and no instruction, and a program can follow them all the same. What such a program could
+do is bounded as follows. The bounds that name a unit rest on properties of the service manager. No host has shown them
+yet: the lines DH-2 to DH-5 of issue 533 read them ahead of the first session of a real program (limit L17).
 
 - *The judgment.* A report or a suppression of the sender's own failure, to the private sink alone. The report's
   `suspected_cause` holds up to 4,096 bytes of the session's text.
@@ -48,7 +49,8 @@ could do is bounded as follows.
   grant can pay 32 calls. The scope's cap is the one total bound, all tasks of the source share it, and a root keeps the
   cap of its first start (limits L6 and L19 of issue 533).
 - *One tool call,* whose command holds the build behind the grammar of issue 523. No program starts for it in this
-  increment.
+  increment. The task then waits for the call's result, at most until the wait's deadline of one hour, and its next
+  grant pays a further session.
 - *What it reads.* A unit hides the data directory, the agent's directory, the homes and its fixed covers. A session can
   read every other file that the service's user can read (limit L25). What it reads can leave in the bodies of its
   provider calls, which the trace keeps, and in `suspected_cause`. `var/tod/client`, the health file and a drained root

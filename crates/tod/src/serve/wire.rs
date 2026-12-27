@@ -77,9 +77,10 @@ pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
     /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
-    /// reference while `Opened::lease` holds the data directory. `agent` stands ahead of `opened` for the same reason: the
-    /// runner's launch function holds both stores.
+    /// reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
+    /// `Made::runner` holds clones of `Opened::records` and `Opened::blobs`, so `agent` precedes `opened` to release them
+    /// while `Opened::lease` holds the data directory.
     pub agent: Option<Made>,
     pub opened: Opened,
     pub fixed: Fixed,

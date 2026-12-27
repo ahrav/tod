@@ -23,7 +23,12 @@ lock is a review rule: no case fails where it stands outside, as the cases submi
   `on_submit` decides.
 - *The time.* The function runs in the worker's pass. The service's launch walks no tree and makes a fixed count of
   calls on the file system. Its reads of the store have one part that grows: read (d) of issue 523 scans the event rows
-  for a task with a completed wait.
+  for a task with a completed wait. A failed launch also waits for its line: `serve::said` gives a full pipe on standard
+  error up to 5,000 ms, inside the worker's pass, and a regular file with no thread to write it has no bound.
+- *Limit: the peer's own write has no bound.* Where the service's standard error is a full pipe that nobody reads, a
+  peer stands in the write of its line, and the run holds the one worker until its deadline of 600,000 ms. A deployment
+  reads that stream or gives it a file.
+
 
 **The function of the service** is `Launcher::launch` in `crates/tod/src/serve/launch.rs`. The construction site hands
 it to the hook in the place of the launch that started no program. `Host::on_launch` receives each launch that it
@@ -89,8 +94,14 @@ came. `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md` left
 ticket of the triage launch gives the three their word in the closed set of causes, beside the first caller that shows
 the line." The loop returns `Ended::NoStep` as before, so no landed case of it changes.
 
-**What leaves no line of the peer.** A run that the worker ends at its deadline, at its turn cap or at a stop ends the
-peer by a signal (limit L7 of issue 533). It is read from the trace.
+**A run that the worker ends** at its deadline, at its turn cap or at a stop, or because a provider refused the
+service's credential, gets no further reply. The runner closes the peer's input first and kills the peer behind the
+grace. A peer that waits for a reply reads that end and leaves the line with the word `host`, where its session ends
+inside the grace. A peer that waits for its session is killed and leaves no line (limit L7 of issue 533). The trace
+holds the cause in both cases.
+
+**What else leaves no line.** A child that the system does not start, and a reaper thread that does not start, end the
+wake as not started. The worker keeps the kind of the error alone.
 
 **Limit: a refused act reads `document`.** A session that answers `replay` where the course allows none ends with the
 word `document`, as a document out of its form does. No record holds the act, so the two are not told apart.
@@ -117,6 +128,12 @@ The landed files keep their bytes.
   binary calls `launch`." The word `serve` of a configured service now does, through the triage launch.
 - `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "Under the child-process runner the peer's
   error stream is the null device, so a case is the one reader today." The service's error stream is the reader.
+- The same file: "An exit ahead of the wake context, which knows no task and returns `Ended::NoStep`." Under the triage
+  arm the task is known and the line is written.
+- The same file, on the word `document`: "the turn ended `end_turn` and the check refused the document". The word also
+  covers an act that the check admits and the course does not.
+- `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`: "`serve::said` prints the one line of an end of
+  the service at status 1". It also prints the line of a failed launch, behind which the service goes on.
 - `522-the-peer-s-loop-takes-a-course-and-the-triage-course-is-a-ma.md`: "As of this ticket no shipped path runs the
   triage course." The peer of a configured service runs it.
 - `523-a-session-makes-at-most-32-provider-calls-and-can-ask-a-repl.md`: "With this ticket five ways out end so: those
@@ -133,7 +150,7 @@ The landed files keep their bytes.
   no call is made under that version." The site hands the goal file's bytes in.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "The construction site hands the runner a
   launch that `tod-runner-child` refuses ahead of any process. So a configured service starts no session and makes no
-  provider call." It starts one session a task of `triage`.
+  provider call." It starts one `tod peer` for each grant of a task of `triage`.
 - `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`: "A store with no provider wired holds no hold: the
   peer that `tod serve` wires asks for no model call and no provider call, and `reserve_spend` has no caller outside the
   tests." It stands for a service that is not configured for the agent.
@@ -153,10 +170,11 @@ the campaign's lead ruled on 27 December 2026 that they change so.
 | `the_production_launch_starts_no_program_and_leaves_the_event_pending` | the production launch starts a program now. The case keeps its assertions over a launch of its own that starts none, and is named `a_launch_that_starts_no_program_leaves_the_event_pending_under_a_paced_alert` |
 | the helper `made` of `tests/start/calls.rs` | the construction site takes the function of the hook |
 
-Two lines of the service's code of issue 550 change with them. `sink_alone` keeps what it gives its two callers, the
-set-up's registration and the check of the registration, and takes the one id from the new `sink`. The field `agent` of
-`Wired` stands ahead of `opened`: the launch function holds both stores, so the runner leaves while the data directory's
-lease is held. `the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order.
+Beside the lines that the scope names, two of the service's code of issue 550 change with them. `sink_alone` keeps what
+it gives its two callers, the set-up's registration and the check of the registration, and takes the one id from the new
+`sink`. The field `agent` of `Wired` stands ahead of `opened`: the launch function holds both stores, so the runner
+leaves while the data directory's lease is held.
+`the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order.
 
 `the_word_peer_takes_the_words_of_link_and_keeps_them_as_given` keeps its lines: the triage arm is a line of its own,
 and a line without the word reads as before.

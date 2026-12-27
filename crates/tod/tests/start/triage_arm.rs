@@ -213,8 +213,7 @@ const ENTRY: &str =
     "triage_arm::the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone";
 const BUNDLE: &str = r#"{"build":"b","seed":7,"invariant":"i","artifacts":[]}"#;
 
-/// The role is the delivery's body. Its first word is the value of `TOD_AGENT`, and a second one names a directory that
-/// leaves ahead of the delivery.
+/// `words[0]` gives the value of `TOD_AGENT`. When present, `words[1]` names a directory whose removal precedes delivery.
 fn serve(body: &str, words: &[OsString]) -> ! {
     let root = std::env::current_dir().expect("the case's root");
     let (keys, log) = (support::keys(), Log::default());

@@ -83,7 +83,8 @@ impl Launch {
         Ok(self)
     }
 
-    /// The child writes to the standard error of the host. A launch without this setting gives it the null device.
+    /// If `host_errors` is enabled, the child inherits the host's standard error at `start`; otherwise, `start` redirects
+    /// the child's standard error to the null device.
     #[must_use]
     pub fn host_errors(mut self) -> Self {
         self.host_errors = true;

@@ -35,7 +35,7 @@ use crate::support::{self, Case};
 
 const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 const AT: Timestamp = Timestamp::from_millis(5);
-/// The payload holds a locator, two unknown members and spaces that no typed value keeps.
+/// `STORED` preserves a locator, two unknown members, and extra whitespace that distinguish it from `TYPED`.
 const STORED: &str = "{ \"v\":1, \"feed\":\"dst\",\"id\":\"d-1\", \"extra\": [1],\n \"body\" : {\"seed\": \"300\" ,\
     \"invariant\":\"i\\u0022 2\",\"artifacts\":[\"https://signed.example/?key=canary\"],\
     \"note\":\"canary\",\"build\":\"b 7\"}}";
@@ -67,21 +67,7 @@ impl Service {
     }
 
     fn launcher(&self, layout: &Layout, publish: &[&str], payload: &str) -> Launcher {
-        self.launcher_of(configured::names(), layout, publish, payload)
-    }
-
-    fn launcher_of(
-        &self,
-        names: agent::Names,
-        layout: &Layout,
-        publish: &[&str],
-        payload: &str,
-    ) -> Launcher {
-        let agent = agent::judged(names).expect("the names stand");
-        let agent = agent.expect("a configured service");
-        let (records, blobs) = stored(publish, payload);
-        let launcher = Launcher::new(&agent, layout, Arc::new(records), Arc::new(blobs));
-        launcher.expect("the root resolves")
+        launcher_over(configured::names(), layout, stored(publish, payload))
     }
 
     fn agent(&self) -> PathBuf {
@@ -98,7 +84,16 @@ impl Service {
     }
 }
 
-fn stored(publish: &[&str], payload: &str) -> (InMemoryRecordStore, InMemoryBlobStore) {
+type Stores = (InMemoryRecordStore, InMemoryBlobStore);
+
+fn launcher_over(names: agent::Names, layout: &Layout, (records, blobs): Stores) -> Launcher {
+    let agent = agent::judged(names).expect("the names stand");
+    let agent = agent.expect("a configured service");
+    let launcher = Launcher::new(&agent, layout, Arc::new(records), Arc::new(blobs));
+    launcher.expect("the root resolves")
+}
+
+fn stored(publish: &[&str], payload: &str) -> Stores {
     let (records, blobs) = (InMemoryRecordStore::new(), InMemoryBlobStore::new());
     let scope = ScopeId::mint(AT, 1).expect("a time inside the id range");
     let home = CompartmentId::of(scope);
@@ -316,7 +311,7 @@ fn a_root_and_a_program_behind_a_link_are_handed_to_the_unit_by_the_paths_they_l
     let [installed, program] = [installed, program].map(|path| path.display().to_string());
     let mut names = configured::names();
     names[0] = Some(format!("{program} run --port {{port}}").into());
-    let launcher = service.launcher_of(names, &layout, &["private"], EMPTY);
+    let launcher = launcher_over(names, &layout, stored(&["private"], EMPTY));
     let launch = launcher.launch(task()).expect("a launch");
     let words = words(&service, &program, &installed);
     assert_eq!(launch, launched(&service, words));
@@ -449,11 +444,8 @@ fn a_stored_judgment_and_a_replay_s_outcome_are_handed_to_the_peer() {
     completion.task = Some(task());
     (completion.correlation_id, completion.status) = (Some(job), EventStatus::Handled);
     put(&records, Record::Event(completion));
-    let agent = agent::judged(configured::names()).expect("the names stand");
-    let agent = agent.expect("a configured service");
     let layout = service.0.layout();
-    let launcher = Launcher::new(&agent, &layout, Arc::new(records), Arc::new(blobs));
-    let launcher = launcher.expect("the root resolves");
+    let launcher = launcher_over(configured::names(), &layout, (records, blobs));
     assert_eq!(launcher.launch(task()), Ok(expected(&service)));
     let [_, _, inputs] = service.places();
     let read = Snapshot::read(&inputs).expect("the inputs read");

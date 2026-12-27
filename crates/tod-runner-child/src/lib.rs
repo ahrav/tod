@@ -79,7 +79,7 @@ pub struct ChildRunner {
 
 type Launches = Box<dyn Fn(TaskId) -> Result<Launch, PortError> + Send>;
 
-/// Each start reads the launch and the sender stored when the reaper thread first starts.
+/// Each start calls `launch` for its task and reads the sender stored when the reaper thread first starts.
 struct Starts {
     launch: Launches,
     reaper: Option<mpsc::Sender<Handed>>,
@@ -109,9 +109,7 @@ impl ChildRunner {
         self.on_submit(move |_| Ok(launch.clone()));
     }
 
-    /// Later starts use the launch that `launch` returns for the task of the submit. Each `submit` of a free
-    /// id calls it once, under the lock of the starts, so `launch` calls no `submit`, `set_launch` or `on_submit` of this
-    /// runner. An error from it is the error of `submit` and leaves the id free.
+    /// For each free correlation id, `submit` calls `launch(task)` once and uses the returned `Launch` to start the run.
     pub fn on_submit(&self, launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static) {
         lock(&self.starts).launch = Box::new(launch);
     }

@@ -1,5 +1,3 @@
-//! `Launcher::launch` gives the launch of one triage session a task.
-
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -25,6 +23,7 @@ const PROMPT: &str = "prompt.md";
 const BUNDLE: &str = "bundle.json";
 const PATH_MAX: usize = 4_096;
 const _: () = assert!(GOAL.len() + PATH_MAX < PROMPT_MAX);
+const _: () = assert!(matches!(GOAL, [.., b'\n']));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlaunched {
@@ -35,9 +34,9 @@ pub enum Unlaunched {
 }
 
 impl From<Unlaunched> for PortError {
-    fn from(unlaunched: Unlaunched) -> Self {
-        let detail = format!("the task's session is not launched: {unlaunched:?}");
-        Self::new(PortErrorKind::Unavailable, &detail)
+    fn from(_: Unlaunched) -> Self {
+        let detail = "the task's session is not launched";
+        Self::new(PortErrorKind::Unavailable, detail)
     }
 }
 
@@ -69,7 +68,7 @@ impl Launcher {
         options.extend(["--hide".into(), hide.into()]);
         options.extend(["--cover".into(), cover.clone().into()]);
         options.extend(["--show".into(), show.into()]);
-        // The peer reads its own options up to the first word of the link, so the link's limit stands last.
+        // `cli::peer` stops at the first word outside its own options, so `--output-limit` stands behind them.
         options.extend(["--output-limit".into(), MAX_OUTPUT.to_string().into()]);
         Ok(Self {
             records,
@@ -123,8 +122,8 @@ impl Launcher {
     }
 }
 
-/// `cleared` removes `files` from the directory `dir` and then `dir`. Any other entry stays, and the removal of `dir`
-/// fails.
+/// If `dir` is a symbolic link, `cleared` leaves the target directory's entries intact and calls `fs::remove_dir` on
+/// `dir`.
 fn cleared(dir: &Path, files: &[&str]) -> io::Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir()) {
         for file in files {
