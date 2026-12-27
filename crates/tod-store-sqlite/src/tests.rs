@@ -11888,7 +11888,8 @@ mod directory_sync {
 
             /// An uppercase letter gives the frame a mark. `f` is a sound frame, `p` changes a page byte, `s` and `t` change
             /// a stored-sum word, `o` and `q` change a salt, `z` holds page number 0 and `x` breaks the chain ahead of it.
-            /// `k` seeds the frame checksum with `broken`, the stored checksum of the last changed frame.
+            /// `k` seeds the frame checksum with `broken`, the stored checksum of the last changed frame, and `j` with the
+            /// checksum ahead of the previous frame.
             fn made(big: bool, frame: usize, letters: &str) -> (Vec<u8>, Vec<[u32; 2]>) {
                 let mut log = vec![0; 32];
                 log[..4].copy_from_slice(&(0x377f_0682 | u32::from(big)).to_be_bytes());
@@ -11905,13 +11906,14 @@ mod directory_sync {
                     match letter.to_ascii_lowercase() {
                         'x' => sum[0] ^= 1,
                         'k' => sum = broken,
+                        'j' => sum = sums[sums.len() - 2],
                         _ => {}
                     }
                     let head = crate::checksum(sum, &each[..8], big);
                     sum = crate::checksum(head, &each[24..], big);
                     each[16..24].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
                     match letter.to_ascii_lowercase() {
-                        'f' | 'x' | 'z' | 'k' => {}
+                        'f' | 'x' | 'z' | 'k' | 'j' => {}
                         'm' => each[6] ^= 1,
                         'n' => each[3] ^= 1,
                         'p' => each[24] ^= 1,
@@ -11987,6 +11989,7 @@ mod directory_sync {
                     ("fSfF", true),
                     ("SfSF", true),
                     ("SfK", false),
+                    ("SfJ", false),
                     ("mF", true),
                     ("mf", false),
                     ("MF", false),
