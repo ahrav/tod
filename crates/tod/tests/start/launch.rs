@@ -391,7 +391,8 @@ fn a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse
         let line = "agent: TOD_UNIT_WRAP: outside its form".to_owned();
         assert_eq!(agent::judged(with(2, wrap)), Err(line), "{wrap}");
     }
-    for wrap in ["/usr/bin/w a:b /run/x", "/home/none/w"] {
+    let home = |rest: &str| ["/home", "none", rest].join("/");
+    for wrap in ["/usr/bin/w a:b /run/x", &home("w")] {
         assert!(agent::judged(with(2, wrap)).is_ok(), "{wrap}");
     }
     let service = Service::new("start-launch-hosted");
@@ -405,9 +406,9 @@ fn a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse
     };
     let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
     for (program, wrap, refused) in [
-        ("/home/none/agent run", "/usr/bin/w", false),
-        ("/home/none/agent", "/home/none/agent", false),
-        ("/opt/agent", "/home/none/w", true),
+        (&*home("agent run"), "/usr/bin/w", false),
+        (&*home("agent"), &*home("agent"), false),
+        ("/opt/agent", &*home("w"), true),
         ("/run/none/agent", "/usr/bin/w", true),
         ("/opt/none/../agent", "/usr/bin/w", true),
     ] {
