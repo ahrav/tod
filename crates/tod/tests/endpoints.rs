@@ -566,7 +566,7 @@ fn child() {
     if woken {
         host.wake = wake;
     }
-    let status = tod::serve::entry(words, &dir, host, references, &client);
+    let status = tod::serve::entry(words, &dir, host, references, &client, Default::default());
     std::process::exit(i32::from(status));
 }
 

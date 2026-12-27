@@ -12,6 +12,7 @@ use super::setup::{Opened, SOURCE};
 use super::status::{range, read};
 use crate::render::escape;
 use crate::stores::{Lock, Unlocked, lock, stands};
+use crate::triage::route::Source;
 
 const MOVED: &str = "the root does not read as the directory under the lease";
 
@@ -79,7 +80,15 @@ fn replaced(
              word again"
         ));
     }
-    if left == POSITIONS {
+    let triage = Source::Triage.id();
+    let unread = |error| format!("the positions of triage did not read: {error}");
+    let (end, taken) = (spool.last(&triage), spool.acked(&triage));
+    if taken.map_err(unread)? != end.map_err(unread)? {
+        let undrained = "deliveries of the spool's source triage are not acknowledged; start the service, stop \
+                         it once its health document reads unread 0 for triage, and say the word again";
+        return Err(undrained.to_owned());
+    }
+    if left == POSITIONS && spool.left(&triage).map_err(unread)? == POSITIONS {
         return Err(format!(
             "the spool's whole range is left (left={left}); nothing is to replace"
         ));

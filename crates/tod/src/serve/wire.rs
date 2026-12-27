@@ -15,11 +15,11 @@ use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{DeliveryId, Position, SourceId};
+use tod_core::records::{Authority, DeliveryId, Position, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, RecordStore},
-    records::{CompartmentId, ContentHash},
+    records::{CompartmentId, ContentHash, Key},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
@@ -38,6 +38,7 @@ use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
+    agent::Made,
     args::Args,
     health::{HealthFile, Reason, Refusal, Status, refused},
     host::HostFns,
@@ -48,6 +49,7 @@ use super::{
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]
 use crate::stores::{self, Lock, Unlocked};
+use crate::triage::route::Source;
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -77,6 +79,7 @@ pub struct Wired {
     pub producer: Arc<IntakeSpool>,
     pub opened: Opened,
     pub fixed: Fixed,
+    pub agent: Option<Made>,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
@@ -121,12 +124,13 @@ pub fn wire(
     } else {
         root
     };
-    let layout = match Layout::new(root) {
+    let mut layout = match Layout::new(root) {
         Ok(layout) => layout,
         Err(error) if super::layout::unread(&error) => return said("the run's user", error),
         Err(error) => return said(root.display(), error),
     };
     let clock = Arc::new(OsClock::system());
+    layout.triage_cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
         return said(entry, found);
@@ -145,6 +149,8 @@ pub fn wire(
     }
     let region = args.region().as_str().to_owned();
     let home = layout.client().to_path_buf();
+    #[cfg(feature = "agent")]
+    let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started = open(&layout, store_clock, &clock, stops, fns, &mut health).and_then(
         |(opened, entropy, producer)| {
@@ -153,16 +159,27 @@ pub fn wire(
                 .make_client()
                 .map_err(refused(Reason::Listener, client))?;
             let listener = bound(args, &reader, &reads.references)?;
-            Ok((opened, entropy, listener, producer))
+            #[cfg(not(feature = "agent"))]
+            let made = None;
+            #[cfg(feature = "agent")]
+            let made = args.agent.as_ref().map(|(agent, on_launch)| {
+                agent.made(on_launch, program, layout.client(), Arc::new(steady()))
+            });
+            #[cfg(feature = "agent")]
+            let table = "the process's descriptors";
+            #[cfg(feature = "agent")]
+            let made = made.transpose().map_err(refused(Reason::Stores, table))?;
+            Ok((opened, entropy, listener, producer, made))
         },
     );
     match started {
-        Ok((opened, entropy, listener, producer)) => Some(Wired {
+        Ok((opened, entropy, listener, producer, agent)) => Some(Wired {
             layout,
             health,
             producer: Arc::new(producer),
             opened,
             fixed: Fixed::default(),
+            agent,
             clock,
             entropy,
             reader,
@@ -175,6 +192,13 @@ pub fn wire(
             None
         }
     }
+}
+
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+fn steady() -> OsClock {
+    let (at, begun) = (tod_host_os::system_millis(), std::time::Instant::now());
+    let read = move || at.as_millis() + begun.elapsed().as_millis() as u64;
+    OsClock::new(move || tod_core::records::Timestamp::from_millis(read()))
 }
 
 #[cfg(feature = "listener-https")]
@@ -250,12 +274,28 @@ fn open(
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
+    let triage = Source::Triage.id();
+    if let Some(cap) = layout.triage_cap
+        && setup::root_of(&*opened.records, &triage).is_none()
+    {
+        let stores = (&*opened.records, &*opened.blobs);
+        let added = (triage.clone(), &setup::sink_alone(), cap);
+        setup::register(layout.data(), stores, added, ids, stops)?;
+        registered_in(layout.data(), &opened, &BTreeSet::new(), None)?;
+    }
+    let stored = setup::root_of(&*opened.records, &triage);
+    let stored = stored.map(|(_, scope)| scope.budget.cap());
+    if stored != layout.triage_cap {
+        let records = layout.data().join(stores::RECORDS);
+        let found = "TOD_SPEND_CAP and the cap of the stored triage scope differ";
+        return Err(Refusal::new(Reason::Stores, records.display(), found));
+    }
     store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, layout.data().display()))?;
     Ok((opened, entropy, producer))
 }
 
-const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
+const SOURCES: PageLimit = PageLimit::new(3).expect("3 lies inside the page bound");
 
 pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
     use super::health::{Reason, refused};
@@ -280,28 +320,50 @@ fn registered_in(
     data: &Path,
     opened: &Opened,
     publish: &Publish,
+    mut health: Option<&mut super::health::HealthFile>,
+) -> Result<CompartmentId, super::health::Refusal> {
+    use super::health::{Reason, Refusal};
+    use crate::stores::RECORDS;
+    let at = |part| data.join(part);
+    let sources = opened
+        .records
+        .records_with(&IndexEntry::Source, None, SOURCES);
+    let pair = [Source::Held, Source::Triage].map(|source| Key::SourceCursor(source.id()));
+    let listed = sources.iter().flatten().map(|row| row.record().key());
+    if listed.eq(pair) {
+        let (triage, sink) = (Source::Triage.id(), super::setup::sink_alone());
+        placed(data, opened, triage, &sink, health.as_deref_mut())?;
+    } else if !sources.is_ok_and(|sources| sources.len() == 1) {
+        let found = "the store holds another count of source cursors than one";
+        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
+    }
+    placed(data, opened, super::setup::source(), publish, health)
+}
+
+fn placed(
+    data: &Path,
+    opened: &Opened,
+    source: SourceId,
+    publish: &Publish,
     health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
     use super::setup;
     use crate::stores::{BLOBS, RECORDS};
     let at = |part| data.join(part);
-    let sources = opened
-        .records
-        .records_with(&IndexEntry::Source, None, SOURCES);
-    if !sources.is_ok_and(|sources| sources.len() == 1) {
-        let found = "the store holds another count of source cursors than one";
-        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
-    }
-    let (cursor, scope) = setup::intake_root(&*opened.records).ok_or_else(|| {
-        let found = "the cursor of intake or its scope does not read as a root scope";
+    let (cursor, scope) = setup::root_of(&*opened.records, &source).ok_or_else(|| {
+        let name = source.as_str();
+        let found = format!("the cursor of {name} or its scope does not read as a root scope");
         Refusal::new(Reason::Stores, at(RECORDS).display(), found)
     })?;
     let compartment = CompartmentId::of(scope.id);
+    let own = Authority::empty().with_read(compartment);
+    let own = publish.iter().cloned().fold(own, Authority::with_publish);
     let placed = cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
-        && scope.authority.publish_set().eq(publish.iter());
+        && scope.authority.publish_set().eq(publish.iter())
+        && (source == setup::source() || scope.authority == own);
     if !placed {
         let found = "the registration names another compartment, grant or publish set";
         return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
@@ -317,7 +379,6 @@ fn registered_in(
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
     let spool = at(super::layout::SPOOL);
-    let source = setup::source();
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
         .map_err(unread())?;

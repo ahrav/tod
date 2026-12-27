@@ -16,11 +16,12 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Alert, Key, Scope, ScopeId, TaskId, Timestamp, WorkerId};
+use tod_core::records::{Alert, Key, Scope, ScopeId, SourceId, TaskId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
 
 use crate::cli::Command;
 use crate::render;
+use crate::triage::route::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -205,10 +206,17 @@ fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), F
             .map_err(|_| failure("the status read failed"))
     };
     let mut raised = true;
-    for source in read()?.sources {
+    let (sources, triage) = (read()?.sources, Source::Triage.id());
+    let configured = sources.iter().any(|one| one.source == triage);
+    let watched = |source: &SourceId| !configured || *source == triage;
+    for source in sources.iter().filter(|one| watched(&one.source)) {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
-    let fleet = read()?;
+    let mut fleet = read()?;
+    fleet.alerts.retain(|standing| match &standing.alert {
+        Alert::StaleIntake { source, .. } | Alert::OldWork { source, .. } => watched(source),
+        Alert::Pause { .. } | Alert::Budget { .. } | Alert::RestartBound { .. } => true,
+    });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
     if let Some(spooled) = &beside.spooled {

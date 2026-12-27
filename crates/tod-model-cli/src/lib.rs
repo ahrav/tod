@@ -20,7 +20,7 @@ use tod_core::ports::model_access::{
 use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
 use budget::Budget;
-pub use child::ChildClient;
+pub use child::{ChildClient, fits_model, fits_region};
 pub use ended::MAX_ANSWER_LEN;
 use ended::{Object, Part};
 

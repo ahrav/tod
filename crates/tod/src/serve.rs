@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod args;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub mod endpoints;
@@ -28,12 +29,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use tod_core::ports::runner::Runner;
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
 use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
+    agent::Names,
     endpoints::{Endpoints, Sink},
     health::{HealthFile, Reason, Refusal, Status},
     run::{Board, Faults, GateCounts, Stepper},
@@ -53,6 +57,7 @@ pub struct Host {
     pub wake: Wake,
     pub stop_asked: StopAsked,
     pub stops: Stops,
+    pub on_launch: agent::OnLaunch,
     pub fns: HostFns,
     #[cfg(feature = "listener-https")]
     pub read_deadline: std::time::Duration,
@@ -71,6 +76,7 @@ impl Host {
             wake,
             stop_asked: Arc::new(tod_host_os::signals::on_stop(move || wake_at_stop())?),
             stops: Arc::new(|_| {}),
+            on_launch: Arc::new(|launch| launch),
             fns: HostFns::system(),
             read_deadline: READ_DEADLINE,
             read_wait: Box::new(tod_reference_reader::Ended::within),
@@ -280,29 +286,46 @@ pub fn entry(
     host: Host,
     references: References,
     client: &Path,
+    agent: Names,
 ) -> u8 {
     let Ok(args) = args::parse(words) else {
         return usage();
     };
-    served(&args, root, host, references, client)
+    served(args, root, host, references, client, agent)
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn served(args: &args::Args, root: &Path, host: Host, references: References, client: &Path) -> u8 {
+fn served(
+    mut args: args::Args,
+    root: &Path,
+    host: Host,
+    references: References,
+    client: &Path,
+    agent: Names,
+) -> u8 {
+    match agent::judged(agent) {
+        Ok(agent) => args.agent = agent.map(|agent| (agent, host.on_launch)),
+        Err(line) => return said(line),
+    }
     let reads = Reads {
         references,
         client: std::path::absolute(client).unwrap_or_else(|_| client.to_path_buf()),
         deadline: host.read_deadline,
         wait: host.read_wait,
     };
-    let Some(wired) = wire::wire(args, root, &host.store_clock, &host.stops, reads, host.fns)
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads, host.fns)
     else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     health.stage();
-    let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
+    let mut ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+    let mut runner: Arc<dyn Runner> = wired.fixed.runner;
+    let policy = wired.agent.map(|made| {
+        (ports.model_access, runner) = (made.model_access, made.runner);
+        made.policy
+    });
+    let stepper = match Stepper::under(ports.clone(), runner, policy) {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);
@@ -393,8 +416,8 @@ fn served(args: &args::Args, root: &Path, host: Host, references: References, cl
 /// reference. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
-pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3]) -> u8 {
-    start_under(tod_host_os::dumps::forbid, words, root, values)
+pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3], agent: Names) -> u8 {
+    start_under(tod_host_os::dumps::forbid, words, root, values, agent)
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -403,6 +426,7 @@ fn start_under(
     words: Vec<OsString>,
     root: &Path,
     values: [Option<OsString>; 3],
+    agent: Names,
 ) -> u8 {
     let Ok(args) = args::parse(words) else {
         return usage();
@@ -417,7 +441,14 @@ fn start_under(
     let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
     let [key, chain, anchor] = values.map(named);
     let references = References { key, chain, anchor };
-    served(&args, root, host, references, Path::new(CLIENT_PROGRAM))
+    served(
+        args,
+        root,
+        host,
+        references,
+        Path::new(CLIENT_PROGRAM),
+        agent,
+    )
 }
 
 #[cfg(all(test, feature = "host-os", feature = "listener-https"))]
@@ -448,7 +479,13 @@ mod tests {
         if let Some(root) = role.next() {
             let refused = || Err(std::io::Error::other("the case's own refusal"));
             let words: Vec<OsString> = role.collect();
-            let status = start_under(refused, words, Path::new(&root), [None, None, None]);
+            let status = start_under(
+                refused,
+                words,
+                Path::new(&root),
+                [None, None, None],
+                Default::default(),
+            );
             std::process::exit(i32::from(status));
         }
         let binary = std::env::current_exe().expect("the test binary");

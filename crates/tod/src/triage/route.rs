@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::Arrival;
-use tod_core::records::{DeliveryKey, EventKind, SubjectId};
+use tod_core::records::{DeliveryKey, EventKind, SourceId, SubjectId};
 
 use super::envelope::{Typed, decode, object};
 
@@ -11,6 +11,21 @@ pub enum Source {
     /// When `sort` returns `Sorted::Held`, `route` selects `Source::Held` and creates an `Arrival` with an empty
     /// subject list.
     Held,
+}
+
+impl Source {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Held => "intake",
+        }
+    }
+
+    #[must_use]
+    pub fn id(self) -> SourceId {
+        SourceId::new(self.name()).expect("the source's name is valid")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
