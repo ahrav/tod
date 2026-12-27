@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
+use std::env;
 use std::net::TcpListener;
+use std::process::Command;
 
 use serde_json::{Value, json};
 
@@ -11,6 +13,8 @@ use peers::{HOST_NAME, Peers, Scene, answer, waived};
 
 const FAULT: &str = r#"{"body":"","headers":{},"statusCode":502}"#;
 const NO_ANSWER: &str = r#"Error: "the connection ended with no answer""#;
+const ARM: &str = "the front's scenes bind 127.0.0.1:2773, and the bind reads: ";
+const HELD: &str = "TOD_FRONT_WIRING_PORT_IS_HELD";
 
 fn asked() -> String {
     "runtime: GET /2018-06-01/runtime/invocation/next HTTP/1.0 | Host: RUNTIME".to_owned()
@@ -53,10 +57,6 @@ fn event(method: &str, path: &str, principal: &str, body: Value) -> Value {
     })
 }
 
-fn text(event: Value) -> String {
-    event.to_string()
-}
-
 fn three_served_events(peers: &Peers) {
     let first = json!({
         "httpMethod": "POST", "path": "/own/path", "body": "one", "isBase64Encoded": false,
@@ -73,13 +73,14 @@ fn three_served_events(peers: &Peers) {
     let third = event("GET", "/v1/health", "arn:three", Value::Null);
     let scene = Scene {
         name: "three served events",
-        events: [first, second, third].map(text).into(),
+        events: [first, second, third].map(|event| event.to_string()).into(),
         answers: [
             answer(
                 "202 Accepted",
                 "Content-Type: application/json\r\n",
                 r#"{"a":1}"#,
             ),
+            // `Content-Length` counts bytes: `done é` has 7 UTF-8 bytes but 6 characters.
             answer("200 OK", "X: y\r\nContent-Type: text/plain\r\n", "done é"),
             answer("400 Bad Request", "Content-Type: text/html\r\n", "no"),
         ]
@@ -116,14 +117,15 @@ fn three_served_events(peers: &Peers) {
 }
 
 fn faults_between_served_events(peers: &Peers) {
-    let served = |principal: &str| text(event("POST", "/v1/intake", principal, json!("sent")));
+    let served =
+        |principal: &str| event("POST", "/v1/intake", principal, json!("sent")).to_string();
     let mut unnamed = event("POST", "/v1/intake", "", json!("unnamed"));
     unnamed["requestContext"]["identity"] = json!({ "caller": "own-caller" });
     let scene = Scene {
         name: "faults between served events",
         events: [
             served("arn:one"),
-            text(unnamed),
+            unnamed.to_string(),
             served("arn:three"),
             "<no JSON>".to_owned(),
             served("arn:five"),
@@ -172,7 +174,8 @@ fn faults_between_served_events(peers: &Peers) {
 }
 
 fn two_events() -> [String; 2] {
-    ["arn:one", "arn:two"].map(|principal| text(event("POST", "/v1/intake", principal, json!(""))))
+    ["arn:one", "arn:two"]
+        .map(|principal| event("POST", "/v1/intake", principal, json!("")).to_string())
 }
 
 fn a_host_under_the_second_root(peers: &Peers) {
@@ -232,16 +235,35 @@ fn a_runtime_interface_s_address_that_is_not_set(peers: &Peers) {
     peers.play(scene, &stated);
 }
 
+fn a_held_port_is_passed_over_under_its_key_alone() {
+    let listed = "TOD_SERVE_WAIVED_ARMS";
+    let passed_over = format!("passed over: {ARM}");
+    let refused = format!("{listed} does not list the key reader-port: {ARM}");
+    for (keys, stated) in [
+        (None, (false, 0, 1)),
+        (Some("reader-ports,a-reader-port"), (false, 0, 1)),
+        (Some("full-disk, reader-port "), (true, 1, 0)),
+    ] {
+        let mut run = Command::new(env::current_exe().expect("the test binary"));
+        run.args(["--exact", "the_built_program_is_wired_to_its_peers"]);
+        run.arg("--nocapture").env(HELD, "").env_remove(listed);
+        run.envs(keys.map(|keys| (listed, keys)));
+        let run = run.output().expect("the case starts again");
+        let log = String::from_utf8_lossy(&run.stderr);
+        let lines = |text: &str| log.lines().filter(|line| line.starts_with(text)).count();
+        let read = (run.status.success(), lines(&passed_over), lines(&refused));
+        assert_eq!(read, stated, "the keys {keys:?}: {log}");
+    }
+}
+
 #[test]
 fn the_built_program_is_wired_to_its_peers() {
     let reader_port = match TcpListener::bind("127.0.0.1:2773") {
         Ok(listener) => listener,
-        Err(fault) => {
-            let arm =
-                format!("the front's scenes bind 127.0.0.1:2773, and the bind reads: {fault}");
-            return waived("reader-port", &arm);
-        }
+        Err(fault) => return waived("reader-port", &format!("{ARM}{fault}")),
     };
+    assert!(env::var_os(HELD).is_none(), "the port is free under {HELD}");
+    a_held_port_is_passed_over_under_its_key_alone();
     let peers = Peers::new(reader_port);
     three_served_events(&peers);
     faults_between_served_events(&peers);

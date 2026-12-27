@@ -11,6 +11,11 @@ The approval of #548 set the return of such a case: "A loopback case with a seco
 built form or with the first change of the function's TLS client." The scene of a host under the second root is that
 case.
 
+This entry also replaces the last clause of one sentence of `548-tod-front-joins-the-workspace-fifteen-crates.md`,
+quoted whole: "It depends on no crate of the workspace, no crate depends on it, and nothing in the repository starts it."
+In place of that clause: no production code of the repository starts the program, and this target alone starts it,
+against peers of its own. The rest of that entry stands.
+
 The reason. The 31 cases open no socket, so none reaches `main`, the socket of `parameter`, or the connect and the TLS
 session of `forward`. A session that built none of the crate planted 61 wrong builds in its source, and 29 of them pass
 all 31 cases. Among those 29 are builds that send each header of the caller to the host, that send the request with no
@@ -26,6 +31,15 @@ program's end. A connection of the first kind has no place in the program's orde
 host reads the end of a handshake that the program refused. The case states each row as text or builds it from its
 stated parts, and a failure names the scene, the first row that differs and the rows from there on.
 
+The target is compiled on Linux alone, since the runtime interface's peer counts the entries of `/proc/<pid>/fd` for
+FW-6. On another system the test binary holds no such case, so a run on Linux gives the verdict on FW-1 to FW-6. The
+target keeps the lock of the rows from the program's start until it has stored the process id of that path, so the first
+count reads the program's own directory.
+
+The runtime interface's peer closes the first ask behind the last event unanswered, and the program ends on that. It
+holds each later ask open. A build that passes over the fault and asks again therefore adds one row and ends at the
+bound below, and does not add a row for each ask of a loop.
+
 A second listener in the reader's form stands beside the first. The scenes set its address in `TOD_FRONT_READER`, a
 variable that the program does not read. A build that takes its reader's address from there asks this listener, and its
 row shows that.
@@ -34,21 +48,31 @@ row shows that.
 |---|---|---|
 | FW-1, the loop | one ask for each event, one answer under that event's id ahead of the next ask, and the end with exit status 1 where the runtime interface closes an ask or has no address | all five |
 | FW-2, the request as sent | the method, the path, the host's name, one principal line, the length and the body, with nothing else of the caller's | the served events, the faults |
-| FW-3, the answer's form | the host's status, content type and body; for a fault the empty 502 and one log line with no byte of an event or of the host's body | the served events, the faults |
-| FW-4, the trust | a full handshake for each request, with the client certificate and the host's name, and no request to a host under another root | the served events, the second root |
-| FW-5, the parameter read | the root, the key and the certificate read once, with the session token, and no ask where the token is not set | the served events, the unset token |
+| FW-3, the answer's form | the host's status, content type and body; for a fault the empty 502 and one log line with no byte of an event or of the host's body | the served events and the faults for the host's answer; the faults, the second root and the unset token for the empty 502 and its log line |
+| FW-4, the trust | a full handshake for each request, with the client certificate and the host's name, and no request to a host under another root | the served events and the faults for the handshake; the second root for no request |
+| FW-5, the parameter read | the root, the key and the certificate read once, with the session token, and no ask where the token is not set | the served events, the faults and the second root for the one read; the unset token for no ask |
 | FW-6, no open descriptor | at each answer the count of the program's open descriptors equals the count at its first request | each scene with an answer |
 
 **The bound of 30 seconds.** The target waits for the end of the program's two streams. A program that is still running
 after 30 seconds is ended by the target, and the case fails under the scene's name. No passing run reaches that bound.
-Each read of a peer's socket has the same bound, so a silent connection from another process ends as a row and does not
-hold the case.
+Each read of a peer's socket has the same bound, which starts again at each read, so one silent connection from another
+process ends as a row. Behind the program's end the target opens one connection to each peer and waits at most 60
+seconds for its close, so that each earlier connection has its row. A peer that another process keeps busy past that
+wait, by single bytes or by several silent connections, fails the case under the names of the scene and the peer. That
+limit is a failure's path alone as well.
+
+**What is kept.** The target keeps at most 64 KiB each of a request's head, of its body and of the program's two
+streams. A request past that is a connection with no whole request. The two streams are read side by side and each to its
+end, and a further line states the count of the bytes that are not kept, so an overrun matches no stated row.
 
 **The port.** The function asks its parameter reader at port 2773 on the loopback addresses of `localhost` and nowhere
-else, so the case binds that port on `127.0.0.1`. The port has to be free on each other loopback address that
-`localhost` gives, since the function can ask there first. Two runs of the target on one host can meet on the port. A
-refused bind fails the case, unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`: the case then asserts nothing,
-starts no program and writes one line that opens with `passed over: `.
+else, so the case binds that port on `127.0.0.1`, which `localhost` has to give. The port has to be free on each other
+loopback address that `localhost` gives, since the function can ask there first. Two runs of the target on one host can
+meet on the port. A refused bind fails the case, unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`: the case
+then asserts nothing, starts no program and writes one line that opens with `passed over: `. The function that decides
+this is a copy of `waived` in `crates/tod/tests/service/support.rs`. While the case holds the port it runs its own test
+binary three times and states the exit status and the line of each run: with no key, with two keys that only contain
+`reader-port`, and with the key in a list.
 
 **What the target leaves out.**
 
@@ -60,7 +84,9 @@ starts no program and writes one line that opens with `passed over: `.
   it by a peer that holds a request for longer than 28 or 5 seconds, and would last that long.
 - A connect to the host with no limit. A loopback connect is answered or refused at once, so no row differs.
 - A build that gives the host the reader's limit of 5 seconds, for the reason of the four limits above.
-- A build that ends the process where the host or the reader refuses the connect. Every scene's peers accept.
+- A build that ends the process where the host refuses the connect, or where each loopback address of `localhost` refuses
+  the reader's. Every scene's peers accept on `127.0.0.1`. A build that ends at one refused dial of the reader can fail
+  the target only on a host where `localhost` gives an address with no listener ahead of `127.0.0.1`.
 - A build whose `parameter` hands `held` another name than the key's variable, so that the check for a sealed parameter
   passes over the key. The scripted key is always a `SecureString`, and the 31 cases call `held` alone.
 - The time at which a log line is written: a build that writes it behind the answer's post, or holds it back until the
@@ -68,5 +94,10 @@ starts no program and writes one line that opens with `passed over: `.
 - A TLS client whose verifier takes a certificate for any name. The host's two certificates hold the right name. Such a
   verifier needs the TLS library's `danger` module, which the source does not name.
 - Bytes that a build sends to the host behind a whole request, where they arrive after the host has read that request.
+- Whether the service's own listener admits the request. The host is a peer of this target: it records the request, answers
+  by the scene's list and applies no rule of the gate in `crates/tod-listener-https`. That gate admits
+  `POST /v1/operator` and refuses the scene's `PUT /v1/operator`, so the scene's 200 shows what the program forwards and
+  not what the listener admits. The listener's own cases send each admitted pair with `Host`, one principal and
+  `Content-Length: 0`. None of them sends the program's exact head, with its `Connection: close` line.
 - What a deployment alone reads: the gateway's event form, the names that resolve in a function's sandbox, the
   platform's bound on a posted document, and its capture of the two streams.
