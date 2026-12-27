@@ -78,11 +78,8 @@ pub fn unadmitted(case: Case, link: Command) {
     live.refused(UNADMITTED);
 }
 
-fn staying() -> Vec<OsString> {
-    vec![
-        "/usr/bin/sleep".into(),
-        agent::HANG.as_secs().to_string().into(),
-    ]
+fn refusal_probe() -> Vec<OsString> {
+    vec!["/usr/bin/touch".into(), agent::REPORT.into()]
 }
 
 fn held_port() -> TcpListener {
@@ -95,19 +92,23 @@ fn held_port() -> TcpListener {
     let [low, high] = ends[..] else {
         panic!("the range's two ends: {range}");
     };
-    let outside = (1024..=u16::MAX).filter(|port| !(low..=high).contains(port));
-    let mut outside: Vec<u16> = outside.collect();
-    assert!(
-        !outside.is_empty(),
-        "this case needs a port outside {low} to {high}"
-    );
-    let first = std::process::id() as usize % outside.len();
-    outside.rotate_left(first);
-    let mut bound = outside
-        .iter()
-        .map(|port| TcpListener::bind(("127.0.0.1", *port)));
-    let held = bound.find_map(Result::ok);
-    held.unwrap_or_else(|| panic!("this case needs a free port outside {low} to {high}"))
+    reserve_port(low..=high)
+}
+
+fn reserve_port(range: std::ops::RangeInclusive<u16>) -> TcpListener {
+    let first = 1024 + (std::process::id() % (65536 - 1024)) as u16;
+    (first..=u16::MAX)
+        .chain(1024..first)
+        .filter(|port| !range.contains(port))
+        .chain([0])
+        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .expect("a free loopback port")
+}
+
+#[test]
+fn the_named_port_remains_available_with_a_full_ephemeral_range() {
+    let held = reserve_port(1024..=u16::MAX);
+    assert_ne!(held.local_addr().expect("the held address").port(), 0);
 }
 
 #[test]
@@ -147,7 +148,7 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
 }
 
 fn unadmitted_behind(answer: &[u8], port: u16) {
-    let mut live = Live::new("live-unadmitted", Some(port), staying());
+    let mut live = Live::new("live-unadmitted", Some(port), refusal_probe());
     live.reported();
     let written = live.answers.write_all(answer);
     written.expect("the peer's bytes");
@@ -157,6 +158,19 @@ fn unadmitted_behind(answer: &[u8], port: u16) {
 #[test]
 fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_port() {
     within(|| {
+        let control = Case::new("live-start-marker");
+        let probe = refusal_probe();
+        let ran = Command::new(&probe[0])
+            .args(&probe[1..])
+            .current_dir(control.root())
+            .status()
+            .expect("the control runs");
+        assert!(ran.success());
+        assert!(
+            control.root().join(agent::REPORT).is_file(),
+            "the start marker survives exit"
+        );
+        control.finish();
         let held = TcpListener::bind(("127.0.0.1", 0)).expect("a port of the case");
         let port = held.local_addr().expect("the port").port();
         let answers = [
@@ -168,7 +182,7 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
         for answer in answers {
             unadmitted_behind(answer, port);
         }
-        let mut live = Live::new("live-taken", Some(port), staying());
+        let mut live = Live::new("live-taken", Some(port), refusal_probe());
         live.reported();
         write_answer(&mut live.answers, b"").expect("the peer's answer");
         live.refused("tod link: the listener did not bind");
@@ -208,7 +222,7 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
         let behind = |name: &str, wrapper: &[&str]| {
             let case = Case::new(name);
             let mut link = placed(&case);
-            link.args(agent::pairs()).arg("--").args(staying());
+            link.args(agent::pairs()).arg("--").args(refusal_probe());
             let mut wrapped = Command::new("unshare");
             wrapped.args(wrapper).arg(link.get_program());
             wrapped.args(link.get_args()).env_remove(VARIABLE);
@@ -237,7 +251,7 @@ fn live_under(value: &str, port: u16) -> Live {
     let case = Case::new("live-value");
     let mut link = placed(&case);
     link.args(["--port", &port.to_string()]);
-    link.args(agent::pairs()).arg("--").args(staying());
+    link.args(agent::pairs()).arg("--").args(refusal_probe());
     link.env(VARIABLE, value);
     Live::of(case, link)
 }
