@@ -867,6 +867,7 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
     use tod::triage::course::Triage;
     use tod::triage::inputs::{Bundle, Delivered};
     use tod::triage::judgment::{Delivery, Observed};
+    use tod_core::ports::failure_bundles::finding;
     use tod_core::records::{
         ContentHash, DeliveryKey, DestinationId, EffectKind, Key, OperationId, OperationState,
         SubjectId,
@@ -875,7 +876,7 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
 
     let at = Timestamp::from_millis(5);
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
-    let finding = SubjectId::mint(at, 2).expect("a time inside the id range");
+    let finding: SubjectId = finding("b", 7, "i").expect("a bundle inside its bounds");
     let (home, serves) = (CompartmentId::of(scope), Serves::Finding(finding));
     let pending = vec![events()[0]];
     let row = Task::new(task(), serves, scope, home, at);
@@ -936,4 +937,187 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
     });
     let found = log.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!((ended, found), (Ended::Stepped, expected));
+}
+
+#[test]
+fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
+    use tod::peer::{Course, Event, Move, Plain, run_course};
+    use tod::triage::course::Triage;
+    use tod_core::records::DestinationId;
+
+    struct Hosted<C> {
+        course: C,
+        hosting: bool,
+        behind: Vec<Event>,
+        log: Log,
+    }
+
+    impl<C: Course> Course for Hosted<C> {
+        fn next(&mut self, event: Event) -> Move {
+            if !std::mem::replace(&mut self.hosting, true) {
+                return Move::Session;
+            }
+            let log = self.log.0.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(log.last(), Some(&Entry::Ended), "ahead of {event:?}");
+            drop(log);
+            self.behind.push(event.clone());
+            self.course.next(event)
+        }
+
+        fn call_cap(&self) -> Option<u32> {
+            self.course.call_cap()
+        }
+    }
+
+    #[track_caller]
+    fn hosts(
+        course: impl Course + Send + 'static,
+        frames: Vec<u8>,
+        answers: &[RunReply],
+        expected: Ended,
+    ) -> (Vec<Event>, Vec<Entry>) {
+        let log = Log::default();
+        let replies = [&[context()], answers].concat();
+        let host = faulty(&log, None, &replies);
+        let link = ScriptedLink {
+            log: log.clone(),
+            written: frames,
+            behind: Behind::OutputClosed,
+        };
+        let mut course = Hosted {
+            course,
+            hosting: false,
+            behind: vec![],
+            log: log.clone(),
+        };
+        let (ended, behind) = guarded("the peer's loop", move || {
+            (run_course(host, Some(link), &mut course), course.behind)
+        });
+        assert_eq!(ended, expected, "{} answers", answers.len());
+        let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (behind, log.clone())
+    }
+
+    let triage = || Triage::new(DestinationId::new("reports").expect("a text"), None);
+    let calls = |count| call(b"x").repeat(count);
+    let turns = |count| {
+        let turns = (0..count).flat_map(|_| [asked(b"x"), answered(b"a")]);
+        hosted(&turns.chain([Entry::Ended]).collect::<Vec<_>>())
+    };
+    let failed = [calls(32), end(TurnEnd::Failed)].concat();
+    let ended = Event::Ended(TurnEnd::Failed, QUIET.into());
+    let answers = vec![model(b"a"); 33];
+    let cut = hosts(triage(), calls(33), &answers, Ended::NoStep);
+    assert_eq!(cut, (vec![Event::Cut], turns(32)));
+    let end = unfinished(Cause::Turn(TurnEnd::Failed));
+    let judged = hosts(triage(), failed, &answers, end);
+    assert_eq!(judged, (vec![ended], turns(32)));
+    for ahead in [0, 31] {
+        let busy = [&answers[..ahead], &[refused(RunRefusal::Busy)], &answers].concat();
+        let (behind, log) = hosts(triage(), calls(32), &busy, Ended::NoStep);
+        assert_eq!(behind, [Event::Cut], "Busy behind {ahead} answers");
+        let sends = log.iter().filter(|entry| **entry == asked(b"x"));
+        assert_eq!(sends.count(), 32, "Busy behind {ahead} answers");
+        let last = log.last();
+        assert_eq!(last, Some(&Entry::Ended), "Busy behind {ahead} answers");
+    }
+    let broken = Event::Ended(TurnEnd::Failed, vec![]);
+    let end = unfinished(Cause::Link);
+    let relayed = hosts(Plain::default(), calls(33), &answers, end);
+    assert_eq!(relayed, (vec![broken], turns(33)));
+}
+
+#[test]
+fn the_triage_launch_reads_each_blob_ahead_of_the_session_directory() {
+    use std::path::PathBuf;
+
+    use tod::triage::inputs::Outcome;
+    use tod::triage::judgment::Replay;
+    use tod::triage::session::launch;
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
+    use tod_core::ports::record_store::{
+        Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+    };
+    use tod_core::records::{
+        CancelRule, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind,
+        Event, EventKind, EventStatus, Operation, OperationId, SourceId, Trigger, Wait, WaitState,
+    };
+
+    struct Noted {
+        blobs: InMemoryBlobStore,
+        session: PathBuf,
+        behind: Mutex<Vec<bool>>,
+    }
+
+    impl BlobStore for Noted {
+        fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.blobs.put(home, bytes)
+        }
+
+        fn get(
+            &self,
+            home: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+            behind.push(self.session.exists());
+            self.blobs.get(home, hash)
+        }
+    }
+
+    let sessions = Sessions::new("triage-launch-reads", &[]);
+    let at = Timestamp::from_millis(5);
+    let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let blobs = Noted {
+        blobs: InMemoryBlobStore::new(),
+        session: sessions.settings.sessions.join(task().to_string()),
+        behind: Mutex::default(),
+    };
+    let stored = |bytes: &[u8]| blobs.put(home, bytes).expect("a stored blob");
+    let event = |draw: usize, key: &str, payload: &[u8]| {
+        let source = SourceId::new("triage").expect("a text");
+        let id = DeliveryId::new(source, DeliveryKey::new(key).expect("a text"));
+        let kind = EventKind::new("feed.dst").expect("a label");
+        let mut event = Event::new(events()[draw], id, kind, stored(payload), scope, home, at);
+        event.task = Some(task());
+        event
+    };
+    let job = CorrelationId::mint(at, 1).expect("a time inside the id range");
+    let mut completion = event(1, "job", b"exited 1");
+    (completion.correlation_id, completion.status) = (Some(job), EventStatus::Handled);
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(job, task(), on, at, rule, scope, home, at);
+    wait.state = WaitState::Completed;
+    let to = DestinationId::new("reports").expect("a text");
+    let report = EffectKind::new("report").expect("a label");
+    let id = OperationId::derive(home, task(), Serves::Goal, &report, &to);
+    let intent = Operation::new(id, task(), stored(b"stored"), to, scope, home, at);
+    let row = Task::new(task(), Serves::Goal, scope, home, at);
+    let rows = Transaction::new()
+        .put(Record::Task(row), Expect::Absent)
+        .put(Record::Event(event(0, "bundle", b"{}")), Expect::Absent)
+        .put(Record::Event(completion.clone()), Expect::Absent)
+        .put(Record::Wait(wait), Expect::Absent)
+        .put(Record::Operation(intent), Expect::Absent);
+    let records = InMemoryRecordStore::new();
+    records.commit(rows).expect("the rows");
+
+    let (_, read) = launch(&sessions.settings, &records, &blobs, task()).expect("a launch");
+    assert!(
+        blobs.session.exists(),
+        "the launch made no session directory"
+    );
+    assert_eq!(read.intended(), Some(&(id, b"stored".to_vec())));
+    let (event, exit) = (completion.id, 1);
+    let exited = Outcome::Exited(Replay { job, event, exit });
+    assert_eq!(read.replay(), Some(&exited));
+    let behind = blobs.behind.into_inner();
+    let behind = behind.unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(
+        behind, [false; 3],
+        "a blob read behind the session directory"
+    );
+    sessions.finish();
 }

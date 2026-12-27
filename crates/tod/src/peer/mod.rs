@@ -5,6 +5,7 @@ pub mod unit;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -102,12 +103,15 @@ pub enum Event {
     Reply(RunReply),
     Ended(TurnEnd, Vec<u8>),
     Refused(RunRefusal),
+    Cut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Move {
     Ask(RunRequest),
-    /// `Shell::start` takes the run's one `Hosting`; a later `Move::Session` returns `Ended::OutsideTest`.
+    /// If `run_course` receives `None` as `hosting`, the first call to `Shell::start` returns
+    /// `State::Exit(Ended::OutsideTest)`. If it receives `Some(hosting)`, the first call to `Shell::start` calls
+    /// `hosting.start()`, and a second call returns `State::Exit(Ended::NoStep)`.
     Session,
     /// For `Move::Exit`, `Shell::hand` returns its argument `exit`. `Shell::settle` passes
     /// `State::Exit(Ended::Stepped)` as `exit` if the reply is `RunReply::Stepped`.
@@ -121,6 +125,8 @@ pub(crate) fn finish(pending: Vec<EventId>) -> Move {
 
 pub trait Course {
     fn next(&mut self, event: Event) -> Move;
+
+    fn call_cap(&self) -> Option<u32>;
 }
 
 enum State<H: Hosting> {
@@ -130,6 +136,7 @@ enum State<H: Hosting> {
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
     Broken(Cause),
+    Cut,
     AwaitReply(RunRequest),
     NoResult(Cause),
     Exit(Ended),
@@ -163,6 +170,7 @@ pub fn run_course<H: Hosting>(
     hosting: Option<H>,
     course: &mut dyn Course,
 ) -> Ended {
+    let hosting = hosting.map_or(Slot::Absent, Slot::Ready);
     let mut shell = Shell {
         course,
         hosting,
@@ -191,6 +199,7 @@ pub fn run_course<H: Hosting>(
                 let failed = Event::Ended(TurnEnd::Failed, Vec::new());
                 shell.hand(&mut host, failed, State::NoResult(cause))
             }
+            State::Cut => shell.hand(&mut host, Event::Cut, State::Exit(Ended::NoStep)),
             State::AwaitReply(asked) => shell.settle(&mut host, &asked),
             State::NoResult(cause) => {
                 let task = shell.task.expect("a task behind the context");
@@ -205,6 +214,7 @@ struct Session<H: Hosting> {
     input: H::Input,
     output: H::Output,
     child: H::Child,
+    calls_left: Option<u32>,
 }
 
 impl<H: Hosting> Session<H> {
@@ -230,7 +240,12 @@ impl<H: Hosting> Session<H> {
         }
     }
 
-    fn call(self, host: &mut impl HostSide, call: Asked) -> State<H> {
+    fn call(mut self, host: &mut impl HostSide, call: Asked) -> State<H> {
+        if self.calls_left == Some(0) {
+            self.end();
+            return State::Cut;
+        }
+        self.calls_left = self.calls_left.map(|left| left - 1);
         match host.send(&call.request) {
             Ok(()) => State::InCall(self, call),
             Err(_) => self.close(Cause::Host),
@@ -304,11 +319,21 @@ impl Course for Plain {
             _ => Move::Exit,
         }
     }
+
+    fn call_cap(&self) -> Option<u32> {
+        None
+    }
+}
+
+enum Slot<H> {
+    Absent,
+    Ready(H),
+    Taken,
 }
 
 struct Shell<'a, H> {
     course: &'a mut dyn Course,
-    hosting: Option<H>,
+    hosting: Slot<H>,
     task: Option<TaskId>,
 }
 
@@ -344,8 +369,10 @@ impl<H: Hosting> Shell<'_, H> {
     }
 
     fn start(&mut self) -> State<H> {
-        let Some(hosting) = self.hosting.take() else {
-            return State::Exit(Ended::OutsideTest);
+        let hosting = match mem::replace(&mut self.hosting, Slot::Taken) {
+            Slot::Ready(hosting) => hosting,
+            Slot::Absent => return State::Exit(Ended::OutsideTest),
+            Slot::Taken => return State::Exit(Ended::NoStep),
         };
         let own = hosting.own_names();
         match hosting.start() {
@@ -354,6 +381,7 @@ impl<H: Hosting> Shell<'_, H> {
                     input,
                     output,
                     child,
+                    calls_left: self.course.call_cap(),
                 };
                 match own {
                     Some(own) => State::AwaitNames(session, own),
@@ -467,6 +495,10 @@ mod tests {
         fn next(&mut self, _: Event) -> Move {
             self.0.pop().unwrap_or(Move::Exit)
         }
+
+        fn call_cap(&self) -> Option<u32> {
+            None
+        }
     }
 
     #[test]
@@ -561,6 +593,10 @@ mod tests {
             self.1.push(event);
             if first { Move::Session } else { Move::Exit }
         }
+
+        fn call_cap(&self) -> Option<u32> {
+            None
+        }
     }
 
     #[test]
@@ -638,5 +674,52 @@ mod tests {
                 guarded(move || run_course(Answers(replies), Some(Frames(frames)), &mut course));
             assert_eq!(ended, Ended::Stepped);
         }
+    }
+
+    struct Capped(Seen);
+
+    impl Course for Capped {
+        fn next(&mut self, event: Event) -> Move {
+            self.0.next(event)
+        }
+
+        fn call_cap(&self) -> Option<u32> {
+            Some(1)
+        }
+    }
+
+    #[test]
+    fn a_cut_reaches_the_course_behind_the_wait_for_the_child() {
+        let mut call = vec![];
+        write_call(&mut call, b"x").unwrap();
+        for (written, reply) in [
+            (call.repeat(2), RunReply::Model(vec![])),
+            (call.clone(), RunReply::Refused(RunRefusal::Busy)),
+        ] {
+            let (run, events) = guarded(move || {
+                let ended = Rc::new(Cell::new(false));
+                let hosting = Scripted {
+                    written,
+                    behind: None,
+                    waited: None,
+                    ended: ended.clone(),
+                };
+                let replies = vec![reply, RunReply::WakeContext(context())];
+                let mut course = Capped(Seen(ended, vec![]));
+                let run = run_course(Answers(replies), Some(hosting), &mut course);
+                (run, course.0.1)
+            });
+            assert_eq!(run, Ended::NoStep);
+            assert_eq!(events, [Event::Context(context()), Event::Cut]);
+        }
+    }
+
+    #[test]
+    fn a_second_session_of_one_run_ends_with_no_step() {
+        let replies = vec![RunReply::WakeContext(context())];
+        let mut course = Moves(vec![Move::Session, Move::Session]);
+        let hosting = Some(Frames(vec![]));
+        let ended = guarded(move || run_course(Answers(replies), hosting, &mut course));
+        assert_eq!(ended, Ended::NoStep);
     }
 }
