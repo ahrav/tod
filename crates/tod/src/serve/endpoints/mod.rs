@@ -46,7 +46,7 @@ pub fn handler(endpoints: Endpoints) -> Handler {
             answer
         }
         Action::Health => health::answer(&endpoints.shown),
-        Action::Reports => reports::answer(&endpoints.sink),
+        Action::Reports => reports::answer(&endpoints.sink, &*endpoints.ports.record_store),
     })
 }
 
