@@ -2,6 +2,7 @@
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
 //! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
+//! On Unix, [`nowait::wait_writable`] waits indefinitely for write readiness or a terminal event.
 
 #![deny(unsafe_code)]
 

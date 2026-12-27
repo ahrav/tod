@@ -52,3 +52,8 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
     drop(session);
     assert!(reader.join().unwrap().is_empty());
 }
+
+#[test]
+fn a_document_that_reads_as_no_byte_behind_its_observed_length_is_no_document() {
+    assert_eq!(read_document(io::empty(), 1), None);
+}
