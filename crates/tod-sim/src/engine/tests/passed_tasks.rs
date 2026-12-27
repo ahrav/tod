@@ -763,7 +763,10 @@ fn a_place_of_the_fault_phase_ends_at_its_fourteenth_claim_and_the_run_s_cap_nam
     let report = staged(1, &[Phase::Fault], |stage| {
         stage.store(0, UNSENT);
         stage.late_at_its_start(0);
-        stage.claims(0, most_claims());
+        stage.claims(0, most_claims() - 1);
+        let before = stage.sums_of(0);
+        stage.claims(0, 1);
+        assert_eq!(stage.sums_of(0), [before[0], before[1] + SENT]);
         assert_eq!(stage.guarded(), [None; 2]);
         let [_, outside] = stage.sums_of(0);
         stage.claims(0, 1);
@@ -1173,21 +1176,26 @@ fn thirteen_claims_of_the_kernel_s_worker_behind_a_step_of_a_late_first_claim_me
             let counts = core.passed_claims.each_ref();
             counts.map(|claims| claims.get(&task).copied())
         };
-        let mut until = |kind, count| {
-            for _ in 0..8 {
+        let mut until = |kind, count, steps| {
+            for _ in 0..steps {
                 if ctx.counters().get(kind) == Some(&u64::from(count)) {
-                    return Ok(());
+                    break;
                 }
                 stepper.step(ctx)?;
             }
-            panic!("eight steps reach no {count} {kind}");
+            assert_eq!(
+                ctx.counters().get(kind),
+                Some(&u64::from(count)),
+                "{kind} after {steps} steps"
+            );
+            Ok(())
         };
         if phase == Phase::Fault {
-            until(worker::STARTED, 1)?;
+            until(worker::STARTED, 1, 2)?;
             assert_eq!((held().grants_since_step, counted()), (1, [None; 2]));
             return Ok(Did::Acted);
         }
-        until(worker::ENDED, 1)?;
+        until(worker::ENDED, 1, 8)?;
         let sent = run.world.task_operations(task).remove(0);
         assert_eq!(sent.state, OperationState::Unknown);
         assert_eq!((held().grants_since_step, counted()), (0, [None, Some(1)]));
@@ -1200,7 +1208,7 @@ fn thirteen_claims_of_the_kernel_s_worker_behind_a_step_of_a_late_first_claim_me
                 rest_ms(grants)
             };
             run.move_store(after(expiry, rest + 1));
-            until(worker::ENDED, nth + 1)?;
+            until(worker::ENDED, nth + 1, 8)?;
             let counts = (held().grants_since_step, counted());
             assert_eq!(counts, (nth, [None, Some(nth + 1)]));
         }

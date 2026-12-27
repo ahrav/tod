@@ -117,8 +117,10 @@ is one build. *Landed* counts the red rows that #500 landed, the moved row aside
 | a text with the new clause for every marked task | T | 5 |
 | a text with the new clause for every task marked in the liveness phase | none | 5 |
 
-**The control.** The unchanged kernel with the oracle on, at the base `65c0137e8a28` and with this change on it. Each line of
-the head equals the base's line byte for byte, each passes and none holds `guard.over`:
+**The control.** Here and in "The rows" and "The verdicts side by side", base means `65c0137e8a28` and head means
+`ee320a695dfd`, except for the row that names `36db9d5c`. The full walks used those revisions. `e4e329c3649c` changed
+how the failure text tests for the extra place; only the seed run was compared again after that edit.
+With the unchanged kernel and the oracle on, each head line equals its base line byte for byte, passes and has no `guard.over`:
 
 | The lines | Seeds | Lines of each side |
 |---|---|---|
@@ -155,7 +157,11 @@ the head equals the base's line byte for byte, each passes and none holds `guard
 In every row but one, each line of the head equals the base's in every field but that witness. The one is the row written at
 14 at a page of 1, a page that no listed case has. There 22 lines of the base fail at the liveness bound. Fifteen of them
 hold the witness, and at the head their bound stands higher by the credit of the 14th claim: 14 fail there at a later call,
-and seed 4,321 passes. No line that passes at the base fails at the head. In the rows written at 14, 3 to 8 lines of each
+and seed 4,321 passes. The other seven failures are unchanged. No line that passes at the base fails at the head.
+The lead's reading of Scope 5 excepts a forced line that failed at the base's liveness bound with the witness: admitting the
+14th claim raises that bound. This page-1 row is the exception submitted for the decision panel's ruling.
+
+In the rows written at 14, 3 to 8 lines of each
 fail by `resume.late` on both sides alike. The write rests a task that a step had parked at a count of 0, a state that the
 kernel does not store, and the rule still expects its resume. The four such seeds of the listed page pass without the write.
 
