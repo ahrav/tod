@@ -33,7 +33,10 @@ is the caller's authentication of the link's listener, with the four open points
   it ahead of the compare of its names, and a session refused at its names is still one failed turn. At this head the shipped path runs the plain course, whose cap is none, and test code
   alone makes the triage course, so no shipped run joins a unit with a cap yet. A first `Busy` repeat takes a second call off the cap, in a unit as outside one. A reader that built none
   of this join planted seven wrong joins there. Three passed every standing case of the targets it ran, each on the way of a session that opens with its names under a cap, and `d5adc8f6`
-  adds the case that all three turn red. The decision panel has not ruled on this join. By the binding above it returns there ahead of the pull request's landing.
+  adds the case that all three turn red. The decision panel read this join at `86bc67d7` on 27 December 2026 and admitted it, two of two seats: a session in a unit runs under its
+  course's cap of calls, and the exchange of its names counts against no cap. The admission stands for as long as `crates/tod/src/peer/mod.rs` keeps the bytes it has at that head, and
+  a later commit that changes a production line by hand returns to the panel. The panel built nothing and ran nothing: the planted joins and the runs at that head are the work of the
+  steps of this pull request, and the gate at the landing runs the cases again.
 
 **The question.** #509 left it open as OQ-C5: "whether the namespace is the caller's authentication in the policy's
 sense is a decision of its own, recorded before any code path starts a session outside a test". The project's security
