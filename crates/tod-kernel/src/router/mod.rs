@@ -1,4 +1,4 @@
-use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
+use tod_core::ports::record_store::{Expect, Guard, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
 use crate::entries::{self, Place};
@@ -28,7 +28,52 @@ impl Kernel {
 
     /// Returns `(task, true)` only when this call committed the event's binding.
     pub(crate) fn bind_event(&self, event: EventId) -> Result<(Option<TaskId>, bool), KernelError> {
-        self.attempt(|| {
+        self.attempt(self.bind_plan(event))
+    }
+
+    /// `bind_events` counts every event in a successfully committed group and each individually processed event
+    /// for which `bind_event` returns `Ok((_, true))`. See
+    /// `docs/decisions/586-a-page-s-unbound-events-are-bound-by-joined-commits.md`.
+    pub(crate) fn bind_events(&self, mut events: &[EventId]) -> usize {
+        let binds = |event: &&EventId| self.bind_event(**event).is_ok_and(|(_, bound)| bound);
+        let singly = |events: &[EventId]| events.iter().filter(binds).count();
+        let mut bound = 0;
+        while events.len() > 1 {
+            let (mut group, mut alone, mut seen) = (Vec::new(), None, 0);
+            let joined = self.attempt(|| {
+                let mut transaction = Transaction::new();
+                (group, alone, seen) = (Vec::new(), None, 0);
+                for &event in events {
+                    match self.bind_plan(event)() {
+                        Ok(Plan::Done(_)) => {}
+                        Ok(Plan::Commit(bind, _)) if join(&mut transaction, &bind) => {
+                            group.push(event);
+                        }
+                        Ok(Plan::Commit(..)) => break,
+                        Ok(Plan::Retry) | Err(_) => alone = Some(event),
+                    }
+                    seen += 1;
+                    if alone.is_some() {
+                        break;
+                    }
+                }
+                if group.is_empty() {
+                    return Ok(Plan::Done(()));
+                }
+                Ok(Plan::Commit(transaction, ()))
+            });
+            bound += joined.map_or_else(|_| singly(&group), |()| group.len());
+            bound += singly(alone.as_slice());
+            events = &events[seen..];
+        }
+        bound + singly(events)
+    }
+
+    fn bind_plan(
+        &self,
+        event: EventId,
+    ) -> impl Fn() -> Result<Plan<(Option<TaskId>, bool)>, KernelError> {
+        move || {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
             if let Some(task) = stored.task {
                 return Ok(Plan::Done((Some(task), false)));
@@ -79,6 +124,29 @@ impl Kernel {
             stored.task = Some(task);
             let transaction = transaction.put(Record::Event(stored), Expect::Version(version));
             Ok(Plan::Commit(transaction, (Some(task), true)))
-        })
+        }
     }
+}
+
+/// If `joined` holds an entry and the sum of `joined.len()`, the guards of `bind` that `joined` lacks and the puts
+/// of `bind` exceeds `TRANSACTION_BOUND`, `join` returns `false` and leaves `joined` as it was.
+fn join(joined: &mut Transaction, bind: &Transaction) -> bool {
+    let held = joined.guards();
+    let new = |guard: &&Guard| !held.contains(guard);
+    let guards: Vec<_> = bind.guards().iter().filter(new).cloned().collect();
+    if !joined.is_empty() && joined.len() + guards.len() + bind.puts().len() > TRANSACTION_BOUND {
+        return false;
+    }
+    let mut next = std::mem::take(joined);
+    for guard in guards {
+        next = match guard {
+            Guard::Check(key, expect) => next.check(key, expect),
+            Guard::Fence(task, token) => next.fence(task, token),
+        };
+    }
+    for put in bind.puts() {
+        next = next.put(put.record().clone(), put.expect());
+    }
+    *joined = next;
+    true
 }

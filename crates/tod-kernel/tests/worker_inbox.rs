@@ -1495,3 +1495,341 @@ fn a_correlation_page_longer_than_its_limit_stores_no_wait() {
         );
     }
 }
+
+mod joined_binds {
+    use std::collections::BTreeSet;
+
+    use tod_core::records::{Cause, ScopeId};
+
+    use super::*;
+    use support::Hook;
+
+    fn page_worker(rig: &Rig, store: Arc<dyn RecordStore>) -> Worker {
+        let mut ports = rig.ports.worker().ports();
+        ports.record_store = store;
+        let limits = RunLimits::new(200, 600_000, PageLimit::MAX);
+        let runner = Arc::new(InMemoryRunner::default());
+        Worker::new(ports, runner, vec![rig.source.clone()], limits).unwrap()
+    }
+
+    type GuardsAndPuts = (usize, usize);
+
+    struct Page {
+        rig: Rig,
+        store: Arc<Hooked>,
+        worker: Worker,
+        events: Vec<EventId>,
+        commits: Arc<Mutex<Vec<GuardsAndPuts>>>,
+    }
+
+    impl Page {
+        fn of(count: usize, depth: usize) -> Self {
+            let rig = Rig::new();
+            let mut child = rig.scope;
+            for _ in 1..depth {
+                let parent = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+                rig.put(Record::Scope(rig.scope_record(
+                    child,
+                    Some(parent),
+                    &[rig.scope],
+                )));
+                rig.put(Record::Scope(rig.scope_record(parent, None, &[rig.scope])));
+                child = parent;
+            }
+            Self::over(rig, count)
+        }
+
+        fn over(rig: Rig, count: usize) -> Self {
+            for n in 0..count {
+                let key = format!("unbound-{n}");
+                rig.ports.intake().push(&rig.source, arrival(&key));
+            }
+            let mut events = rig.kernel.intake(&rig.source, count).unwrap().stored;
+            assert_eq!(events.len(), count, "the page's events stand stored");
+            events.sort();
+            let store = Hooked::over(rig.worker_store());
+            let commits = Arc::new(Mutex::new(vec![]));
+            let log = commits.clone();
+            store.record_commits(move |commit| {
+                locked(&log).push((commit.guards().len(), commit.puts().len()));
+            });
+            let worker = page_worker(&rig, store.clone());
+            Self {
+                rig,
+                store,
+                worker,
+                events,
+                commits,
+            }
+        }
+
+        fn behind_the_cursor(&self, hooks: Vec<Hook>) {
+            for hook in hooks.into_iter().rev() {
+                self.store.before_commit(hook);
+            }
+            self.store.before_commit(|| {});
+        }
+
+        fn rewrites(&self, count: usize) {
+            let write = || -> Hook { Box::new(peer_put(&self.rig, self.rig.store_scope(None))) };
+            self.behind_the_cursor((0..count).map(|_| write()).collect());
+        }
+
+        fn applied(&self) -> Vec<GuardsAndPuts> {
+            locked(&self.commits).clone()
+        }
+
+        fn reads(&self) -> Vec<usize> {
+            let events = self.events.iter();
+            events
+                .map(|&id| self.store.reads(&Key::Event(id)))
+                .collect()
+        }
+
+        fn attempts(&self) -> (usize, Vec<CommitError>) {
+            let attempts = self.store.commit_attempts();
+            let refused = attempts.iter().filter_map(|answer| answer.clone().err());
+            (attempts.len(), refused.collect())
+        }
+
+        #[track_caller]
+        fn holds(&self, bound: usize, leg: &str) {
+            let events: Vec<_> = self.events.iter().map(|&id| self.rig.event(id)).collect();
+            let pending = |event: &tod_core::records::Event| event.status == EventStatus::Pending;
+            assert!(events.iter().all(pending), "{leg}: each event is pending");
+            let named = events
+                .iter()
+                .filter_map(|event| Some((event.task?, event.id)));
+            let named: BTreeSet<(TaskId, EventId)> = named.collect();
+            assert_eq!(named.len(), bound, "{leg}: the events that name a task");
+            let tasks: BTreeSet<TaskId> = named.iter().map(|(task, _)| *task).collect();
+            assert_eq!(tasks.len(), bound, "{leg}: no two events name one task");
+            let rows = self.rig.observer().scan(RecordKind::Task).unwrap();
+            let rows: Vec<Key> = rows.iter().map(|row| row.record().key()).collect();
+            let keys: Vec<Key> = tasks.into_iter().map(Key::Task).collect();
+            assert_eq!(rows, keys, "{leg}: one row a named task and no other");
+            let entries = self.rig.trace_entries().into_iter().map(|entry| {
+                assert_eq!(entry.kind.as_str(), "bind", "{leg}: {entry:?}");
+                let Cause::By(Key::Event(event)) = entry.cause else {
+                    panic!("{leg}: a first entry names its event: {entry:?}");
+                };
+                (entry.task, event)
+            });
+            let mut entries: Vec<_> = entries.collect();
+            entries.sort();
+            let named: Vec<_> = named.into_iter().collect();
+            assert_eq!(
+                entries, named,
+                "{leg}: one first entry a task, of its event"
+            );
+        }
+    }
+
+    fn store_scope_conflicts(count: usize) -> Vec<CommitError> {
+        vec![CommitError::Conflict(Key::Scope(ScopeId::STORE)); count]
+    }
+
+    #[test]
+    fn a_page_of_unbound_events_binds_in_commits_of_as_many_as_the_bound_admits() {
+        for depth in 1..=6 {
+            let leg = format!("a chain of {depth} scopes");
+            let mut page = Page::of(64, depth);
+            let took = page.worker.take_in();
+            let (group, rest) = if depth <= 3 { (20, 4) } else { (19, 7) };
+            let full = (depth + 1, 3 * group);
+            let commits = [(0, 1), full, full, full, (depth + 1, 3 * rest)];
+            assert_eq!(page.applied(), commits, "{leg}: guards and puts a commit");
+            assert_eq!(page.attempts(), (5, vec![]), "{leg}");
+            assert_eq!((took.bound, took.stored), (64, 0), "{leg}");
+            let starts = (0..64).map(|at| 1 + usize::from(at > 0 && at % group == 0));
+            assert_eq!(
+                page.reads(),
+                starts.collect::<Vec<_>>(),
+                "{leg}: an event is read once, and once more where it starts the next commit"
+            );
+            page.holds(64, &leg);
+        }
+    }
+
+    #[test]
+    fn a_kill_between_two_joined_commits_leaves_each_event_bound_whole_or_pending() {
+        for (commits, bound) in [(1, 0), (2, 20), (3, 40), (4, 60), (5, 64)] {
+            let leg = format!("a kill behind {commits} commits");
+            let mut page = Page::of(64, 1);
+            page.store.records().kill_after(commits);
+            assert_eq!(page.worker.take_in().bound, bound, "{leg}");
+            assert_eq!(page.store.records().killed(), bound < 64, "{leg}");
+            page.holds(bound, &leg);
+            let mut next = page_worker(&page.rig, Arc::new(page.rig.worker_store()));
+            assert_eq!(next.take_in().bound, 64 - bound, "{leg}: a successor");
+            page.holds(64, &leg);
+        }
+    }
+
+    #[test]
+    fn a_peer_s_bind_of_one_event_leaves_it_out_of_the_next_plan_of_its_group() {
+        let mut page = Page::of(64, 1);
+        let (peer, taken) = (page.rig.other_worker(), page.events[3]);
+        let bind = move || assert!(peer.bind(taken).unwrap().is_some());
+        page.behind_the_cursor(vec![Box::new(bind)]);
+        assert_eq!(page.worker.take_in().bound, 63);
+        assert_eq!(page.store.ran().before_commit, 2, "each hook ran");
+        let refused = CommitError::Conflict(Key::Event(taken));
+        assert_eq!(page.attempts(), (6, vec![refused]));
+        let commits = [(0, 1), (2, 60), (2, 60), (2, 60), (2, 9)];
+        assert_eq!(
+            page.applied(),
+            commits,
+            "the second plan takes one row more"
+        );
+        page.holds(64, "a peer's bind");
+    }
+
+    #[test]
+    fn behind_an_answer_that_is_no_conflict_each_event_of_the_group_is_bound_alone() {
+        let mut page = Page::of(64, 1);
+        page.store.lose_commit_reply_after(1);
+        assert_eq!(
+            page.worker.take_in().bound,
+            44,
+            "a lost answer counts no binding"
+        );
+        assert_eq!(page.attempts(), (5, vec![CommitError::Unavailable]));
+        assert_eq!(
+            page.reads()[..20],
+            [2; 20],
+            "the single bind reads each event of the applied group again and finds it bound"
+        );
+        page.holds(64, "a lost answer");
+        for refusal in [CommitError::Unavailable, CommitError::Invalid] {
+            let leg = format!("{refusal:?} with no row changed");
+            let mut page = Page::of(64, 1);
+            page.store.refuse_commit_after(1, refusal.clone());
+            assert_eq!(page.worker.take_in().bound, 64, "{leg}");
+            assert_eq!(page.attempts(), (25, vec![refusal]), "{leg}");
+            let commits = [
+                vec![(0, 1)],
+                vec![(2, 3); 20],
+                vec![(2, 60), (2, 60), (2, 12)],
+            ];
+            assert_eq!(page.applied(), commits.concat(), "{leg}");
+            page.holds(64, &leg);
+        }
+    }
+
+    #[test]
+    fn two_plans_over_two_versions_of_the_store_s_scope_commit_only_when_planned_again() {
+        let mut page = Page::of(3, 1);
+        page.rig.resume();
+        let write = peer_put(&page.rig, page.rig.store_scope(None));
+        page.store.before_get(Key::Event(page.events[1]), write);
+        assert_eq!(page.worker.take_in().bound, 3);
+        assert_eq!(page.store.ran().before_get, 1, "the peer's write landed");
+        assert_eq!(page.attempts(), (3, store_scope_conflicts(1)));
+        assert_eq!(page.applied(), [(0, 1), (2, 9)]);
+        page.holds(3, "a peer's write between two plans");
+    }
+
+    #[test]
+    fn a_pause_ahead_of_the_plans_or_of_the_commit_binds_no_event_of_the_page() {
+        let mut page = Page::of(64, 1);
+        page.rig.pause();
+        assert_eq!(page.worker.take_in().bound, 0);
+        assert_eq!(page.attempts(), (1, vec![]), "the cursor's commit alone");
+        page.holds(0, "a paused store");
+
+        let mut page = Page::of(64, 1);
+        page.behind_the_cursor(vec![Box::new(page.rig.pause_hook())]);
+        assert_eq!(page.worker.take_in().bound, 0);
+        assert_eq!(page.attempts(), (2, store_scope_conflicts(1)));
+        page.holds(0, "a pause between the plans and the commit");
+    }
+
+    #[test]
+    fn behind_the_last_refused_plan_each_event_of_the_group_is_bound_alone() {
+        let mut page = Page::of(64, 1);
+        page.rewrites(8);
+        assert_eq!(page.worker.take_in().bound, 64);
+        assert_eq!(page.attempts(), (32, store_scope_conflicts(8)));
+        let commits = [
+            vec![(0, 1)],
+            vec![(2, 3); 20],
+            vec![(2, 60), (2, 60), (2, 12)],
+        ];
+        assert_eq!(page.applied(), commits.concat());
+        assert_eq!(page.reads()[..20], [9; 20], "eight plans and a single bind");
+        page.holds(64, "eight refused plans");
+
+        let mut page = Page::of(64, 1);
+        page.rewrites(16);
+        assert_eq!(page.worker.take_in().bound, 63);
+        assert_eq!(page.attempts(), (39, store_scope_conflicts(16)));
+        assert_eq!(page.reads()[..3], [16, 9, 9]);
+        page.holds(63, "a single bind refused eight times too");
+        assert_eq!(page.rig.event(page.events[0]).task, None);
+        assert_eq!(page.worker.take_in().bound, 1, "the next take-in");
+        page.holds(64, "behind the next take-in");
+    }
+
+    #[test]
+    fn one_unbound_row_is_bound_by_the_attempts_of_a_single_bind() {
+        let mut page = Page::of(1, 1);
+        page.rewrites(8);
+        assert_eq!(page.worker.take_in().bound, 0);
+        assert_eq!(page.attempts(), (9, store_scope_conflicts(8)));
+        assert_eq!(page.store.reads(&Key::Event(page.events[0])), 8);
+        page.holds(0, "eight refusals");
+    }
+
+    #[test]
+    fn a_plan_that_fails_ends_its_group_and_its_event_is_bound_alone() {
+        let legs = [
+            (0, vec![(2, 3), (2, 60), (2, 60), (2, 60), (2, 9)]),
+            (5, vec![(2, 15), (2, 3), (2, 60), (2, 60), (2, 54)]),
+        ];
+        for (at, commits) in legs {
+            let leg = format!("the read of event {at} fails once");
+            let mut page = Page::of(64, 1);
+            let failed = Key::Event(page.events[at]);
+            page.store
+                .fail_get_of(failed.clone(), PortErrorKind::Unavailable);
+            assert_eq!(page.worker.take_in().bound, 64, "{leg}");
+            assert_eq!(page.store.ran().read_faults, 1, "{leg}: the fault fired");
+            assert_eq!(page.applied()[1..], commits, "{leg}");
+            assert_eq!(page.store.reads(&failed), 2, "{leg}");
+            page.holds(64, &leg);
+        }
+    }
+
+    #[test]
+    fn a_group_over_two_chains_guards_both_and_leaves_out_the_events_of_a_paused_one() {
+        for paused in [false, true] {
+            let leg = format!("the second chain paused: {paused}");
+            let rig = Rig::new();
+            let first: Vec<_> = (0..10)
+                .map(|n| rig.take_in(arrival(&format!("first-{n}"))))
+                .collect();
+            let second = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let mut scope = rig.scope_record(second, None, &[second]);
+            scope.paused_at = paused.then(|| rig.at());
+            rig.put(Record::Scope(scope));
+            let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+            let Record::SourceCursor(mut cursor) = cursor.into_record() else {
+                panic!("a source cursor under a cursor key");
+            };
+            (cursor.scope, cursor.compartment) = (second, CompartmentId::of(second));
+            rig.put(Record::SourceCursor(cursor));
+            rig.ports.clock().set(Timestamp::from_millis(START + 1));
+            let mut page = Page::over(rig, 20);
+            page.events.extend(first);
+            let (bound, commits) = if paused {
+                (10, vec![(2, 30)])
+            } else {
+                (30, vec![(3, 60), (2, 30)])
+            };
+            assert_eq!(page.worker.take_in().bound, bound, "{leg}");
+            assert_eq!(page.applied()[1..], commits, "{leg}");
+            page.holds(bound, &leg);
+        }
+    }
+}

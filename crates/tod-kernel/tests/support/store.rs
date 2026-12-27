@@ -54,6 +54,7 @@ pub struct Hooked {
     clock_faults: Mutex<Vec<PortErrorKind>>,
     commits: Mutex<Vec<Result<(), CommitError>>>,
     replies_before_loss: Mutex<Option<usize>>,
+    refusal: Mutex<Option<(usize, CommitError)>>,
     before_read: Mutex<Vec<Hook>>,
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
@@ -94,6 +95,7 @@ impl Hooked {
             clock_faults: Mutex::new(vec![]),
             commits: Mutex::new(vec![]),
             replies_before_loss: Mutex::default(),
+            refusal: Mutex::default(),
             before_read: Mutex::new(vec![]),
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
@@ -229,6 +231,10 @@ impl Hooked {
     /// After `count` successful commits, the next successful commit returns `Unavailable` once.
     pub fn lose_commit_reply_after(&self, count: usize) {
         *locked(&self.replies_before_loss) = Some(count);
+    }
+
+    pub fn refuse_commit_after(&self, count: usize, error: CommitError) {
+        *locked(&self.refusal) = Some((count, error));
     }
 
     /// From now on, each commit that applies hands its transaction to `record` after it applied.
@@ -422,7 +428,10 @@ impl RecordStore for Hooked {
             locked(&self.ran).before_commit += 1;
         }
         let kept = locked(&self.record).is_some().then(|| transaction.clone());
-        let reply = self.inner.commit(transaction).and_then(|()| {
+        let made = locked(&self.commits).len();
+        let refusal = locked(&self.refusal).take_if(|(count, _)| *count == made);
+        let reply = refusal.map_or_else(|| self.inner.commit(transaction), |(_, error)| Err(error));
+        let reply = reply.and_then(|()| {
             if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
                 record(&kept);
                 locked(&self.ran).recorded += 1;
