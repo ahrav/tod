@@ -63,8 +63,10 @@ decision file.
 **The deadline against its three bounds.** The deadline and the runner's end bound, a third of the core's lease term,
 take 55,000 ms. That stands under the source's stale bound of 60,000 ms, which a compile-time assertion holds. It stands
 under the kernel's bound on one call's time too, 60,000 ms as built. No line of the service names that bound. A case of
-the target `start` compares the two, with 1,000 ms for the child's start and its reap. The deadline stands 15,000 ms over
-the lease term, so a call past the term is renewed behind an expiry. That is safe under one worker a store alone.
+the target `start` compares the two, with 1,000 ms for the child's start and its reap. The deadline is a constant and no
+value of the configuration, so the construction site has nothing to refuse; a refusal there comes with the ticket that
+makes it a configured value. The deadline stands 15,000 ms over the lease term, so a call past the term is renewed behind
+an expiry. That is safe under one worker a store alone.
 
 **The window.** The adapter records a call at its admission, and the service counts it at the request. The delay between
 them is at most the deadline, since a client is killed there. With the window longer by the deadline, two requests that
