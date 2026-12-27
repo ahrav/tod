@@ -2821,6 +2821,177 @@ mod dead_holds {
             }
         }
     }
+
+    #[test]
+    fn a_late_output_s_end_commit_has_eight_tries_of_its_own() {
+        use tod_core::ports::record_store::Expect;
+
+        const MOVES: u64 = 7;
+        let name = "a_late_output_s_end_commit_has_eight_tries_of_its_own";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + MOVES);
+        let task = world.task("late");
+        let mut hand = started(&world, &policy, &bodies);
+        let (peer, _, _) = world.second();
+        let live = peer.claim(world.task("peer")).unwrap();
+        let ids: Vec<_> = (0..MOVES).map(|_| world.rig.correlation()).collect();
+        let ids = Mutex::new(ids);
+        let step: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let id = locked(&ids).pop().expect("one id a move");
+            let held = peer.reserve_spend(&live, id, Cost::from_billionths(1));
+            assert_eq!(held, Ok(()), "the peer's hold lands");
+        });
+        for _ in 0..MOVES {
+            let step = step.clone();
+            hand.store.before_commit(move || step());
+        }
+        let mut input = entries(&world, task, TraceLabel::Checkpoint).remove(0);
+        let next = run_entry_id(input.run, TraceLabel::Input, 1);
+        (input.id, input.kind) = (next, TraceLabel::Input.kind());
+        let store = world.rig.worker_store();
+        before_commit_number(&hand, 3, move || {
+            let put = Transaction::new().put(Record::TraceEntry(input), Expect::Absent);
+            assert_eq!(store.commit(put), Ok(()), "the later input lands");
+        });
+        let tried = hand.store.commit_attempts().len();
+        answers(&mut hand, 1);
+        let mut attempts = vec![
+            Ok(()),
+            Ok(()),
+            Err(CommitError::Conflict(Key::TraceEntry(next))),
+        ];
+        let met = Err(CommitError::Conflict(Key::Spend(world.rig.scope)));
+        attempts.extend(vec![met; MOVES as usize]);
+        attempts.extend([Ok(()), Ok(())]);
+        assert_eq!(
+            hand.store.commit_attempts()[tried..],
+            attempts,
+            "the hold, the request, the refused output, the late output's tries and the release guard"
+        );
+        assert_eq!(entries(&world, task, TraceLabel::Output), []);
+        let late = entries(&world, task, TraceLabel::LateOutput);
+        let costs: Vec<u64> = late.iter().map(|entry| entry.cost.billionths()).collect();
+        assert_eq!(
+            costs,
+            [price(&bodies[0])],
+            "one late output at the answer's cost"
+        );
+        let peers = vec![(1, START, None); MOVES as usize];
+        assert_eq!(
+            spent(&world),
+            (price(&bodies[0]), peers),
+            "the eighth try settles the call's hold at the late output's cost"
+        );
+    }
+
+    #[test]
+    fn a_read_back_end_commit_counts_its_hold_s_amount_under_an_open_wait() {
+        let name = "a_read_back_end_commit_counts_its_hold_s_amount_under_an_open_wait";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let budget = quote(&bodies[0]) + quote(&bodies[1]) - 1;
+        for lost in [true, false] {
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+            world.task("counted");
+            let mut hand = world.hand(64, None, |store| store);
+            let wait_budget = Cost::from_billionths(budget);
+            hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+            let wait = wait_on(world.rig.correlation(), START + LONG);
+            let mut steps = vec![Step::Ask(RunRequest::RegisterWait(wait))];
+            let asks = |body: &Vec<u8>| Step::Ask(RunRequest::ProviderCall(body.clone()));
+            steps.extend(bodies.iter().map(asks));
+            hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+            assert_eq!(hand.answered(1), RunReply::Wait(WaitState::Open));
+            if lost {
+                hand.store.lose_commit_reply_after(2);
+            }
+            let tried = hand.store.commit_attempts().len();
+            answers(&mut hand, 2);
+            let end = if lost {
+                Err(CommitError::Unavailable)
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                [Ok(()), Ok(()), end, Ok(())],
+                "lost {lost}: the hold, the request, the end commit and the release guard"
+            );
+            let paid = price(&bodies[0]);
+            assert_eq!(
+                spent(&world),
+                (paid, vec![]),
+                "lost {lost}: the end commit applied"
+            );
+            turn(hand.did(), RequestKind::ProviderCall);
+            let (answer, model) = (hand.answered(3), world.rig.ports.model_access());
+            if lost {
+                let quiet = RunReply::Refused(RunRefusal::Quiet);
+                assert_eq!(answer, quiet, "the first call counts its hold's amount");
+                assert_eq!((model.forwards().len(), spent(&world)), (1, (paid, vec![])));
+            } else {
+                assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
+                let both = paid + price(&bodies[1]);
+                assert_eq!((model.forwards().len(), spent(&world)), (2, (both, vec![])));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_output_whose_end_commit_s_reply_is_lost_is_read_back() {
+        use tod_core::ports::record_store::Expect;
+
+        let name = "a_late_output_whose_end_commit_s_reply_is_lost_is_read_back";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let task = world.task("late");
+        let mut hand = started(&world, &policy, &bodies);
+        let mut input = entries(&world, task, TraceLabel::Checkpoint).remove(0);
+        let next = run_entry_id(input.run, TraceLabel::Input, 1);
+        (input.id, input.kind) = (next, TraceLabel::Input.kind());
+        let store = world.rig.worker_store();
+        before_commit_number(&hand, 3, move || {
+            let put = Transaction::new().put(Record::TraceEntry(input), Expect::Absent);
+            assert_eq!(store.commit(put), Ok(()), "the later input lands");
+        });
+        hand.store.lose_commit_reply_after(2);
+        let tried = hand.store.commit_attempts().len();
+        answers(&mut hand, 1);
+        assert_eq!(
+            hand.store.commit_attempts()[tried..],
+            [
+                Ok(()),
+                Ok(()),
+                Err(CommitError::Conflict(Key::TraceEntry(next))),
+                Err(CommitError::Unavailable),
+                Ok(()),
+            ],
+            "the hold, the request, the refused output, the late output's lost reply and the release guard"
+        );
+        assert_eq!(entries(&world, task, TraceLabel::Output), []);
+        let late = entries(&world, task, TraceLabel::LateOutput);
+        let costs: Vec<u64> = late.iter().map(|entry| entry.cost.billionths()).collect();
+        assert_eq!(
+            costs,
+            [price(&bodies[0])],
+            "one late output at the answer's cost"
+        );
+        assert_eq!(
+            spent(&world),
+            (price(&bodies[0]), vec![]),
+            "the charge once and no hold"
+        );
+    }
 }
 
 mod acceptance {
