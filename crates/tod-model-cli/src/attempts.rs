@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -78,8 +79,14 @@ impl Attempts {
 
 /// Returns `false` for a traced child's stop or continue. std caches that status, returns it from each later `try_wait`
 /// and treats each later `Child::kill` as a no-op.
+#[cfg(unix)]
 fn terminated(status: ExitStatus) -> bool {
     status.code().is_some() || status.signal().is_some()
+}
+
+#[cfg(not(unix))]
+fn terminated(_: ExitStatus) -> bool {
+    true
 }
 
 /// `end_of` returns `Some(None)` for a running child, `Some(Some(status))` for an ended child, and `None` when
@@ -108,7 +115,7 @@ impl Owned {
                 true
             }
             Ok(Some(status)) => !terminated(status),
-            Err(error) => error.raw_os_error() != Some(ECHILD),
+            Err(error) => !cfg!(unix) || error.raw_os_error() != Some(ECHILD),
         }
     }
 
@@ -128,7 +135,7 @@ impl Owned {
 }
 
 fn kill(child: &mut Child) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(answer) = tests::kill_answer() {
         return answer;
     }
@@ -166,5 +173,5 @@ impl Drop for Flight<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

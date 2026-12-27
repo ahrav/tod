@@ -92,10 +92,10 @@ first of three:
 3. from the 250th poll on, a reading of the given clock that is `REAP_MS` or more past the attempt's last reading. That
    is the reading that reached the deadline, unless the attempt gave up ahead of it.
 
-So an attempt returns within one poll of `REAP_MS` past that reading on the given clock, the start aside, wherever its
-first 250 polls take no longer than `REAP_MS`. Behind a clock that stands still or steps back, the 1,000 polls are the
-bound. `REAP_MS` is 2,000, the figure that the child-process runner gives a kill and its reap. It is a working figure
-too.
+`REAP_MS` bounds when polling stops on the given clock. If the clock stands still or steps back, polling still ends at
+the 1,000th poll. After polling, the attempt takes the state lock to release its place or transfer its child. If another
+caller holds the lock, the attempt waits for it. The polling limit therefore gives no deadline for the attempt's return.
+`REAP_MS` is 2,000, the figure that the child-process runner gives a kill and its reap.
 
 **Why the first 249 polls read no clock.** Three landed cases count the clock's readings while a killed child dies:
 
