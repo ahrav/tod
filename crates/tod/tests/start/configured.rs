@@ -191,6 +191,13 @@ impl Door {
         let asked = support::exchange(Self::address(), &self.0, &support::admitted());
         support::document(&asked)
     }
+
+    pub fn reports(&self) -> serde_json::Value {
+        let asked = String::from_utf8(support::admitted()).expect("a request");
+        let asked = asked.replace("/v1/health", "/v1/reports");
+        let answer = support::exchange(Self::address(), &self.0, asked.as_bytes());
+        support::document(&answer)
+    }
 }
 
 fn settled(health: &serde_json::Value) -> bool {

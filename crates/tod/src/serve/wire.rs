@@ -32,8 +32,6 @@ use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-#[cfg(all(feature = "listener-https", feature = "agent"))]
-use super::launch::Launcher;
 use super::peer;
 use super::run::POSITIONS;
 use super::setup::Opened;
@@ -47,6 +45,8 @@ use super::{
     layout::{Layout, SPOOL},
     setup,
 };
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+use super::{agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
 #[cfg(feature = "listener-https")]
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]
@@ -190,6 +190,13 @@ pub fn wire(
                     Refusal::new(Reason::Stores, entry, found)
                 })?;
             }
+            #[cfg(feature = "agent")]
+            let made = made
+                .map(|made| {
+                    let jobs = Some(Arc::new(jobs(&layout)?));
+                    Ok(Made { jobs, ..made })
+                })
+                .transpose()?;
             Ok((opened, entropy, listener, producer, made))
         },
     );
@@ -213,6 +220,16 @@ pub fn wire(
             None
         }
     }
+}
+
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+fn jobs(layout: &Layout) -> Result<UnitDirectory, Refusal> {
+    let dir = layout.data().join(SANDBOX);
+    stores::make_owned_dir(&dir, layout.user()).map_err(|error| {
+        let (entry, found) = setup::unmade(&dir, &error);
+        Refusal::new(Reason::Stores, entry, found)
+    })?;
+    UnitDirectory::open(&dir).map_err(refused(Reason::Stores, dir.display()))
 }
 
 #[cfg(all(feature = "listener-https", feature = "agent"))]

@@ -1,0 +1,284 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tod::serve::Stops;
+use tod::serve::agent::OnLaunch;
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::run::{Board, GateCounts, Stepped, Stepper, hand_over};
+use tod::serve::stop::Stop;
+use tod::serve::wire::service_ports;
+use tod_core::ports::compute::Compute;
+use tod_core::ports::intake::Intake;
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::ports::runner::{PeerMove, ScriptedPeer};
+use tod_core::ports::sandbox::{COMMAND_V1, Sandbox};
+use tod_core::records::{
+    CorrelationId, EventId, EventStatus, Position, SourceId, TaskState, Timestamp, WaitState,
+};
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::verbs::{LEASE_TERM_MS, Step, StepEnd, ToolRequest};
+use tod_intake_spool::IntakeSpool;
+use tod_kernel::{PassKind, RequestKind};
+
+use crate::configured::{self, Client, Door, Phase};
+use crate::peer::{self, GRACE, Part, run_id, task};
+use crate::support::{self, Case, START, StoreClock};
+
+const PART: &str = "replay::part";
+const EMPTY: &[u8] = br#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
+const RESULT: &str = "not started: no command";
+const KILLED: i32 = 3;
+
+#[test]
+fn part() {
+    peer::play(|_, _| Part::script(Replays(Vec::new())));
+}
+
+struct Replays(Vec<EventId>);
+
+impl ScriptedPeer for Replays {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let end = match reply {
+            None => return PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::WakeContext(context)) if context.pending_events.is_empty() => {
+                StepEnd::Finish
+            }
+            Some(RunReply::WakeContext(context)) => {
+                self.0.clone_from(&context.pending_events);
+                let input = [&[COMMAND_V1][..], b"b 7"].concat();
+                return PeerMove::Ask(RunRequest::RunTool(ToolRequest::new(input)));
+            }
+            Some(RunReply::Correlation(_)) => StepEnd::Park,
+            Some(_) => return PeerMove::Exit,
+        };
+        let events = std::mem::take(&mut self.0);
+        let step = Step::new(events, Vec::new(), Vec::new(), end);
+        PeerMove::Ask(RunRequest::CommitStep(step))
+    }
+}
+
+fn on_launch() -> OnLaunch {
+    Arc::new(|_| peer::launch(PART, "replays", 0, GRACE))
+}
+
+fn sandbox(layout: &Layout) -> PathBuf {
+    layout.data().join("sandbox")
+}
+
+fn job(sandbox: &Path) -> Vec<String> {
+    let jobs = support::listing(&sandbox.join("jobs"));
+    let [(job, _)] = &jobs[..] else {
+        panic!("one job: {jobs:?}");
+    };
+    let names = support::listing(&sandbox.join("jobs").join(job));
+    names.into_iter().map(|(name, _)| name).collect()
+}
+
+fn calls_the_tool(stepped: &Stepped) -> bool {
+    let Stepped::Passed(pass) = stepped else {
+        return false;
+    };
+    matches!(&pass.did, PassKind::Relayed(turn) if turn.request == RequestKind::RunTool)
+}
+
+fn watched(sandbox: PathBuf, away: bool, then: impl Fn(&Path) + Send + Sync + 'static) -> Stops {
+    let (aside, passes) = (sandbox.with_file_name("aside"), Mutex::new(None));
+    support::stops(move |stop| {
+        let mut passes = passes.lock().expect("the count of passes");
+        match (stop, &mut *passes) {
+            (Stop::Stepped(stepped), None) if calls_the_tool(stepped) => {
+                assert_eq!(job(&sandbox), ["job"], "recorded at the call");
+                if away {
+                    fs::rename(&sandbox, &aside).expect("the directory leaves");
+                }
+                *passes = Some(0);
+            }
+            (Stop::Stepped(_), Some(count)) => {
+                if away && *count == 0 {
+                    fs::rename(&aside, &sandbox).expect("the directory is back");
+                }
+                *count += 1;
+            }
+            (Stop::Appended, Some(count)) => {
+                assert_eq!(*count, usize::from(away), "passes ahead of the result");
+                assert_eq!(job(&sandbox), ["job", "result"]);
+                then(&sandbox);
+            }
+            _ => {}
+        }
+    })
+}
+
+fn posted() -> Phase<'static> {
+    Box::new(|door: &Door| {
+        let answer = door.post("/v1/intake", EMPTY);
+        assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
+    })
+}
+
+fn served(root: &Path, clock: &StoreClock, launch: OnLaunch, posts: usize, stops: Stops) -> i32 {
+    let keys = support::keys();
+    let client = Client::new(&keys);
+    let phases = (0..posts).map(|_| posted()).collect();
+    let mut host = support::host(clock, configured::wait(&keys, phases), stops);
+    host.on_launch = launch;
+    let status = configured::entry(root, host, &client.program(), configured::names());
+    client.finish();
+    i32::from(status)
+}
+
+fn triage() -> SourceId {
+    SourceId::new("triage").expect("a source")
+}
+
+fn appended(layout: &Layout) -> u64 {
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let last = spool.last(&triage()).expect("the last position");
+    last.get() % (1 << 20)
+}
+
+fn assert_settled_once(case: &Case, clock: &StoreClock) {
+    let records = support::open_records(&case.layout(), clock);
+    let waits = support::rows(&records, RecordKind::Wait);
+    let [Record::Wait(wait)] = &waits[..] else {
+        panic!("one wait: {waits:?}");
+    };
+    assert_eq!(wait.state, WaitState::Completed);
+    let mut events = support::events(&records);
+    assert_eq!(events.len(), 2, "the delivery and the result: {events:?}");
+    events.retain(|event| event.correlation_id == Some(wait.correlation_id));
+    let [event] = &events[..] else {
+        panic!("one event of the result: {events:?}");
+    };
+    assert_eq!(event.delivery_id.source(), &triage());
+    assert_eq!(event.status, EventStatus::Handled);
+    let tasks = support::tasks(&records);
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Done]);
+    let jobs = sandbox(&case.layout()).join("jobs");
+    let result = jobs.join(wait.correlation_id.to_string()).join("result");
+    assert_eq!(fs::read_to_string(result).expect("the result"), RESULT);
+    assert_eq!(job(&sandbox(&case.layout())), ["job", "result", "sent"]);
+}
+
+#[test]
+fn a_tool_call_s_result_settles_its_wait_at_the_next_pass_that_reaches_the_directory() {
+    for away in [false, true] {
+        let (case, clock) = (Case::new("start-replay"), StoreClock::at(START));
+        let stops = watched(sandbox(&case.layout()), away, |_| {});
+        assert_eq!(served(case.root(), &clock, on_launch(), 1, stops), 0);
+        assert_eq!(appended(&case.layout()), 2, "the delivery and the result");
+        assert_settled_once(&case, &clock);
+        case.finish();
+    }
+}
+
+const STOPPED: &str =
+    "replay::a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alone";
+
+fn stopped(end: &str) -> ! {
+    let root = std::env::current_dir().expect("the case's root");
+    let layout = Layout::new(&root).expect("the case's layout");
+    let then: fn(&Path) = match end {
+        "killed" => |_| std::process::exit(KILLED),
+        _ => |sandbox| {
+            fs::rename(sandbox, sandbox.with_file_name("aside")).expect("the directory leaves");
+        },
+    };
+    let stops = watched(sandbox(&layout), false, then);
+    let status = served(&root, &StoreClock::at(START), on_launch(), 1, stops);
+    std::process::exit(status)
+}
+
+#[test]
+fn a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alone() {
+    if let Some((end, _)) = support::role() {
+        stopped(&end);
+    }
+    for (end, status) in [("killed", KILLED), ("unmarked", 1)] {
+        let case = Case::new("start-unsent");
+        let (layout, sandbox) = (case.layout(), sandbox(&case.layout()));
+        let command = support::rerun(STOPPED, end, case.root(), &[]);
+        let ran = support::ran_with(command, "the service", "");
+        assert_eq!(ran.status.code(), Some(status), "{ran:?}");
+        assert_eq!(appended(&layout), 2, "{end}: the delivery and the result");
+        if end == "unmarked" {
+            let named = format!("tod serve: stores: {}: unavailable: ", sandbox.display());
+            let errors = String::from_utf8_lossy(&ran.stderr);
+            assert!(errors.starts_with(&named), "{errors}");
+            assert_eq!(support::status(&layout), support::unhealthy("stores"));
+            fs::rename(sandbox.with_file_name("aside"), &sandbox).expect("the directory is back");
+        }
+        let later = StoreClock::at(START + LEASE_TERM_MS + 1);
+        let next = served(
+            case.root(),
+            &later,
+            configured::child("fixed"),
+            0,
+            support::no_stops(),
+        );
+        assert_eq!(next, 0, "{end}");
+        assert_eq!(appended(&layout), 3, "{end}: the result once more");
+        assert_settled_once(&case, &later);
+        case.finish();
+    }
+}
+
+#[test]
+fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next_pass() {
+    configured::close_inherited();
+    let case = Case::new("start-unappended");
+    let wired = configured::wired(&case, configured::names(), on_launch());
+    let wired = wired.expect("the configured root wires");
+    let made = fs::metadata(sandbox(&case.layout())).expect("the adapter's directory");
+    assert_eq!(made.permissions().mode() & 0o777, 0o700);
+    let made = wired.agent.as_ref().expect("the site's values");
+    let jobs = made.jobs.as_ref().expect("the adapter");
+    let (now, job): (_, CorrelationId) = (Timestamp::from_millis(START), run_id(1));
+    let instance = jobs.provision(task(), Timestamp::from_millis(START + 1));
+    let submitted = jobs.submit(instance.expect("an instance"), job, &[COMMAND_V1]);
+    submitted.expect("the job is recorded");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let policy = Some(made.policy.clone());
+    let stepper = Stepper::under(ports, made.runner.clone(), policy).expect("a stepper");
+    let (spool, refused) = (wired.opened.spool.clone(), Box::new(GateCounts::default));
+    let board = Board::new(&stepper, &wired.health, spool, refused);
+    let appends = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&appends);
+    let stops = support::stops(move |stop| {
+        if let Stop::Appended = stop {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let passed = |landed: usize, kind: Value| {
+        let handed = hand_over(jobs, now, &wired.producer, &board.shown, &stops);
+        assert_eq!(handed, Ok(()));
+        assert_eq!(appends.load(Ordering::SeqCst), landed);
+        board.post(&stepper, &wired.health);
+        let shown: Value = serde_json::from_slice(&board.shown.bytes()).expect("a document");
+        assert_eq!(shown["sources"][0]["append_failure_kind"], kind);
+    };
+    let file = support::spool_file(&case.layout());
+    let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
+    let planted = file.execute(
+        "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+        rusqlite::params![b"triage", ceiling],
+    );
+    planted.expect("a source at its ceiling");
+    passed(0, "refused".into());
+    let lifted = file.execute("DELETE FROM source WHERE name = ?1", [b"triage"]);
+    assert_eq!(lifted, Ok(1), "the ceiling is lifted");
+    passed(1, Value::Null);
+    passed(1, Value::Null);
+    let read = wired.opened.spool.read(&triage(), Position::START, 8);
+    let read = read.expect("the deliveries");
+    let ids = read.arrivals().iter().map(|one| one.correlation_id());
+    assert_eq!(ids.collect::<Vec<_>>(), [Some(job)]);
+    drop((board, stepper, file, wired));
+    case.finish();
+}

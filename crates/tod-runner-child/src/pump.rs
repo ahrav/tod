@@ -12,12 +12,15 @@ use crate::child::{self, Launch, Outcome, REAP_BOUND};
 use crate::reaper::Handed;
 use crate::wire;
 
+pub(crate) type Ready = Arc<dyn Fn() + Send + Sync>;
+
 /// The reader and the writer share one run's `State` with the port calls.
 pub(crate) struct Run {
     state: Mutex<State>,
     changed: Condvar,
     grace: Duration,
     reaper: mpsc::Sender<Handed>,
+    ready: OnceLock<Ready>,
 }
 
 #[derive(Default)]
@@ -116,6 +119,7 @@ impl Run {
             changed: Condvar::new(),
             grace: launch.grace_of(),
             reaper,
+            ready: OnceLock::new(),
         });
         let reader = Arc::clone(&run);
         let writer = Arc::clone(&run);
@@ -140,6 +144,16 @@ impl Run {
 
     pub(crate) fn grace(&self) -> Duration {
         self.grace
+    }
+
+    pub(crate) fn on_ready(&self, ready: Ready) {
+        let _ = self.ready.set(ready);
+    }
+
+    fn signal(&self) {
+        if let Some(ready) = self.ready.get() {
+            ready();
+        }
     }
 
     /// `finish` releases the state lock before `child::end`, and `write` releases it before the pipe write.
@@ -390,11 +404,13 @@ impl Run {
     pub(crate) fn collected(&self) {
         self.lock().reaped = true;
         self.changed.notify_all();
+        self.signal();
     }
 
     /// `status` returned `Status::Stopped` for the child.
     pub(crate) fn stuck(&self) {
         self.lock().unended = Some(stuck());
+        self.signal();
     }
 
     fn read(&self, mut output: ChildStdout) {
@@ -407,6 +423,11 @@ impl Run {
             let cause = match read {
                 Ok(Some(request)) => {
                     state.parked = Some(request);
+                    if state.written == state.asked {
+                        drop(state);
+                        self.signal();
+                        state = self.lock();
+                    }
                     while state.parked.is_some() && state.end.is_none() {
                         state = self.wait(state);
                     }
@@ -419,6 +440,8 @@ impl Run {
                 Err(_) => RunEnd::Broken,
             };
             self.record(&mut state, cause);
+            drop(state);
+            self.signal();
             return;
         }
     }
@@ -440,6 +463,8 @@ impl Run {
             let mut state = self.lock();
             if written.is_err() {
                 self.record(&mut state, RunEnd::Exited);
+                drop(state);
+                self.signal();
                 return;
             }
             state.written += 1;
@@ -447,6 +472,11 @@ impl Run {
                 return;
             }
             state.input = Some(input);
+            let ready = state.parked.is_some();
+            drop(state);
+            if ready {
+                self.signal();
+            }
         }
     }
 }

@@ -45,6 +45,7 @@ use tod_core::run::RunReply;
 
 pub use child::Launch;
 use child::REAP_BOUND;
+use pump::Ready;
 #[cfg(not(test))]
 use pump::Run;
 use reaper::Handed;
@@ -82,6 +83,7 @@ type Launches = Box<dyn Fn(TaskId) -> Result<Launch, PortError> + Send>;
 /// Each start calls `launch` for its task and reads the sender stored when the reaper thread first starts.
 struct Starts {
     launch: Launches,
+    ready: Ready,
     reaper: Option<mpsc::Sender<Handed>>,
     /// `ChildRunner` records correlation ids in the order it observes runs as reaped, oldest first.
     ended: VecDeque<CorrelationId>,
@@ -97,6 +99,7 @@ impl ChildRunner {
         Self {
             starts: Mutex::new(Starts {
                 launch: Box::new(move |_| Ok(launch.clone())),
+                ready: Arc::new(|| {}),
                 reaper: None,
                 ended: VecDeque::new(),
             }),
@@ -112,6 +115,11 @@ impl ChildRunner {
     /// For each free correlation id, `submit` calls `launch(task)` once and uses the returned `Launch` to start the run.
     pub fn on_submit(&self, launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static) {
         lock(&self.starts).launch = Box::new(launch);
+    }
+
+    /// Subsequent `submit` calls register `ready` with each run they start.
+    pub fn on_ready(&self, ready: impl Fn() + Send + Sync + 'static) {
+        lock(&self.starts).ready = Arc::new(ready);
     }
 
     fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
@@ -163,6 +171,7 @@ impl Runner for ChildRunner {
         };
         let launch = (starts.launch)(task)?;
         let run = Run::start(&launch, reaper)?;
+        run.on_ready(Arc::clone(&starts.ready));
         lock(&self.runs).insert(correlation, (task, run));
         Ok(Submitted::New)
     }
@@ -452,6 +461,30 @@ mod tests {
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reap reads the run's end"
         );
+    }
+
+    #[test]
+    fn the_reaper_s_collection_calls_the_function_of_on_ready() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let (ready, word) = mpsc::channel();
+        runner.on_ready(move || {
+            let _ = ready.send(());
+        });
+        let id = run_id(1);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id, task()).expect("the accepted run");
+        let ended = roles::guarded("the attempt", move || {
+            run.close(RunEnd::Stopped);
+            run.finish(Duration::ZERO, Duration::ZERO)
+        });
+        ended.expect_err("the attempt hands the killed child over");
+        let collected = word.recv_timeout(roles::HANG_GUARD);
+        collected.expect("the reaper's word");
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
+        assert_eq!(polled, Ok(RunPoll::Ended(RunEnd::Stopped)));
     }
 
     #[test]

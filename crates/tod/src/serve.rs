@@ -320,11 +320,18 @@ fn served(
     health.stage();
     let mut ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let mut runner: Arc<dyn tod_core::ports::runner::Runner> = wired.fixed.runner;
+    let mut jobs = None;
     let policy = wired.agent.map(|made| {
         (ports.model_access, runner) = (made.model_access, made.runner);
+        (made.on_ready)(host.wake.clone());
+        #[cfg(feature = "agent")]
+        if let Some(jobs) = &made.jobs {
+            (ports.sandbox, ports.compute) = (jobs.clone(), jobs.clone());
+        }
+        jobs = made.jobs;
         made.policy
     });
-    let stepper = match Stepper::under(ports.clone(), runner, policy) {
+    let mut stepper = match Stepper::under(ports.clone(), runner, policy) {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);
@@ -334,6 +341,7 @@ fn served(
             return status;
         }
     };
+    stepper.jobs = jobs;
     let settled = if wired.listener.wired() {
         Status::Healthy
     } else {
