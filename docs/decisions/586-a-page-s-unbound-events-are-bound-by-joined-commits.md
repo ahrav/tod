@@ -27,10 +27,11 @@ A *plan* is what `bind_event` plans for one event. A *group* is the rows whose p
    - *A conflict* plans the group again from fresh reads, up to `ATTEMPTS`, 8. A plan that then finds its event bound
      leaves it out, and the group may take a later row in its place. Behind the eighth refusal `bind_event` binds each
      event of the group in the same pass, by a commit an event with attempts of its own.
-   - *Every other answer* ends the group's attempts at once, and each event of the group goes to `bind_event`. These are a
-     store that gave no answer and a transaction that the store refuses as invalid.
+   - *Every other answer* ends the group's attempts at once, and each event of the group goes to `bind_event`. These are
+     `Unavailable`, whose commit may have applied, and `Invalid`.
    - *A plan that fails,* or that asks to be planned again, ends the group ahead of its event. The group commits, and
-     `bind_event` then binds that event alone.
+     `bind_event` then binds that event alone. Where the failed read ends the store's handle, both commits fail, as the
+     limits state.
    - An event whose own bind fails stays pending with no task, and a later pass meets it, as before.
 6. *What the take-in counts.* `TakeIn::bound` rises by the bindings whose commit answered `Ok` to this take-in: the plans
    of a joined commit, and each single bind. A binding that a peer made counts 0 here, and so does one of a joined commit
@@ -43,7 +44,7 @@ A *plan* is what `bind_event` plans for one event. A *group* is the rows whose p
 **The order inside a page changes.** Each row was handled in the page's order. A page's unbound rows are now bound ahead of
 its retires and its offers, among themselves in the page's order. No rule reads the old order: the counts that end the
 read-on are compared ahead of the page's rows and behind all of them, a retire reads its own task and its own event, and an
-offer reads its own event and its own wait.
+offer reads its own event, its own wait and that wait's task. A bind of an unbound row writes no task that stood before it.
 
 ## A joined commit whose answer is lost
 
@@ -71,6 +72,10 @@ one refused as invalid. In each, every event of the group ends with one task, on
   an event.
 - *A plan that fails is run once more,* by the single bind. Where every read fails behind the listing, a page makes up to two
   failed reads an unbound row where it made one.
+- *A damaged event holds back its group.* Over the SQLite store the read of an event whose body is damaged quarantines the
+  handle, so the group's commit behind that read fails, and each single bind too. Up to 19 sound events ahead of the damaged
+  one stay unbound, where the take-in bound them before. It repeats behind each restart until the row is repaired. By
+  reading the code, the claim behind such a take failed on that handle before too, so those events' tasks did not run.
 - *A plan that does not fit is run twice.* That is three plans more on a page of 64 at a chain of one to six scopes. A deeper
   chain leaves a group less room, down to one event at a chain of 60 scopes, where nearly every event is planned twice.
 - *No member of the health document counts a refused commit,* as before.
@@ -95,17 +100,21 @@ Each entry named here keeps its bytes. Each sentence is quoted whole, with what 
 - Of the same entry, on line 364 of entry 472: "Now `take_event` runs for each such row that is no goal event of a task, and
   `retire` for each that is one." Now `take_event` runs for each such row with a correlation id, `bind_events` for the unbound
   rows of a page together, and `retire` for each goal event of a task as before.
-- Of `276-a-held-run-s-pass-takes-in-at-a-bound-of-1-000-ms.md`: "each further source where nothing is new adds 6, and an
-  arrival that the take-in stores and binds adds 10." The 10 stands for a page with one unbound row. By reading the code, an
-  arrival bound in a group shares its commit with the group, and one whose plan did not fit repeats that plan's calls.
+- Of `276-a-held-run-s-pass-takes-in-at-a-bound-of-1-000-ms.md`: "Counted for the record store's port over in-memory
+  adapters, with a page of 16 rows and the held run's own trigger pending in the source's page: a relayed read below the
+  bound makes 7 calls, as before; a relayed read at the bound over one source where nothing is new makes 19, the cursor's
+  commit and the second clock reading among them; each further source where nothing is new adds 6, and an arrival that the
+  take-in stores and binds adds 10." Entry 489 already narrows its 19. The 10 stands for a page with one unbound row. By
+  reading the code, an arrival bound in a group shares its commit with the group, and one whose plan did not fit repeats
+  that plan's calls.
 
 The sentences of ticket 82's entries on the take-in stand.
 
 ## The cases
 
 They stand in the module `joined_binds` of `crates/tod-kernel/tests/worker_inbox.rs`, outside every judged prefix, over the
-hooked store, whose record of each applied commit gives its guards and puts. Each reads, for every event of its page, one
-distinct task, that task's row and one first entry a task.
+hooked store, whose record of each applied commit gives its guards and puts. Each but the last below reads, for every event
+of its page, one distinct task, that task's row in the event's scope and compartment, and one first entry a task.
 
 | Row | Case |
 |---|---|
@@ -116,7 +125,12 @@ distinct task, that task's row and one first entry a task.
 | J5 | `two_plans_over_two_versions_of_the_store_s_scope_commit_only_when_planned_again` |
 | J6 | `a_pause_ahead_of_the_plans_or_of_the_commit_binds_no_event_of_the_page` |
 | J7 | `behind_the_last_refused_plan_each_event_of_the_group_is_bound_alone` |
-| beside them | `one_unbound_row_is_bound_by_the_attempts_of_a_single_bind`, `a_plan_that_fails_ends_its_group_and_its_event_is_bound_alone`, `a_group_over_two_chains_guards_both_and_leaves_out_the_events_of_a_paused_one` |
+| a page with one unbound row | `one_unbound_row_is_bound_by_the_attempts_of_a_single_bind` |
+| a group that changed between two plans | `the_single_binds_take_the_group_of_the_last_refused_plan` |
+| a plan that fails | `a_plan_that_fails_ends_its_group_and_its_event_is_bound_alone` |
+| a plan that asks to be planned again | `a_plan_that_asks_to_be_planned_again_is_bound_alone` |
+| two chains in one page | `a_group_over_two_chains_guards_both_and_leaves_out_the_events_of_a_paused_one` |
+| unbound rows beside other rows | `a_page_of_mixed_rows_joins_its_binds_and_still_retires_and_offers` |
 
 The rows hold one obligation: behind every take-in, and behind a kill at any of its commits, each event that names a task
 names a task of its own, with that task's row and its one first entry, and each other event stands pending with no task.

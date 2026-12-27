@@ -35,27 +35,26 @@ impl Kernel {
     /// for which `bind_event` returns `Ok((_, true))`. See
     /// `docs/decisions/586-a-page-s-unbound-events-are-bound-by-joined-commits.md`.
     pub(crate) fn bind_events(&self, mut events: &[EventId]) -> usize {
-        let binds = |event: &&EventId| self.bind_event(**event).is_ok_and(|(_, bound)| bound);
-        let singly = |events: &[EventId]| events.iter().filter(binds).count();
+        let bind = |&event: &EventId| usize::from(matches!(self.bind_event(event), Ok((_, true))));
+        let singly = |events: &[EventId]| events.iter().map(bind).sum::<usize>();
         let mut bound = 0;
         while events.len() > 1 {
-            let (mut group, mut alone, mut seen) = (Vec::new(), None, 0);
+            let (mut group, mut alone, mut rest) = (Vec::new(), None, events);
             let joined = self.attempt(|| {
                 let mut transaction = Transaction::new();
-                (group, alone, seen) = (Vec::new(), None, 0);
-                for &event in events {
-                    match self.bind_plan(event)() {
+                (group, alone, rest) = (Vec::new(), None, events);
+                while let (None, [event, later @ ..]) = (alone, rest) {
+                    match self.bind_plan(*event)() {
                         Ok(Plan::Done(_)) => {}
-                        Ok(Plan::Commit(bind, _)) if join(&mut transaction, &bind) => {
-                            group.push(event);
+                        Ok(Plan::Commit(bind, _)) => {
+                            if !join(&mut transaction, &bind) {
+                                break;
+                            }
+                            group.push(*event);
                         }
-                        Ok(Plan::Commit(..)) => break,
-                        Ok(Plan::Retry) | Err(_) => alone = Some(event),
+                        Ok(Plan::Retry) | Err(_) => alone = Some(*event),
                     }
-                    seen += 1;
-                    if alone.is_some() {
-                        break;
-                    }
+                    rest = later;
                 }
                 if group.is_empty() {
                     return Ok(Plan::Done(()));
@@ -64,11 +63,12 @@ impl Kernel {
             });
             bound += joined.map_or_else(|_| singly(&group), |()| group.len());
             bound += singly(alone.as_slice());
-            events = &events[seen..];
+            events = rest;
         }
         bound + singly(events)
     }
 
+    /// `bind_events` combines plans from multiple `bind_plan` calls into one transaction.
     fn bind_plan(
         &self,
         event: EventId,
@@ -128,8 +128,8 @@ impl Kernel {
     }
 }
 
-/// If `joined` holds an entry and the sum of `joined.len()`, the guards of `bind` that `joined` lacks and the puts
-/// of `bind` exceeds `TRANSACTION_BOUND`, `join` returns `false` and leaves `joined` as it was.
+/// If adding `bind` to a non-empty `joined` would exceed `TRANSACTION_BOUND`, `join` returns `false` and preserves
+/// `joined`. An empty `joined` takes any `bind`, so each pass of the loop in `bind_events` shortens `events`.
 fn join(joined: &mut Transaction, bind: &Transaction) -> bool {
     let held = joined.guards();
     let new = |guard: &&Guard| !held.contains(guard);

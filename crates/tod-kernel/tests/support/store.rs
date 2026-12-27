@@ -233,7 +233,7 @@ impl Hooked {
         *locked(&self.replies_before_loss) = Some(count);
     }
 
-    pub fn refuse_commit_after(&self, count: usize, error: CommitError) {
+    pub fn refuse_attempt_after(&self, count: usize, error: CommitError) {
         *locked(&self.refusal) = Some((count, error));
     }
 

@@ -60,15 +60,14 @@ impl Worker {
     /// `take` skips each event with no `correlation_id` whose task is in `resting_set`. When it skips every row of a page and
     /// the source's `scan` stays set, `take` reads the source's next page only if `pages < READ_ON_PAGES`. `take` returns
     /// `false` when a pending page read fails or its page fails `in_contract`.
-    /// `take` passes each page's unbound row IDs to `bind_events` before processing the rows that satisfy
-    /// `!known(row) && !unbound(&row)`.
+    /// `take` passes each page's unbound event IDs to `bind_events`.
     pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) -> bool {
         let page = self.limits.page;
         let mut deferred = Vec::new();
         let known = |row: &PendingEvent| {
             goal_event_task(row).is_some_and(|task| self.resting_set.contains_key(&task))
         };
-        let unbound = |row: &&PendingEvent| row.task.is_none() && row.correlation_id.is_none();
+        let unbound = |row: &PendingEvent| row.task.is_none() && row.correlation_id.is_none();
         let (mut at, mut pages, mut all_read) = (0, 0, true);
         while let Some((source, scan)) = self.sources.get_mut(at) {
             if ahead == Ahead::Intake && pages == 0 {
@@ -105,10 +104,11 @@ impl Worker {
             pages += 1;
             let mut read_on = scan.is_some() && pages < READ_ON_PAGES;
             let before = counts(done);
-            let fresh: Vec<_> = rows.iter().filter(unbound).map(|row| row.id).collect();
+            let (fresh, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(unbound);
+            let fresh: Vec<_> = fresh.iter().map(|row| row.id).collect();
             read_on &= fresh.is_empty();
             done.bound += self.kernel.bind_events(&fresh);
-            for row in rows.into_iter().filter(|row| !known(row) && !unbound(&row)) {
+            for row in rows.into_iter().filter(|row| !known(row)) {
                 if let Some(task) = goal_event_task(&row) {
                     match retire(&self.kernel, row.id, task, self.taken_at) {
                         Ok(Retire::Retired) => done.retired += 1,
