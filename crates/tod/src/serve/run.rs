@@ -134,7 +134,7 @@ impl Stepper {
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
-        self.figures_of(&self.sources[0].id(), spool, refused)
+        self.figures_of(&Source::Held.id(), spool, refused)
     }
 
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {

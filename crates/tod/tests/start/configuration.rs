@@ -7,13 +7,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use tod::serve::agent::{self, Agent, Names, OnLaunch};
-use tod::serve::wire::{self, Wired};
+use tod::serve::wire::Wired;
 use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_model_cli::Values;
 
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
-use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
+use crate::support::{self, Case, LINE, START, StoreClock};
 
 const KEYS: [&str; 9] = [
     "TOD_AGENT",
@@ -124,16 +124,8 @@ fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_conf
 }
 
 fn wired(case: &Case, names: Names) -> Option<Wired> {
-    let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let stand_in = StandIn::serving(&support::keys());
-    let (clock, stops) = (StoreClock::at(START), support::no_stops());
-    args.agent = judged(names).map(|agent| -> (Agent, OnLaunch) {
-        let launch = Arc::new(|_| tod_runner_child::Launch::new("/bin/cat"));
-        (agent, launch)
-    });
-    let reads = support::reads(&stand_in);
-    let fns = support::fns();
-    wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
+    let launch: OnLaunch = Arc::new(|_| tod_runner_child::Launch::new("/bin/cat"));
+    configured::wired(case, names, launch)
 }
 
 #[test]
@@ -193,6 +185,11 @@ fn the_instruction_version_names_the_goal_and_the_output_limit() {
     let version = agent::version(b"a goal", 2_000);
     assert_ne!(version, agent::version(b"a goal", 2_001), "another limit");
     assert_ne!(version, agent::version(b"a rule", 2_000), "another goal");
-    let start_and_reap = 1_000;
-    assert!(agent::DEADLINE_MS + start_and_reap <= tod_kernel::CALL_BOUND_MS);
+}
+
+#[test]
+fn the_deadline_with_the_client_s_start_and_reap_stands_under_the_kernel_s_bound_on_a_call() {
+    let (deadline, start_and_reap) = (agent::DEADLINE_MS, 1_000);
+    let bound = tod_kernel::CALL_BOUND_MS;
+    assert!(deadline + start_and_reap <= bound, "{deadline} {bound}");
 }

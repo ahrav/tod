@@ -197,7 +197,12 @@ pub fn wire(
 #[cfg(all(feature = "listener-https", feature = "agent"))]
 fn steady() -> OsClock {
     let (at, begun) = (tod_host_os::system_millis(), std::time::Instant::now());
-    let read = move || at.as_millis() + begun.elapsed().as_millis() as u64;
+    counted(at.as_millis(), move || begun.elapsed())
+}
+
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+fn counted(at: u64, elapsed: impl Fn() -> std::time::Duration + Send + Sync + 'static) -> OsClock {
+    let read = move || at + elapsed().as_millis() as u64;
     OsClock::new(move || tod_core::records::Timestamp::from_millis(read()))
 }
 
@@ -288,8 +293,10 @@ fn extended(layout: &Layout, opened: &Opened, ids: Ids<'_>, stops: &Stops) -> Re
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
     if let (None, Some(cap)) = (&row, layout.triage_cap) {
+        spooled(data, opened, triage.clone(), Position::START, None)?;
         let added = (triage.clone(), &setup::sink_alone(), cap);
         setup::register(data, (records, &*opened.blobs), added, ids, stops)?;
+        stops(super::stop::Stop::Registered);
         registered_in(data, opened, &BTreeSet::new(), None)?;
     }
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
@@ -385,25 +392,37 @@ fn placed(
         let found = format!("the blob of no bytes does not read back: {found}");
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
+    spooled(data, opened, source, cursor.position, health)?;
+    Ok(compartment)
+}
+
+fn spooled(
+    data: &Path,
+    opened: &Opened,
+    source: SourceId,
+    position: Position,
+    health: Option<&mut super::health::HealthFile>,
+) -> Result<(), super::health::Refusal> {
+    use super::health::{Reason, Refusal};
+    let at = |part| data.join(part);
     let spool = at(super::layout::SPOOL);
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
         .map_err(unread())?;
-    if cursor.position > last {
-        let (stored, last) = (cursor.position.get(), last.get());
+    if position > last {
+        let (stored, last) = (position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
         let spool = at(super::layout::SPOOL);
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     let acked = opened.spool.acked(&source).map_err(unread())?.get();
-    let stored = cursor.position.get();
+    let stored = position.get();
     if !covered(stored, acked, last.get(), left) {
         let found =
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), data, health)?;
-    Ok(compartment)
+    held(opened, &source, (acked, stored), data, health)
 }
 
 fn spool_extent<E>(
@@ -473,6 +492,22 @@ fn held(
 #[cfg(test)]
 mod tests {
     use super::covered;
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn the_adapter_s_clock_reads_its_start_and_the_elapsed_milliseconds() {
+        use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering::SeqCst};
+        use tod_core::ports::clock::Clock;
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&elapsed);
+        let read = move || std::time::Duration::from_millis(read.load(SeqCst));
+        let clock = super::counted(1_000, read);
+        let reads = [0, 44_999, 45_000].map(|at| {
+            elapsed.store(at, SeqCst);
+            clock.now().as_millis()
+        });
+        assert_eq!(reads, [1_000, 45_999, 46_000]);
+    }
 
     #[test]
     fn appends_between_extent_reads_do_not_turn_an_unacknowledged_spool_into_a_drained_one() {

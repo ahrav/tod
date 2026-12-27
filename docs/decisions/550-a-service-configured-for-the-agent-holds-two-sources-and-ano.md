@@ -29,8 +29,10 @@ The id is the word that `--destination` takes, and no landed text gave the sink 
 of the rename. A configured start on a root that holds `intake` alone checks that registration, adds the `triage` pair in
 one commit with both rows expected absent, and checks again. It changes no stored row. The pair is added behind the
 reads of the keys, the bind and the runner's descriptor check, so a start that one of them refuses leaves a standing
-root as it stood. A fresh root holds both pairs from its rename on, which stands ahead of those three. A later
-configured start writes no row of the registration.
+root as it stood. Ahead of that commit it also judges the spool's positions of `triage` against a cursor at the start,
+so a spool that already acknowledged `triage` deliveries ends the start with no row added. A start that fails behind the
+commit leaves the root extended. A fresh root holds both pairs from its rename on, which stands ahead of those three. A
+later configured start writes no row of the registration.
 
 **The check.** `registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`. Any other
 set is refused in the landed words. For the `triage` scope the whole authority is compared, so a further read grant or a
@@ -87,6 +89,55 @@ bytes.
   `src/serve/agent.rs`, the third file that names the runner.
 - `544-a-model-call-starts-the-platform-s-client-as-one-child.md`: "Nothing constructs this adapter at this head." The
   service's construction site does.
+- `71-status-records-what-began-before-it-prints-what-holds.md`: "`tod status` reads the fleet's value for its list of
+  sources, calls `raise_alerts` for each source, where a failed call stops no other, reads the value again, and prints
+  that second value". Where the store holds `triage` it calls `raise_alerts` for `triage` alone, and prints the
+  stale-intake and old-work alerts of `triage` alone.
+- `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`: "Narrowed: the word names the service's one
+  source, `intake`, and reads no other." and "It refuses where the whole range is left, so a second word directly behind
+  a first replaces nothing." On every root, an unconfigured one too, the word reads the positions of `triage` behind the
+  drain of `intake`, and step 4 refuses where both sources have their whole range left. Its table gains two texts, each
+  ended by ` found=<list>`: `the positions of triage did not read: <error>`, and `deliveries of the spool's source triage
+  are not acknowledged; start the service, stop it once its health document reads unread 0 for triage, and say the word
+  again`.
+- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: "`sources`: one object for the source `intake`".
+  A configured service lists two, `triage` and then `intake`.
+- `219-health-reports-producer-failures.md`: "The service holds one flag for the intake route of its own process,
+  `append_failed`.", and `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "The endpoint's `status`
+  prints the same two values as the last two fields of the `spool` line". The service holds a kind and a time for each
+  source. The document shows each on its row, and the `spool` line prints those of `intake`.
+- `220-the-sentences-of-decision-71-that-the-command-load-ends.md`: "the step function's reader kernel holds the same
+  fixed id value that `operator::run` mints and, inside `Stepper::step`, reads the store's scope row alone." On a
+  configured service it also takes `intake` in, one page a pass. It claims nothing.
+- `418-a-seeking-pass-claims-behind-each-chunk-of-its-take-in.md`: "The service holds one source." A configured service
+  holds two, and its worker lists one.
+- `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "Where the store is paused, it calls the take-in alone
+  and answers `Paused`; where the read fails, it calls neither and answers `Unread`; otherwise it calls one pass. While
+  the worker holds a run it reads no row and makes one pass". On a configured service each of these steps first takes a
+  page of `intake` in.
+- `216-the-model-and-sandbox-adapters-of-72-move-to-the-triage-agen.md`: "The fields of `Ports` for them stay filled with
+  the in-memory stand-ins until then." On a configured service the model's field holds the adapter. The sandbox and
+  compute keep their stand-ins.
+- `216-shadow-start-checks-producer-access-and-publish-grants.md`: "Shadow/private setup creates a scope with an empty
+  publish set." The `triage` scope publishes to `private`. A start still refuses a grant beyond that one.
+- `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
+  the open of `data`; the client's home; the three reads, the key, the chain and the trust anchor in that order; the bind;
+  `healthy`." A configured start makes the descriptor check and the extension between the bind and `healthy`.
+- `219-the-loop-takes-no-idle-wait-behind-a-page-of-repeats.md`: "From this change it steps again at once behind an idle
+  step that moved the stored cursor of the source `intake` while the cursor still stands below the spool's last
+  position". A configured service reads the cursor of `triage` for this, and a full page of `intake` skips the wait too.
+- `521-the-route-sends-each-accepted-body-to-the-triage-or-the-held.md`: "Equal bytes reach one source while `decode` is
+  unchanged." This holds between starts of one mode. A `dst` bundle or empty delivery stored under `intake` ahead of the
+  first configured start, and sent again behind it, is a second event under `triage` with a task of its own.
+- `223-the-binary-takes-the-word-serve.md`: "`main` hands the words, the root and the three values to `serve::start` and
+  ends with its status." It hands the nine values too, on every build.
+- `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "`<word>` is the word of the reason that the
+  health file takes for the refusal, or `root` for the four places ahead of the first health file and for the two ends of
+  the entry that write or watch `var/tod` and standard output." A refusal of the nine names has the word `agent`.
+- `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "The gate's command keeps its words", and
+  `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md`: "runs under the local gate's command `cargo
+  nextest run -p tod --features runner-child --test start`". The target `start` requires the feature `agent`, and the
+  guide's command names it.
 
 ## The landed cases that change
 

@@ -1,13 +1,20 @@
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
+use serde_json::Value;
 use tod::serve::agent::Names;
-use tod::serve::layout::Layout;
+use tod::serve::health::Status;
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::run::{GateCounts, Stepper};
+use tod::serve::stop::Stop;
+use tod::serve::wire::service_ports;
 use tod_core::ports::record_store::RecordKind;
 use tod_core::records::{Alert, Event, EventStatus, SourceId, Timestamp, WorkerId};
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
 
-use crate::configured::{self, Door, Phase};
+use crate::configured::{self, Client, Door, Phase};
 use crate::support::{self, Case, START, StoreClock};
 
 const ALERT_PERIOD: u64 = 60_001;
@@ -30,12 +37,21 @@ const HELD: [(&str, &str, &str); 8] = [
     ("dst", "number", "7"),
 ];
 
+fn post(door: &Door, (feed, id, body): (&str, &str, &str)) -> Vec<u8> {
+    let body = format!(r#"{{"v":1,"feed":"{feed}","id":"{id}","body":{body}}}"#);
+    door.post("/v1/intake", body.as_bytes())
+}
+
 fn posted(door: &Door, rows: &[(&str, &str, &str)]) {
-    for (feed, id, body) in rows {
-        let body = format!(r#"{{"v":1,"feed":"{feed}","id":"{id}","body":{body}}}"#);
-        let answer = door.post("/v1/intake", body.as_bytes());
+    for row in rows {
+        let answer = post(door, *row);
+        let id = row.1;
         assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted", "{id}");
     }
+}
+
+fn members(health: &Value, name: &str) -> [Value; 2] {
+    [0, 1].map(|at| health["sources"][at][name].clone())
 }
 
 fn word(door: &Door, command: &str) -> Vec<String> {
@@ -103,6 +119,11 @@ fn of_ten_deliveries_the_two_of_triage_get_a_run_and_the_eight_others_stand_held
     let read = Box::new(|door: &Door| {
         let health = door.health();
         assert_eq!(figures(&health), [("triage", 2, 0), ("intake", 8, 8)]);
+        let states = members(&health, "state");
+        assert_eq!(states, [Value::from("quiet"), "busy".into()]);
+        let ages = members(&health, "oldest_pending_age_ms");
+        assert_eq!(ages, [Value::Null, 0.into()]);
+        assert_eq!(members(&health, "unread"), [Value::from(0), 0.into()]);
     });
     let case = run("start-ten", configured::names(), vec![read]);
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
@@ -137,34 +158,117 @@ fn an_unconfigured_service_gives_each_of_the_ten_deliveries_a_run() {
 }
 
 #[test]
-fn a_failed_append_shows_on_the_row_of_its_own_source() {
-    let (case, clock) = (Case::new("start-append"), StoreClock::at(START));
+fn each_row_s_unread_is_read_from_its_own_source() {
+    let (case, clock) = (Case::new("start-unread"), StoreClock::at(START));
     let layout = case.layout();
-    let kinds = |door: &Door| {
-        let health = door.health();
-        [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone())
-    };
-    let phases: Vec<Phase<'static>> = vec![
-        Box::new(move |door| {
-            let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
-            let planted = support::spool_file(&layout).execute(
-                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![b"triage", ceiling],
-            );
-            planted.expect("a source at its ceiling");
-            let answer = door.post(
-                "/v1/intake",
-                br#"{"v":1,"feed":"dst","id":"a","body":null}"#,
-            );
-            assert_eq!(answer, support::UNAVAILABLE);
-        }),
-        Box::new(move |door| {
-            assert_eq!(kinds(door), ["refused".into(), serde_json::Value::Null]);
-        }),
-    ];
-    let names = configured::names();
-    configured::served(&case, &clock, "fixed", names, phases).finish();
+    let held: Phase<'static> = Box::new(|door| posted(door, &HELD));
+    let names = configured::names;
+    configured::served(&case, &clock, "fixed", names(), vec![held]).finish();
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    let appended = spool.append(&triage, &support::arrival("a"));
+    appended.expect("a triage delivery");
+    drop(spool);
+
+    let keys = support::keys();
+    let (door, client) = (Door::new(&keys), Client::new(&keys));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let read = Arc::clone(&reads);
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            let mut read = read.lock().expect("the reads");
+            read.push(members(&door.health(), "unread"));
+        }
+    });
+    let settled: Phase<'static> = Box::new(|door| {
+        let read = members(&door.health(), "unread");
+        assert_eq!(read, [Value::from(0), 0.into()], "behind the take-in");
+    });
+    let phases: Vec<Phase<'static>> = vec![Box::new(|_| {}), settled];
+    let mut host = support::host(&clock, configured::wait(&keys, phases), stops);
+    host.on_launch = configured::child("fixed");
+    let status = configured::entry(case.root(), host, &client.program(), names());
+    assert_eq!(status, 0);
+    let reads = reads.lock().expect("the reads").clone();
+    assert_eq!(reads, [[Value::from(1), 0.into()]], "ahead of the take-in");
+    client.finish();
     case.finish();
+}
+
+#[test]
+fn the_figures_of_a_configured_stepper_are_those_of_the_row_that_the_document_names() {
+    configured::close_inherited();
+    let case = Case::new("start-figures");
+    let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
+    let wired = wired.expect("the configured root wires");
+    let append = |source: &str, id: &str| {
+        let source = SourceId::new(source).expect("a source");
+        let appended = wired.producer.append(&source, &support::arrival(id));
+        appended.expect("a delivery");
+    };
+    append("triage", "a");
+    append("intake", "b");
+    append("intake", "c");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let made = wired.agent.as_ref().expect("the site's three values");
+    let (runner, policy) = (made.runner.clone(), made.policy.clone());
+    let stepper = Stepper::under(ports, runner, Some(policy)).expect("a stepper");
+    let figures = stepper.figures(&wired.opened.spool, GateCounts::default());
+    let document = wired.health.document(&figures);
+    let document: Value = serde_json::from_slice(document.bytes()).expect("a document");
+    let row = &document["sources"][0];
+    assert_eq!(
+        (&row["source"], &row["accepted"]),
+        (&"intake".into(), &2.into())
+    );
+    drop(stepper);
+    drop(wired);
+    case.finish();
+}
+
+#[test]
+fn a_failed_append_shows_on_the_row_of_its_own_source() {
+    let refused = |own: usize| {
+        let mut kinds = [Value::Null, Value::Null];
+        kinds[own] = "refused".into();
+        kinds
+    };
+    for (own, source, failing, other) in [
+        (0, "triage", ("dst", "a", "null"), ("mail", "b", "null")),
+        (1, "intake", ("mail", "a", "null"), ("dst", "b", "null")),
+    ] {
+        let (case, clock) = (Case::new("start-append"), StoreClock::at(START));
+        let (layout, stepped) = (case.layout(), clock.clone());
+        let phases: Vec<Phase<'static>> = vec![
+            Box::new(move |door| {
+                let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
+                let planted = support::spool_file(&layout).execute(
+                    "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+                    rusqlite::params![source.as_bytes(), ceiling],
+                );
+                planted.expect("a source at its ceiling");
+                assert_eq!(post(door, failing), support::UNAVAILABLE);
+            }),
+            Box::new(move |door| {
+                let kinds = members(&door.health(), "append_failure_kind");
+                assert_eq!(kinds, refused(own), "{source}");
+                posted(door, &[other]);
+                stepped.advance(7);
+            }),
+            Box::new(move |door| {
+                let health = door.health();
+                let kinds = members(&health, "append_failure_kind");
+                assert_eq!(kinds, refused(own), "behind the other's success");
+                let mut ages = [Value::Null, Value::Null];
+                ages[own] = 7.into();
+                assert_eq!(members(&health, "append_failure_age_ms"), ages);
+            }),
+        ];
+        let names = configured::names();
+        configured::served(&case, &clock, "fixed", names, phases).finish();
+        case.finish();
+    }
 }
 
 #[test]

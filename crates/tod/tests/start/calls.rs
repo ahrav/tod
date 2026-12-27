@@ -7,7 +7,7 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::model_access::{ModelFault, ProviderRequest};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{
-    Alert, CorrelationId, EventStatus, Key, ModelVersion, TaskState, Timestamp, WorkerId,
+    Alert, CorrelationId, Cost, EventStatus, Key, ModelVersion, TaskState, Timestamp, WorkerId,
 };
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
 use tod_kernel::{EndCause, Kernel, PassKind};
@@ -56,6 +56,19 @@ fn a_session_s_calls_read_the_model_and_the_scope_s_spend_holds_their_charge() {
     case.finish();
 }
 
+#[test]
+fn a_call_beside_an_open_wait_of_its_run_reads_quiet_and_sends_nothing() {
+    assert_eq!(agent::WAIT_BUDGET, Cost::from_billionths(0));
+    let (case, clock) = (Case::new("start-quiet"), StoreClock::at(START));
+    let client = configured::served(&case, &clock, "quiet", configured::names(), posts());
+    let tasks = support::tasks(&support::open_records(&case.layout(), &clock));
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Waiting], "the call read quiet");
+    assert_eq!(client.read("calls"), "", "no provider call is made");
+    client.finish();
+    case.finish();
+}
+
 fn ends(log: &Log) -> Vec<EndCause> {
     let steps = log.steps().into_iter();
     steps
@@ -89,7 +102,9 @@ fn the_production_launch_starts_no_program_and_leaves_the_event_pending() {
         }
         Woke::Again
     });
-    let host = support::host(&clock, wait, log.stops());
+    let mut host = support::host(&clock, wait, log.stops());
+    let system = tod::serve::Host::system().expect("the production host");
+    host.on_launch = system.on_launch;
     let names = configured::names();
     let status = configured::entry(case.root(), host, &client.program(), names);
     assert_eq!(status, 0);

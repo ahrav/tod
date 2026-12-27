@@ -1,27 +1,31 @@
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Once};
 
 use tod::serve::agent::Names;
 use tod::serve::health::Status;
-use tod::serve::layout::SPOOL;
-use tod::serve::run::Woke;
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::run::{PAGE, Stepped, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
+use tod_core::ports::intake::Intake;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, Key, Position, Scope, ScopeId, SourceId,
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
+use tod_kernel::PassKind;
 use tod_store_sqlite::SqliteStore;
 
 use crate::configured::{self, CAP, Door, Phase};
-use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
+use crate::support::{self, Case, LINE, Log, START, Seen, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
 const PLACED: &str = "the registration names another compartment, grant or publish set";
 const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+const AT: &str = "@start-root at ";
 
 fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
@@ -38,19 +42,13 @@ fn started(case: &Case, names: Names, stops: Stops, phases: Vec<Phase<'static>>)
 
 fn wired(case: &Case) {
     configured::close_inherited();
-    let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let stand_in = StandIn::serving(&support::keys());
-    let agent = tod::serve::agent::judged(configured::names()).expect("the names stand");
-    args.agent = agent.map(|agent| (agent, configured::child("fixed")));
-    let wired = wire::wire(
-        &args,
-        case.root(),
-        &StoreClock::at(START).host(),
-        &support::no_stops(),
-        support::reads(&stand_in),
-        support::fns(),
-    );
+    let wired = configured::wired(case, configured::names(), configured::child("fixed"));
     drop(wired.expect("the configured root wires"));
+}
+
+fn unconfigured(case: &Case) {
+    let status = started(case, Names::default(), support::no_stops(), vec![]);
+    assert_eq!(status, 0, "an unconfigured start serves");
 }
 
 fn opened(case: &Case) -> SqliteStore {
@@ -166,17 +164,53 @@ fn child() {
     let dir = std::env::current_dir().expect("the child's working directory");
     let (references, client) = support::given();
     let wait = support::done_at_first_wait();
-    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    let point = role.strip_prefix("stopped at ").map(str::to_owned);
+    let stops = support::stops(move |stop| {
+        let reached = match stop {
+            Stop::BlobPut => "blob put",
+            Stop::Registered => "registered",
+            _ => return,
+        };
+        if point.as_deref() == Some(reached) {
+            println!("\n{AT}{reached}");
+            loop {
+                std::thread::park();
+            }
+        }
+    });
+    let mut host = support::host(&StoreClock::at(START), wait, stops);
     host.on_launch = configured::child("fixed");
     let mut names = configured::names();
     match role.as_str() {
-        "configured" => {}
+        "configured" | "stopped at blob put" | "stopped at registered" => {}
         "another cap" => names[4] = Some((CAP + 1).to_string().into()),
         "unconfigured" => names = Names::default(),
+        "scope unread behind the check" | "cursor unread behind the check" => {
+            names = Names::default();
+            let layout = Layout::new(&dir).expect("the case root resolves");
+            let read = support::guarded_read();
+            let once = Once::new();
+            host.read_wait = Box::new(move |ended, within| {
+                once.call_once(|| unread(&layout, role.starts_with("scope")));
+                read(ended, within)
+            });
+        }
         other => panic!("an unknown role {other}"),
     }
     let status = tod::serve::entry(words, &dir, host, references, &client, names);
     std::process::exit(i32::from(status));
+}
+
+fn unread(layout: &Layout, scope: bool) {
+    if scope {
+        let records = support::open_records(layout, &StoreClock::at(START));
+        let parent = configured::registered(&records, "intake").1.id;
+        return replanted_in(&records, "triage", |scope| scope.parent = Some(parent));
+    }
+    let store = layout.data().join("records").join("store.db");
+    let store = rusqlite::Connection::open(store).expect("the case's connection");
+    let sql = "UPDATE record SET body = x'00' WHERE instr(key, CAST('triage' AS BLOB)) > 0";
+    assert_eq!(store.execute(sql, []), Ok(1), "the cursor of triage");
 }
 
 fn refuses(case: &Case, role: &str, found: &str) {
@@ -206,8 +240,11 @@ fn judged(case: &Case) -> Result<(), String> {
 }
 
 fn replanted(case: &Case, source: &str, change: impl FnOnce(&mut Scope)) {
-    let records = opened(case);
-    let (_, scope) = configured::registered(&records, source);
+    replanted_in(&opened(case), source, change);
+}
+
+fn replanted_in(records: &SqliteStore, source: &str, change: impl FnOnce(&mut Scope)) {
+    let (_, scope) = configured::registered(records, source);
     let row = records.get(&Key::Scope(scope.id)).expect("a read");
     let version = Expect::Version(row.expect("the scope").version());
     let mut scope = scope;
@@ -335,6 +372,173 @@ fn a_full_page_of_the_held_source_takes_no_idle_wait() {
     assert_eq!(status, 0);
     let events = support::events(&opened(&case));
     assert_eq!(events.len(), 64, "the second page's event too");
+    case.finish();
+}
+
+fn blobs(case: &Case) -> usize {
+    let mut files = Vec::new();
+    support::files_under(&case.layout().data().join("blobs"), &mut files);
+    let compartment = |file: &&PathBuf| file.extension().is_some_and(|name| name == "db");
+    files.iter().filter(compartment).count()
+}
+
+fn delivered(case: &Case, ids: &[&str]) -> Position {
+    let spool = case.layout().data().join(SPOOL);
+    let spool = IntakeSpool::open(&spool).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    let append = |id: &&str| spool.append(&triage, &support::arrival(id));
+    let last = ids.iter().map(append).last().expect("a delivery");
+    last.expect("a triage delivery")
+}
+
+#[test]
+fn a_spool_that_acknowledged_triage_deliveries_ends_the_extension_ahead_of_its_commit() {
+    let case = Case::new("start-unacknowledged");
+    unconfigured(&case);
+    delivered(&case, &["a"]);
+    wired(&case);
+    both(&opened(&case));
+    case.finish();
+
+    let case = Case::new("start-acknowledged");
+    unconfigured(&case);
+    let acked = delivered(&case, &["a"]);
+    let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("a handle");
+    let triage = SourceId::new("triage").expect("a source");
+    spool.ack(&triage, acked).expect("the acknowledgement");
+    drop(spool);
+    let before = (support::versioned(&opened(&case)), blobs(&case));
+    let acked = acked.get();
+    let found = format!("the acknowledged position {acked} stands above the stored cursor 0");
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    let after = (support::versioned(&opened(&case)), blobs(&case));
+    assert_eq!(after, before, "a refused start extends no root");
+    unconfigured(&case);
+    case.finish();
+}
+
+fn killed(case: &Case, point: &str) {
+    let role = format!("stopped at {point}");
+    let mut command = support::rerun("root::child", &role, case.root(), &LINE);
+    let stand_in = StandIn::serving(&support::keys());
+    support::give(&mut command, &stand_in, &support::references());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = support::Child::start(command, &role);
+    child.line(support::OUT, &format!("{AT}{point}"));
+    let signal = child.kill().status.signal();
+    assert_eq!(signal, Some(9), "SIGKILL ends the child at {point}");
+}
+
+#[test]
+fn a_kill_inside_the_extension_leaves_both_rows_or_neither_and_a_root_that_starts() {
+    for (point, added) in [("blob put", false), ("registered", true)] {
+        let case = Case::new("start-killed");
+        unconfigured(&case);
+        let (before, files) = (support::versioned(&opened(&case)), blobs(&case));
+        killed(&case, point);
+        assert_eq!(blobs(&case), files + 1, "{point}: the pair's own blob");
+        let left = support::versioned(&opened(&case));
+        if added {
+            both(&opened(&case));
+            let (before, left) = (before.concat(), left.concat());
+            assert!(before.iter().all(|row| left.contains(row)), "a changed row");
+            refuses(&case, "unconfigured", OTHER_CAP);
+        } else {
+            assert_eq!(left, before, "{point}: no row");
+            unconfigured(&case);
+        }
+        wired(&case);
+        both(&opened(&case));
+        if added {
+            let rows = support::versioned(&opened(&case));
+            assert_eq!(rows, left, "a later configured start adds no row");
+        }
+        case.finish();
+    }
+}
+
+#[test]
+fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigured_start() {
+    let case = Case::new("start-scope-unread");
+    wired(&case);
+    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
+    refuses(&case, "scope unread behind the check", found);
+    case.finish();
+
+    let case = Case::new("start-cursor-unread");
+    wired(&case);
+    let role = "cursor unread behind the check";
+    let ran = support::spawn("root::child", role, case.root(), &LINE);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let line = String::from_utf8_lossy(&ran.stderr);
+    let records = case.layout().data().join(tod::stores::RECORDS);
+    let opens = format!("tod serve: stores: {}: ", records.display());
+    assert!(line.starts_with(&opens), "{line}");
+    assert!(
+        !line.contains("TOD_SPEND_CAP"),
+        "the read's own error: {line}"
+    );
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    case.finish();
+}
+
+#[test]
+fn a_delivery_sent_again_behind_the_extension_is_a_second_event_and_a_third_send_a_repeat() {
+    let post = || -> Phase<'static> {
+        Box::new(|door| {
+            let body = br#"{"v":1,"feed":"dst","id":"a","body":null}"#;
+            let answer = door.post("/v1/intake", body);
+            assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
+        })
+    };
+    let case = Case::new("start-sent-again");
+    let fixed = started(&case, Names::default(), support::no_stops(), vec![post()]);
+    assert_eq!(fixed, 0);
+    let first = support::events(&opened(&case));
+    assert_eq!(first.len(), 1, "{first:?}");
+    let phases = vec![post(), post()];
+    let status = started(&case, configured::names(), support::no_stops(), phases);
+    assert_eq!(status, 0);
+    let mut events = support::events(&opened(&case));
+    let at = events.iter().position(|event| *event == first[0]);
+    events.remove(at.expect("the event of intake as it stood"));
+    assert_eq!(events.len(), 1, "one event under triage: {events:?}");
+    assert_eq!(events[0].delivery_id.source().as_str(), "triage");
+    let tasks = support::tasks(&opened(&case));
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert_ne!(events[0].task, first[0].task, "a task of its own");
+    case.finish();
+}
+
+#[test]
+fn a_page_of_repeats_under_triage_ahead_of_a_new_delivery_is_followed_by_no_wait() {
+    let case = Case::new("start-repeats");
+    wired(&case);
+    delivered(&case, &["a"]);
+    let phases: Vec<Phase<'static>> = vec![Box::new(|_| {})];
+    let status = started(&case, configured::names(), support::no_stops(), phases);
+    assert_eq!(status, 0);
+    support::ended(&opened(&case), 1);
+    let page = vec!["a"; PAGE.get()];
+    delivered(&case, &[&page[..], &["b"]].concat());
+    let (log, clock) = (Log::default(), StoreClock::at(START));
+    let mut host = support::host(&clock, log.wait(|_| Woke::Done), log.stops());
+    host.on_launch = configured::child("fixed");
+    let stand_in = StandIn::serving(&support::keys());
+    let names = configured::names();
+    let status = configured::entry(case.root(), host, stand_in.program(), names);
+    assert_eq!(status, 0);
+    let seen = log.seen();
+    let claimed =
+        |step: &Stepped| matches!(step, Stepped::Passed(pass) if pass.did == PassKind::Claimed);
+    assert!(
+        matches!(&seen[..2], [Seen::Stepped(first), Seen::Stepped(second)]
+            if support::idle(first) && claimed(second)),
+        "{seen:?}"
+    );
     case.finish();
 }
 

@@ -6,7 +6,7 @@ use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, SubjectId};
 use tod_intake_spool::IntakeSpool;
 
-use crate::configured::{self, Client, Door, Phase};
+use crate::configured::{self, Door, Phase};
 use crate::support::{self, Case, START, StoreClock};
 
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
@@ -116,21 +116,14 @@ fn table(layout: Layout, stored: Stored) -> Phase<'static> {
 
 fn read(configured: bool) -> Vec<(&'static str, Vec<Arrival>)> {
     let case = Case::new("start-door");
-    let clock = StoreClock::at(START);
-    let (keys, stored) = (support::keys(), Stored::default());
-    let client = Client::new(&keys);
+    let (clock, stored) = (StoreClock::at(START), Stored::default());
     let phases = vec![table(case.layout(), Arc::clone(&stored))];
-    let wait = configured::wait(&keys, phases);
-    let mut host = support::host(&clock, wait, support::no_stops());
-    host.on_launch = configured::child("fixed");
     let names = if configured {
         configured::names()
     } else {
         Default::default()
     };
-    let status = configured::entry(case.root(), host, &client.program(), names);
-    assert_eq!(status, 0, "configured: {configured}");
-    client.finish();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
     case.finish();
     std::mem::take(&mut stored.lock().expect("the case's rows"))
 }

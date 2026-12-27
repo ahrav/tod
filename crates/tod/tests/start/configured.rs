@@ -6,17 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tod::serve::Host;
-use tod::serve::agent::{Names, OnLaunch};
+use tod::serve::agent::{self, Names, OnLaunch};
 use tod::serve::peer::FixedPeer;
 use tod::serve::run::Woke;
+use tod::serve::wire::{self, Wired};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
-use tod_core::records::{Key, Scope, SourceCursor, SourceId};
-use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{Step, StepEnd};
+use tod_core::records::{
+    CancelRule, CorrelationId, EventId, Key, Scope, SourceCursor, SourceId, Timestamp, Trigger,
+    WaitState,
+};
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
+use tod_core::verbs::{Step, StepEnd, WaitRequest};
 
 use crate::peer::{self, GRACE, Part};
-use crate::support::{self, Case, Keys, StandIn, StoreClock};
+use crate::support::{self, Case, Keys, START, StandIn, StoreClock};
 
 pub const MODEL: &str = "case.model-1";
 pub const CAP: u64 = 9_000_000_000;
@@ -50,12 +54,40 @@ fn part() {
         let calls = role.strip_prefix("calls ").map(|count| count.parse());
         match calls {
             Some(count) => Part::script(Calls(count.expect("a count of calls"), Vec::new())),
+            None if role == "quiet" => Part::script(Quiet(Vec::new())),
             None => Part::script(FixedPeer),
         }
     });
 }
 
-struct Calls(usize, Vec<tod_core::records::EventId>);
+fn step(events: &[EventId], end: StepEnd) -> PeerMove {
+    let step = Step::new(events.to_vec(), Vec::new(), Vec::new(), end);
+    PeerMove::Ask(RunRequest::CommitStep(step))
+}
+
+struct Quiet(Vec<EventId>);
+
+impl ScriptedPeer for Quiet {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Ask(match reply {
+            None => RunRequest::WakeContext,
+            Some(RunReply::WakeContext(context)) => {
+                self.0.clone_from(&context.pending_events);
+                let id = CorrelationId::mint(Timestamp::from_millis(START), 7).expect("an id");
+                let deadline = Timestamp::from_millis(START + 600_000);
+                let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+                RunRequest::RegisterWait(WaitRequest::new(id, trigger, deadline, rule))
+            }
+            Some(RunReply::Wait(WaitState::Open)) => {
+                RunRequest::ProviderCall(BODY.as_bytes().to_vec())
+            }
+            Some(RunReply::Refused(RunRefusal::Quiet)) => return step(&self.0, StepEnd::Park),
+            Some(_) => return PeerMove::Exit,
+        })
+    }
+}
+
+struct Calls(usize, Vec<EventId>);
 
 impl ScriptedPeer for Calls {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
@@ -68,8 +100,7 @@ impl ScriptedPeer for Calls {
         if self.0 > 0 {
             return PeerMove::Ask(RunRequest::ProviderCall(BODY.as_bytes().to_vec()));
         }
-        let step = Step::new(self.1.clone(), Vec::new(), Vec::new(), StepEnd::Finish);
-        PeerMove::Ask(RunRequest::CommitStep(step))
+        step(&self.1, StepEnd::Finish)
     }
 }
 
@@ -160,30 +191,46 @@ impl Door {
         let asked = support::exchange(Self::address(), &self.0, &support::admitted());
         support::document(&asked)
     }
+}
 
-    fn settled(&self) -> bool {
-        let health = self.health();
-        let rested = health["sources"][0]["pending"] == 0 && health["leases_held"] == 0;
-        rested || health["paused"] == true
-    }
+fn settled(health: &serde_json::Value) -> bool {
+    let rested = health["sources"][0]["pending"] == 0 && health["leases_held"] == 0;
+    rested || health["paused"] == true
 }
 
 pub type Phase<'a> = Box<dyn FnOnce(&Door) + Send + 'a>;
 
+/// A wait that finds work pending and no lease held this many times in a row fails the case.
+const UNLEASED: usize = 64;
+
 pub fn wait(keys: &Keys, phases: Vec<Phase<'static>>) -> tod::serve::run::Wait {
     let (door, mut phases) = (Door::new(keys), phases.into_iter());
-    let mut posted = false;
+    let (mut posted, mut unleased) = (false, 0);
     Box::new(move |_| {
-        if posted && !door.settled() {
+        let health = posted.then(|| door.health());
+        if let Some(health) = health.filter(|health| !settled(health)) {
+            let leased = health["leases_held"] != 0;
+            unleased = if leased { 0 } else { unleased + 1 };
+            assert!(unleased < UNLEASED, "no run takes the work: {health}");
             std::thread::yield_now();
             return Woke::Again;
         }
-        posted = true;
+        (posted, unleased) = (true, 0);
         phases.next().map_or(Woke::Done, |phase| {
             phase(&door);
             Woke::Again
         })
     })
+}
+
+pub fn wired(case: &Case, names: Names, launch: OnLaunch) -> Option<Wired> {
+    let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+    let stand_in = StandIn::serving(&support::keys());
+    let (clock, stops) = (StoreClock::at(START), support::no_stops());
+    let agent = agent::judged(names).expect("each name stands in its form");
+    args.agent = agent.map(|agent| (agent, launch));
+    let (reads, fns) = (support::reads(&stand_in), support::fns());
+    wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
 }
 
 pub fn entry(root: &Path, host: Host, client: &Path, names: Names) -> u8 {

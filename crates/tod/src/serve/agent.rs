@@ -22,6 +22,8 @@ const _: () = assert!(DEADLINE_MS + END_BOUND_MS < super::setup::STALE_AFTER_MS)
 const TRIAGE_REQUESTS: u32 = 36;
 const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 
+/// Callers supply `Names` in this order: `agent`, `env`, `wrap`, `model`, `cap`, `regions`, `units`, `input`,
+/// `output`.
 pub type Names = [Option<OsString>; 9];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
