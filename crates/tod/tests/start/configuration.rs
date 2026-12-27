@@ -224,23 +224,19 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
     wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
 }
 
-fn taken() -> (std::net::TcpListener, u16) {
-    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
-    let port = held.local_addr().expect("the port's address").port();
-    (held, port)
-}
-
 #[test]
 fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_stood() {
     configured::close_inherited();
     let case = Case::new("start-unbound");
-    drop(wired(&case, Names::default()).expect("an unconfigured start"));
+    let held = wired(&case, Names::default())
+        .expect("an unconfigured start")
+        .listener;
     let rows = || {
         let clock = StoreClock::at(START);
         support::versioned(&support::open_records(&case.layout(), &clock))
     };
     let before = rows();
-    let (held, port) = taken();
+    let port = held.address().port();
     for (port, key) in [(0, false), (port, true)] {
         let refused = listening(&case, configured::names(), port, key);
         assert!(refused.is_none(), "port {port}, key {key}");
@@ -258,10 +254,12 @@ fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_sto
 fn a_listener_s_refusal_is_named_ahead_of_another_cap() {
     configured::close_inherited();
     let case = Case::new("start-cap-behind");
-    drop(wired(&case, configured::names()).expect("a configured start"));
+    let held = wired(&case, configured::names())
+        .expect("a configured start")
+        .listener;
     let mut other = configured::names();
     other[4] = Some((CAP + 1).to_string().into());
-    let (held, port) = taken();
+    let port = held.address().port();
     for (port, key) in [(0, false), (port, true)] {
         let refused = listening(&case, other.clone(), port, key);
         assert!(refused.is_none(), "port {port}, key {key}");

@@ -35,12 +35,14 @@ commit leaves the root extended. A fresh root holds both pairs from its rename o
 later configured start writes no row of the registration.
 
 **The check.** `registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`. Any other
-set is refused in the landed words. For the `triage` scope the whole authority is compared, so a further read grant or a
-further publish id is refused. The start then compares the stored cap with the configured one, behind the bind and the
-descriptor check, so a refusal of one of those names its own reason first. A cap that differs, and a start with no
-configuration on a root that holds the `triage` scope, end `unhealthy` with `stores` and the line `TOD_SPEND_CAP is
-unset or differs from the stored triage cap, <cap>`, where `<cap>` is the stored one in billionths of a dollar, or
-`unread`.
+set is refused in the landed words. On a two-source root each scope reads only its own compartment. `intake` publishes
+nowhere and `triage` publishes only to `private`. On a one-source root `intake` must read its own compartment and
+match the expected publish set; additional read grants are accepted only while the root stays unconfigured. The first
+configured start checks the `intake` authority before it writes the `triage` registration. The start compares the stored
+cap with the configured one after the bind and the descriptor check. A different cap, or an unconfigured start on a
+root with a `triage` scope, ends `unhealthy` with `stores` and the line
+`TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`. The value is the stored cap in billionths of a
+dollar, or `unread`.
 
 **The words over a stopped root.** `wire::judged` admits both registrations and compares no cap. On a judged service
 root whose store holds `triage`, `tod status` and the operator endpoint raise and print the stale and old-work alerts of
@@ -102,8 +104,8 @@ bytes.
   a first replaces nothing." On every root, an unconfigured one too, the word reads the positions of `triage` behind the
   drain of `intake`, and step 4 refuses where both sources have their whole range left. Its table gains two texts, each
   ended by ` found=<list>`: `the positions of triage did not read: <error>`, and `deliveries of the spool's source triage
-  are not acknowledged; start the service, stop it once its health document reads unread 0 for triage, and say the word
-  again`.
+  are not acknowledged (acknowledged=<acked> last=<last>); run the configured service to acknowledge the deliveries,
+  stop it, and retry replace-spool`.
 - `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: "`sources`: one object for the source `intake`".
   A configured service lists two, `triage` and then `intake`.
 - `219-health-reports-producer-failures.md`: "The service holds one flag for the intake route of its own process,
@@ -171,7 +173,8 @@ under its `restarts` alert, and the event stays pending. A case hands a child of
   on a root is claimed by the first configured service over that root. Its scope's cap is 0, so the kernel refuses its
   provider calls. The launch's ticket judges a task's scope ahead of a session.
 - The `spool` line of `tod status` is of `intake` alone. What stands unread under `triage` is read from `unread` in the
-  health document of a running service.
+  health document of a running service. A stored cursor can cover a delivery before the spool acknowledges it, so
+  `unread: 0` does not establish that replacement can proceed.
 - The words `spool-check-<n>-of-10` count one walk. A second source's walk behind a finished first one adds no step.
 - An extension that ends between the put of its blob and its commit leaves one file of a compartment that no row names.
   No later start removes it or is refused by it.

@@ -23,6 +23,18 @@ fn start(case: &Case) -> u8 {
     support::entry(support::line(), case.root(), host)
 }
 
+#[test]
+fn a_rejected_agent_leaves_the_stop_signals_available() {
+    let case = Case::new("serve-rejected-agent");
+    let mut names = tod::serve::agent::Names::default();
+    names[0] = Some(OsString::from("relative"));
+    let status = tod::serve::start(support::line(), case.root(), Default::default(), names);
+    assert_eq!(status, 1);
+    assert!(!case.layout().tod().exists());
+    tod::serve::Host::system().expect("the stop signals remain available after rejection");
+    case.finish();
+}
+
 fn stderr(ran: &support::Ran) -> String {
     String::from_utf8_lossy(&ran.stderr).into_owned()
 }

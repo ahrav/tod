@@ -289,7 +289,9 @@ pub fn entry(
     let Ok(args) = args::parse(words) else {
         return usage();
     };
-    served(args, root, host, references, client, agent)
+    agent::judged(agent).map_or_else(said, |agent| {
+        served(args, root, host, references, client, agent)
+    })
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -299,12 +301,9 @@ fn served(
     host: Host,
     references: References,
     client: &Path,
-    agent: Names,
+    agent: Option<agent::Agent>,
 ) -> u8 {
-    match agent::judged(agent) {
-        Ok(agent) => args.agent = agent.map(|agent| (agent, host.on_launch)),
-        Err(line) => return said(line),
-    }
+    args.agent = agent.map(|agent| (agent, host.on_launch));
     let reads = Reads {
         references,
         client: std::path::absolute(client).unwrap_or_else(|_| client.to_path_buf()),
@@ -409,6 +408,7 @@ fn served(
 /// If `args::parse` fails, `start` returns 2 before it calls `forbid`. If `forbid` or `Host::system` fails, `start`
 /// returns 1 before it accesses `root`. Otherwise it returns the status of `served`. `start` undoes neither the
 /// changes of `forbid` nor the signal handlers of `Host::system` when it returns.
+/// `Host::system` registers the stop signals only after `agent::judged` accepts the agent configuration.
 ///
 /// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, and `TOD_FRONT_CERT`, in that order. `None` denotes an unset
 /// reference. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
@@ -432,6 +432,10 @@ fn start_under(
     if let Err(error) = forbid() {
         return said(rooted("the core dumps", error));
     }
+    let agent = match agent::judged(agent) {
+        Ok(agent) => agent,
+        Err(line) => return said(line),
+    };
     let host = match Host::system() {
         Ok(host) => host,
         Err(error) => return said(rooted("the stop signals", error)),
@@ -446,7 +450,6 @@ fn start_under(
 #[cfg(all(test, feature = "host-os", feature = "listener-https"))]
 mod tests {
     use std::ffi::OsString;
-    use std::path::Path;
     use std::process::Command;
 
     use super::{STARTED, args, start_under};
@@ -471,13 +474,8 @@ mod tests {
         if let Some(root) = role.next() {
             let refused = || Err(std::io::Error::other("the case's own refusal"));
             let words: Vec<OsString> = role.collect();
-            let status = start_under(
-                refused,
-                words,
-                Path::new(&root),
-                [None, None, None],
-                Default::default(),
-            );
+            let (tls, agent) = Default::default();
+            let status = start_under(refused, words, root.as_ref(), tls, agent);
             std::process::exit(i32::from(status));
         }
         let binary = std::env::current_exe().expect("the test binary");

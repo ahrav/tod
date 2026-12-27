@@ -319,6 +319,31 @@ fn a_configured_start_and_the_words_admit_the_two_registrations_alone() {
 }
 
 #[test]
+fn an_extra_intake_read_grant_is_admitted_only_on_a_single_source_root() {
+    let case = Case::new("start-extra-read");
+    unconfigured(&case);
+    let other = ScopeId::mint(Timestamp::from_millis(START), 99).expect("an id");
+    let add_read = |scope: &mut Scope, id| {
+        scope.authority = scope.authority.clone().with_read(CompartmentId::of(id));
+    };
+    replanted(&case, "intake", |scope| add_read(scope, other));
+    assert_eq!(judged(&case), Ok(()));
+    unconfigured(&case);
+    let before = support::versioned(&opened(&case));
+    refuses(&case, "configured", PLACED);
+    assert_eq!(support::versioned(&opened(&case)), before, "no extension");
+    case.finish();
+
+    let case = Case::new("start-cross-read");
+    wired(&case);
+    let triage = configured::registered(&opened(&case), "triage").1.id;
+    replanted(&case, "intake", |scope| add_read(scope, triage));
+    assert_eq!(judged(&case), Err(PLACED.to_owned()));
+    refuses(&case, "configured", PLACED);
+    case.finish();
+}
+
+#[test]
 fn a_configured_start_adds_nothing_to_a_root_of_another_registration() {
     let case = Case::new("start-not-extended");
     let fixed = started(&case, Names::default(), support::no_stops(), vec![]);
@@ -560,14 +585,23 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     let spool = case.layout().data().join(SPOOL);
     let triage = SourceId::new("triage").expect("a source");
     let handle = IntakeSpool::open(&spool).expect("the case's handle");
-    let at = handle.append(&triage, &support::arrival("a"));
-    at.expect("a triage delivery");
+    let acked = handle
+        .acked(&triage)
+        .expect("the acknowledged position")
+        .get();
+    let last = handle
+        .append(&triage, &support::arrival("a"))
+        .expect("a triage delivery")
+        .get();
     drop(handle);
     let inode = support::inode(&spool);
     let (code, _, err) = replace_spool(&case);
-    let undrained =
-        "tod replace-spool: deliveries of the spool's source triage are not acknowledged; ";
-    assert!(code == Some(1) && err.starts_with(undrained), "{err}");
+    let undrained = format!(
+        "tod replace-spool: deliveries of the spool's source triage are not acknowledged \
+        (acknowledged={acked} last={last}); run the configured service to acknowledge the deliveries, \
+        stop it, and retry replace-spool found=-\n"
+    );
+    assert_eq!((code, err), (Some(1), undrained));
     assert_eq!(support::inode(&spool), inode, "the spool keeps its place");
     let drained = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(drained, 0, "a start takes the delivery in");

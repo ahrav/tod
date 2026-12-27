@@ -293,6 +293,7 @@ fn extended(layout: &Layout, opened: &Opened, ids: Ids<'_>, stops: &Stops) -> Re
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
     if let (None, Some(cap)) = (&row, layout.triage_cap) {
+        placed(data, opened, Source::Held.id(), &Publish::new(), true, None)?;
         spooled(data, opened, triage.clone(), Position::START, None)?;
         let added = (triage.clone(), &setup::sink_alone(), cap);
         setup::register(data, (records, &*opened.blobs), added, ids, stops)?;
@@ -344,14 +345,15 @@ fn registered_in(
         .records_with(&IndexEntry::Source, None, SOURCES);
     let pair = [Source::Held, Source::Triage].map(|source| Key::SourceCursor(source.id()));
     let listed = sources.iter().flatten().map(|row| row.record().key());
-    if listed.eq(pair) {
+    let paired = listed.eq(pair);
+    if paired {
         let (triage, sink) = (Source::Triage.id(), super::setup::sink_alone());
-        placed(data, opened, triage, &sink, health.as_deref_mut())?;
+        placed(data, opened, triage, &sink, paired, health.as_deref_mut())?;
     } else if !sources.is_ok_and(|sources| sources.len() == 1) {
         let found = "the store holds another count of source cursors than one";
         return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
     }
-    placed(data, opened, super::setup::source(), publish, health)
+    placed(data, opened, Source::Held.id(), publish, paired, health)
 }
 
 fn placed(
@@ -359,6 +361,7 @@ fn placed(
     opened: &Opened,
     source: SourceId,
     publish: &Publish,
+    paired: bool,
     health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
@@ -377,7 +380,7 @@ fn placed(
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
         && scope.authority.publish_set().eq(publish.iter())
-        && (source == setup::source() || scope.authority == own);
+        && (!paired || scope.authority == own);
     if !placed {
         let found = "the registration names another compartment, grant or publish set";
         return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
@@ -493,7 +496,7 @@ fn held(
 mod tests {
     use super::covered;
 
-    #[cfg(feature = "agent")]
+    #[cfg(all(feature = "listener-https", feature = "agent"))]
     #[test]
     fn the_adapter_s_clock_reads_its_start_and_the_elapsed_milliseconds() {
         use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering::SeqCst};
