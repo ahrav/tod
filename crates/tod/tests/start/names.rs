@@ -243,6 +243,65 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     }
 }
 
+#[test]
+fn a_course_hears_one_failed_turn_for_a_session_refused_at_its_names_and_none_for_a_failed_start() {
+    use tod::peer::{Course, Event, Move, run_course};
+
+    struct Heard(Log, Vec<(Event, Vec<Entry>)>);
+
+    impl Course for Heard {
+        fn next(&mut self, event: Event) -> Move {
+            let first = matches!(event, Event::Context(_));
+            let log = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.1.push((event, log.clone()));
+            if first { Move::Session } else { Move::Exit }
+        }
+    }
+
+    let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
+    let own: Vec<&str> = OWN.split_inclusive('\n').collect();
+    let equal = [lines[0], lines[1], lines[2], own[3]].concat();
+    let equal = Some([names(&equal), session()].concat());
+    let other = || Some([names(LINK), session()].concat());
+    let RunReply::WakeContext(woken) = context() else {
+        panic!("the reply that holds a context");
+    };
+    let woken = (
+        Event::Context(woken),
+        vec![Entry::Sent(RunRequest::WakeContext)],
+    );
+    let line = format!("tod peer: task {} ended with no result: unit", task());
+    let (waited, unwritten) = ([Entry::Ended], [Entry::WriteFailed, Entry::Ended]);
+    for (reads, own, frames, rest) in [
+        (true, None, other(), &waited[..]),
+        (true, Some(OWN), Some(session()), &waited),
+        (true, Some(OWN), Some(Vec::new()), &waited),
+        (true, Some(OWN), equal, &waited),
+        (false, Some(OWN), other(), &unwritten),
+        (true, Some(OWN), None, &[]),
+    ] {
+        let log = Log::default();
+        let behind = opened(rest);
+        let failed = (Event::Ended(TurnEnd::Failed, Vec::new()), behind.clone());
+        let heard = [Some(woken.clone()), frames.is_some().then_some(failed)];
+        let heard: Vec<_> = heard.into_iter().flatten().collect();
+        let unit = ScriptedUnit {
+            log: log.clone(),
+            own,
+            frames,
+            reads,
+        };
+        let mut course = Heard(log.clone(), Vec::new());
+        let host = Host(log.clone(), [context()].into());
+        let ended = run_course(host, Some(unit), &mut course);
+        assert_eq!(course.1, heard, "{own:?} {reads} {rest:?}");
+        assert_eq!(ended, unfinished(Cause::Unit), "{own:?} {reads} {rest:?}");
+        assert_eq!(ended.line(), Some(line.clone()));
+        let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*log, behind, "{own:?} {reads} {rest:?}");
+    }
+}
+
 struct LiveLink {
     words: Vec<OsString>,
     own: Vec<u8>,
