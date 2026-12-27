@@ -1,16 +1,16 @@
-# tod-front joins the workspace; fourteen crates
+# tod-front joins the workspace; fifteen crates
 Area: Workspace
 
-This entry replaces the crate count of `218-tod-reference-reader-joins-the-workspace-thirteen-crates.md` on the count
+This entry replaces the crate count of `543-tod-model-cli-joins-the-workspace-fourteen-crates.md` on the count
 alone. Its sentence, quoted whole:
 
-> This entry replaces the crate count of `217-tod-listener-https-joins-the-workspace-twelve-crates.md`, "the
-> workspace holds twelve crates", on the count alone: the workspace holds thirteen crates, `tod`, `tod-blob-fs`,
+> This entry replaces the crate count of `218-tod-reference-reader-joins-the-workspace-thirteen-crates.md`, "the
+> workspace holds thirteen crates", on the count alone: the workspace holds fourteen crates, `tod`, `tod-blob-fs`,
 > `tod-core`, `tod-destination-file`, `tod-host-os`, `tod-intake-spool`, `tod-kernel`, `tod-listener-https`,
-> `tod-reference-reader`, `tod-runner-child`, `tod-sim`, `tod-store-sqlite` and `xtask`, as the layer check counts
-> them.
+> `tod-model-cli`, `tod-reference-reader`, `tod-runner-child`, `tod-sim`, `tod-store-sqlite` and `xtask`, as the layer
+> check counts them.
 
-The workspace holds fourteen crates, those thirteen and `tod-front`, as the layer check counts them. Every other line
+The workspace holds fifteen crates, those fourteen and `tod-front`, as the layer check counts them. Every other line
 of the replaced entry stands. The workspace's member pattern `crates/*` takes the crate in.
 
 `crates/tod-front` joins the table of "Four crates, each with its layer" with layer `bin`, `publish = false`, and the
