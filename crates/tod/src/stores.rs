@@ -2292,6 +2292,59 @@ mod tests {
     }
 
     #[test]
+    fn a_short_index_behind_the_advices_is_refused_behind_the_read_back_and_only_where_judged() {
+        let case = scratch("short-index");
+        let main = case.path().join("a.db");
+        let [log, index] = ["-wal", "-shm"].map(|end| super::beside(&main, end));
+        fs::write(&main, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        fs::write(&index, [7; 200]).expect("an index");
+        SHORT.set(main.clone());
+        let backs = ["leased main", "leased log"];
+        let held = Error::Held(main.clone());
+        let told = Error::Told(main.clone(), "index");
+        for (lost, ends, ended) in [
+            ("main", &["leased main"][..], Err(held.clone())),
+            ("log", &backs, Err(held)),
+            ("", &backs, Err(told)),
+            ("first read", &backs, Ok(())),
+        ] {
+            LOST.set(lost);
+            let answer = super::drop_logs(
+                std::slice::from_ref(&main),
+                |path| File::open(path).map(Some),
+                |file| {
+                    stepped("advise", file);
+                    Ok(true)
+                },
+                |file| {
+                    let advised =
+                        STEPS.with_borrow(|steps| steps.contains(&"advise log".to_owned()));
+                    stepped("leased", file);
+                    Ok(!advised || part(file) != LOST.get())
+                },
+                |main, _, _| {
+                    let first = STEPS.with_borrow(Vec::is_empty);
+                    stepped("read", main);
+                    match (first, LOST.get()) {
+                        (true, "first read") => None,
+                        (true, _) => Some(Silent),
+                        (false, _) => Some(HeldRead::ShortIndex),
+                    }
+                },
+                |file| panic!("a lock of {file:?}"),
+            );
+            assert_eq!(answer, ended, "{lost}");
+            let turn = ["advise main", "advise log", "read main"];
+            let steps = [&["read main"][..], &backs, &turn, ends];
+            assert_eq!(STEPS.take(), steps.concat(), "{lost}");
+            assert_eq!(fs::read(&index).expect("the index"), [7; 200], "{lost}");
+        }
+        case.remove(&[log, index, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
     fn a_look_at_the_index_that_fails_ends_the_step_for_any_user() {
         let case = scratch("uncut-look");
         let long = case.path().join("b".repeat(252));

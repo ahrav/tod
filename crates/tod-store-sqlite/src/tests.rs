@@ -13789,6 +13789,81 @@ mod directory_sync {
             }
 
             #[test]
+            fn an_index_that_counts_more_frames_copied_than_admitted_is_not_judged() {
+                let (_, passed) = lives(3, Second::Passes);
+                for (admitted, answer) in [(3_u32, Some(crate::HeldRead::Silent)), (2, None)] {
+                    let mut index = passed.index.clone();
+                    for at in [16, 64] {
+                        index[at..at + 4].copy_from_slice(&admitted.to_ne_bytes());
+                    }
+                    let dir = image(&passed.main, &passed.log, &index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    assert_eq!(read, answer, "{admitted} frames admitted beside 3 copied");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a_tail_is_told_over_an_index_that_counts_more_frames_copied_than_admitted() {
+                let write = |connection: &Connection, n: u16| match n {
+                    2 => write_wide(connection, n),
+                    _ => commit_frame(connection),
+                };
+                let (first, second) =
+                    lives_of(&wide_store(8_192), 4, Second::PassesAndCommits, write);
+                let mut files = Files {
+                    main: first.main,
+                    ..second
+                };
+                files.pass(0);
+                for copied in [1, 2] {
+                    files.count(copied);
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), Some("tail"), "{copied} copied");
+                    let read = read_held(&held[0], &held[1], &main);
+                    let tail = Some(crate::HeldRead::Mismatch("tail"));
+                    assert_eq!(read, tail, "{copied} copied");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn rows_tell_over_an_index_that_admits_a_frame_more_than_its_log_holds() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-more-admitted", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let older = life(&dir, &clock, |store| commit(store, [row]));
+                fold(&dir, &clock);
+                life(&dir, &clock, |store| commit(store, [row]));
+                let newer = fold(&dir, &clock);
+                remove(&dir);
+                let mut files = Files {
+                    main: newer,
+                    ..older
+                };
+                files.pass(0);
+                files.count(1);
+                let all = u32::try_from(frames(&files)).expect("a count of frames");
+                for admitted in [all, all + 1] {
+                    for at in [16, 64] {
+                        files.index[at..at + 4].copy_from_slice(&admitted.to_ne_bytes());
+                    }
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), ROWS, "{admitted} admitted of {all}");
+                    let read = read_held(&held[0], &held[1], &main);
+                    let rows = Some(crate::HeldRead::Mismatch("rows"));
+                    assert_eq!(read, rows, "{admitted} admitted of {all}");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
             fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
                 let clock = rising();
                 let (dir, _, tree) = seed("rows-unread-page", &clock);
