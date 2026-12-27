@@ -108,12 +108,17 @@ impl Stepper {
     /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
     /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
+    /// `old_work` is `Some(true)` when `age` exceeds the cursor's `pending_after_ms`, `Some(false)` when `age` is at
+    /// or under it or no event is pending, and `None` when `at`, `root` or `health` is `None`.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let chain = paused.zip(self.source_paused());
+        let root = super::setup::intake_root(&*self.store)
+            .map(|(cursor, scope)| (scope.paused_at.is_some(), cursor.pending_after_ms));
+        let (source_paused, pending_after_ms) = root.unzip();
+        let chain = paused.zip(source_paused);
         let chain = chain.map(|(store, source)| store || source);
         let health = self.reader.intake_health(&source()).ok();
         let (accepted, last) = accepted(spool).unzip();
@@ -129,6 +134,10 @@ impl Stepper {
         let age = at
             .zip(oldest)
             .map(|(at, oldest)| at.saturating_sub(oldest.as_millis()));
+        let old_work = match (at, &health, pending_after_ms) {
+            (Some(_), Some(_), Some(bound)) => Some(age.is_some_and(|age| age > bound)),
+            _ => None,
+        };
         let pending = health.map(|health| u64::try_from(health.pending).unwrap_or(u64::MAX));
         Figures {
             at_ms: at,
@@ -141,15 +150,12 @@ impl Stepper {
             append_failure_kind: None,
             append_failure_age_ms: None,
             unread,
+            pending_after_ms,
+            old_work,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
             passes: self.passes,
         }
-    }
-
-    fn source_paused(&self) -> Option<bool> {
-        let (_, scope) = super::setup::intake_root(&*self.store)?;
-        Some(scope.paused_at.is_some())
     }
 }
 
