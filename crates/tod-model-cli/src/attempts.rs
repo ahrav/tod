@@ -1,7 +1,10 @@
-use std::process::Child;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io, thread};
+
+use crate::Ending;
 
 /// `Attempts::admit` returns `None` while `in_flight` plus the length of `kept` is `LIVE_ATTEMPTS` or more, so one
 /// `Attempts` value owns at most `LIVE_ATTEMPTS` children.
@@ -16,6 +19,8 @@ pub(crate) const POLL: Duration = Duration::from_millis(1);
 const REAPS: u32 = 1_000;
 
 const CLOCKED_FROM: u32 = 250;
+
+const ECHILD: i32 = 10;
 
 #[derive(Default)]
 pub struct Attempts(Mutex<State>);
@@ -44,7 +49,7 @@ impl Attempts {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn admit(&self) -> Option<Flight<'_>> {
+    fn admit(&self) -> Option<Flight<'_>> {
         let mut state = self.state();
         state.kept.retain_mut(Owned::serve);
         if state.in_flight + state.kept.len() >= LIVE_ATTEMPTS {
@@ -57,6 +62,20 @@ impl Attempts {
             reap_ended: false,
         })
     }
+
+    pub(crate) fn start(&self, command: &mut Command) -> Result<Flight<'_>, Ending> {
+        let mut flight = self.admit().ok_or(Ending::Held)?;
+        let child = command.spawn().map_err(|_| Ending::NotStarted)?;
+        let killed = false;
+        flight.child = Some(Owned { child, killed });
+        Ok(flight)
+    }
+}
+
+/// Returns `false` for a traced child's stop or continue. std caches that status, returns it from each later `try_wait`
+/// and treats each later `Child::kill` as a no-op.
+pub(crate) fn ended(status: ExitStatus) -> bool {
+    status.code().is_some() || status.signal().is_some()
 }
 
 struct Owned {
@@ -65,18 +84,23 @@ struct Owned {
 }
 
 impl Owned {
-    /// Calls `kill` on a running child while `killed` is `false`. Returns `true` where `try_wait` finds the child
-    /// running. A failed `try_wait` counts as a child that is gone.
     fn serve(&mut self) -> bool {
-        let runs = matches!(self.child.try_wait(), Ok(None));
+        let read = self.child.try_wait();
+        self.stands(read)
+    }
+
+    fn stands(&mut self, read: io::Result<Option<ExitStatus>>) -> bool {
+        let runs = matches!(read, Ok(None));
         if runs && !self.killed {
             self.killed = kill(&mut self.child).is_ok();
         }
-        runs
+        match read {
+            Ok(status) => !status.is_some_and(ended),
+            Err(error) => error.raw_os_error() != Some(ECHILD),
+        }
     }
 
-    /// Returns `false` where `child` still runs at the reap's end: `kill` failed, `late` returned `true` at poll
-    /// `CLOCKED_FROM` or later, or poll `REAPS` found it running.
+    /// When `child.reap(late)` returns `false`, `Flight` retains the child and transfers it to `state.kept` on drop.
     fn reap(&mut self, late: impl Fn() -> bool) -> bool {
         for poll in 0..REAPS {
             if !self.serve() {
@@ -106,9 +130,8 @@ pub(crate) struct Flight<'a> {
 }
 
 impl Flight<'_> {
-    pub(crate) fn own(&mut self, child: Child) -> &mut Child {
-        let killed = false;
-        &mut self.child.insert(Owned { child, killed }).child
+    pub(crate) fn child(&mut self) -> Option<&mut Child> {
+        self.child.as_mut().map(|owned| &mut owned.child)
     }
 
     pub(crate) fn reap(&mut self, late: impl Fn() -> bool) {
@@ -120,6 +143,7 @@ impl Flight<'_> {
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         if !self.reap_ended {
+            // `drop` can run during unwinding, when a second panic would abort the process.
             self.reap(|| false);
         }
         let mut state = self.attempts.state();

@@ -2,16 +2,17 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command};
+use std::process::{self, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tod_core::ports::clock::Clock;
 use tod_core::records::{ModelVersion, Timestamp};
 
-use super::{Attempts, CLOCKED_FROM, LIVE_ATTEMPTS, REAPS};
+use super::{Attempts, CLOCKED_FROM, ECHILD, LIVE_ATTEMPTS, Owned, REAPS};
 use crate::{ChildClient, Client, Ending};
 
 #[derive(Clone, Copy)]
@@ -75,7 +76,7 @@ impl Clock for Stepped {
         }
         let step = match self.behind_a_mark.get(readings.since_the_mark.len()) {
             Some(step) if marks > 0 => step.expect("the case's clock breaks"),
-            _ => u64::from(marks > 0),
+            _ => 1,
         };
         readings.last += step;
         let now = readings.last;
@@ -100,6 +101,8 @@ impl World {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir(&home).expect("a new directory");
         let never_ends = "exec 3< hold\necho $$ >> pids\nread -r line <&3";
+        // Writing the script in a separate shell keeps its write handle private to that shell while other test
+        // threads spawn children.
         let write =
             r#"/usr/bin/mkfifo hold && printf '#!/bin/sh\n%s\n' "$1" > client && chmod 700 client"#;
         let written = Command::new("/bin/sh")
@@ -160,10 +163,7 @@ impl World {
     }
 
     fn end_children(&self) -> Vec<String> {
-        self.end(&self.marks())
-    }
-
-    fn end(&self, pids: &[String]) -> Vec<String> {
+        let pids = self.marks();
         let words = "\n".repeat(pids.len());
         (&self.hold)
             .write_all(words.as_bytes())
@@ -171,14 +171,15 @@ impl World {
         pids.iter().map(|pid| exit_code(pid)).collect()
     }
 
-    fn child(&self) -> Child {
+    fn child(&self) -> Owned {
         let mut command = Command::new(&self.client.path);
         let child = command.current_dir(&self.client.home).spawn();
         let mut child = child.expect("a child of the case's own");
         while self.marks().is_empty() && matches!(child.try_wait(), Ok(None)) {
             thread::yield_now();
         }
-        child
+        let killed = false;
+        Owned { child, killed }
     }
 }
 
@@ -195,7 +196,7 @@ fn stands(pid: &str) -> bool {
 }
 
 fn exit_code(pid: &str) -> String {
-    loop {
+    for _ in 0..10_000_000 {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
         let stat = stat.expect("a child that nobody has collected");
         let (_, fields) = stat.rsplit_once(") ").expect("the state behind the name");
@@ -205,6 +206,7 @@ fn exit_code(pid: &str) -> String {
         }
         thread::yield_now();
     }
+    panic!("the child {pid} still runs");
 }
 
 #[test]
@@ -280,6 +282,30 @@ fn a_kept_child_and_the_attempts_in_flight_fill_one_values_bound_together() {
 }
 
 #[test]
+fn a_traced_childs_stop_is_no_exit_and_its_child_keeps_its_place() {
+    const STOPPED: i32 = 0x137f;
+    const CONTINUED: i32 = 0xffff;
+    let world = World::new("stop", Kills::Refused, &[]);
+    let mut child = world.child();
+    let status = |raw| Ok(Some(ExitStatus::from_raw(raw)));
+    let error = |code| Err(io::Error::from_raw_os_error(code));
+    for ended in [status(0), status(9), error(ECHILD)] {
+        assert!(!child.stands(ended));
+    }
+    for stands in [status(STOPPED), status(CONTINUED), error(1)] {
+        assert!(child.stands(stands));
+    }
+    assert_eq!(ASKED.get(), 0, "no kill is tried behind such a reading");
+    let kept = [(child.child.id().to_string(), false)];
+    let attempts = &world.client.attempts;
+    attempts.state().kept.push(child);
+    let places = (0..8).map_while(|_| attempts.admit());
+    assert_eq!(places.collect::<Vec<_>>().len(), 7);
+    assert_eq!(world.kept(), kept);
+    assert_eq!(world.end_children(), ["0"]);
+}
+
+#[test]
 fn a_failed_start_leaves_the_count() {
     let mut world = World::new("failed", Kills::Sent, &[]);
     let absent = world.client.home.join("true");
@@ -308,12 +334,13 @@ fn an_attempt_whose_clock_panics_leaves_the_count_and_keeps_a_child_it_cannot_ki
 fn the_1_000th_poll_collects_a_child_that_ended_behind_the_999th() {
     let world = World::new("last-poll", Kills::Unsent, &[]);
     let mut flight = world.client.attempts.admit().expect("a free place");
-    let pid = flight.own(world.child()).id().to_string();
+    let child = flight.child.insert(world.child());
+    let pid = child.child.id().to_string();
     let read = Cell::new(0);
     flight.reap(|| {
         read.set(read.get() + 1);
         if read.get() == 750 {
-            assert_eq!(world.end(std::slice::from_ref(&pid)), ["0"]);
+            assert_eq!(world.end_children(), ["0"]);
         }
         false
     });

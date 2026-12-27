@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use tod_core::ports::clock::Clock;
 use tod_core::records::ModelVersion;
 
-use crate::attempts::{Attempts, Flight, POLL, REAP_MS};
+use crate::attempts::{Attempts, Flight, POLL, REAP_MS, ended};
 use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
 
 const ARGUMENTS: [&str; 15] = [
@@ -71,13 +71,13 @@ pub struct ChildClient {
 }
 
 impl ChildClient {
-    fn start(&self, region: &str, model: &ModelVersion) -> Result<(Flight<'_>, Child), Ending> {
+    fn start(&self, region: &str, model: &ModelVersion) -> Result<Flight<'_>, Ending> {
         let absolute = self.path.is_absolute() && self.home.is_absolute();
         if !absolute || !fits_region(region) || !fits_model(model.as_str()) {
             return Err(Ending::NotStarted);
         }
-        let flight = self.attempts.admit().ok_or(Ending::Held)?;
-        let child = Command::new(&self.path)
+        let mut command = Command::new(&self.path);
+        command
             .args(ARGUMENTS)
             .args(["--region", region, "--model-id", model.as_str()])
             .arg("/dev/stdout")
@@ -87,12 +87,12 @@ impl ChildClient {
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        Ok((flight, child.map_err(|_| Ending::NotStarted)?))
+            .stderr(Stdio::piped());
+        self.attempts.start(&mut command)
     }
 
     fn wait(&self, child: &mut Child, last: &mut u64, body: &[u8]) -> Option<Exchange> {
+        // If the writer thread fails to spawn, `wait` drops all three pipe handles before returning `None`.
         let (mut input, body) = (child.stdin.take()?, body.to_vec());
         let (output, error) = (child.stdout.take()?, child.stderr.take()?);
         let write = move || input.write_all(&body);
@@ -102,6 +102,7 @@ impl ChildClient {
         let deadline = last.saturating_add(self.deadline_ms);
         loop {
             if let Some(status) = child.try_wait().ok()?
+                && ended(status)
                 && written.is_finished()
                 && output.is_finished()
                 && error.is_finished()
@@ -147,11 +148,12 @@ impl Client for ChildClient {
             error: None,
         };
         let mut last = self.clock.now().as_millis();
-        let (mut flight, child) = match self.start(region, model) {
-            Ok(started) => started,
+        let mut flight = match self.start(region, model) {
+            Ok(flight) => flight,
             Err(ending) => return bare(ending),
         };
-        let ended = self.wait(flight.own(child), &mut last, body);
+        let child = flight.child();
+        let ended = child.and_then(|child| self.wait(child, &mut last, body));
         flight.reap(|| self.clock.now().as_millis().saturating_sub(last) >= REAP_MS);
         ended.unwrap_or_else(|| bare(Ending::Killed))
     }

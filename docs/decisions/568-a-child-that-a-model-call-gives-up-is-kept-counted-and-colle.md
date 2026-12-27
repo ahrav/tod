@@ -70,6 +70,13 @@ handle ahead of its first thread. Each later attempt that passes the checks of f
 that has exited is collected and its entry goes. One that runs and whose kill never succeeded is sent the kill. No
 thread serves the entries: a kept child is rare, and a thread would be one more thing to own.
 
+**What counts as an exit.** A place falls free only behind an exit code, a signal that ended the child, or the error
+`ECHILD`, which says that the system holds no such child. The wait of an attempt reads a status the same way. A child
+that asked to be traced reports its stops to the host process as well, and std keeps the first status it reads. Such a
+child stands, so it is kept and counted. No kill is recorded for it, since std's kill then does nothing, and its
+attempt's reap ends at its first reading, as behind a refused kill. A state read that fails with another error also
+keeps the child's place.
+
 **The end of a reap.** Behind a kill that succeeded, the child's exit is polled every millisecond. The reap ends at the
 first of three:
 
@@ -92,18 +99,32 @@ too.
 A killed child needed up to 63 polls on a loaded host, so 250 is about four times the longest count read. A reap on the
 clock alone would change those three cases. A figure read behind all 1,000 polls would only lengthen a reap.
 
-**On a way out by a panic** the clock is read no more. The child is killed, the 1,000 polls run, and a child that
-outlives them is kept.
+Two more landed cases count the clock's readings up to a deadline of 50, and their child ends by itself ahead of it:
+
+- `a_pipe_held_past_the_childs_exit_keeps_the_attempt_until_it_ends_or_the_deadline`
+- `a_body_still_unread_behind_the_childs_exit_gives_no_answer_at_the_deadline`
+
+A reap follows a kill there only where the child has not exited by the 50th reading. A process that holds a pipe behind
+the child's exit causes no reading in the reap.
+
+**On a way out by a panic** the clock is read no more. The clock can be what panicked, in the wait or in the reap, and a
+second panic while the first unwinds would abort the host process. The child is killed, the 1,000 polls run, and a child
+that outlives them is kept.
 
 **Limits.**
 
 - A reap whose first 250 polls take longer than `REAP_MS` is bounded by those polls.
 - A step forward of the clock by `REAP_MS` or more ends a reap at its next reading of the clock, at the 250th poll at
   the earliest. A child that still runs is then kept.
-- The three cases named above turn red where a killed child still runs at its 250th poll.
+- The three cases named above turn red where a killed child still runs at its 250th poll. The two behind them turn red on
+  the same condition, and only where their child had not exited by the deadline.
 - A kept child that never exits holds its place for the value's life. Eight of them refuse every call until the host
   process ends. Each refused call still takes its units in a region's window, so a caller that tries again can fill the
   window and then reads the budget's refusal instead.
+- A child whose stop std has kept as its status holds its place for the value's life too, also once it has exited: no
+  later attempt collects it or kills it. The platform's client is not known to ask for a trace.
+- No case starts a traced child, since the call that asks for a trace needs `unsafe` or a dependency. A case gives the
+  judgement of a reading each kind of status and error, and none observes that the wait of an attempt uses it.
 - A panic of the clock inside the reap leaves the child to the 1,000 polls of a way out by a panic. The polls made ahead
   of that panic are not counted among them, so the child's state is then read up to 2,000 times behind its kill.
 - No case observes a panic of the clock inside the reap.
