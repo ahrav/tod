@@ -28,10 +28,19 @@ The id is the word that `--destination` takes, and no landed text gave the sink 
 **The root.** A first configured start registers both pairs in the staged store, ahead of the stop point `Registered` and
 of the rename, so a fresh root holds both pairs from its rename on. A later configured start writes no row of the
 registration. A configured start on a root that holds `intake` alone ends at status 1, `unhealthy` with `stores` and the
-line `the root holds intake alone, and a configured service needs a fresh root`. It changes no stored row, no position of
-the spool and no byte of the spool's file or of a compartment's file. The engine's index and its empty log beside the
-spool's file come from the open of the spool, which stands ahead of the refusal. The refusal also stands behind the reads
-of the keys, the bind and the runner's descriptor check, so a fault of one of them is named first.
+line `the root holds intake alone, and a configured service needs a fresh root`. The refusal changes no stored row of a
+scope, a cursor, an event or a task, no position of the spool, no byte of the spool's file and no payload. The engine's
+index and its empty log beside the spool's file come from the open of the spool, which stands ahead of the refusal. The
+refusal also stands behind the reads of the keys, the bind and the runner's descriptor check, so a fault of one of them
+is named first.
+
+**The two connections ahead of a refusal.** On every start `wire::open` stores each of the two admitted connections
+whose row is absent, with its manifest in the compartment of `intake`. That write stands ahead of each refusal behind
+the open, the listener's and the descriptor check's among them. So on a root of `intake` alone that holds no
+`Connection` row, the refused start has first stored those two rows. Such a root is one that a build ahead of the landed
+change "every start stores the two admitted connections" served last, or a root as its rename left it. An unconfigured
+start stores the same two rows, and the root serves as before. Where both rows stand, the start writes neither, and the
+refusal leaves every stored row and every byte of a compartment's file as they stood.
 
 **The check.** `registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`. Any other
 set is refused in the landed words. On a two-source root each scope reads only its own compartment. `intake` publishes
@@ -166,7 +175,7 @@ companion is `docs/properties/triage-agent-deployment.md` at commit `6619c4b3490
 
 - Issue #533, DD12: "A first start registers both pairs; a start on a standing root adds the triage pair and changes no
   row." A first start still registers both. A configured start on a standing root of `intake` alone is refused, and it
-  changes no row.
+  changes no row of a scope, a cursor, an event or a task.
 - Issue #533, the sentence on compatibility (L19): "A configured start extends a root one way: an earlier build and a
   start with no agent configuration then refuse it (L19)." No start extends a root. Those two refuse a root that a first
   configured start made.
@@ -193,11 +202,12 @@ companion is `docs/properties/triage-agent-deployment.md` at commit `6619c4b3490
 - The companion, section 4.5, the middle clause of case 9.3: "a configured start on a root that an unconfigured start
   built adds the triage scope and its cursor and leaves every stored row of the root byte-equal, and a post held ahead of
   that start's settled write reads 503 while the store already holds the triage cursor". That start is refused and leaves
-  every stored row equal. The post that reads 503 is asked of a first configured start.
+  every stored row of a scope, a cursor, an event or a task equal. The post that reads 503 is asked of a first configured
+  start.
 - The companion, section 4.5, SW-5: "A configured start on a standing root adds the triage scope and its cursor and
   changes no stored row", with the wrong builds "the `intake` scope rewritten; the pair written at every start". That
-  start adds neither and changes no stored row. The first wrong build is now asked of the refusal, the second of a later
-  configured start on a root that is configured.
+  start adds neither and changes no stored row of a scope, a cursor, an event or a task. The first wrong build is now
+  asked of the refusal, the second of a later configured start on a root that is configured.
 - Issue #550, Scope item 9: "the two modes with the one-way extension of a root, which quotes #209's sentence that the
   reader of referenced values is the one member that reaches outward". This file holds the two modes, a root that keeps
   its mode, and that quote.
@@ -236,6 +246,9 @@ under its `restarts` alert, and the event stays pending. A case hands a child of
   older than that cursor's bound, and keeps it, since the event stays pending. No old-work alert is raised for `intake`
   there. A reader judges a configured service's old work on the row `triage`.
 - A `dst` body that types as neither a bundle nor an empty delivery is held and gets no line.
+- On a root of `intake` alone that holds no `Connection` row, a refused configured start has first stored the two
+  admitted connections with their manifests, as every start does. A judge of the root ahead of that write is a row of the
+  ticket on a root's way from one mode to the other.
 - A fresh root knows no delivery of the root kept aside. A `dst` delivery that the standing root handled, and that its
   sender sends again to the fresh root, is an event there with a task of its own.
 - The `spool` line of `tod status` is of `intake` alone. What stands unread under `triage` is read from `unread` in the
