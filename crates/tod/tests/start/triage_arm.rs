@@ -334,3 +334,37 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         assert_eq!(read, (TaskState::Done, EventStatus::Handled));
     });
 }
+
+#[test]
+fn the_line_of_an_ending_with_no_step_names_the_task_of_the_inputs_file_under_another_context() {
+    guarded("the built peer", || {
+        let sessions = Sessions::new("arm-other-task", &[]);
+        let (context, inputs, _) = bundled();
+        fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
+        let at = Timestamp::from_millis(5);
+        let other = tod_core::records::TaskId::mint(at, 99).expect("a time inside the id range");
+        let apart = Serves::Finding(finding("other", 7, "i").expect("a finding"));
+        let (scope, home) = (context.task.scope, context.task.compartment);
+        let row = Task::new(other, apart, scope, home, at);
+        let woken = WakeContext::new(row, vec![], vec![], vec![], context.pending_events);
+        let mut peer = arm(&sessions);
+        assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+        reply(&mut peer, &RunReply::WakeContext(woken));
+        assert_eq!(asked(&mut peer), None, "no request for another finding");
+        assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        sessions.finish();
+    });
+}
+
+#[test]
+fn an_inputs_file_of_164_368_bytes_reads_and_one_of_one_byte_more_does_not() {
+    let case = Case::new("start-arm-figure");
+    let inputs = case.root().join("inputs");
+    fs::write(&inputs, padded(164_368)).expect("the inputs file");
+    let read = Snapshot::read(&inputs).map_err(|error| error.kind());
+    assert_eq!(read, Ok(Snapshot::from(None)), "the decision file's figure");
+    fs::write(&inputs, padded(164_369)).expect("the inputs file");
+    let read = Snapshot::read(&inputs).map_err(|error| error.kind());
+    assert_eq!(read, Err(std::io::ErrorKind::FileTooLarge), "one byte more");
+    case.finish();
+}
