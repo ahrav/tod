@@ -266,6 +266,9 @@ impl Kernel {
             Ok(()) => Ok(Written::New),
             Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
             Err(CommitError::Fenced(_)) => Ok(Written::Fenced),
+            Err(CommitError::Conflict(key)) if guards.puts().iter().any(|put| put.key() == key) => {
+                Ok(Written::Guarded(key))
+            }
             Err(CommitError::Conflict(key))
                 if guards
                     .guards()

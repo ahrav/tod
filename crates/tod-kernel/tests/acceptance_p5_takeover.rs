@@ -339,6 +339,31 @@ fn turn(did: PassKind, request: RequestKind) -> tod_kernel::Turn {
     }
 }
 
+#[track_caller]
+fn loses_its_settle(hand: &mut Hand) {
+    use tod_core::ports::record_store::Expect;
+    let (store, before) = (hand.store.clone(), hand.commits());
+    let peer = store.records().worker();
+    let (ahead, reader) = (Arc::new(Mutex::new(Vec::new())), store.records().worker());
+    let kept = ahead.clone();
+    store.before_commit(move || {
+        *locked(&kept) = reader.scan(RecordKind::Spend).unwrap();
+    });
+    store.before_commit(|| {});
+    store.before_commit(|| {});
+    store.records().kill_after(before + 3);
+    turn(hand.did(), RequestKind::ProviderCall);
+    assert_eq!(hand.commits(), before + 3, "the call's end commit applied");
+    let ahead = std::mem::take(&mut *locked(&ahead));
+    let [row] = &ahead[..] else {
+        panic!("one spend row stands ahead of the end commit: {ahead:?}")
+    };
+    let settled = Expect::Version(row.version() + 1);
+    let put = Transaction::new().put(row.clone().into_record(), settled);
+    let rule = "the end commit moved the spend row once, and it stands again as it stood";
+    assert_eq!(peer.commit(put), Ok(()), "{rule}");
+}
+
 /// `puts` keeps the bytes of each put that reached the wrapper.
 struct PutLog {
     inner: Arc<dyn BlobStore>,
@@ -2008,6 +2033,9 @@ mod dead_holds_plants {
 
     #[track_caller]
     fn dies_in_its_call(hand: &mut Hand, kill: u64) {
+        if kill == 4 {
+            return loses_its_settle(hand);
+        }
         let before = hand.commits();
         hand.store.records().kill_after(before + kill - 1);
         turn(hand.did(), RequestKind::ProviderCall);
@@ -2032,7 +2060,7 @@ mod dead_holds_plants {
         let mut first = caller(world, policy, bodies);
         first.start();
         let store = first.store.clone();
-        before_commit_number(&first, 3, move || {
+        before_commit_number(&first, 2, move || {
             store.fail_get_of(row, PortErrorKind::Unavailable);
         });
         assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
@@ -2163,6 +2191,9 @@ mod dead_holds {
 
     #[track_caller]
     fn dies_in_its_call(hand: &mut Hand, kill: u64) {
+        if kill == 4 {
+            return loses_its_settle(hand);
+        }
         let store = hand.store.clone();
         let before = store.records().commits();
         store.records().kill_after(before + kill - 1);
@@ -2364,7 +2395,7 @@ mod dead_holds {
         let row = Key::Spend(world.rig.scope);
         let mut first = started(&world, &policy, &bodies);
         let store = first.store.clone();
-        before_commit_number(&first, 3, move || {
+        before_commit_number(&first, 2, move || {
             store.fail_get_of(row, PortErrorKind::Unavailable);
         });
         answers(&mut first, 1);
@@ -2479,7 +2510,7 @@ mod dead_holds {
             tod_seed(),
             "a_late_provider_settlement_preserves_a_reused_correlation",
         );
-        for commit in [4, 2] {
+        for commit in [3, 2] {
             let policy = provider_policy(&mut draws);
             let bodies = [drawn_bytes(&mut draws, 1, 400)];
             let world = World::new();
@@ -2491,7 +2522,8 @@ mod dead_holds {
             let live = peer.claim(world.task("peer")).unwrap();
             let mut successor = caller(&world, &policy, &[]);
             let store = world.rig.worker_store();
-            let at = Timestamp::from_millis(world.expiry(task) + 1);
+            let at = Timestamp::from_millis(START + 5 + 60_000);
+            assert!(world.expiry(task) < at.as_millis(), "the lease ended");
             let scope = world.rig.scope;
             let expected = Arc::new(Mutex::new(None));
             let snapshot = expected.clone();
@@ -2561,7 +2593,7 @@ mod dead_holds {
         use tod_core::records::Hold;
         let name = "a_returning_call_settles_its_own_hold_where_a_second_hold_shares_its_id";
         let mut draws = Stream::new(tod_seed(), name);
-        for commit in [3, 4] {
+        for commit in [2, 3] {
             let policy = provider_policy(&mut draws);
             let bodies = [drawn_bytes(&mut draws, 1, 400)];
             let small = draws.between(1, 900);
@@ -2587,6 +2619,54 @@ mod dead_holds {
             assert_eq!(first.store.ran().before_commit, commit);
             let stands = vec![(small, START, None)];
             assert_eq!(spent(&world), (price(&bodies[0]), stands), "{commit}");
+        }
+    }
+
+    #[test]
+    fn a_returning_call_behind_a_second_hold_of_its_id_settles_nothing() {
+        use tod_core::ports::record_store::Expect;
+        use tod_core::records::Hold;
+        use tod_core::verbs::ModelOutcome;
+        let name = "a_returning_call_behind_a_second_hold_of_its_id_settles_nothing";
+        let mut draws = Stream::new(tod_seed(), name);
+        for commit in [2, 3] {
+            let policy = provider_policy(&mut draws);
+            let body = drawn_bytes(&mut draws, 1, 400);
+            let small = draws.between(1, 900);
+            let world = World::new();
+            world.set_cap(quote(&body) + small);
+            let store = Hooked::over(world.rig.worker_store());
+            let kernel = kernel_on(&world.rig, store.clone());
+            let lease = kernel.claim(world.task("shared id")).unwrap();
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            kernel.begin_run(&lease, run, &[]).unwrap();
+            let (peer, key) = (world.rig.worker_store(), Key::Spend(world.rig.scope));
+            store.before_commit(move || {
+                let held = peer.get(&key).unwrap().expect("a spend row");
+                let expect = Expect::Version(held.version());
+                let Record::Spend(mut row) = held.into_record() else {
+                    unreachable!()
+                };
+                let (id, at) = (row.holds[0].correlation, row.holds[0].reserved_at);
+                let ahead = Hold::new(id, Cost::from_billionths(small), at);
+                row.holds.insert(0, ahead);
+                let put = Transaction::new().put(Record::Spend(row), expect);
+                assert_eq!(peer.commit(put), Ok(()));
+            });
+            for _ in 1..commit {
+                store.before_commit(|| {});
+            }
+            let limit = Cost::from_billionths(u64::MAX);
+            let answer = kernel.provider_call(&lease, run, &policy, &body, limit);
+            let Ok(ModelOutcome::Answered { charge, .. }) = answer else {
+                panic!("commit {commit}: {answer:?}")
+            };
+            assert_eq!(charge.billionths(), quote(&body), "commit {commit}");
+            let own = (quote(&body), START, Some((run, 0)));
+            let both = vec![(small, START, None), own];
+            assert_eq!(spent(&world), (0, both), "commit {commit}");
+            let output = entries(&world, lease.task, TraceLabel::Output).remove(0);
+            assert_eq!(output.cost.billionths(), price(&body), "commit {commit}");
         }
     }
 
@@ -9687,11 +9767,11 @@ mod acceptance {
             let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
             assert_eq!(hand.answered(seq), unknown);
             let moved = Err(CommitError::Conflict(Key::Task(task)));
-            let attempts = [Ok(()), Ok(()), Ok(()), Ok(()), moved.clone(), moved];
+            let attempts = [Ok(()), Ok(()), Ok(()), moved.clone(), moved];
             assert_eq!(
                 hand.store.commit_attempts()[tried..],
                 attempts,
-                "the hold, the request, the output, the settle, the release check and the lease read"
+                "the hold, the request, the output with the settle, the release check and the lease read"
             );
             assert_eq!(world.rig.task(task).0, leased, "the lease's token is back");
             let sent = world.rig.ports.model_access().forwards().len();
@@ -9793,6 +9873,9 @@ mod acceptance {
         /// The store refuses commit number `kill` of the call, 1 for the hold, and every later commit of `hand`.
         #[track_caller]
         fn dies_in_its_call(hand: &mut Hand, kill: u64) {
+            if kill == 4 {
+                return loses_its_settle(hand);
+            }
             let store = hand.store.clone();
             let before = store.records().commits();
             store.records().kill_after(before + kill - 1);
@@ -10106,7 +10189,7 @@ mod acceptance {
                 let row = Key::Spend(world.rig.scope);
                 let mut first = started(&world, &policy, &bodies);
                 let (store, key) = (first.store.clone(), row.clone());
-                before_commit_number(&first, 3, move || {
+                before_commit_number(&first, 2, move || {
                     store.fail_get_of(key, PortErrorKind::Unavailable);
                 });
                 answers(&mut first, 1);

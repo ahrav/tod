@@ -547,6 +547,48 @@ impl Turn<'_> {
         }
     }
 
+    /// When `end` returns `Ok((Written::New, flag))`, `flag` is `true` exactly when `commit(row)` returned
+    /// `Ok(Written::New)`.
+    fn end(
+        &self,
+        label: TraceLabel,
+        context: &TraceContext,
+        payload: &[u8],
+        absent: &[TraceId],
+    ) -> Result<(Written, bool), KernelError> {
+        let (kernel, id) = (self.kernel, self.id(label));
+        let stored = self.put(payload)?;
+        let hold = Settlement::Reserved(&self.hold);
+        let plan = || kernel.settled_row(self.scope, &hold, context.cost);
+        let commit = |row: Transaction| {
+            let guarded = absent
+                .iter()
+                .fold(row, |tx, &id| tx.check(Key::TraceEntry(id), Expect::Absent));
+            let wrote = kernel.commit_entry(id, context, label.kind(), stored, &guarded);
+            wrote.map_err(kind_only)
+        };
+        let stands = || {
+            let entry = kernel.run_entry(id, self.task, self.run, label);
+            matches!(entry, Ok(Some(entry)) if entry.cost == context.cost
+                && entry.payload_ref == PayloadRef::Stored(stored))
+        };
+        for _ in 1..=ATTEMPTS {
+            let Ok(Some(row)) = plan() else { break };
+            match commit(row) {
+                Ok(Written::Guarded(Key::Spend(_))) => {}
+                Err(KernelError::Trace(TraceError::Port(error)))
+                    if error.kind() == PortErrorKind::OutcomeUnknown
+                        && stands()
+                        && plan() == Ok(None) =>
+                {
+                    return Ok((Written::New, false));
+                }
+                wrote => return wrote.map(|wrote| (wrote, true)),
+            }
+        }
+        commit(Transaction::new()).map(|wrote| (wrote, false))
+    }
+
     fn settle(
         &self,
         sent: Reply,
@@ -570,9 +612,7 @@ impl Turn<'_> {
             }
         };
         let asked = context.cost;
-        let write = |label: TraceLabel, absent: &[TraceId]| {
-            kernel.write_entry_at(self.id(label), &context, label.kind(), payload, absent)
-        };
+        let write = |label, absent: &[TraceId]| self.end(label, &context, payload, absent);
         // The output write requires the fault id, the late-output id and the next input's id to be absent.
         // The fault write requires the output id and the late-output id to be absent.
         // A conflict on the next input's id triggers the late-output write.
@@ -580,7 +620,7 @@ impl Turn<'_> {
         let wrote = if label == TraceLabel::Output {
             let absent: Vec<TraceId> = next.into_iter().chain([fault, late]).collect();
             match write(label, &absent) {
-                Ok(Written::Guarded(Key::TraceEntry(met))) if Some(met) == next => {
+                Ok((Written::Guarded(Key::TraceEntry(met)), _)) if Some(met) == next => {
                     write(TraceLabel::LateOutput, &[output, fault])
                 }
                 result => result,
@@ -589,14 +629,16 @@ impl Turn<'_> {
             write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_applied(self.scope, Settlement::Reserved(&self.hold), asked);
-        let charge = if matches!(settled, Ok(true)) {
-            asked
-        } else {
-            self.hold.amount
+        let settled = match &wrote {
+            Ok((Written::New, settled)) => *settled,
+            _ => {
+                let hold = Settlement::Reserved(&self.hold);
+                matches!(kernel.settle_applied(self.scope, hold, asked), Ok(true))
+            }
         };
+        let charge = if settled { asked } else { self.hold.amount };
         *charged = charge;
-        match wrote.map_err(kind_only)? {
+        match wrote?.0 {
             Written::New => {}
             Written::Taken | Written::Guarded(_) | Written::Fenced => {
                 let refused = PortError::new(PortErrorKind::Refused, "");
