@@ -66,13 +66,10 @@ impl Kernel {
         manifest: &Manifest,
     ) -> Result<Vec<u8>, TraceError> {
         let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
-        let mut actual: u128 = 0;
-        for (index, part) in manifest.parts().iter().enumerate() {
-            let bound = left(manifest, actual);
-            let (_, len) = self.read_part(context.compartment, index, part, bound)?;
-            actual += u128::from(len);
-        }
-        manifest.check_len(actual)?;
+        check_parts(manifest, |index, part, bound| {
+            let read = self.read_part(context.compartment, index, part, bound);
+            read.map(|(_, len)| len)
+        })?;
         Ok(bytes)
     }
 
@@ -169,7 +166,7 @@ impl Kernel {
         }
     }
 
-    fn read_within(
+    pub(crate) fn read_within(
         &self,
         compartment: CompartmentId,
         hash: &ContentHash,
@@ -320,6 +317,18 @@ impl Kernel {
             .clone_from(&context.instruction_version);
         Ok(transaction.put(Record::TraceEntry(entry), Expect::Absent))
     }
+}
+
+/// `check_parts` returns `Ok` when the lengths `read` reports for all parts sum to `total_len`.
+pub(crate) fn check_parts(
+    manifest: &Manifest,
+    mut read: impl FnMut(usize, &EvidenceRef, u64) -> Result<u64, TraceError>,
+) -> Result<(), TraceError> {
+    let mut actual: u128 = 0;
+    for (index, part) in manifest.parts().iter().enumerate() {
+        actual += u128::from(read(index, part, left(manifest, actual))?);
+    }
+    manifest.check_len(actual)
 }
 
 fn left(manifest: &Manifest, sum: u128) -> u64 {
