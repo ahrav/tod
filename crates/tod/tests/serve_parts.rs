@@ -5562,6 +5562,65 @@ mod the_set_ups_syncs {
         fs::rename(&aside, &compartment).expect("the main file moves back");
         case.finish(&[], &[]);
     }
+
+    thread_local! {
+        static VOLUME: RefCell<(PathBuf, Vec<u8>)> = const { RefCell::new((PathBuf::new(), Vec::new())) };
+    }
+
+    #[test]
+    fn the_step_cuts_an_index_under_the_host_s_lock_and_a_build_without_the_host_cuts_none() {
+        let case = Case::new("step-lock");
+        let main = case.dir().join("a.db");
+        let beside = |end: &str| PathBuf::from(format!("{}{end}", main.display()));
+        let [log, index] = ["-wal", "-shm"].map(beside);
+        let connection = rusqlite::Connection::open(&main).expect("a connection");
+        let no_pass = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        let set = connection.set_db_config(no_pass, true);
+        assert_eq!(set, Ok(true), "a close that runs no pass");
+        let word = |text: &str| connection.query_row(text, [], |row| row.get::<_, String>(0));
+        let pass = |text: &str| connection.query_row(text, [], |row| row.get::<_, i64>(0));
+        assert_eq!(word("PRAGMA journal_mode = WAL").as_deref(), Ok("wal"));
+        let made = connection.execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1);");
+        made.expect("a table of one row");
+        assert_eq!(
+            pass("PRAGMA wal_checkpoint(TRUNCATE)"),
+            Ok(0),
+            "a log of no byte"
+        );
+        let lost = fs::read(&main).expect("the main file ahead of the pass");
+        let changed = connection.execute("UPDATE t SET v = 2", []);
+        assert_eq!(changed, Ok(1), "a commit in the log");
+        assert_eq!(pass("PRAGMA wal_checkpoint(PASSIVE)"), Ok(0), "a pass");
+        drop(connection);
+        let whole = fs::read(&index).expect("the index behind the close");
+        assert!(whole.len() > 3 && length(&log) > 0, "an index and a log");
+        let held = [&main, &log].map(|path| fs::File::open(path).expect("a held file"));
+        let cached = tod_store_sqlite::read_held(&held[0], &held[1], &main);
+        assert_eq!(cached, Some(None), "the cached pair is judged and silent");
+        drop(held);
+        VOLUME.set((main.clone(), lost));
+        let fns = HostFns {
+            sole: |path| fs::File::open(path).map(Some),
+            advise: |_| {
+                VOLUME.with_borrow(|(main, lost)| fs::write(main, lost))?;
+                Ok(true)
+            },
+            leased: |_| Ok(true),
+            ..fns()
+        };
+        let answer = fns.drop_logs(std::slice::from_ref(&main));
+        let stands = fs::read(&index).expect("the index behind the step");
+        #[cfg(all(feature = "host-os", target_os = "linux"))]
+        let expected = (Ok(()), &whole[..3]);
+        #[cfg(not(all(feature = "host-os", target_os = "linux")))]
+        let expected = {
+            let unlocked = std::io::ErrorKind::Unsupported;
+            let uncut = tod::stores::Error::Uncut(main.clone(), unlocked);
+            (Err(uncut), &whole[..])
+        };
+        assert_eq!((answer, &stands[..]), expected);
+        case.finish(&[main, log, index], &[]);
+    }
 }
 
 mod the_refusal_s_text {

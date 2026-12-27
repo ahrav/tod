@@ -2009,6 +2009,55 @@ mod tests {
     }
 
     #[test]
+    fn the_cut_takes_no_lock_on_another_file_at_the_index_s_name_or_on_an_index_that_it_leaves() {
+        let case = scratch("cut-locks");
+        let [index, moved, other] = ["a-shm", "moved", "other"].map(|name| case.path().join(name));
+        fs::write(&index, [7; 200]).expect("an index");
+        fs::write(&other, [8; 200]).expect("another file");
+        let named = fs::symlink_metadata(&index).expect("the look at the index");
+        let cut = || {
+            let cut = super::cut_named(&index, &named, |file| panic!("a lock of {file:?}"));
+            cut.map_err(|error| error.kind())
+        };
+        fs::rename(&index, &moved).expect("the index leaves its name");
+        fs::rename(&other, &index).expect("the other file at the index's name");
+        assert_eq!(cut(), Err(ErrorKind::NotFound), "another file");
+        fs::rename(&index, &other).expect("the other file leaves");
+        fs::hard_link(&moved, &index).expect("a second name");
+        assert_eq!(cut(), Ok(()), "a second link behind the look");
+        fs::remove_file(&moved).expect("the second name is removed");
+        fs::write(&index, [7; 2]).expect("a shorter index");
+        assert_eq!(cut(), Ok(()), "a shorter index behind the look");
+        assert_eq!(fs::read(&index).expect("the index"), [7; 2]);
+        assert_eq!(fs::read(&other).expect("the other"), [8; 200]);
+        case.remove(&[index, other], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cut_locks_the_one_descriptor_that_the_process_holds_on_the_index() {
+        let case = scratch("cut-descriptor");
+        let index = case.path().join("a-shm");
+        fs::write(&index, [7; 200]).expect("an index");
+        let named = fs::symlink_metadata(&index).expect("the look at the index");
+        let cut = super::cut_named(&index, &named, |file| {
+            use std::os::fd::AsRawFd;
+            let locked = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let table = fs::read_dir("/proc/self/fd")?;
+            let held = table.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+            let held = held.filter(|path| *path == locked).count();
+            assert_eq!(held, 1, "descriptors of this process on {locked:?}");
+            assert!(locked.ends_with("a-shm"), "{locked:?}");
+            Ok(())
+        });
+        assert_eq!(cut.map_err(|error| error.kind()), Ok(()));
+        assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
+        case.remove(&[index], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
     fn a_digest_tells_a_change_of_either_end_of_a_log_of_two_pieces() {
         let case = scratch("digest");
         let log = case.path().join("a.db-wal");
