@@ -40,9 +40,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo nextest run -p tod --features agent --test start`, the cases behind the feature `agent`, which no default
   build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer`, the wired cases of a
   session and the cases of a service configured for the agent
-- `cargo nextest run -p tod --features agent --test serve --test serve_parts --test serve_kill --test endpoints --test
-  serve_failed_write --test shadow --test deploy_contract`, the service's other test targets in the build that holds the
-  feature `agent`, where a service with no agent configuration behaves as in the default build
+- `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
+  --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
+  the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
+  agent configuration behaves as in the default build
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`

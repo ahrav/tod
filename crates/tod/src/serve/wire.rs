@@ -40,7 +40,7 @@ use super::{
     Reads, References, Stops,
     agent::Made,
     args::Args,
-    health::{HealthFile, Reason, Refusal, Status, refused},
+    health::{HealthFile, Reason, Refusal, Status, refused, refused_at},
     host::HostFns,
     layout::{Layout, SPOOL},
     setup,
@@ -160,15 +160,15 @@ pub fn wire(
                 .map_err(refused(Reason::Listener, client))?;
             let listener = bound(args, &reader, &reads.references)?;
             #[cfg(not(feature = "agent"))]
-            let made = None;
+            let made: Option<Result<Made, Refusal>> = None;
             #[cfg(feature = "agent")]
             let made = args.agent.as_ref().map(|(agent, on_launch)| {
-                agent.made(on_launch, program, layout.client(), Arc::new(steady()))
+                agent
+                    .made(on_launch, program, layout.client(), Arc::new(steady()))
+                    .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
-            #[cfg(feature = "agent")]
-            let table = "the process's descriptors";
-            #[cfg(feature = "agent")]
-            let made = made.transpose().map_err(refused(Reason::Stores, table))?;
+            let made = made.transpose()?;
+            extended(&layout, &opened, (&*clock, &*entropy), stops)?;
             Ok((opened, entropy, listener, producer, made))
         },
     );
@@ -274,25 +274,32 @@ fn open(
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
-    let triage = Source::Triage.id();
-    if let Some(cap) = layout.triage_cap
-        && setup::root_of(&*opened.records, &triage).is_none()
-    {
-        let stores = (&*opened.records, &*opened.blobs);
-        let added = (triage.clone(), &setup::sink_alone(), cap);
-        setup::register(layout.data(), stores, added, ids, stops)?;
-        registered_in(layout.data(), &opened, &BTreeSet::new(), None)?;
-    }
-    let stored = setup::root_of(&*opened.records, &triage);
-    let stored = stored.map(|(_, scope)| scope.budget.cap());
-    if stored != layout.triage_cap {
-        let records = layout.data().join(stores::RECORDS);
-        let found = "TOD_SPEND_CAP and the cap of the stored triage scope differ";
-        return Err(Refusal::new(Reason::Stores, records.display(), found));
-    }
     store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, layout.data().display()))?;
     Ok((opened, entropy, producer))
+}
+
+#[cfg(feature = "listener-https")]
+type Ids<'a> = (&'a dyn Clock, &'a dyn Entropy);
+
+#[cfg(feature = "listener-https")]
+fn extended(layout: &Layout, opened: &Opened, ids: Ids<'_>, stops: &Stops) -> Result<(), Refusal> {
+    let (data, records, triage) = (layout.data(), &*opened.records, Source::Triage.id());
+    let row = records.get(&Key::SourceCursor(triage.clone()));
+    let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
+    if let (None, Some(cap)) = (&row, layout.triage_cap) {
+        let added = (triage.clone(), &setup::sink_alone(), cap);
+        setup::register(data, (records, &*opened.blobs), added, ids, stops)?;
+        registered_in(data, opened, &BTreeSet::new(), None)?;
+    }
+    let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
+    if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
+        return Ok(());
+    }
+    let cap = stored.map_or(0, tod_core::records::Cost::billionths);
+    let found = format!("TOD_SPEND_CAP and the cap of the stored triage scope, {cap}, differ");
+    let records = data.join(stores::RECORDS);
+    Err(Refusal::new(Reason::Stores, records.display(), found))
 }
 
 const SOURCES: PageLimit = PageLimit::new(3).expect("3 lies inside the page bound");

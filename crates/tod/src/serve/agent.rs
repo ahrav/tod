@@ -26,10 +26,7 @@ pub type Names = [Option<OsString>; 9];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
-pub enum Launch {}
-#[cfg(not(feature = "agent"))]
-#[derive(Debug, PartialEq, Eq)]
-pub enum Values {}
+pub use std::convert::{Infallible as Launch, Infallible as Values};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Agent {
@@ -44,7 +41,6 @@ pub struct Made {
     pub model_access: Arc<dyn ModelAccess>,
 }
 
-#[must_use]
 pub fn version(goal: &[u8], max_output: u32) -> InstructionVersion {
     let hash = ContentHash::of(goal).as_bytes().map(|b| format!("{b:02x}"));
     InstructionVersion::new(&format!("{}.{max_output}", hash.concat()))
@@ -72,26 +68,38 @@ mod configured {
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
 
-    const GOAL: &[u8] = b"";
-
     pub fn judged(names: &Names) -> Result<Agent, String> {
-        needed("TOD_AGENT", &names[0], program)?;
-        if names[1].is_some() {
-            needed("TOD_AGENT_ENV", &names[1], pairs)?;
+        let [
+            agent,
+            env,
+            wrap,
+            model,
+            cap,
+            regions,
+            units,
+            price_in,
+            price_out,
+        ] = names;
+        needed("TOD_AGENT", agent, program)?;
+        if env.is_some() {
+            needed("TOD_AGENT_ENV", env, pairs)?;
         }
-        needed("TOD_UNIT_WRAP", &names[2], program)?;
-        let model = needed("TOD_MODEL", &names[3], |text| {
+        needed("TOD_UNIT_WRAP", wrap, program)?;
+        let model = needed("TOD_MODEL", model, |text| {
             ModelVersion::new(text).ok().filter(|_| fits_model(text))
         })?;
-        let cap = needed("TOD_SPEND_CAP", &names[4], count)?;
-        let regions = needed("TOD_MODEL_REGIONS", &names[5], |text| {
+        let cap = needed("TOD_SPEND_CAP", cap, count)?;
+        let regions = needed("TOD_MODEL_REGIONS", regions, |text| {
             let regions = text.split(' ').map(str::to_owned).collect();
             text.split(' ').all(fits_region).then_some(regions)
         })?;
+        let units = needed("TOD_REGION_UNITS", units, |text| {
+            count(text).filter(|units| units.get() > FRAMING + u64::from(MAX_OUTPUT))
+        })?;
         let values = Values {
-            budget: needed("TOD_REGION_UNITS", &names[6], count)?.get(),
-            price_in: needed("TOD_PRICE_IN", &names[7], count)?,
-            price_out: needed("TOD_PRICE_OUT", &names[8], count)?,
+            budget: units.get(),
+            price_in: needed("TOD_PRICE_IN", price_in, count)?,
+            price_out: needed("TOD_PRICE_OUT", price_out, count)?,
             framing: FRAMING,
             regions,
             window_ms: NonZeroU64::new(WINDOW_MS).expect("the window is above 0"),
@@ -100,11 +108,9 @@ mod configured {
         Ok(Agent { model, cap, values })
     }
 
-    fn needed<T>(
-        name: &str,
-        value: &Option<OsString>,
-        form: impl FnOnce(&str) -> Option<T>,
-    ) -> Result<T, String> {
+    type Form<T> = fn(&str) -> Option<T>;
+
+    fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, String> {
         let absent = || format!("agent: {name}: absent");
         let value = value.as_ref().ok_or_else(absent)?;
         let formed = value.to_str().and_then(form);
@@ -112,8 +118,7 @@ mod configured {
     }
 
     fn program(text: &str) -> Option<()> {
-        let whole = text.split(' ').all(|word| !word.is_empty());
-        (whole && text.starts_with('/')).then_some(())
+        (text.starts_with('/') && text.split(' ').all(|word| !word.is_empty())).then_some(())
     }
 
     fn pairs(text: &str) -> Option<()> {
@@ -135,16 +140,15 @@ mod configured {
             clock: Arc<dyn Clock>,
         ) -> Result<Made, Refusal> {
             let starts_no_program = Launch::new("").env("", "");
-            let runner = child_runner(on_launch(starts_no_program))?;
             let client = Box::new(ChildClient {
                 path: client,
                 home: home.to_path_buf(),
                 deadline_ms: DEADLINE_MS,
                 clock: clock.clone(),
             });
-            let version = version(GOAL, MAX_OUTPUT);
+            let version = version(b"", MAX_OUTPUT);
             Ok(Made {
-                runner: Arc::new(runner),
+                runner: Arc::new(child_runner(on_launch(starts_no_program))?),
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
                 model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
             })

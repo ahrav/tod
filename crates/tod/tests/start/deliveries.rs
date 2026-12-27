@@ -137,6 +137,37 @@ fn an_unconfigured_service_gives_each_of_the_ten_deliveries_a_run() {
 }
 
 #[test]
+fn a_failed_append_shows_on_the_row_of_its_own_source() {
+    let (case, clock) = (Case::new("start-append"), StoreClock::at(START));
+    let layout = case.layout();
+    let kinds = |door: &Door| {
+        let health = door.health();
+        [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone())
+    };
+    let phases: Vec<Phase<'static>> = vec![
+        Box::new(move |door| {
+            let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
+            let planted = support::spool_file(&layout).execute(
+                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+                rusqlite::params![b"triage", ceiling],
+            );
+            planted.expect("a source at its ceiling");
+            let answer = door.post(
+                "/v1/intake",
+                br#"{"v":1,"feed":"dst","id":"a","body":null}"#,
+            );
+            assert_eq!(answer, support::UNAVAILABLE);
+        }),
+        Box::new(move |door| {
+            assert_eq!(kinds(door), ["refused".into(), serde_json::Value::Null]);
+        }),
+    ];
+    let names = configured::names();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
+    case.finish();
+}
+
+#[test]
 fn an_old_event_raises_an_alert_under_triage_alone_from_the_loop_and_from_the_status_word() {
     let (case, clock) = (Case::new("start-alerts"), StoreClock::at(START));
     let (stepped, read, layout) = (clock.clone(), clock.clone(), case.layout());

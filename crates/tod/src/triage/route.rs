@@ -14,7 +14,6 @@ pub enum Source {
 }
 
 impl Source {
-    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Triage => "triage",
@@ -22,7 +21,6 @@ impl Source {
         }
     }
 
-    #[must_use]
     pub fn id(self) -> SourceId {
         SourceId::new(self.name()).expect("the source's name is valid")
     }

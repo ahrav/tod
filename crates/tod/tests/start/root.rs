@@ -4,12 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use tod::serve::agent::Names;
 use tod::serve::health::Status;
+use tod::serve::layout::SPOOL;
 use tod::serve::run::Woke;
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceId, Timestamp,
+    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Position, Scope, ScopeId, SourceId,
+    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
@@ -19,7 +21,7 @@ use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
 const PLACED: &str = "the registration names another compartment, grant or publish set";
-const OTHER_CAP: &str = "TOD_SPEND_CAP and the cap of the stored triage scope differ";
+const OTHER_CAP: &str = "TOD_SPEND_CAP and the cap of the stored triage scope, 9000000000, differ";
 
 fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
@@ -178,13 +180,17 @@ fn child() {
 }
 
 fn refuses(case: &Case, role: &str, found: &str) {
+    refuses_at(case, role, ("stores", tod::stores::RECORDS), found);
+}
+
+fn refuses_at(case: &Case, role: &str, (reason, part): (&str, &str), found: &str) {
     let ran = support::spawn("root::child", role, case.root(), &LINE);
     assert_eq!(ran.status.code(), Some(1), "{found}: {ran:?}");
-    let records = case.layout().data().join(tod::stores::RECORDS);
-    let line = format!("tod serve: stores: {}: {found}\n", records.display());
+    let part = case.layout().data().join(part);
+    let line = format!("tod serve: {reason}: {}: {found}\n", part.display());
     assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
     let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"), "{found}");
+    assert_eq!(status, support::unhealthy(reason), "{found}");
 }
 
 fn judged(case: &Case) -> Result<(), String> {
@@ -290,6 +296,48 @@ fn a_configured_start_adds_nothing_to_a_root_of_another_registration() {
     case.finish();
 }
 
+#[test]
+fn a_triage_cursor_past_the_spool_s_last_position_ends_the_start() {
+    let case = Case::new("start-cursor-above");
+    wired(&case);
+    let records = opened(&case);
+    let (mut cursor, _) = configured::registered(&records, "triage");
+    let spool = case.layout().data().join(SPOOL);
+    let spool = IntakeSpool::open(&spool).expect("the case's handle");
+    let last = spool.last(&cursor.source).expect("the last position");
+    drop(spool);
+    let above = last.get() + 1;
+    cursor.position = Position::new(above).expect("a position");
+    let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+    let version = row.expect("a read").expect("the cursor").version();
+    let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+    records.commit(planted).expect("the planted cursor");
+    drop(records);
+    let found = format!(
+        "the stored cursor {above} stands past the last position {}",
+        last.get()
+    );
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    let words = judged(&case).expect_err("the words refuse the root");
+    assert!(words.ends_with(&found), "{words}");
+    case.finish();
+}
+
+#[test]
+fn a_full_page_of_the_held_source_takes_no_idle_wait() {
+    let case = Case::new("start-backlog");
+    wired(&case);
+    let ids: Vec<String> = (0..64).map(|at| format!("one-{at}")).collect();
+    let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ids.insert(1, ids[0]);
+    support::append(&case.layout(), &ids);
+    let status = started(&case, configured::names(), support::no_stops(), vec![]);
+    assert_eq!(status, 0);
+    let events = support::events(&opened(&case));
+    assert_eq!(events.len(), 64, "the second page's event too");
+    case.finish();
+}
+
 fn replace_spool(case: &Case) -> (Option<i32>, String, String) {
     let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
     word.arg("replace-spool").arg(case.layout().data());
@@ -305,7 +353,7 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     let whole = "tod replace-spool: the spool's whole range is left";
     let (code, _, err) = replace_spool(&case);
     assert!(code == Some(1) && err.starts_with(whole), "{err}");
-    let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+    let spool = case.layout().data().join(SPOOL);
     let triage = SourceId::new("triage").expect("a source");
     let handle = IntakeSpool::open(&spool).expect("the case's handle");
     let at = handle.append(&triage, &support::arrival("a"));
@@ -319,12 +367,20 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     assert_eq!(support::inode(&spool), inode, "the spool keeps its place");
     let drained = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(drained, 0, "a start takes the delivery in");
+    support::append(&case.layout(), &["b"]);
+    let (code, _, err) = replace_spool(&case);
+    let undrained = "tod replace-spool: 1 deliveries of the spool are not acknowledged ";
+    assert!(code == Some(1) && err.starts_with(undrained), "{err}");
+    let drained = started(&case, configured::names(), support::no_stops(), vec![]);
+    assert_eq!(drained, 0, "a start takes the held delivery in");
     let (code, out, err) = replace_spool(&case);
     assert!(
         code == Some(0) && out.starts_with("spool source=intake "),
         "{err}"
     );
     assert_ne!(support::inode(&spool), inode, "a new spool stands");
+    let again = started(&case, configured::names(), support::no_stops(), vec![]);
+    assert_eq!(again, 0, "a start runs over the new spool");
     third(&case, "zeta");
     let (code, _, err) = replace_spool(&case);
     assert!(code == Some(1) && err.contains(COUNT), "{err}");

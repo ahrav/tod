@@ -101,7 +101,7 @@ impl Stepper {
         self.passes = self.passes.saturating_add(1);
         for held in &self.sources[1..] {
             let took = self.reader.intake(&held.id(), PAGE.get());
-            self.more = took.is_ok_and(|took| took.stored.len() == PAGE.get());
+            self.more = took.is_ok_and(|took| took.stored.len() + took.duplicates == PAGE.get());
         }
         if self.seeking {
             match self.reader.store_scope_row() {
@@ -415,13 +415,10 @@ fn position(stepper: &Stepper) -> Option<Position> {
     root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
 }
 
-/// An idle step that advances the intake cursor with spool entries remaining skips the `IDLE` wait.
+/// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
 fn behind(before: Option<Position>, stepper: &Stepper, spool: &IntakeSpool) -> bool {
-    let read = (
-        before,
-        position(stepper),
-        spool.last(&stepper.sources[0].id()).ok(),
-    );
+    let now = position(stepper);
+    let read = (before, now, spool.last(&stepper.sources[0].id()).ok());
     matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
 }
 

@@ -29,8 +29,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use tod_core::ports::runner::Runner;
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
@@ -320,7 +318,7 @@ fn served(
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     health.stage();
     let mut ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let mut runner: Arc<dyn Runner> = wired.fixed.runner;
+    let mut runner: Arc<dyn tod_core::ports::runner::Runner> = wired.fixed.runner;
     let policy = wired.agent.map(|made| {
         (ports.model_access, runner) = (made.model_access, made.runner);
         made.policy
@@ -441,14 +439,8 @@ fn start_under(
     let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
     let [key, chain, anchor] = values.map(named);
     let references = References { key, chain, anchor };
-    served(
-        args,
-        root,
-        host,
-        references,
-        Path::new(CLIENT_PROGRAM),
-        agent,
-    )
+    let client = Path::new(CLIENT_PROGRAM);
+    served(args, root, host, references, client, agent)
 }
 
 #[cfg(all(test, feature = "host-os", feature = "listener-https"))]

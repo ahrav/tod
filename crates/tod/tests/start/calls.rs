@@ -1,14 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
 
 use tod::serve::agent::{self, OnLaunch};
 use tod::serve::run::{Stepped, Woke};
 use tod_core::ports::clock::Clock;
 use tod_core::ports::model_access::{ModelFault, ProviderRequest};
 use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{CorrelationId, EventStatus, Key, ModelVersion, TaskState, Timestamp};
-use tod_kernel::{EndCause, PassKind};
+use tod_core::records::{
+    Alert, CorrelationId, EventStatus, Key, ModelVersion, TaskState, Timestamp, WorkerId,
+};
+use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
+use tod_kernel::{EndCause, Kernel, PassKind};
 
 use crate::configured::{self, BODY, Client, Door, MODEL, PRICE_IN, PRICE_OUT, Phase};
 use crate::support::{self, Case, Log, START, StoreClock};
@@ -43,7 +45,7 @@ fn a_session_s_calls_read_the_model_and_the_scope_s_spend_holds_their_charge() {
     let calls = client.read("calls");
     let calls: Vec<&str> = calls.lines().collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
-    for (call, region) in calls.iter().zip(["region-a", "region-b"]) {
+    for (call, region) in calls.iter().zip(["region-b", "region-a"]) {
         let opens = format!("{} bedrock-runtime invoke-model ", home.display());
         let ends = format!(" --region {region} --model-id {MODEL} /dev/stdout");
         assert!(call.starts_with(&opens) && call.ends_with(&ends), "{call}");
@@ -73,12 +75,17 @@ fn the_production_launch_starts_no_program_and_leaves_the_event_pending() {
     let (case, clock) = (Case::new("start-no-launch"), StoreClock::at(START));
     let (keys, log) = (support::keys(), Log::default());
     let (client, door) = (Client::new(&keys), Door::new(&keys));
-    let (mut phases, seen) = (posts().into_iter(), log.clone());
+    let (mut phases, seen, stepped) = (posts().into_iter(), log.clone(), clock.clone());
+    let bound = usize::try_from(RESTART_BOUND).expect("a count");
+    let mut raised = false;
     let wait = Box::new(move |_| {
         if let Some(phase) = phases.next() {
             phase(&door);
-        } else if !ends(&seen).is_empty() {
+        } else if raised {
             return Woke::Done;
+        } else {
+            raised = ends(&seen).len() == bound;
+            stepped.advance(LEASE_TERM_MS + 1);
         }
         Woke::Again
     });
@@ -95,6 +102,20 @@ fn the_production_launch_starts_no_program_and_leaves_the_event_pending() {
     let events = support::events(&records);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].status, EventStatus::Pending);
+    let tasks = support::tasks(&records);
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Running], "nothing ends the task");
+    let worker = WorkerId::mint(Timestamp::from_millis(1), 2).expect("an id");
+    let kernel = Kernel::new(support::operator_ports(&case.layout(), &clock), worker);
+    let alerts = kernel.status().expect("the status").alerts.into_iter();
+    let mut paced = alerts.filter(|standing| standing.recorded);
+    let held =
+        |alert: &Alert| matches!(alert, Alert::RestartBound { task, .. } if *task == tasks[0].id);
+    assert!(
+        paced.any(|standing| held(&standing.alert)),
+        "the alert stands"
+    );
+    drop(kernel);
     assert_eq!(client.read("calls"), "", "no provider call is made");
     drop(records);
     client.finish();
@@ -113,12 +134,54 @@ impl Clock for Stepping {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let begun = Instant::now();
+fn until(mut done: impl FnMut() -> bool) {
     while !done() {
-        assert!(begun.elapsed() < support::DEADLINE, "{what}");
         std::thread::yield_now();
     }
+}
+
+fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent::Made {
+    configured::close_inherited();
+    let agent = agent::judged(configured::names()).expect("the names stand");
+    let agent = agent.expect("a configured service");
+    let unchanged: OnLaunch = Arc::new(|launch| launch);
+    let made = agent.made(&unchanged, client, case.root(), clock.clone());
+    made.expect("the site makes its three values")
+}
+
+fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
+    let model = ModelVersion::new(MODEL).expect("a model");
+    let id = CorrelationId::mint(Timestamp::from_millis(1), call).expect("an id");
+    let request = ProviderRequest {
+        body: BODY.as_bytes(),
+        model: &model,
+        max_output: agent::MAX_OUTPUT,
+    };
+    let answer = made.model_access.forward(id, &request);
+    answer.map(drop).map_err(|error| error.fault())
+}
+
+fn stepping() -> Arc<Stepping> {
+    Arc::new(Stepping {
+        at: AtomicU64::new(START),
+        reads: AtomicUsize::new(0),
+    })
+}
+
+#[test]
+fn each_region_admits_its_units_once_in_the_service_s_window() {
+    let (case, clock) = (Case::new("start-window"), stepping());
+    let client = Client::new(&support::keys());
+    let made = made(&case, client.program(), &clock);
+    let call = |id| forwarded(&made, id);
+    assert_eq!([call(1), call(2)], [Ok(()), Ok(())], "one call a region");
+    assert_eq!(call(3), Err(ModelFault::Overloaded), "both are full");
+    clock.at.store(START + 104_999, Ordering::SeqCst);
+    assert_eq!(call(4), Err(ModelFault::Overloaded), "inside the window");
+    clock.at.store(START + 105_000, Ordering::SeqCst);
+    assert_eq!(call(5), Ok(()), "behind the window");
+    client.finish();
+    case.finish();
 }
 
 #[test]
@@ -132,39 +195,20 @@ fn one_provider_call_ends_at_the_service_s_deadline() {
     std::fs::write(&client, script).expect("the client's script");
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
     std::fs::set_permissions(&client, mode).expect("the client runs");
-    let clock = Arc::new(Stepping {
-        at: AtomicU64::new(START),
-        reads: AtomicUsize::new(0),
-    });
-    configured::close_inherited();
-    let agent = agent::judged(configured::names()).expect("the names stand");
-    let agent = agent.expect("a configured service");
-    let unchanged: OnLaunch = Arc::new(|launch| launch);
-    let made = agent.made(&unchanged, client, case.root(), clock.clone());
-    let made = made.expect("the site makes its three values");
-    let call = std::thread::spawn(move || {
-        let model = ModelVersion::new(MODEL).expect("a model");
-        let id = CorrelationId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let (body, max_output) = (BODY.as_bytes(), agent::MAX_OUTPUT);
-        let request = ProviderRequest {
-            body,
-            model: &model,
-            max_output,
-        };
-        made.model_access.forward(id, &request)
-    });
-    until("the client starts", || begun.exists());
+    let clock = stepping();
+    let made = made(&case, client, &clock);
+    let call = std::thread::spawn(move || forwarded(&made, 1));
+    let reads = || clock.reads.load(Ordering::SeqCst);
+    until(|| begun.exists());
     clock.at.store(START + 44_999, Ordering::SeqCst);
-    let read = clock.reads.load(Ordering::SeqCst);
-    until("the wait reads the clock again", || {
-        clock.reads.load(Ordering::SeqCst) > read + 3
-    });
+    let read = reads();
+    until(|| reads() > read + 3);
     assert!(!call.is_finished(), "the call stands ahead of its deadline");
     clock.at.store(START + 45_000, Ordering::SeqCst);
+    let read = reads();
+    until(|| call.is_finished() || reads() > read + 3);
+    assert!(reads() <= read + 3, "the call stands past its deadline");
     let ended = call.join().expect("the call returns");
-    assert_eq!(
-        ended.map_err(|error| error.fault()),
-        Err(ModelFault::Unknown)
-    );
+    assert_eq!(ended, Err(ModelFault::Unknown));
     case.finish();
 }

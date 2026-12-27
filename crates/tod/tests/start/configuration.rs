@@ -77,7 +77,7 @@ fn a_value_outside_its_form_ends_the_start_with_its_line() {
                 "-a",
             ],
         ),
-        (6, &["", "0", "+5", above]),
+        (6, &["", "0", "+5", "3024", above]),
         (7, &["0", "0.5", above]),
         (8, &["0", "0.5", above]),
     ];
@@ -98,7 +98,7 @@ fn judged(names: Names) -> Option<Agent> {
 }
 
 #[test]
-fn the_nine_names_give_their_values_unchanged_and_none_of_them_configures_nothing() {
+fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_configures_nothing() {
     assert_eq!(judged(Names::default()), None);
     let count = |count| NonZeroU64::new(count).expect("a count above 0");
     let expected = Agent {
@@ -108,7 +108,7 @@ fn the_nine_names_give_their_values_unchanged_and_none_of_them_configures_nothin
             price_in: count(PRICE_IN),
             price_out: count(PRICE_OUT),
             framing: 1_024,
-            regions: vec!["region-a".to_owned(), "region-b".to_owned()],
+            regions: vec!["region-b".to_owned(), "region-a".to_owned()],
             budget: UNITS,
             window_ms: count(105_000),
         },
@@ -117,6 +117,10 @@ fn the_nine_names_give_their_values_unchanged_and_none_of_them_configures_nothin
     let mut fewer = configured::names();
     fewer[1] = None;
     assert!(judged(fewer).is_some(), "the program's pairs are optional");
+    let mut least = configured::names();
+    least[6] = Some("3025".into());
+    let least = judged(least).expect("a configured service");
+    assert_eq!(least.values.budget, 3_025, "one call of one token fits");
 }
 
 fn wired(case: &Case, names: Names) -> Option<Wired> {
@@ -161,17 +165,26 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
 }
 
 #[test]
-fn a_descriptor_open_across_exec_ends_a_configured_start() {
+fn a_descriptor_open_across_exec_ends_a_configured_start_and_leaves_the_root_as_it_stood() {
     configured::close_inherited();
     let case = Case::new("start-inherited");
-    drop(wired(&case, configured::names()).expect("the control wires"));
+    let fixed = || drop(wired(&case, Names::default()).expect("an unconfigured start"));
+    fixed();
+    let rows = || {
+        let clock = StoreClock::at(START);
+        support::versioned(&support::open_records(&case.layout(), &clock))
+    };
+    let before = rows();
     let null = File::open("/dev/null").expect("the null device");
     configured::across_exec(null.as_raw_fd(), true);
     let refused = wired(&case, configured::names());
     assert!(refused.is_none(), "the runner is not built");
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
+    assert_eq!(rows(), before, "a refused start extends no root");
+    fixed();
     drop(null);
+    drop(wired(&case, configured::names()).expect("the control wires"));
     case.finish();
 }
 

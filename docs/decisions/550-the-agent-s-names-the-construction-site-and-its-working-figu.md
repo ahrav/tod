@@ -18,12 +18,14 @@ form` in the place of `absent`.
 | `TOD_MODEL` | a `ModelVersion` that the adapter's `fits_model` admits | yes |
 | `TOD_SPEND_CAP` | billionths of a dollar, a decimal `u64` of 1 or more | yes |
 | `TOD_MODEL_REGIONS` | the adapter's regions in order, split at single spaces, each admitted by its `fits_region` | yes |
-| `TOD_REGION_UNITS` | the units that one region admits in a window, a decimal `u64` of 1 or more | yes |
+| `TOD_REGION_UNITS` | the units that one region admits in a window, a decimal `u64` above 3,024, the framing and the output limit | yes |
 | `TOD_PRICE_IN`, `TOD_PRICE_OUT` | billionths of a dollar a token, a decimal `u64` of 1 or more | yes |
 
 The last four rows are this ticket's own names. A price stands in no source file. A sign, a space or a fraction in a
 number is outside its form. `fits_model` and `fits_region` of `tod-model-cli` become public for this: the adapter refuses
-every call while one region is outside its form, so a start that let such a list pass would refuse each session.
+every call while one region is outside its form, so a start that let such a list pass would refuse each session. The
+floor of `TOD_REGION_UNITS` has the same ground: the adapter counts a call as its body, the framing and the output
+limit, and refuses a call above its region's units.
 
 The first three values are judged and dropped here. The launch's ticket is the first to use them.
 
@@ -34,8 +36,9 @@ any name set, by the line `tod serve: agent: the feature agent: absent from this
 ## The construction site
 
 `Agent::made` makes the child-process runner through `descriptors::child_runner`, the worker's policy and the model
-access adapter. `wire::wire` calls it last, so the descriptor check reads a table that holds the stores, the spool and the
-listener. A refused check ends the start `unhealthy` with `stores`, as the process's mask and its file size limit do.
+access adapter. `wire::wire` calls it behind the bind, so the descriptor check reads a table that holds the stores, the
+spool and the listener, and ahead of the extension of a standing root. A refused check ends the start `unhealthy` with
+`stores`, as the process's mask and its file size limit do.
 
 The adapter gets the entry's path of the platform's client, made absolute, and the landed home `var/tod/client`, which is
 absolute and the service's own.
@@ -80,4 +83,15 @@ turn cap above that.
 
 - `Args` carries the judged configuration with the host's function, and `Layout` the configured cap. So `wire::wire` and
   `setup::set_up_named` keep the signatures that landed cases call.
-- The held take-in reads one page a pass. Where the page was full the loop takes no idle wait, so a backlog drains.
+- The held take-in reads one page a pass. Where the page was full, its repeats counted, the loop takes no idle wait, so a
+  backlog drains.
+
+## Limits
+
+- A cap under the quote of one call passes the start, and the kernel then denies each call. The root keeps that cap, so
+  the cure is a fresh root.
+- `TOD_AGENT_ENV` is the one optional name, so a start that lost it prints no line.
+- `TOD_MODEL` may hold a space or a control character, as `fits_model` lets it. What the platform answers to such a name
+  was not read.
+- No case of the repository steps the wall clock under the adapter's clock. The case on the deadline hands the site a
+  clock of its own.

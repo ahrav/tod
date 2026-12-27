@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use tod::serve::Host;
 use tod::serve::agent::{Names, OnLaunch};
@@ -36,7 +35,7 @@ pub fn names() -> Names {
         text("/usr/bin/wrap --user"),
         text(MODEL),
         text(&CAP.to_string()),
-        text("region-a region-b"),
+        text("region-b region-a"),
         text(&UNITS.to_string()),
         text(&PRICE_IN.to_string()),
         text(&PRICE_OUT.to_string()),
@@ -173,16 +172,13 @@ pub type Phase<'a> = Box<dyn FnOnce(&Door) + Send + 'a>;
 
 pub fn wait(keys: &Keys, phases: Vec<Phase<'static>>) -> tod::serve::run::Wait {
     let (door, mut phases) = (Door::new(keys), phases.into_iter());
-    let mut since: Option<Instant> = None;
+    let mut posted = false;
     Box::new(move |_| {
-        if let Some(since) = since
-            && !door.settled()
-        {
-            assert!(since.elapsed() < support::DEADLINE, "{}", door.health());
+        if posted && !door.settled() {
             std::thread::yield_now();
             return Woke::Again;
         }
-        since = Some(Instant::now());
+        posted = true;
         phases.next().map_or(Woke::Done, |phase| {
             phase(&door);
             Woke::Again

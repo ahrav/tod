@@ -8,3 +8,7 @@ filter = '''
 | (package(=tod) & kind(lib) & (test(=serve::run::tests::a_wait_with_no_period_stands_until_a_wake_reaches_it) | test(=serve::run::tests::a_wait_with_no_period_ends_where_every_wake_is_dropped)))
 '''
 slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(=tod) & binary(=start) & test(/^(calls|deliveries|door|root)::/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
