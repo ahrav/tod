@@ -2776,6 +2776,105 @@ mod adapter {
     }
 
     #[test]
+    fn a_raise_from_layout_1_syncs_the_log_ahead_of_the_steps_and_the_present_level_behind_them() {
+        use std::os::unix::fs::MetadataExt;
+
+        use crate::layout as steps;
+
+        for (level, ahead) in [(1, true), (2, true), (3, false)] {
+            let dir = layout_subjects("layout-1-first-sync", 1, 0, "");
+            sql(&dir, &format!("UPDATE meta SET form_level = {level}"));
+            kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            let path = dir.join(format!("{FILE_NAME}-wal"));
+            let laid = std::fs::metadata(&path).expect("the log");
+            assert!(laid.len() > 32, "level {level}: the log holds a commit");
+            let first = std::cell::Cell::new(None);
+            let sync = |file: &std::fs::File| {
+                let found = file.metadata().map(|found| (found.ino(), found.len()));
+                first.set(first.get().or(found.ok()));
+                Ok(())
+            };
+            let open = |path: &Path| std::fs::File::open(path);
+            let store = SqliteStore::adopt(connect(&dir), clock(), steps::STEPS, &open, &sync);
+            drop(store.expect("the sound log opens"));
+            let (inode, length) = first.get().expect("a sync");
+            assert_eq!(
+                inode,
+                laid.ino(),
+                "level {level}: the first sync is the log's"
+            );
+            assert_eq!(
+                length == laid.len(),
+                ahead,
+                "level {level}: {length} bytes of log at its first sync"
+            );
+            let state = super::state(&connect(&dir));
+            assert_eq!(state.1, 4, "level {level}: each step ran");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn a_pending_step_at_the_present_level_reads_the_log_under_a_write_lock_of_its_own() {
+        use crate::{OpenError, layout as steps};
+
+        let dir = layout_subjects("layout-1-held-lock", 1, 0, "");
+        sql(&dir, "UPDATE meta SET form_level = 3");
+        kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+        let peer = connect(&dir);
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("the peer's write lock");
+        let before = files(&dir);
+        let connection = connect(&dir);
+        connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set a zero busy timeout");
+        let sync = |_: &std::fs::File| Ok(());
+        let open = |path: &Path| std::fs::File::open(path);
+        let answer = SqliteStore::adopt(connection, clock(), steps::STEPS, &open, &sync);
+        let held = OpenError::Failed {
+            step: "empty the store's log",
+            class: ErrorClass::Busy,
+            code: 5,
+        };
+        assert_eq!(answer.map(drop), Err(held), "beside a peer's write lock");
+        assert!(files(&dir) == before, "both files keep their bytes");
+        drop(peer);
+        remove(&dir);
+    }
+
+    #[test]
+    fn a_pending_step_at_the_present_level_opens_the_log_to_read_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{OpenError, layout as steps};
+
+        let dir = layout_subjects("layout-1-read-only-log", 1, 0, "");
+        sql(&dir, "UPDATE meta SET form_level = 3");
+        kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+        let path = dir.join(format!("{FILE_NAME}-wal"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+            .expect("close the log to writes");
+        let privileged = std::fs::File::options().write(true).open(&path).is_ok();
+        let before = files(&dir);
+        let sync = |_: &std::fs::File| Ok(());
+        let open = |path: &Path| std::fs::File::open(path);
+        let answer = SqliteStore::adopt(connect(&dir), clock(), steps::STEPS, &open, &sync);
+        let engine = OpenError::Failed {
+            step: "empty the store's log",
+            class: ErrorClass::Other,
+            code: 8,
+        };
+        let expected = if privileged { Ok(()) } else { Err(engine) };
+        assert_eq!(answer.map(drop), expected, "privileged: {privileged}");
+        assert!(
+            privileged || files(&dir) == before,
+            "both files keep their bytes"
+        );
+        remove(&dir);
+    }
+
+    #[test]
     fn a_store_file_that_does_not_write_is_refused_ahead_of_the_third_step_s_budget() {
         use std::os::unix::fs::FileExt;
 
@@ -12065,6 +12164,82 @@ mod directory_sync {
                     let answer = judge(&log, admitting(0, [0; 8], [0, 0]));
                     let expected = if stands { unlike.clone() } else { Ok(()) };
                     assert_eq!(answer, (expected, 0), "a header without the magic: {what}");
+                }
+                drop(share);
+                remove(&dir);
+            }
+
+            fn made_store(name: &str) -> (PathBuf, crate::Share) {
+                let dir = fresh(name);
+                fs::create_dir(&dir).expect("make the store directory");
+                let main = dir.join(FILE_NAME);
+                File::create(&main).expect("make the store file");
+                let share = crate::Share::take(&fs::metadata(&main).expect("read the store file"));
+                (dir, share)
+            }
+
+            fn compared(
+                dir: &Path,
+                bytes: &[u8],
+                index: Vec<u8>,
+            ) -> (Result<(), OpenError>, usize) {
+                fs::write(log(dir), bytes).expect("make the log");
+                fs::write(shm(dir), index).expect("write the index");
+                let file = File::options().read(true).write(true).open(log(dir));
+                let file = file.expect("open the log");
+                file.set_modified(fixed()).expect("set the log's time");
+                let syncs = std::cell::Cell::new(0);
+                let sync = |_: &File| {
+                    syncs.set(syncs.get() + 1);
+                    Ok(())
+                };
+                let answer = crate::compare(&dir.join(FILE_NAME), &file, 536, &sync);
+                let time = file.metadata().and_then(|found| found.modified());
+                assert!(
+                    answer.is_ok() || time.is_ok_and(|time| time == fixed()),
+                    "a refusal writes nothing"
+                );
+                assert!(
+                    fs::read(log(dir)).is_ok_and(|log| log == bytes),
+                    "the log's bytes"
+                );
+                (answer, syncs.get())
+            }
+
+            #[test]
+            fn above_a_count_of_0_a_header_without_the_magic_is_judged_by_the_walk() {
+                let (dir, share) = made_store("walked-other-word");
+                for big in [false, true] {
+                    let (mut bytes, sums) = made(big, 536, "fFpfFF");
+                    bytes[0] ^= 1;
+                    let sum = crate::checksum([0, 0], &bytes[..24], big);
+                    bytes[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                    let answer = compared(&dir, &bytes, admitting(2, SALTS, sums[2]));
+                    let refused = Err(OpenError::CommitsBehindFailingFrame);
+                    assert_eq!(answer, (refused, 0), "a count of 2; big-endian: {big}");
+                    let answer = compared(&dir, &bytes, admitting(0, SALTS, [0, 0]));
+                    let unlike = Err(OpenError::setting(COMPARE));
+                    assert_eq!(answer, (unlike, 0), "a count of 0; big-endian: {big}");
+                }
+                drop(share);
+                remove(&dir);
+            }
+
+            #[test]
+            fn at_a_count_of_1_a_copied_count_above_it_and_a_log_one_byte_short_are_refused() {
+                let (dir, share) = made_store("walked-count-of-1");
+                let unlike = Err(OpenError::setting(COMPARE));
+                for big in [false, true] {
+                    let (bytes, sums) = made(big, 536, "FfF");
+                    let index = || admitting(1, SALTS, sums[1]);
+                    let answer = compared(&dir, &bytes, index());
+                    assert_eq!(answer, (Ok(()), 1), "the log as made; big-endian: {big}");
+                    let mut copied = index();
+                    copied[96..].copy_from_slice(&2_u32.to_ne_bytes());
+                    let answer = compared(&dir, &bytes, copied);
+                    assert_eq!(answer, (unlike.clone(), 0), "a copied count of 2");
+                    let answer = compared(&dir, &bytes[..32 + 536 - 1], index());
+                    assert_eq!(answer, (unlike.clone(), 0), "a log one byte short");
                 }
                 drop(share);
                 remove(&dir);
