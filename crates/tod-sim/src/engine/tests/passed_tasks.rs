@@ -810,6 +810,63 @@ fn the_text_of_the_run_s_cap_names_a_place_more_in_the_phase_that_counted_the_fi
 }
 
 #[test]
+fn a_task_opened_again_in_the_phase_of_its_late_first_claim_keeps_its_place_there() {
+    let report = staged(1, LIVENESS, |stage| {
+        let most = most_claims();
+        stage.store(0, UNSENT);
+        stage.late_at_its_end(0);
+        stage.reopen(0);
+        stage.late_at_its_end(0);
+        stage.claims(0, most - 1);
+        assert_eq!(stage.guarded(), [None; 2]);
+        assert_eq!(stage.counted(0), Some(most + 1));
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+    });
+    passed(&report);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+}
+
+#[test]
+fn the_text_of_the_run_s_cap_names_a_place_more_of_the_fault_phase_behind_the_liveness_start() {
+    let report = staged(1, &[Phase::Fault, Phase::Liveness], |stage| {
+        if stage.ctx.phase() == Phase::Fault {
+            stage.store(0, UNSENT);
+            stage.late_at_its_end(0);
+            stage.claims(0, most_claims() + 1);
+            assert_eq!(stage.guarded(), [Some(task(0)), None]);
+            assert!(stage.calls(1_940 - stage.run.spent()));
+        } else {
+            while stage.calls(1) {}
+        }
+    });
+    let failure = report.failure.as_ref().expect("the calls reach the cap");
+    let detail = &failure.detail;
+    assert!(detail.starts_with("the run reached its cap"), "{detail}");
+    let text = stop_a_place_later("fault", task(0)) + ";";
+    assert!(detail.contains(&text), "{detail}");
+}
+
+#[test]
+fn a_place_of_one_run_gives_the_same_task_of_the_next_run_none() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        stage.late_at_its_end(0);
+        assert_eq!(stage.counted(0), Some(1));
+    });
+    passed(&report);
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        stage.claims(0, most_claims());
+        assert_eq!(stage.guarded(), [None; 2]);
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+    });
+    passed(&report);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+}
+
+#[test]
 fn a_start_behind_the_claim_of_an_open_task_is_credited_outside_where_the_task_is_passed() {
     let report = staged(1, LIVENESS, |stage| {
         stage.store(0, UNSENT);
