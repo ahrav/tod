@@ -169,15 +169,23 @@ fn absent(removed: io::Result<()>) -> io::Result<()> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct Handed<'a> {
+    build: &'a str,
+    seed: String,
+    invariant: &'a str,
+}
+
 fn handed_over(session: &Path, inputs: &Path, read: Snapshot) -> io::Result<()> {
     let delivered = read.delivered.as_ref();
     if let Some(bundle) = delivered.and_then(|delivered| delivered.bundle.as_ref()) {
         let path = session.join(BUNDLE);
-        let typed = serde_json::to_vec(&bundle.observed);
-        private(
-            &path,
-            &typed.expect("two texts and a number have a JSON form"),
-        )?;
+        let typed = serde_json::to_vec(&Handed {
+            build: &bundle.observed.build,
+            seed: bundle.observed.seed.to_string(),
+            invariant: &bundle.observed.invariant,
+        });
+        private(&path, &typed.expect("three texts have a JSON form"))?;
         let prompt = OpenOptions::new().append(true).open(session.join(PROMPT));
         prompt?.write_all(format!("{}\n", path.display()).as_bytes())?;
     }

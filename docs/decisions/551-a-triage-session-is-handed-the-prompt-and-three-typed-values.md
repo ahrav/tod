@@ -15,7 +15,7 @@ the pull request stays a draft, no line of it lands, and no session of a real pr
 | File | What it holds | Who reads it |
 |---|---|---|
 | `sessions/<task>/prompt.md` | the bytes of `crates/tod/goal/triage.md`, compiled in. For a bundle's task one more line: the absolute path of `bundle.json` | the link, which gives the text to the program |
-| `sessions/<task>/bundle.json` | one JSON object with the members `build`, `seed` and `invariant`, in that order and with no white space. A task of an empty delivery gets no such file and no such line | the program |
+| `sessions/<task>/bundle.json` | one JSON object with the members `build`, `seed` and `invariant`, in that order and with no white space. The seed is a text of its decimal digits, since a reader that takes a JSON number as a double changes one above 2^53, the hazard that `521-a-stored-envelope-types-once-as-a-bundle-an-empty-delivery-o.md` names. The report's payload keeps it as a number, by `522-a-judgment-is-one-operation-of-two-kinds-with-one-payload-fo.md`. A task of an empty delivery gets no such file and no such line | the program |
 | `work/<task>/` | nothing. The session's unit mounts its capped place there | the program |
 
 `Launcher::launch` in `crates/tod/src/serve/launch.rs` writes them. The inputs file beside them is for `tod peer` and

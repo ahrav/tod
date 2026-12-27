@@ -40,7 +40,7 @@ const AT: Timestamp = Timestamp::from_millis(5);
 const STORED: &str = "{ \"v\":1, \"feed\":\"dst\",\"id\":\"d-1\", \"extra\": [1],\n \"body\" : {\"seed\": \"300\" ,\
     \"invariant\":\"i\\u0022 2\",\"artifacts\":[\"https://signed.example/?key=canary\"],\
     \"note\":\"canary\",\"build\":\"b 7\"}}";
-const TYPED: &str = r#"{"build":"b 7","seed":300,"invariant":"i\" 2"}"#;
+const TYPED: &str = r#"{"build":"b 7","seed":"300","invariant":"i\" 2"}"#;
 const EMPTY: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":null}"#;
 const OTHER: &str = r#"{"v":1,"feed":"dst","id":"d-2","body":{"build":"b 8","seed":4,"invariant":"i 3","artifacts":[]}}"#;
 
@@ -117,6 +117,12 @@ fn launcher_on(
 }
 
 fn stored(publish: &[&str], payload: &str) -> Stores {
+    let stores = scoped(publish);
+    stand(&stores, (task(), 1), payload, serves(payload));
+    stores
+}
+
+fn scoped(publish: &[&str]) -> Stores {
     let stores = (InMemoryRecordStore::new(), InMemoryBlobStore::new());
     let (scope, home) = (scope(), CompartmentId::of(scope()));
     let own = Authority::empty().with_read(home);
@@ -126,20 +132,23 @@ fn stored(publish: &[&str], payload: &str) -> Stores {
         &stores.0,
         Record::Scope(Scope::new(scope, own, budget, home, AT)),
     );
-    stand(&stores, (task(), 1), payload);
     stores
 }
 
-fn stand((records, blobs): &Stores, (task, draw): (TaskId, u128), payload: &str) {
-    let (scope, home) = (scope(), CompartmentId::of(scope()));
-    let found = |build, seed, invariant| {
-        Serves::Finding(finding(build, seed, invariant).expect("a finding"))
-    };
-    let serves = match payload {
+fn found(build: &str, seed: u64, invariant: &str) -> Serves {
+    Serves::Finding(finding(build, seed, invariant).expect("a finding"))
+}
+
+fn serves(payload: &str) -> Serves {
+    match payload {
         EMPTY => Serves::Goal,
         OTHER => found("b 8", 4, "i 3"),
         _ => found("b 7", 300, "i\" 2"),
-    };
+    }
+}
+
+fn stand((records, blobs): &Stores, (task, draw): (TaskId, u128), payload: &str, serves: Serves) {
+    let (scope, home) = (scope(), CompartmentId::of(scope()));
     put(
         records,
         Record::Task(Task::new(task, serves, scope, home, AT)),
@@ -271,6 +280,27 @@ impl RecordStore for Unread {
 }
 
 #[test]
+fn a_bundle_s_seed_is_handed_over_as_the_text_of_its_digits() {
+    let service = Service::new("start-launch-seed");
+    let layout = service.0.layout();
+    for seed in [0, 9_007_199_254_740_993, u64::MAX] {
+        for sent in [seed.to_string(), format!("\"{seed}\"")] {
+            let body = format!(r#"{{"build":"b","seed":{sent},"invariant":"i","artifacts":[]}}"#);
+            let payload = format!(r#"{{"v":1,"feed":"dst","id":"d-1","body":{body}}}"#);
+            let stores = scoped(&["private"]);
+            stand(&stores, (task(), 1), &payload, found("b", seed, "i"));
+            let launcher = launcher_over(configured::names(), &layout, stores);
+            launcher.launch(task()).expect("a launch");
+            let [session, _, _] = service.places();
+            let typed = fs::read_to_string(session.join("bundle.json"));
+            let expected = format!(r#"{{"build":"b","seed":"{seed}","invariant":"i"}}"#);
+            assert_eq!(typed.expect("the typed bundle"), expected, "{sent}");
+        }
+    }
+    service.finish();
+}
+
+#[test]
 fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_file() {
     let service = Service::new("start-launch-unread");
     let layout = service.0.layout();
@@ -304,7 +334,7 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
 fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
     let service = Service::new("start-launch-two");
     let stores = stored(&["private"], STORED);
-    stand(&stores, (other(), 2), OTHER);
+    stand(&stores, (other(), 2), OTHER, serves(OTHER));
     let launcher = launcher_over(configured::names(), &service.0.layout(), stores);
     let stood = || {
         let [session, work, inputs] = service.places();
@@ -325,7 +355,7 @@ fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
     assert_eq!(stood(), before);
     let [session, _, _] = service.places_of(other());
     let typed = fs::read_to_string(session.join("bundle.json")).expect("the typed bundle");
-    assert_eq!(typed, r#"{"build":"b 8","seed":4,"invariant":"i 3"}"#);
+    assert_eq!(typed, r#"{"build":"b 8","seed":"4","invariant":"i 3"}"#);
     service.finish();
 }
 
