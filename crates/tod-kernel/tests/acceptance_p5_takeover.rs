@@ -339,6 +339,31 @@ fn turn(did: PassKind, request: RequestKind) -> tod_kernel::Turn {
     }
 }
 
+fn before_nth_commit(store: &Hooked, n: usize, hook: impl FnOnce() + Send + 'static) {
+    store.before_commit(hook);
+    for _ in 1..n {
+        store.before_commit(|| {});
+    }
+}
+
+fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
+    before_nth_commit(&hand.store, n, hook);
+}
+
+const LAID_BY_LOSES_ITS_SETTLE: u64 = 4;
+
+#[track_caller]
+fn dies_in_its_call(hand: &mut Hand, kill: u64) {
+    if kill == LAID_BY_LOSES_ITS_SETTLE {
+        return loses_its_settle(hand);
+    }
+    let before = hand.commits();
+    hand.store.records().kill_after(before + kill - 1);
+    turn(hand.did(), RequestKind::ProviderCall);
+    assert!(hand.store.records().killed(), "the kill refused a commit");
+    assert_eq!(hand.commits(), before + kill - 1);
+}
+
 #[track_caller]
 fn loses_its_settle(hand: &mut Hand) {
     use tod_core::ports::record_store::Expect;
@@ -346,11 +371,9 @@ fn loses_its_settle(hand: &mut Hand) {
     let peer = store.records().worker();
     let (ahead, reader) = (Arc::new(Mutex::new(Vec::new())), store.records().worker());
     let kept = ahead.clone();
-    store.before_commit(move || {
+    before_commit_number(hand, 3, move || {
         *locked(&kept) = reader.scan(RecordKind::Spend).unwrap();
     });
-    store.before_commit(|| {});
-    store.before_commit(|| {});
     store.records().kill_after(before + 3);
     turn(hand.did(), RequestKind::ProviderCall);
     assert_eq!(hand.commits(), before + 3, "the call's end commit applied");
@@ -2024,25 +2047,6 @@ mod dead_holds_plants {
         hand
     }
 
-    fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
-        hand.store.before_commit(hook);
-        for _ in 1..n {
-            hand.store.before_commit(|| {});
-        }
-    }
-
-    #[track_caller]
-    fn dies_in_its_call(hand: &mut Hand, kill: u64) {
-        if kill == 4 {
-            return loses_its_settle(hand);
-        }
-        let before = hand.commits();
-        hand.store.records().kill_after(before + kill - 1);
-        turn(hand.did(), RequestKind::ProviderCall);
-        assert!(hand.store.records().killed(), "the kill refused a commit");
-        assert_eq!(hand.commits(), before + kill - 1);
-    }
-
     fn first_run(world: &World, task: TaskId) -> RunId {
         let mut found = world.rig.trace_entries();
         found.retain(|entry| entry.task == task && entry.kind == TraceLabel::Checkpoint.kind());
@@ -2190,30 +2194,10 @@ mod dead_holds {
     }
 
     #[track_caller]
-    fn dies_in_its_call(hand: &mut Hand, kill: u64) {
-        if kill == 4 {
-            return loses_its_settle(hand);
-        }
-        let store = hand.store.clone();
-        let before = store.records().commits();
-        store.records().kill_after(before + kill - 1);
-        turn(hand.did(), RequestKind::ProviderCall);
-        assert!(store.records().killed(), "the kill refused a commit");
-        assert_eq!(store.records().commits(), before + kill - 1);
-    }
-
-    #[track_caller]
     fn answers(hand: &mut Hand, seq: u64) {
         assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
         let answer = hand.answered(seq);
         assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-    }
-
-    fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
-        hand.store.before_commit(hook);
-        for _ in 1..n {
-            hand.store.before_commit(|| {});
-        }
     }
 
     fn later_claim(world: &World, task: TaskId) -> impl FnOnce() + Send + 'static {
@@ -2641,7 +2625,7 @@ mod dead_holds {
             let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
             kernel.begin_run(&lease, run, &[]).unwrap();
             let (peer, key) = (world.rig.worker_store(), Key::Spend(world.rig.scope));
-            store.before_commit(move || {
+            before_nth_commit(&store, commit, move || {
                 let held = peer.get(&key).unwrap().expect("a spend row");
                 let expect = Expect::Version(held.version());
                 let Record::Spend(mut row) = held.into_record() else {
@@ -2653,9 +2637,6 @@ mod dead_holds {
                 let put = Transaction::new().put(Record::Spend(row), expect);
                 assert_eq!(peer.commit(put), Ok(()));
             });
-            for _ in 1..commit {
-                store.before_commit(|| {});
-            }
             let limit = Cost::from_billionths(u64::MAX);
             let answer = kernel.provider_call(&lease, run, &policy, &body, limit);
             let Ok(ModelOutcome::Answered { charge, .. }) = answer else {
@@ -9870,32 +9851,11 @@ mod acceptance {
             world.at(world.expiry(task) + 1);
         }
 
-        /// The store refuses commit number `kill` of the call, 1 for the hold, and every later commit of `hand`.
-        #[track_caller]
-        fn dies_in_its_call(hand: &mut Hand, kill: u64) {
-            if kill == 4 {
-                return loses_its_settle(hand);
-            }
-            let store = hand.store.clone();
-            let before = store.records().commits();
-            store.records().kill_after(before + kill - 1);
-            turn(hand.did(), RequestKind::ProviderCall);
-            assert!(store.records().killed(), "the kill refused a commit");
-            assert_eq!(store.records().commits(), before + kill - 1);
-        }
-
         #[track_caller]
         fn answers(hand: &mut Hand, seq: u64) {
             assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
             let answer = hand.answered(seq);
             assert!(matches!(answer, RunReply::Model(_)), "{answer:?}");
-        }
-
-        fn before_commit_number(hand: &Hand, n: usize, hook: impl FnOnce() + Send + 'static) {
-            hand.store.before_commit(hook);
-            for _ in 1..n {
-                hand.store.before_commit(|| {});
-            }
         }
 
         #[test]

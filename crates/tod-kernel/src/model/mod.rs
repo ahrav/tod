@@ -547,8 +547,15 @@ impl Turn<'_> {
         }
     }
 
+    /// `end` commits the `label` entry in one transaction with the spend row from `settled_row`. `end` replans after a
+    /// spend-row conflict and attempts the joint commit at most `ATTEMPTS` times. When `plan` yields no row or every
+    /// attempt conflicts, `end` commits the entry alone.
+    ///
     /// When `end` returns `Ok((Written::New, flag))`, `flag` is `true` exactly when `commit(row)` returned
-    /// `Ok(Written::New)`.
+    /// `Ok(Written::New)`. `flag` is `false` when the entry committed alone, or when `stands()` and
+    /// `plan() == Ok(None)` held after `PortErrorKind::OutcomeUnknown`.
+    ///
+    /// See `docs/decisions/563-a-call-s-end-entry-commits-with-the-settle-of-its-hold.md`.
     fn end(
         &self,
         label: TraceLabel,

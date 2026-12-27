@@ -252,28 +252,29 @@ impl Kernel {
         self.commit_entry(id, context, kind, stored, guards)
     }
 
+    /// `commit_entry` commits the entry at `id` in one transaction with `base`. A conflict on `Key::TraceEntry(id)`
+    /// yields `Written::Taken`; a conflict on any other `key` that `base` checks or puts yields
+    /// `Written::Guarded(key)`.
     pub(crate) fn commit_entry(
         &self,
         id: TraceId,
         context: &TraceContext,
         kind: TraceKind,
         stored: ContentHash,
-        guards: &Transaction,
+        base: &Transaction,
     ) -> Result<Written, TraceError> {
         let payload_ref = PayloadRef::Stored(stored);
-        let put = self.entry_put(guards.clone(), id, context, kind, payload_ref)?;
+        let put = self.entry_put(base.clone(), id, context, kind, payload_ref)?;
         match self.ports.record_store.commit(put) {
             Ok(()) => Ok(Written::New),
             Err(CommitError::Conflict(key)) if key == Key::TraceEntry(id) => Ok(Written::Taken),
             Err(CommitError::Fenced(_)) => Ok(Written::Fenced),
-            Err(CommitError::Conflict(key)) if guards.puts().iter().any(|put| put.key() == key) => {
-                Ok(Written::Guarded(key))
-            }
             Err(CommitError::Conflict(key))
-                if guards
-                    .guards()
-                    .iter()
-                    .any(|guard| matches!(guard, Guard::Check(check, _) if check == &key)) =>
+                if base.puts().iter().any(|put| put.key() == key)
+                    || base
+                        .guards()
+                        .iter()
+                        .any(|guard| matches!(guard, Guard::Check(check, _) if check == &key)) =>
             {
                 Ok(Written::Guarded(key))
             }
@@ -357,6 +358,7 @@ pub(crate) enum Written {
     New,
     /// The store reported a conflict on the entry's own key.
     Taken,
+    /// The store reported a conflict on `Key`, which the commit's transaction checks or puts beside the entry.
     Guarded(Key),
     /// The store's fence refused the lease token of the commit's guards.
     Fenced,
@@ -403,7 +405,8 @@ mod tests {
     use tod_core::records::{
         CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
         EvidenceRef, FencingToken, InstructionVersion, Key, Locator, ModelVersion, PayloadRef,
-        RunId, ScopeId, SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
+        RunId, ScopeId, SourceId, Spend, TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
+        WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
@@ -899,6 +902,33 @@ mod tests {
                 )))
             );
         }
+    }
+
+    #[test]
+    fn a_write_beside_a_put_names_the_put_s_key_and_refuses_a_foreign_one() {
+        let memory = InMemoryPorts::new(3);
+        let flaky = Flaky::over(memory.ports().record_store);
+        let ports = Ports {
+            record_store: flaky.clone(),
+            ..memory.ports()
+        };
+        let kernel = kernel(ports);
+        let home = context(1);
+        let id = |draw| TraceId::mint(at(1), draw).expect("time 1 has ids");
+        let (own, other) = (id(1), id(2));
+        let row = Spend::new(home.scope, home.compartment, at(1));
+        let moved = Transaction::new().put(Record::Spend(row), Expect::Version(7));
+        let write =
+            || kernel.write_guarded_entry(own, &home, TraceLabel::Input.kind(), b"x", &moved);
+        assert_eq!(write(), Ok(Written::Guarded(Key::Spend(home.scope))));
+        for key in [Key::TraceEntry(other), Key::Spend(context(2).scope)] {
+            let conflict = CommitError::Conflict(key);
+            let detail = conflict.to_string();
+            *locked(&flaky.refuse_commit) = Some(conflict);
+            let refused = PortError::new(PortErrorKind::Refused, &detail);
+            assert_eq!(write(), Err(TraceError::Port(refused)));
+        }
+        assert_eq!(memory.record_store().commits(), 0, "no write applies");
     }
 
     #[test]

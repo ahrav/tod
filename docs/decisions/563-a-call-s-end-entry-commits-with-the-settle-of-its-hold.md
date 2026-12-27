@@ -2,10 +2,11 @@
 Area: Kernel verbs
 
 Issue 563, an addition to issue 239. Behind the send of a model turn or a provider call, `Turn::settle` in
-`crates/tod-kernel/src/model/mod.rs` commits the call's end entry (`output`, `fault` or `late-output`) and the spend row
-that settles its hold in one transaction, the end commit. They were two commits. Each commit of the record store is a
-synced write, so a call saves one. An answered provider call makes three commits that put a row and its release guard, and
-an answered model turn four and its guard. A faulted provider call makes three commits and a faulted turn four.
+`crates/tod-kernel/src/model/mod.rs` picks the call's end entry (`output`, `fault` or `late-output`) and calls `Turn::end`,
+which tries to commit the entry and the spend row that settles its hold in one transaction, the end commit. They were two
+commits. Each commit of the record store is a synced write, so a call saves one. An answered provider call makes three
+commits that put a row and its release guard, and an answered model turn four and its guard. A faulted provider call makes
+three commits and a faulted turn four.
 
 ## The end commit
 
@@ -14,7 +15,9 @@ the entry's own commit checked: the two sibling end ids, and for an `output` the
 fence, as neither of the two commits did, so a call that was sent is stored and charged once whatever became of its lease.
 `Kernel::settled_row` in `crates/tod-kernel/src/spend/mod.rs` plans the row for the end commit and for `settle_applied`
 alike. So the rule of `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md` for the hold that a turn placed stands
-once: the first hold of the row under the call's id must equal that hold.
+once: the first hold of the row under the call's id must equal that hold. Where the table below says that the row holds no
+hold that the turn placed, `settled_row` gave no row: the row or the hold is gone, or the hold stands behind another hold of
+its id. `dead_holds::a_returning_call_behind_a_second_hold_of_its_id_settles_nothing` lays the last of these.
 
 What each outcome leaves, with "the charge" for the outcome's cost and "the amount" for the hold's:
 
@@ -34,7 +37,7 @@ the caller would read an answer, the release guard still stands ahead of it, and
 guard's error. No path of the end commit settles at nothing where the outcome has a charge, and none adds a `Contended`.
 
 **The one answer that changes.** An end entry whose commit applied and whose reply was lost read as an error, with the
-answer paid and stored. The verb now reads the entry back. It takes the entry for the call's own where the task, the run,
+answer paid and stored. `Turn::end` now reads the entry back. It takes the entry for the call's own where the task, the run,
 the kind, the cost and the payload are the call's, and it also requires that the row holds no hold that the turn placed.
 Then the caller reads its outcome, with the amount as the charge. That is the figure a settle with a lost reply reported
 already. Under an open wait the amount joins the run's charged sum, where the error added the charge. An entry that a peer
@@ -48,6 +51,9 @@ no end entry stands, and two things can fall there:
 - A try whose outcome is unknown and which did not apply, or a failed read of the clock, ends in the settle alone. The scope
   pays the charge, the caller reads the error and the trace holds the `request` entry alone. With two commits the entry stood
   ahead of a second try, and a failed store cost the settle alone.
+
+`acceptance::p5::an_end_commit_that_fails_unapplied_is_settled_alone` holds the second of the two, for a first try, a try
+behind a peer's hold, an entry that commits alone and a late output.
 
 A settle that applies alone moves the spend row, so an end commit that lands behind it conflicts and stores no entry. In the
 SQLite store a later recovery of the file can apply a transaction whose sync failed inside `COMMIT`
@@ -83,15 +89,21 @@ The `Observer` of `crates/tod-kernel/tests/support/p5.rs` held "a transaction th
 
 - two puts: one end entry under `Expect::Absent`, and one spend row at a version;
 - the row is the row before it with one hold settled at the entry's cost, and nothing else of it changed;
-- the hold was placed under the entry's task, and a hold that names its call names the entry's run and position. For a model
-  turn, whose hold names no call, the position is found by a search from 0;
+- the hold was placed under the entry's task, and a hold that names its call names the entry's run and position. The judge
+  finds the position of every end entry by a search over 0 to 65,535, a bound of the judge and none of the kernel;
 - the guards are exactly the absence checks of the entry's two sibling end ids and, for an `output`, of the next `input` id.
 
 The judge refuses an end commit with a further record, a fence or a further check, a settle of a hold of another task or of
 another provider call, a spend put with no version, and an end entry beside a put that adds a hold. It sees applied commits
 alone, and a store applies no put under `Expect::Absent` over a row that stands, so a build that puts the row with no version
-fails by its counts and its standing holds. A model turn's hold names no call, so the judge cannot tell a turn's hold from
-another turn's hold of its task. `acceptance::p5::model_call_survives_a_kill_at_each_commit` holds that.
+fails by its counts and its standing holds. The case `the_judge_refuses_each_end_commit_out_of_its_shape` of
+`acceptance_p5_model.rs` lays each of these refusals, one broken part a leg, and hands the judge the put with no version
+through a store that holds no row.
+
+A model turn's hold and a hold of `reserve_spend` name no call. Such a hold skips the rule on the run and the position, and
+every other rule binds it. So the judge cannot tell a call's own hold from another hold of its task that names no call and
+whose amount is at least the entry's cost, in the end commit of a model turn and of a provider call alike.
+`acceptance::p5::model_call_survives_a_kill_at_each_commit` holds the model turn's side of that.
 
 ## The sentences this file replaces
 
@@ -125,6 +137,9 @@ In `241-provider-call-is-a-second-caller-of-the-model-access-port.md`:
 
 In `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`:
 
+- "In `241-a-dead-run-s-hold-is-left-standing.md`, whose table of what each kill leaves stands:" The table under "What a kill
+  leaves" above stands for that table. An end entry of an earlier binary, or one that committed alone, can still leave its
+  hold.
 - "A `Kernel::provider_call` that dies between its hold and its settle leaves the hold on its scope's spend row, and the hold
   counts against the cap." It is a death between the hold and the end commit.
 - "A call's own settle and `settle_spend` carry none, and the `Observer` of `crates/tod-kernel/tests/support/p5.rs` asserts
@@ -137,6 +152,19 @@ In `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`:
   mark of the first change that touches `settle_applied` or `Spend::settle`, or that adds a production put of a spend row
   whose holds came from neither `Spend::admit` nor `Spend::settle`." This change touches `settle_applied`, so it brings the
   leg: `dead_holds::a_returning_call_behind_a_second_hold_of_its_id_settles_nothing`.
+
+In `528-what-the-mutation-runs-of-ticket-528-added.md`, of the case where a second hold stands behind the call's own:
+
+- "`settle_applied` settles the hold of `Settlement::Reserved`, and the second hold stays reserved." The end commit settles
+  the call's own hold, by the row that `Kernel::settled_row` plans, and the second hold stays reserved. `settle_applied`
+  still settles a `Settlement::Reserved` hold ahead of the send and behind an end entry that was not written.
+
+In `547-a-provider-call-that-contends-behind-its-send-answers-outcom.md`:
+
+- "The answer's entry is an `output`, or a `late-output` in a run that mixed the two model verbs, as
+  `241-provider-call-is-a-second-caller-of-the-model-access-port.md` has it, and a hold whose settle does not apply stands as
+  `241-a-dead-run-s-hold-is-left-standing.md` says." It stands. A hold can also stand beside an end entry that committed
+  alone, with no settle tried.
 
 In `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`:
 
@@ -157,12 +185,17 @@ In `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`:
 - "The crate-private write at a given id reports a conflict on a key that one of its guards checks as `Written::Guarded`
   with that key, for an entry checked absent and for the version of a task or a scope alike, and a fence the store refused
   as `Written::Fenced`." `Kernel::commit_entry` reports so for a key that its transaction puts too.
+- "A `settle_spend` error never reaches the caller: before the send the path drops it and returns the earlier error, and after
+  the send it becomes the hold's amount as the charge." It stands for a settle that follows alone. The end commit carries the
+  settle too, and an unknown outcome of it that is not read back reaches the caller as the unknown error.
 
 In the other entries of ticket 80 and of ticket 84:
 
 - `80-store-late-answers-outside-prompt-history.md`: "The turn sends once and attempts settlement once, including when the
   late write fails." It settles at most once. The refused output and the late output are an end commit each, and a settle
-  alone follows a late write that fails.
+  alone follows a late write that fails. And "A taken output, fault or late-output key or a failed write still returns a trace
+  error." It stands, but for a late output whose end commit's reply was lost and which was read back: the call goes on to the
+  release guard with its answer.
 - `80-the-request-commit-admits-the-model-send.md`: "These guards use the existing commits, so a completed turn takes five
   commits." It takes four, and an answer's guard is the fifth.
 - `80-what-a-verb-puts-gains-the-trace-entries-of-the-model-path.md`: "`begin_run` puts one `TraceEntry`, the checkpoint,
@@ -177,11 +210,20 @@ In the other entries of ticket 80 and of ticket 84:
   the end commit's reply was lost.
 - `84-the-wait-rule-of-a-run-lives-in-the-worker-for-one-run.md`: "What a call under an open wait charged joins the sum
   whatever it returns: a call that ends in an error after its send adds the charge that settled, or the hold where the settle
-  failed." It stands. A call whose end commit's reply was lost adds the hold, with its outcome or its error.
+  failed." It stands, and two more calls add the hold: one whose end entry committed alone, and one whose end commit applied
+  and whose reply was lost, with its outcome or its error.
 - `84-model-handoffs-check-the-task-and-scope-versions-together.md`: "An answered turn therefore takes six commits where the
   entry above counts five, and a faulted turn takes five." An answered turn takes five and a faulted turn four. And "Ticket
   80's cases that count a turn's commits hold six for an answered turn, and `model_call_survives_a_kill_at_each_commit` cuts
-  between the settle and this commit." They hold five, and the case cuts between the end commit and this commit.
+  between the settle and this commit." They hold five, and the case cuts between the end commit and this commit. And "The
+  kernel attempts the settle of the call's hold at the answer's cost, and where that settle fails the hold's amount stands as
+  the charge." The end commit makes that attempt. The hold's amount is the charge too where the end entry committed alone and
+  where the end commit's reply was lost and the entry was read back. In the last case the spend row holds the answer's cost.
+- `84-a-refused-model-answer-longer-than-one-frame-is-answered-inv.md`: "In each case the model call and its stored output
+  entry stand, and no verb runs again: the kernel wrote the output and attempted to settle the hold at the answer's cost
+  before the relay judged the length. Where that settle fails, the turn reports the hold's amount as the charge." An output
+  that committed alone had no settle tried behind it. The turn reports the hold's amount there too, and where the end
+  commit's reply was lost and the entry was read back, with the answer's cost on the spend row.
 
 In issue 239:
 
@@ -201,7 +243,9 @@ In issue 239:
 
 ## Rustdoc that this entry holds
 
-Two texts stand in files outside this change. The rustdoc of `ModelOutcome` in `crates/tod-core/src/verbs.rs` says that
-`charge` is "the hold's amount where the settle failed", and it is that amount too where the end commit's reply was lost. The
-rustdoc of `Kernel::provider_call` sends a reader for the commit order to the entry of ticket 241, and the order behind the
-send is this entry's.
+Two texts stand in files outside this change, and a follow-up corrects both. The rustdoc of `ModelOutcome` in
+`crates/tod-core/src/verbs.rs` says that `charge` is "the hold's amount where the settle failed". It is that amount too where
+the end entry committed alone, and where the end commit's reply was lost and the entry was read back. The amount is the
+cautious figure: the spend row alone says whether the hold stands and what was charged. The rustdoc of
+`Kernel::provider_call` sends a reader for the commit order to the entry of ticket 241. That entry keeps the order ahead of
+the send, and the order behind it is this entry's.

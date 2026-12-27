@@ -25,6 +25,8 @@ pub struct Logged<S> {
     inner: Arc<S>,
     gets: Mutex<Vec<(Key, Option<u64>)>>,
     lose: Mutex<bool>,
+    refuse: Mutex<bool>,
+    refused: Mutex<Vec<Transaction>>,
 }
 
 impl<S: RecordStore> Logged<S> {
@@ -33,6 +35,8 @@ impl<S: RecordStore> Logged<S> {
             inner,
             gets: Mutex::new(Vec::new()),
             lose: Mutex::new(false),
+            refuse: Mutex::new(false),
+            refused: Mutex::new(Vec::new()),
         })
     }
 
@@ -50,6 +54,16 @@ impl<S: RecordStore> Logged<S> {
 
     pub fn lose_next_reply(&self) {
         *locked(&self.lose) = true;
+    }
+
+    #[allow(dead_code, reason = "acceptance_p5_model.rs plants the refusal")]
+    pub fn refuse_next_commit(&self) {
+        *locked(&self.refuse) = true;
+    }
+
+    #[allow(dead_code, reason = "acceptance_p5_model.rs reads the refusal")]
+    pub fn refused(&self) -> Vec<Transaction> {
+        locked(&self.refused).clone()
     }
 
     pub fn clear(&self) {
@@ -127,6 +141,10 @@ impl<S: RecordStore> RecordStore for Logged<S> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        if std::mem::take(&mut *locked(&self.refuse)) {
+            locked(&self.refused).push(transaction);
+            return Err(CommitError::Unavailable);
+        }
         let answer = self.inner.commit(transaction);
         let lost = std::mem::take(&mut *locked(&self.lose));
         match answer {

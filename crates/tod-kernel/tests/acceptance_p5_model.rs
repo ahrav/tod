@@ -312,11 +312,15 @@ fn before_commit(store: &Arc<Logged<Hooked>>, n: usize, hook: impl FnOnce() + Se
         .before_commit(move || before_commit(&next, n - 1, hook));
 }
 
+fn refuse_the_row(replies: &LostReply<Logged<Hooked>>, scope: ScopeId) {
+    let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
+    replies.refuse_get_of(Key::Spend(scope), fault);
+}
+
 fn fail_the_end_read(case: &Case, handle: &Handle, request: usize) {
-    let (replies, row) = (handle.replies.clone(), Key::Spend(case.scope));
+    let (replies, scope) = (handle.replies.clone(), case.scope);
     before_commit(&handle.worker.store, request, move || {
-        let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
-        replies.refuse_get_of(row, fault);
+        refuse_the_row(&replies, scope);
     });
 }
 
@@ -766,6 +770,126 @@ impl Verb {
 fn store_gets(handle: &Handle) -> usize {
     let store = Key::Scope(ScopeId::STORE);
     handle.worker.hooked().reads(&store)
+}
+
+mod judge_controls {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use tod_core::records::{Hold, Settle};
+
+    use super::*;
+
+    #[test]
+    fn the_judge_refuses_each_end_commit_out_of_its_shape() {
+        let mut draws = stream("the_judge_refuses_each_end_commit_out_of_its_shape");
+        let policy = policy_at_64(&mut draws);
+        let body = no_text(&mut draws, 100);
+        let guards = "and holds no other guard";
+        let shapes = [
+            ("nothing", ""),
+            ("a fence", guards),
+            ("a missing check", guards),
+            ("a check of another key", guards),
+            (
+                "a third put",
+                "a transaction that puts a Spend row puts nothing else",
+            ),
+            (
+                "another charge",
+                "an end commit settles one hold at its entry's cost",
+            ),
+            (
+                "another task",
+                "an end commit settles a hold placed under its entry's task",
+            ),
+            (
+                "another position",
+                "a hold that names its call names its end entry's run and position",
+            ),
+            ("a hold more", "a put adds or removes one hold"),
+            (
+                "no version",
+                "an end commit puts its entry under Absent and the Spend row at a version",
+            ),
+            ("a guard and no entry", "a settle carries no guard"),
+        ];
+        for (breaks, rule) in shapes {
+            let case = Case::new(policy.clone(), ROOMY);
+            let (rig, run) = (&case.rig, case.run);
+            let (first, second) = (case.handle(), case.handle());
+            let lease = first.worker.lease(rig, case.scope);
+            first.kernel().begin_run(&lease, run, &[]).unwrap();
+            first.records().kill_after(first.records().commits() + 2);
+            let answer = first.provide(&case, &lease, run, &body);
+            assert_eq!(answer, Err(kind_alone(PortErrorKind::OutcomeUnknown)));
+            let (held, version) = spend_of(rig, case.scope).expect("the dead call's hold");
+            let hold = held.holds[0].clone();
+            assert_eq!(hold.call, Some((run, 0)));
+
+            let Settle::Settled(mut row) = held.settle(hold.correlation, hold.amount) else {
+                panic!("the hold settles at its amount")
+            };
+            if breaks == "a hold more" {
+                row = held.clone();
+                let more = Hold::new(rig.correlation(), hold.amount, hold.reserved_at);
+                row.holds.push(more);
+            }
+            let position = u64::from(breaks == "another position");
+            let id = |label| run_entry_id(run, label, position);
+            let mut entry = case.entry(TraceLabel::Request, 0).unwrap();
+            (entry.id, entry.kind) = (id(TraceLabel::Fault), TraceLabel::Fault.kind());
+            entry.cost = hold.amount;
+            match breaks {
+                "another charge" => entry.cost = NOTHING,
+                "another task" => entry.task = second.worker.lease(rig, case.scope).task,
+                _ => {}
+            }
+            let mut absent = vec![id(TraceLabel::Output), id(TraceLabel::LateOutput)];
+            match breaks {
+                "a missing check" => drop(absent.pop()),
+                "a check of another key" => absent[1] = id(TraceLabel::Input),
+                _ => {}
+            }
+            let expect = if breaks == "no version" {
+                Expect::Absent
+            } else {
+                Expect::Version(version)
+            };
+            let mut end = Transaction::new().put(Record::Spend(row), expect);
+            for id in absent {
+                end = end.check(Key::TraceEntry(id), Expect::Absent);
+            }
+            if breaks == "a fence" {
+                end = end.fence(lease.task, lease.token);
+            }
+            if breaks == "a third put" {
+                let mut third = entry.clone();
+                third.id = id(TraceLabel::Input);
+                end = end.put(Record::TraceEntry(third), Expect::Absent);
+            }
+            if breaks != "a guard and no entry" {
+                end = end.put(Record::TraceEntry(entry), Expect::Absent);
+            }
+
+            let bare = Hooked::over(Rig::new().worker_store());
+            case.observer.watch(&bare);
+            let store = if breaks == "no version" {
+                &*bare
+            } else {
+                second.worker.hooked()
+            };
+            match catch_unwind(AssertUnwindSafe(|| store.commit(end))) {
+                Ok(applied) => assert_eq!((breaks, applied), ("nothing", Ok(()))),
+                Err(said) => {
+                    let said = said.downcast_ref::<String>().expect("the rule's message");
+                    assert!(
+                        breaks != "nothing" && said.contains(rule),
+                        "{breaks}: {said}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 mod acceptance {
@@ -2102,11 +2226,15 @@ mod acceptance {
                 if kill == 5 {
                     fail_the_end_read(&case, &first, REQUEST_COMMIT);
                 }
+                let refused = kill.min(5);
                 first
                     .records()
-                    .kill_after(first.records().commits() + kill.min(5) - 1);
+                    .kill_after(first.records().commits() + refused - 1);
                 let answer = first.call(&case, &lease, &killed);
-                assert!(first.records().killed(), "kill {kill} refused a commit");
+                assert!(
+                    first.records().killed(),
+                    "leg {kill}: commit {refused} was refused; legs 5 and 6 share the release guard's"
+                );
                 assert!(
                     !first.replies.get_armed(),
                     "leg {kill}: a placed read failed"
@@ -2142,7 +2270,7 @@ mod acceptance {
                 };
                 assert_eq!(
                     stood, settled,
-                    "kill {kill} settles the turn's cost at kill 6 alone"
+                    "leg {kill}: the turn's cost is settled in leg 6 alone"
                 );
                 let stands = |label| case.entry(label, p).is_some();
                 let entries =
@@ -2164,10 +2292,7 @@ mod acceptance {
                 if kill == 1 {
                     assert!(holds.is_empty(), "a refused reservation holds nothing");
                 } else if kill == 6 {
-                    assert!(
-                        holds.is_empty(),
-                        "the settle ahead of kill 6 released the hold"
-                    );
+                    assert!(holds.is_empty(), "leg 6: the end commit released the hold");
                 } else {
                     let held: Vec<(Cost, _)> = holds
                         .iter()
@@ -5135,11 +5260,15 @@ mod acceptance {
                 if kill == 4 {
                     fail_the_end_read(&case, &first, 2);
                 }
+                let refused = kill.min(4);
                 first
                     .records()
-                    .kill_after(first.records().commits() + kill.min(4) - 1);
+                    .kill_after(first.records().commits() + refused - 1);
                 let answer = first.provide(&case, &lease, case.run, &killed);
-                assert!(first.records().killed(), "kill {kill} refused a commit");
+                assert!(
+                    first.records().killed(),
+                    "leg {kill}: commit {refused} was refused; legs 4 and 5 share the release guard's"
+                );
                 assert!(
                     !first.replies.get_armed(),
                     "leg {kill}: a placed read failed"
@@ -5712,6 +5841,105 @@ mod acceptance {
         }
 
         #[test]
+        fn an_end_commit_that_fails_unapplied_is_settled_alone() {
+            let mut draws = stream("an_end_commit_that_fails_unapplied_is_settled_alone");
+            let policy = policy_at_64(&mut draws);
+            let body = no_text(&mut draws, 100);
+            let ends = [
+                "the first try",
+                "a try behind a peer's hold",
+                "the entry alone",
+                "the late output",
+            ];
+            for (end, clock) in ends.into_iter().flat_map(|end| [(end, false), (end, true)]) {
+                let leg = format!("{end}, a failed clock {clock}");
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let store = handle.worker.store.clone();
+                let fail = move || {
+                    if clock {
+                        store.inner().fail_next_clock(PortErrorKind::Unavailable);
+                    } else {
+                        store.refuse_next_commit();
+                    }
+                };
+                let (mut attempts, mut holds) = (vec![Ok(()), Ok(())], vec![]);
+                match end {
+                    "a try behind a peer's hold" => {
+                        let rival = peer.worker.lease(&case.rig, case.scope);
+                        let (kernel, id) = (peer.worker.kernel.clone(), case.rig.correlation());
+                        let amount = Cost::from_billionths(400_000);
+                        before_commit(&handle.worker.store, 3, move || {
+                            let held = kernel.reserve_spend(&rival, id, amount);
+                            assert_eq!(held, Ok(()), "the peer's hold lands");
+                            fail();
+                        });
+                        attempts.push(Err(CommitError::Conflict(Key::Spend(case.scope))));
+                        holds.push(400_000);
+                    }
+                    "the late output" => {
+                        let mut entry = case.entry(TraceLabel::Checkpoint, 0).unwrap();
+                        entry.id = run_entry_id(case.run, TraceLabel::Input, 1);
+                        entry.kind = TraceLabel::Input.kind();
+                        attempts.push(Err(CommitError::Conflict(Key::TraceEntry(entry.id))));
+                        let put = peer_put(&case.rig, Record::TraceEntry(entry));
+                        before_commit(&handle.worker.store, 3, move || {
+                            put();
+                            fail();
+                        });
+                    }
+                    "the entry alone" => {
+                        fail_the_end_read(&case, &handle, 2);
+                        case.inside_the_send(fail);
+                    }
+                    _ => {
+                        case.inside_the_send(fail);
+                    }
+                }
+                attempts.push(Ok(()));
+                let tried = handle.worker.hooked().commit_attempts().len();
+                handle.replies.record_applied();
+                let kind = if clock {
+                    PortErrorKind::Unavailable
+                } else {
+                    PortErrorKind::OutcomeUnknown
+                };
+                assert_eq!(
+                    handle.provide(&case, &lease, case.run, &body),
+                    Err(kind_alone(kind)),
+                    "{leg}: the caller reads the failure"
+                );
+                assert!(!handle.replies.get_armed(), "{leg}: a placed read failed");
+                let refused = handle.worker.store.refused();
+                let refused: Vec<usize> = refused.iter().map(|tx| tx.puts().len()).collect();
+                let faults = handle.worker.hooked().ran().clock_faults;
+                let puts = if end == "the entry alone" { 1 } else { 2 };
+                let want = if clock { (vec![], 1) } else { (vec![puts], 0) };
+                assert_eq!((refused, faults), want, "{leg}: the end commit failed");
+                assert_eq!(
+                    handle.worker.hooked().commit_attempts()[tried..],
+                    attempts,
+                    "{leg}: the hold, the request, a conflict where one is placed and the settle"
+                );
+                let applied = handle.replies.take_applied();
+                let settle = applied.last().expect("the settle applied");
+                let shape = (applied.len(), settle.puts().len(), settle.guards().len());
+                assert_eq!(shape, (3, 1, 0), "{leg}: the settle stands alone");
+                let ends = [
+                    TraceLabel::Output,
+                    TraceLabel::Fault,
+                    TraceLabel::LateOutput,
+                ];
+                let stand = ends.map(|label| case.entry(label, 0).is_some());
+                assert_eq!(stand, [false; 3], "{leg}: no end entry stands");
+                case.spent(&holds, 228_000);
+                assert_eq!(case.stand_in().forwards().len(), 1, "{leg}: one send");
+            }
+        }
+
+        #[test]
         fn a_fault_whose_end_commit_s_reply_is_lost_is_read_back() {
             let mut draws = stream("a_fault_whose_end_commit_s_reply_is_lost_is_read_back");
             let policy = policy_at_64(&mut draws);
@@ -5728,12 +5956,11 @@ mod acceptance {
                 handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
                 let placed = ModelError::new(fault, "a placed fault");
                 case.stand_in().fail_next(placed);
-                let (replies, row) = (handle.replies.clone(), Key::Spend(case.scope));
+                let (replies, scope) = (handle.replies.clone(), case.scope);
                 before_commit(&handle.worker.store, 3, move || {
                     replies.lose_next();
                     if unread {
-                        let fault = PortError::new(PortErrorKind::Unavailable, "a placed fault");
-                        replies.refuse_get_of(row, fault);
+                        refuse_the_row(&replies, scope);
                     }
                 });
                 let tried = handle.worker.hooked().commit_attempts().len();
@@ -5771,7 +5998,15 @@ mod acceptance {
             let mut draws = stream("a_killed_end_commit_takes_no_peer_s_entry_for_its_own");
             let policy = policy_at_64(&mut draws);
             let body = no_text(&mut draws, 100);
-            for differs in ["payload", "cost", "task", "run", "kind", "standing hold"] {
+            for differs in [
+                "nothing",
+                "payload",
+                "cost",
+                "task",
+                "run",
+                "kind",
+                "standing hold",
+            ] {
                 let case = Case::new(policy.clone(), ROOMY);
                 let rig = &case.rig;
                 let (handle, peer) = (case.handle(), case.handle());
@@ -5787,7 +6022,8 @@ mod acceptance {
                 before_commit(&handle.worker.store, 3, move || {
                     let request = run_entry_id(run, TraceLabel::Request, 0);
                     let mut entry = entry_at(&store, request).expect("the request stands");
-                    let own = PayloadRef::Stored(ContentHash::of(b"server"));
+                    let name = ModelFault::Server.as_str().as_bytes();
+                    let own = PayloadRef::Stored(ContentHash::of(name));
                     let payload = std::mem::replace(&mut entry.payload_ref, own);
                     let held = spend_in(&store, scope).holds.remove(0);
                     (entry.id, entry.kind) = (end, TraceLabel::Fault.kind());
@@ -5803,7 +6039,7 @@ mod acceptance {
                     let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
                     assert_eq!(store.commit(put), Ok(()), "the peer's entry lands");
                     if differs != "standing hold" {
-                        let settled = kernel.settle_spend(scope, held.correlation, NOTHING);
+                        let settled = kernel.settle_spend(scope, held.correlation, held.amount);
                         assert_eq!(settled, Ok(()), "the peer settles the call's hold");
                     }
                     let rows = [Key::TraceEntry(end), Key::Spend(scope)];
@@ -5812,10 +6048,18 @@ mod acceptance {
                 let records = handle.records();
                 records.kill_after(records.commits() + 2);
                 let tried = handle.worker.hooked().commit_attempts().len();
+                let want = if differs == "nothing" {
+                    Ok(ModelOutcome::Faulted {
+                        recovery: ModelRecovery::Retry,
+                        charge: Cost::from_billionths(356_000),
+                    })
+                } else {
+                    Err(kind_alone(PortErrorKind::OutcomeUnknown))
+                };
                 assert_eq!(
                     handle.provide(&case, &lease, case.run, &body),
-                    Err(kind_alone(PortErrorKind::OutcomeUnknown)),
-                    "{differs}: the caller reads the error"
+                    want,
+                    "{differs}: the fault where each compared field matches, or the error"
                 );
                 assert!(records.killed(), "{differs}: the end commit was refused");
                 let dead = Err(CommitError::Unavailable);
