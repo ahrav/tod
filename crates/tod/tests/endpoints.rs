@@ -2857,6 +2857,7 @@ mod figures_of_a_pass {
             let document = published(&wired, &figures(&wired));
             let source = still_healthy(&document);
             assert_eq!(source["oldest_pending_age_ms"], age);
+            assert_eq!(source["state"], "busy", "under the stale bound");
             assert_eq!(source["pending_after_ms"], BOUND, "the stored figure");
             assert_eq!(source["old_work"], old, "at an age of {age} ms");
             clock.advance(1);
@@ -2885,6 +2886,18 @@ mod figures_of_a_pass {
             assert_eq!(source["pending_after_ms"], BOUND);
             assert_eq!(source["old_work"], false, "the stored onset: {onset:?}");
         }
+        let old_work = || {
+            let read = stepper.figures(&wired.opened.spool, GateCounts::default());
+            read.old_work
+        };
+        calls.fail_now();
+        assert_eq!(old_work(), None, "an empty source behind the store's clock");
+        calls.fail_get(Key::Scope(support::registered(&*wired.opened.records)));
+        assert_eq!(
+            old_work(),
+            None,
+            "an empty source behind the cursor's scope"
+        );
         drop(stepper);
         drop(wired);
         case.finish();
@@ -2914,7 +2927,9 @@ mod figures_of_a_pass {
         assert_eq!(ended, 0, "the loop ends at its first wait");
         let behind = std::fs::read(wired.layout.health()).expect("the health file");
         assert_eq!(behind, file, "the file's bytes behind the loop's pass");
-        let shown = serde_json::from_slice(&board.shown.bytes()).expect("the loop's document");
+        let shown: serde_json::Value =
+            serde_json::from_slice(&board.shown.bytes()).expect("the loop's document");
+        assert_eq!(shown["passes"], 1, "the document behind the loop's pass");
         paused(&shown, true);
         support::resume(&wired.layout, &clock);
         rescoped(&wired, |scope| {
@@ -2936,7 +2951,7 @@ mod figures_of_a_pass {
         let stepper = stepper(&wired, &calls);
         let read = || {
             let read = stepper.figures(&wired.opened.spool, GateCounts::default());
-            let source = intake(&published(&wired, &read)).clone();
+            let source = still_healthy(&published(&wired, &read)).clone();
             let names = [
                 "state",
                 "oldest_pending_age_ms",
@@ -2950,7 +2965,9 @@ mod figures_of_a_pass {
         };
         let (age, bound) = (Some(BOUND + 1), Some(BOUND));
         let all = members("paused", age, bound, Some(true));
+        let ahead = calls.count();
         assert_eq!(read(), all, "no read failed");
+        assert_eq!(calls.count() - ahead, 9, "the store calls of one pass");
         let failed = |age, bound, old| members("unreadable", age, bound, old);
         calls.fail_now();
         assert_eq!(read(), failed(None, bound, None), "the store's clock");

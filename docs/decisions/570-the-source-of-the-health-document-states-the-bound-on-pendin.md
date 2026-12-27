@@ -100,12 +100,14 @@ whose clock the case moves, with a stored bound of 20,000 ms:
 - `the_source_shows_the_cursors_bound_and_reads_old_work_1_ms_past_it`: the stored bound, the comparison at the bound and
   1 ms past it, and no stored onset.
 - `an_empty_source_reads_no_old_work_beside_a_stored_onset_with_no_further_store_call`: `false` where nothing is pending,
-  also beside a stored onset, in nine store calls a pass, as before this change.
+  also beside a stored onset, in nine store calls a pass, as before this change; and null there behind a failed read of
+  the clock or of the cursor's scope.
 - `old_work_reads_true_under_each_pause_and_the_loop_leaves_the_health_file`: both pauses, and the file's bytes behind a
   pass of the loop.
-- `a_failed_read_of_the_clock_the_summary_or_the_cursors_root_reads_null_old_work`: the nulls.
+- `a_failed_read_of_the_clock_the_summary_or_the_cursors_root_reads_null_old_work`: the nulls beside a pending event, and
+  the same nine store calls where no read fails.
 
-The first three also read `status` and `reason` as the last write of the health file left them.
+Each also reads `status` and `reason` as the last write of the health file left them.
 
 ## The landed lines of the cases that change
 
