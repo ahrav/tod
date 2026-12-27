@@ -575,6 +575,20 @@ mod seeking_take_in {
     }
 
     #[test]
+    fn a_check_dated_ahead_of_the_store_s_clock_is_stored_anew() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        let (mut cursor, _) = stored(&rig);
+        cursor.checked_at = Some(Timestamp::from_millis(START + STALE_MS));
+        rig.put(Record::SourceCursor(cursor));
+        let (version, _) = check(&rig);
+        set(&rig, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 1, Some(1)));
+        assert_eq!(stored(&rig).0.position, Position::START);
+    }
+
+    #[test]
     fn an_empty_chunk_behind_a_repeat_in_one_pass_spares_its_commit() {
         let rig = rig(STALE_MS);
         rig.leased_task("held");
@@ -817,31 +831,6 @@ mod seeking_take_in {
             assert_eq!(check(&rig), taken, "{stale}: the take-in beside the run");
             reads(&rig, HealthState::Busy, SourceState::Busy);
         }
-    }
-
-    #[test]
-    fn a_stored_check_ahead_of_the_store_s_reading_is_fresh_and_its_commit_is_spared() {
-        let rig = rig(STALE_MS);
-        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
-        let ahead = BOUND_MS + 1;
-        let (mut cursor, _) = stored(&rig);
-        cursor.checked_at = Some(Timestamp::from_millis(START + ahead));
-        rig.put(Record::SourceCursor(cursor));
-        let kept = check(&rig);
-        assert_eq!(
-            kept.1,
-            Some(ahead),
-            "a check newer than the store's reading"
-        );
-        for at in [0, 1, ahead, ahead + BOUND_MS] {
-            set(&rig, at);
-            assert_eq!(worker.pass().did, PassKind::Idle, "{at}");
-            assert_eq!(check(&rig), kept, "{at}");
-        }
-        let past = ahead + BOUND_MS + 1;
-        set(&rig, past);
-        assert_eq!(worker.pass().did, PassKind::Idle);
-        assert_eq!(check(&rig), (kept.0 + 1, Some(past)));
     }
 
     #[test]

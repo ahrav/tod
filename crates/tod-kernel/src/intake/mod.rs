@@ -196,8 +196,8 @@ impl Kernel {
         }
         let checked_at = self.now()?;
         let fresh = |at: Timestamp| {
-            let age = checked_at.as_millis().saturating_sub(at.as_millis());
-            age <= cursor.stale_after_ms / FRESH_SHARE
+            let age = checked_at.as_millis().checked_sub(at.as_millis());
+            age.is_some_and(|age| age <= cursor.stale_after_ms / FRESH_SHARE)
         };
         if chunk.seeking
             && end == start
