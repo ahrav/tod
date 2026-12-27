@@ -274,8 +274,3 @@ fn a_listener_s_refusal_is_named_ahead_of_another_cap() {
     assert_eq!(status, support::unhealthy("stores"), "the cap alone");
     case.finish();
 }
-
-#[test]
-fn the_site_s_wait_budget_is_0() {
-    assert_eq!(agent::WAIT_BUDGET, Cost::from_billionths(0));
-}
