@@ -4353,9 +4353,10 @@ mod the_host_reads {
         });
         drop(held);
         #[cfg(feature = "host-os")]
-        let expected = (Err(Some(29)), Ok(false), Some((Ok(true), Ok(true))));
+        let expected = (Err(Some(29)), Ok(false), Some((Ok(()), Ok(true))));
         #[cfg(not(feature = "host-os"))]
         let expected = (Ok(false), Ok(false), None);
+        let on_lease = on_lease.map(|(advice, lease)| (advice.map(drop), lease));
         assert_eq!((on_pipe, on_plain, on_lease), expected);
         fs::remove_file(&path).expect("the file is removed");
         case.finish(&[], &[]);
@@ -5611,7 +5612,7 @@ mod the_set_ups_syncs {
         assert!(whole.len() > 3 && length(&log) > 0, "an index and a log");
         let held = [&main, &log].map(|path| fs::File::open(path).expect("a held file"));
         let cached = tod_store_sqlite::read_held(&held[0], &held[1], &main);
-        assert_eq!(cached, Some(None), "the cached pair is judged and silent");
+        assert_eq!(cached, Some(tod_store_sqlite::HeldRead::Silent));
         drop(held);
         VOLUME.set((main.clone(), lost));
         let fns = HostFns {

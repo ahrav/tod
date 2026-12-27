@@ -13,11 +13,9 @@ pub mod cache;
 pub mod exchange;
 #[allow(unsafe_code)]
 pub mod nowait;
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-pub mod residency;
-
-#[cfg(unix)]
-pub const INDEX_OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+mod residency;
 
 use std::fmt;
 use std::fs::File;

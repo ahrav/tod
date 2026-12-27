@@ -46,13 +46,15 @@ pub fn sole(_: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(target_os = "linux")]
+/// Asks Linux to drop the file's cached pages. `Ok(true)` requires a successful advice and a count of zero cached
+/// pages across the whole file. Remaining cached pages or an unavailable count yield `Ok(false)`.
 pub fn drop_cached(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     // SAFETY: `posix_fadvise` takes the descriptor and three integers and reads no memory of the caller; the
     // descriptor stays open across the call, since `file` is borrowed for it.
     let answer = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     match answer {
-        0 => Ok(true),
+        0 => Ok(matches!(crate::residency::cached_pages(file), Ok(0))),
         number => Err(io::Error::from_raw_os_error(number)),
     }
 }

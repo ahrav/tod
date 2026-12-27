@@ -68,13 +68,15 @@ name with `O_NOFOLLOW` and `O_NONBLOCK`, which follow no link in the last part o
 path and wait at no pipe. It writes only where the opened file has the device and the inode of the entry that it looked at,
 and it reads kind, link count and length again from the opened file, by the same rule. So a link, a pipe or another file
 that takes the name behind the look ends the step with `Error::Uncut`. That look at the opened file is a snapshot too: a
-hard link added to the file behind it goes unseen. On a target for which the build supplies no safe open flags the
-step cuts nothing and ends with `Error::Uncut`. Ahead of the resize it takes the engine's lock on the opened file: see
+hard link added to the file behind it goes unseen. The Unix store build requires both flags to be nonzero. Ahead of
+the resize it takes the engine's lock on the opened file: see
 "The cut" and "What the lock gives" below. A failed cut, a refused lock among them, ends the step with `Error::Uncut`,
 which holds the main file.
 
 **The read.** `read_held` takes the open descriptors of a main file and its log with the main file's path. It opens
-neither file again, finds the index by name, and gives the answer of `read_pair` inside a `Some`. Both hand their
+neither file again and finds the index by name. `None` means the pair could not be judged. `Some(HeldRead::Silent)`
+means a judged pair with no mismatch. `HeldRead::Mismatch` carries the diagnostic word. `HeldRead::ShortIndex`
+also reports `index`, but the same header shows that its frame counts cannot justify a cut. Both reads hand their
 descriptors to one private function, `read_files`, and `read_pair` keeps its answer for every pair. `HostFns` gains no
 member: `HostFns::drop_logs` hands two functions to the step by name, the adapter's `read_held` and the host's
 `tod_host_os::cache::lock_index`. In a build without the feature `host-os` the second answers `Unsupported`; there `sole`
@@ -83,8 +85,10 @@ of `HostFns::system()` proves nothing, so the step reaches no cut.
 `read_held` answers `None` where it could not judge the pair: a clone, a read of the metadata, an open of the index or a
 read of a page failed, an entry other than a regular file has the index's name, or the main file's page size or the log
 gives no walk. When the four reads are silent and the index counts any copied frames, a judged pair requires
-`copied <= admitted <= valid committed frames`. If that comparison fails, `read_held` answers `None` and `read_pair` stays silent. The four words go
-ahead of that check. A pair with no index, a short index or an index of other salts has a count of 0 and is judged. The
+`copied <= admitted <= valid committed frames`. If that comparison fails, `read_held` answers `None` and `read_pair` stays silent.
+When the second read finds an index mismatch, it checks the counts of the header that produced the mismatch. A changed
+digest still reports a moved WAL first; a short WAL with an unchanged digest refuses by `index` instead of authorizing a cut.
+A pair with no index, a short index or an index of other salts has a count of 0 and is judged. The
 check shows lost frames only as of the index that stands, which the engine never syncs, so a log that passes it can lack
 frames all the same. A pair whose rows the fourth read does not know, such as the spool's and a compartment's, and a pair
 past that read's budget count as judged, since `cover`, `index` and `tail` were silent over them.
@@ -141,7 +145,7 @@ and the admitted count to be at most the number of valid committed frames before
 It obtains both counts from the same index read. With no copied frame there is no page on which `index` can report a mismatch.
 
 **What the text gives up and what the step keeps.** A store in state 2 whose files are read cold needs a whole copy, as
-with the step of entry 386, although its log holds every frame. The warm start over state 2 comes up by the step's own
+with the step of entry 386, although its log holds every frame. When the host confirms WAL eviction, the warm start over state 2 comes up by the step's own
 cut.
 
 **The procedure follows the text.** In `docs/runbook/a-start-refused-by-the-word-rows.md` a line with `index` takes steps
@@ -266,8 +270,8 @@ over copies of a store's files.
   a log from the volume. Both digests can also read the same cached log page. The system therefore checks the kernel's
   page-cache count over the whole log immediately after advice. Linux provides `cachestat` from version 6.5. When a page
   remains, or the kernel, syscall filter, or target ABI cannot supply the count,
-  an unchanged digest cannot authorize a cut. A stopped-root word preserves the spool's index in that case, including
-  its evidence for a start after remount. Where a device reports
+  an unchanged digest cannot authorize a cut. A stopped-root word leaves the spool's index untouched in that case.
+  After remount, the next start can use only the index bytes the volume retained. Where a device reports
   its write errors, the advice drops a clean cached page that the volume lacks, so `rows` can refuse a record store whose log holds the frames.
 - **A read that fails** gives no word, as in entry 482. The ticket's Scope item 9 says that behind a first read that
   could not read, a second read's `index` over a log that held earns a cut over a pair that no read judged. This entry
@@ -487,7 +491,7 @@ or reads a clock.
 | `a_look_at_the_index_that_fails_...` of `crates/tod/src/stores.rs` | an index whose name is too long to look at ends the step with `Uncut`, the main file and the error's kind |
 | `a_digest_tells_...` of `crates/tod/src/stores.rs` | the digest tells a change of the first and of the last byte of a log of two pieces |
 | A22 of `crates/tod-store-sqlite/src/tests.rs` | `read_held` answers as `read_pair` does over a laying of each of the four words, over their sound pairs and over a log of 32 bytes, with both names taken away |
-| A23 of `crates/tod-store-sqlite/src/tests.rs` | over a record store and over a store whose rows the fourth read does not know, `read_held` answers `Some(None)` where each file reads and where no index stands, and `None` where the main file or the log does not read and where a link has the index's name |
-| A24 of `crates/tod-store-sqlite/src/tests.rs` | over a log of 32 bytes, `read_held` answers `Some(None)` beside a whole main file and `None` beside one of 2,048 bytes, of which the fourth read cannot load a page |
-| A25 of `crates/tod-store-sqlite/src/tests.rs` | over a log of three valid frames beside their whole pass, `read_held` answers `Some(None)` at a copied count of three and `None` at four, and `read_pair` is silent at both |
+| A23 of `crates/tod-store-sqlite/src/tests.rs` | over a record store and over a store whose rows the fourth read does not know, `read_held` answers `Some(HeldRead::Silent)` where each file reads and where no index stands, and `None` where the main file or the log does not read and where a link has the index's name |
+| A24 of `crates/tod-store-sqlite/src/tests.rs` | over a log of 32 bytes, `read_held` answers `Some(HeldRead::Silent)` beside a whole main file and `None` beside one of 2,048 bytes, of which the fourth read cannot load a page |
+| A25 of `crates/tod-store-sqlite/src/tests.rs` | over a log of three valid frames beside their whole pass, `read_held` answers `Some(HeldRead::Silent)` at a copied count of three and `None` at four, and `read_pair` is silent at both |
 | `a_page_that_the_rows_cannot_load_...` of `crates/tod-store-sqlite/src/tests.rs` | a page of the main file that does not load is an error of the fourth read |

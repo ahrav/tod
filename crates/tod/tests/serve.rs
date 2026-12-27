@@ -11546,12 +11546,25 @@ mod the_status_judges_a_root_as_a_start_does {
         #[test]
         fn s18_a_log_that_was_short_ahead_of_the_first_digest_earns_no_cut_and_is_refused_by_index()
         {
-            for partial in [false, true] {
-                short_before_digest(partial);
-            }
+            short_before_digest(Checkpoint::Full);
+            short_before_digest(Checkpoint::Partial);
         }
 
-        fn short_before_digest(partial: bool) {
+        #[test]
+        fn s18_a_larger_admitted_count_on_the_second_read_earns_no_cut() {
+            short_before_digest(Checkpoint::PartialAfterAdvice);
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Checkpoint {
+            Full,
+            Partial,
+            PartialAfterAdvice,
+        }
+
+        fn short_before_digest(checkpoint: Checkpoint) {
+            let partial = checkpoint != Checkpoint::Full;
+            let changed_index = checkpoint == Checkpoint::PartialAfterAdvice;
             ADVICES.set(0);
             let records = Records::new(if partial {
                 "lost-writes-short-partial"
@@ -11602,9 +11615,30 @@ mod the_status_judges_a_root_as_a_start_does {
             log.resize(cached.0[1].len(), 0);
             fs::write(log_of(&main), &log).expect("the volume's log");
             holds(&main, &moment.0[0], &log);
+            if changed_index {
+                let index = beside(&main, "-shm");
+                fs::rename(&index, beside(&main, "-next-index")).expect("keep the later index");
+                fs::write(index, &moment.0[2]).expect("the index admitting the prefix");
+                let held =
+                    [&main, &log_of(&main)].map(|path| File::open(path).expect("a held file"));
+                assert_eq!(
+                    tod_store_sqlite::read_held(&held[0], &held[1], &main),
+                    Some(tod_store_sqlite::HeldRead::Silent)
+                );
+            }
             assert_eq!(tod_store_sqlite::read_pair(&main), None, "the cached pair");
             let counting = HostFns {
-                advise: counted,
+                advise: if changed_index {
+                    |file| {
+                        let main = advised(file)?;
+                        if !main.to_string_lossy().ends_with("-wal") {
+                            fs::rename(beside(&main, "-next-index"), beside(&main, "-shm"))?;
+                        }
+                        counted(file)
+                    }
+                } else {
+                    counted
+                },
                 ..fns()
             };
             refuses(&case, counting, &main, &cached.0[2], INDEX);

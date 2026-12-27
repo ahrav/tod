@@ -24,17 +24,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-#[cfg(feature = "host-os")]
-use tod_host_os::INDEX_OPEN_FLAGS;
-#[cfg(not(feature = "host-os"))]
-use tod_store_sqlite::READ_FLAGS as INDEX_OPEN_FLAGS;
-use tod_store_sqlite::{HostClock, SqliteStore, system_clock};
+use tod_store_sqlite::{HeldRead, HostClock, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
 const PIECE: usize = 1 << 20;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
+const INDEX_OPEN_FLAGS: i32 = {
+    assert!(libc::O_NOFOLLOW != 0 && libc::O_NONBLOCK != 0);
+    libc::O_NOFOLLOW | libc::O_NONBLOCK
+};
 
 #[derive(Debug)]
 pub struct Stores {
@@ -288,7 +288,7 @@ pub fn drop_logs(
     sole: fn(&Path) -> io::Result<Option<File>>,
     advise: fn(&File) -> io::Result<bool>,
     leased: fn(&File) -> io::Result<bool>,
-    read: fn(&File, &File, &Path) -> Option<Option<&'static str>>,
+    read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
     let mut held = Vec::new();
@@ -315,7 +315,7 @@ pub fn drop_logs(
     let mut judged = Vec::new();
     for (main, main_lease, log_lease) in &held {
         let found = read(main_lease, log_lease, main);
-        if let Some(Some(word)) = found {
+        if let Some(word) = found.and_then(HeldRead::word) {
             return Err(Error::Told((*main).clone(), word));
         }
         judged.push(found.is_some());
@@ -329,7 +329,8 @@ pub fn drop_logs(
         read_back(main, main_lease, log_lease)?;
         advise(main_lease).map_err(|error| log_error(main, error))?;
         let cold = advise(log_lease).map_err(|error| log_error(main, error))?;
-        if read(main_lease, log_lease, main) != Some(Some("index")) {
+        let after = read(main_lease, log_lease, main);
+        if after.and_then(HeldRead::word) != Some("index") {
             continue;
         }
         if digest(log_lease).map_err(|error| log_error(main, error))? != first {
@@ -337,7 +338,7 @@ pub fn drop_logs(
         }
         if judged {
             read_back(main, main_lease, log_lease)?;
-            if !cold {
+            if !cold || after == Some(HeldRead::ShortIndex) {
                 return Err(Error::Told((*main).clone(), "index"));
             }
             cut_index(main, lock).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
@@ -375,7 +376,10 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     if left(named) {
         return Ok(());
     }
-    let file = open_index(index, INDEX_OPEN_FLAGS)?;
+    let file = File::options()
+        .write(true)
+        .custom_flags(INDEX_OPEN_FLAGS)
+        .open(index)?;
     let found = file.metadata()?;
     if !Lock::matches_identity(&found, (named.dev(), named.ino())) {
         return Err(ErrorKind::NotFound.into());
@@ -385,13 +389,6 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     }
     lock(&file)?;
     file.set_len(CUT)
-}
-
-fn open_index(index: &Path, flags: i32) -> io::Result<File> {
-    if flags == 0 {
-        return Err(ErrorKind::Unsupported.into());
-    }
-    File::options().write(true).custom_flags(flags).open(index)
 }
 
 fn beside(main: &Path, suffix: &str) -> PathBuf {
@@ -795,11 +792,16 @@ mod tests {
 
     use std::sync::Arc;
 
+    use tod_store_sqlite::HeldRead::{self, Mismatch, Silent};
     use tod_store_sqlite::system_clock;
 
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
     };
+
+    fn index_read(mismatch: bool) -> Option<HeldRead> {
+        Some(if mismatch { Mismatch("index") } else { Silent })
+    }
 
     fn scratch(case: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");
@@ -1723,7 +1725,7 @@ mod tests {
                 false => Ok(true),
             }
         };
-        let read: fn(&File, &File, &Path) -> Option<Option<&'static str>> = |main, log, path| {
+        let read: fn(&File, &File, &Path) -> Option<HeldRead> = |main, log, path| {
             let mut plan = PLAN.get();
             let of_short = SHORT.with_borrow(|short| path == short);
             let parts = match of_short {
@@ -1736,10 +1738,10 @@ mod tests {
                 let [word, next] = plan.words;
                 plan.words = [next, None];
                 PLAN.set(plan);
-                return Some(word);
+                return Some(word.map_or(Silent, Mismatch));
             }
             called("read the next".to_owned());
-            Some(None)
+            Some(Silent)
         };
         let lock: fn(&File) -> std::io::Result<()> = |file| {
             let index = SHORT.with_borrow(|main| super::beside(main, "-shm"));
@@ -1970,17 +1972,6 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_index_open_flags_refuse_before_resolving_the_name() {
-        let case = scratch("no-cut-flags");
-        let absent = case.path().join("absent");
-        assert_eq!(
-            super::open_index(&absent, 0).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
-        case.remove(&[], &[case.path().to_path_buf()]).unwrap();
-    }
-
-    #[test]
     fn the_cut_writes_the_index_that_it_looked_at_and_no_other_entry_at_its_name() {
         let case = scratch("cut-names");
         let [index, moved, other] = ["a-shm", "moved", "other"].map(|name| case.path().join(name));
@@ -1988,13 +1979,6 @@ mod tests {
         fs::write(&other, [8; 200]).expect("another file");
         let named = fs::symlink_metadata(&index).expect("the look at the index");
         let cut = || super::cut_named(&index, &named, |_| Ok(())).map_err(|error| error.kind());
-        if super::INDEX_OPEN_FLAGS == 0 {
-            assert_eq!(cut(), Err(ErrorKind::Unsupported));
-            assert_eq!(fs::read(&index).expect("the unchanged index"), [7; 200]);
-            case.remove(&[index, other], &[case.path().to_path_buf()])
-                .unwrap();
-            return;
-        }
         let whole = |leg: &str| {
             assert_eq!(fs::read(&moved).expect("the index"), [7; 200], "{leg}");
             assert_eq!(fs::read(&other).expect("the other"), [8; 200], "{leg}");
@@ -2124,7 +2108,7 @@ mod tests {
             |_| Ok(true),
             |_, _, _| {
                 READS.set(READS.get() + 1);
-                Some((READS.get() == 2).then_some("index"))
+                index_read(READS.get() == 2)
             },
             |file| panic!("a lock of {file:?}"),
         );
@@ -2176,9 +2160,9 @@ mod tests {
                 let behind = STEPS.with_borrow(|steps| steps.contains(&advice));
                 stepped("read", main);
                 match (behind, part(main)) {
-                    (true, _) => Some(Some("index")),
+                    (true, _) => Some(Mismatch("index")),
                     (false, "main") => None,
-                    (false, _) => Some(None),
+                    (false, _) => Some(Silent),
                 }
             },
             |_| Ok(()),
@@ -2215,7 +2199,7 @@ mod tests {
                 let log = super::beside(path, "-wal");
                 let first = fs::read(&log).expect("the log") == b"x";
                 fs::write(&log, "y").expect("another byte in the log");
-                (!first).then_some(Some("index"))
+                (!first).then_some(Mismatch("index"))
             },
             |file| panic!("a lock of {file:?}"),
         );
@@ -2235,7 +2219,7 @@ mod tests {
             |main, _, _| {
                 let first = STEPS.with_borrow(Vec::is_empty);
                 stepped("read", main);
-                first.then_some(None)
+                first.then_some(Silent)
             },
             |file| panic!("a lock of {file:?}"),
         );
@@ -2290,7 +2274,7 @@ mod tests {
                 |main, _, _| {
                     let first = STEPS.with_borrow(Vec::is_empty);
                     stepped("read", main);
-                    Some((!first).then_some("index"))
+                    index_read(!first)
                 },
                 |file| {
                     let length = file.metadata().expect("the index").len();
@@ -2328,7 +2312,7 @@ mod tests {
             |_| Ok(true),
             |_, _, _| {
                 READS.set(READS.get() + 1);
-                Some((READS.get() == 2).then_some("index"))
+                index_read(READS.get() == 2)
             },
             |file| panic!("a lock of {file:?}"),
         );

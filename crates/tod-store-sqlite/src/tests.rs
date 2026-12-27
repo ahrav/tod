@@ -13684,7 +13684,7 @@ mod directory_sync {
                     }
                     for turn in ["first", "second"] {
                         let read = read_held(&held[0], &held[1], &main).expect("a judged pair");
-                        assert_eq!(read, word, "row {at}: the {turn} read");
+                        assert_eq!(read.word(), word, "row {at}: the {turn} read");
                     }
                     remove(&dir);
                 }
@@ -13708,7 +13708,7 @@ mod directory_sync {
                         file.expect("a descriptor that reads nothing")
                     });
                     let read = |stands: &File, logged: &File| read_held(stands, logged, &main);
-                    let silent = Some(None);
+                    let silent = Some(crate::HeldRead::Silent);
                     assert_eq!(read(&held[0], &held[1]), silent, "{kind}: each file reads");
                     assert_eq!(read(&unread[0], &held[1]), None, "{kind}: the main file");
                     assert_eq!(read(&held[0], &unread[1]), None, "{kind}: the log");
@@ -13728,7 +13728,10 @@ mod directory_sync {
                 let row = same(tree.leaves[1].1[0]);
                 let files = life(&dir, &clock, |store| commit(store, [row]));
                 remove(&dir);
-                for (length, answer) in [(files.main.len(), Some(None)), (2_048, None)] {
+                for (length, answer) in [
+                    (files.main.len(), Some(crate::HeldRead::Silent)),
+                    (2_048, None),
+                ] {
                     let dir = image(&files.main[..length], &files.log[..32], &files.index);
                     let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
                     let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
@@ -13741,7 +13744,7 @@ mod directory_sync {
             #[test]
             fn a25_a_held_pair_whose_index_counts_more_frames_than_its_log_holds_is_not_judged() {
                 let (_, passed) = lives(3, Second::Passes);
-                for (copied, answer) in [(3_u32, Some(None)), (4, None)] {
+                for (copied, answer) in [(3_u32, Some(crate::HeldRead::Silent)), (4, None)] {
                     let mut index = passed.index.clone();
                     index[96..100].copy_from_slice(&copied.to_ne_bytes());
                     let dir = image(&passed.main, &passed.log, &index);
@@ -13762,9 +13765,19 @@ mod directory_sync {
                 files.pass(1);
                 let prefix = files.frame(2).0;
                 for (main, length, answer, word) in [
-                    (&files.main, files.log.len(), Some(None), None),
+                    (
+                        &files.main,
+                        files.log.len(),
+                        Some(crate::HeldRead::Silent),
+                        None,
+                    ),
                     (&files.main, prefix, None, None),
-                    (&older, prefix, Some(Some("index")), Some("index")),
+                    (
+                        &older,
+                        prefix,
+                        Some(crate::HeldRead::ShortIndex),
+                        Some("index"),
+                    ),
                 ] {
                     let dir = image(main, &files.log[..length], &files.index);
                     let (main, log) = (dir.join(FILE_NAME), super::log(&dir));

@@ -164,7 +164,7 @@ fn drop_cached_answers_the_systems_word() {
     let pipe = File::from(OwnedFd::from(read));
     let (on_file, on_pipe) = (drop_cached(&file), drop_cached(&pipe));
     if cfg!(target_os = "linux") {
-        assert_eq!(on_file.ok(), Some(true), "a regular file");
+        on_file.expect("the advice succeeds on a regular file");
         assert_eq!(fs::read(&path).expect("the file reads"), bytes);
         let refused = on_pipe.map_err(|error| error.raw_os_error());
         assert_eq!(refused, Err(Some(29)), "the read end of a pipe");
@@ -227,6 +227,21 @@ fn resident(file: &File, len: usize) -> usize {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn drop_cached_refuses_confirmation_for_a_resident_partial_page() {
+    use std::os::unix::fs::FileExt;
+    const AT: usize = 1 << 22;
+    let path = Path::new("/dev/shm").join(format!("tod-residency-{}", std::process::id()));
+    let file = File::create_new(&path).expect("a tmpfs file");
+    fs::remove_file(path).expect("the descriptor holds the unlinked file");
+    file.write_all_at(b"x", AT as u64)
+        .expect("one byte after the hole");
+    assert_ne!(resident(&file, AT + 1), 0, "the final page starts resident");
+    assert!(!drop_cached(&file).expect("the advice succeeds"));
+    assert_ne!(resident(&file, AT + 1), 0, "the final page stays resident");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn drop_cached_leaves_no_page_of_a_synced_file_resident() {
     use std::io::Read;
     const LEN: usize = 16 * 65_536;
@@ -243,7 +258,7 @@ fn drop_cached_leaves_no_page_of_a_synced_file_resident() {
     assert!(read == bytes, "the file reads whole");
     let before = resident(&file, LEN);
     assert_ne!(before, 0, "the control: pages resident ahead of the advice");
-    assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
+    drop_cached(&file).expect("the advice succeeds");
     assert_eq!(resident(&file, LEN), 0, "pages resident behind the advice");
     drop(file);
     fs::remove_file(&path).expect("the file is removed");

@@ -1,13 +1,7 @@
 use std::fs::File;
 use std::io;
 
-/// Returns `Ok(true)` when the kernel accepts the advice and then reports zero cached pages for the whole file.
-pub fn drop_and_check(file: &File) -> io::Result<bool> {
-    Ok(crate::cache::drop_cached(file)? && cold(file))
-}
-
-#[cfg(target_os = "linux")]
-fn cold(file: &File) -> bool {
+pub(super) fn cached_pages(file: &File) -> io::Result<u64> {
     use std::os::fd::AsRawFd;
     if !cfg!(any(
         target_arch = "aarch64",
@@ -20,7 +14,7 @@ fn cold(file: &File) -> bool {
         target_arch = "s390x",
         target_arch = "loongarch64"
     )) {
-        return false;
+        return Err(io::ErrorKind::Unsupported.into());
     }
     const CACHESTAT: libc::c_long = 451;
     let range = [0_u64; 2];
@@ -37,10 +31,46 @@ fn cold(file: &File) -> bool {
             0_u32,
         )
     };
-    result == 0 && counts[0] == 0
+    if result == 0 {
+        Ok(counts[0])
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn cold(_: &File) -> bool {
-    false
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_for_a_synced_file_requires_a_working_census() {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::current_exe()
+            .expect("the test binary")
+            .with_file_name(format!("tod-census-{}", std::process::id()));
+        let file = File::create_new(&path).expect("a new file on the target filesystem");
+        std::fs::remove_file(path).expect("the descriptor holds the file");
+        file.write_all_at(b"x", 0).expect("one cached page");
+        file.sync_all().expect("the cached page starts clean");
+        let expected = match cached_pages(&file) {
+            Ok(count) => {
+                assert_eq!(count, 1);
+                true
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    || matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                    ) =>
+            {
+                false
+            }
+            Err(error) => panic!("unexpected cachestat error: {error}"),
+        };
+        assert_eq!(
+            crate::cache::drop_cached(&file).expect("the advice succeeds"),
+            expected
+        );
+    }
 }
