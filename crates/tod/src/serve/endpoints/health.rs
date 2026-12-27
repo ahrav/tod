@@ -54,6 +54,8 @@ mod tests {
             append_failure_kind: None,
             append_failure_age_ms: None,
             unread: None,
+            pending_after_ms: None,
+            old_work: None,
             refused_direct: 0,
             refused_verified: 0,
             passes: 0,
