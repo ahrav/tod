@@ -10,7 +10,8 @@ constant `ENDED_RUNS_KEPT` of `crates/tod-core/src/ports/runner.rs`, 64, which b
 window answers as before: `submit` answers `Duplicate` to the run's task and `Refused` to another, `poll` the first
 cause, `answer` `Refused` with "the run has ended", and `stop` `Ok`. An id past the window is free, as an id under
 which no run was accepted: `poll`, `answer` and `stop` answer `Refused`, and a `submit` answers `New` and starts one
-peer. A run stays through N - 1 later ends and leaves at the Nth.
+peer. A run stays through N - 1 later ends and leaves at the Nth; in the child-process runner an end counts at its
+join.
 
 ## The figure
 
@@ -57,13 +58,13 @@ The rustdoc of `crates/tod-core/src/ports/runner.rs` and `crates/tod-runner-chil
 | Where | Before | Now |
 |---|---|---|
 | `Submitted`, on one value's history and on a failed call | "The rule holds within the acceptance history of one adapter value: a second value of the same adapter starts with no accepted id, and a caller that moved to a fresh value or a fresh backend keeps the outcome unknown." and "A call that fails with `Unavailable` or `Refused` accepts nothing and changes nothing under the id: an id with no accepted work stays free, and work an earlier call accepted, or may have accepted, stays as it was." | Both sentences stay for the three ports, and two follow for the runner: "`Runner::submit` applies the repeat rule to the runs that the runner keeps; the id of a run it dropped is free. A `Runner::submit` that returns an error can have dropped an ended run." |
-| `Runner`, on an end | "An end is final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing." | The sentence keeps its words in the source and is read with this entry: it holds until N later runs of the value have ended. |
+| `Runner`, on an end | "An end is final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing." | The sentence keeps its words. A paragraph of the same doc bounds the accepted runs that it and its neighbors speak of: "A run counts as accepted until the runner drops it. The runner may drop an ended run once it retains `ENDED_RUNS_KEPT` runs it recorded as ended later." |
 | `Runner::submit` | "One id is one run, and the run reports its end through `poll`." | "One id is one run while the runner keeps that run, and the run reports its end through `poll`." |
 | `Runner::stop`, on later polls | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended`, whatever that `stop` call returns." | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended` while the runner keeps the run, whatever that `stop` call returns." |
 | `Runner::stop`, on an ended run | "On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." | "On an ended run that the runner keeps, `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." |
 | `InMemoryRunner::runs` | "The accepted ids in the order of their acceptance." | "The runner returns its retained run ids in acceptance order." |
 | `conformance` | "The suite stops none of the five runs it accepts, and each id stays accepted for the adapter value's life." | "The suite stops none of the five runs it accepts, and each id stays accepted while its run lives and until `ENDED_RUNS_KEPT` later runs of the adapter value have ended." |
-| `ChildRunner` | "Each `ChildRunner` keeps its accepted correlation ids until it drops, through `stop` and every end." | "Each `ChildRunner` keeps the correlation id of each run whose child is unreaped, and of the last `ENDED_RUNS_KEPT` runs that `submit` observed as reaped." |
+| `ChildRunner` | "Each `ChildRunner` keeps its accepted correlation ids until it drops, through `stop` and every end." | "Each `ChildRunner` keeps the correlation id of each run that `submit` has yet to observe as reaped, and of the last `ENDED_RUNS_KEPT` runs that `submit` observed as reaped." |
 
 The rustdoc of `submits_once` keeps its sentence, "Every repeat is `Duplicate`, so an adapter that forgets an id once
 it answers `Duplicate` fails too." It holds for the runner inside the window, and the suite repeats its ids there.
@@ -73,22 +74,32 @@ The sentences of earlier entries, each narrowed for the runner alone:
 - `76-a-submit-port-s-acceptance-history-is-one-adapter-value-s.md`: "The repeat rule of `Submitted` holds within the
   acceptance history of one adapter value, for each of the three submit ports: the runner, model access and the
   sandbox." The runner's history is its live runs and its window.
-- `76-the-runner-polls-answers-and-stops-a-run-with-a-scripted-pee.md`: "requests are numbered from 1 in the peer's
-  order, a request stays outstanding and equal at every poll until an answer under its number is accepted, a
+- `76-the-runner-polls-answers-and-stops-a-run-with-a-scripted-pee.md`: "The trait's doc states each call's rule by
+  the state of the run's id: requests are numbered from 1 in the peer's order, a request stays outstanding and equal at every poll until an answer under its number is accepted, a
   repeated answer delivers nothing, `stop` ends the run as `Stopped` and drops an unanswered request, and an end
   keeps its first cause at every later poll." The last clause holds inside the window.
+- The same entry, on `InMemoryRunner`: "It holds a boxed factory, so its `Debug` is written by hand and shows the
+  accepted ids." It shows the ids of the runs that the runner keeps.
 - `83-the-child-process-runner-s-threads-and-its-end-sequence.md`: "A recorded id answers `Duplicate`, whether its
   child lives or its run ended, and starts nothing." The id of a run that ended is recorded inside the window.
 - The same entry: "The acceptance history is the adapter value's memory, so a new value knows no id." The value's
   memory now drops the oldest reaped run past N.
+- The same entry: "The map of accepted runs has a lock of its own, taken for a lookup or an insert alone, so `poll`,
+  `answer` and `stop` of an accepted run proceed while another submission starts its child." `submit` also takes that
+  lock for the join, which reads each run's state and removes the oldest entries. No child starts under it, so the
+  three calls still proceed.
 - `184-a-run-belongs-to-the-task-of-its-accepted-submit.md`: "The rule holds for a live run and for an ended one,
   within one adapter value, as the repeat rule does." For an ended run it holds inside the window.
+- `184-the-worker-names-its-lease-s-task-on-every-runner-call.md`: "The ground: the runner keeps each run under its id
+  with the task of its accepted submit and judges that task on every call." It keeps an ended run inside the window.
 - `216-the-limits-of-the-service-and-its-loop.md`, which quotes issue #209: "the in-memory runner keeps each accepted
   run for the process's life, so memory grows with ended runs". The limit ends: the service's runner keeps at most N
-  ended runs.
-- `371-a-runner-made-to-drop-ended-logs-empties-a-run-s-log-at-its.md`, four sentences:
+  ended runs, beside a run stopped inside a move that has yet to return.
+- `371-a-runner-made-to-drop-ended-logs-empties-a-run-s-log-at-its.md`, five sentences:
   - "On a runner made by the constructor a run keeps its entry of `State::runs` and of `State::order` for the value's
     life, and no log." It keeps them until it leaves the window.
+  - "`runs()` lists the id at its place of acceptance, `submit` answers `Duplicate`, `poll` answers the end, `answer` is
+    `Refused` and `stop` is `Ok`, as on a runner made by `default()`." The five answers hold inside the window.
   - "`log(id)` answers the empty list, as it does for an id with no accepted run; `runs()` or `poll` tells the two
     apart." They tell the two apart inside the window.
   - "Two port families built from one seed can mint an earlier run's id, and a wake's first `submit` answered
@@ -104,7 +115,9 @@ The sentences of earlier entries, each narrowed for the runner alone:
   peer". It holds for a live run and inside the window. The same catalog's "the first submit of an id answers `New`
   and every later one `Duplicate`" narrows the same way.
 
-A further sentence of an earlier entry that states what a call behind a run's end answers is read the same way.
+A further sentence of an earlier entry, or of the rustdoc of the two files, that states what a call behind a run's end
+answers is read the same way. The first line of the child-process crate's doc, "`ChildRunner` starts one child per
+accepted correlation id.", counts an id that a later `submit` accepts anew once more.
 
 ## The limits
 

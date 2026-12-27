@@ -63,6 +63,9 @@ pub enum RunEnd {
 /// reports its end through `poll`: no wait stands under the run's id, and the completion that `Submitted` names
 /// for the other submit ports takes the form of `RunPoll::Ended`.
 ///
+/// A run counts as accepted until the runner drops it. The runner may drop an ended run once it retains
+/// `ENDED_RUNS_KEPT` runs it recorded as ended later.
+///
 /// Requests are numbered from 1 in the peer's order. A request is outstanding from the poll that first hands it
 /// over until `answer` accepts a reply under its number, and every poll in between returns it again, equal. A
 /// request the peer wrote ahead waits in the adapter until the one before it has an accepted answer. An end is
@@ -281,6 +284,8 @@ fn run_of(
 }
 
 impl InMemoryRunner {
+    /// The runner drops each run's log when the run ends and retains at most the `ENDED_RUNS_KEPT` most recently ended
+    /// runs.
     #[must_use]
     pub fn dropping_ended_logs() -> Self {
         let runner = Self::default();

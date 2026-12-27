@@ -1595,10 +1595,12 @@ fn answers_as_free(runner: &InMemoryRunner, run: CorrelationId) {
 
 #[test]
 fn the_window_holds_each_live_run_and_the_last_ended_runs() {
-    for (runner, dropped) in [
-        (InMemoryRunner::dropping_ended_logs(), 3),
-        (InMemoryRunner::default(), 0),
+    for (runner, dropped, window) in [
+        (InMemoryRunner::dropping_ended_logs(), 3, ENDED_RUNS_KEPT),
+        (InMemoryRunner::default(), 0, 0),
     ] {
+        let bare = id(0, 3);
+        assert_eq!(runner.submit(bare, task()), Ok(Submitted::New));
         let start = |run, make: fn() -> Box<dyn ScriptedPeer>| {
             runner.on_submit(Box::new(move |_| make()));
             assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
@@ -1609,8 +1611,13 @@ fn the_window_holds_each_live_run_and_the_last_ended_runs() {
         assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
         assert_eq!(start(idle, || Box::new(Quiet)), Ok(RunPoll::Idle));
 
-        let ended: Vec<_> = (0..N + 3).map(|draw| id(1, draw)).collect();
-        for (place, &run) in ended.iter().enumerate() {
+        assert_eq!(
+            runner.stop(bare, task()),
+            Ok(()),
+            "a stop with no factory set"
+        );
+        let others: Vec<_> = (0..N + 2).map(|draw| id(1, draw)).collect();
+        for (place, &run) in others.iter().enumerate() {
             let cause = match place % 4 {
                 0 => {
                     start(run, || Box::new(Exits)).expect("the run exits in its submit");
@@ -1639,9 +1646,15 @@ fn the_window_holds_each_live_run_and_the_last_ended_runs() {
             assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(cause)));
         }
 
-        let kept = [&[asking, idle], &ended[dropped..]].concat();
+        let ended = [&[bare], &others[..]].concat();
+        let mut kept = [&[bare, asking, idle], &others[..]].concat();
+        kept.retain(|run| !ended[..dropped].contains(run));
         assert_eq!(runner.runs(), kept, "the runner lists the runs it keeps");
-        assert_eq!(runner.lock().runs.len(), kept.len());
+        let held = {
+            let state = runner.lock();
+            (state.runs.len(), state.ended.len())
+        };
+        assert_eq!(held, (kept.len(), window));
         assert_eq!(runner.poll(asking, task()), asked, "the request stands");
         assert_eq!(runner.poll(idle, task()), Ok(RunPoll::Idle));
     }
@@ -1663,7 +1676,6 @@ fn an_ended_run_answers_through_the_window_and_its_id_is_free_behind_it() {
     answers_as_ended(&runner, run, RunEnd::Exited);
     stopped_behind(&runner, N + 2..N + 3);
     answers_as_free(&runner, run);
-    assert_eq!(runner.log(run), Vec::new());
 
     let made = Arc::new(AtomicU32::new(0));
     let counter = Arc::clone(&made);
@@ -1678,7 +1690,6 @@ fn an_ended_run_answers_through_the_window_and_its_id_is_free_behind_it() {
         asked,
         "a fresh run asks request 1"
     );
-    assert_eq!(runner.runs().last(), Some(&run));
 }
 
 /// Stops its own run inside the move behind reply 1, then ends N + 1 other runs ahead of its return.

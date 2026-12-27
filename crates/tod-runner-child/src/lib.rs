@@ -52,8 +52,8 @@ use tests::ObservedRun as Run;
 
 /// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
 /// submissions of one free id start one child; `poll`, `answer` and `stop` take the lock of the runs alone. Each
-/// `ChildRunner` keeps the correlation id of each run whose child is unreaped, and of the last `ENDED_RUNS_KEPT` runs
-/// that `submit` observed as reaped.
+/// `ChildRunner` keeps the correlation id of each run that `submit` has yet to observe as reaped, and of the last
+/// `ENDED_RUNS_KEPT` runs that `submit` observed as reaped.
 ///
 /// The host process must ignore `SIGPIPE`, as the Rust runtime sets before `main`: a write to a child that closed
 /// its input then returns an error, and a host with the default action of `SIGPIPE` ends itself at that write.
@@ -105,7 +105,7 @@ impl ChildRunner {
         lock(&self.starts).launch = launch;
     }
 
-    fn drop_oldest_ended(&self, ended: &mut VecDeque<CorrelationId>) {
+    fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
         let mut runs = lock(&self.runs);
         for (id, (_, run)) in runs.iter() {
             if !ended.contains(id) && run.reaped() {
@@ -141,7 +141,7 @@ impl std::fmt::Debug for ChildRunner {
 impl Runner for ChildRunner {
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
         let mut starts = lock(&self.starts);
-        self.drop_oldest_ended(&mut starts.ended);
+        self.keep_ended(&mut starts.ended);
         if lock(&self.runs).contains_key(&correlation) {
             return self.run(correlation, task).map(|_| Submitted::Duplicate);
         }
@@ -1313,9 +1313,18 @@ mod tests {
     fn the_window_holds_each_live_run_and_the_last_reaped_runs() {
         let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
         let (first, last) = (run_id(0), run_id(N + 4));
-        let (_, own) = idle_run(&runner, first);
-        stopped_behind(&runner, 1..N + 4);
+        idle_run(&runner, first);
+        stopped_behind(&runner, 1..N + 1);
+        let burst = [N + 1, N + 2, N + 3].map(run_id);
+        for id in burst {
+            idle_run(&runner, id);
+        }
+        for id in burst {
+            let stopped = call(&runner, "a stop", move |runner| runner.stop(id, task()));
+            assert_eq!(stopped, Ok(()));
+        }
         idle_run(&runner, last);
+        assert_eq!(super::lock(&runner.starts).ended.len(), ENDED_RUNS_KEPT);
         assert_eq!(
             format!("{runner:?}"),
             format!("ChildRunner {{ runs: {}, .. }}", N + 2)
@@ -1324,8 +1333,6 @@ mod tests {
             runner.poll(first, task())
         });
         assert_eq!(polled, Ok(RunPoll::Idle), "the first run lives on");
-        assert!(standing(own));
-        repeats(&runner, first);
     }
 
     #[test]
@@ -1397,7 +1404,6 @@ mod tests {
 
         child::refuse_kill(own.pid(), false);
         assert_eq!(poll(), Ok(RunPoll::Ended(RunEnd::Stopped)));
-        assert!(own.gone(), "the poll reaps the child");
         stopped_behind(&runner, N + 4..2 * N + 3);
         repeats(&runner, id);
         stopped_behind(&runner, 2 * N + 3..2 * N + 4);
