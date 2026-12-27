@@ -59,6 +59,8 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "PrivateIPC=yes",
         "--property",
+        "KeyringMode=private",
+        "--property",
         "ProtectSystem=strict",
         "--property",
         "ProtectHome=tmpfs",

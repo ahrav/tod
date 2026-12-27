@@ -132,6 +132,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "PrivateUsers=yes",
         "PrivateNetwork=yes",
         "PrivateIPC=yes",
+        "KeyringMode=private",
         "ProtectSystem=strict",
         "ProtectHome=tmpfs",
         "InaccessiblePaths=/srv/tod/data",

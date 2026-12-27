@@ -78,6 +78,7 @@ impl Unit<'_> {
         property("PrivateUsers=yes");
         property("PrivateNetwork=yes");
         property("PrivateIPC=yes");
+        property("KeyringMode=private");
         property("ProtectSystem=strict");
         property("ProtectHome=tmpfs");
         property(&format!("InaccessiblePaths={hidden}"));

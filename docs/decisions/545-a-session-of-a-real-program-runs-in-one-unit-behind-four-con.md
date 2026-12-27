@@ -15,14 +15,14 @@ starts it. Before the link inside binds a port or starts the program, the peer c
 | 3 | read the data directory or another task's session directory | `ProtectSystem=strict`, `ProtectHome=tmpfs`, `InaccessiblePaths=` for the data directory, an empty read-only cover over the agent's directory and over `/run`, and a read-only bind of the one session directory, of Tod's binary and of each path of the program |
 | 4 | write past its capped place | one `TemporaryFileSystem=<working place>:size=`, read-only covers over `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`, `PrivateIPC=yes` and `LimitCORE=0` |
 
-The list also holds `NoNewPrivileges=yes`, `WorkingDirectory=` at the working place, `RuntimeMaxSec=` with
-`KillSignal=SIGKILL`, `MemoryMax=`, `TasksMax=` and `LimitCORE=0`. The run limit is the service's run deadline,
-`serve::run::LIMITS`. The 4 GiB of memory, 256 tasks and 1 GiB of capped place are the constants `MEMORY_MAX`,
-`TASKS_MAX` and `PLACE_MAX`: working figures with no measurement behind them, which the first deployment's reading
-replaces. The capped place is memory too: its resident pages count against the unit's 4 GiB, so a full place leaves
-about 3 GiB for the processes.
+The list also holds `NoNewPrivileges=yes`, `KeyringMode=private`, `WorkingDirectory=` at the working place,
+`RuntimeMaxSec=` with `KillSignal=SIGKILL`, `MemoryMax=`, `TasksMax=` and `LimitCORE=0`. The run limit is the service's
+run deadline, `serve::run::LIMITS`. The 4 GiB of memory, 256 tasks and 1 GiB of capped place are the constants
+`MEMORY_MAX`, `TASKS_MAX` and `PLACE_MAX`: working figures with no measurement behind them, which the first deployment's
+reading replaces. The capped place is memory too: its resident pages count against the unit's 4 GiB, so a full place
+leaves about 3 GiB for the processes.
 
-**Five words the companion's table does not list.** Each closes a gap that a review of this ticket found by reading the
+**Six words the companion's table does not list.** Each closes a gap that a review of this ticket found by reading the
 manager's manual and the kernel's. None was tried on a manager. A property that a manager refuses keeps the unit from
 starting, and the session then ends with no step.
 
@@ -42,14 +42,19 @@ starting, and the session then ends with no step.
   soft limit and the hard one. The word leaves this open: the kernel does not enforce the limit where the core pattern
   is a pipe, so there the effect rests on the host's handler, and a handler can still write a journal entry with the
   crashed process's command line and environment, the configured pairs among them.
+- `KeyringMode=private`. A service of a user's manager inherits the manager's session keyring by default, so a key that
+  one session's program left there could outlive its unit and be found by a later session. Where the manager's join of a
+  new session keyring succeeds, a session's program no longer holds the manager's session keyring, so a key left there
+  by an earlier unit is not found through it. The word has three limits, which stand under "The limits".
 
 **No property was probed for this decision.** No unit was started while it was built, and no case of the repository
 starts one. The spelling was read against the manual alone. The host-run lines DH-2 to DH-5 of #533 show each control,
 and they try neither a message queue nor a System V segment nor a control group's file; the ticket that runs them is
-owed those three attempts. DH-5 is owed one more: a process inside the unit aborts and no core file of it stands on the
-host, beside a control unit without `LimitCORE=0`. DH-2 is owed one more too: a write to the service's `oom_score_adj`
-from inside, once as `/proc` stands and once behind an attempt to unmount it. Where a line shows a control unmet, the
-list changes by a decision file.
+owed those three attempts. DH-5 is owed two more. A process inside the unit aborts and no core file of it stands on the
+host, beside a control unit without `LimitCORE=0`. On a manager with a session keyring of its own, a key that one unit
+adds to its session keyring is not found by the next unit, beside a control pair without `KeyringMode=private`. DH-2 is
+owed one more too: a write to the service's `oom_score_adj` from inside, once as `/proc` stands and once behind an
+attempt to unmount it. Where a line shows a control unmet, the list changes by a decision file.
 
 **The unit's command** is `/usr/bin/env -i`, the wrapper words, `/usr/bin/env -i` once more, and then `tod link` with
 the session's words. The companion's list also holds "the unit's pairs" behind `env -i`. This unit hands over none: the
@@ -220,9 +225,15 @@ another.
   the unit's command then fails.
 - `ProtectSystem=strict` leaves `/dev`, `/proc` and `/sys` out. A device node that the service's user may write stays
   writable, such as that user's own terminal.
-- In a user's manager `KeyringMode=` is `inherit` by default, so the program holds the manager's session keyring. A key
-  that one session adds there can outlive its unit, and a later session can read it where the key's permissions let the
-  user.
+- `KeyringMode=private` has three limits. First, the manager of release 252 goes on where the join fails for a kernel
+  without keyrings, a privilege error or an exhausted quota. So the property can have no effect, and the compare of the
+  four names still passes. Second, as read and not tried on a host, a session's program keeps the service user's rights,
+  by serial number, on each key and keyring of that user, the user's own keyring among them. So a key that a program
+  links there outlives its unit, and a later session can read it, with the property and without it. Such keys count
+  against that user's quota of keys, so a program inside can bring about the failed join of the first limit for later
+  units. Third, the value is `private` and not `shared`, which would link the user's keyring into the new one. A filter
+  of the unit on the keyring system calls, `SystemCallFilter=~@keyring`, would close the second limit; it is weighed and
+  not built, since no host has run the placed program under it.
 - The list bounds no swap and no processor time.
 - The list filters no system call and does not keep the program from making further namespaces, so the four controls rest
   on the host's kernel. A filter for the whole unit would also bind the wrapper, which makes its namespaces and mounts
