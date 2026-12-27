@@ -134,3 +134,28 @@ pub fn read_only(log: &Path) -> Vec<u32> {
     let read_only = flags.filter(|flags| flags & 0o3 == 0);
     read_only.map(|flags| flags & HELD).collect()
 }
+
+#[allow(
+    dead_code,
+    reason = "the record store's cases and the blob store's read it"
+)]
+pub fn places(log: &Path) -> Vec<u64> {
+    let dir = log.parent().expect("a parent").canonicalize();
+    let dir = dir.expect("the log's directory");
+    let name = dir.join(log.file_name().expect("the log's name"));
+    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let on_the_log = table.filter_map(|entry| {
+        let entry = entry.expect("a descriptor");
+        (fs::read_link(entry.path()).ok()? == name).then(|| entry.file_name())
+    });
+    let places = on_the_log.filter_map(|number| {
+        let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(number));
+        let info = info.expect("the descriptor's place");
+        let field = |key: &str| info.lines().find_map(|line| line.strip_prefix(key));
+        let flags = field("flags:").expect("a flags line").trim();
+        let flags = u32::from_str_radix(flags, 8).expect("octal flags");
+        let place = field("pos:").expect("a place line").trim().parse::<u64>();
+        (flags & 0o3 == 0).then(|| place.expect("a place"))
+    });
+    places.collect()
+}

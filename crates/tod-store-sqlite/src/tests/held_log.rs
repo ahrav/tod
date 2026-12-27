@@ -214,3 +214,19 @@ fn a_commit_reads_0_where_the_seek_fails_or_the_handle_holds_no_log() {
     drop(store);
     remove(&dir);
 }
+
+#[test]
+fn a_handle_opened_as_found_holds_its_log_and_each_commit_leaves_the_descriptor_at_the_log_s_end() {
+    let (dir, log) = closed("held-place");
+    let store = SqliteStore::open_as_found(&dir, clock()).expect("open as found");
+    assert_eq!(read_only(&log), [HELD], "one descriptor");
+    reads(&store, &log, 100, "open_as_found");
+    for draw in [1, 2] {
+        let length = fs::symlink_metadata(&log).expect("the log's entry").len();
+        store.commit(put(draw)).expect("a commit");
+        let place = log_entry::places(&log);
+        assert_eq!(place, [length], "commit {draw}: a seek to the end");
+    }
+    drop(store);
+    remove(&dir);
+}

@@ -252,3 +252,24 @@ fn a_put_reads_0_where_the_seek_fails_or_the_handle_holds_no_log() {
     drop(store);
     dir.finish();
 }
+
+#[test]
+fn a_put_that_is_no_repeat_leaves_the_held_descriptor_at_the_log_s_end_and_a_repeat_moves_it_not() {
+    let (dir, root) = stored("held_place", at(), b"first");
+    let store = open(&root);
+    let log = sidecar(&store.path(at()), "-wal");
+    put(&store, 1, "the first put");
+    let length = fs::symlink_metadata(&log).expect("the log's entry").len();
+    put(&store, 2, "a put that is no repeat");
+    assert_eq!(log_entry::places(&log), [length], "a seek to the end");
+    let longer = fs::symlink_metadata(&log).expect("the log's entry").len();
+    assert!(longer > length, "the put lengthened the log");
+    put(&store, 2, "a repeat");
+    assert_eq!(
+        log_entry::places(&log),
+        [length],
+        "a repeat reads no length"
+    );
+    drop(store);
+    dir.finish();
+}
