@@ -10,8 +10,10 @@ directories have a file each.
 port. `submit` calls the function behind its check of the id, under the lock that it holds from that check to the record
 of the run. So each submit of a free id runs the function once, and a repeated submit runs nothing. The function calls
 no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held.
-`a_submit_calls_the_function_with_the_lock_of_the_starts_held` tries the lock from inside the function. That the lock
-stays held from there to the record of the run is a review rule, which no case reads.
+`a_submit_calls_the_function_with_the_lock_of_the_starts_held` tries the lock from inside the function. It fails where
+the function is called outside the lock, also where the id is checked again under it. The landed conformance case of the
+child-process runner, `conformance::runner::child_process`, sends eight overlapping submissions of one id. It fails
+where the start and the record of the run leave the lock with the call.
 
 - *A function that fails accepts nothing.* Its error is the error of `submit`, and the id stays free. The service's
   function answers `Unavailable`, and the worker ends the wake as not started. The worker keeps the kind alone, so the
@@ -161,9 +163,10 @@ The landed files keep their bytes.
 
 ## The cases that change
 
-None stands under a judged prefix. The first is landed, and the file on what a session is handed names it. The others
-are of the drafts of issues 523 and 550. The three cases of the cut stand outside the list of the ticket's scope, and
-the campaign's lead ruled on 27 December 2026 that they change so.
+None stands under a judged prefix. The first is landed, and the file on what a session is handed names it. Of the three
+cases of the cut, the first two stand on the default branch as landed cases of issue 523, and the third is of the draft
+of issue 545 alone; the cases of issue 550 are of its draft. The three cases of the cut stand outside the list of the
+ticket's scope, and the campaign's lead ruled on 27 December 2026 that they change so.
 
 | Case | Change |
 |---|---|
