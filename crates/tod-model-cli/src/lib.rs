@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod attempts;
 mod budget;
 mod child;
 mod ended;
@@ -19,6 +20,7 @@ use tod_core::ports::model_access::{
 };
 use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
+pub use attempts::{Attempts, LIVE_ATTEMPTS, REAP_MS};
 use budget::Budget;
 pub use child::ChildClient;
 pub use ended::MAX_ANSWER_LEN;
@@ -30,8 +32,8 @@ const EMPTY_TURN: &str = "(no data)";
 /// `ModelCli` calls `attempt` at most once for each `call` or `forward` and turns the returned `Exchange` into a
 /// `ModelAnswer` or a `ModelError`.
 pub trait Client: Send + Sync {
-    /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` only where
-    /// it sent nothing.
+    /// An implementation must send `body` unchanged, at most once, and must return `Ending::NotStarted` or
+    /// `Ending::Held` only where it sent nothing.
     /// An implementation may return `Ending::Exited(252)` or `Ending::Exited(253)` only when it can show that its
     /// client sent nothing and that the provider charged zero for the request.
     ///
@@ -68,6 +70,7 @@ pub enum Ending {
     /// The implementation sent nothing. `fault` maps `Ending::NotStarted` to `ModelFault::Invalid`, for which
     /// `ModelFault::charge` returns zero.
     NotStarted,
+    Held,
 }
 
 /// Prices are in billionths of a dollar a token.

@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use tod_core::ports::clock::Clock;
-use tod_core::records::{ModelVersion, Timestamp};
+use tod_core::records::ModelVersion;
 
+use crate::attempts::{Attempts, Flight, POLL, REAP_MS, end_of};
 use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
 
 const ARGUMENTS: [&str; 15] = [
@@ -38,10 +38,6 @@ const ENVIRONMENT: [(&str, &str); 7] = [
     ("BOTO_CONFIG", "/dev/null"),
 ];
 
-const POLL: Duration = Duration::from_millis(1);
-
-const REAPS: u32 = 1_000;
-
 const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
@@ -60,41 +56,30 @@ pub(crate) fn fits_model(text: &str) -> bool {
     !text.is_empty() && !text.starts_with('-') && !text.contains('\0') && !text.contains("://")
 }
 
-/// `ChildClient` requires the host to keep the default `SIGCHLD` action so `try_wait` can read the child's exit status.
+/// While `ChildClient` holds a child, including between calls when `attempts` keeps it, the host must keep the default
+/// `SIGCHLD` action, keep `SA_NOCLDWAIT` clear and leave `ChildClient` as that child's only waiter. `try_wait` can then
+/// read the child's exit status after its exit, and a later attempt's `try_wait` or `kill` still targets the kept child.
 pub struct ChildClient {
-    /// `start` returns `None` when `path` or `home` is relative, `fits_region(region)` or `fits_model(model.as_str())`
-    /// is `false`, or `spawn` fails.
+    /// `start` returns `Err(Ending::NotStarted)` when `path` or `home` is relative, `fits_region(region)` or
+    /// `fits_model(model.as_str())` is `false`, or `spawn` fails.
     pub path: PathBuf,
     /// `ChildClient` uses `home` for both the child's `HOME` and its working directory.
     pub home: PathBuf,
     pub deadline_ms: u64,
     pub clock: Arc<dyn Clock>,
-}
-
-/// `Started::drop` attempts to terminate the child and polls for its exit up to `REAPS` times.
-struct Started(Child);
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(None)) || self.0.kill().is_err() {
-            return;
-        }
-        for _ in 0..REAPS {
-            if !matches!(self.0.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(POLL);
-        }
-    }
+    /// `start` returns `Err(Ending::Held)` when `in_flight + kept.len() >= LIVE_ATTEMPTS` after `admit` serves `kept`.
+    /// Dropping or replacing `attempts` drops the handle of each child in `kept`.
+    pub attempts: Attempts,
 }
 
 impl ChildClient {
-    fn start(&self, region: &str, model: &ModelVersion) -> Option<Started> {
+    fn start(&self, region: &str, model: &ModelVersion) -> Result<Flight<'_>, Ending> {
         let absolute = self.path.is_absolute() && self.home.is_absolute();
         if !absolute || !fits_region(region) || !fits_model(model.as_str()) {
-            return None;
+            return Err(Ending::NotStarted);
         }
-        let child = Command::new(&self.path)
+        let mut command = Command::new(&self.path);
+        command
             .args(ARGUMENTS)
             .args(["--region", region, "--model-id", model.as_str()])
             .arg("/dev/stdout")
@@ -104,20 +89,21 @@ impl ChildClient {
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        child.ok().map(Started)
+            .stderr(Stdio::piped());
+        self.attempts.start(&mut command)
     }
 
-    fn wait(&self, child: &mut Child, begun: Timestamp, body: &[u8]) -> Option<Exchange> {
+    fn wait(&self, child: &mut Child, last: &mut u64, body: &[u8]) -> Option<Exchange> {
+        // If the writer thread fails to spawn, `wait` drops all three pipe handles before returning `None`.
         let (mut input, body) = (child.stdin.take()?, body.to_vec());
+        let (output, error) = (child.stdout.take()?, child.stderr.take()?);
         let write = move || input.write_all(&body);
         let written = thread::Builder::new().spawn(write).ok()?;
-        let output = hold(child.stdout.take()?, OUTPUT_HELD)?;
-        let error = hold(child.stderr.take()?, ERROR_HELD)?;
-        let deadline = begun.as_millis().saturating_add(self.deadline_ms);
+        let output = hold(output, OUTPUT_HELD)?;
+        let error = hold(error, ERROR_HELD)?;
+        let deadline = last.saturating_add(self.deadline_ms);
         loop {
-            if let Some(status) = child.try_wait().ok()?
+            if let Some(status) = end_of(child.try_wait())?
                 && written.is_finished()
                 && output.is_finished()
                 && error.is_finished()
@@ -133,8 +119,8 @@ impl ChildClient {
                         .filter(|held| held.len() < ERROR_HELD),
                 });
             }
-            let now = self.clock.now().as_millis();
-            if now >= deadline {
+            *last = self.clock.now().as_millis();
+            if *last >= deadline {
                 return None;
             }
             thread::sleep(POLL);
@@ -162,11 +148,14 @@ impl Client for ChildClient {
             output: Vec::new(),
             error: None,
         };
-        let begun = self.clock.now();
-        let Some(mut started) = self.start(region, model) else {
-            return bare(Ending::NotStarted);
+        let mut last = self.clock.now().as_millis();
+        let mut flight = match self.start(region, model) {
+            Ok(flight) => flight,
+            Err(ending) => return bare(ending),
         };
-        let ended = self.wait(&mut started.0, begun, body);
+        let child = flight.child();
+        let ended = child.and_then(|child| self.wait(child, &mut last, body));
+        flight.reap(|| self.clock.now().as_millis().saturating_sub(last) >= REAP_MS);
         ended.unwrap_or_else(|| bare(Ending::Killed))
     }
 }
