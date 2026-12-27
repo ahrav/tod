@@ -1466,6 +1466,9 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "seconds-hold" => seconds_hold(label, kept),
             "runbook-play" => runbook_play(label, kept),
             "first-day" => first_day(label, kept),
+            "lay-back" => lay_back(label, kept),
+            "mark-cuts" => mark_cuts(label, kept),
+            "pass-times" => pass_times(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
@@ -3672,6 +3675,487 @@ fn unit_laying(label: &str, kept: Option<&Path>) {
         rows_or_refusal(root, &fed),
         moved(&copy, &sums_of(&aside)),
         stands_in(&tod)
+    );
+    case.finish();
+    held.finish();
+}
+
+struct Back<'a> {
+    root: &'a Path,
+    side: &'a Side,
+    settings: Vec<String>,
+    by_unit: bool,
+    trace: Option<String>,
+    unit: Option<Unit>,
+    child: Option<Child>,
+    starts: u64,
+}
+
+struct Began {
+    answered: bool,
+    ms: u128,
+    ended: Option<String>,
+    said: Vec<String>,
+    health: String,
+    document: String,
+    mark: String,
+}
+
+impl Began {
+    fn line(&self) -> String {
+        format!(
+            "answered={} inside {} ms; ended={:?}; lines on standard error behind the start: {:?}; the health \
+             file: {}; the document: {}; the mark: {}",
+            self.answered, self.ms, self.ended, self.said, self.health, self.document, self.mark
+        )
+    }
+}
+
+fn mark_text(root: &Path) -> String {
+    match std::fs::read(data(root).join("mark")) {
+        Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
+        Err(error) => format!("not read: {:?}", error.kind()),
+    }
+}
+
+fn whole_document(side: &Side) -> String {
+    side.call(&get("/v1/health")).map_or_else(
+        |error| format!("no answer ({error})"),
+        |(code, body)| format!("{code} {}", String::from_utf8_lossy(&body)),
+    )
+}
+
+impl<'a> Back<'a> {
+    fn new(root: &'a Path, side: &'a Side, ends: &Path) -> Self {
+        Self {
+            root,
+            side,
+            settings: unit_settings(ends, 0),
+            by_unit: knob("TOD_PLAIN_BACK_UNIT", 0) == 1,
+            trace: std::env::var("TOD_PLAIN_BACK_STRACE").ok(),
+            unit: None,
+            child: None,
+            starts: 0,
+        }
+    }
+
+    fn spawn(&self) -> Child {
+        let (exe, line, named) = program(self.root, self.side);
+        let mut command = match &self.trace {
+            Some(prefix) => {
+                let mut command = Command::new("strace");
+                command.args(["-f", "-y", "-e"]);
+                command.arg(
+                    "trace=openat,read,pread64,write,pwrite64,fsync,fdatasync,rename,renameat,renameat2",
+                );
+                command
+                    .arg("-o")
+                    .arg(format!("{prefix}-{}.trace", self.starts));
+                command.arg(exe);
+                command
+            }
+            None => Command::new(exe),
+        };
+        command.args(line).envs(named).current_dir(self.root);
+        command
+            .stdin(Stdio::null())
+            .stdout(file(self.side, "out"))
+            .stderr(file(self.side, "err"));
+        command.spawn().expect("the child runs")
+    }
+
+    fn ended_now(&mut self) -> Option<String> {
+        if let Some(unit) = &self.unit {
+            let shown = shown_line(unit);
+            let down =
+                shown.contains("ActiveState=failed") || shown.contains("ActiveState=inactive");
+            return down.then_some(shown);
+        }
+        let status = self.child.as_mut()?.try_wait().ok()??;
+        Some(told(status))
+    }
+
+    fn start(&mut self, limit: Duration) -> Began {
+        let (side, root) = (self.side, self.root);
+        let (lines, from) = (side.lines(), Instant::now());
+        let errs = side.text("err").lines().count();
+        self.starts += 1;
+        if self.by_unit {
+            match &self.unit {
+                None => self.unit = Some(file_unit("back", &self.settings, root, side)),
+                Some(unit) => {
+                    let _ = ctl(&["start", &unit.name]);
+                }
+            }
+        } else {
+            self.child = Some(self.spawn());
+        }
+        let mut ended = None;
+        let answered = comes_inside(limit, || {
+            if side.lines() > lines && health_through(side).is_ok() {
+                return true;
+            }
+            if from.elapsed() > Duration::from_millis(1_000) {
+                ended = self.ended_now();
+            }
+            ended.is_some()
+        });
+        let answered = answered && ended.is_none();
+        let text = side.text("err");
+        let said = text.lines().skip(errs).map(str::to_owned);
+        Began {
+            answered,
+            ms: from.elapsed().as_millis(),
+            ended,
+            said: said.collect(),
+            health: health_text(root).trim().to_owned(),
+            document: whole_document(side),
+            mark: mark_text(root),
+        }
+    }
+
+    fn pid(&self, child: &Child) -> u32 {
+        if self.trace.is_none() {
+            return child.id();
+        }
+        let text = health_text(self.root);
+        let pid = text.split("\"pid\":").nth(1);
+        let pid = pid.and_then(|rest| rest.split([',', '}']).next());
+        pid.and_then(|pid| pid.trim().parse().ok()).unwrap_or(0)
+    }
+
+    fn end(&mut self, signal: i32) -> String {
+        if let Some(unit) = &self.unit {
+            let from = Instant::now();
+            if signal == KILL {
+                let _ = ctl(&["kill", "--signal=KILL", &unit.name]);
+            } else {
+                let _ = unit.stop();
+            }
+            let down = down(unit, Duration::from_secs(40));
+            return format!(
+                "signal {signal} by the manager; down={down} inside {} ms; {}",
+                from.elapsed().as_millis(),
+                shown_line(unit)
+            );
+        }
+        let Some(mut child) = self.child.take() else {
+            return "no process stands".to_owned();
+        };
+        let from = Instant::now();
+        let gone = child.try_wait().expect("the child's status reads");
+        let pid = self.pid(&child);
+        let sent = gone.is_none() && pid > 0 && support::signal(pid, signal);
+        let status = child.wait().expect("the child is reaped");
+        format!(
+            "signal {signal} sent={sent}; gone {} ms on; {}",
+            from.elapsed().as_millis(),
+            told(status)
+        )
+    }
+
+    fn finish(&mut self) -> String {
+        let Some(unit) = self.unit.take() else {
+            return "no unit stands".to_owned();
+        };
+        let name = unit.name.clone();
+        drop(unit);
+        format!(
+            "the link taken out: {}",
+            ctl(&["disable", "--runtime", &name]).0
+        )
+    }
+}
+
+fn hooked(root: &Path, side: &Path, phase: &str) -> String {
+    let Some(script) = std::env::var_os("TOD_PLAIN_BACK_HOOK") else {
+        return "no hook".to_owned();
+    };
+    let mut command = Command::new("/bin/sh");
+    command.arg(script).arg(root).arg(side).arg(phase);
+    command.stdin(Stdio::null()).output().map_or_else(
+        |error| format!("did not run: {error}"),
+        |out| {
+            let text = [out.stdout, out.stderr].concat();
+            let text = String::from_utf8_lossy(&text).trim().replace('\n', " | ");
+            format!("status {:?}: {text}", out.status.code())
+        },
+    )
+}
+
+fn lay_back(label: &str, kept: Option<&Path>) {
+    if knob("TOD_PLAIN_BACK_UNIT", 0) == 1 && !manager() {
+        return;
+    }
+    let (n, m) = (knob("TOD_PLAIN_BACK_N", 20), knob("TOD_PLAIN_BACK_M", 10));
+    let (k, again) = (knob("TOD_PLAIN_BACK_K", 3), knob("TOD_PLAIN_BACK_AGAIN", 0));
+    let wait = Duration::from_secs(knob("TOD_PLAIN_BACK_WAIT_S", 30));
+    let rest = Duration::from_secs(120);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let root = case.root();
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let mut back = Back::new(root, &side, &held.root().join("ends"));
+    let (mut fed_n, mut fed_m, mut fed_k) = (Vec::new(), Vec::new(), Vec::new());
+    let by_unit = back.by_unit;
+    println!(
+        "{label}: lay-back: by a unit file={by_unit}; N={n} M={m} K={k}; start 1: {}",
+        back.start(wait).line()
+    );
+    let keys = posts(&side, "back-n", n, &mut fed_n);
+    let rested_n = rested(&side, rest);
+    println!(
+        "{label}: lay-back: N keys {keys:?}; at rest {rested_n:?}; the document: {}; the mark: {}",
+        whole_document(&side),
+        mark_text(root)
+    );
+    println!(
+        "{label}: lay-back: the stop: {}; the hook at stopped: {}",
+        back.end(support::SIGTERM),
+        hooked(root, held.root(), "stopped")
+    );
+    println!("{label}: lay-back: start 2: {}", back.start(wait).line());
+    let keys = posts(&side, "back-m", m, &mut fed_m);
+    let rested_m = rested(&side, rest);
+    println!(
+        "{label}: lay-back: M keys {keys:?}; at rest {rested_m:?}; the document: {}; the mark: {}",
+        whole_document(&side),
+        mark_text(root)
+    );
+    println!(
+        "{label}: lay-back: the kill: {}; the hook at killed: {}; the mark then: {}",
+        back.end(KILL),
+        hooked(root, held.root(), "killed"),
+        mark_text(root)
+    );
+    println!("{label}: lay-back: start 3: {}", back.start(wait).line());
+    for nth in 0..=again {
+        if health_through(&side).is_ok() && k > 0 {
+            let keys = posts(&side, &format!("back-k{nth}"), k, &mut fed_k);
+            let rested_k = rested(&side, rest);
+            println!(
+                "{label}: lay-back: K keys {keys:?}; at rest {rested_k:?}; the document: {}; the mark: {}",
+                whole_document(&side),
+                mark_text(root)
+            );
+        }
+        if nth < again {
+            println!(
+                "{label}: lay-back: a stop: {}; the hook at again: {}",
+                back.end(support::SIGTERM),
+                hooked(root, held.root(), "again")
+            );
+            println!(
+                "{label}: lay-back: start {}: {}",
+                nth + 4,
+                back.start(wait).line()
+            );
+        }
+    }
+    println!(
+        "{label}: lay-back: the last stop: {}; {}; the hook at ended: {}; the unit's ends: {}",
+        back.end(support::SIGTERM),
+        back.finish(),
+        hooked(root, held.root(), "ended"),
+        ends_read(&held.root().join("ends"))
+    );
+    println!(
+        "{label}: lay-back: rows of the {} keys of N: {}; of the {} keys of M: {}; of the {} keys of K: {}; \
+         the mark at the end: {}",
+        fed_n.len(),
+        rows_or_refusal(root, &fed_n),
+        fed_m.len(),
+        rows_or_refusal(root, &fed_m),
+        fed_k.len(),
+        rows_or_refusal(root, &fed_k),
+        mark_text(root)
+    );
+    case.finish();
+    held.finish();
+}
+
+fn mark_sum(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn mark_cuts(label: &str, kept: Option<&Path>) {
+    let wait = Duration::from_secs(knob("TOD_PLAIN_BACK_WAIT_S", 30));
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let (other, other_held) = (Case::new("plain-other"), Case::new("plain-other-side"));
+    let root = case.root();
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let mut back = Back::new(root, &side, &held.root().join("ends"));
+    let mut fed = Vec::new();
+    let first = back.start(wait).line();
+    let keys = posts(&side, "cuts", 5, &mut fed);
+    let rest = rested(&side, Duration::from_secs(120));
+    let stop = back.end(support::SIGTERM);
+    println!(
+        "{label}: mark-cuts: start 1: {first}; five keys {keys:?}; at rest {rest:?}; the stop: {stop}"
+    );
+    let mark = data(root).join("mark");
+    let Ok(whole) = std::fs::read(&mark) else {
+        println!("{label}: mark-cuts: no mark stands on this tree, so the row ends here");
+        case.finish();
+        held.finish();
+        other.finish();
+        other_held.finish();
+        return;
+    };
+    let digits = |text: &str| -> String {
+        let mut said = String::new();
+        for (nth, part) in text.split(|c: char| c.is_ascii_digit()).enumerate() {
+            if nth > 0 && !said.ends_with('N') {
+                said.push('N');
+            }
+            said.push_str(part);
+        }
+        said
+    };
+    let tried = |back: &mut Back, laid: &[u8], name: &str| -> String {
+        let began = back.start(wait);
+        let after = match std::fs::read(&mark) {
+            Ok(bytes) if bytes == laid => "as laid".to_owned(),
+            Ok(bytes) if bytes == whole => "the whole mark".to_owned(),
+            Ok(bytes) => format!("other bytes: {:?}", String::from_utf8_lossy(&bytes)),
+            Err(error) => format!("not read: {:?}", error.kind()),
+        };
+        let new = data(root).join("mark.new").exists();
+        let said: Vec<String> = began.said.iter().map(|line| digits(line)).collect();
+        let lacks = began.document.split("\"lacks\":").nth(1).map(str::to_owned);
+        let stop = back.end(support::SIGTERM);
+        let stop = digits(&stop);
+        if std::env::var_os("TOD_PLAIN_CUT_SHOWN").is_some() {
+            println!("{label}: mark-cuts: {name}: {}", began.line());
+        }
+        format!(
+            "answered={} ended={:?} health={} lacks={lacks:?} said={said:?} the mark then: {after}; mark.new \
+             stands={new}; the stop: {stop}",
+            began.answered,
+            began.ended.as_deref().map(digits),
+            health_of(root)
+        )
+    };
+    let mut tally = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    let step = usize::try_from(knob("TOD_PLAIN_CUT_STEP", 1)).expect("a step");
+    let from = Instant::now();
+    for cut in (0..whole.len()).step_by(step.max(1)) {
+        std::fs::write(&mark, &whole[..cut]).expect("the cut mark is laid");
+        let read = tried(&mut back, &whole[..cut], &format!("cut at {cut}"));
+        tally.entry(read).or_default().push(cut);
+    }
+    println!(
+        "{label}: mark-cuts: the whole mark is {} bytes: {:?}; {} starts inside {} ms",
+        whole.len(),
+        String::from_utf8_lossy(&whole),
+        tally.values().map(Vec::len).sum::<usize>(),
+        from.elapsed().as_millis()
+    );
+    for (read, cuts) in &tally {
+        println!(
+            "{label}: mark-cuts: {} cuts, from {:?} to {:?}: {read}",
+            cuts.len(),
+            cuts.first(),
+            cuts.last()
+        );
+    }
+    std::fs::remove_file(&mark).expect("the mark is removed");
+    std::fs::create_dir(&mark).expect("a directory at the mark's name");
+    println!(
+        "{label}: mark-cuts: a directory at the mark's name: {}",
+        tried(&mut back, b"", "a directory")
+    );
+    std::fs::remove_dir(&mark).expect("the directory is removed");
+    let other_side = Side::new(other_held.root(), other.root());
+    let mut second = Back::new(other.root(), &other_side, &other_held.root().join("ends"));
+    let began = second.start(wait).line();
+    let keys = posts(&other_side, "other", 2, &mut fed);
+    let rest = rested(&other_side, Duration::from_secs(120));
+    let stop = second.end(support::SIGTERM);
+    let foreign = std::fs::read(data(other.root()).join("mark")).expect("the second root's mark");
+    println!(
+        "{label}: mark-cuts: a second root: {began}; two keys {keys:?}; at rest {rest:?}; the stop: {stop}; its \
+         mark: {:?}",
+        String::from_utf8_lossy(&foreign)
+    );
+    std::fs::write(&mark, &foreign).expect("the second root's mark is laid");
+    println!(
+        "{label}: mark-cuts: the mark of the second root: {}",
+        tried(&mut back, &foreign, "another root")
+    );
+    let text = String::from_utf8_lossy(&whole).into_owned();
+    let mut words: Vec<&str> = text.trim_end().split(' ').collect();
+    let made = "0".repeat(31) + "1";
+    words[2] = &made;
+    words.pop();
+    let body = words.join(" ");
+    let crafted = format!("{body} {:016x}\n", mark_sum(&body));
+    std::fs::write(&mark, &crafted).expect("the made mark is laid");
+    println!(
+        "{label}: mark-cuts: a line of the mark's form with another compartment ({crafted:?}): {}",
+        tried(&mut back, crafted.as_bytes(), "another compartment")
+    );
+    std::fs::write(&mark, &whole).expect("the whole mark is laid again");
+    println!(
+        "{label}: mark-cuts: the whole mark laid again: {}",
+        tried(&mut back, &whole, "whole")
+    );
+    case.finish();
+    held.finish();
+    other.finish();
+    other_held.finish();
+}
+
+fn passes_of(side: &Side) -> Option<u64> {
+    let (_, body) = side.call(&get("/v1/health")).ok()?;
+    let read: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    read["passes"].as_u64()
+}
+
+fn pass_times(label: &str, kept: Option<&Path>) {
+    let chunks = knob("TOD_PLAIN_TIMES_CHUNKS", 101);
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let root = case.root();
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let mut back = Back::new(root, &side, &held.root().join("ends"));
+    println!(
+        "{label}: pass-times: start: {}",
+        back.start(Duration::from_secs(60)).line()
+    );
+    let mut fed = Vec::new();
+    let began = Instant::now();
+    for nth in 0..chunks {
+        let ahead = passes_of(&side).unwrap_or(0);
+        let from = Instant::now();
+        let keys = posts(&side, &format!("t{nth}"), 100, &mut fed);
+        let posted = from.elapsed().as_micros();
+        let until = Instant::now() + Duration::from_secs(120);
+        while !at_rest(&side) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let whole = from.elapsed().as_micros();
+        let passes = passes_of(&side).unwrap_or(0).saturating_sub(ahead);
+        println!(
+            "{label}: pass-times: chunk {nth} ahead of it {} keys: {keys:?}; posts {posted} us; to rest {whole} \
+             us; passes {passes}; us for each pass {}",
+            nth * 100,
+            whole / u128::from(passes.max(1))
+        );
+    }
+    println!(
+        "{label}: pass-times: {} keys inside {} ms; the document: {}; the mark: {}; the stop: {}; rows: {}",
+        fed.len(),
+        began.elapsed().as_millis(),
+        whole_document(&side),
+        mark_text(root),
+        back.end(support::SIGTERM),
+        rows_or_refusal(root, &fed)
     );
     case.finish();
     held.finish();
