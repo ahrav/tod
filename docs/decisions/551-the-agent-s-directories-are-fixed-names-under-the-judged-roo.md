@@ -67,7 +67,10 @@ one more seam of the entry.
 - A program below a home shows the unit its one file and no other file of its install.
 - A program below a home that is configured by a link does not start: the unit shows the file it leads to, and the link
   itself stands under the unit's cover of the homes. Each session leaves the line with the word `link`. A deployment
-  names the file itself.
+  names the file itself. The same holds for a link below one of the fixed covers.
+- The start does not judge the path of the service's own image, nor whether a program or a wrapper stands below the
+  root's own `data` or `agent`. Where the unit refuses one of those paths, each session leaves the line with the word
+  `unit`.
 - Where the path does not stand at the start, or an upgrade removes the file it led to, each session leaves the line
   with the word `unit` until a file stands again at the path that the start handed on.
 
