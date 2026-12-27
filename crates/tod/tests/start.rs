@@ -12,6 +12,8 @@ use tod::descriptors::{self, Refusal};
 #[path = "link/agent.rs"]
 #[allow(dead_code, reason = "no program of this target withholds a body")]
 mod agent;
+#[path = "start/bodies.rs"]
+mod bodies;
 #[path = "../../tod-runner-child/tests/support/peer.rs"]
 mod peer;
 #[path = "start/peer_loop.rs"]
