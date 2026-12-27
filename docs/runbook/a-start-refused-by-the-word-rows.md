@@ -2,8 +2,8 @@
 
 ## The state
 
-A start of the service ended at status 1 with this line on standard error (`HostFns::read_pairs`,
-`crates/tod/src/serve/host.rs`):
+A start of the service ended at status 1 with this line on standard error (`stores::Error::Told`,
+`crates/tod/src/stores.rs`):
 
     tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy
 
@@ -17,6 +17,13 @@ while each line of the plain form opens with the date, the host and the program'
 
 With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
 steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
+
+Behind a refusal by `index` or `tail`, or one that says that a store's log does not stand on the volume, run no word and
+no start of a build older than the one that refused on that root until a whole copy is laid
+(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`, "An earlier build"). One start prints the
+line on the log, and a later start can print `index` in its place. `tod version` can print the same line for two builds.
+Where you cannot say which build refused, or which build a command runs, run no `tod` and start no service on that root
+until the copy is laid.
 
 ## Set the names
 
@@ -601,7 +608,11 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** any read of the holders with root's rights, which the host of the play at the head does not grant; in
+**Not measured:** the longer texts of `index` and `tail`, a refusal that says that a store's log does not stand on the
+volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
+of a store's index, none of which a play of these lines met
+(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the
+holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
 the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
 statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the

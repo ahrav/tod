@@ -5,7 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tod_host_os::cache::{drop_cached, leased, sole};
+use tod_host_os::cache::{drop_cached, leased, lock_index, sole};
 
 const CHILD: &str = "cache-open-child";
 const LEASE: &str =
@@ -173,6 +173,36 @@ fn drop_cached_answers_the_systems_word() {
     }
     drop((file, pipe, write));
     fs::remove_file(&path).expect("the file is removed");
+    fs::remove_dir(&dir).expect("the case's directory is removed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lock_index_locks_byte_128_alone_for_writing_and_fails_on_a_descriptor_that_writes_nothing() {
+    let dir = scratch("index-lock");
+    let path = dir.join("index");
+    fs::write(&path, [7; 200]).expect("an index of the case");
+    let index = OpenOptions::new().write(true).open(&path);
+    let index = index.expect("the index opens for writing");
+    lock_index(&index).expect("the lock");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&index);
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}"));
+    let info = info.expect("the descriptor's info");
+    let locks: Vec<Vec<&str>> = info
+        .lines()
+        .filter_map(|line| line.strip_prefix("lock:"))
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(locks.len(), 1, "one lock: {info}");
+    let [kind, range] = [&locks[0][1..4], &locks[0][6..]];
+    assert_eq!(kind, ["POSIX", "ADVISORY", "WRITE"], "{info}");
+    assert_eq!(range, ["128", "128"], "{info}");
+    let reader = File::open(&path).expect("the index opens for reading");
+    let refused = lock_index(&reader).map_err(|error| error.raw_os_error());
+    assert_eq!(refused, Err(Some(libc::EBADF)), "a descriptor of a reader");
+    drop((index, reader));
+    assert_eq!(fs::read(&path).expect("the index"), [7; 200]);
+    fs::remove_file(&path).expect("the index is removed");
     fs::remove_dir(&dir).expect("the case's directory is removed");
 }
 

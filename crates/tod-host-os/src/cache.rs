@@ -83,3 +83,33 @@ pub fn leased(file: &File) -> io::Result<bool> {
 pub fn leased(_: &File) -> io::Result<bool> {
     Ok(false)
 }
+
+/// `lock_index` takes an exclusive record lock on byte 128 of `index` and returns at once. SQLite holds a shared record
+/// lock on that byte of a `-shm` file for each process that has the file attached.
+///
+/// # Errors
+///
+/// `lock_index` returns the OS error of a failed `fcntl` call. A conflicting lock of another process can yield `EACCES`
+/// or `EAGAIN`.
+#[cfg(target_os = "linux")]
+pub fn lock_index(index: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let lock = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 128,
+        l_len: 1,
+        l_pid: 0,
+    };
+    // SAFETY: `fcntl` with `F_SETLK` reads one `flock` record through the pointer; `lock` is that record, initialized
+    // and alive across the call. The descriptor stays open across the call, since `index` is borrowed for it.
+    match unsafe { libc::fcntl(index.as_raw_fd(), libc::F_SETLK, &raw const lock) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn lock_index(_: &File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}

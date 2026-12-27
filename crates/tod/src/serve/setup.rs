@@ -510,10 +510,17 @@ fn judge_with(
     listed(&data.join(BLOBS), uid)?;
     let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
     fns.drop_logs(&mains).map_err(|error| match &error {
-        stores::Error::Held(main) | stores::Error::Log(main, _) => {
-            Refusal::new(reason(main), main.display(), &error)
-        }
-        _ => Refusal::new(Reason::Stores, data.display(), &error),
+        stores::Error::Held(main)
+        | stores::Error::Log(main, _)
+        | stores::Error::Told(main, _)
+        | stores::Error::Moved(main)
+        | stores::Error::Uncut(main, _) => Refusal::new(reason(main), main.display(), &error),
+        stores::Error::Records(_)
+        | stores::Error::Blobs(_)
+        | stores::Error::OneOfTwo
+        | stores::Error::NotFull(_)
+        | stores::Error::Root(_)
+        | stores::Error::Quarantined(_) => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
