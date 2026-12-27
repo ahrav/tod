@@ -59,7 +59,10 @@ bytes.
 - Requirement R12 of issue #209: "Under `--mode shadow` the wiring constructs a closed, listed set whose members write
   under `var/tod` alone; the reader of referenced values is the one member that reaches outward, at start alone." On a
   configured service the model access adapter reaches outward too, once for each provider call.
-- `216-one-source-intake-and-the-event-s-envelope-stored-whole.md`: "The service's worker takes in the source `intake`
+- `216-one-source-intake-and-the-event-s-envelope-stored-whole.md`: "In the service's first form every feed's events
+  stand under the one source `intake`, in one scope and one compartment". On a configured service a bundle and an empty
+  delivery stand under `triage`, in a scope and a compartment of their own.
+- The same file: "The service's worker takes in the source `intake`
   alone." and "in a record store of its own while the service's start requires `intake` to be its store's one registered
   source". A configured service's worker takes in `triage` alone, in the same record store.
 - `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "The entry takes no runner and no peer: it builds the
@@ -74,8 +77,11 @@ bytes.
 - `521-the-route-sends-each-accepted-body-to-the-triage-or-the-held.md`: "Until it lands the door does not call the
   route: a served root's record store holds one source cursor and an empty publish set, and a start refuses another
   count." This is the ticket it names. It builds no count of held `dst` bodies, by the ruling on issue #533.
-- `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "the store holds one event and one task for the
-  key". A key is unique inside its source, and a held event gets no task.
+- `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "The handler builds the arrival under the source
+  `intake`, keyed by the decoded `id`, kinded `feed.<feed>`, with the body byte for byte as its payload and no subject,
+  task or correlation id", and "the store holds one event and one task for the key". On a configured service the route
+  names the source, and a bundle's arrival carries its finding as its one subject. A key is unique inside its source, and
+  a held event gets no task.
 - `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "No command of any build calls
   `descriptors::child_runner` or builds a `ChildRunner`". In a build with the feature `agent` the word `serve` does, in
   `src/serve/agent.rs`, the third file that names the runner.
