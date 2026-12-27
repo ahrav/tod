@@ -1893,7 +1893,7 @@ mod sv_16_the_peer_asks_twice {
             "runner_child",
         ];
         let module = ["descriptors::", "mod descriptors"];
-        assert_eq!(named(&found, &items), ["descriptors.rs"]);
+        assert_eq!(named(&found, &items), ["descriptors.rs", "peer/host.rs"]);
         assert_eq!(named(&found, &module), ["lib.rs"]);
         let at = |file: &str| src.join(file).display().to_string();
         let moved = [

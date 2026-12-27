@@ -15,6 +15,7 @@ pub enum Line {
     Version,
     ReplaceSpool(PathBuf),
     Link(Link),
+    Peer(Vec<OsString>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,8 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
 
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
 
@@ -107,7 +110,7 @@ fn hold(words: &[OsString]) -> Option<Hold> {
     })
 }
 
-fn link(args: &[OsString]) -> Option<Link> {
+pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     let [session, place, rest @ ..] = args else {
         return None;
     };
@@ -138,6 +141,7 @@ fn link(args: &[OsString]) -> Option<Link> {
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
+/// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
@@ -157,6 +161,11 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     }
     if args.first().is_some_and(|word| word == "link") {
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
+    }
+    if args.first().is_some_and(|word| word == "peer") {
+        return link(&args[1..])
+            .map(|_| Line::Peer(args[1..].to_vec()))
+            .ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -330,6 +339,30 @@ mod tests {
             LINK_USAGE,
             "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
+    }
+
+    #[test]
+    fn the_word_peer_takes_the_words_of_link_and_keeps_them_as_given() {
+        use super::{Line, PEER_USAGE, line};
+
+        let good = ["s", "w", "A=1", "--", "/bin/p", "C=2", "--", "x"];
+        let words = |words: &[&str]| args(&[&["peer"], words].concat());
+        let Ok(Line::Peer(forwarded)) = line(words(&good)) else {
+            panic!("expected the peer's words");
+        };
+        assert_eq!(forwarded, args(&good));
+        let parsed = super::link(&forwarded).expect("the link accepts the forwarded words");
+        assert_eq!(parsed.pairs, [("A".into(), "1".into())]);
+        assert_eq!(parsed.words, ["C=2", "--", "x"]);
+        for refused in [
+            &["s", "w", "A=1", "/bin/p"][..],
+            &["s", "w", "A=1", "--"],
+            &["s", "w", "--", "p"],
+            &["s", "w", "A", "--", "/bin/p"],
+        ] {
+            assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
+        }
+        assert!(PEER_USAGE.starts_with("usage: tod peer <session directory> "));
     }
 
     #[test]
