@@ -9,7 +9,8 @@ use tod_core::message::is_owner_bound;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
-use tod_core::records::{DestinationId, Key, TaskId};
+use tod_core::records::{Authority, DestinationId, Key, TaskId};
+use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
 use super::layout::{AGENT, DATA, INPUTS, Layout, SESSIONS, WORK};
@@ -43,7 +44,6 @@ impl From<Unlaunched> for PortError {
 pub struct Launcher {
     records: Arc<dyn RecordStore>,
     blobs: Arc<dyn BlobStore>,
-    pub destination: DestinationId,
     settings: Settings,
     inputs: PathBuf,
     options: Vec<OsString>,
@@ -59,8 +59,13 @@ impl Launcher {
     ) -> io::Result<Self> {
         let tod = fs::canonicalize(layout.tod())?;
         let (cover, hide) = (tod.join(AGENT), tod.join(DATA));
-        let program = PathBuf::from(&agent.program[0]);
+        let program = agent.program.first().ok_or(ErrorKind::InvalidInput)?;
+        let program = PathBuf::from(program);
         let show = fs::canonicalize(&program).unwrap_or(program);
+        if !hosted(&agent.wrap, &show) {
+            let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+            return Err(io::Error::new(ErrorKind::InvalidInput, found));
+        }
         let mut options: Vec<OsString> = Vec::new();
         for word in &agent.wrap {
             options.extend(["--wrap".into(), word.into()]);
@@ -73,7 +78,6 @@ impl Launcher {
         Ok(Self {
             records,
             blobs,
-            destination: sink(),
             settings: Settings {
                 sessions: cover.join(SESSIONS),
                 working: cover.join(WORK),
@@ -107,6 +111,8 @@ impl Launcher {
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
 
+    /// `publishes_to_the_sink_alone` returns `Ok(false)` for an absent task row, an absent scope row and a scope that
+    /// `publishes_alone` refuses.
     fn publishes_to_the_sink_alone(&self, task: TaskId) -> Result<bool, PortError> {
         let row = |key| self.records.get(&key);
         let task = row(Key::Task(task))?.map(Versioned::into_record);
@@ -117,9 +123,32 @@ impl Launcher {
         let Some(Record::Scope(scope)) = scope else {
             return Ok(false);
         };
-        let alone = scope.authority.publish_set().eq([&self.destination]);
-        Ok(alone && !is_owner_bound(&self.destination))
+        Ok(publishes_alone(&scope.authority, &sink()))
     }
+}
+
+fn publishes_alone(authority: &Authority, to: &DestinationId) -> bool {
+    authority.publish_set().eq([to]) && !is_owner_bound(to)
+}
+
+pub(super) fn hosted(wrap: &[String], program: &Path) -> bool {
+    // `/dev/null` is a character device, so host path resolution fails for its descendants.
+    let [hidden, cover, image] = [DATA, AGENT, "tod"].map(|name| Path::new("/dev/null").join(name));
+    let [session, place] = [SESSIONS, WORK].map(|name| cover.join(name));
+    let wrap: Vec<OsString> = wrap.iter().map(OsString::from).collect();
+    let unit = Unit {
+        name: "",
+        run_max_ms: 0,
+        hidden: &hidden,
+        cover: &cover,
+        session: &session,
+        image: &image,
+        seen: &[program],
+        place: &place,
+        wrap: &wrap,
+        command: &[(&image).into()],
+    };
+    unit.words().is_some()
 }
 
 /// If `dir` is a symbolic link, `cleared` leaves the target directory's entries intact and calls `fs::remove_dir` on
@@ -160,4 +189,21 @@ fn private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut new = OpenOptions::new();
     let file = new.write(true).create_new(true).mode(0o600).open(path);
     file?.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::message::OWNER;
+    use tod_core::records::{Authority, DestinationId};
+
+    use super::publishes_alone;
+    use crate::serve::setup::sink;
+
+    #[test]
+    fn a_scope_that_publishes_to_the_owner_alone_is_refused_against_the_owner() {
+        let owner = DestinationId::new(OWNER).expect("a destination");
+        let alone = |to: &DestinationId| Authority::empty().with_publish(to.clone());
+        assert!(!publishes_alone(&alone(&owner), &owner));
+        assert!(publishes_alone(&alone(&sink()), &sink()));
+    }
 }

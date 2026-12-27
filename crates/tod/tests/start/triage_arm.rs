@@ -57,12 +57,17 @@ fn file(sessions: &Sessions) -> PathBuf {
 }
 
 fn arm(sessions: &Sessions) -> Child {
+    arm_under(sessions, Some("1"))
+}
+
+fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
     let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c", "--inputs"];
     let own = unit.map(OsString::from).into_iter();
     words.splice(3..3, own.chain([file(sessions).into()]));
     let mut peer = Command::new(TOD);
-    peer.args(words).env_clear().env(VARIABLE, "1");
+    peer.args(words).env_clear();
+    peer.envs(variable.map(|value| (VARIABLE, value)));
     peer.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -205,6 +210,34 @@ fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_hos
         reply(&mut peer, &RunReply::Effect(own, OperationState::Unknown));
         assert_eq!(asked(&mut peer), None, "no step");
         assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        sessions.finish();
+    });
+}
+
+#[test]
+fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_with_the_word_unit()
+{
+    guarded("the built peer", || {
+        let acts = [
+            Act::Result(QUIET.to_owned()),
+            Act::End("end_turn".to_owned()),
+        ];
+        let sessions = Sessions::new("arm-unit", &acts);
+        let (context, inputs, _) = bundled();
+        fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
+        let place = sessions.settings.working.join(task().to_string());
+        for (variable, ran) in [(Some("1"), true), (None, false), (Some("0"), false)] {
+            let mut peer = arm_under(&sessions, variable);
+            assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+            reply(&mut peer, &RunReply::WakeContext(context.clone()));
+            assert!(matches!(asked(&mut peer), Some(RunRequest::Read(_))));
+            reply(&mut peer, &RunReply::Refused(RunRefusal::Denied));
+            let judged = matches!(asked(&mut peer), Some(RunRequest::RequestEffect(_)));
+            assert_eq!(judged, ran, "{variable:?}");
+            let word = if ran { "host" } else { "unit" };
+            assert_eq!(ended(peer), (Some(1), line(task(), word)), "{variable:?}");
+            assert_eq!(place.join("result.json").exists(), ran, "{variable:?}");
+        }
         sessions.finish();
     });
 }

@@ -33,6 +33,8 @@ a service none of them reaches a launch.
   names its key.
 - So is a value that holds the name of #509's test variable. The launch refuses that name in a pair and the peer's
   parser refuses it in a wrapper word, each at every session, so a service with such a value would start none.
+- So is a value of `TOD_UNIT_WRAP` whose first word no unit takes, whatever the root and the program are: a path with a
+  byte or a part that the unit's spelling does not admit, or one at or below a fixed cover of the unit.
 
 ## The paths the start resolves, and the roots it does not refuse
 
@@ -42,6 +44,15 @@ agent's directory, the session directory, the working place and the inputs file.
 starts sessions. The start also resolves the program's path, the first word of `TOD_AGENT`, and hands the result as the
 one shown path. The program's own words stay as configured. Where that path does not resolve at the start, it is handed
 on as it stands.
+
+The start asks the unit's own rule, `Unit::words`, whether it takes that path under the configured wrapper. `hosted` in
+`crates/tod/src/serve/launch.rs` gives it stand-in paths in the place of the root's, so the answer does not depend on
+where the root stands. Where the unit takes none, the start ends `unhealthy` with `stores`, ahead of the agent's
+directories, and its line names `TOD_AGENT` and `TOD_UNIT_WRAP` and no value. The set-up has built a fresh root by then,
+and that root keeps its mode and its cap. The refusal covers a program's path below a fixed cover or out of the unit's
+spelling, and a wrapper below a home that the program's path does not hold. The rule compares text, so a value that
+passes can still start no unit: a missing file, a link in the wrapper's path and the manager each refuse later.
+`a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse` reads both refusals.
 
 **Limit: a start does not refuse a root for its place.** A root below a home, or under one of the unit's fixed covers
 (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue`), or with a byte in its path that the unit's spelling does not
@@ -76,8 +87,10 @@ The launch holds the rule without resting on them. `cleared` in `crates/tod/src/
 `session::launch`. It removes `prompt.md` and `bundle.json` from the session directory by name and then each of the two
 directories by the call that removes an empty one. Any other entry fails the launch with that entry, and what a link
 among them leads to, unharmed. A link in the place of one of the two directories fails it too. So `session::launch`
-finds both paths absent, and its `remove_dir_all` removes nothing on a service. The two directories leave ahead of the
-host reads, so a launch that fails at a read leaves the task with neither. The next launch makes both anew.
+finds both paths absent, and its `remove_dir_all` removes nothing on a service. That holds while no other process writes
+at the two paths between `cleared` and the create, which is the condition on the sessions root below. The two
+directories leave ahead of the host reads, so a launch that fails at a read leaves the task with neither. The next
+launch makes both anew.
 
 - *What this bounds.* A launch makes the same few calls whatever stands in the two directories. `ChildRunner::submit`
   calls it under the lock of its starts and in the worker's pass, so the time of a removal would stand there. No tree is
@@ -126,4 +139,5 @@ The landed files keep their bytes. The first five are of
   link." It stands for `session::launch`. On a service nothing stands there by then.
 - `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`: "A path with a link in it, a hidden directory
   under a cover or a wrapper program under one ends the session with no step and no line of its own." On a service such
-  a session leaves the line with the word `unit`, and a link ahead of `var/tod` is resolved at the start.
+  a session leaves the line with the word `unit`, a link ahead of `var/tod` is resolved at the start, and a wrapper
+  program under a fixed cover ends the start.

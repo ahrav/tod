@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -20,18 +20,19 @@ use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::model_access::{ModelFault, ProviderRequest};
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+    CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary,
+    Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, ModelVersion,
-    Operation, OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId, Timestamp, Trigger,
-    Wait, WaitState,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key,
+    ModelVersion, Operation, OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId,
+    Timestamp, Trigger, Wait, WaitState,
 };
 use tod_runner_child::Launch;
 
 use crate::configured::{self, ANSWER, Client, MODEL};
-use crate::support::{self, Case};
+use crate::support::{self, Case, START, StoreClock};
 
 const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 const AT: Timestamp = Timestamp::from_millis(5);
@@ -41,6 +42,7 @@ const STORED: &str = "{ \"v\":1, \"feed\":\"dst\",\"id\":\"d-1\", \"extra\": [1]
     \"note\":\"canary\",\"build\":\"b 7\"}}";
 const TYPED: &str = r#"{"build":"b 7","seed":300,"invariant":"i\" 2"}"#;
 const EMPTY: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":null}"#;
+const OTHER: &str = r#"{"v":1,"feed":"dst","id":"d-2","body":{"build":"b 8","seed":4,"invariant":"i 3","artifacts":[]}}"#;
 
 fn id(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
@@ -48,6 +50,14 @@ fn id(name: &str) -> DestinationId {
 
 fn task() -> TaskId {
     TaskId::mint(AT, 7).expect("a time inside the id range")
+}
+
+fn other() -> TaskId {
+    TaskId::mint(AT, 8).expect("a time inside the id range")
+}
+
+fn scope() -> ScopeId {
+    ScopeId::mint(AT, 1).expect("a time inside the id range")
 }
 
 pub fn put(records: &dyn RecordStore, record: Record) {
@@ -75,7 +85,11 @@ impl Service {
     }
 
     fn places(&self) -> [PathBuf; 3] {
-        let name = task().to_string();
+        self.places_of(task())
+    }
+
+    fn places_of(&self, task: TaskId) -> [PathBuf; 3] {
+        let name = task.to_string();
         ["sessions", "work", "inputs"].map(|part| self.agent().join(part).join(&name))
     }
 
@@ -87,41 +101,58 @@ impl Service {
 type Stores = (InMemoryRecordStore, InMemoryBlobStore);
 
 fn launcher_over(names: agent::Names, layout: &Layout, (records, blobs): Stores) -> Launcher {
+    launcher_on(names, layout, (Arc::new(records), Arc::new(blobs))).expect("the root resolves")
+}
+
+type Ports = (Arc<dyn RecordStore>, Arc<dyn BlobStore>);
+
+fn launcher_on(
+    names: agent::Names,
+    layout: &Layout,
+    (records, blobs): Ports,
+) -> io::Result<Launcher> {
     let agent = agent::judged(names).expect("the names stand");
     let agent = agent.expect("a configured service");
-    let launcher = Launcher::new(&agent, layout, Arc::new(records), Arc::new(blobs));
-    launcher.expect("the root resolves")
+    Launcher::new(&agent, layout, records, blobs)
 }
 
 fn stored(publish: &[&str], payload: &str) -> Stores {
-    let (records, blobs) = (InMemoryRecordStore::new(), InMemoryBlobStore::new());
-    let scope = ScopeId::mint(AT, 1).expect("a time inside the id range");
-    let home = CompartmentId::of(scope);
+    let stores = (InMemoryRecordStore::new(), InMemoryBlobStore::new());
+    let (scope, home) = (scope(), CompartmentId::of(scope()));
     let own = Authority::empty().with_read(home);
     let own = publish.iter().fold(own, |own, to| own.with_publish(id(to)));
     let budget = Budget::capped_at(Cost::from_billionths(1));
     put(
-        &records,
+        &stores.0,
         Record::Scope(Scope::new(scope, own, budget, home, AT)),
     );
-    let serves = if payload == EMPTY {
-        Serves::Goal
-    } else {
-        Serves::Finding(finding("b 7", 300, "i\" 2").expect("a finding"))
+    stand(&stores, (task(), 1), payload);
+    stores
+}
+
+fn stand((records, blobs): &Stores, (task, draw): (TaskId, u128), payload: &str) {
+    let (scope, home) = (scope(), CompartmentId::of(scope()));
+    let found = |build, seed, invariant| {
+        Serves::Finding(finding(build, seed, invariant).expect("a finding"))
+    };
+    let serves = match payload {
+        EMPTY => Serves::Goal,
+        OTHER => found("b 8", 4, "i 3"),
+        _ => found("b 7", 300, "i\" 2"),
     };
     put(
-        &records,
-        Record::Task(Task::new(task(), serves, scope, home, AT)),
+        records,
+        Record::Task(Task::new(task, serves, scope, home, AT)),
     );
     let hash = blobs.put(home, payload.as_bytes()).expect("a stored blob");
     let source = SourceId::new("triage").expect("a source");
-    let key = DeliveryId::new(source, DeliveryKey::new("d-1").expect("a key"));
+    let key = DeliveryKey::new(&format!("d-{draw}")).expect("a key");
+    let key = DeliveryId::new(source, key);
     let kind = EventKind::new("feed.dst").expect("a kind");
-    let event = EventId::mint(AT, 1).expect("a time inside the id range");
+    let event = EventId::mint(AT, draw).expect("a time inside the id range");
     let mut event = Event::new(event, key, kind, hash, scope, home, AT);
-    event.task = Some(task());
-    put(&records, Record::Event(event));
-    (records, blobs)
+    event.task = Some(task);
+    put(records, Record::Event(event));
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -147,25 +178,234 @@ fn delivered(payload: &str, bundle: Option<Bundle>) -> Snapshot {
 fn a_task_whose_scope_publishes_to_another_set_than_the_private_sink_is_not_launched() {
     let service = Service::new("start-launch-publish");
     let layout = service.0.layout();
-    let refused = |publish: &[&str], destination: &str| {
-        let mut launcher = service.launcher(&layout, publish, STORED);
-        launcher.destination = id(destination);
+    let refused = |publish: &[&str]| {
+        let launcher = service.launcher(&layout, publish, STORED);
         assert_eq!(launcher.launch(task()), Err(Unlaunched::Publish));
         let made = service.places().map(|place| place.exists());
         assert_eq!(made, [false; 3], "{publish:?}");
     };
-    refused(&["reports"], "private");
-    refused(&["private", "reports"], "private");
-    refused(&[], "private");
-    refused(&[OWNER], "private");
-    refused(&[OWNER], OWNER);
+    refused(&["reports"]);
+    refused(&["private", "reports"]);
+    refused(&[]);
+    refused(&[OWNER]);
     let launcher = service.launcher(&layout, &["private"], STORED);
-    let unknown = TaskId::mint(AT, 8).expect("a time inside the id range");
-    assert_eq!(launcher.launch(unknown), Err(Unlaunched::Publish));
+    assert_eq!(launcher.launch(other()), Err(Unlaunched::Publish));
     let error = PortError::from(Unlaunched::Publish);
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
     assert!(launcher.launch(task()).is_ok(), "the private sink alone");
     service.finish();
+}
+
+struct Unread(InMemoryRecordStore, Key);
+
+fn away() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "the row is away")
+}
+
+type Rows = Result<Vec<Versioned>, PortError>;
+
+impl RecordStore for Unread {
+    fn max_version(&self) -> u64 {
+        self.0.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.0.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        if *key == self.1 {
+            return Err(away());
+        }
+        self.0.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Rows {
+        self.0.scan(kind)
+    }
+
+    fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.0.event_by_delivery(id)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.0.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Rows {
+        self.0
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Rows {
+        self.0.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Rows {
+        self.0.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Rows {
+        self.0.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.0.commit(transaction)
+    }
+}
+
+#[test]
+fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_file() {
+    let service = Service::new("start-launch-unread");
+    let layout = service.0.layout();
+    let refused = |ports: Ports, found: Unlaunched| {
+        let launcher = launcher_on(configured::names(), &layout, ports);
+        let launched = launcher.expect("the root resolves").launch(task());
+        assert_eq!(launched, Err(found));
+        let made = service.places().map(|place| place.exists());
+        assert_eq!(made, [false; 3]);
+    };
+    let scopeless = InMemoryRecordStore::new();
+    let row = Task::new(
+        task(),
+        Serves::Goal,
+        scope(),
+        CompartmentId::of(scope()),
+        AT,
+    );
+    put(&scopeless, Record::Task(row));
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    refused((Arc::new(scopeless), blobs), Unlaunched::Publish);
+    for key in [Key::Task(task()), Key::Scope(scope())] {
+        let (records, blobs) = stored(&["private"], STORED);
+        let ports: Ports = (Arc::new(Unread(records, key)), Arc::new(blobs));
+        refused(ports, Unlaunched::Read(away()));
+    }
+    service.finish();
+}
+
+#[test]
+fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
+    let service = Service::new("start-launch-two");
+    let stores = stored(&["private"], STORED);
+    stand(&stores, (other(), 2), OTHER);
+    let launcher = launcher_over(configured::names(), &service.0.layout(), stores);
+    let stood = || {
+        let [session, work, inputs] = service.places();
+        let files = [
+            session.join("prompt.md"),
+            session.join("bundle.json"),
+            inputs,
+        ];
+        let bytes = files.clone().map(|file| fs::read(file).expect("a file"));
+        assert_eq!(names(&work), Vec::<String>::new());
+        let entries = files.into_iter().chain([session, work]);
+        let entry = |path: PathBuf| fs::symlink_metadata(path).expect("an entry").ino();
+        (bytes, entries.map(entry).collect::<Vec<_>>())
+    };
+    launcher.launch(task()).expect("the first task's launch");
+    let before = stood();
+    launcher.launch(other()).expect("the other task's launch");
+    assert_eq!(stood(), before);
+    let [session, _, _] = service.places_of(other());
+    let typed = fs::read_to_string(session.join("bundle.json")).expect("the typed bundle");
+    assert_eq!(typed, r#"{"build":"b 8","seed":4,"invariant":"i 3"}"#);
+    service.finish();
+}
+
+#[test]
+fn configured_child() {
+    let Some((program, _)) = support::role() else {
+        return;
+    };
+    let root = std::env::current_dir().expect("the case's root");
+    let (_, client) = support::given();
+    let wait = support::done_at_first_wait();
+    let host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    let mut names = configured::names();
+    names[0] = Some(program.into());
+    let status = configured::entry(&root, host, &client, names);
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse() {
+    let with = |at: usize, value: &str| {
+        let mut names = configured::names();
+        names[at] = Some(value.into());
+        names
+    };
+    for wrap in [
+        "/run/w",
+        "/dev/shm/w --user",
+        "/usr/../bin/w",
+        "/usr/bin/w:",
+        "/home",
+    ] {
+        let line = "agent: TOD_UNIT_WRAP: outside its form".to_owned();
+        assert_eq!(agent::judged(with(2, wrap)), Err(line), "{wrap}");
+    }
+    for wrap in ["/usr/bin/w a:b /run/x", "/home/none/w"] {
+        assert!(agent::judged(with(2, wrap)).is_ok(), "{wrap}");
+    }
+    let service = Service::new("start-launch-hosted");
+    let layout = service.0.layout();
+    let made = |program: &str, wrap: &str| {
+        let mut names = with(0, program);
+        names[2] = Some(wrap.into());
+        let (records, blobs) = stored(&["private"], EMPTY);
+        let made = launcher_on(names, &layout, (Arc::new(records), Arc::new(blobs)));
+        made.err().map(|error| error.to_string())
+    };
+    let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+    for (program, wrap, refused) in [
+        ("/home/none/agent run", "/usr/bin/w", false),
+        ("/home/none/agent", "/home/none/agent", false),
+        ("/opt/agent", "/home/none/w", true),
+        ("/run/none/agent", "/usr/bin/w", true),
+        ("/opt/none/../agent", "/usr/bin/w", true),
+    ] {
+        let expected = refused.then(|| found.to_owned());
+        assert_eq!(made(program, wrap), expected, "{program} {wrap}");
+    }
+    let mut agent = agent::judged(configured::names()).expect("the names stand");
+    let agent = agent.as_mut().expect("a configured service");
+    agent.program.clear();
+    let (records, blobs) = stored(&["private"], EMPTY);
+    let launcher = Launcher::new(agent, &layout, Arc::new(records), Arc::new(blobs));
+    let error = launcher.err().expect("no program is configured");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    service.finish();
+
+    let case = Case::new("start-launch-hosted-entry");
+    let test = "launch::configured_child";
+    let ran = support::spawn(test, "/run/none/agent", case.root(), &[]);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let tod = case.root().join("var/tod");
+    let line = format!("tod serve: stores: {}: {found}\n", tod.display());
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(
+        support::status(&case.layout()),
+        support::unhealthy("stores")
+    );
+    assert!(!tod.join("agent").exists());
+    case.finish();
 }
 
 fn words(service: &Service, program: &str, show: &str) -> Vec<OsString> {
@@ -292,6 +532,12 @@ fn an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_t
         fs::remove_file(dir).expect("the link is removed");
     }
     launcher.launch(task()).expect("a launch");
+    let [_, _, inputs] = service.places();
+    fs::remove_file(&inputs).expect("the inputs file is removed");
+    fs::create_dir(&inputs).expect("a directory in the file's place");
+    failed(ErrorKind::IsADirectory, &inputs);
+    fs::remove_dir(&inputs).expect("the directory is removed");
+    launcher.launch(task()).expect("a launch");
     service.finish();
 }
 
@@ -340,6 +586,13 @@ fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its
             support::status(&case.layout()),
             support::unhealthy("stores")
         );
+        let ran = support::spawn("launch::configured_child", "/opt/agent", case.root(), &[]);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = String::from_utf8_lossy(&ran.stderr);
+        let named = dir.display().to_string();
+        let named = format!("tod serve: stores: {}: ", named.trim_end_matches('/'));
+        assert!(line.starts_with(&named), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("the own mode");
     }
     let data = case.root().join("var/tod/data");
@@ -355,8 +608,14 @@ fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its
     let launch = configured::child("fixed");
     let wired = configured::wired(&case, agent::Names::default(), launch);
     let wired = wired.expect("an unconfigured root wires");
-    assert!(!case.root().join("var/tod/agent").exists());
+    let agent = case.root().join("var/tod/agent");
+    assert!(!agent.exists());
     drop(wired);
+    let ran = support::spawn("launch::configured_child", "/opt/agent", case.root(), &[]);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let line = String::from_utf8_lossy(&ran.stderr);
+    assert!(line.contains(": the root holds intake alone, "), "{line}");
+    assert!(!agent.exists(), "a refused start leaves no directory");
     case.finish();
 }
 

@@ -9,8 +9,9 @@ directories have a file each.
 `ChildRunner::on_submit` takes a function from a task to a launch. It is a method of the runner's type and no item of a
 port. `submit` calls the function behind its check of the id, under the lock that it holds from that check to the record
 of the run. So each submit of a free id runs the function once, and a repeated submit runs nothing. The function calls
-no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held. That the call stands under the
-lock is a review rule: no case fails where it stands outside, as the cases submit one after another.
+no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held.
+`a_submit_calls_the_function_with_the_lock_of_the_starts_held` tries the lock from inside the function. That the lock
+stays held from there to the record of the run is a review rule, which no case reads.
 
 - *A function that fails accepts nothing.* Its error is the error of `submit`, and the id stays free. The service's
   function answers `Unavailable`, and the worker ends the wake as not started. The worker keeps the kind alone, so the
@@ -20,7 +21,8 @@ lock is a review rule: no case fails where it stands outside, as the cases submi
 - *The order inside `submit`:* the window's join, the check of the id, the reaper thread's start, the function, the
   child's start. A reaper thread that does not start costs no launch.
 - *`new` and `set_launch` keep their forms.* Each gives one launch for every task. The last call of `set_launch` or
-  `on_submit` decides.
+  `on_submit` decides. The function that it replaces is dropped once the lock is free, so what that function holds can
+  call the runner as it is dropped.
 - *The time.* The function runs in the worker's pass. The service's launch walks no tree and makes a fixed count of
   calls on the file system. Its reads of the store have one part that grows: read (d) of issue 523 scans the event rows
   for a task with a completed wait. A failed launch also waits for its line: `serve::said` gives a full pipe on standard
@@ -73,11 +75,13 @@ writes the reads as `var/tod/agent/inputs/<task>`, mode 0600, by an exclusive cr
 one. The form is JSON of three parts: the typed delivery, the stored judgment and the replay's outcome. It is private to
 one build and holds no version, since the peer starts from the service's own image.
 
-`Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes: the typed bundle's
-bounds and those of the two later reads. The largest value that the reads can give stands inside it. A file that is
-absent, longer or out of its form ends the run ahead of the loop with no request and the word `host`. No wake context
-was read by then, so the line takes the task's id from the file's name. The loop then runs with the course `Triage` for
-the private sink.
+`Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes. The companion of issue
+533 gives the number as a sum of bounds on raw bytes, those of a typed bundle and of the two later reads. The file is
+JSON and holds no locator, so its longest form is another sum: at most 4 bytes for a byte of the judgment, 6 for a byte
+of the build, the invariant and the delivery's key, and 1,024 for the ids, the names and the marks. An assertion at
+compile time holds that sum inside `INPUTS_MAX`. A file that is absent, longer or out of its form ends the run ahead of
+the loop with no request and the word `host`. No wake context was read by then, so the line takes the task's id from the
+file's name. The loop then runs with the course `Triage` for the private sink.
 
 ## The word `cut`
 
@@ -174,7 +178,10 @@ Beside the lines that the scope names, two of the service's code of issue 550 ch
 it gives its two callers, the set-up's registration and the check of the registration, and takes the one id from the new
 `sink`. The field `agent` of `Wired` stands ahead of `opened`: the launch function holds both stores, so the runner
 leaves while the data directory's lease is held.
-`the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order.
+`the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order for a `Wired`
+that is dropped whole. A running service takes the runner out of it: `served` hands the runner to the worker, whose loop
+drops it at its end, and what is left of `Wired`, the lease with it, leaves behind that. No case reads that second order
+on a configured service.
 
 `the_word_peer_takes_the_words_of_link_and_keeps_them_as_given` keeps its lines: the triage arm is a line of its own,
 and a line without the word reads as before.

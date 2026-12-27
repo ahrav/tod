@@ -72,6 +72,7 @@ mod configured {
     use tod_core::records::TaskId;
     use tod_model_cli::{ChildClient, ModelCli, fits_model, fits_region};
 
+    use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
     use crate::triage::session::GOAL;
@@ -85,7 +86,9 @@ mod configured {
             Some(_) => needed("TOD_AGENT_ENV", env, pairs)?,
             None => Vec::new(),
         };
-        let wrap = needed("TOD_UNIT_WRAP", wrap, program)?;
+        let wrap = needed("TOD_UNIT_WRAP", wrap, |text| {
+            program(text).filter(|words| hosted(words, Path::new(&words[0])))
+        })?;
         let model = needed("TOD_MODEL", model, |text| {
             ModelVersion::new(text).ok().filter(|_| fits_model(text))
         })?;
