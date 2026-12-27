@@ -226,7 +226,6 @@ fn a_runtime_interface_s_address_that_is_not_set(peers: &Peers) {
     let scene = Scene {
         name: "a runtime interface's address that is not set",
         unset: "AWS_LAMBDA_RUNTIME_API",
-        events: two_events().into(),
         ..Scene::default()
     };
     let stated = [ended(r#"Error: "AWS_LAMBDA_RUNTIME_API is not set""#)];

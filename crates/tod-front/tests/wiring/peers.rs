@@ -15,6 +15,7 @@ use serde_json::json;
 pub const HOST_NAME: &str = "host.example";
 const TOKEN: &str = "a-token";
 const BOUND: Duration = Duration::from_secs(30);
+const SHOWN: usize = 25;
 
 pub fn waived(key: &str, arm: &str) {
     let keys = std::env::var("TOD_SERVE_WAIVED_ARMS").unwrap_or_default();
@@ -243,10 +244,15 @@ impl Peers {
         let differs = (0..rows.len().max(stated.len())).find(|&at| rows.get(at) != stated.get(at));
         if let Some(at) = differs {
             let stated = stated.get(at).map_or("no row", String::as_str);
-            let rows = rows.get(at..).unwrap_or_default().join("\n  ");
-            let number = at + 1;
+            let shown: Vec<&str> = rows
+                .iter()
+                .skip(at)
+                .take(SHOWN)
+                .map(String::as_str)
+                .collect();
+            let (number, shown, end) = (at + 1, shown.join("\n  "), &rows[rows.len() - 1]);
             panic!(
-                "{name}: row {number} is stated as\n  {stated}\nand from there the rows read\n  {rows}"
+                "{name}: row {number} is stated as\n  {stated}\nand from there the rows read\n  {shown}\nand the last row reads\n  {end}"
             );
         }
     }
