@@ -136,8 +136,9 @@ with the spool." These lines give no other way back.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
    and a start of the new build raises the laid copy. No landed line gives that command: read that the `version` of the
    `tod` that the unit starts, as the manager holds it (point 5), prints `form_level=2`.
-3. Take step 6 as it stands, with the copy of point 3. Where it says "at the refusal", read "at the stop of item 1
-   above". Its status word, by the earlier build, prints `store form_level=2` (played).
+3. Take step 6 as it stands, with the copy of point 3, behind the stop that point 3 of `a-copy-of-the-data-directory.md`
+   puts ahead of step 6. Where it says "at the refusal", read "at the stop of item 1 above". Its status word, by the
+   earlier build, prints `store form_level=2` (played).
 4. Start the unit by step 7.
 
 ## Cleanup

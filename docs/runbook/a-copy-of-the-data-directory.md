@@ -80,6 +80,12 @@ Keep the copy as it was read. Say no word of `tod` on it and start nothing on it
 (step 3). Write down anything else that wrote to it: from then on it is not the copy that step 6 asks for. No landed line
 gives a command that tells a file changed, added or lost behind this read back, and step 6 reads four names alone.
 
+**Ahead of step 6 of the first procedure, stop** where the deployment's record does not show, for the whole time since
+the read back ended at status 0, that nothing wrote to the kept copy and that nothing was removed from it. No landed line
+gives a command that tells it: read the deployment's record of the copy instead, and write that line there for as long as
+the copy is kept. A start behind a copy that lacks files can read healthy: measured at `7ba22e8b544f`, two runs, a whole
+blob file of an earlier moment beside later records started healthy with 40 of 960 named blobs absent and no line.
+
 The ends of the taking close with the next `tod status` on `<data>`. Ahead of a raise that is point 4 of the page of the
 raise: go there. Otherwise it is:
 
@@ -181,8 +187,9 @@ nor the size of the store bounds what they miss. A refusal seen on one try is no
 ## 6. The whole directory of one copy
 
 Where a line holds `are not of one life` and the first procedure leads to step 6, the act is the whole directory of one
-copy: step 6 as it stands. No file of a store is moved or removed by hand. No file of a copy is laid into a data
-directory that stands. Status 0 behind a put-back says nothing of the blob store where single files were laid.
+copy: step 6 as it stands, behind the stop of point 3. No file of a store is moved or removed by hand. No file of a copy
+is laid into a data directory that stands. Status 0 behind a put-back says nothing of the blob store where single files
+were laid.
 
 ## Cleanup
 

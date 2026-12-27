@@ -21,7 +21,9 @@ rows of 27 December 2026 that the two pages give, with their setting under "What
   the data directory, whose status judges no copy. The record also lists the operator words said since the copy, which
   step 6 of the first procedure needs. The copy is kept as it was read, with no word and no start on it. No landed line
   gives a command that tells a change of the copy behind its read back, so the operator writes down what wrote to it, and
-  such a copy is not laid.
+  such a copy is not laid. Ahead of step 6 the operator stops where the record does not show, for the whole time since the
+  read back ended at status 0, that nothing wrote to the kept copy and that nothing was removed from it, and the record's
+  line on this is the operator's knowledge of who wrote to the copy and no judgment of the copy.
 - **In a new root `var` and `var/tod` are made at mode 0700 as the service's user, and the mark of a root under restore
   stands there for the whole of the copy (point 4).** The mark is laid ahead of the copy, since the copy lands at the name
   that a start opens. It is taken away only once the flush and the read back have reached their good ends. The new root
