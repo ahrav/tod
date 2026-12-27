@@ -588,3 +588,101 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     assert!(code == Some(1) && err.contains(COUNT), "{err}");
     case.finish();
 }
+
+#[test]
+fn a_triage_compartment_that_holds_no_blob_of_no_bytes_ends_the_start() {
+    let case = Case::new("start-triage-blob");
+    wired(&case);
+    let scope = configured::registered(&opened(&case), "triage").1.id;
+    let bytes = CompartmentId::of(scope).scope().to_bytes();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let blobs = case.layout().data().join(tod::stores::BLOBS);
+    let compartment = rusqlite::Connection::open(blobs.join(format!("{hex}.db")));
+    let compartment = compartment.expect("the compartment opens");
+    let removed = compartment.execute("DELETE FROM blob WHERE length(data) = 0", []);
+    assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
+    drop(compartment);
+    let found = "the blob of no bytes does not read back: absent";
+    refuses_at(&case, "configured", ("stores", tod::stores::BLOBS), found);
+    let words = judged(&case).expect_err("the words refuse the root");
+    assert!(words.ends_with(found), "{words}");
+    case.finish();
+}
+
+#[test]
+fn the_held_source_s_take_in_stores_one_page_of_64_in_a_pass() {
+    let case = Case::new("start-held-page");
+    wired(&case);
+    let ids: Vec<String> = (0..65).map(|at| format!("one-{at}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    support::append(&case.layout(), &ids);
+    let (first, layout) = (Arc::new(Mutex::new(None)), case.layout());
+    let read = Arc::clone(&first);
+    let stops = support::stops(move |stop| {
+        let mut first = read.lock().expect("the count");
+        if matches!(stop, Stop::Stepped(_)) && first.is_none() {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            *first = Some(support::events(&records).len());
+        }
+    });
+    assert_eq!(started(&case, configured::names(), stops, vec![]), 0);
+    let first = *first.lock().expect("the count");
+    assert_eq!(first, Some(64), "one page in the first pass");
+    let events = support::events(&opened(&case));
+    assert_eq!(events.len(), 65, "a later pass takes the rest");
+    case.finish();
+}
+
+#[test]
+fn an_extension_whose_blob_does_not_read_back_ends_the_start() {
+    let case = Case::new("start-extension-checked");
+    let fixed = started(&case, Names::default(), support::no_stops(), vec![]);
+    assert_eq!(fixed, 0);
+    let blobs = case.layout().data().join(tod::stores::BLOBS);
+    let files = |dir: &std::path::Path| {
+        let mut found = Vec::new();
+        support::files_under(dir, &mut found);
+        found
+    };
+    let before = files(&blobs);
+    let stops = support::stops(move |stop| {
+        if let Stop::BlobPut = stop {
+            let added = files(&blobs).into_iter();
+            let added = added.filter(|file| !before.contains(file));
+            for file in added.filter(|file| file.extension().is_some_and(|kind| kind == "db")) {
+                let compartment = rusqlite::Connection::open(&file).expect("the compartment opens");
+                let removed = compartment.execute("DELETE FROM blob WHERE length(data) = 0", []);
+                assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
+            }
+        }
+    });
+    let status = started(&case, configured::names(), stops, vec![]);
+    assert_eq!(status, 1, "the check behind the extension refuses the pair");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    case.finish();
+}
+
+#[test]
+fn an_extension_whose_cursor_stands_at_its_commit_writes_no_scope() {
+    let case = Case::new("start-extension-whole");
+    let fixed = started(&case, Names::default(), support::no_stops(), vec![]);
+    assert_eq!(fixed, 0);
+    let layout = case.layout();
+    let stops = support::stops(move |stop| {
+        if let Stop::BlobPut = stop {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            let (mut cursor, _) = configured::registered(&records, "intake");
+            cursor.source = SourceId::new("triage").expect("a source");
+            let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            records
+                .commit(planted)
+                .expect("a cursor ahead of the commit");
+        }
+    });
+    let status = started(&case, configured::names(), stops, vec![]);
+    assert_eq!(status, 1, "the commit expects both rows absent");
+    let scopes = support::rows(&opened(&case), RecordKind::Scope).len();
+    assert_eq!(scopes, 1, "the pair is written whole or not at all");
+    case.finish();
+}

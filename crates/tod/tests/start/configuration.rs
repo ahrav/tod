@@ -7,13 +7,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use tod::serve::agent::{self, Agent, Names, OnLaunch};
-use tod::serve::wire::Wired;
+use tod::serve::wire::{self, Wired};
 use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_model_cli::Values;
 
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
-use crate::support::{self, Case, LINE, START, StoreClock};
+use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const KEYS: [&str; 9] = [
     "TOD_AGENT",
@@ -192,4 +192,90 @@ fn the_deadline_with_the_client_s_start_and_reap_stands_under_the_kernel_s_bound
     let (deadline, start_and_reap) = (agent::DEADLINE_MS, 1_000);
     let bound = tod_kernel::CALL_BOUND_MS;
     assert!(deadline + start_and_reap <= bound, "{deadline} {bound}");
+}
+
+#[test]
+fn of_several_names_absent_or_outside_their_form_the_line_names_the_first_of_the_nine() {
+    for at in 2..KEYS.len() {
+        let mut values = configured::names();
+        values[at..].fill(None);
+        refused(&values, KEYS[at], "absent");
+    }
+    for at in 0..KEYS.len() {
+        let mut values = configured::names();
+        values[at..].fill(Some(OsString::new()));
+        refused(&values, KEYS[at], "outside its form");
+    }
+}
+
+fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
+    let port = port.to_string();
+    let mut line = LINE;
+    line[5] = &port;
+    let mut args = tod::serve::args::parse(support::words(&line)).expect("the deployment's line");
+    let stand_in = StandIn::serving(&support::keys());
+    let (clock, stops) = (StoreClock::at(START), support::no_stops());
+    args.agent = judged(names).map(|agent| (agent, configured::child("fixed")));
+    let mut reads = support::reads(&stand_in);
+    if !key {
+        reads.references.key = None;
+    }
+    let fns = support::fns();
+    wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
+}
+
+fn taken() -> (std::net::TcpListener, u16) {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
+    let port = held.local_addr().expect("the port's address").port();
+    (held, port)
+}
+
+#[test]
+fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_stood() {
+    configured::close_inherited();
+    let case = Case::new("start-unbound");
+    drop(wired(&case, Names::default()).expect("an unconfigured start"));
+    let rows = || {
+        let clock = StoreClock::at(START);
+        support::versioned(&support::open_records(&case.layout(), &clock))
+    };
+    let before = rows();
+    let (held, port) = taken();
+    for (port, key) in [(0, false), (port, true)] {
+        let refused = listening(&case, configured::names(), port, key);
+        assert!(refused.is_none(), "port {port}, key {key}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"));
+        assert_eq!(rows(), before, "port {port}, key {key}");
+    }
+    drop(held);
+    drop(listening(&case, configured::names(), 0, true).expect("the control wires"));
+    assert_ne!(rows(), before, "the control extends the root");
+    case.finish();
+}
+
+#[test]
+fn a_listener_s_refusal_is_named_ahead_of_another_cap() {
+    configured::close_inherited();
+    let case = Case::new("start-cap-behind");
+    drop(wired(&case, configured::names()).expect("a configured start"));
+    let mut other = configured::names();
+    other[4] = Some((CAP + 1).to_string().into());
+    let (held, port) = taken();
+    for (port, key) in [(0, false), (port, true)] {
+        let refused = listening(&case, other.clone(), port, key);
+        assert!(refused.is_none(), "port {port}, key {key}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"), "port {port}");
+    }
+    drop(held);
+    assert!(listening(&case, other, 0, true).is_none(), "the control");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"), "the cap alone");
+    case.finish();
+}
+
+#[test]
+fn the_site_s_wait_budget_is_0() {
+    assert_eq!(agent::WAIT_BUDGET, Cost::from_billionths(0));
 }
