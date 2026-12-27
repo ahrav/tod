@@ -204,6 +204,15 @@ fn a_link_that_reads_no_answer_ends_with_no_step_and_no_request_behind_its_names
 }
 
 #[test]
+fn a_refused_write_of_the_empty_answer_behind_four_other_names_ends_under_the_word_unit() {
+    let frames = [names(LINK), session()].concat();
+    let (ended, log) = hosted_by(false, Some(OWN), Some(frames));
+    let line = format!("tod peer: task {} ended with no result: unit", task());
+    assert_eq!(ended.line(), Some(line));
+    assert_eq!(log, opened(&[Entry::WriteFailed, Entry::Ended]));
+}
+
+#[test]
 fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
     let own: Vec<&str> = OWN.split_inclusive('\n').collect();

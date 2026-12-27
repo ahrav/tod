@@ -150,6 +150,9 @@ The reasons were read in the source of the manager's release 252 (`src/core/name
 | no first frame, one other than `names`, a name out of its form on either side, or one of the four names equal | the child ended, no step |
 | four names that all differ | one answer frame of 0 bytes, then the session |
 
+Each ending ahead of the admitted session carries the word `unit`, the peer's failed write of that answer frame among
+them: the answer admits the session, and the link starts its program only behind it.
+
 **What the compare rests on.** A unit that the manager leaves in its own namespaces differs from the peer only where the
 peer stands outside them. So the check holds where the service's process stands in the user, mount, network and process
 namespaces of the user's manager. That is a fact of a deployment, which DH-6 reads. A property that a manager accepts and
@@ -207,10 +210,9 @@ another.
 - `the_link_starts_nothing_where_the_test_variable_does_not_hold_1` and
   `a_refused_link_opens_no_prompt_that_would_block_it` read one `names` frame and the new line in place of no frame and
   the old line.
-- `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` stays in
-  `crates/tod/tests/link_unstarted.rs` and expects `Unstarted::Processes` in place of `Unstarted::OutsideTest`. A live
-  link's first act now opens `/proc/self/status`, which fails under the case's full descriptor table, and
-  `crates/tod/tests/link/live.rs` holds what follows that act.
+- `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` leaves with its file
+  `crates/tod/tests/link_unstarted.rs`. A live link's first acts now open `/proc/self/status` and write to a descriptor
+  it holds, and `crates/tod/tests/link/live.rs` holds what follows them.
 - `the_word_link_takes_two_directories_the_pairs_and_the_programs_words` gains `--port` in its line, in the value it
   reads, in its refused lines and in the usage text.
 

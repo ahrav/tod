@@ -48,8 +48,9 @@ fn words(words: &[&str]) -> Vec<OsString> {
 
 fn unit(session: &str, settings: &[&str]) -> SessionUnit {
     let places = ["peer", session, "/srv/tod/agent/work/0123"];
+    let limit = ["--output-limit", "2000"];
     let program = ["A=1", "B={port}", "--", "/opt/program", "word"];
-    let line = cli::line(words(&[&places[..], settings, &program].concat()));
+    let line = cli::line(words(&[&places[..], settings, &limit, &program].concat()));
     let Ok(Line::PeerWithUnit(words, unit)) = line else {
         panic!("the words of a peer with a unit's settings: {line:?}");
     };
@@ -162,6 +163,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         place,
         "--port",
         "8470",
+        "--output-limit",
+        "2000",
         "A=1",
         "B={port}",
         "--",
@@ -304,7 +307,7 @@ fn a_unit_out_of_its_form_starts_no_client() {
             &SETTINGS,
         ),
         unit(&session, &hidden("/srv/tod/agent/data")),
-        unit(&session, &hidden("/home/svc/data")),
+        unit(&session, &hidden("/home")),
         unit(&session, &opened("/srv/tod/agent/sessions")),
         unit(&session, &opened("/srv/tod/data/records")),
         unit(&session, &opened("/srv/tod")),
