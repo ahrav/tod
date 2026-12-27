@@ -10,10 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tod::peer::{Ended, HostSide, Hosting, run_course};
+use tod::peer::{self, Cause, HostSide, Hosting, run_course};
 use tod::session::{self, Settings};
 use tod::triage::course::Triage;
-use tod::triage::inputs::Inputs;
+use tod::triage::inputs::{Inputs, Snapshot};
 use tod::triage::session::{Unlaunched, launch};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::Ports;
@@ -55,6 +55,10 @@ impl Sessions {
     }
 
     pub fn launch(&self, ports: &Ports, task: TaskId) -> Inputs {
+        self.snapshot(ports, task).delivered
+    }
+
+    pub fn snapshot(&self, ports: &Ports, task: TaskId) -> Snapshot {
         let (records, blobs) = (&*ports.record_store, &*ports.blob_store);
         let launched = launch(&self.settings, records, blobs, task);
         let (words, inputs) = launched.expect("a launch");
@@ -135,11 +139,29 @@ impl HostSide for Turns {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Ended {
+    Stepped,
+    NoResult(Cause),
+}
+
+impl Ended {
+    const fn of(self, task: TaskId) -> peer::Ended {
+        match self {
+            Self::Stepped => peer::Ended::Stepped,
+            Self::NoResult(cause) => peer::Ended::NoResult(task, cause),
+        }
+    }
+}
+
 pub struct Looped {
+    task: TaskId,
     asked: Receiver<RunRequest>,
     replies: Option<Sender<RunReply>>,
     over: Receiver<()>,
-    thread: Option<JoinHandle<Ended>>,
+    thread: Option<JoinHandle<peer::Ended>>,
+    ends: Option<Ended>,
+    at: String,
 }
 
 impl Looped {
@@ -150,7 +172,7 @@ impl Looped {
         task: TaskId,
         script: Option<Script>,
     ) -> Self {
-        let mut course = Triage::new(destination, sessions.launch(ports, task));
+        let mut course = Triage::new(destination, sessions.snapshot(ports, task));
         let (asks, asked) = channel();
         let (answers, replies) = channel();
         let owed = false;
@@ -165,14 +187,22 @@ impl Looped {
             run_course(host, script, &mut course)
         });
         Self {
+            task,
             asked,
             replies: Some(answers),
             over,
             thread: Some(thread),
+            ends: Some(Ended::Stepped),
+            at: String::new(),
         }
     }
 
-    fn join(&mut self) -> Option<Ended> {
+    pub fn ending(mut self, ends: Option<Ended>, at: &str) -> Self {
+        (self.ends, self.at) = (ends, at.into());
+        self
+    }
+
+    fn join(&mut self) -> Option<peer::Ended> {
         self.replies = None;
         let thread = self.thread.take()?;
         let over = self.over.recv_timeout(GUARD);
@@ -190,7 +220,11 @@ impl ScriptedPeer for Looped {
         match self.asked.recv_timeout(GUARD) {
             Ok(request) => PeerMove::Ask(request),
             Err(RecvTimeoutError::Disconnected) => {
-                assert_eq!(self.join(), Some(Ended::Stepped), "the loop's end");
+                let ended = self.join();
+                if let Some(ends) = self.ends {
+                    let expected = Some(ends.of(self.task));
+                    assert_eq!(ended, expected, "the loop's end {}", self.at);
+                }
                 PeerMove::Exit
             }
             Err(RecvTimeoutError::Timeout) => {

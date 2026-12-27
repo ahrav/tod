@@ -2,11 +2,15 @@
 mod draws;
 #[path = "p7/hosting.rs"]
 mod hosting;
+#[path = "p7/jobs.rs"]
+mod jobs;
 #[path = "p7/peer.rs"]
 mod peer;
 #[path = "../../tod-kernel/tests/support/seed.rs"]
 #[allow(dead_code, reason = "the cases use a part of the mounted seed support")]
 mod seed;
+#[path = "p7/sweep.rs"]
+mod sweep;
 #[path = "p7/world.rs"]
 mod world;
 
@@ -345,6 +349,405 @@ mod acceptance {
                 case.unrelated(&between);
                 case.reports(&changed);
                 case.repeats(&near, &report);
+            }
+        }
+
+        mod replay {
+            use tod_core::records::{
+                CorrelationId, EffectKind, EventId, EventStatus, Operation, OperationId,
+                OperationState, TaskId, TaskState, Timestamp, WaitState,
+            };
+            use tod_kernel::{EndCause, PassKind, RequestKind};
+
+            use crate::draws::{Drawn, Failure};
+            use crate::jobs::Submit;
+            use crate::peer::Ended;
+            use crate::seed::{Stream, tod_seed};
+            use crate::sweep::Run;
+            use crate::world::{World, private_destination};
+
+            struct Case {
+                at: String,
+                world: World,
+            }
+
+            struct Parked {
+                task: TaskId,
+                event: EventId,
+                job: CorrelationId,
+            }
+
+            fn started(name: &str) -> (Case, Stream) {
+                let seed = tod_seed();
+                let mut stream = Stream::new(seed, name);
+                let mut world = World::new(stream.draw());
+                world.hire();
+                let at = format!("TOD_SEED={seed}");
+                world.at.clone_from(&at);
+                (Case { at, world }, stream)
+            }
+
+            fn ended(pass: &PassKind) -> bool {
+                matches!(pass, PassKind::Ended(_))
+            }
+
+            impl Case {
+                #[track_caller]
+                fn idles(&mut self) {
+                    self.world.step_until(|pass| *pass == PassKind::Idle);
+                }
+
+                fn unrelated(&mut self, stream: &mut Stream) {
+                    for drawn in Drawn::unrelated(stream) {
+                        self.world.host(drawn.script.clone());
+                        self.world.deliver(&drawn.envelope);
+                        self.idles();
+                    }
+                }
+
+                #[track_caller]
+                fn stored(&self, key: &str) -> tod_core::records::Event {
+                    let event = self.world.stored(key);
+                    event.unwrap_or_else(|| panic!("{}: no event of {key:?}", self.at))
+                }
+
+                #[track_caller]
+                fn asks_a_replay(&mut self, drawn: &Drawn, ends: Ended) -> Parked {
+                    self.world.host_replays(drawn.script(), Some(ends));
+                    self.world.deliver(&drawn.envelope);
+                    let relayed = |pass: &PassKind| matches!(pass, PassKind::Relayed(turn) if turn.request == RequestKind::RunTool);
+                    self.world.step_until(relayed);
+                    let event = self.stored(&drawn.key);
+                    let task = event.task.expect("a bound event");
+                    let waits = self.world.waits(task);
+                    let [(wait, _)] = &waits[..] else {
+                        panic!("{}: one wait: {waits:?}", self.at)
+                    };
+                    assert_eq!(wait.state, WaitState::Open, "{}", self.at);
+                    let (job, event) = (wait.correlation_id, event.id);
+                    self.submitted_once(drawn, job);
+                    Parked { task, event, job }
+                }
+
+                #[track_caller]
+                fn parks(&mut self, drawn: &Drawn) -> Parked {
+                    let parked = self.asks_a_replay(drawn, Ended::Stepped);
+                    let passes = self.world.step_until(ended);
+                    let parks = PassKind::Ended(EndCause::Parked);
+                    assert_eq!(passes.last(), Some(&parks), "{}", self.at);
+                    let event = self.stored(&drawn.key);
+                    assert_eq!(event.status, EventStatus::Pending, "{}", self.at);
+                    self.idles();
+                    parked
+                }
+
+                #[track_caller]
+                fn submitted_once(&self, drawn: &Drawn, job: CorrelationId) {
+                    let (command, wait) = (drawn.command(), Some(WaitState::Open));
+                    let reached = true;
+                    let once = [Submit {
+                        job,
+                        command,
+                        wait,
+                        reached,
+                    }];
+                    assert_eq!(self.world.submits(), once, "{}", self.at);
+                }
+
+                /// The task's one operation is its confirmed report, and the write under it holds `payload`.
+                #[track_caller]
+                fn reported(&self, drawn: &Drawn, parked: &Parked, payload: &str) -> OperationId {
+                    let event = self.stored(&drawn.key);
+                    assert_eq!(event.status, EventStatus::Handled, "{}", self.at);
+                    let id = self.id(drawn, parked.task, "report");
+                    self.judged(parked.task, id, payload);
+                    self.submitted_once(drawn, parked.job);
+                    let bodies = &drawn.script().bodies;
+                    let posted = self.world.posted();
+                    let twice = [&bodies[..], bodies].concat();
+                    assert!(posted.ends_with(&twice), "{}", self.at);
+                    let runs = self.world.run_tasks().into_iter();
+                    let runs = runs.filter(|task| *task == parked.task).count();
+                    assert_eq!(runs, 2, "{}: one run asks and one judges", self.at);
+                    id
+                }
+
+                #[track_caller]
+                fn judged(&self, task: TaskId, id: OperationId, payload: &str) {
+                    let (at, world) = (&self.at, &self.world);
+                    let row = world.task(task);
+                    assert_eq!(row.map(|row| row.state), Some(TaskState::Done), "{at}");
+                    let rows = world.operations();
+                    let own = rows.iter().filter(|row| row.task == task);
+                    let own: Vec<_> = own.map(|row| (row.id, row.state)).collect();
+                    assert_eq!(own, [(id, OperationState::Confirmed)], "{at}");
+                    let writes = world.writes();
+                    let under = writes.iter().filter(|write| write.operation_id() == id);
+                    let under: Vec<_> = under
+                        .map(|write| String::from_utf8_lossy(write.payload()).into_owned())
+                        .collect();
+                    assert_eq!(under, [payload], "{at}");
+                }
+
+                #[track_caller]
+                fn repeats(&self, drawn: &Drawn, report: OperationId) {
+                    let stored = self.stored(&drawn.key);
+                    let (task, event) = (stored.task.expect("a bound event"), stored.id);
+                    let verdict = self.id(drawn, task, &format!("verdict.{task}"));
+                    self.judged(task, verdict, &drawn.repeat(event, report));
+                }
+
+                fn id(&self, drawn: &Drawn, task: TaskId, kind: &str) -> OperationId {
+                    let kind = EffectKind::new(kind).expect("a label");
+                    let home = self.world.triage.compartment;
+                    let to = private_destination();
+                    OperationId::derive(home, task, drawn.serves(), &kind, &to)
+                }
+
+                #[track_caller]
+                fn settled(&self, parked: &Parked, state: WaitState) {
+                    let waits = self.world.waits(parked.task);
+                    let waits: Vec<_> = waits
+                        .iter()
+                        .map(|(wait, version)| (wait.correlation_id, wait.state, *version))
+                        .collect();
+                    assert_eq!(waits, [(parked.job, state, 2)], "{}", self.at);
+                }
+
+                #[track_caller]
+                fn finishes(&mut self, parked: &Parked, line: &str) -> EventId {
+                    let key = self.world.finish(parked.job, line);
+                    self.idles();
+                    self.settled(parked, WaitState::Completed);
+                    let completion = self.stored(key.as_str());
+                    let handled = (completion.status, completion.task);
+                    assert_eq!(
+                        handled,
+                        (EventStatus::Handled, Some(parked.task)),
+                        "{}",
+                        self.at
+                    );
+                    completion.id
+                }
+            }
+
+            #[test]
+            fn a_replay_parks_behind_its_stored_wait_and_its_result_is_the_reproduction() {
+                let name =
+                    "a_replay_parks_behind_its_stored_wait_and_its_result_is_the_reproduction";
+                for exit in [1, 0] {
+                    let (mut case, mut draw) = started(name);
+                    let failure = Failure::draw(&mut draw);
+                    let new = Drawn::said_new(&mut draw, &failure);
+                    case.unrelated(&mut draw);
+                    let parked = case.parks(&new);
+                    let completion = case.finishes(&parked, &format!("exited {exit}"));
+                    let payload = match exit {
+                        0 => new.report(parked.event),
+                        _ => new.reproduced(parked.event, (parked.job, completion, exit)),
+                    };
+                    case.reported(&new, &parked, &payload);
+                }
+            }
+
+            #[test]
+            fn a_completion_taken_in_ahead_of_the_park_is_used_once() {
+                let name = "a_completion_taken_in_ahead_of_the_park_is_used_once";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                case.unrelated(&mut draw);
+                let parked = case.asks_a_replay(&new, Ended::NoResult(tod::peer::Cause::Host));
+                let key = case.world.finish(parked.job, "exited 1");
+                let now = case.world.now().as_millis();
+                case.world.set_clock(Timestamp::from_millis(now + 1_000));
+                let passes = case.world.step_until(ended);
+                case.settled(&parked, WaitState::Completed);
+                let asked = passes.iter().filter_map(|pass| match pass {
+                    PassKind::Relayed(turn) => Some((turn.request, turn.refused.is_some())),
+                    _ => None,
+                });
+                let asked: Vec<_> = asked.collect();
+                assert_eq!(asked, [(RequestKind::CommitStep, true)], "{}", case.at);
+                let gone = PassKind::Ended(EndCause::PeerGone);
+                assert_eq!(passes.last(), Some(&gone), "{}", case.at);
+                let status = case.stored(&new.key).status;
+                assert_eq!(status, EventStatus::Pending, "{}", case.at);
+                case.world.host_replays(new.script(), Some(Ended::Stepped));
+                assert!(case.world.past_the_lease(parked.task), "{}", case.at);
+                case.idles();
+                let replay = (parked.job, case.stored(key.as_str()).id, 1);
+                let payload = new.reproduced(parked.event, replay);
+                case.reported(&new, &parked, &payload);
+            }
+
+            #[test]
+            fn a_replay_that_times_out_settles_once_and_the_report_states_no_reproduction() {
+                let name =
+                    "a_replay_that_times_out_settles_once_and_the_report_states_no_reproduction";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                case.unrelated(&mut draw);
+                let parked = case.parks(&new);
+                let deadline = case.world.waits(parked.task)[0].0.deadline;
+                case.world.set_clock(deadline);
+                case.idles();
+                case.settled(&parked, WaitState::TimedOut);
+                case.reported(&new, &parked, &new.report(parked.event));
+            }
+
+            #[test]
+            fn a_missing_artifact_is_reported_unreproduced_and_its_near_miss_is_a_repeat() {
+                let name =
+                    "a_missing_artifact_is_reported_unreproduced_and_its_near_miss_is_a_repeat";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let new = Drawn::said_new(&mut draw, &failure);
+                let near = Drawn::of(&mut draw, Some(&failure));
+                case.unrelated(&mut draw);
+                let parked = case.parks(&new);
+                case.finishes(&parked, "not started: no checkout");
+                let report = case.reported(&new, &parked, &new.report(parked.event));
+                let posted = case.world.posted();
+                case.world.deliver(&near.envelope);
+                case.idles();
+                case.repeats(&near, report);
+                case.submitted_once(&new, parked.job);
+                assert_eq!(case.world.posted(), posted, "{}", case.at);
+            }
+
+            #[test]
+            fn two_tasks_of_one_finding_leave_one_report() {
+                let name = "two_tasks_of_one_finding_leave_one_report";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let first = Drawn::said_new(&mut draw, &failure);
+                let second = Drawn::said_new(&mut draw, &failure);
+                case.unrelated(&mut draw);
+                let parked = case.parks(&first);
+                case.world.host(second.script.clone());
+                case.world.deliver(&second.envelope);
+                case.idles();
+                let event = case.stored(&second.key);
+                let task = event.task.expect("a bound event");
+                let report = case.id(&second, task, "report");
+                case.judged(task, report, &second.report(event.id));
+                let posted = case.world.posted();
+                case.finishes(&parked, "exited 1");
+                case.repeats(&first, report);
+                case.submitted_once(&first, parked.job);
+                assert_eq!(case.world.posted(), posted, "{}", case.at);
+            }
+
+            #[test]
+            fn a_kill_at_each_commit_ends_in_the_unkilled_runs_records() {
+                let name = "a_kill_at_each_commit_ends_in_the_unkilled_runs_records";
+                let seed = tod_seed();
+                let mut draw = Stream::new(seed, name);
+                let (at, world) = (format!("TOD_SEED={seed}"), draw.draw());
+                let failure = Failure::draw(&mut draw);
+                let mut new = Drawn::said_new(&mut draw, &failure);
+                new.script.as_mut().expect("a script").bodies.truncate(1);
+                let body = &new.script().bodies[0];
+                let mut clean = Run::new(world, &new, &at);
+                clean.world.host_replays(new.script(), Some(Ended::Stepped));
+                clean.drive();
+                let (sites, expected) = (clean.world.store().commits(), clean.outcome());
+                let task = clean.task().expect("a task").id;
+                let (job, _) = clean.job().expect("a wait");
+                let clean = Case {
+                    at: at.clone(),
+                    world: clean.world,
+                };
+                let event = clean.stored(&new.key).id;
+                let completion = clean.stored(&job.to_string());
+                assert_eq!(completion.status, EventStatus::Handled, "{at}");
+                let parked = Parked { task, event, job };
+                let payload = new.reproduced(event, (job, completion.id, 1));
+                clean.reported(&new, &parked, &payload);
+                assert_eq!(clean.world.posted(), [body.clone(), body.clone()], "{at}");
+
+                let recovers = |run: &mut Run, at: &str| {
+                    assert!(run.world.store().killed(), "{at}: idle ahead of the kill");
+                    let owed = match (run.judgment(), run.job()) {
+                        (Some(_), _) => 0,
+                        (None, Some(_)) => 1,
+                        (None, None) => 2,
+                    };
+                    let posted = run.world.posted().len();
+                    run.restart();
+                    assert_eq!(run.outcome(), expected, "{at}");
+                    let gained = run.world.posted().len() - posted;
+                    assert_eq!(gained, owed, "{at}: the bodies behind the restart");
+                };
+                let (mut reached, mut marked) = (Vec::new(), None);
+                let mut left = Vec::new();
+                for site in 0..sites {
+                    let at = format!("{at}: a kill behind {site} of {sites} commits");
+                    let mut run = Run::new(world, &new, &at);
+                    run.world.store().kill_after(site);
+                    run.drive();
+                    reached.push(run.world.store().commits());
+                    left.push(run.states());
+                    if run.judgment().is_some_and(dispatched) {
+                        marked = Some(site);
+                    }
+                    recovers(&mut run, &at);
+                }
+                assert_eq!(reached, (0..sites).collect::<Vec<_>>(), "{at}");
+                let (open, completed) = (Some(WaitState::Open), Some(WaitState::Completed));
+                for (task, wait, judgment) in [
+                    (TaskState::Running, open, None),
+                    (TaskState::Waiting, open, None),
+                    (TaskState::Running, completed, None),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Intended),
+                    ),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Dispatched),
+                    ),
+                    (
+                        TaskState::Running,
+                        completed,
+                        Some(OperationState::Confirmed),
+                    ),
+                ] {
+                    let states = (Some(task), wait, judgment);
+                    assert!(left.contains(&states), "{at}: no kill left {states:?}");
+                }
+
+                let at_submit = format!("{at}: a kill inside the submit");
+                let mut run = Run::new(world, &new, &at_submit);
+                run.world.jobs().die_inside_the_next_submit();
+                run.drive();
+                assert_eq!(run.world.submits().len(), 1, "{at_submit}");
+                recovers(&mut run, &at_submit);
+                let submits = run.world.submits();
+                let [died, again] = &submits[..] else {
+                    panic!("{at_submit}: two submits: {submits:?}")
+                };
+                let asked = |submit: &Submit| (submit.job, submit.command.clone());
+                assert_eq!(asked(died), asked(again), "{at_submit}");
+                assert_eq!(run.world.posted(), clean.world.posted(), "{at_submit}");
+
+                let at_send = format!("{at}: a kill behind the mark with no write");
+                let mut run = Run::new(world, &new, &at_send);
+                run.world.drop_next_send();
+                let marked = marked.unwrap_or_else(|| panic!("{at_send}: no site"));
+                run.world.store().kill_after(marked);
+                run.drive();
+                assert!(run.judgment().is_some_and(dispatched), "{at_send}");
+                assert!(run.world.writes().is_empty(), "{at_send}");
+                recovers(&mut run, &at_send);
+            }
+
+            fn dispatched(row: Operation) -> bool {
+                row.state == OperationState::Dispatched
             }
         }
     }
