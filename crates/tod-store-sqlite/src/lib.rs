@@ -1364,11 +1364,14 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
         return Err(REFUSED);
     }
     let salts = header.as_chunks::<8>().0[4];
+    if head[16..24] != salts {
+        return if frames == 0 { Ok(None) } else { Err(REFUSED) };
+    }
     let sum = match frames {
         0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
         _ => [word(24), word(28)],
     };
-    if head[16..24] == salts && later_commit(log, end..length, frame, &head, sum)? {
+    if later_commit(log, end..length, frame, &head, sum)? {
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     Ok((frames > 0).then_some((end, salts, sum)))

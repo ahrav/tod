@@ -12207,6 +12207,45 @@ mod directory_sync {
             }
 
             #[test]
+            fn inspection_refuses_other_salts_before_a_pending_step() {
+                let (dir, share) = made_store("pending-other-salts");
+                let (bytes, sums) = made(false, 536, "F");
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::open(log(&dir)).expect("open the log read-only");
+                for count in [0, 1] {
+                    let index = admitting(count, [9; 8], sums[count as usize]);
+                    fs::write(shm(&dir), index).expect("write the index");
+                    let answer = crate::inspect(&dir.join(FILE_NAME), &file, 536);
+                    let expected = if count == 0 {
+                        Ok(None)
+                    } else {
+                        Err(OpenError::setting(COMPARE))
+                    };
+                    assert_eq!(answer, expected, "admitted frames: {count}");
+                }
+                drop(share);
+                remove(&dir);
+            }
+
+            #[test]
+            fn numbered_reports_a_short_page_number_read_at_the_log_sync_step() {
+                let dir = fresh("short-page-number");
+                fs::create_dir(&dir).expect("make the directory");
+                let file = File::create_new(log(&dir)).expect("create the log");
+                file.set_len(32 + 536).expect("one whole frame");
+                let length = file.metadata().expect("read the log length").len();
+                file.set_len(34).expect("leave half the page number");
+                let answer = crate::numbered(&file, length, 536);
+                let error = OpenError::Failed {
+                    step: "sync the store's log",
+                    class: ErrorClass::Io,
+                    code: 0,
+                };
+                assert_eq!(answer, Err(error));
+                remove(&dir);
+            }
+
+            #[test]
             fn above_a_count_of_0_a_header_without_the_magic_is_judged_by_the_walk() {
                 let (dir, share) = made_store("walked-other-word");
                 for big in [false, true] {

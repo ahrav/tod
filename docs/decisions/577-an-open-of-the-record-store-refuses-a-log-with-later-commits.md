@@ -23,8 +23,9 @@ filling.
 
 1. Under the step's `BEGIN IMMEDIATE`, behind the checks of the index header, of the log's length and of the log's
    header, and ahead of the step's first write of the log, the step reads the log's whole frames from the count to the
-   file's end, in pieces of whole frames of at most 1 MiB. It reads none where the log header's salts are not the
-   index's: at a count of 0 the step then passes as landed, and above 0 it refuses as landed.
+   file's end, in pieces of whole frames of at most 1 MiB. If the salts differ, the checksum walk reads no frames.
+   A positive count then refuses. At zero the step passes if the header check, including its scan for a page number
+   when the magic is missing, has passed.
 2. A frame chains where its salts are the index's, its page number is above 0 and its stored sum, its bytes 16 to 23,
    equals the sum continued over its first 8 bytes and its page, in the log header's byte order. The sum starts as the
    index header's sum of the last admitted frame, and at a count of 0 as the log header's own sum.
@@ -42,8 +43,9 @@ path enters an error value. Its text:
 
 > `whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
 
-At the refusal the step has written and synced nothing and runs no pass. `open`, `open_as_found` and `from_connection`
-answer it alike, so a start and each word of an operator on a stopped root do.
+At the refusal the step has written and synced nothing and runs no pass. Every entry point that reaches the walk
+returns the same refusal. If a layout step is pending, `open_as_found` reports the pending step before the walk;
+`open` and `from_connection` check the log before migrating.
 
 **A pending layout step at the present form level.** `validate` calls `inspect` alone under a write lock of its own,
 ahead of `migrate`, and writes and syncs nothing. A layout step is a commit, and its frames would overwrite the frames
@@ -256,8 +258,8 @@ whole frame behind it names a page.
   bytes or more, its header, requires it whole and writes nothing; at a count above 0 it writes the header back only
   where it is whole; no step writes the stored checksum." Now: at each count, where the log header's salts are the
   index's, the step also walks the frames behind the count. At a count above 0 it writes the header back only where the
-  header is whole, its salts are the index's and the walk refuses nothing. Under other salts the step reads no frame:
-  a count of 0 passes, and a count above 0 is refused as landed.
+   header is whole, its salts are the index's and the walk refuses nothing. Under other salts the checksum walk reads
+   no frame. A positive count refuses; at zero the separate header check still applies.
 - Lines 208 to 209, on line 34 of entry 347: "Now: where the admitted count is 0, the step reads the log's length and,
   of a log of 32 bytes or more, its header; it refuses a header that is not whole, and writes none of the log." Now:
   it also reads the log's frames where the header's salts are the index's, and refuses at a later commit's mark behind
