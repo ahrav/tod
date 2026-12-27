@@ -136,8 +136,16 @@ impl Stage<'_> {
     }
 
     fn lose(&self, nth: u128) {
+        self.leave_sent(nth, OperationState::Unknown);
+    }
+
+    fn reopen(&self, nth: u128) {
+        self.leave_sent(nth, OperationState::Intended);
+    }
+
+    fn leave_sent(&self, nth: u128, state: OperationState) {
         let mut sent = self.ctx.world().task_operations(task(nth)).remove(0);
-        sent.state = OperationState::Unknown;
+        sent.state = state;
         let record = Record::Operation(sent);
         let row = self.ctx.world().stored(&record.key());
         let version = row.expect("the operation").version();
@@ -640,16 +648,70 @@ fn a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_r
             (stage.sums(), stage.counted(0)),
             ([LANDED, PER_END], Some(1))
         );
-        stage.claims(0, most_claims() - 1);
+        stage.claims(0, most_claims());
         assert_eq!(stage.guarded(), [None; 2]);
         stage.claims(0, 1);
         assert_eq!(stage.guarded(), [None, Some(task(0))]);
-        let outside = PER_END + (most_claims() - 1) * SENT;
+        let outside = PER_END + most_claims() * SENT;
         assert_eq!(stage.sums(), [2 * LANDED, outside]);
     });
     passed(&report);
-    assert_eq!(report.liveness_calls, 2 + (most_claims() + 1) * SENT);
+    assert_eq!(report.liveness_calls, 2 + (most_claims() + 2) * SENT);
     assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+}
+
+#[test]
+fn a_task_whose_first_counted_claim_no_claiming_pass_made_has_a_place_more_in_that_phase_alone() {
+    let report = staged(3, &[Phase::Fault, Phase::Liveness], |stage| {
+        let most = most_claims();
+        let late_at_its_end = |nth| {
+            assert!(stage.grant(nth) && stage.start());
+            stage.lose(nth);
+            assert!(stage.end());
+        };
+        let late_at_its_start = |nth| {
+            assert!(stage.grant(nth));
+            stage.lose(nth);
+            assert!(stage.start() && stage.end());
+        };
+        if stage.ctx.phase() == Phase::Fault {
+            (0..3).for_each(|nth| stage.store(nth, UNSENT));
+            late_at_its_end(0);
+            late_at_its_start(2);
+            [0, 2].map(|nth| stage.claims(nth, most));
+            assert_eq!(stage.guarded(), [None; 2]);
+            assert_eq!(
+                [0, 2].map(|nth| stage.counts_of(nth)[0]),
+                [Some(most + 1); 2]
+            );
+        } else {
+            late_at_its_end(1);
+            stage.claims(1, most);
+            assert_eq!(stage.guarded(), [None; 2]);
+            stage.claims(1, 1);
+            assert_eq!(stage.guarded(), [None, Some(task(1))]);
+            let marks = || stage.run.core().report.witnesses[witness::GUARD_OVER];
+            stage.reopen(2);
+            late_at_its_start(2);
+            stage.claims(2, most);
+            stage.claims(0, 1);
+            stage.reopen(0);
+            late_at_its_end(0);
+            stage.claims(0, most - 2);
+            assert_eq!(stage.counted(0), Some(most));
+            assert_eq!(marks(), 1);
+            stage.claims(0, 1);
+            assert_eq!(marks(), 2);
+            while stage.calls(1) {}
+        }
+    });
+    let failure = report.failure.as_ref().expect("the calls reach the bound");
+    assert_eq!(failure.id, FailureId::LivenessBound);
+    let text = format!(
+        "; the credit outside the ceiling of the liveness phase stopped at claim 15 of the passed task {:?}, where the restart rule grants a task that makes no step 13 claims inside one rest and the guard admits one more behind a first claim counted at its run's start or end;",
+        task(1)
+    );
+    assert!(failure.detail.contains(&text), "{}", failure.detail);
 }
 
 #[test]

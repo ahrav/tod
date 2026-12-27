@@ -279,6 +279,8 @@ struct Core {
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
     passed_claims: [BTreeMap<TaskId, u32>; 2],
+    /// `late_first[phase]` holds each task whose first claim in `passed_claims[phase]` was counted with `claiming_pass` false.
+    late_first: [BTreeSet<TaskId>; 2],
     guarded: [Option<TaskId>; 2],
     /// Per slot, the count of its port calls that reached `before`.
     calls: Vec<u32>,
@@ -391,11 +393,19 @@ impl Core {
         self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
     }
 
-    fn admits_claim(&mut self, task: TaskId) -> bool {
+    fn most_admitted(&self, phase: usize, task: TaskId) -> u32 {
+        most_claims() + u32::from(self.late_first[phase].contains(&task))
+    }
+
+    fn admits_claim(&mut self, task: TaskId, claiming_pass: bool) -> bool {
         let phase = self.phase_index();
         let claims = self.passed_claims[phase].entry(task).or_insert(0);
         *claims = claims.saturating_add(1);
-        let admitted = *claims <= most_claims();
+        let count = *claims;
+        if count == 1 && !claiming_pass {
+            self.late_first[phase].insert(task);
+        }
+        let admitted = count <= self.most_admitted(phase, task);
         if !admitted {
             self.guarded[phase].get_or_insert(task);
             self.count(witness::GUARD_OVER);
@@ -626,6 +636,7 @@ fn launch(
         landed_credit: [0; 2],
         passed_credit: [0; 2],
         passed_claims: Default::default(),
+        late_first: Default::default(),
         guarded: [None; 2],
         calls: vec![0; n],
         spent: [0; 2],
@@ -805,6 +816,10 @@ impl Run {
         } else {
             return false;
         };
+        let guarded = [0, 1].map(|phase| {
+            let task = guarded[phase]?;
+            Some((task, core.most_admitted(phase, task)))
+        });
         drop(core);
         let stops = clipped.into_iter().zip(guarded);
         for (phase, (clipped, guarded)) in ["fault", "liveness"].into_iter().zip(stops) {
@@ -813,12 +828,15 @@ impl Run {
                     "; the pass credit of the {phase} phase stopped at its ceiling of {PASS_CREDIT} port calls"
                 );
             }
-            if let Some(task) = guarded {
+            if let Some((task, admitted)) = guarded {
                 let most = most_claims();
-                let claim = most.saturating_add(1);
+                let claim = admitted + 1;
                 detail += &format!(
                     "; the credit outside the ceiling of the {phase} phase stopped at claim {claim} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest"
                 );
+                if admitted > most {
+                    detail += " and the guard admits one more behind a first claim counted at its run's start or end";
+                }
             }
         }
         crate::liveness::conclude_bound(self, detail);
@@ -2407,7 +2425,7 @@ impl Run {
             let task = claim.task;
             let admitted = *claim
                 .admitted
-                .get_or_insert_with(|| core.admits_claim(task));
+                .get_or_insert_with(|| core.admits_claim(task, claims));
             if claims && admitted {
                 let landed = u32::from(current.seek_credited) * PER_SEEK;
                 core.credited_outside(landed, PER_GRANT);
