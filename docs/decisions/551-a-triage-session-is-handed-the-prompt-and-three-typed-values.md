@@ -7,8 +7,16 @@ a run that finishes an earlier one. This file states what a session is handed. I
 starts a triage session, and `bundle.json` is the first file that hands a host read to a session, so the question of a
 task's facts (OQ-B3 of issue 517) returns here.
 
-**The ruling.** None is recorded yet. The decision panel reads the form as built. Until its ruling stands in this file
-the pull request stays a draft, no line of it lands, and no session of a real program starts.
+**The ruling.** The decision panel read the form twice on 27 December 2026 and admitted it both times, two of two seats. As built at `09b26c14`:
+a service's session is handed the prompt and, for a bundle's task, three typed values of its own failure in `bundle.json` with the one path line;
+the goal file's sentences stand as this file quotes them; the removal by name and the start's own sessions root meet the panel's two rows of 26
+December 2026. As the first review round changed it at `67bf7880`: the seed of `bundle.json` is a text of its decimal digits, and a configured start
+refuses a wrapper and a program that no session's unit takes; the publish set's check as its own function, the replaced launch function dropped with
+the lock free and the assertion over the inputs file's bound keep the form's conduct. A later commit returns to the panel where it changes what a
+session is handed, the seed's text form included, the publish set's check, the hook's place in `submit`, the inputs file's form or bound, or a byte
+of the goal file; a review round's fix under the form, with its case, does not. Neither reading started a unit, a placed program or a provider's
+call, so the bounds that name a unit stay a host's readings (the lines DH-2 to DH-6 of issue 533), and no session of a real program starts on a
+deployment ahead of them. The changed goal file's score on the campaign's evaluation stood open at both readings, and no line lands ahead of it.
 
 ## What a session is handed
 
