@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 #[path = "wiring/peers.rs"]
 mod peers;
 
-use peers::{HOST_NAME, Peers, Scene, answer, waived};
+use peers::{Certificate, HOST_NAME, Peers, Scene, answer, waived};
 
 const FAULT: &str = r#"{"body":"","headers":{},"statusCode":502}"#;
 const NO_ANSWER: &str = r#"Error: "the connection ended with no answer""#;
@@ -124,6 +124,7 @@ fn faults_between_served_events(peers: &Peers) {
     let scene = Scene {
         name: "faults between served events",
         events: [
+            served("arn:zero"),
             served("arn:one"),
             unnamed.to_string(),
             served("arn:three"),
@@ -139,35 +140,41 @@ fn faults_between_served_events(peers: &Peers) {
             answer("503 Service Unavailable", "", ""),
         ]
         .into(),
+        the_first_key_is_plain: true,
         ..Scene::default()
     };
     let [root, key, certificate] = three_reads();
     let sent = |principal| sent("POST /v1/intake", principal, "sent");
     let stated = [
         asked(),
+        root.clone(),
+        key.clone(),
+        posted("id-1", FAULT),
+        asked(),
         root,
         key,
         certificate,
         sent("arn:one"),
-        posted("id-1", r#"{"body":"taken","headers":{},"statusCode":202}"#),
+        posted("id-2", r#"{"body":"taken","headers":{},"statusCode":202}"#),
         asked(),
-        posted("id-2", FAULT),
-        asked(),
-        sent("arn:three"),
         posted("id-3", FAULT),
         asked(),
+        sent("arn:three"),
         posted("id-4", FAULT),
         asked(),
-        sent("arn:five"),
         posted("id-5", FAULT),
         asked(),
-        sent("arn:six"),
-        posted("id-6", r#"{"body":"","headers":{},"statusCode":503}"#),
+        sent("arn:five"),
+        posted("id-6", FAULT),
         asked(),
-        logged("id-2", "the gateway names no caller"),
-        logged("id-3", "invalid utf-8 sequence of 1 bytes from index 8"),
-        logged("id-4", "expected value at line 1 column 1"),
-        logged("id-5", "the answer has 5 bytes and states Some(9)"),
+        sent("arn:six"),
+        posted("id-7", r#"{"body":"","headers":{},"statusCode":503}"#),
+        asked(),
+        logged("id-1", "TOD_FRONT_KEY is no sealed parameter"),
+        logged("id-3", "the gateway names no caller"),
+        logged("id-4", "invalid utf-8 sequence of 1 bytes from index 8"),
+        logged("id-5", "expected value at line 1 column 1"),
+        logged("id-6", "the answer has 5 bytes and states Some(9)"),
         ended(NO_ANSWER),
     ];
     peers.play(scene, &stated);
@@ -182,11 +189,11 @@ fn a_host_under_the_second_root(peers: &Peers) {
     let scene = Scene {
         name: "a host under the second root",
         events: two_events().into(),
-        under_the_second_root: true,
+        certificates: [Certificate::UnderTheSecondRoot, Certificate::ForAnotherName].into(),
         ..Scene::default()
     };
     let [root, key, certificate] = three_reads();
-    let refused = "the host's certificate is refused: UnknownIssuer";
+    let refused = |kind| format!("the host's certificate is refused: {kind}");
     let stated = [
         asked(),
         root,
@@ -198,8 +205,8 @@ fn a_host_under_the_second_root(peers: &Peers) {
         asked(),
         "host: a connection with no whole request".to_owned(),
         "host: a connection with no whole request".to_owned(),
-        logged("id-1", refused),
-        logged("id-2", refused),
+        logged("id-1", &refused("UnknownIssuer")),
+        logged("id-2", &refused("NotValidForNameContext")),
         ended(NO_ANSWER),
     ];
     peers.play(scene, &stated);

@@ -30,13 +30,22 @@ pub fn waived(key: &str, arm: &str) {
     eprintln!("passed over: {arm}");
 }
 
+#[derive(Clone, Copy, Default)]
+pub enum Certificate {
+    #[default]
+    Right,
+    UnderTheSecondRoot,
+    ForAnotherName,
+}
+
 #[derive(Default)]
 pub struct Scene {
     pub name: &'static str,
     pub unset: &'static str,
     pub events: VecDeque<String>,
     pub answers: VecDeque<Vec<u8>>,
-    pub under_the_second_root: bool,
+    pub certificates: VecDeque<Certificate>,
+    pub the_first_key_is_plain: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +166,9 @@ fn reader(name: &str, values: &Values, progress: &Shared, socket: &mut TcpStream
     let held = held.filter(|_| head.ends_with(&format!("Token: {TOKEN}")));
     let answer = match held {
         Some((parameter, kind, value)) => {
+            let scene = &mut progress.lock().unwrap().scene;
+            let plain = *parameter == "key" && mem::take(&mut scene.the_first_key_is_plain);
+            let kind = if plain { "String" } else { kind };
             let parameter = format!("/front/{parameter}");
             let held = json!({ "Parameter": { "Name": parameter, "Type": kind, "Value": value } });
             answer("200 OK", "", held.to_string())
@@ -167,9 +179,9 @@ fn reader(name: &str, values: &Values, progress: &Shared, socket: &mut TcpStream
     Some(())
 }
 
-fn host(configs: &[Arc<ServerConfig>; 2], progress: &Shared, socket: &mut TcpStream) -> Option<()> {
-    let second = progress.lock().unwrap().scene.under_the_second_root;
-    let config = &configs[usize::from(second)];
+fn host(configs: &[Arc<ServerConfig>; 3], progress: &Shared, socket: &mut TcpStream) -> Option<()> {
+    let shown = progress.lock().unwrap().scene.certificates.pop_front();
+    let config = &configs[shown.unwrap_or_default() as usize];
     let mut session = ServerConnection::new(Arc::clone(config)).ok()?;
     let mut stream = Stream::new(&mut session, socket);
     let (head, body) = request(&mut stream).ok()?;
@@ -197,16 +209,22 @@ fn named(name: &str) -> CertificateParams {
     params
 }
 
-fn host_under(root: &str, clients: &Arc<RootCertStore>) -> (String, Arc<ServerConfig>) {
-    let mut root = named(root);
+fn root_named(name: &str) -> (String, Issuer<'static, KeyPair>) {
+    let mut root = named(name);
     root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let root_key = KeyPair::generate().expect("a key");
-    let root_pem = root.self_signed(&root_key).expect("the root").pem();
     let key = KeyPair::generate().expect("a key");
-    let leaf = CertificateParams::new(vec![HOST_NAME.to_owned()]).expect("parameters");
-    let leaf = leaf
-        .signed_by(&key, &Issuer::new(root, root_key))
-        .expect("the host's certificate");
+    let pem = root.self_signed(&key).expect("the root").pem();
+    (pem, Issuer::new(root, key))
+}
+
+fn host_under(
+    root: &Issuer<'static, KeyPair>,
+    name: &str,
+    clients: &Arc<RootCertStore>,
+) -> Arc<ServerConfig> {
+    let key = KeyPair::generate().expect("a key");
+    let leaf = CertificateParams::new(vec![name.to_owned()]).expect("parameters");
+    let leaf = leaf.signed_by(&key, root).expect("the host's certificate");
     let key = PrivateKeyDer::try_from(key.serialize_der()).expect("the host's key");
     #[expect(deprecated, reason = "the host runs on the program's one provider")]
     let ring = Arc::new(rustls::crypto::ring::default_provider());
@@ -220,7 +238,7 @@ fn host_under(root: &str, clients: &Arc<RootCertStore>) -> (String, Arc<ServerCo
         .with_client_cert_verifier(clients)
         .with_single_cert(vec![leaf.der().clone()], key)
         .expect("the host");
-    (root_pem, Arc::new(config))
+    Arc::new(config)
 }
 
 pub struct Peers {
@@ -235,9 +253,13 @@ impl Peers {
         let mut clients = RootCertStore::empty();
         clients.add(front.der().clone()).expect("the front");
         let clients = Arc::new(clients);
-        let (root, first) = host_under("first root", &clients);
-        let (_, second) = host_under("second root", &clients);
-        let configs = [first, second];
+        let (root, first) = root_named("first root");
+        let (_, second) = root_named("second root");
+        let configs = [
+            host_under(&first, HOST_NAME, &clients),
+            host_under(&second, HOST_NAME, &clients),
+            host_under(&first, "other.example", &clients),
+        ];
         let values = vec![
             ("root", "String", root),
             ("key", "SecureString", front_key.serialize_pem()),
