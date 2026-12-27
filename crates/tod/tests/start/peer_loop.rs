@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use tod::link::{BODY_MAX, TurnEnd, write_answer, write_call, write_end};
-use tod::peer::{Ended, HostSide, Hosting, LinkProcess, run};
+use tod::peer::{Cause, Ended, HostSide, Hosting, LinkProcess, run};
 use tod::session::{self, Settings};
 use tod::stores::Scratch;
 use tod_core::ports::model_access::ModelRecovery;
@@ -21,6 +21,9 @@ use crate::PART;
 use crate::agent::{self, Act};
 use crate::peer::identity::Identity;
 use crate::peer::{guarded, task};
+
+#[path = "no_result.rs"]
+mod no_result;
 
 pub const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
 pub const QUIET: &str = r#"{"act":"quiet"}"#;
@@ -205,6 +208,10 @@ fn refused(refusal: RunRefusal) -> RunReply {
     RunReply::Refused(refusal)
 }
 
+fn unfinished(cause: Cause) -> Ended {
+    Ended::NoResult(task(), cause)
+}
+
 fn model(answer: &[u8]) -> RunReply {
     RunReply::Model(answer.to_vec())
 }
@@ -327,21 +334,28 @@ fn a_busy_call_is_asked_once_more_and_every_other_refusal_ends_the_session() {
     ] {
         let given = [&[context()][..], &replies].concat();
         let found = played(&given, frames, Behind::OutputClosed);
-        assert_eq!(found, (Ended::NoStep, hosted(expected)), "{replies:?}");
+        let cause = match replies[..] {
+            [] | [_, RunReply::Model(_)] => Cause::Host,
+            [.., RunReply::Refused(refusal)] => Cause::Call(refusal),
+            _ => Cause::Link,
+        };
+        let expected = (unfinished(cause), hosted(expected));
+        assert_eq!(found, expected, "{replies:?}");
     }
 }
 
 #[test]
 fn a_failed_turn_and_an_output_that_ends_with_no_end_frame_commit_no_step() {
     let failed = played(&[context()], &[end(TurnEnd::Failed)], Behind::OutputClosed);
-    assert_eq!(failed, (Ended::NoStep, hosted(&[Entry::Ended])));
+    let end = unfinished(Cause::Turn(TurnEnd::Failed));
+    assert_eq!(failed, (end, hosted(&[Entry::Ended])));
     let gone = played(
         &[context(), model(b"1")],
         &[call(b"one")],
         Behind::OutputClosed,
     );
     let expected = hosted(&[asked(b"one"), answered(b"1"), Entry::Ended]);
-    assert_eq!(gone, (Ended::NoStep, expected));
+    assert_eq!(gone, (unfinished(Cause::Link), expected));
 }
 
 #[test]
@@ -359,7 +373,7 @@ fn a_turn_or_a_document_that_the_check_refuses_commits_no_step() {
         let replies = [context(), RunReply::Stepped];
         let frames = [end_with(turn, document)];
         let found = played(&replies, &frames, Behind::OutputClosed);
-        let expected = (Ended::NoStep, hosted(&[Entry::Ended]));
+        let expected = (unfinished(Cause::Turn(turn)), hosted(&[Entry::Ended]));
         assert_eq!(found, expected, "{turn:?} {document:?}");
     }
 }
@@ -404,7 +418,8 @@ fn every_refusal_but_busy_ends_the_peer_at_its_context_and_at_its_step() {
         assert_eq!(found, (Ended::NoStep, shut.clone()), "context: {name}");
         let at_step = [context(), refusal, RunReply::Stepped];
         let found = played(&at_step, &frames, Behind::OutputClosed);
-        assert_eq!(found, (Ended::NoStep, one.clone()), "step: {name}");
+        let end = unfinished(Cause::Host);
+        assert_eq!(found, (end, one.clone()), "step: {name}");
     }
 }
 
@@ -456,7 +471,8 @@ fn a_frame_out_of_its_bound_and_bytes_behind_the_end_frame_end_the_session() {
         ("a full pipe", [end(TurnEnd::EndTurn), vec![0; BODY_MAX]]),
     ] {
         let found = played(&[context()], &frames, Behind::OutputHeld);
-        assert_eq!(found, (Ended::NoStep, hosted(&[Entry::Ended])), "{name}");
+        let expected = (unfinished(Cause::Frame), hosted(&[Entry::Ended]));
+        assert_eq!(found, expected, "{name}");
     }
 }
 
@@ -573,7 +589,8 @@ where
 fn an_input_that_ends_in_place_of_the_steps_reply_ends_the_peer_with_one_step_sent() {
     let frames = [end(TurnEnd::EndTurn)];
     let found = played(&[context()], &frames, Behind::OutputClosed);
-    assert_eq!(found, (Ended::NoStep, hosted(&[Entry::Ended, stepped()])));
+    let expected = (unfinished(Cause::Host), hosted(&[Entry::Ended, stepped()]));
+    assert_eq!(found, expected);
 }
 
 fn closes(
@@ -590,7 +607,10 @@ fn closes(
         behind: Behind::OutputClosed,
     };
     let found = looped(&log, faulty(&log, fault, replies), link);
-    assert_eq!(found, (Ended::NoStep, expected.to_vec()), "{name}");
+    let end = unfinished(Cause::Host);
+    let read = expected.contains(&Entry::Context);
+    let ended = if read { end } else { Ended::NoStep };
+    assert_eq!(found, (ended, expected.to_vec()), "{name}");
 }
 
 #[test]
@@ -662,7 +682,8 @@ fn a_link_that_does_not_start_and_a_wait_that_fails_send_no_step() {
             starts,
         };
         let found = looped(&log, host, link);
-        assert_eq!(found, (Ended::NoStep, hosted(&expected)), "{starts}");
+        let cause = if starts { Cause::Link } else { Cause::Unit };
+        assert_eq!(found, (unfinished(cause), hosted(&expected)), "{starts}");
     }
 }
 
@@ -780,7 +801,7 @@ fn the_link_of_a_session_holds_the_test_variable_alone_and_the_null_device_as_it
         seen: Arc::clone(&seen),
     };
     let ended = guarded("the peer's loop", move || run(host, Some(link)));
-    assert_eq!(ended, Ended::NoStep);
+    assert_eq!(ended, unfinished(Cause::Host));
     let found = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let variable = format!("{VARIABLE}=1\0").into_bytes();
     assert_eq!(found, [(variable, std::path::PathBuf::from("/dev/null"))]);
@@ -832,7 +853,9 @@ fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_plac
             drop(input);
             assert_eq!(wire::read_request(&mut output), Ok(None), "{status}");
             let ran = child.wait_with_output().expect("the peer's exit");
-            assert_eq!(ran.stderr, b"", "{status}");
+            let line = format!("tod peer: task {} ended with no result: host\n", task());
+            let line = if reply.is_none() { &line } else { "" };
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line, "{status}");
             assert_eq!(ran.status.code(), Some(status));
             sessions.finish();
         });
@@ -951,6 +974,7 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         course: impl Course + Send + 'static,
         frames: Vec<u8>,
         answers: &[RunReply],
+        expected: Ended,
     ) -> (Vec<Event>, Vec<Entry>) {
         let log = Log::default();
         let replies = [&[context()], answers].concat();
@@ -969,7 +993,7 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         let (ended, behind) = guarded("the peer's loop", move || {
             (run_course(host, Some(link), &mut course), course.behind)
         });
-        assert_eq!(ended, Ended::NoStep, "{} answers", answers.len());
+        assert_eq!(ended, expected, "{} answers", answers.len());
         let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);
         (behind, log.clone())
     }
@@ -983,13 +1007,14 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
     let failed = [calls(32), end(TurnEnd::Failed)].concat();
     let ended = Event::Ended(TurnEnd::Failed, QUIET.into());
     let answers = vec![model(b"a"); 33];
-    let cut = hosts(triage(), calls(33), &answers);
+    let cut = hosts(triage(), calls(33), &answers, Ended::NoStep);
     assert_eq!(cut, (vec![Event::Cut], turns(32)));
-    let judged = hosts(triage(), failed, &answers);
+    let end = unfinished(Cause::Turn(TurnEnd::Failed));
+    let judged = hosts(triage(), failed, &answers, end);
     assert_eq!(judged, (vec![ended], turns(32)));
     for ahead in [0, 31] {
         let busy = [&answers[..ahead], &[refused(RunRefusal::Busy)], &answers].concat();
-        let (behind, log) = hosts(triage(), calls(32), &busy);
+        let (behind, log) = hosts(triage(), calls(32), &busy, Ended::NoStep);
         assert_eq!(behind, [Event::Cut], "Busy behind {ahead} answers");
         let sends = log.iter().filter(|entry| **entry == asked(b"x"));
         assert_eq!(sends.count(), 32, "Busy behind {ahead} answers");
@@ -997,7 +1022,8 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
         assert_eq!(last, Some(&Entry::Ended), "Busy behind {ahead} answers");
     }
     let broken = Event::Ended(TurnEnd::Failed, vec![]);
-    let relayed = hosts(Plain::default(), calls(33), &answers);
+    let end = unfinished(Cause::Link);
+    let relayed = hosts(Plain::default(), calls(33), &answers, end);
     assert_eq!(relayed, (vec![broken], turns(33)));
 }
 

@@ -129,15 +129,7 @@ impl Kernel {
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, ()))
         };
-        let committed = self.attempt_with_conflict(plan, |key| {
-            if key == Key::Scope(ScopeId::STORE) {
-                self.unpaused_store()
-                    .err()
-                    .unwrap_or(KernelError::Contended)
-            } else {
-                KernelError::Contended
-            }
-        });
+        let committed = self.attempt_with_conflict(plan, |key| self.last_conflict(key));
         self.after_contention(lease, committed)?;
         let submitted = self
             .ports

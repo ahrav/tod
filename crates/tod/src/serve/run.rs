@@ -1,6 +1,6 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
@@ -230,6 +230,26 @@ pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 /// The intake's handler calls the host's `Wake` after each append returns.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Each call of the returned `Wait` answers `Woke::Again` at the first of three events: a wake that the channel holds
+/// or receives, the end of the period, and the drop of the last `Wake`.
+pub fn waking() -> (Wait, Wake) {
+    let (wake, woken) = mpsc::sync_channel(1);
+    let wake = Arc::new(move || {
+        let _ = wake.try_send(());
+    });
+    (wait_on(woken), wake)
+}
+
+fn wait_on(woken: mpsc::Receiver<()>) -> Wait {
+    Box::new(move |period| {
+        let _ = woken.recv_timeout(period);
+        Woke::Again
+    })
+}
+
+/// `run` calls `stop_asked()` at the start of each pass and returns 0 if the call returns true.
+pub type StopAsked = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct Faults {
     records: Arc<SqliteStore>,
     blobs: Arc<FsBlobStore>,
@@ -311,6 +331,7 @@ pub fn run(
     mut stepper: Stepper,
     faults: &Faults,
     mut wait: Wait,
+    stop_asked: &StopAsked,
     stops: &Stops,
     health: &mut HealthFile,
     board: &Board,
@@ -318,6 +339,9 @@ pub fn run(
     let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
     loop {
+        if stop_asked() {
+            return 0;
+        }
         let before = position(&*store);
         let stepped = stepper.step();
         faults.counted(&stepped);
@@ -376,11 +400,37 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, due};
+    use super::{ALERTS_MS, Wait, Woke, due, wait_on, waking};
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tod_core::records::Timestamp;
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
+    }
+
+    fn answered<const N: usize>(mut wait: Wait) -> mpsc::Receiver<[Woke; N]> {
+        let (answer, answers) = mpsc::channel();
+        std::thread::spawn(move || answer.send([Duration::MAX; N].map(&mut wait)));
+        answers
+    }
+
+    #[test]
+    fn a_wait_with_no_period_stands_until_a_wake_reaches_it() {
+        let (wake, woken) = mpsc::sync_channel(0);
+        let answers = answered(wait_on(woken));
+        for wait in ["first", "second"] {
+            wake.send(())
+                .unwrap_or_else(|_| panic!("the {wait} wait takes no wake"));
+        }
+        assert_eq!(answers.recv(), Ok([Woke::Again; 2]));
+    }
+
+    #[test]
+    fn a_wait_with_no_period_ends_where_every_wake_is_dropped() {
+        let (wait, wake) = waking();
+        drop(wake);
+        assert_eq!(answered(wait).recv(), Ok([Woke::Again]));
     }
 
     #[test]

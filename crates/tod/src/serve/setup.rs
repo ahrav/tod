@@ -16,7 +16,7 @@ use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
     SourceId,
 };
-use tod_destination_file::FileDestination;
+use tod_destination_file::{FileDestination, OpenError};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
 
@@ -393,7 +393,16 @@ fn open(
     File::open(tod)
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
-    judge(layout.data(), layout.user(), store_clock, lease, fns)
+    let (data, uid) = (layout.data(), layout.user());
+    judge_with(
+        data,
+        uid,
+        store_clock,
+        lease,
+        fns,
+        stores::open_on,
+        FileDestination::repair,
+    )
 }
 
 /// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
@@ -417,12 +426,52 @@ pub fn reason(main: &Path) -> Reason {
     }
 }
 
+/// `judge` raises the record store's form level if it is below this binary's level.
 pub fn judge(
     data: &Path,
     uid: u32,
     store_clock: &HostClock,
     lease: Lock,
     fns: HostFns,
+) -> Result<Opened, Refusal> {
+    judge_with(data, uid, store_clock, lease, fns, stores::open_on, |_| {
+        Ok(())
+    })
+}
+
+/// `judge_as_found` preserves the record store's form level.
+///
+/// # Errors
+///
+/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_as_found_on` returns an error.
+pub fn judge_as_found(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Refusal> {
+    judge_with(
+        data,
+        uid,
+        store_clock,
+        lease,
+        fns,
+        stores::open_as_found_on,
+        |_| Ok(()),
+    )
+}
+
+/// `judge_with` passes the pinned descriptor path to `repair` and opens the destination on that path only if
+/// `repair` succeeds.
+fn judge_with(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+    open_stores: fn(&Path, HostClock) -> Result<Stores, stores::Error>,
+    repair: fn(&Path) -> Result<(), OpenError>,
 ) -> Result<Opened, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
@@ -469,8 +518,8 @@ pub fn judge(
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
     }
-    let opened = stores::open_on(data, store_clock.clone())
-        .map_err(refused(Reason::Stores, data.display()))?;
+    let opened =
+        open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
@@ -495,7 +544,7 @@ pub fn judge(
         return Err(Refusal::new(Reason::Sink, sink.display(), state(&found)));
     }
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
-    let destination = FileDestination::open(&pinned);
+    let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
     let destination = destination.map_err(refused(Reason::Sink, sink.display()))?;
     Ok(Opened {
         records: Arc::new(opened.records),
@@ -514,6 +563,50 @@ mod tests {
 
     use super::{compartments, private, restoring, stated, unmade};
     use crate::stores::{self, Scratch};
+
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn the_repair_is_handed_the_admitted_descriptor_s_path() {
+        use super::{HostFns, OpenError, SINK, judge_with};
+        use crate::load;
+
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-repair").expect("a new scratch directory");
+        let (run, opened) = load::open_on_host(case.path()).expect("a built root");
+        let cursor = load::cursor(&*opened.records).expect("the cursor");
+        drop(opened);
+        let data = run.path().join("var/tod/data");
+        let sink = data.join(SINK);
+        let found = fs::metadata(&sink).expect("the sink");
+        let lease = stores::lock(&data).expect("the root's lease");
+        let (uid, clock, fns) = (found.uid(), load::host_clock(), HostFns::system());
+        let judged = judge_with(&data, uid, &clock, lease, fns, stores::open_on, |given| {
+            let found = fs::metadata(given).map_err(OpenError::Io)?;
+            let mut matching = 0;
+            for entry in fs::read_dir("/proc/self/fd").expect("the descriptor table") {
+                let path = entry.expect("a descriptor entry").path();
+                let target = fs::metadata(path).expect("the descriptor's target");
+                if (target.dev(), target.ino()) == (found.dev(), found.ino()) {
+                    matching += 1;
+                }
+            }
+            assert_eq!(matching, 1, "only the pin may hold the sink during repair");
+            let given = format!("{} {} {}", given.display(), found.dev(), found.ino());
+            Err(OpenError::Unrepaired(std::io::Error::other(given)))
+        });
+        let refused = judged.map(drop).expect_err("the repair's own error");
+        let refused = refused.to_string();
+        let text = "the destination file could not be repaired";
+        let opens = format!("sink: {}: {text}: /proc/self/fd/", sink.display());
+        let given = refused.strip_prefix(&opens).unwrap_or(&refused);
+        let (descriptor, file) = given.split_once(' ').unwrap_or_default();
+        assert!(descriptor.parse::<u32>().is_ok(), "{refused}");
+        assert_eq!(file, format!("{} {}", found.dev(), found.ino()));
+        load::removed(&run, cursor.compartment).expect("the root's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
 
     #[test]
     fn an_unmade_directory_s_read_error_equal_to_its_making_s_error_is_named_once() {
