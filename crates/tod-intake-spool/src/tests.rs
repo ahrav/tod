@@ -6211,14 +6211,29 @@ pub(super) mod recorded {
     }
 
     pub(crate) mod unnoted {
+        /// Each entry holds a call, its offset, its length and the count of calls that `POSITIONED` held ahead of it.
+        type Walked = Option<Vec<(&'static str, u64, usize, usize)>>;
+
+        thread_local! {
+            pub(crate) static WALKED: std::cell::RefCell<Walked> =
+                const { std::cell::RefCell::new(None) };
+        }
+
         pub(crate) trait FileExt {
             fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
         }
 
         impl FileExt for std::fs::File {
             fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+                use super::super::{POSITIONED, lock_at};
+                let armed = WALKED.with_borrow(Option::is_some);
+                let call = if armed { lock_at("read") } else { "read" };
                 super::fault("read", offset)?;
-                std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
+                std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
+                let noted = POSITIONED.with_borrow(|calls| calls.as_ref().map_or(0, Vec::len));
+                let walked = (call, offset, buf.len(), noted);
+                WALKED.with_borrow_mut(|calls| calls.as_mut().map(|calls| calls.push(walked)));
+                Ok(())
             }
         }
     }

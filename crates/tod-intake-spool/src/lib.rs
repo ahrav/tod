@@ -1586,19 +1586,19 @@ fn rewrite(
     let sql = "SELECT rootpage, base.position,
                (SELECT coalesce(sum(last - base.position), 0) FROM main.source)
                FROM main.sqlite_schema, main.base WHERE type = 'table' AND name = 'source' AND id = 1";
-    let source = connection.query_row(sql, [], |row| {
-        Ok(Source {
-            frame,
+    let positions = |row: &rusqlite::Row<'_>| {
+        Ok(Positions {
             root: row.get(0)?,
             base: row.get(1)?,
             admitted: row.get(2)?,
         })
-    });
-    let written = match source {
-        Ok(source) => compare(share, path, log, source, sync),
-        Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
-        Err(_) => compare(share, path, log, frame, sync),
     };
+    let read = &|| match connection.query_row(sql, [], positions) {
+        Ok(positions) => Ok(Some(positions)),
+        Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
+        Err(_) => Ok(None),
+    };
+    let written = compare(share, path, log, Source { frame, read }, sync);
     let ended = connection.execute_batch("ROLLBACK");
     written?;
     ended.map_err(OpenError::engine(EMPTY))
@@ -1609,28 +1609,24 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
-#[derive(Default)]
-struct Source {
-    frame: u64,
+struct Positions {
     root: u32,
     base: i64,
     admitted: i64,
 }
 
-impl From<u64> for Source {
-    fn from(frame: u64) -> Self {
-        let rest = Self::default();
-        Self { frame, ..rest }
-    }
+struct Source<'a> {
+    frame: u64,
+    read: &'a dyn Fn() -> Result<Option<Positions>, OpenError>,
 }
 
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
-fn compare(
+fn compare<'a>(
     share: Option<&Share>,
     path: &Path,
     log: &File,
-    source: impl Into<Source>,
+    source: impl Into<Source<'a>>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     #[cfg(not(test))]
@@ -1638,8 +1634,7 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
-    let source = source.into();
-    let frame = source.frame;
+    let Source { frame, read } = source.into();
     let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
@@ -1669,15 +1664,15 @@ fn compare(
     let mut sum = checksum(big, (0, 0), &header[..24]);
     let last = (word(24), word(28));
     let from = if frames == 0 { sum } else { last };
-    if walk(log, end..length, &header, from, &source).map_err(&io)? {
+    let positions = read()?;
+    if walk(log, end..length, &header, from, frame, positions).map_err(&io)? {
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     if frames == 0 {
         return Ok(());
     }
     log.write_all_at(&header, 0).map_err(&io)?;
-    let most = ((1 << 20) / frame).max(1) * frame;
-    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let size = piece_size(frame);
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
     let mut at = 32;
     while at < end {
@@ -1695,29 +1690,34 @@ fn compare(
     sync(log).map_err(&io)
 }
 
+fn piece_size(frame: u64) -> impl Fn(u64) -> usize {
+    let most = ((1 << 20) / frame).max(1) * frame;
+    move |left| usize::try_from(left.min(most)).unwrap_or(usize::MAX)
+}
+
 fn walk(
     log: &File,
     behind: std::ops::Range<u64>,
     header: &[u8; 32],
     sum: (u32, u32),
-    source: &Source,
+    frame: u64,
+    positions: Option<Positions>,
 ) -> std::io::Result<bool> {
     #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::unnoted::FileExt;
-    let (big, frame) = (header[3] & 1 == 1, source.frame);
-    let most = ((1 << 20) / frame).max(1) * frame;
-    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let (big, size) = (header[3] & 1 == 1, piece_size(frame));
     let end = behind.end - (behind.end - behind.start) % frame;
-    let (mut sums, mut more, mut answered, mut own_ended) = (vec![sum], 0, false, None);
+    let (mut sums, mut more, mut answered) = (vec![sum], 0, false);
+    let (mut failed, mut own_ended) = (false, false);
     let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
-    for at in (behind.start..end).step_by(size(most)) {
+    for at in (behind.start..end).step_by(size(u64::MAX)) {
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {
-            (sums, own_ended) = (vec![(0, 0)], Some(false));
+            (sums, failed, own_ended) = (vec![(0, 0)], true, false);
             continue;
         }
         for one in piece.chunks_exact(size(frame)) {
@@ -1726,20 +1726,21 @@ fn walk(
             let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
             if page > 0 && one[8..16] == header[16..24] && over.contains(&stored) {
                 sums = vec![stored];
-                if page == source.root
-                    && let Some(told) = told(&one[24..], source.base)
+                if let Some(positions) = &positions
+                    && page == positions.root
+                    && let Some(told) = told(&one[24..], positions.base)
                 {
-                    more = more.max(told.saturating_sub(source.admitted));
+                    more = more.max(told.saturating_sub(positions.admitted));
                 }
             } else {
                 sums = std::iter::once(stored).chain(over).take(3).collect();
-                own_ended = Some(false);
+                (failed, own_ended) = (true, false);
             }
-            if mark && let Some(later) = own_ended {
-                if later && (answered || more > 1) {
+            if mark && failed {
+                if own_ended && (answered || more > 1) {
                     return Ok(true);
                 }
-                (answered, own_ended) = (answered || more > 0, Some(true));
+                (answered, own_ended) = (answered || more > 0, true);
             }
         }
     }
@@ -1752,7 +1753,7 @@ fn told(page: &[u8], base: i64) -> Option<i64> {
     let short = |at| Some(u16::from_be_bytes(*page.get(at..)?.first_chunk()?).into());
     page.first().filter(|kind| **kind == 10)?;
     let rows: usize = short(3)?;
-    let most = (page.len() - 12) * 64 / 255 - 23;
+    let most = (page.len().checked_sub(12)? * 64 / 255).checked_sub(23)?;
     let mut told = 0_i64;
     for row in 0..rows {
         let mut cell = page.get(short(8 + 2 * row)?..)?;

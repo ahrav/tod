@@ -31,9 +31,10 @@ connection.
 4. **Whose mark it is.** Where the failing frame holds no mark, the first chained mark behind it is its own commit's.
    Every other chained mark behind a failing frame is a later commit's. Each further failing frame tells its own commit
    anew, by its own mark field.
-5. **The told count.** Once, in `rewrite`, the step reads through its connection the root page of `source`, the spool's
-   base and the admitted count of appends. At each chained frame of that root page from the count on, the walk takes the
-   frame's told count and keeps *told more*: the greatest told count less the admitted one, never under 0.
+5. **The told count.** Once, behind the landed checks and under the same transaction, the step reads through its
+   connection the root page of `source`, the spool's base and the admitted count of appends; `rewrite` hands `compare` that
+   read as a closure. At each chained frame of that root page from the count on, the walk takes the frame's told count and
+   keeps *told more*: the greatest told count less the admitted one, never under 0.
 6. **What tells nothing:** a failing frame; a failed read of the three values; a page whose first byte is not 10; a page
    in which a first column's serial type is under 12, a second column's is not 1 to 6, a cell's stated payload passes
    what the page holds of it, a length takes more than 3 bytes, or a pointer, a header or a field ends past the page; and
@@ -101,6 +102,7 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 | The log | The answer | The rig | This build |
 |---|---|---|---|
 | a byte in the last commit's frames, an append | opens without that append | 14 of 14 | 38 of 38 |
+| a byte in the frames of the last whole commit, an append, with a part of the next append behind it that holds its frame of the positions' page and not its last frame | opens without the append that was answered | not laid | 27 of 27 |
 | a failing frame in an acknowledgement, with acknowledgements alone between it and the log's last commit, an append | opens without that append | 12 of 12 | 48 of 48 |
 | a byte in the frame of the positions' page of an append that exactly one acknowledgement follows | opens without that append | 4 of 4 | 4 of 4 |
 | the same frame with three acknowledgements behind it | refused | 4 of 4 | 4 of 4 |
@@ -111,21 +113,35 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 | the same block between an append and a last acknowledgement | opens without that append | not laid | 26 of 26 |
 | a changed frame in the log's first commit, a checkpoint having copied every commit but the last one, an append, into `spool.db` | opens without the last append | not laid | 12 of 12 |
 | the same frame, a kill inside that checkpoint having left the positions' page copied and the deliveries not | opens, and the deliveries read as damage | not laid | 12 of 12 |
+| a changed frame in the log's first commit, and the type or the row count damaged in the positions' page of `spool.db` | opens without every commit of the log | not laid | 4 of 4 |
 | the log's first 4,096 bytes zero | opens without every commit of the log, as the landed step does | read, not laid | 2 of 2 |
 | a log cut inside a frame | opens with each commit whole ahead of the cut | read, not laid | 18 of 18 |
 | a failing frame among acknowledgements that no append follows | opens with every answered append, the acknowledgements from that frame on gone | 50 of 50 | 36 of 36 |
 | in an append in flight, a frame behind its frame of the positions' page whose first 8 or 16 bytes are those of an earlier filling's commit frame | refused, with every answered append ahead of the frame | read, not laid | 4 of 4 |
+| the unmarked frames of an append that never ended, in place of the first of three acknowledgements that were written over them | refused, with every answered append ahead of the frame | not laid | 2 of 2 |
 
-- The second row is a log that no read tells from a power cut inside that append's sync. The rig opened 1,054 of 1,054
+- The row of a failing frame in an acknowledgement ahead of a last append is a log that no read tells from a power cut
+  inside that append's sync. The rig opened 1,054 of 1,054
   such tails, and this build 1,052 of 1,052: each subset of three acknowledgements, each of their frames lost whole or
   in its first 8 bytes, and 1,000 drawn parts of the frames behind the last answered append.
 - Where the record store took in the append that an open left out, the cursor's check of entry 369 refuses the root.
 - The rig laid 3,262 tails of a power cut among acknowledgements, and this build 1,052. Each opened with every answered
   append. No tail of a kill or of a power cut that the rig laid was refused, 0 of 3,844. Of 1,000 drawn sets of whole
   frames lost from three acknowledgements and an append of several frames in flight, this build refused none.
-- The last row is #577's limit: a failing frame is read by its own header. On a log that started anew this build
-  refused 72 of 500 logs in which drawn frames of three acknowledgements and of such an append kept the first 8 bytes
-  of the earlier filling, and none of 500 on a fresh log. Each lost no answered append.
+- The second row from the end is #577's limit: a failing frame is read by its own header. On a log that started anew this
+  build refused 72 of 500 logs in which drawn frames of three acknowledgements and of such an append kept the first 8
+  bytes of the earlier filling, and none of 500 on a fresh log. Each lost no answered append.
+- **An append that never ended.** An append that fails inside its commit leaves its frames in the log with no mark, and
+  its frame of the positions' page tells one append more. Another open handle can acknowledge over those frames with no
+  sync. A power cut that loses the first such acknowledgement and keeps the next two shows the old frames in its place, and
+  the open is refused though the spool holds every answered append. The two logs are laid from the engine's own frames, and
+  no device laid one. The walk has no sign of whose append such a frame tells. The question is with the lead.
+- **Told more above 1 at a commit's own mark.** In the second row, and where a last frame's mark field alone is zero, the
+  frames can tell two appends beyond the admitted ones. An append syncs ahead of the next commit, so the first of the two
+  was answered. Point 7 refuses at a later commit's mark alone, and the open passes. The question is with the lead.
+- **A failed read of the three values that leaves the transaction open.** Damage in the positions' page of `spool.db` can
+  cause it. The frames then tell nothing, and the open empties a log that it refuses beside a sound `spool.db`: answered
+  appends are lost there. The question is with the lead.
 - **A checkpoint that ran ahead.** Where the log's first commit holds the failing frame, the count is 0 and the engine
   reads `spool.db` alone, so the admitted count of appends is what an earlier checkpoint copied there. A commit that the
   checkpoint had passed then tells nothing more, and a last append alone behind them passes as one in flight. With one
@@ -137,13 +153,15 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   it did; that is a ticket of its own across the stores.
 - The frames tell nothing where `source` is no single leaf page, as with more sources than one page holds, or where a
   row does not read. The open then answers as the landed step did. Read, not laid.
-- Under a lost block the fifth row can leave out a third append. Read, not laid.
+- Under a lost block the row of a zero mark field in the append ahead of the last can leave out a third append. Read, not
+  laid.
 - A log cut short is a shorter log, and frames that someone forged to the log's salts are refused. The second is read,
   not laid.
 - A piece of the log that is a hole of the file is read like any other. An open beside a sparse log at the frame bound
   reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug build, and 1.1 TB at the spool's own
-  page of 4,096 bytes, not laid. The spool's writes start the log anew near 1,000 frames where no reader holds the
-  checkpoint back.
+  page of 4,096 bytes, not laid. The read runs under the step's write lock and the directory's locks. Another open that
+  waits for them gives up after 5 seconds with an error at "hold the live spool", and the read goes on. The spool's writes
+  start the log anew near 1,000 frames where no reader holds the checkpoint back.
 - A compartment's log, the order of the cursor's check and the spool's open, a sync at an acknowledgement's commit, a
   stored mark and a repair are no part of this rule.
 
@@ -162,8 +180,9 @@ alone; for the record store and the blob store each sentence stands as their own
   behind its sync is the case that this entry adds.
 - Lines 8 to 10: "Its function `rewrite` reads the page size with `PRAGMA main.page_size`, runs `BEGIN IMMEDIATE` on the
   kept connection, calls the new function `compare`, and runs `ROLLBACK` on every path behind the `BEGIN IMMEDIATE`."
-  Now: between the `BEGIN IMMEDIATE` and `compare` it also reads the root page of `source`, the base and the admitted
-  count of appends, by one statement. Where that read fails and ends the transaction, `compare` is not called.
+  Now: where the walk is due, `compare` also calls the closure of `rewrite` that reads the root page of `source`, the base
+  and the admitted count of appends, by one statement. Where that read fails and ends the transaction, `compare` returns
+  the engine's error ahead of its first write.
 - Lines 29 to 30: "Where every comparison held, the step runs its truncating checkpoint and syncs the emptied log, as
   entries 278 and 295 have them." Now: that holds where the walk refuses nothing as well.
 - Lines 36 to 39: "A busy `BEGIN IMMEDIATE` answers `Failed` at "empty the spool's log" with code 5, with the spool usable
@@ -219,9 +238,9 @@ alone; for the record store and the blob store each sentence stands as their own
   does a failed read of a frame behind the count.
 - Lines 41 to 42: "Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the log's
   length and, of a log of 32 bytes or more, a read of its 32 bytes." Now: where the log header's salts are the index's,
-  the cost also holds a read of the whole frames behind the count. A frame costs one checksum behind a chained frame, two
-  behind a first failing frame and three behind further ones. A piece of zeros costs one comparison. At each count the
-  cost holds one statement that reads the three values.
+  the cost also holds one statement that reads the three values and a read of the whole frames behind the count. A frame
+  costs one checksum behind a chained frame, two behind a first failing frame and three behind further ones. A piece of
+  zeros costs one comparison.
 - Lines 51 to 54: "Where the index header passes its checks and holds an `iVersion` of `3_007_000` and an `mxFrame` of 0,
   `compare` returns `Ok(())` for a log shorter than 32 bytes; for a log of at least 32 bytes, it reads the first 32 bytes
   and returns `MISMATCH` where `whole_header` rejects them. At an `mxFrame` above 0, `compare` returns `MISMATCH` before
