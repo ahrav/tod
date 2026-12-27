@@ -105,3 +105,13 @@ kernel's restart bound paces such a task and raises its alert.
 - The same file says that "a session finishes only where its calls and its `Busy` repeats are at most the cap less two."
   The two are `WakeContext` and `CommitStep`, so the figure is that of a run under `Plain`. A triage run with a session
   also sends `Read` and `RequestEffect`, and its figure is the cap less four.
+- `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md` says "`Ended::NoStep` is an exit ahead of the
+  wake context, where no step was sent." That holds for a run under `Plain`. Under the triage course `Ended::NoStep` is
+  also the ending of three ways out behind the wake context. In the first, the course exits at the wake context on row
+  W5, W6 or W8: an operation that is not `Confirmed` or stands outside the task's two derived ids, inputs that differ
+  from the context, or no inputs. In the second, the course asked `Read`, and the `Record` that answers holds the
+  finding's report in another state than `Confirmed`. In the third, the course asked `RequestEffect`, and the `Effect`
+  that answers stands in another state than `Confirmed`. Behind the third an effect was requested. A run that ends by one
+  of the three writes no line, and `tod peer` exits with the failed status on `Ended::NoStep`. As of this ticket no
+  shipped path runs the triage course. The ticket of the triage launch gives the three their word in the closed set of
+  causes, beside the first caller that shows the line.
