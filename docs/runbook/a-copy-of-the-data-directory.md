@@ -62,10 +62,11 @@ raise that is point 4 of the page of the raise: go there. Otherwise it is:
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
-- **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. Behind the end of a holder
-  run the word again: its last end counts. A line that holds `are not of one life` takes the first procedure from its
-  start. Behind that procedure, and where a holder may have written, begin here again at point 1 with a new `at`. At
-  every other line this is not the copy that step 6 asks for, since the root did not read sound.
+- **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. A line that holds
+  `are not of one life` takes the first procedure from its start. Behind that procedure, and behind the end of a holder
+  that may have written, begin here again at point 1 with a new `at`, ahead of a further word. Behind the end of any
+  other holder run the word again: its last end counts. At every other line this is not the copy that step 6 asks for,
+  since the root did not read sound.
 
 From that word on "no read of a copy tells one that stopped ahead of its logs" (step 6), and the record alone does.
 
