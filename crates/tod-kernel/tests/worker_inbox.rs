@@ -818,6 +818,100 @@ mod seeking_take_in {
             reads(&rig, HealthState::Busy, SourceState::Busy);
         }
     }
+
+    #[test]
+    fn a_stored_check_ahead_of_the_store_s_reading_is_fresh_and_its_commit_is_spared() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        let ahead = BOUND_MS + 1;
+        let (mut cursor, _) = stored(&rig);
+        cursor.checked_at = Some(Timestamp::from_millis(START + ahead));
+        rig.put(Record::SourceCursor(cursor));
+        let kept = check(&rig);
+        assert_eq!(
+            kept.1,
+            Some(ahead),
+            "a check newer than the store's reading"
+        );
+        for at in [0, 1, ahead, ahead + BOUND_MS] {
+            set(&rig, at);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{at}");
+            assert_eq!(check(&rig), kept, "{at}");
+        }
+        let past = ahead + BOUND_MS + 1;
+        set(&rig, past);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (kept.0 + 1, Some(past)));
+    }
+
+    #[test]
+    fn a_stored_refusal_with_nothing_unread_is_committed_and_cleared_inside_the_bound() {
+        use tod_core::records::IntakeFailure;
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (mut cursor, _) = stored(&rig);
+        let detail = "the arrival is too large to store or to bind";
+        let refused = PortError::new(PortErrorKind::Refused, detail);
+        cursor.last_failure = Some(IntakeFailure::new(rig.at(), refused));
+        rig.put(Record::SourceCursor(cursor));
+        rig.kernel.intake(&rig.source, 0).unwrap();
+        let (kept, version) = stored(&rig);
+        let refusal = kept.last_failure.is_some();
+        assert!(
+            refusal,
+            "the verb with a `max` of 0 keeps the kernel's refusal"
+        );
+        assert_eq!(kept.checked_at, Some(rig.at()), "a check of this instant");
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 1, Some(0)));
+        assert_eq!(stored(&rig).0.last_failure, None);
+    }
+
+    #[test]
+    fn a_check_that_passes_the_bound_inside_its_chunk_s_read_is_stored_at_the_reading_behind_it() {
+        struct Moved {
+            inner: Arc<dyn Intake>,
+            clock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl Intake for Moved {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                if let Some(moved) = locked(&self.clock).take() {
+                    moved();
+                }
+                self.inner.read(source, after, max)
+            }
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.inner.ack(source, through)
+            }
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                self.inner.last(source)
+            }
+        }
+        let rig = rig(STALE_MS);
+        let mut ports = rig.worker_ports().0;
+        let intake = Arc::new(Moved {
+            inner: ports.intake.clone(),
+            clock: Mutex::default(),
+        });
+        ports.intake = intake.clone();
+        let mut worker = seeker(&rig, ports, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+        set(&rig, BOUND_MS);
+        let clock = rig.worker_store();
+        let past = Timestamp::from_millis(START + BOUND_MS + 1);
+        *locked(&intake.clock) = Some(Box::new(move || clock.set(past)));
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let moved = locked(&intake.clock).is_none();
+        assert!(moved, "the clock moved inside the read");
+        assert_eq!(check(&rig), (version + 1, Some(BOUND_MS + 1)));
+    }
 }
 
 #[test]
