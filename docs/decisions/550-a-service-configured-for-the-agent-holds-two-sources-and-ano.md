@@ -26,21 +26,19 @@ alone and is capped at `TOD_SPEND_CAP`. The `intake` scope stays as it was: it p
 The id is the word that `--destination` takes, and no landed text gave the sink an id.
 
 **The root.** A first configured start registers both pairs in the staged store, ahead of the stop point `Registered` and
-of the rename. A configured start on a root that holds `intake` alone checks that registration, adds the `triage` pair in
-one commit with both rows expected absent, and checks again. It changes no stored row. The pair is added behind the
-reads of the keys, the bind and the runner's descriptor check, so a start that one of them refuses leaves a standing
-root as it stood. Ahead of that commit it also judges the spool's positions of `triage` against a cursor at the start,
-so a spool that already acknowledged `triage` deliveries ends the start with no row added. A start that fails behind the
-commit leaves the root extended. A fresh root holds both pairs from its rename on, which stands ahead of those three. A
-later configured start writes no row of the registration.
+of the rename, so a fresh root holds both pairs from its rename on. A later configured start writes no row of the
+registration. A configured start on a root that holds `intake` alone ends at status 1, `unhealthy` with `stores` and the
+line `the root holds intake alone, and a configured service needs a fresh root`. It changes no stored row, no position of
+the spool and no byte of the spool's file or of a compartment's file. The engine's index and its empty log beside the
+spool's file come from the open of the spool, which stands ahead of the refusal. The refusal also stands behind the reads
+of the keys, the bind and the runner's descriptor check, so a fault of one of them is named first.
 
 **The check.** `registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`. Any other
 set is refused in the landed words. On a two-source root each scope reads only its own compartment. `intake` publishes
-nowhere and `triage` publishes only to `private`. On a one-source root `intake` must read its own compartment and
-match the expected publish set; additional read grants are accepted only while the root stays unconfigured. The first
-configured start checks the `intake` authority before it writes the `triage` registration. The start compares the stored
-cap with the configured one after the bind and the descriptor check. A different cap, or an unconfigured start on a
-root with a `triage` scope, ends `unhealthy` with `stores` and the line
+nowhere and `triage` publishes only to `private`. On a one-source root `intake` must read its own compartment and match
+the expected publish set; additional read grants are accepted. The start compares the stored cap with the configured one
+after the bind and the descriptor check. A different cap, or an unconfigured start on a root with a `triage` scope, ends
+`unhealthy` with `stores` and the line
 `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`. The value is the stored cap in billionths of a
 dollar, or `unread`.
 
@@ -52,11 +50,22 @@ of each source are raised and printed.
 `tod replace-spool` refuses while a `triage` delivery stands unacknowledged, and it finds nothing to replace only where
 both sources have their whole range left.
 
-## A root is extended one way
+## A root is configured or it is not, from its first start on
 
-No word of the binary takes the `triage` pair out or changes a cap. So a root keeps the cap of its first configured
-start. A start with no configuration and an earlier build both refuse the root from then on, and a way back needs a fresh
-root. The store's pause and a stop of the service are what stop sessions on such a root.
+No word of the binary adds the `triage` pair to a standing root or takes it out, and none changes a cap. A configured
+start refuses a root that holds `intake` alone. A start with no configuration, and an earlier build, refuse a root that
+holds `triage`. So a way from one mode to the other needs a fresh root, in both directions, and a root keeps the cap of
+its first configured start. The store's pause and a stop of the service are what stop sessions on a configured root.
+
+A deployment that turns configured drains its standing root with the unconfigured build and keeps it aside. With its
+senders stopped, the drain has ended where the health document reads `unread` 0 and `pending` 0 for `intake`. The root
+aside stands outside `var/tod`: beside an absent `data` a start refuses an entry there that no start makes. The first
+configured start then makes a fresh root. An unconfigured start still serves the root kept aside.
+
+An earlier form of this change extended a standing root at its first configured start, and two defects had that one
+cause. A configured service binds no task to an event of `intake`. So a delivery accepted and not yet bound stood unbound
+behind the extension with no alert, and a delivery handled under `intake` and sent again was a second event under
+`triage`, with a second task.
 
 ## The sentences this narrows
 
@@ -128,13 +137,14 @@ bytes.
   publish set." The `triage` scope publishes to `private`. A start still refuses a grant beyond that one.
 - `218-a-start-reads-its-three-references-between-the-open-of-data.md`: "The order of a start: `starting`; the set-up and
   the open of `data`; the client's home; the three reads, the key, the chain and the trust anchor in that order; the bind;
-  `healthy`." A configured start makes the descriptor check and the extension between the bind and `healthy`.
+  `healthy`." Each start reads the registration's cap between the bind and `healthy`, and a configured start makes the
+  descriptor check ahead of that read.
 - `219-the-loop-takes-no-idle-wait-behind-a-page-of-repeats.md`: "From this change it steps again at once behind an idle
   step that moved the stored cursor of the source `intake` while the cursor still stands below the spool's last
   position". A configured service reads the cursor of `triage` for this, and a full page of `intake` skips the wait too.
 - `521-the-route-sends-each-accepted-body-to-the-triage-or-the-held.md`: "Equal bytes reach one source while `decode` is
-  unchanged." This holds between starts of one mode. A `dst` bundle or empty delivery stored under `intake` ahead of the
-  first configured start, and sent again behind it, is a second event under `triage` with a task of its own.
+  unchanged." This holds on one root, which keeps its mode. The same bundle stands under `intake` on a root of an
+  unconfigured service and under `triage` on a root of a configured one.
 - `223-the-binary-takes-the-word-serve.md`: "`main` hands the words, the root and the three values to `serve::start` and
   ends with its status." It hands the nine values too, on every build.
 - `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "`<word>` is the word of the reason that the
@@ -144,6 +154,56 @@ bytes.
   `220-load-concurrent-is-the-binary-s-first-command-that-steps-a-w.md`: "runs under the local gate's command `cargo
   nextest run -p tod --features runner-child --test start`". The target `start` requires the feature `agent`, and the
   guide's command names it.
+
+### The sentences of the specification
+
+Each names the extension of a standing root, which the ruling below takes out. The published texts keep their bytes. The
+companion is `docs/properties/triage-agent-deployment.md` at commit `6619c4b34906` of the branch `tod/tod-1/shape-98`.
+
+- Issue #533, DD12: "A first start registers both pairs; a start on a standing root adds the triage pair and changes no
+  row." A first start still registers both. A configured start on a standing root of `intake` alone is refused, and it
+  changes no row.
+- Issue #533, the sentence on compatibility (L19): "A configured start extends a root one way: an earlier build and a
+  start with no agent configuration then refuse it (L19)." No start extends a root. Those two refuse a root that a first
+  configured start made.
+- Issue #533, DV14: "A service with no agent configuration, on a root that no configured start extended, behaves as the
+  commit read does, also in a build that holds the feature `agent`." The clause "on a root that no configured start
+  extended" now reads as a root that no configured start made.
+- Issue #533, the acceptance line on the door and the sources: "A configured door refuses exactly the bodies the door
+  refuses today and appends each other body under the route's source; of ten deliveries, the two of the triage source get
+  a task and a run and the eight others stand `Pending` with no task; a configured start registers, adds or refuses as
+  section 2.11 states, and the health document lists both sources on a configured service and one on the other (cases 9.1
+  to 9.4)." A configured start registers or refuses. The rest stands.
+- The companion, section 2.11: "**On a root that an earlier start built** with the one source, the first configured start
+  adds the triage scope and its cursor in one commit, each expected absent, ahead of the registration's check. It changes
+  no stored row of the root, so a later form of the root's making finds the same rows. A commit that is refused or fails
+  ends the start `unhealthy` with `stores`, and the next start reads the root again: both rows stand or neither." The
+  configured start makes no such commit and ends `unhealthy` with `stores`.
+- The companion, section 2.16, the order: "Lines DH-2 to DH-7 are read on a scratch root of the deployment's host, before
+  any session of the placed program runs and before the first configured start on the deployment's own root." and "A root
+  that a configured start extended is served by a configured build alone (L19), so a control that fails is found before
+  the deployment's root is extended." The order stands. The first configured start makes a fresh root for the deployment,
+  so a control that fails is found before the standing root is drained and kept aside.
+- The companion, section 2.20, row 1 of the candidates: "U10 adds rows to a standing root and changes none, so the later
+  form finds the same root". U10 adds no row to a standing root.
+- The companion, section 4.5, the middle clause of case 9.3: "a configured start on a root that an unconfigured start
+  built adds the triage scope and its cursor and leaves every stored row of the root byte-equal, and a post held ahead of
+  that start's settled write reads 503 while the store already holds the triage cursor". That start is refused and leaves
+  every stored row equal. The post that reads 503 is asked of a first configured start.
+- The companion, section 4.5, SW-5: "A configured start on a standing root adds the triage scope and its cursor and
+  changes no stored row", with the wrong builds "the `intake` scope rewritten; the pair written at every start". That
+  start adds neither and changes no stored row. The first wrong build is now asked of the refusal, the second of a later
+  configured start on a root that is configured.
+- Issue #550, Scope item 9: "the two modes with the one-way extension of a root, which quotes #209's sentence that the
+  reader of referenced values is the one member that reaches outward". This file holds the two modes, a root that keeps
+  its mode, and that quote.
+- Issue #550, acceptance box 3: "for case 9.3's post that reads 503, the pair added behind the settled write". No start
+  adds the pair, so this wrong build has no place. The post's wrong build is a door that opens ahead of that write.
+
+The other places of those texts that name the extension follow these rows: in issue #533 the milestone B-PR9b, the
+acceptance line on the ruling as built and the paragraph "Rulings as built"; in issue #550 the decision on the ruling as
+built; in the companion row 5 of section 1.2, the row B-PR9b of section 2.18, and the rows of case 9.3 in sections 3 and
+5.
 
 ## The landed cases that change
 
@@ -169,17 +229,19 @@ under its `restarts` alert, and the event stays pending. A case hands a child of
 
 - The held source grows by one stored event for each accepted body of another feed, and nothing drains it.
 - A `dst` body that types as neither a bundle nor an empty delivery is held and gets no line.
-- The worker claims each claimable task of its store, whatever source bound it. So a task that `intake` left unfinished
-  on a root is claimed by the first configured service over that root. Its scope's cap is 0, so the kernel refuses its
-  provider calls. The launch's ticket judges a task's scope ahead of a session.
+- A fresh root knows no delivery of the root kept aside. A `dst` delivery that the standing root handled, and that its
+  sender sends again to the fresh root, is an event there with a task of its own.
 - The `spool` line of `tod status` is of `intake` alone. What stands unread under `triage` is read from `unread` in the
   health document of a running service. A stored cursor can cover a delivery before the spool acknowledges it, so
   `unread: 0` does not establish that replacement can proceed.
 - The words `spool-check-<n>-of-10` count one walk. A second source's walk behind a finished first one adds no step.
-- An extension that ends between the put of its blob and its commit leaves one file of a compartment that no row names.
-  No later start removes it or is refused by it.
 
 ## The ruling
 
-The decision panel reads this form as built, with the one-way extension of a root. This section holds the recorded ruling
-with its date. The pull request stays a draft until it does.
+The decision panel ruled on 27 December 2026, 2 of 2 seats: the extension of a standing root leaves this pull request and
+becomes a ticket of its own. The acceptance of that ticket holds two conditions, a drain of the standing root and a
+delivery identity that is kept across the extension. Two limits left this file with the extension: the task that `intake`
+left unfinished and that the first configured service over its root claimed, and the file of a compartment that no row
+named where an extension ended between the put of its blob and its commit.
+
+The panel's read of the form as built follows. The pull request stays a draft until that read stands.

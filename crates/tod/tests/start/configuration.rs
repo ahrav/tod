@@ -131,10 +131,12 @@ fn wired(case: &Case, names: Names) -> Option<Wired> {
 #[test]
 fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_another_none() {
     configured::close_inherited();
-    let case = Case::new("start-wired");
+    let case = Case::new("start-wired-fixed");
     let fixed = wired(&case, Names::default()).expect("the root wires");
     assert!(fixed.agent.is_none(), "the fixed peer and the stand-ins");
     drop(fixed);
+    case.finish();
+    let case = Case::new("start-wired");
     let wiring = wired(&case, configured::names()).expect("the root wires");
     let made = wiring.agent.as_ref().expect("the site's three values");
     let model = ModelVersion::new(MODEL).expect("a model");
@@ -160,8 +162,8 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
 fn a_descriptor_open_across_exec_ends_a_configured_start_and_leaves_the_root_as_it_stood() {
     configured::close_inherited();
     let case = Case::new("start-inherited");
-    let fixed = || drop(wired(&case, Names::default()).expect("an unconfigured start"));
-    fixed();
+    let served = || drop(wired(&case, configured::names()).expect("a configured start"));
+    served();
     let rows = || {
         let clock = StoreClock::at(START);
         support::versioned(&support::open_records(&case.layout(), &clock))
@@ -173,10 +175,9 @@ fn a_descriptor_open_across_exec_ends_a_configured_start_and_leaves_the_root_as_
     assert!(refused.is_none(), "the runner is not built");
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
-    assert_eq!(rows(), before, "a refused start extends no root");
-    fixed();
+    assert_eq!(rows(), before);
     drop(null);
-    drop(wired(&case, configured::names()).expect("the control wires"));
+    served();
     case.finish();
 }
 
@@ -245,8 +246,11 @@ fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_sto
         assert_eq!(rows(), before, "port {port}, key {key}");
     }
     drop(held);
-    drop(listening(&case, configured::names(), 0, true).expect("the control wires"));
-    assert_ne!(rows(), before, "the control extends the root");
+    let control = listening(&case, configured::names(), 0, true);
+    assert!(control.is_none(), "the root holds intake alone");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"), "the root alone");
+    assert_eq!(rows(), before);
     case.finish();
 }
 

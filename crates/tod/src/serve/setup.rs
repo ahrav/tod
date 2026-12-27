@@ -272,11 +272,10 @@ fn build(
     let spool =
         IntakeSpool::create(&spool, created).map_err(refused(Reason::Spool, spool.display()))?;
     stops(Stop::Spool);
-    let stores = (&made.records, &made.blobs);
-    register(&staging, stores, (source(), publish, BUDGET), ids, stops)?;
+    register(&staging, &made, (source(), publish, BUDGET), ids, stops)?;
     if let Some(cap) = layout.triage_cap {
         let added = (Source::Triage.id(), &sink_alone(), cap);
-        register(&staging, stores, added, ids, stops)?;
+        register(&staging, &made, added, ids, stops)?;
     }
     stops(Stop::Registered);
     drop((spool, made));
@@ -355,14 +354,15 @@ fn listed(blobs: &Path, uid: u32) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub(super) fn register(
+fn register(
     staging: &Path,
-    (records, blobs): (&SqliteStore, &FsBlobStore),
+    made: &Stores,
     (source, publish, budget): (SourceId, &BTreeSet<DestinationId>, Cost),
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     stops: &Stops,
 ) -> Result<(), Refusal> {
-    let now = records
+    let now = made
+        .records
         .now()
         .map_err(refused_at(Reason::Stores, staging, RECORDS))?;
     let scope = ScopeId::mint(clock.now(), entropy.next_u128())
@@ -376,7 +376,7 @@ pub(super) fn register(
         Authority::empty().with_read(compartment),
         |authority, destination| authority.with_publish(destination.clone()),
     );
-    blobs
+    made.blobs
         .put(compartment, &[])
         .map_err(refused_at(Reason::Stores, staging, BLOBS))?;
     stops(Stop::BlobPut);
@@ -391,7 +391,7 @@ pub(super) fn register(
     let registration = Transaction::new()
         .put(Record::Scope(record), Expect::Absent)
         .put(Record::SourceCursor(cursor), Expect::Absent);
-    let commit = records.commit(registration);
+    let commit = made.records.commit(registration);
     commit.map_err(refused_at(Reason::Stores, staging, RECORDS))?;
     Ok(())
 }

@@ -37,7 +37,7 @@ any name set, by the line `tod serve: agent: the feature agent: absent from this
 
 `Agent::made` makes the child-process runner through `descriptors::child_runner`, the worker's policy and the model
 access adapter. `wire::wire` calls it behind the bind, so the descriptor check reads a table that holds the stores, the
-spool and the listener, and ahead of the extension of a standing root. A refused check ends the start `unhealthy` with
+spool and the listener, and ahead of the comparison of the stored cap. A refused check ends the start `unhealthy` with
 `stores`, as the process's mask and its file size limit do.
 
 The adapter gets the entry's path of the platform's client, made absolute, and the landed home `var/tod/client`, which is

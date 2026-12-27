@@ -168,7 +168,7 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
-            extended(&layout, &opened, (&*clock, &*entropy), stops)?;
+            capped(&layout, &opened)?;
             Ok((opened, entropy, listener, producer, made))
         },
     );
@@ -285,27 +285,20 @@ fn open(
 }
 
 #[cfg(feature = "listener-https")]
-type Ids<'a> = (&'a dyn Clock, &'a dyn Entropy);
-
-#[cfg(feature = "listener-https")]
-fn extended(layout: &Layout, opened: &Opened, ids: Ids<'_>, stops: &Stops) -> Result<(), Refusal> {
+fn capped(layout: &Layout, opened: &Opened) -> Result<(), Refusal> {
     let (data, records, triage) = (layout.data(), &*opened.records, Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
-    if let (None, Some(cap)) = (&row, layout.triage_cap) {
-        placed(data, opened, Source::Held.id(), &Publish::new(), true, None)?;
-        spooled(data, opened, triage.clone(), Position::START, None)?;
-        let added = (triage.clone(), &setup::sink_alone(), cap);
-        setup::register(data, (records, &*opened.blobs), added, ids, stops)?;
-        stops(super::stop::Stop::Registered);
-        registered_in(data, opened, &BTreeSet::new(), None)?;
-    }
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());
     }
-    let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
-    let found = format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}");
+    let found = if row.is_none() {
+        "the root holds intake alone, and a configured service needs a fresh root".to_owned()
+    } else {
+        let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
+        format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}")
+    };
     let records = data.join(stores::RECORDS);
     Err(Refusal::new(Reason::Stores, records.display(), found))
 }
@@ -395,37 +388,25 @@ fn placed(
         let found = format!("the blob of no bytes does not read back: {found}");
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
-    spooled(data, opened, source, cursor.position, health)?;
-    Ok(compartment)
-}
-
-fn spooled(
-    data: &Path,
-    opened: &Opened,
-    source: SourceId,
-    position: Position,
-    health: Option<&mut super::health::HealthFile>,
-) -> Result<(), super::health::Refusal> {
-    use super::health::{Reason, Refusal};
-    let at = |part| data.join(part);
     let spool = at(super::layout::SPOOL);
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
         .map_err(unread())?;
-    if position > last {
-        let (stored, last) = (position.get(), last.get());
+    if cursor.position > last {
+        let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
         let spool = at(super::layout::SPOOL);
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     let acked = opened.spool.acked(&source).map_err(unread())?.get();
-    let stored = position.get();
+    let stored = cursor.position.get();
     if !covered(stored, acked, last.get(), left) {
         let found =
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), data, health)
+    held(opened, &source, (acked, stored), data, health)?;
+    Ok(compartment)
 }
 
 fn spool_extent<E>(

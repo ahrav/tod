@@ -1,6 +1,5 @@
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, Once};
 
 use tod::serve::agent::Names;
@@ -9,8 +8,9 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{PAGE, Stepped, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
-use tod_core::ports::intake::Intake;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::record_store::{
+    Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, Key, Position, Scope, ScopeId, SourceId,
     Timestamp,
@@ -25,7 +25,7 @@ use crate::support::{self, Case, LINE, Log, START, Seen, StandIn, StoreClock};
 const COUNT: &str = "the store holds another count of source cursors than one";
 const PLACED: &str = "the registration names another compartment, grant or publish set";
 const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
-const AT: &str = "@start-root at ";
+const FRESH: &str = "the root holds intake alone, and a configured service needs a fresh root";
 
 fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
@@ -96,52 +96,132 @@ fn a_first_configured_start_registers_both_pairs_in_the_staged_store() {
 }
 
 #[test]
-fn a_configured_start_adds_the_triage_pair_to_a_standing_root_and_changes_no_stored_row() {
-    let case = Case::new("start-extended");
-    let phases: Vec<Phase<'static>> = vec![Box::new(|door| {
-        let body = br#"{"v":1,"feed":"mail","id":"a"}"#;
-        let answer = door.post("/v1/intake", body);
-        assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
-    })];
-    let fixed = started(&case, Names::default(), support::no_stops(), phases);
-    assert_eq!(fixed, 0);
-    let before = support::versioned(&opened(&case)).concat();
-    assert!(
-        before.len() > 4,
-        "the root holds a handled event: {before:?}"
-    );
-    let read = Arc::new(Mutex::new(Vec::new()));
-    let (reads, layout) = (Arc::clone(&read), case.layout());
-    let keys = support::keys();
+fn a_post_ahead_of_a_first_configured_start_s_settled_write_reads_503_over_both_pairs() {
+    let case = Case::new("start-unsettled");
+    let (layout, read) = (case.layout(), Arc::new(Mutex::new(0)));
+    let (reads, keys) = (Arc::clone(&read), support::keys());
     let (door, stand_in) = (Door::new(&keys), StandIn::serving(&keys));
     let stops = support::stops(move |stop| {
         if let Stop::Written(Status::Healthy) = stop {
-            let clock = StoreClock::at(START);
-            let rows = support::versioned(&support::open_records(&layout, &clock));
+            both(&support::open_records(&layout, &StoreClock::at(START)));
             let answer = door.post("/v1/intake", br#"{"v":1,"feed":"dst","id":"b"}"#);
-            assert_eq!(answer, support::UNAVAILABLE, "ahead of the settled write");
-            reads.lock().expect("the rows").extend(rows.concat());
+            assert_eq!(answer, support::UNAVAILABLE);
+            *reads.lock().expect("the count") += 1;
         }
     });
     let clock = StoreClock::at(START);
     let mut host = support::host(&clock, Box::new(|_| Woke::Done), stops);
     host.on_launch = configured::child("fixed");
-    let program = stand_in.program();
-    let status = configured::entry(case.root(), host, program, configured::names());
+    let names = configured::names();
+    let status = configured::entry(case.root(), host, stand_in.program(), names);
     assert_eq!(status, 0);
-    let after = read.lock().expect("the rows").clone();
-    assert!(
-        before.iter().all(|row| after.contains(row)),
-        "a changed row"
-    );
-    let added = after.iter().filter(|row| !before.contains(row));
-    let mut added: Vec<Key> = added.map(|row| row.record().key()).collect();
-    added.sort();
-    let (cursor, scope) = configured::registered(&opened(&case), "triage");
-    let mut pair = vec![Key::Scope(scope.id), Key::SourceCursor(cursor.source)];
-    pair.sort();
-    assert_eq!(added, pair, "the two added rows");
-    both(&opened(&case));
+    assert_eq!(*read.lock().expect("the count"), 1, "one settled write");
+    case.finish();
+}
+
+fn posting(id: &'static str) -> Phase<'static> {
+    Box::new(move |door| {
+        let body = format!(r#"{{"v":1,"feed":"dst","id":"{id}","body":null}}"#);
+        let answer = door.post("/v1/intake", body.as_bytes());
+        assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
+    })
+}
+
+struct Stood {
+    files: Vec<(PathBuf, Vec<u8>)>,
+    rows: Vec<Vec<Versioned>>,
+    positions: [(Position, Position, u64); 2],
+}
+
+fn stood(case: &Case) -> Stood {
+    let (layout, mut files) = (case.layout(), Vec::new());
+    for part in [SPOOL, tod::stores::BLOBS] {
+        support::files_under(&layout.data().join(part), &mut files);
+    }
+    files.sort();
+    let bytes = |file: PathBuf| {
+        let bytes = std::fs::read(&file).expect("a file of the root");
+        (file, bytes)
+    };
+    let files = files.into_iter().map(bytes);
+    let engine = |(file, bytes): &(PathBuf, Vec<u8>)| {
+        let name = file.to_string_lossy();
+        name.ends_with("-shm") || name.ends_with("-wal") && bytes.is_empty()
+    };
+    let files = files.filter(|file| !engine(file)).collect();
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let positions = ["intake", "triage"].map(|source| {
+        let source = SourceId::new(source).expect("a source");
+        let last = spool.last(&source).expect("the last position");
+        let acked = spool.acked(&source).expect("the acknowledged position");
+        (
+            last,
+            acked,
+            spool.left(&source).expect("the positions left"),
+        )
+    });
+    let rows = support::versioned(&opened(case));
+    Stood {
+        files,
+        rows,
+        positions,
+    }
+}
+
+fn refuses_a_root_of_intake_alone(case: &Case) {
+    let before = stood(case);
+    refuses(case, "configured", FRESH);
+    let after = stood(case);
+    assert_eq!(after.rows, before.rows, "every stored row");
+    assert_eq!(after.positions, before.positions, "every position");
+    let same = after.files == before.files;
+    assert!(same, "every file of the spool and of a compartment");
+}
+
+#[test]
+fn a_configured_start_refuses_a_root_with_unread_intake_work_that_an_unconfigured_one_binds() {
+    let case = Case::new("start-unread-intake");
+    unconfigured(&case);
+    support::append(&case.layout(), &["old"]);
+    refuses_a_root_of_intake_alone(&case);
+    assert_eq!(support::events(&opened(&case)), [], "the work is unread");
+    unconfigured(&case);
+    support::ended(&opened(&case), 1);
+    case.finish();
+}
+
+#[test]
+fn a_configured_start_refuses_a_root_with_an_acknowledged_event_that_no_task_is_bound_to() {
+    let (case, clock) = (Case::new("start-unbound-intake"), StoreClock::at(START));
+    unconfigured(&case);
+    support::pause(&case.layout(), &clock);
+    support::append(&case.layout(), &["old"]);
+    unconfigured(&case);
+    support::resume(&case.layout(), &clock);
+    let events = support::events(&opened(&case));
+    let unbound = matches!(&events[..], [event] if event.task.is_none());
+    assert!(unbound, "{events:?}");
+    let [(last, acked, _), _] = stood(&case).positions;
+    assert_eq!(acked, last, "the spool holds no unread delivery");
+    refuses_a_root_of_intake_alone(&case);
+    unconfigured(&case);
+    support::ended(&opened(&case), 1);
+    case.finish();
+}
+
+#[test]
+fn a_configured_start_refuses_a_root_with_a_handled_delivery_whose_second_send_is_a_repeat() {
+    let case = Case::new("start-sent-again");
+    let sent = |phases| {
+        let status = started(&case, Names::default(), support::no_stops(), phases);
+        assert_eq!(status, 0, "an unconfigured start serves");
+        let records = opened(&case);
+        support::ended(&records, 1);
+        (support::events(&records), support::tasks(&records))
+    };
+    let first = sent(vec![posting("a")]);
+    refuses_a_root_of_intake_alone(&case);
+    assert_eq!(sent(vec![posting("a")]), first, "one event and one task");
     case.finish();
 }
 
@@ -164,25 +244,11 @@ fn child() {
     let dir = std::env::current_dir().expect("the child's working directory");
     let (references, client) = support::given();
     let wait = support::done_at_first_wait();
-    let point = role.strip_prefix("stopped at ").map(str::to_owned);
-    let stops = support::stops(move |stop| {
-        let reached = match stop {
-            Stop::BlobPut => "blob put",
-            Stop::Registered => "registered",
-            _ => return,
-        };
-        if point.as_deref() == Some(reached) {
-            println!("\n{AT}{reached}");
-            loop {
-                std::thread::park();
-            }
-        }
-    });
-    let mut host = support::host(&StoreClock::at(START), wait, stops);
+    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
     host.on_launch = configured::child("fixed");
     let mut names = configured::names();
     match role.as_str() {
-        "configured" | "stopped at blob put" | "stopped at registered" => {}
+        "configured" => {}
         "another cap" => names[4] = Some((CAP + 1).to_string().into()),
         "unconfigured" => names = Names::default(),
         "scope unread behind the check" | "cursor unread behind the check" => {
@@ -330,8 +396,8 @@ fn an_extra_intake_read_grant_is_admitted_only_on_a_single_source_root() {
     assert_eq!(judged(&case), Ok(()));
     unconfigured(&case);
     let before = support::versioned(&opened(&case));
-    refuses(&case, "configured", PLACED);
-    assert_eq!(support::versioned(&opened(&case)), before, "no extension");
+    refuses(&case, "configured", FRESH);
+    assert_eq!(support::versioned(&opened(&case)), before);
     case.finish();
 
     let case = Case::new("start-cross-read");
@@ -400,13 +466,6 @@ fn a_full_page_of_the_held_source_takes_no_idle_wait() {
     case.finish();
 }
 
-fn blobs(case: &Case) -> usize {
-    let mut files = Vec::new();
-    support::files_under(&case.layout().data().join("blobs"), &mut files);
-    let compartment = |file: &&PathBuf| file.extension().is_some_and(|name| name == "db");
-    files.iter().filter(compartment).count()
-}
-
 fn delivered(case: &Case, ids: &[&str]) -> Position {
     let spool = case.layout().data().join(SPOOL);
     let spool = IntakeSpool::open(&spool).expect("the case's handle");
@@ -414,72 +473,6 @@ fn delivered(case: &Case, ids: &[&str]) -> Position {
     let append = |id: &&str| spool.append(&triage, &support::arrival(id));
     let last = ids.iter().map(append).last().expect("a delivery");
     last.expect("a triage delivery")
-}
-
-#[test]
-fn a_spool_that_acknowledged_triage_deliveries_ends_the_extension_ahead_of_its_commit() {
-    let case = Case::new("start-unacknowledged");
-    unconfigured(&case);
-    delivered(&case, &["a"]);
-    wired(&case);
-    both(&opened(&case));
-    case.finish();
-
-    let case = Case::new("start-acknowledged");
-    unconfigured(&case);
-    let acked = delivered(&case, &["a"]);
-    let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("a handle");
-    let triage = SourceId::new("triage").expect("a source");
-    spool.ack(&triage, acked).expect("the acknowledgement");
-    drop(spool);
-    let before = (support::versioned(&opened(&case)), blobs(&case));
-    let acked = acked.get();
-    let found = format!("the acknowledged position {acked} stands above the stored cursor 0");
-    refuses_at(&case, "configured", ("spool", SPOOL), &found);
-    let after = (support::versioned(&opened(&case)), blobs(&case));
-    assert_eq!(after, before, "a refused start extends no root");
-    unconfigured(&case);
-    case.finish();
-}
-
-fn killed(case: &Case, point: &str) {
-    let role = format!("stopped at {point}");
-    let mut command = support::rerun("root::child", &role, case.root(), &LINE);
-    let stand_in = StandIn::serving(&support::keys());
-    support::give(&mut command, &stand_in, &support::references());
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = support::Child::start(command, &role);
-    child.line(support::OUT, &format!("{AT}{point}"));
-    let signal = child.kill().status.signal();
-    assert_eq!(signal, Some(9), "SIGKILL ends the child at {point}");
-}
-
-#[test]
-fn a_kill_inside_the_extension_leaves_both_rows_or_neither_and_a_root_that_starts() {
-    for (point, added) in [("blob put", false), ("registered", true)] {
-        let case = Case::new("start-killed");
-        unconfigured(&case);
-        let (before, files) = (support::versioned(&opened(&case)), blobs(&case));
-        killed(&case, point);
-        assert_eq!(blobs(&case), files + 1, "{point}: the pair's own blob");
-        let left = support::versioned(&opened(&case));
-        if added {
-            both(&opened(&case));
-            let (before, left) = (before.concat(), left.concat());
-            assert!(before.iter().all(|row| left.contains(row)), "a changed row");
-            refuses(&case, "unconfigured", OTHER_CAP);
-        } else {
-            assert_eq!(left, before, "{point}: no row");
-            unconfigured(&case);
-        }
-        wired(&case);
-        both(&opened(&case));
-        if added {
-            let rows = support::versioned(&opened(&case));
-            assert_eq!(rows, left, "a later configured start adds no row");
-        }
-        case.finish();
-    }
 }
 
 #[test]
@@ -507,34 +500,6 @@ fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigure
     assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
-}
-
-#[test]
-fn a_delivery_sent_again_behind_the_extension_is_a_second_event_and_a_third_send_a_repeat() {
-    let post = || -> Phase<'static> {
-        Box::new(|door| {
-            let body = br#"{"v":1,"feed":"dst","id":"a","body":null}"#;
-            let answer = door.post("/v1/intake", body);
-            assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
-        })
-    };
-    let case = Case::new("start-sent-again");
-    let fixed = started(&case, Names::default(), support::no_stops(), vec![post()]);
-    assert_eq!(fixed, 0);
-    let first = support::events(&opened(&case));
-    assert_eq!(first.len(), 1, "{first:?}");
-    let phases = vec![post(), post()];
-    let status = started(&case, configured::names(), support::no_stops(), phases);
-    assert_eq!(status, 0);
-    let mut events = support::events(&opened(&case));
-    let at = events.iter().position(|event| *event == first[0]);
-    events.remove(at.expect("the event of intake as it stood"));
-    assert_eq!(events.len(), 1, "one event under triage: {events:?}");
-    assert_eq!(events[0].delivery_id.source().as_str(), "triage");
-    let tasks = support::tasks(&opened(&case));
-    assert_eq!(tasks.len(), 2, "{tasks:?}");
-    assert_ne!(events[0].task, first[0].task, "a task of its own");
     case.finish();
 }
 
@@ -664,59 +629,5 @@ fn the_held_source_s_take_in_stores_one_page_of_64_in_a_pass() {
     assert_eq!(first, Some(64), "one page in the first pass");
     let events = support::events(&opened(&case));
     assert_eq!(events.len(), 65, "a later pass takes the rest");
-    case.finish();
-}
-
-#[test]
-fn an_extension_whose_blob_does_not_read_back_ends_the_start() {
-    let case = Case::new("start-extension-checked");
-    let fixed = started(&case, Names::default(), support::no_stops(), vec![]);
-    assert_eq!(fixed, 0);
-    let blobs = case.layout().data().join(tod::stores::BLOBS);
-    let files = |dir: &std::path::Path| {
-        let mut found = Vec::new();
-        support::files_under(dir, &mut found);
-        found
-    };
-    let before = files(&blobs);
-    let stops = support::stops(move |stop| {
-        if let Stop::BlobPut = stop {
-            let added = files(&blobs).into_iter();
-            let added = added.filter(|file| !before.contains(file));
-            for file in added.filter(|file| file.extension().is_some_and(|kind| kind == "db")) {
-                let compartment = rusqlite::Connection::open(&file).expect("the compartment opens");
-                let removed = compartment.execute("DELETE FROM blob WHERE length(data) = 0", []);
-                assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
-            }
-        }
-    });
-    let status = started(&case, configured::names(), stops, vec![]);
-    assert_eq!(status, 1, "the check behind the extension refuses the pair");
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
-}
-
-#[test]
-fn an_extension_whose_cursor_stands_at_its_commit_writes_no_scope() {
-    let case = Case::new("start-extension-whole");
-    let fixed = started(&case, Names::default(), support::no_stops(), vec![]);
-    assert_eq!(fixed, 0);
-    let layout = case.layout();
-    let stops = support::stops(move |stop| {
-        if let Stop::BlobPut = stop {
-            let records = support::open_records(&layout, &StoreClock::at(START));
-            let (mut cursor, _) = configured::registered(&records, "intake");
-            cursor.source = SourceId::new("triage").expect("a source");
-            let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
-            records
-                .commit(planted)
-                .expect("a cursor ahead of the commit");
-        }
-    });
-    let status = started(&case, configured::names(), stops, vec![]);
-    assert_eq!(status, 1, "the commit expects both rows absent");
-    let scopes = support::rows(&opened(&case), RecordKind::Scope).len();
-    assert_eq!(scopes, 1, "the pair is written whole or not at all");
     case.finish();
 }
