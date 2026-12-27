@@ -11036,7 +11036,9 @@ mod the_status_judges_a_root_as_a_start_does {
         let again = format!("UPDATE record SET version = version + 1 WHERE kind = {kind}");
         write_and_keep_the_log(&main, &again);
         let older = fs::read(&log).expect("the older log");
-        assert_eq!(start(&case), 0);
+        let later = StoreClock::at(START + 60_000);
+        let host = support::host(&later, support::done_at_first_wait(), support::no_stops());
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
         assert_eq!(version(), before + 2, "the later start wrote the row again");
         assert_eq!(
             fs::read_dir(data.join("records"))

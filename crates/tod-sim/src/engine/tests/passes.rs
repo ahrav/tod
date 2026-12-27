@@ -6,7 +6,7 @@ use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, WorkerId};
+use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, Timestamp, WorkerId};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RunLimits, WorkerPass};
 
@@ -214,6 +214,8 @@ fn a_slot_that_passes_an_idle_worker_at_every_step_ends_at_the_liveness_bound() 
 fn two_slots_that_each_pass_an_idle_worker_end_at_the_liveness_bound() {
     for seed in 0..8 {
         let detail = spun(2, seed, 256, |ctx| {
+            let at = ctx.world().store_time().as_millis() + 1_000;
+            ctx.world().move_store(Timestamp::from_millis(at));
             idle_pass(ctx);
             Did::Idle
         });
