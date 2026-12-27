@@ -5451,9 +5451,10 @@ mod the_set_ups_syncs {
             .filter(|(_, info)| read_only(info))
             .map(|(file, _)| file)
             .collect();
-        assert!(
-            read_only.is_empty(),
-            "no read-only descriptor of a store's file: {read_only:?}"
+        assert_eq!(
+            read_only,
+            [&files[3], &files[5]],
+            "one read-only descriptor on the record store's log and one on the spool's"
         );
         for main in [&files[2], &files[4]] {
             let locked = held

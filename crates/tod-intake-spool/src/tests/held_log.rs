@@ -1,0 +1,161 @@
+#[path = "../../../tod-store-sqlite/tests/support/log_entry.rs"]
+mod log_entry;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use tod_core::ports::intake::Intake;
+use tod_core::records::Timestamp;
+
+use super::{FAIL_METADATA, NOW, arrival, case, source, spool};
+use crate::{FILE_NAME, IntakeSpool, LOG, OpenError, THRESHOLD, held_log, sidecar, whole};
+use log_entry::{FILE, HELD, OTHERS, held_by_a_writer, lay, read_only, unlay};
+
+const REFUSED: OpenError = OpenError::Failed { step: LOG, code: 0 };
+
+fn log_in(dir: &Path) -> PathBuf {
+    let dir = dir.canonicalize().expect("the spool's directory");
+    sidecar(&dir.join(FILE_NAME), "-wal")
+}
+
+fn reads(handle: &mut IntakeSpool, log: &Path, key: &str, row: &str) {
+    let readings = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&readings);
+    let hook = move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("NOOP"),
+        } = context.action
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    };
+    let mut slot = handle.lock();
+    let connection = slot.as_mut().expect("a live connection");
+    let set = connection.authorizer(Some(hook));
+    set.expect("set the authorizer");
+    drop(slot);
+    let name = source("producer");
+    for (call, above, ran) in [
+        ("append", 1, 0),
+        ("append", 0, 1),
+        ("ack", 1, 0),
+        ("ack", 0, 1),
+    ] {
+        let key = format!("{key}-{call}-{above}");
+        let end = handle.append(&name, &arrival(&key)).expect(row);
+        let length = fs::symlink_metadata(log).expect("the log's entry").len();
+        let frames = whole(4_096, length);
+        assert!(frames > 0, "{row}: the log holds frames");
+        handle.threshold = frames + above;
+        if call == "ack" {
+            handle.ack(&name, end).expect(row);
+        } else {
+            let next = handle.append(&name, &arrival(&format!("{key}-next")));
+            next.expect(row);
+        }
+        handle.threshold = THRESHOLD;
+        assert_eq!(
+            readings.swap(0, Ordering::Relaxed),
+            ran,
+            "{row}: {call} at a threshold {above} above the log's {frames} frames"
+        );
+    }
+}
+
+#[test]
+fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_name() {
+    let mut case = case("held-kinds");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = log_in(&dir);
+    let main = log.with_file_name(FILE_NAME);
+    assert!(matches!(held_log(&main), Ok(None)), "no entry");
+    let below_a_file = held_log(&main.join("below"));
+    assert!(matches!(below_a_file, Ok(None)), "a name under a file");
+    for kind in ["no entry", FILE] {
+        if kind == FILE {
+            lay(kind, &log);
+            assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
+        }
+        let mut handle = IntakeSpool::open(&dir).expect(kind);
+        reads(&mut handle, &log, kind, kind);
+    }
+    for kind in OTHERS {
+        lay(kind, &log);
+        let opened = IntakeSpool::open(&dir).map(drop);
+        assert_eq!(opened, Err(REFUSED), "{kind}: open");
+        let _writer = held_by_a_writer(kind, &log);
+        assert_eq!(held_log(&main).map(drop), Err(REFUSED), "{kind}: held");
+        unlay(kind, &log);
+    }
+    case.remove();
+}
+
+#[test]
+fn a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes() {
+    for row in ["create", "open", "open_sole"] {
+        let mut case = case("held-made");
+        let dir = case.spool("spool");
+        let created = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+        let log = log_in(&dir);
+        let mut handle = if row == "create" {
+            created
+        } else {
+            drop(created);
+            assert!(!log.exists(), "{row}: a clean close removes the log");
+            let opened = match row {
+                "open" => IntakeSpool::open(&dir),
+                _ => IntakeSpool::open_sole(&dir),
+            };
+            opened.expect(row)
+        };
+        assert_eq!(read_only(&log), [HELD], "{row}: one descriptor");
+        reads(&mut handle, &log, "made", row);
+        assert_eq!(read_only(&log), [HELD], "{row}: the same behind the reads");
+        FAIL_METADATA.set(Some(sidecar(&handle.path, "-wal")));
+        let failed = handle.append(&source("producer"), &arrival("failed"));
+        let failed = failed.expect_err("the read of the log's length fails");
+        let detail = "read the spool's metadata failed with code 5";
+        assert_eq!(failed.detail(), detail, "{row}");
+        assert!(handle.is_dead(), "{row}: the slot is empty");
+        assert_eq!(read_only(&log), [], "{row}: none behind the emptied slot");
+        drop(handle);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_live_handle_reads_its_own_log_behind_each_entry_laid_at_the_name_and_the_next_open_judges_it()
+{
+    let mut case = case("held-replaced");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (log, aside) = (log_in(&dir), case.path().join("aside"));
+    let aside = case.file(aside);
+    for kind in [FILE].iter().chain(&OTHERS) {
+        let mut handle = IntakeSpool::open(&dir).expect(kind);
+        let first = handle.append(&source("producer"), &arrival("first"));
+        first.expect("an append into the log");
+        fs::rename(&log, &aside).expect("move the log aside");
+        lay(kind, &log);
+        reads(&mut handle, &aside, "replaced", kind);
+        if *kind != FILE {
+            let next = IntakeSpool::open(&dir).map(drop);
+            assert_eq!(next, Err(REFUSED), "{kind}: the next open");
+        }
+        unlay(kind, &log);
+        fs::rename(&aside, &log).expect("move the log back");
+        drop(handle);
+        if *kind == FILE {
+            lay(kind, &log);
+            let mut next = IntakeSpool::open(&dir).expect("the next open");
+            reads(&mut next, &log, "next", "the next open's own log");
+        }
+    }
+    case.remove();
+}

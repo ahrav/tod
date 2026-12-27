@@ -15,7 +15,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -111,6 +111,22 @@ const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
+const METADATA: &str = "read the spool's metadata";
+/// `READ_FLAGS` encodes `O_NONBLOCK | O_NOFOLLOW` on Linux arm, aarch64, x86, x86_64, and riscv64 targets; it is
+/// zero elsewhere.
+const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+    0
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o4000 | 0o100_000
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    0o4000 | 0o400_000
+} else {
+    0
+};
 
 trait Kept: std::borrow::Borrow<Connection> {
     fn execute_kept(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
@@ -130,7 +146,7 @@ trait Kept: std::borrow::Borrow<Connection> {
 impl Kept for Connection {}
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
-/// of the log's metadata or header, after a commit failure, after `ack` fails to confirm that the connection's
+/// of the log's length or header, after a commit failure, after `ack` fails to confirm that the connection's
 /// synchronous level reads back as `FULL`, or after a call that ended before it restored that level, every call
 /// that uses the handle's connection answers `Unavailable`, and the caller opens a new handle;
 /// [`IntakeSpool::replacement`] uses the base the handle holds in memory. A busy lock or [`LOG_FULL`] leaves the
@@ -152,7 +168,6 @@ impl Kept for Connection {}
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
-    // The native path of `spool.db`, through which `room` finds the log.
     path: PathBuf,
     // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
     frames: u64,
@@ -176,6 +191,8 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
+    // `room` treats `log: None` as a log length of zero bytes.
+    log: Option<File>,
     // `LiveConnection` keeps its `INDEXES` share until after `db` closes.
     indexed: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
@@ -523,6 +540,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
+            log: None,
             indexed: None,
             live,
         };
@@ -830,6 +848,7 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
+            log: None,
             indexed: Some(Share::take(path).ok_or(MISMATCH)?.clear()?),
             live: None,
         };
@@ -846,6 +865,7 @@ impl IntakeSpool {
                 code: 0,
             });
         }
+        connection.log = held_log(path)?;
         connection
             .create_scalar_function(
                 "spool_check_size",
@@ -938,8 +958,8 @@ impl IntakeSpool {
     /// `Unavailable` with the detail [`LOG_FULL`] where the log has no room for the write, and for a write lock
     /// that stays held past the busy timeout. A full log or busy lock leaves deliveries and positions unchanged.
     /// If rollback leaves the transaction open, the handle closes.
-    /// `Unavailable` also for another engine error before the commit, for a failed read of the log's metadata
-    /// or header, and on a failed handle. `OutcomeUnknown` for an error of the
+    /// `append` also returns `Unavailable` for another pre-commit engine error, a failed read of the log's length or
+    /// header, or a failed handle. `append` returns `OutcomeUnknown` for an error of the
     /// commit itself, after which the handle has failed.
     pub fn append(&self, source: &SourceId, arrival: &Arrival) -> Result<Position, PortError> {
         const RAISE: &str = "raise the source's last position";
@@ -960,7 +980,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            let long = self.room(&write, WriteKind::Append)?;
+            let long = self.room(connection, WriteKind::Append)?;
             write
                 .execute_kept(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -1191,7 +1211,7 @@ impl IntakeSpool {
         slot
     }
 
-    fn room(&self, write: &Connection, kind: WriteKind<'_>) -> Result<bool, Fault> {
+    fn room(&self, write: &LiveConnection, kind: WriteKind<'_>) -> Result<bool, Fault> {
         const ROOM: &str = "check the log's room";
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
@@ -1260,8 +1280,11 @@ impl IntakeSpool {
             WriteKind::Ack { .. } => pages.saturating_add(GROWTH),
         };
         let page = count("PRAGMA page_size")?;
-        let log = optional_metadata(&sidecar(&self.path, "-wal")).map_err(Fault::Open)?;
-        let log = log.map_or(0, |log| log.len());
+        let end = |mut log: &File| log.seek(SeekFrom::End(0));
+        #[cfg(test)]
+        let end = |log| tests::stand_in(&sidecar(&self.path, "-wal"), || end(log));
+        let log = write.log.as_ref().map_or(Ok(0), end);
+        let log = log.map_err(OpenError::io(METADATA)).map_err(Fault::Open)?;
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
             return Ok(whole(page, log) >= self.threshold);
         }
@@ -1399,7 +1422,7 @@ impl Intake for IntakeSpool {
             }
             let name = source.as_str().as_bytes();
             let long = self.room(
-                &write,
+                connection,
                 WriteKind::Ack {
                     name,
                     through,
@@ -1886,7 +1909,26 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(None)
         }
-        Err(error) => Err(OpenError::io("read the spool's metadata")(error)),
+        Err(error) => Err(OpenError::io(METADATA)(error)),
+    }
+}
+
+/// `held_log` returns a read-only handle to the `-wal` sidecar when the opened file is regular, and `None` when
+/// the open or the metadata read fails and `optional_metadata(&name)` returns `None`. A non-regular entry yields
+/// `OpenError::Failed { step: LOG, code: 0 }`. If `optional_metadata(&name)` finds a regular file, `held_log`
+/// returns `Err(OpenError::io(LOG)(error))` with the original open or metadata error.
+fn held_log(path: &Path) -> Result<Option<File>, OpenError> {
+    let name = sidecar(path, "-wal");
+    let mut options = File::options();
+    let opened = options.read(true).custom_flags(READ_FLAGS).open(&name);
+    match opened.and_then(|log| Ok((log.metadata()?.is_file(), log))) {
+        Ok((true, log)) => Ok(Some(log)),
+        Ok(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
+        Err(error) => match optional_metadata(&name)? {
+            None => Ok(None),
+            Some(found) if found.is_file() => Err(OpenError::io(LOG)(error)),
+            Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
+        },
     }
 }
 

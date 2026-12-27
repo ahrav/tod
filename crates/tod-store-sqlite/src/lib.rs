@@ -186,7 +186,7 @@ struct Inner {
     /// `create` and `open` set `wait` to `BUSY_TIMEOUT`, matching the handler timeout `open_file` configures via
     /// `store::poll`; `from_connection` leaves `wait` at `None`.
     wait: Option<Duration>,
-    main: Option<PathBuf>,
+    log: Option<File>,
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
     stamp: Option<i64>,
@@ -739,7 +739,10 @@ impl SqliteStore {
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
-        let (meta, schema) = match checked {
+        let named = main.or_else(|| connection.path().map(Path::new));
+        let named = named.filter(|main| !main.as_os_str().is_empty());
+        let checked = checked.and_then(|read| Ok((read, named.map_or(Ok(None), held_log)?)));
+        let ((meta, schema), log) = match checked {
             Ok(value) => value,
             Err(error) => {
                 let mut persist = -1;
@@ -768,12 +771,10 @@ impl SqliteStore {
                 return Err(error);
             }
         };
-        let named = connection.path().map(PathBuf::from);
-        let main = main.map(Path::to_owned).or(named);
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema, main))
+        Ok(Self::new(connection, clock, meta, schema, log))
     }
 
     fn owning(self, share: Option<Share>) -> Self {
@@ -802,7 +803,7 @@ impl SqliteStore {
         clock: HostClock,
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
-        main: Option<PathBuf>,
+        log: Option<File>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -815,7 +816,7 @@ impl SqliteStore {
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 wait: None,
-                main,
+                log,
                 counted: BTreeMap::new(),
                 stamp: None,
                 _share: None,
@@ -1202,6 +1203,20 @@ fn log_len(main: &Path) -> std::io::Result<u64> {
         Ok(found) => Ok(found.len()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error),
+    }
+}
+
+/// `held_log` returns a read-only handle to the `-wal` sidecar when the opened file is regular, and `None` when
+/// `regular` finds no entry at its name. An entry of another kind yields `NotRegularFile`, and a regular file
+/// whose open fails yields `Failed` at `LOG_LENGTH` with the system's code.
+fn held_log(main: &Path) -> Result<Option<File>, OpenError> {
+    let name = sidecar(main, "-wal");
+    let mut options = OpenOptions::new();
+    let opened = options.read(true).custom_flags(READ_FLAGS).open(&name);
+    match opened.and_then(|log| Ok((log.metadata()?.is_file(), log))) {
+        Ok((true, log)) => Ok(Some(log)),
+        Ok(_) => Err(OpenError::NotRegularFile),
+        Err(error) => regular(&name)?.map_or(Ok(None), |_| Err(OpenError::io(LOG_LENGTH)(error))),
     }
 }
 

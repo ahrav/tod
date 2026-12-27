@@ -1,4 +1,5 @@
 mod admission;
+mod held_log;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
@@ -4832,6 +4833,7 @@ fn file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata() {
         ),
         "the fixture's error is of another kind: {error:?}"
     );
+    FAIL_METADATA.set(Some(super::sidecar(&unreadable, "-wal")));
     let pages = pragma(&created, "page_count");
     let rows = [
         ("used pages", pages, super::MAX_FRAMES),
@@ -6292,16 +6294,23 @@ fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    stand_in(path, || std::fs::symlink_metadata(path))
+}
+
+pub(super) fn stand_in<T>(
+    path: &Path,
+    read: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     before_read(path);
     let armed = FAIL_METADATA.with_borrow(|fail| fail.as_deref() == Some(path));
     if armed && PASS_METADATA.get() > 0 {
         PASS_METADATA.set(PASS_METADATA.get() - 1);
-        return std::fs::symlink_metadata(path);
+        return read();
     }
     if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
         return Err(std::io::Error::from_raw_os_error(5));
     }
-    let found = std::fs::symlink_metadata(path);
+    let found = read();
     let after = AFTER_METADATA.with_borrow_mut(|after| after.take_if(|(at, _)| at == path));
     if let Some((_, after)) = after {
         after();
