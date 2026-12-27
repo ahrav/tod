@@ -2209,10 +2209,10 @@ mod acceptance {
             let task = "0123456789abcdef0123456789abcdef";
             let rows = [
                 (
-                    "UPDATE meta SET form_level = 3",
+                    "UPDATE meta SET form_level = 4",
                     "form level",
-                    (3, 2),
-                    "UPDATE meta SET form_level = 2",
+                    (4, 3),
+                    "UPDATE meta SET form_level = 3",
                 ),
                 (
                     "PRAGMA user_version = 5",
@@ -2247,7 +2247,7 @@ mod acceptance {
 
         #[test]
         fn tod_version_prints_the_build_and_the_levels() {
-            let line = "version build=0.1.0 form_level=2 records_layout=4 spool_layout=1\n";
+            let line = "version build=0.1.0 form_level=3 records_layout=4 spool_layout=1\n";
             assert_eq!(
                 tod(words(&["version"])),
                 (0, line.to_owned(), String::new())

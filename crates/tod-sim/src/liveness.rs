@@ -23,7 +23,7 @@ pub const PER_EFFECT_ROW: u32 = 20;
 pub const PER_ARRIVAL: u32 = 6;
 pub const PER_FLOOR_ARRIVAL: u32 = 7;
 pub const PER_SEEK: u32 = 16;
-pub const PER_WAKE: u32 = 26;
+pub const PER_WAKE: u32 = 28;
 /// `PER_GRANT` is the count of port calls of a granted claim beyond `PER_SEEK`.
 pub const PER_GRANT: u32 = 4;
 /// The first `started` end mark at which `passed_unknowns` returns `Some(unknowns)` for an admitted claim's task
