@@ -55,6 +55,7 @@ pub enum OpenError {
     /// file path. `gate` or `empty_log` found a `-wal` entry that `regular`
     /// refuses, or one that `shared` reports as having a second link or the device and inode of the store file or
     /// the index.
+    /// `held_log` requires the opened `-wal` file to be a regular file.
     NotRegularFile,
     /// The directory, the store file or an engine file has a group or other mode bit.
     ModeBits,

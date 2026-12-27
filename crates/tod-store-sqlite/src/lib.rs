@@ -758,10 +758,7 @@ impl SqliteStore {
                         .is_ok()
                     && persist == 0
                 {
-                    let main = main
-                        .or_else(|| connection.path().map(Path::new))
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(Path::to_owned);
+                    let main = named.map(Path::to_owned);
                     if let Some(main) = main
                         && connection.close().is_ok()
                     {

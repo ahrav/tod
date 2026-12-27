@@ -10,7 +10,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
-use crate::file::{Share, log_entry, sidecar};
+use crate::file::{log_entry, sidecar};
 use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
@@ -139,7 +139,7 @@ impl FsBlobStore {
         if unstored.is_empty() {
             return Ok(());
         }
-        let length = entry.share.as_ref().map_or(0, Share::log_length);
+        let length = entry.share.as_ref().map_or(0, |share| share.log_length());
         if length >= bound {
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => {}

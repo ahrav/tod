@@ -2,7 +2,6 @@
 mod log_entry;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -10,9 +9,16 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperati
 use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
 use super::{clock, connect, fresh, remove, subject};
-use crate::{FILE_NAME, OpenError, SqliteStore, held_log, sidecar};
+use crate::{ErrorClass, FILE_NAME, Meta, OpenError, SqliteStore, held_log, sidecar};
 use log_entry::{
     FILE, HELD, OTHERS, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+    with_no_mode_bit,
+};
+
+const UNREADABLE: OpenError = OpenError::Failed {
+    step: "check the log's length",
+    class: ErrorClass::Io,
+    code: 13,
 };
 
 fn made(name: &str) -> (PathBuf, PathBuf, SqliteStore) {
@@ -70,11 +76,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
-            let plain = fs::File::open(&log).map(drop);
-            let plain = plain.map_err(OpenError::io("check the log's length"));
-            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
+            with_no_mode_bit(&log, |refused| {
+                let held = held_log(&main).map(|held| held.is_some());
+                let answer = if refused { Err(UNREADABLE) } else { Ok(true) };
+                assert_eq!(held, answer, "{kind} with no mode bit");
+            });
         }
         let store = SqliteStore::open(&dir, clock()).expect(kind);
         reads(&store, &log, draw, kind);
@@ -89,6 +95,32 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         assert_eq!(held_log(&main).map(drop), refused, "{kind}: the held open");
         unlay(kind, &log);
     }
+    remove(&dir);
+}
+
+#[test]
+fn settle_answers_the_held_open_s_refusal_and_leaves_the_entry_and_the_file() {
+    let (dir, log) = closed("held-settled");
+    let main = log.with_file_name(FILE_NAME);
+    let bytes = fs::read(&main).expect("the store file's bytes");
+    lay("a directory", &log);
+    let meta = Meta {
+        layout: 0,
+        level: 0,
+    };
+    let settled = SqliteStore::settle(
+        connect(&dir),
+        clock(),
+        false,
+        true,
+        Some(&main),
+        Ok((meta, Vec::new())),
+        &fs::File::sync_all,
+    );
+    assert_eq!(settled.map(drop), Err(OpenError::NotRegularFile));
+    assert!(log.is_dir(), "the entry stands");
+    assert_eq!(fs::read(&main).expect("the store file"), bytes, "its bytes");
+    unlay("a directory", &log);
     remove(&dir);
 }
 

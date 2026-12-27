@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -43,7 +43,10 @@ pub fn lay(kind: &str, log: &Path) {
         "a link to nothing" => symlink("nothing", log).expect(kind),
         "a directory" => fs::create_dir(log).expect(kind),
         PIPE => {
-            let made = std::process::Command::new("mkfifo").arg(log).status();
+            let program = ["/usr/bin/mkfifo", "/bin/mkfifo"].map(Path::new);
+            let program = program.into_iter().find(|program| program.is_file());
+            let program = program.expect("mkfifo stands at a fixed system path");
+            let made = std::process::Command::new(program).arg(log).status();
             assert!(made.expect("run mkfifo").success(), "{kind}");
         }
         "a socket" => {
@@ -66,6 +69,22 @@ pub fn held_by_a_writer(kind: &str, log: &Path) -> Option<File> {
     let mut both = OpenOptions::new();
     let both = both.read(true).write(true);
     (kind == PIPE).then(|| both.open(log).expect(kind))
+}
+
+pub fn with_no_mode_bit(log: &Path, judge: impl FnOnce(bool)) {
+    fs::set_permissions(log, fs::Permissions::from_mode(0o000)).expect("take its bits");
+    let refused = match File::open(log) {
+        Ok(_) => {
+            eprintln!("unexercised: this runner opens a log that has no mode bit");
+            false
+        }
+        Err(error) => {
+            assert_eq!(error.raw_os_error(), Some(13), "the plain open's refusal");
+            true
+        }
+    };
+    judge(refused);
+    fs::set_permissions(log, fs::Permissions::from_mode(0o600)).expect("give them");
 }
 
 pub fn end_of_a_pipe() -> File {

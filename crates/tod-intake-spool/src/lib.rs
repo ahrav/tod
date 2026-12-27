@@ -621,6 +621,7 @@ impl IntakeSpool {
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
+    /// `held_log` requires the opened `-wal` file to be a regular file.
     /// When `compare` detects a log/index header mismatch, `whole_header` rejects the log header, or
     /// `index_header(share, path)` returns `None`, the open
     /// returns `Failed` at "compare the log with the engine's index" with code 0.
@@ -1917,6 +1918,7 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// the open or the metadata read fails and `optional_metadata(&name)` returns `None`. A non-regular entry yields
 /// `OpenError::Failed { step: LOG, code: 0 }`. If `optional_metadata(&name)` finds a regular file, `held_log`
 /// returns `Err(OpenError::io(LOG)(error))` with the original open or metadata error.
+/// `held_log` propagates an `Err` from `optional_metadata(&name)`, whose step is `METADATA`, in place of `error`.
 fn held_log(path: &Path) -> Result<Option<File>, OpenError> {
     let name = sidecar(path, "-wal");
     let mut options = File::options();
@@ -2241,6 +2243,7 @@ fn whole(page: u64, log: u64) -> u64 {
 /// bytes, and returns the page size it names where the engine accepts it: the open file still holds `log` bytes,
 /// and the header holds the log's magic, the format version 3007000 and the checksum of its first 24 bytes. A
 /// failed open or read answers `Failed` at its own step with the system's code, 0 for a short header.
+/// `room` passes the held descriptor's length as `log`, and `header_page` opens the `-wal` name again.
 fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
     let mut file = File::open(sidecar(path, "-wal")).map_err(OpenError::io(HEADER))?;
     let found = file.metadata().map_err(OpenError::io(HEADER))?;

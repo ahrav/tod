@@ -175,7 +175,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
-        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = fs::symlink_metadata(self.path(compartment)).map_err(OpenError::io(METADATA));
         let share = share.map(|file| Share::take(&file));
         // Locals drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
         let connection = connection;
@@ -264,7 +264,7 @@ impl FsBlobStore {
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, Some(share), connection, None)?;
+            self.install(state, compartment, Ok(share), connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -277,23 +277,23 @@ impl FsBlobStore {
     /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
     /// where none does, `release` lets the close remove the log and index that the first read made, on a
     /// connection that writes and holds no persistent log.
+    /// After `admit` succeeds, a `held_log` error takes precedence in `checked` over an error stored in `share`.
     fn install(
         &self,
         state: &mut State,
         compartment: CompartmentId,
         // Parameters drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
-        mut share: Option<Share>,
+        mut share: Result<Share, OpenError>,
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
         let mut made = false;
-        let checked = self
-            .admit(&connection, compartment, saved.is_some(), &mut made)
-            .and_then(|page| {
-                let log = held_log(&self.path(compartment))?;
-                share.as_mut().ok_or(OpenError::OtherFile)?.1 = log;
-                Ok(page)
-            });
+        let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        let checked = checked.and_then(|page| {
+            let log = held_log(&self.path(compartment))?;
+            share.as_mut().map_err(|unread| unread.clone())?.1 = log;
+            Ok(page)
+        });
         if checked.is_err() && made {
             release(&connection);
         }
@@ -316,7 +316,7 @@ impl FsBlobStore {
                 page,
                 close: deferred.then_some(close),
                 wait: saved.is_none().then_some(BUSY_TIMEOUT),
-                share,
+                share: share.ok(),
             },
         );
         Ok(())

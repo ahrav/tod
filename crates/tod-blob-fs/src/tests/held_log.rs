@@ -1,21 +1,31 @@
 #[path = "../../../tod-store-sqlite/tests/support/log_entry.rs"]
 mod log_entry;
 
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::records::{CompartmentId, ContentHash};
 
-use super::{compartment, numbered, open, stored};
+use super::{compartment, created, fresh, made_store, numbered, open, stored};
 use crate::file::{held_log, open_file, sidecar};
-use crate::{FsBlobStore, OpenError};
+use crate::{Durability, ErrorClass, FsBlobStore, OpenError};
 use log_entry::{
     FILE, HELD, OTHERS, PIPE, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+    with_no_mode_bit,
+};
+
+const UNREADABLE: OpenError = OpenError::Failed {
+    step: "check the log's length",
+    class: ErrorClass::Io,
+    code: 13,
 };
 
 fn at() -> CompartmentId {
@@ -71,11 +81,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
-            let plain = fs::File::open(&log).map(drop);
-            let plain = plain.map_err(OpenError::io("check the log's length"));
-            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
+            with_no_mode_bit(&log, |refused| {
+                let held = held_log(&main).map(|held| held.is_some());
+                let answer = if refused { Err(UNREADABLE) } else { Ok(true) };
+                assert_eq!(held, answer, "{kind} with no mode bit");
+            });
         }
         let store = open(&root);
         let read = store.get(at(), &first);
@@ -97,6 +107,52 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         }
         unlay(kind, &log);
     }
+    dir.finish();
+}
+
+#[test]
+fn an_adopt_whose_first_metadata_read_fails_answers_its_error_and_leaves_no_log_of_its_own() {
+    let dir = fresh("held_unshared");
+    let name = OsStr::from_bytes(b"root-\xff");
+    let root = dir.join(name);
+    made_store(&dir, &root, &[at()]);
+    let first = created(&dir, &root, Durability::Full).put(at(), b"first");
+    assert_eq!(first, Ok(ContentHash::of(b"first")), "the first put");
+    let alias = dir.made_file(dir.join("alias"));
+    symlink(".", &alias).expect("lay the alias");
+    let store = open(&alias.join(name));
+    let main = open(&root).path(at());
+    let made = ["-wal", "-shm"].map(|suffix| sidecar(&main, suffix));
+    let mut connection = open_file(&main).expect("open a connection");
+    fs::remove_file(&alias).expect("take the alias away");
+    let (both, beside) = (Arc::new(AtomicBool::new(false)), made.clone());
+    let seen = Arc::clone(&both);
+    let hook = move |context: AuthContext<'_>| {
+        match context.action {
+            AuthAction::Pragma {
+                pragma_name: "database_list",
+                ..
+            } => symlink(".", &alias).expect("lay the alias again"),
+            AuthAction::Pragma {
+                pragma_name: "max_page_count",
+                ..
+            } => seen.store(beside.iter().all(|at| at.exists()), Ordering::Relaxed),
+            _ => {}
+        }
+        Authorization::Allow
+    };
+    let set = connection.authorizer(Some(hook));
+    set.expect("set the authorizer");
+    let unread = OpenError::Failed {
+        step: "read a compartment file's metadata",
+        class: ErrorClass::Io,
+        code: 2,
+    };
+    assert_eq!(store.adopt(at(), connection), Err(unread));
+    assert!(both.load(Ordering::Relaxed), "the checks made both files");
+    assert_eq!(made.map(|at| at.exists()), [false; 2], "neither stands");
+    assert!(store.lock().open.is_empty(), "no compartment is installed");
+    drop(store);
     dir.finish();
 }
 

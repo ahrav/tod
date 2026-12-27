@@ -2,21 +2,26 @@
 mod log_entry;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rusqlite::hooks::{AuthContext, Authorization};
 use tod_core::ports::intake::Intake;
 use tod_core::records::Timestamp;
 
-use super::{FAIL_METADATA, NOW, arrival, case, source, spool};
+use super::{FAIL_METADATA, NOW, arrival, case, other, source, spool};
 use crate::{FILE_NAME, IntakeSpool, LOG, OpenError, THRESHOLD, held_log, sidecar, whole};
 use log_entry::{
-    FILE, HELD, OTHERS, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+    FILE, HELD, OTHERS, PIPE, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+    with_no_mode_bit,
 };
 
 const REFUSED: OpenError = OpenError::Failed { step: LOG, code: 0 };
+const UNREADABLE: OpenError = OpenError::Failed {
+    step: LOG,
+    code: 13,
+};
 
 fn log_in(dir: &Path) -> PathBuf {
     let dir = dir.canonicalize().expect("the spool's directory");
@@ -78,11 +83,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
-            let plain = fs::File::open(&log).map(drop);
-            let plain = plain.map_err(OpenError::io(LOG));
-            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
-            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
+            with_no_mode_bit(&log, |refused| {
+                let held = held_log(&main).map(|held| held.is_some());
+                let answer = if refused { Err(UNREADABLE) } else { Ok(true) };
+                assert_eq!(held, answer, "{kind} with no mode bit");
+            });
         }
         let mut handle = IntakeSpool::open(&dir).expect(kind);
         reads(&mut handle, &log, kind, kind);
@@ -93,6 +98,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         assert_eq!(opened, Err(REFUSED), "{kind}: open");
         let _writer = held_by_a_writer(kind, &log);
         assert_eq!(held_log(&main).map(drop), Err(REFUSED), "{kind}: held");
+        if kind == PIPE {
+            let connection = other(&dir, Duration::from_secs(5));
+            let adopted = IntakeSpool::adopt(connection, &main, None, None, &fs::File::sync_all);
+            assert_eq!(adopted.map(drop), Err(REFUSED), "{kind}: adopt");
+        }
         unlay(kind, &log);
     }
     case.remove();
