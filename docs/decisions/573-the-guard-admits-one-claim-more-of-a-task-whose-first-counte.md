@@ -119,7 +119,20 @@ is one build. *Landed* counts the red rows that #500 landed, the moved row aside
 
 **The control.** Here and in "The rows" and "The verdicts side by side", base means `65c0137e8a28` and head means
 `ee320a695dfd`, except for the row that names `36db9d5c`. The full walks used those revisions. `e4e329c3649c` changed
-how the failure text tests for the extra place; only the seed run was compared again after that edit.
+how the failure text tests for the extra place, so the comparisons of the three sections were read again, once and on one
+host, at `58167b990ec3` against the same base, in new scratch copies built the same way. Each reads as it did:
+
+- *The seed run:* 1,425 lines on each side, equal byte for byte, each a pass.
+- *The other walks of the table below:* equal byte for byte, each line a pass and none with `guard.over`.
+- *The forced rows:* the table in "The rows" came out with the same counts, for the base and with 0 at `58167b990ec3` in every
+  row. In every row but the next, each line equals the base's in every field but the witness. For the row on `36db9d5c` the
+  engine's change was laid as `58167b990ec3` has it.
+- *The row written at 14 at a page of 1:* 1,362 lines of the base hold the witness. 22 lines of the base fail at the liveness
+  bound, and 15 of them hold it: 14 fail at a later call at `58167b990ec3`, and seed 4,321 passes. The other 7 are equal. No
+  line that passes at the base fails there.
+- *The wrong kernels r1 to r6:* 33, 64, 33, 32, 61 and 62 failing lines on each side, with the 1,425 lines of each equal byte
+  for byte and none with `guard.over`.
+
 With the unchanged kernel and the oracle on, each head line equals its base line byte for byte, passes and has no `guard.over`:
 
 | The lines | Seeds | Lines of each side |
