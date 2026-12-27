@@ -764,3 +764,86 @@ fn a_failed_read_of_the_positions_tells_nothing_and_refuses_where_it_ends_the_tr
     }
     kill.case.remove();
 }
+
+#[test]
+fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaa");
+        let main = kill.dir.join(FILE_NAME);
+        let mut index = super::made(0);
+        index[24..32].fill(7);
+        index[32..40].copy_from_slice(&kill.log[16..24]);
+        let sum = summed(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+        index[40..44].copy_from_slice(&sum.0.to_ne_bytes());
+        index[44..48].copy_from_slice(&sum.1.to_ne_bytes());
+        let index = [index.clone(), index, vec![0; 40]].concat();
+        let changed = kill.changed(place(0) + PAGE_BYTE);
+        for (log, answer) in [(&kill.log, Ok(())), (&changed, Err(REFUSED))] {
+            kill.lay(log);
+            let share = Share::take(&main);
+            fs::write(index_of(&kill.dir), &index).expect("write the index");
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(log_of(&kill.dir));
+            let file = file.expect("open the log");
+            let source = Source {
+                frame: 4_120,
+                root: kill.root,
+                base: BASE.cast_signed(),
+                admitted: 0,
+            };
+            let found = compare(share.as_ref(), &main, &file, source, &File::sync_all);
+            assert_eq!(
+                found, answer,
+                "an index sum of another filling; anew: {anew}"
+            );
+            drop(share);
+            let kept = files(&kill.dir) == (kill.main.clone(), log.clone());
+            assert!(kept, "both files; anew: {anew}");
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_payload_length_of_four_bytes_tells_nothing() {
+    let page = positions_page(4_096, &[(8, 100)]);
+    let cell = usize::from(u16::from_be_bytes([page[8], page[9]]));
+    assert_eq!(page[cell..cell + 5], [13, 4, 28, 1, 9], "the row's cell");
+    let told_with = |length: &[u8]| {
+        let mut page = page.clone();
+        let row = [length, &page[cell + 1..cell + 14]].concat();
+        let at = cell - 32;
+        page[at..at + row.len()].copy_from_slice(&row);
+        let pointer = u16::try_from(at).expect("a place in the page");
+        page[8..10].copy_from_slice(&pointer.to_be_bytes());
+        told(&page, 1)
+    };
+    let lengths: [&[u8]; 4] = [
+        &[13],
+        &[0x80, 13],
+        &[0x80, 0x80, 13],
+        &[0x80, 0x80, 0x80, 13],
+    ];
+    let answers = lengths.map(told_with);
+    let expected = [Some(99), Some(99), Some(99), None];
+    assert_eq!(answers, expected, "a payload's length of 1 to 4 bytes");
+}
+
+#[test]
+fn a_payload_past_its_bound_tells_nothing_where_the_page_holds_that_many_bytes_behind_it() {
+    let read = |payload: usize| {
+        let rows = [(600, 100), (payload - 5 - 8, 1 << 60)];
+        let page = positions_page(4_096, &rows);
+        let cells = [8, 10].map(|at| usize::from(u16::from_be_bytes([page[at], page[at + 1]])));
+        assert!(
+            cells[1] + 2 + payload <= 4_096,
+            "{payload} bytes behind the cell"
+        );
+        told(&page, 0)
+    };
+    let answers = [1_002, 1_003].map(read);
+    let expected = [Some(100 + (1 << 60)), None];
+    assert_eq!(answers, expected, "a second row at and past the bound");
+}
