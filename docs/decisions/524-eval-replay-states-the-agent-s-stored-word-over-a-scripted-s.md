@@ -28,9 +28,11 @@ body of 100 bytes ahead of its document. The script reads no label and no record
 **A bundle whose build admits no replay still gets its word.** The course refuses a `replay` for such a build and ends the
 run with no step. The version then moves the store's clock past the lease and hosts a session that answers `new`. Section
 2.13 of the specification's companion fixes `replay` for a task's first session. This entry adds what the second session
-answers there. The version takes this road behind each run that leaves its task unfinished with no open wait, so it does not
-tell why the run ended. `versioned::a_bundle_whose_build_admits_no_replay_gets_its_word` holds the word and that no wait
-stands. `versioned::the_word_is_the_first_inputs_behind_every_later_input` holds that an admitted build leaves one
+answers there. The version takes this road behind each run of a bundle that names an artifact, where the run leaves its task
+unfinished with no open wait, so it does not tell why the run ended.
+`versioned::a_bundle_whose_build_admits_no_replay_gets_its_word` holds that a second delivery reads `repeat`, which needs the
+confirmed report of the first, that no wait stands and that two sessions ran.
+`versioned::the_word_is_the_first_inputs_behind_every_later_input` holds that an admitted build leaves one
 `Completed` wait. An input above 1,048,576 bytes that types as a bundle or an empty delivery ends the replay with a panic.
 The service's door refuses such a body.
 

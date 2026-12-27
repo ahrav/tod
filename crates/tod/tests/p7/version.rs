@@ -65,6 +65,8 @@ fn play_input(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
         world.host(Some(script));
     }
     world.step_to_idle();
+    let ended = world.task(task).map(|row| row.state);
+    assert_eq!(ended, Some(TaskState::Done), "the task of input {at}");
     Some(task)
 }
 

@@ -21,7 +21,8 @@ pub fn read(pairs: &[Pair], out: &mut impl Write) {
         count += reports(&world);
     }
     let line = cost_line(spend, count).expect("a settled spend and a confirmed report");
-    writeln!(out, "{line}").expect("the line is written");
+    let text = format!("{line}\n");
+    out.write_all(text.as_bytes()).expect("the line is written");
 }
 
 fn settled(world: &World) -> Cost {

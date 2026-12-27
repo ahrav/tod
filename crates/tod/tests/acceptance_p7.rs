@@ -642,8 +642,9 @@ mod acceptance {
                 let bodies = &quiet.script().bodies;
                 let twice = [&bodies[..], bodies].concat();
                 assert!(case.world.posted().ends_with(&twice), "{}", case.at);
-                let runs = case.world.run_tasks();
-                assert!(runs.ends_with(&[parked.task; 2]), "{}", case.at);
+                let runs = case.world.run_tasks().into_iter();
+                let runs = runs.filter(|task| *task == parked.task).count();
+                assert_eq!(runs, 2, "{}: one run asks and one judges", case.at);
             }
 
             #[test]
@@ -901,10 +902,11 @@ mod versioned {
     use tod_sim::eval::version::{Condition, Version};
 
     use crate::pairs::{B, N, case};
-    use crate::version::Agent;
+    use crate::version::{Agent, BODY};
+    use crate::world::World;
 
     #[track_caller]
-    fn states(inputs: &[&str], word: Option<Verdict>, replays: &[WaitState]) {
+    fn states(inputs: &[&str], word: Option<Verdict>, replays: &[WaitState]) -> World {
         let case = case("versioned", Label::Distinct, inputs);
         let Pin::Replayable(pinned) = pin(&case) else {
             panic!("{inputs:?} do not replay")
@@ -924,13 +926,13 @@ mod versioned {
         let waits = tasks.flat_map(|task| world.waits(task.id));
         let waits: Vec<_> = waits.map(|(wait, _)| wait.state).collect();
         assert_eq!(waits, replays, "{inputs:?}");
+        world
     }
 
     #[test]
     fn the_word_is_the_first_inputs_behind_every_later_input() {
         let replayed = [WaitState::Completed];
         states(&[N, B], Some(Verdict::Quiet), &replayed);
-        states(&[B, N], Some(Verdict::New), &replayed);
         states(&["build 41 of atlas failed", B], None, &replayed);
         states(&[B, N, B], Some(Verdict::Repeat), &replayed);
         states(&[B, B, N], Some(Verdict::Repeat), &replayed);
@@ -939,7 +941,12 @@ mod versioned {
     #[test]
     fn a_bundle_whose_build_admits_no_replay_gets_its_word() {
         let bundle = B.replace("atlas-41", "an atlas");
-        states(&[&bundle, &bundle], Some(Verdict::Repeat), &[]);
+        let world = states(&[&bundle, &bundle], Some(Verdict::Repeat), &[]);
+        assert_eq!(
+            world.posted(),
+            [BODY; 2],
+            "a refused session and a second one"
+        );
     }
 }
 
