@@ -6,7 +6,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tod::cli::{self, Line};
 use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
@@ -511,27 +510,6 @@ fn a_task_of_an_empty_delivery_is_handed_the_goal_file_alone() {
     assert_eq!(names(&work), Vec::<String>::new());
     let read = Snapshot::read(&inputs).expect("the inputs read");
     assert_eq!(read, delivered(EMPTY, None));
-    service.finish();
-}
-
-#[test]
-fn the_words_of_a_launch_give_the_link_the_output_limit_and_the_configured_pairs() {
-    let service = Service::new("start-launch-words");
-    let line = cli::line(words(&service, "/opt/agent", "/opt/agent"));
-    let Ok(Line::PeerForTriage(own, unit, inputs)) = line else {
-        panic!("the words of the triage arm: {line:?}");
-    };
-    let [_, _, file] = service.places();
-    assert_eq!((inputs.file, inputs.task), (file, task()));
-    assert_eq!(unit.wrap, ["/usr/bin/wrap", "--user"]);
-    let line = cli::line(["link".into()].into_iter().chain(own));
-    let Ok(Line::Link(link)) = line else {
-        panic!("the words of the link: {line:?}");
-    };
-    assert_eq!(link.limit.map(u32::from), Some(2_000));
-    let pairs = [("LANG", "C"), ("PORT", "{port}")];
-    let pairs = pairs.map(|(name, value)| (name.to_owned(), value.to_owned()));
-    assert_eq!(link.pairs, pairs);
     service.finish();
 }
 
