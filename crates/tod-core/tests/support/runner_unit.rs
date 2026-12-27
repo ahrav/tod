@@ -4,15 +4,16 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 use super::{
-    FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll, Runner,
-    ScriptedPeer, Submitted, SuiteScript, conformance, conformance_polls, released_together,
-    submits_once, submits_overlapping,
+    ENDED_RUNS_KEPT, FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll,
+    Runner, ScriptedPeer, Submitted, SuiteScript, conformance, conformance_polls,
+    released_together, submits_once, submits_overlapping,
 };
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{ContentHash, CorrelationId, TaskId, Timestamp};
@@ -1556,4 +1557,165 @@ fn both_suites_pass_over_a_runner_made_to_drop_ended_logs() {
     conformance(&runner, tasks(), 1);
     let arm = |script| runner.on_submit(Box::new(move |_| peer(script)));
     conformance_polls(&runner, &arm, &|| {}, 1, tasks(), 2);
+}
+
+const N: u128 = ENDED_RUNS_KEPT as u128;
+
+/// Starts a hanging run under each id of `draws` and stops it.
+#[track_caller]
+fn stopped_behind(runner: &InMemoryRunner, draws: Range<u128>) {
+    runner.on_submit(Box::new(|_| Box::new(Quiet)));
+    for run in draws.map(|draw| id(1, draw)) {
+        assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+        assert_eq!(runner.stop(run, task()), Ok(()));
+    }
+}
+
+#[track_caller]
+fn answers_as_ended(runner: &InMemoryRunner, run: CorrelationId, cause: RunEnd) {
+    let refused = |detail| PortError::new(PortErrorKind::Refused, detail);
+    let [owner, another] = tasks();
+    assert_eq!(runner.submit(run, owner), Ok(Submitted::Duplicate));
+    let foreign = Err(refused("no run of this task under this id"));
+    assert_eq!(runner.submit(run, another), foreign);
+    assert_eq!(runner.poll(run, owner), Ok(RunPoll::Ended(cause)));
+    let answered = runner.answer(run, owner, 1, RunReply::Stepped);
+    assert_eq!(answered, Err(refused("the run has ended")));
+    assert_eq!(runner.stop(run, owner), Ok(()));
+}
+
+#[track_caller]
+fn answers_as_free(runner: &InMemoryRunner, run: CorrelationId) {
+    let refused = || PortError::new(PortErrorKind::Refused, "no run of this task under this id");
+    assert_eq!(runner.poll(run, task()), Err(refused()));
+    let answered = runner.answer(run, task(), 1, RunReply::Stepped);
+    assert_eq!(answered, Err(refused()));
+    assert_eq!(runner.stop(run, task()), Err(refused()));
+}
+
+#[test]
+fn the_window_holds_each_live_run_and_the_last_ended_runs() {
+    for (runner, dropped) in [
+        (InMemoryRunner::dropping_ended_logs(), 3),
+        (InMemoryRunner::default(), 0),
+    ] {
+        let start = |run, make: fn() -> Box<dyn ScriptedPeer>| {
+            runner.on_submit(Box::new(move |_| make()));
+            assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+            runner.poll(run, task())
+        };
+        let (asking, idle) = (id(0, 1), id(0, 2));
+        let asked = start(asking, || peer(SuiteScript::AskThenHang));
+        assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+        assert_eq!(start(idle, || Box::new(Quiet)), Ok(RunPoll::Idle));
+
+        let ended: Vec<_> = (0..N + 3).map(|draw| id(1, draw)).collect();
+        for (place, &run) in ended.iter().enumerate() {
+            let cause = match place % 4 {
+                0 => {
+                    start(run, || Box::new(Exits)).expect("the run exits in its submit");
+                    RunEnd::Exited
+                }
+                1 => {
+                    let asks = start(run, || peer(SuiteScript::Echo { asks: 1 }));
+                    asks.expect("the run asks");
+                    let reply = RunReply::Correlation(run);
+                    assert_eq!(runner.answer(run, task(), 1, reply), Ok(()));
+                    assert_eq!(runner.stop(run, task()), Ok(()), "a stop behind the exit");
+                    RunEnd::Exited
+                }
+                2 => {
+                    assert_eq!(start(run, || Box::new(Quiet)), Ok(RunPoll::Idle));
+                    assert_eq!(runner.stop(run, task()), Ok(()), "a stop of an idle run");
+                    RunEnd::Stopped
+                }
+                _ => {
+                    let asks = start(run, || peer(SuiteScript::AskThenHang));
+                    asks.expect("the run asks");
+                    assert_eq!(runner.stop(run, task()), Ok(()), "a stop of an asking run");
+                    RunEnd::Stopped
+                }
+            };
+            assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(cause)));
+        }
+
+        let kept = [&[asking, idle], &ended[dropped..]].concat();
+        assert_eq!(runner.runs(), kept, "the runner lists the runs it keeps");
+        assert_eq!(runner.lock().runs.len(), kept.len());
+        assert_eq!(runner.poll(asking, task()), asked, "the request stands");
+        assert_eq!(runner.poll(idle, task()), Ok(RunPoll::Idle));
+    }
+}
+
+#[test]
+fn an_ended_run_answers_through_the_window_and_its_id_is_free_behind_it() {
+    let runner = InMemoryRunner::dropping_ended_logs();
+    let run = id(0, 1);
+    runner.on_submit(Box::new(|_| peer(SuiteScript::Echo { asks: 1 })));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    stopped_behind(&runner, 0..3);
+    let reply = RunReply::Correlation(run);
+    assert_eq!(runner.answer(run, task(), 1, reply), Ok(()));
+
+    stopped_behind(&runner, 3..N + 2);
+    answers_as_ended(&runner, run, RunEnd::Exited);
+    stopped_behind(&runner, N + 2..N + 3);
+    answers_as_free(&runner, run);
+    assert_eq!(runner.log(run), Vec::new());
+
+    let made = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&made);
+    runner.on_submit(Box::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        peer(SuiteScript::AskThenHang)
+    }));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    assert_eq!(made.load(Ordering::SeqCst), 1, "one peer starts");
+    assert_eq!(
+        runner.poll(run, task()),
+        asked,
+        "a fresh run asks request 1"
+    );
+    assert_eq!(runner.runs().last(), Some(&run));
+}
+
+/// Stops its own run inside the move behind reply 1, then ends N + 1 other runs ahead of its return.
+struct OutlastsTheWindow {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+}
+
+impl ScriptedPeer for OutlastsTheWindow {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if reply.is_some() {
+            let runner = self.runner.upgrade().expect("the test holds the runner");
+            assert_eq!(runner.stop(self.run, task()), Ok(()));
+            stopped_behind(&runner, 0..N + 1);
+        }
+        PeerMove::Ask(RunRequest::ModelCall(Vec::new()))
+    }
+}
+
+#[test]
+fn a_run_stopped_inside_its_move_joins_the_window_at_the_moves_return() {
+    let runner = Arc::new(InMemoryRunner::dropping_ended_logs());
+    let run = id(0, 1);
+    let weak = Arc::downgrade(&runner);
+    runner.on_submit(Box::new(move |_| {
+        Box::new(OutlastsTheWindow {
+            runner: Weak::clone(&weak),
+            run,
+        })
+    }));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.answer(run, task(), 1, RunReply::Stepped), Ok(()));
+    answers_as_ended(&runner, run, RunEnd::Stopped);
+    stopped_behind(&runner, N + 1..2 * N);
+    answers_as_ended(&runner, run, RunEnd::Stopped);
+    stopped_behind(&runner, 2 * N..2 * N + 1);
+    answers_as_free(&runner, run);
 }

@@ -32,13 +32,13 @@ mod silence;
 mod status;
 pub mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
+use tod_core::ports::runner::{ENDED_RUNS_KEPT, RunEnd, RunPoll, Runner, Submitted};
 use tod_core::records::{CorrelationId, TaskId};
 use tod_core::run::RunReply;
 
@@ -52,7 +52,8 @@ use tests::ObservedRun as Run;
 
 /// `submit` holds the launch's lock from the check of the id through the record of its run, so overlapping
 /// submissions of one free id start one child; `poll`, `answer` and `stop` take the lock of the runs alone. Each
-/// `ChildRunner` keeps its accepted correlation ids until it drops, through `stop` and every end.
+/// `ChildRunner` keeps the correlation id of each run whose child is unreaped, and of the last `ENDED_RUNS_KEPT` runs
+/// that `submit` observed as reaped.
 ///
 /// The host process must ignore `SIGPIPE`, as the Rust runtime sets before `main`: a write to a child that closed
 /// its input then returns an error, and a host with the default action of `SIGPIPE` ends itself at that write.
@@ -78,6 +79,8 @@ pub struct ChildRunner {
 struct Starts {
     launch: Launch,
     reaper: Option<mpsc::Sender<Handed>>,
+    /// `ChildRunner` records correlation ids in the order it observes runs as reaped, oldest first.
+    ended: VecDeque<CorrelationId>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,6 +94,7 @@ impl ChildRunner {
             starts: Mutex::new(Starts {
                 launch,
                 reaper: None,
+                ended: VecDeque::new(),
             }),
             runs: Mutex::new(BTreeMap::new()),
         }
@@ -99,6 +103,19 @@ impl ChildRunner {
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
         lock(&self.starts).launch = launch;
+    }
+
+    fn drop_oldest_ended(&self, ended: &mut VecDeque<CorrelationId>) {
+        let mut runs = lock(&self.runs);
+        for (id, (_, run)) in runs.iter() {
+            if !ended.contains(id) && run.reaped() {
+                ended.push_back(*id);
+            }
+        }
+        let past = ended.len().saturating_sub(ENDED_RUNS_KEPT);
+        for oldest in ended.drain(..past) {
+            runs.remove(&oldest);
+        }
     }
 
     fn run(&self, correlation: CorrelationId, task: TaskId) -> Result<Arc<Run>, PortError> {
@@ -124,6 +141,7 @@ impl std::fmt::Debug for ChildRunner {
 impl Runner for ChildRunner {
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
         let mut starts = lock(&self.starts);
+        self.drop_oldest_ended(&mut starts.ended);
         if lock(&self.runs).contains_key(&correlation) {
             return self.run(correlation, task).map(|_| Submitted::Duplicate);
         }
@@ -190,6 +208,7 @@ fn end_by(run: &Arc<Run>, grace_end: Instant) {
 #[cfg(test)]
 mod tests {
     use std::io::{PipeReader, Read};
+    use std::ops::Range;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
@@ -197,7 +216,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use tod_core::port_error::{PortError, PortErrorKind};
-    use tod_core::ports::runner::{RunEnd, RunPoll, Runner, Submitted};
+    use tod_core::ports::runner::{ENDED_RUNS_KEPT, RunEnd, RunPoll, Runner, Submitted};
     use tod_core::records::{CorrelationId, TaskId, Timestamp};
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
 
@@ -240,7 +259,7 @@ mod tests {
         }
     }
 
-    fn run_id(draw: u128) -> CorrelationId {
+    pub(super) fn run_id(draw: u128) -> CorrelationId {
         CorrelationId::mint(Timestamp::from_millis(9), draw).expect("a time inside the id range")
     }
 
@@ -1252,6 +1271,137 @@ mod tests {
             (1, 0),
             "no later call sends a signal to the collected child's id, though the system now permits the kill"
         );
+        drop(seams);
+    }
+
+    pub(super) const N: u128 = ENDED_RUNS_KEPT as u128;
+
+    /// Starts an idle child under each id of `draws` and stops it.
+    #[track_caller]
+    pub(super) fn stopped_behind(runner: &Arc<ChildRunner>, draws: Range<u128>) {
+        for id in draws.map(run_id) {
+            let made = call(runner, "a run behind", move |runner| {
+                (runner.submit(id, task()), runner.stop(id, task()))
+            });
+            assert_eq!(made, (Ok(Submitted::New), Ok(())));
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn idle_run(runner: &Arc<ChildRunner>, id: CorrelationId) -> (Arc<Run>, Identity) {
+        let submitted = call(runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id, task()).expect("the accepted run");
+        let own = Identity::of(run.pid().expect("the run holds its child"));
+        (run, own)
+    }
+
+    #[track_caller]
+    pub(super) fn repeats(runner: &Arc<ChildRunner>, id: CorrelationId) {
+        let repeated = with_starts(runner, "a repeat", move |runner| runner.submit(id, task()));
+        assert_eq!(repeated, (Ok(Submitted::Duplicate), 0));
+    }
+
+    fn refused_call<T: std::fmt::Debug>(made: &Result<T, PortError>, detail: &str) -> bool {
+        matches!(made, Err(error) if error.kind() == PortErrorKind::Refused
+            && error.detail() == detail)
+    }
+
+    #[test]
+    fn the_window_holds_each_live_run_and_the_last_reaped_runs() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let (first, last) = (run_id(0), run_id(N + 4));
+        let (_, own) = idle_run(&runner, first);
+        stopped_behind(&runner, 1..N + 4);
+        idle_run(&runner, last);
+        assert_eq!(
+            format!("{runner:?}"),
+            format!("ChildRunner {{ runs: {}, .. }}", N + 2)
+        );
+        let polled = call(&runner, "the poll", move |runner| {
+            runner.poll(first, task())
+        });
+        assert_eq!(polled, Ok(RunPoll::Idle), "the first run lives on");
+        assert!(standing(own));
+        repeats(&runner, first);
+    }
+
+    #[test]
+    fn a_reaped_run_answers_through_the_window_and_its_id_is_free_behind_it() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let ids @ [first, second] = [run_id(0), run_id(1)];
+        for id in ids {
+            idle_run(&runner, id);
+        }
+        let stop = |id| call(&runner, "a stop", move |runner| runner.stop(id, task()));
+        let poll = |id| call(&runner, "a poll", move |runner| runner.poll(id, task()));
+        let answer = |id| {
+            call(&runner, "an answer", move |runner| {
+                runner.answer(id, task(), 1, RunReply::Stepped)
+            })
+        };
+        let ended = Ok(RunPoll::Ended(RunEnd::Stopped));
+        stopped_behind(&runner, 2..5);
+        repeats(&runner, first);
+        assert_eq!(stop(first), Ok(()));
+        stopped_behind(&runner, 5..6);
+        repeats(&runner, second);
+        assert_eq!(stop(second), Ok(()));
+        stopped_behind(&runner, 6..N + 3);
+        for id in ids {
+            repeats(&runner, id);
+            let [another, _] = others();
+            let foreign = call(&runner, "a submit for another task", move |runner| {
+                runner.submit(id, another)
+            });
+            assert!(refused_call(&foreign, "no run of this task under this id"));
+            assert_eq!(poll(id), ended);
+            assert!(refused_call(&answer(id), "the run has ended"));
+            assert_eq!(stop(id), Ok(()));
+        }
+
+        stopped_behind(&runner, N + 3..N + 4);
+        assert_eq!(poll(first), ended, "no submit stands behind the Nth end");
+        let submitted = with_starts(&runner, "the submit of the free id", move |runner| {
+            runner.submit(first, task())
+        });
+        assert_eq!(submitted, (Ok(Submitted::New), 1), "one child starts");
+        assert_eq!(poll(first), Ok(RunPoll::Idle), "the new run is a fresh one");
+
+        stopped_behind(&runner, N + 4..N + 6);
+        assert_eq!(poll(second), ended, "no submit stands behind the Nth end");
+        repeats(&runner, first);
+        let free = "no run of this task under this id";
+        assert!(refused_call(&poll(second), free));
+        assert!(refused_call(&answer(second), free));
+        assert!(refused_call(&stop(second), free));
+    }
+
+    #[test]
+    fn a_stopped_run_whose_child_stands_joins_the_window_once_it_is_reaped() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let id = run_id(0);
+        let (_, own) = idle_run(&runner, id);
+        let seams = ClockAndRefusal(own.pid());
+        child::refuse_kill(own.pid(), true);
+        let stopped = call(&runner, "the stop", move |runner| runner.stop(id, task()));
+        assert!(unavailable(&stopped, REFUSED_END), "{stopped:?}");
+        stopped_behind(&runner, 1..N + 4);
+        repeats(&runner, id);
+        let poll = || call(&runner, "a poll", move |runner| runner.poll(id, task()));
+        let polled = poll();
+        assert!(unavailable(&polled, REFUSED_END), "{polled:?}");
+        assert!(standing(own), "the child stands with its run");
+
+        child::refuse_kill(own.pid(), false);
+        assert_eq!(poll(), Ok(RunPoll::Ended(RunEnd::Stopped)));
+        assert!(own.gone(), "the poll reaps the child");
+        stopped_behind(&runner, N + 4..2 * N + 3);
+        repeats(&runner, id);
+        stopped_behind(&runner, 2 * N + 3..2 * N + 4);
+        idle_run(&runner, id);
         drop(seams);
     }
 }

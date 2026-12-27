@@ -4,13 +4,15 @@
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{ContentHash, CorrelationId, TaskId, Timestamp};
 use crate::run::{RunReply, RunRequest};
+
+pub const ENDED_RUNS_KEPT: usize = 64;
 
 /// What a successful submission under a correlation id did. `New`: this call accepted the work under the id.
 /// `Duplicate`: an earlier call accepted work under the id, and this one starts nothing, whatever it carries. A
@@ -27,6 +29,8 @@ use crate::run::{RunReply, RunRequest};
 /// whose accepted work belongs to another task than the call's, `Runner::submit` returns `Refused`.
 /// The task check produces this refusal. A submission lost before the check can return `Unavailable` or
 /// `OutcomeUnknown`.
+/// `Runner::submit` applies the repeat rule to the runs that the runner keeps; the id of a run it dropped is free.
+/// A `Runner::submit` that returns an error can have dropped an ended run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Submitted {
     New,
@@ -65,7 +69,8 @@ pub enum RunEnd {
 /// final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing.
 pub trait Runner: Send + Sync {
     /// `submit` starts one run for `task` under `correlation` and returns without waiting for the run; see
-    /// `Submitted` for the repeat rule. One id is one run, and the run reports its end through `poll`.
+    /// `Submitted` for the repeat rule. One id is one run while the runner keeps that run, and the run reports its
+    /// end through `poll`.
     fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError>;
 
     /// `poll` never waits for a request: `Idle` while the run lives and the peer has asked nothing new, `Asked`
@@ -96,9 +101,10 @@ pub trait Runner: Send + Sync {
 
     /// `stop` ends a live run as `Stopped` and drops the run's unanswered request.
     /// If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns
-    /// `Idle` or `Ended`, whatever that `stop` call returns.
+    /// `Idle` or `Ended` while the runner keeps the run, whatever that `stop` call returns.
     /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
-    /// On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete.
+    /// On an ended run that the runner keeps, `stop` keeps the first cause and returns `Ok` once any required
+    /// cleanup is complete.
     /// For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a
     /// call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the
     /// adapter reaps the process with no second kill, and a later call reads the end. If the system refuses the
@@ -184,6 +190,23 @@ struct State {
     order: Vec<CorrelationId>,
     runs: BTreeMap<CorrelationId, Run>,
     drops_ended_logs: bool,
+    /// The ended runs that `keep_ended` recorded, oldest first.
+    ended: VecDeque<CorrelationId>,
+}
+
+impl State {
+    fn keep_ended(&mut self, run: CorrelationId) {
+        if !self.drops_ended_logs {
+            return;
+        }
+        self.ended.push_back(run);
+        if self.ended.len() > ENDED_RUNS_KEPT
+            && let Some(oldest) = self.ended.pop_front()
+        {
+            self.runs.remove(&oldest);
+            self.order.retain(|id| *id != oldest);
+        }
+    }
 }
 
 /// One armed failure for each `FailedCall`.
@@ -290,7 +313,7 @@ impl InMemoryRunner {
         *self.lock().armed.of(call) = Some(kind);
     }
 
-    /// The accepted ids in the order of their acceptance.
+    /// The runner returns its retained run ids in acceptance order.
     #[must_use]
     pub fn runs(&self) -> Vec<CorrelationId> {
         self.lock().order.clone()
@@ -320,7 +343,7 @@ impl InMemoryRunner {
                 .runs
                 .get_mut(&correlation)
                 .expect("an accepted run keeps its record");
-            if matches!(run.phase, Phase::Moving) {
+            let ended_peer = if matches!(run.phase, Phase::Moving) {
                 match step {
                     PeerMove::Ask(request) => {
                         run.asked += 1;
@@ -344,7 +367,11 @@ impl InMemoryRunner {
             } else {
                 // `stop` ended the run while the move ran.
                 Some(peer)
+            };
+            if ended_peer.is_some() {
+                state.keep_ended(correlation);
             }
+            ended_peer
         };
         drop(ended_peer);
     }
@@ -469,14 +496,20 @@ impl Runner for InMemoryRunner {
         let peer = {
             let mut state = self.lock();
             let drops_log = state.drops_ended_logs;
-            let run = run_of(&mut state.runs, run, task)?;
+            let record = run_of(&mut state.runs, run, task)?;
             if !drops_log {
-                run.log.push(RunEvent::Stopped);
+                record.log.push(RunEvent::Stopped);
             }
-            if !matches!(run.phase, Phase::Ended(_)) {
-                run.end(RunEnd::Stopped, drops_log);
+            let between_moves = matches!(record.phase, Phase::Live | Phase::Asked { .. });
+            if !matches!(record.phase, Phase::Ended(_)) {
+                record.end(RunEnd::Stopped, drops_log);
             }
-            run.peer.take()
+            let peer = record.peer.take();
+            // When `stop` ends a run during a peer move, `settle` reads the run's entry before calling `keep_ended`.
+            if between_moves {
+                state.keep_ended(run);
+            }
+            peer
         };
         // The peer's destructor runs with the lock released.
         drop(peer);
@@ -490,7 +523,8 @@ impl Runner for InMemoryRunner {
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
 /// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
-/// accepts, and each id stays accepted for the adapter value's life. A run ends when its peer exits or the
+/// accepts, and each id stays accepted while its run lives and until `ENDED_RUNS_KEPT` later runs of the adapter
+/// value have ended. A run ends when its peer exits or the
 /// caller calls `stop`.
 /// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
 /// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.

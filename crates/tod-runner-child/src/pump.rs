@@ -142,6 +142,10 @@ impl Run {
         self.grace
     }
 
+    pub(crate) fn reaped(&self) -> bool {
+        self.lock().reaped
+    }
+
     #[cfg(test)]
     pub(crate) fn pid(&self) -> Option<u32> {
         self.lock().child.as_ref().map(Child::id)
