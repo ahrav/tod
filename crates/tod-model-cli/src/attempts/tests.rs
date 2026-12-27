@@ -612,7 +612,9 @@ fn a_child_that_closed_its_pipes_keeps_its_place_with_no_thread_left() {
     let pid = world.marks().remove(0);
     seen(|| world.unfinished() == 0);
     drop(world.client.attempts.admit());
-    assert_eq!(world.kept(), [(pid, false)], "no thread is left");
+    let left = world.client.attempts.state().kept[0].threads.len();
+    assert_eq!(left, 0, "each finished handle is dropped");
+    assert_eq!(world.kept(), [(pid, false)], "the child keeps its place");
     assert_eq!(world.end_children(), ["0"]);
 }
 
