@@ -66,7 +66,8 @@ use tests::ObservedRun as Run;
 /// 8,000 ms, then 2,000 ms for the kill and the reap. A call beside another call's end returns with that end, by
 /// its deadline. Where the killed child stands at the deadline, the call answers `Unavailable` and a thread of the
 /// adapter waits for the child's exit, so the child is reaped with no further port call; a later call answers
-/// `Unavailable` until that reap and reads the run's end behind it, with no new grace and no second kill. Where the
+/// `Unavailable` until that reap, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the
+/// run; only the first end attempt waits the grace, and the adapter sends at most one kill. Where the
 /// system refuses the kill or a status wait, the call answers `Unavailable` and the child stays with the run: a
 /// later call waits no grace, sends the kill where none was sent and ends inside 2,000 ms. The first cause
 /// stays for the poll after a later reap; a failed start and the drop end their children as far as the system lets

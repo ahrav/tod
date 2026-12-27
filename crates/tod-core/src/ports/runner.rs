@@ -69,7 +69,8 @@ pub enum RunEnd {
 /// Requests are numbered from 1 in the peer's order. A request is outstanding from the poll that first hands it
 /// over until `answer` accepts a reply under its number, and every poll in between returns it again, equal. A
 /// request the peer wrote ahead waits in the adapter until the one before it has an accepted answer. An end is
-/// final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing.
+/// final while the runner keeps the run: every later successful `poll` returns the run's first cause, and every
+/// later successful `submit` with the same `CorrelationId` returns `Submitted::Duplicate`.
 pub trait Runner: Send + Sync {
     /// `submit` starts one run for `task` under `correlation` and returns without waiting for the run; see
     /// `Submitted` for the repeat rule. One id is one run while the runner keeps that run, and the run reports its
@@ -81,8 +82,8 @@ pub trait Runner: Send + Sync {
     /// inside the poll that first observes the end, and a poll beside another call's end returns with that end. A
     /// call that ends a process-backed run returns within one bound that the adapter states (10,000 ms for the
     /// child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter
-    /// finishes the reap, and a later call reads the end. Its errors carry the kinds `Unavailable` and `Refused`
-    /// alone.
+    /// finishes the reap, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the run.
+    /// `poll` returns only `Unavailable` or `Refused` errors.
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError>;
 
     /// `answer` accepts `reply` for the outstanding request `seq` and returns `Ok`. The adapter hands an accepted
@@ -105,12 +106,14 @@ pub trait Runner: Send + Sync {
     /// `stop` ends a live run as `Stopped` and drops the run's unanswered request.
     /// If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns
     /// `Idle` or `Ended` while the runner keeps the run, whatever that `stop` call returns.
-    /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
+    /// After `stop` returns `Ok`, a successful `poll` of that run returns `RunPoll::Ended` with the run's recorded end
+    /// cause while the runner keeps the run.
     /// On an ended run that the runner keeps, `stop` keeps the first cause and returns `Ok` once any required
     /// cleanup is complete.
     /// For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a
     /// call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the
-    /// adapter reaps the process with no second kill, and a later call reads the end. If the system refuses the
+    /// adapter reaps the process with at most one kill across reap attempts, and a later successful `poll` returns
+    /// `RunPoll::Ended` while the runner keeps the run. If the system refuses the
     /// kill, `stop` returns `Unavailable` and the process stays with the run; a later call sends the kill with no
     /// new grace, inside the adapter's bound for the kill and the reap.
     /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.

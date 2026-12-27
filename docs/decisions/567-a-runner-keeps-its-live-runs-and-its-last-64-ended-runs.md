@@ -66,7 +66,7 @@ The rustdoc of `crates/tod-core/src/ports/runner.rs` and `crates/tod-runner-chil
 | Where | Before | Now |
 |---|---|---|
 | `Submitted`, on one value's history and on a failed call | "The rule holds within the acceptance history of one adapter value: a second value of the same adapter starts with no accepted id, and a caller that moved to a fresh value or a fresh backend keeps the outcome unknown." and "A call that fails with `Unavailable` or `Refused` accepts nothing and changes nothing under the id: an id with no accepted work stays free, and work an earlier call accepted, or may have accepted, stays as it was." | Both sentences stay for the three ports, and two follow for the runner: "`Runner::submit` applies the repeat rule to the runs that the runner keeps; the id of a run it dropped is free. A `Runner::submit` that returns an error can have dropped an ended run." |
-| `Runner`, on an end | "An end is final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing." | The sentence keeps its words. A paragraph of the same doc bounds the accepted runs that it and its neighbors speak of: "A run counts as accepted until the runner drops it. The runner may drop an ended run once it retains `ENDED_RUNS_KEPT` runs it recorded as ended later." |
+| `Runner`, on an accepted run | No sentence | "A run counts as accepted until the runner drops it. The runner may drop an ended run once it retains `ENDED_RUNS_KEPT` runs it recorded as ended later." |
 | `Runner::submit` | "One id is one run, and the run reports its end through `poll`." | "One id is one run while the runner keeps that run, and the run reports its end through `poll`." |
 | `Runner::stop`, on later polls | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended`, whatever that `stop` call returns." | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended` while the runner keeps the run, whatever that `stop` call returns." |
 | `Runner::stop`, on an ended run | "On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." | "On an ended run that the runner keeps, `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." |
@@ -126,11 +126,38 @@ The sentences of earlier entries, each narrowed for the runner alone:
   peer". It holds for a live run and inside the window. The same catalog's "the first submit of an id answers `New`
   and every later one `Duplicate`" narrows the same way.
 
+### What a later call reads
+
+Five sentences of the rustdoc on what a call behind a run's end reads take the bound "while the runner keeps the run":
+
+| Where | Before | Now |
+|---|---|---|
+| `Runner`, on an end | "An end is final: every later poll returns its first cause, and a repeated `submit` starts nothing and restarts nothing." | "An end is final while the runner keeps the run: every later successful `poll` returns the run's first cause, and every later successful `submit` with the same `CorrelationId` returns `Submitted::Duplicate`." The doc of `Submitted` says that a call answered `Duplicate` starts nothing. |
+| `Runner::poll` | "A call that ends a process-backed run returns within one bound that the adapter states (10,000 ms for the child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter finishes the reap, and a later call reads the end." | "A call that ends a process-backed run returns within one bound that the adapter states (10,000 ms for the child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter finishes the reap, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the run." |
+| `Runner::stop`, on its `Ok` | "After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause." | "After `stop` returns `Ok`, a successful `poll` of that run returns `RunPoll::Ended` with the run's recorded end cause while the runner keeps the run." A run records one end cause, its first. |
+| `Runner::stop`, on a late reap | "For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the adapter reaps the process with no second kill, and a later call reads the end." | "For a process-backed run, `stop` returns with an end already at work and within the adapter's bound for a call that ends the run: where the killed process outlasts that bound, `stop` returns `Unavailable`, the adapter reaps the process with at most one kill across reap attempts, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the run." |
+| `ChildRunner`, on a late reap | "Where the killed child stands at the deadline, the call answers `Unavailable` and a thread of the adapter waits for the child's exit, so the child is reaped with no further port call; a later call answers `Unavailable` until that reap and reads the run's end behind it, with no new grace and no second kill." | "Where the killed child stands at the deadline, the call answers `Unavailable` and a thread of the adapter waits for the child's exit, so the child is reaped with no further port call; a later call answers `Unavailable` until that reap, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the run; only the first end attempt waits the grace, and the adapter sends at most one kill." |
+
+Beside them one sentence of `Runner::poll` changes its words and keeps its meaning: "Its errors carry the kinds
+`Unavailable` and `Refused` alone." is now "`poll` returns only `Unavailable` or `Refused` errors."
+
+These sentences of earlier decisions narrow with them. Each holds while the runner keeps the run:
+
+- Decision 2 of issue #72: "An end is final: after the peer exits, sends what the adapter cannot judge, or `stop` was
+  called, every poll returns that first cause, and a repeated `submit` starts nothing."
+- `83-the-child-process-runner-s-threads-and-its-end-sequence.md`: "End of stream between frames and a failed write end
+  the run as `Exited`, a wire fault and a reply that the adapter cannot encode or that passes the bound as `Broken`,
+  and `stop` as `Stopped`; the first cause stays."
+- The same entry: "A later `poll` or `stop` reads what that thread left: `Unavailable` before the reap and the run's end
+  behind it, with no new grace and no second kill, or the final `Unavailable` that a stop status behind the kill
+  leaves." A run without a reap keeps its entry, so its two `Unavailable` answers need no bound.
+- The two entries of ticket 184, in the sentences that the list above quotes.
+
 A further sentence of an earlier entry, or of the rustdoc of the two files, that states what a call behind a run's end
-answers is read the same way. The trait's sentence "An end is final" and the sentences on what a later call reads, in
-the docs of `Runner::poll`, `Runner::stop` and `ChildRunner`, keep their words until a later ticket on the documents
-narrows them where they stand. The first line of the child-process crate's doc, "`ChildRunner` starts one child per
-accepted correlation id.", counts an id that a later `submit` accepts anew once more.
+answers is read the same way. One such sentence of the doc of `ChildRunner` keeps its words until a later ticket on the
+documents narrows it: "The first cause stays for the poll after a later reap; a failed start and the drop end their
+children as far as the system lets them." The first line of the child-process crate's doc, "`ChildRunner` starts one
+child per accepted correlation id.", counts an id that a later `submit` accepts anew once more.
 
 ## The limits
 
