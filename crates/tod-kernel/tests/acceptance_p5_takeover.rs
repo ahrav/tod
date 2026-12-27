@@ -2945,6 +2945,80 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_refused_end_entry_whose_settle_finds_no_hold_counts_the_amount_under_an_open_wait() {
+        use tod_core::ports::record_store::Expect;
+        use tod_core::trace::TraceError;
+
+        let name =
+            "a_refused_end_entry_whose_settle_finds_no_hold_counts_the_amount_under_an_open_wait";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let budget = quote(&bodies[0]) + quote(&bodies[1]) - 1;
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+        let task = world.task("counted");
+        let mut hand = world.hand(64, None, |store| store);
+        let wait_budget = Cost::from_billionths(budget);
+        hand.worker = hand.worker.with_provider(policy.clone(), wait_budget);
+        let wait = wait_on(world.rig.correlation(), START + LONG);
+        let mut steps = vec![Step::Ask(RunRequest::RegisterWait(wait))];
+        let asks = |body: &Vec<u8>| Step::Ask(RunRequest::ProviderCall(body.clone()));
+        steps.extend(bodies.iter().map(asks));
+        hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+        hand.start();
+        assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+        assert_eq!(hand.answered(1), RunReply::Wait(WaitState::Open));
+        let mut taken = entries(&world, task, TraceLabel::Checkpoint).remove(0);
+        let output = run_entry_id(taken.run, TraceLabel::Output, 0);
+        (taken.id, taken.kind) = (output, TraceLabel::Output.kind());
+        let (peer, _, _) = world.second();
+        let (store, reader) = (world.rig.worker_store(), world.rig.worker_store());
+        let (scope, paid) = (world.rig.scope, price(&bodies[0]));
+        hand.store.before_commit(move || {
+            let put = Transaction::new().put(Record::TraceEntry(taken), Expect::Absent);
+            assert_eq!(store.commit(put), Ok(()), "the peer's entry lands");
+        });
+        before_commit_number(&hand, 3, move || {
+            let held = reader
+                .get(&Key::Spend(scope))
+                .unwrap()
+                .expect("a spend row");
+            let Record::Spend(row) = held.into_record() else {
+                unreachable!()
+            };
+            let charge = Cost::from_billionths(paid);
+            let settled = peer.settle_spend(scope, row.holds[0].correlation, charge);
+            assert_eq!(settled, Ok(()), "the peer settles the call's hold");
+        });
+        let tried = hand.store.commit_attempts().len();
+        let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+        let port = PortError::new(PortErrorKind::Refused, "");
+        assert_eq!(
+            refused,
+            Some(KernelError::Trace(TraceError::Port(port))),
+            "the entry alone meets the peer's entry at its id"
+        );
+        let met = [Key::Spend(scope), Key::TraceEntry(output)];
+        let met = met.map(|key| Err(CommitError::Conflict(key)));
+        assert_eq!(
+            hand.store.commit_attempts()[tried..],
+            [&[Ok(()), Ok(())], &met[..]].concat(),
+            "the hold, the request, the end commit's try and the entry alone, and no settle with no hold"
+        );
+        assert_eq!(spent(&world), (paid, vec![]), "the peer's settle stands");
+        turn(hand.did(), RequestKind::ProviderCall);
+        let quiet = RunReply::Refused(RunRefusal::Quiet);
+        assert_eq!(
+            hand.answered(3),
+            quiet,
+            "the first call counts its hold's amount"
+        );
+        let forwards = world.rig.ports.model_access().forwards().len();
+        assert_eq!((forwards, spent(&world)), (1, (paid, vec![])));
+    }
+
+    #[test]
     fn a_late_output_whose_end_commit_s_reply_is_lost_is_read_back() {
         use tod_core::ports::record_store::Expect;
 
