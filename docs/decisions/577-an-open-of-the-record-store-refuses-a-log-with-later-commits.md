@@ -9,8 +9,11 @@ of entry 455 and widens others of both, each quoted whole under "The landed sent
 entries stands, and no sentence of entries 482 and 493 changes: `read_pair` keeps its rules and its order. The variant
 holds no path, so entries 36 and 429 stand whole too. The spool's and the blob store's steps stay as landed.
 
-The code is `inspect` and `later_commit` of `crates/tod-store-sqlite/src/lib.rs`. `compare` calls `inspect` ahead of its
-first write of the log.
+At a count of 0 the open also refuses a log whose header lacks the engine's magic where a whole frame behind it names a
+page. That refusal is the landed one of the comparison.
+
+The code is `inspect`, `numbered` and `later_commit` of `crates/tod-store-sqlite/src/lib.rs`. `compare` calls `inspect`
+ahead of its first write of the log.
 
 ## The rule
 
@@ -54,15 +57,36 @@ pattern of marks and proves no lost commit. It promises the bytes of the log and
 recovery rebuilds the index at the connection's first read. `settle` runs no cleanup of an empty log behind this
 refusal, as behind "compare the log with the engine's index".
 
+## The header without the engine's magic
+
+By the rule of entry 455 a header of 32 zero bytes is whole, since the checksum of zeros is zero. The engine ignores a
+log whose first word is neither `0x377f0682` nor `0x377f0683`, so its index holds a count of 0, and the pass then
+truncated the log with every commit in it.
+
+At a count of 0, behind the check that the header is whole, the step reads the first word of the header. Where it is
+neither magic, the step reads the page number of each whole frame behind the header, by the frame size that the main
+file's page size gives, up to the first one above 0. Such a frame refuses the open with "compare the log with the
+engine's index", and the step has written and synced nothing. A log of zeros alone opens as before, and so does a log
+with no whole frame behind its header.
+
+No sound log holds that state: the engine writes and syncs the header ahead of the first frame's write, so a kill or a
+power cut on a device that keeps its syncs leaves no header without the magic ahead of a frame with a page number.
+
+The rule narrows the whole-header rule of `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` for the
+record store alone. The spool and the blob store keep theirs until the ticket on the log's first block.
+
+This build refuses such a log with nothing written: 42 of 42 logs, 21 with their first 32 bytes zero and 21 with their
+first 4,096. A build of the default branch at `b33dc966758e` opens it and truncates the log: 42 of 42, with no commit of
+the log kept. No stored number is raised, since the refusal reads no stored form that a deployed build writes otherwise.
+
 ## What answers as landed
 
 - a log with no failing frame behind the count;
 - a failing frame with nothing chained behind it, or with its own commit's mark alone;
 - frames under other salts behind the live end, an earlier filling among them;
 - a log header that is not whole, a cut log, and other salts in the header at a count above 0: the landed refusals,
-  each with no frame walked and nothing written. By the rule of entry 455 a header of 32 zero bytes is whole, since
-  the checksum of zeros is zero: that log opens, as "The limits" says;
-- a count of 0 beside an index under other salts.
+  each with no frame walked and nothing written;
+- a count of 0 beside an index under other salts, where the header holds the engine's magic.
 
 ## Two choices inside the rule
 
@@ -126,7 +150,6 @@ anew. The first count is of the rig of issue 577, and the second is of this buil
 | a failing frame ahead of the mark of each of the last 2 commits | opens without both | read, not laid | 9 of 9 |
 | a failing frame ahead of the mark of each of the last 3 commits | opens without all three | read, not laid | 3 of 3 |
 | a log cut at a byte | opens with each commit whole ahead of the cut | 10 of 10 | 252 of 252 |
-| the log's first 32 or 4,096 bytes zero | opens without every commit of the log, as the landed step does | not laid | 42 of 42 |
 | the log's first block lost on a log that started anew, so that the earlier filling's whole header stands, and the log cut at the live end | opens with each update of the present filling gone, as the landed step does | not laid | 8 of 8 |
 | that log with the earlier filling still behind the live end | refused, since the earlier filling's marks chain | not laid | 8 of 8 |
 
@@ -144,16 +167,14 @@ them, and 22 with 3 gone, where the block starts in the commit ahead of that fra
   stale stored sum, where the header crosses a block's edge at its byte 8 or 16. The frame fails and holds a mark. Where
   the stale frames behind it chain from its stored sum to their own mark, the open refuses. No answered commit is lost.
   Read, not laid.
-- A log whose header is all zero holds no chained frame in the two logs of that row. The engine admits nothing and its
-  index holds zero salts, which equal the header's, so the walk reads each whole frame. Each fails by its salts, or, as
-  the first frame of a log whose first 4,096 bytes are zero, by its page number of 0. So no mark chains behind a failing
-  frame. The first-use step emptied such a log ahead of this entry too. A refusal of that header is a rule of its own,
-  put to the lead with the draft.
+- A log whose only whole frame lies under the zeros names no page. With its first 4,096 bytes zero and that one frame
+  behind the header, the log opens and its commit is gone, 3 of 3.
 - An earlier filling's header is whole, and the engine takes its index's salts from it. Each frame of the present
   filling then reads as a frame under other salts, and none chains. The two rows lay it over earlier fillings of commits
   of one frame and of large notes. Where the first frame of the earlier filling still sums, the engine can admit it, and
-  the pass then copies its page into the main file: read, not laid. A rule that tells the fillings apart is a rule of
-  its own, put to the lead with round 1 of the review.
+  the pass then copies its page into the main file: read, not laid. So a whole header of an earlier filling ahead of the
+  present filling's frames still opens with the log truncated, 8 of 8 cut at the live end, and is the later ticket's on
+  the log's first block.
 - A refusal is no proof of a lost commit. Frames behind the live end that someone forged to the log's salts are
   refused. A connection that a caller opened with `psow=0` pads a commit with marked frames. Both are read, not laid.
 - A wrong read by the engine's recovery alone, the step's read right, passes: the walk finds no later commit's mark
@@ -191,6 +212,9 @@ record store alone; for the spool and the blob store each sentence stands as it 
 
 ### Entry 455, widened
 
+Where a sentence below has a whole header pass at a count of 0, that header now also holds the engine's magic, or no
+whole frame behind it names a page.
+
 - Lines 21 to 22: "At a count above 0, behind the salts' comparison and ahead of the step's first write of the log,
   the step refuses a header that is not whole." Now: `compare` refuses it ahead of the salts' comparison and of the
   walk, with the same answer.
@@ -213,6 +237,9 @@ record store alone; for the spool and the blob store each sentence stands as it 
 - Lines 87 to 88: "A first use beside a whole header, or beside a log of fewer than 32 bytes at a count of 0, answers
   as it did." Now: a first use beside a whole header is refused where the walk finds a later commit's mark behind a
   failing frame.
+- Lines 105 to 107: "The operator judges the 32 bytes by the checksum of "The rule": bytes 24 to 31 hold, as two
+  big-endian words, the engine's checksum of bytes 0 to 23 in the byte order that the low bit of byte 3 names." Now: 32
+  zero bytes pass that checksum too, so the operator also reads the magic in bytes 0 to 3.
 - Line 140: "the pages of the log beyond its header under a wrong read: the volume's own block check; no row."
   Now: the walk checks the frames behind the count by their own sums, so a wrong read that the engine's recovery and
   the step both meet is refused where a later commit's mark stands behind it. Every other wrong read stays with the

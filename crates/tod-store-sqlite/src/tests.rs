@@ -11541,11 +11541,16 @@ mod directory_sync {
 
                 #[track_caller]
                 fn refuses(&self, bytes: &[u8], what: &str) {
-                    self.lay(bytes);
                     let text = "whole commits stand in the store's log behind a frame that fails; copy the data \
                                 directory aside with the service stopped and run no word on this root";
                     let refusal = OpenError::CommitsBehindFailingFrame;
                     assert_eq!(refusal.to_string(), text, "the whole text");
+                    self.answers(refusal, bytes, what);
+                }
+
+                #[track_caller]
+                fn answers(&self, refusal: OpenError, bytes: &[u8], what: &str) {
+                    self.lay(bytes);
                     let refusal = Err(refusal);
                     let call = stopped(&self.dir, || {});
                     assert_eq!(call.answer.map(drop), refusal, "from_connection: {what}");
@@ -11793,6 +11798,21 @@ mod directory_sync {
             }
 
             #[test]
+            fn a_header_of_zeros_ahead_of_whole_commits_is_refused_by_the_comparison() {
+                for anew in [false, true] {
+                    let kill = Kill::of(anew, &[0, 0, 0]);
+                    for lost in [32, 4_096] {
+                        let mut log = kill.log.clone();
+                        log[..lost].fill(0);
+                        let what = format!("{lost} zero bytes; anew: {anew}");
+                        kill.answers(OpenError::setting(COMPARE), &log, &what);
+                    }
+                    kill.opens(&kill.log, 3, "the log as the kill left it");
+                    remove(&kill.dir);
+                }
+            }
+
+            #[test]
             fn a_failing_frame_refuses_the_raise_from_levels_2_and_1() {
                 for level in [2, 1] {
                     let dir = logged_at(level);
@@ -12018,6 +12038,30 @@ mod directory_sync {
                             assert_eq!(answer, (unlike.clone(), 0), "a copied count above; {what}");
                         }
                     }
+                }
+                let (commits, _) = made(false, 536, "fFfFfFfFFF");
+                let zeroed = |bytes: usize| [vec![0; bytes], commits[bytes..].to_vec()].concat();
+                let mut other = commits.clone();
+                other[0] ^= 1;
+                let sum = crate::checksum([0, 0], &other[..24], false);
+                other[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                let one = 32 + 536;
+                let headers = [
+                    ("32 zero bytes ahead of whole commits", zeroed(32), true),
+                    (
+                        "4,096 zero bytes ahead of whole commits",
+                        zeroed(4_096),
+                        true,
+                    ),
+                    ("zeros alone", zeroed(commits.len()), false),
+                    ("no whole frame", zeroed(32)[..one - 1].to_vec(), false),
+                    ("one whole frame", zeroed(32)[..one].to_vec(), true),
+                    ("another first word ahead of whole commits", other, true),
+                ];
+                for (what, log, stands) in headers {
+                    let answer = judge(&log, admitting(0, [0; 8], [0, 0]));
+                    let expected = if stands { unlike.clone() } else { Ok(()) };
+                    assert_eq!(answer, (expected, 0), "a header without the magic: {what}");
                 }
                 drop(share);
                 remove(&dir);

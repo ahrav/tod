@@ -1359,6 +1359,10 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     if !whole_header(&head) {
         return Err(REFUSED);
     }
+    let magic = u32::from_be_bytes(head.as_chunks::<4>().0[0]) & !1;
+    if frames == 0 && magic != 0x377f_0682 && numbered(log, length, frame)? {
+        return Err(REFUSED);
+    }
     let salts = header.as_chunks::<8>().0[4];
     let sum = match frames {
         0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
@@ -1368,6 +1372,20 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     Ok((frames > 0).then_some((end, salts, sum)))
+}
+
+/// `numbered` returns `Ok(true)` where bytes 0 to 3 of a whole frame, its page number, hold a value above 0.
+fn numbered(log: &File, length: u64, frame: u64) -> Result<bool, OpenError> {
+    let step = usize::try_from(frame).unwrap_or(PIECE);
+    let mut page = [0; 4];
+    for at in (32..=length.saturating_sub(frame)).step_by(step) {
+        log.read_exact_at(&mut page, at)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        if page != [0; 4] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 enum OnMark {
