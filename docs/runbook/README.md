@@ -7,6 +7,9 @@ one procedure:
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
+- `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
+  prints `form_level=2` to one that prints `form_level=3`.
+- `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

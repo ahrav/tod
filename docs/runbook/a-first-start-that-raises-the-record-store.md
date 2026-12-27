@@ -1,0 +1,130 @@
+# A first start that raises the record store
+
+## The state
+
+The unit's program is to change from a build whose `tod version` prints `form_level=2`, *the earlier build*, to one that
+prints `form_level=3`, *the new build* (`main`, `crates/tod/src/main.rs`; played). The first start of the new build
+raises a standing record store from level 2 to 3. A word leaves it at 2, and no binary lowers a level.
+
+*The entry* is `docs/decisions/528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`, which holds these
+rules. *The first procedure* is `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. `README.md` says how
+to read `<root>`, `<data>`, `<unit>`, *status*, *the read of the holders* and *stop*.
+
+## Set the names
+
+    data=$(realpath -e "<root>/var/tod/data") && at=$(date -u +%Y%m%dT%H%M%SZ) && test -d "$data/records" && echo "$data $at"
+
+Good end: status 0 with one line, the path and the time. Write both down. "Set the names" of the first procedure says
+what to do at any other end, in a new shell and where the host restarted.
+
+## 1. The drain
+
+The entry says:
+
+> An operator drains the scope's holds on the earlier binary, ahead of the first start that raises the store, until each
+> spend row's level 1 length plus one byte for each hold left is at most `MAX_BODY_LEN`. There a settle writes level 1.
+> A dead run's hold needs a call of `Kernel::settle_spend` there, and no command of `tod` makes one. A start raises the
+> store whatever the length of its rows. A store with no provider wired holds no hold: the peer that `tod serve` wires
+> asks for no model call and no provider call, and `reserve_spend` has no caller outside the tests.
+
+No command of `tod` makes that call or reads a row's holds (`Line`, `crates/tod/src/cli.rs`), so these lines give none.
+
+- **A store that only the service of `tod serve` wrote** holds no hold, by the last sentence, which holds at both builds
+  (`FixedPeer`, `crates/tod/src/serve/peer.rs`). Go on with point 2.
+- **Any other store:** no landed line gives a command. Read the deployment's record of what wrote the store. Stop where
+  a provider was wired, or where the record does not say.
+
+## 2. The stop
+
+Take step 1 as it stands, to its good end.
+
+## 3. The copy
+
+Take points 1 to 3 of `a-copy-of-the-data-directory.md`, with the names set above. The entry asks for a copy of the
+whole data directory, "taken with the service stopped and every connection to the store closed". Take it ahead of the
+first start attempt and ahead of every word, on the two grounds of point 1 there. Its record ends with the end of
+point 4 here, and its path is the way back of point 7.
+
+## 4. The new build's status word
+
+    env -u TOD_FRONT_FOR <the new build's tod> status "$data"
+
+No landed line says where a deployment keeps that binary: read that its `version` prints `form_level=3`.
+
+- **Good end:** status 0 with the line `store form_level=2 layout=4` (`store`, `crates/tod/src/render.rs`). The word
+  leaves the level (played).
+- **Status 0 with `form_level=3`:** the store was raised ahead of this start, so the copy of point 3 is of a raised root
+  and takes no earlier build back. Stop, as at any other level.
+- **Status 1 or 3:** read the line by "The line of a refusal" of step 5. One that holds `are not of one life` takes the
+  first procedure from its start. Each row bars the start of point 5 until its act is done, but for the row of the
+  pending layout steps, whose act is the start. None is pending on a store of the earlier build, since both builds print
+  `records_layout=4` (played).
+- **Any other end:** stop.
+
+## 5. The first start
+
+Change the unit's program to the new build. No landed line gives that command: read that the `version` of the `tod` that
+the unit starts prints `form_level=3`. Then start the unit by the commands of step 7, and read it as started healthy
+there. These lines write no start by hand.
+
+A start that reads healthy has raised the store (`open`, `crates/tod/src/serve/setup.rs`). So can a refused one, by the
+entry:
+
+> A start that is refused behind the record store's open, at the spool, the blob root or the listener, or that is killed
+> behind the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start
+> attempt.
+
+In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
+treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
+status word tells it, by `form_level`, only at status 0. Read a refused start's line as point 4 reads the word's.
+
+## 6. The earlier build on a raised, stopped root
+
+A start ends at status 1 with the first line. `tod status` and `tod replace-spool` end at status 1 with the second, and
+`tod pause`, `tod resume` and `tod cancel` with the third, each with its own word for `<word>` (the `Display` of
+`stores::Error`, `crates/tod/src/stores.rs`, read at `42252c27a131`):
+
+    tod serve: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
+    tod <word>: the stores did not open: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
+    tod <word>: the stores did not open: the record store's form level 3 is newer than this binary's form level 2
+
+In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. Behind any of these
+lines stop the unit by step 1. Then take point 5 again, or point 7.
+
+## 7. The way back, by the copy alone
+
+The entry says: "Everything committed behind the copy is lost with the rollback. A copy of the record store alone is not
+enough, since a start compares the stored cursor with the spool." These lines give no other way back.
+
+1. Stop the unit by step 1.
+2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
+   and a start of the new build raises the laid copy. No landed line gives that command: read that the `version` of the
+   `tod` that the unit starts prints `form_level=2`.
+3. Take step 6 as it stands, with the copy of point 3. Its status word, by the earlier build, then prints
+   `store form_level=2` (played).
+4. Start the unit by step 7.
+
+## Cleanup
+
+"Cleanup after recovery" of the first procedure keeps the copy of point 3 until the recorded word of whoever owns the
+deployment. The directory that step 6 moved is the raised root, and it is kept, since a start ran on it.
+
+## What was measured
+
+*Played:* a play of 27 December 2026 by release builds of `42252c27a131` (the earlier build) and `65c0137e8a28` (the new
+build) on scratch roots of one host (aarch64, XFS, `cp` 8.32, `diff` 3.8), with no unit and no feed. No start had a key
+named, so one that nothing earlier refused ended at status 1 with `tod serve: listener: the key reference: absent`,
+behind its open of the stores. `crates/tod/src` is equal at both commits.
+
+- **The builds (the state, point 4).** The `version` of each printed its level, and both printed `records_layout=4`.
+- **The new build (points 4 and 5).** Its status word ended at status 0 with `store form_level=2 layout=4` and left the
+  level. A start refused at the listener left `store form_level=3`.
+- **The earlier build on the raised root (point 6).** The start and the five words ended with the lines of point 6.
+  Measured on 27 December 2026 on one host and XFS, two runs, with starts that ran the service's library entry by a test
+  program of their own: builds of `7ca134c7b9d6` and `7ff3483cc338` ended 48 words and 8 starts a run on raised roots
+  with that text.
+- **The way back (point 7).** Behind step 6 the status word of the earlier build printed `store form_level=2`.
+
+**Not played:** this page under a unit; a fed root; a start that served; the flush session; the room check; a removal;
+step 6's two `sqlite3` reads, its pause, resume and cancels; the way back with the keys counted; the drain; a kill
+behind the raise's commit; a refusal at point 4; a read of the holders with root's rights.
