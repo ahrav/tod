@@ -897,12 +897,17 @@ mod measure {
 }
 
 mod versioned {
-    use tod_core::records::WaitState;
-    use tod_sim::eval::case::{Label, Pin, Verdict, pin};
+    use serde_json::{Value, from_slice, json};
+    use tod::triage::inputs::ENVELOPE_MAX;
+    use tod::triage::route::sort;
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Budget, Cost, Key, WaitState};
+    use tod_sim::eval::case::{Label, Pin, Verdict, pin, render};
+    use tod_sim::eval::replay::{Memory, Replayed, directory};
     use tod_sim::eval::version::{Condition, Version};
 
     use crate::pairs::{B, N, case};
-    use crate::version::{Agent, BODY};
+    use crate::version::{Agent, BODY, play_input};
     use crate::world::World;
 
     #[track_caller]
@@ -929,11 +934,29 @@ mod versioned {
         world
     }
 
+    fn exits(world: &World) -> Vec<Value> {
+        let payloads = world.writes().into_iter();
+        let payloads = payloads.map(|write| from_slice(write.payload()).expect("a JSON payload"));
+        let reports = payloads.filter(|payload: &Value| payload["verdict"] == "new");
+        reports
+            .map(|report| report["reproduction"]["exit"].clone())
+            .collect()
+    }
+
+    fn sized(envelope: &str, length: u64) -> String {
+        let bare = envelope.replacen('{', r#"{"pad":"","#, 1);
+        let pad = usize::try_from(length).expect("a length") - bare.len();
+        let sized = bare.replacen(r#""""#, &format!(r#""{}""#, "x".repeat(pad)), 1);
+        assert_eq!(sort(sized.as_bytes()), sort(envelope.as_bytes()));
+        sized
+    }
+
     #[test]
     fn the_word_is_the_first_inputs_behind_every_later_input() {
         let replayed = [WaitState::Completed];
         states(&[N, B], Some(Verdict::Quiet), &replayed);
-        states(&[B, N], Some(Verdict::New), &replayed);
+        let world = states(&[B, N], Some(Verdict::New), &replayed);
+        assert_eq!(exits(&world), [json!(1)]);
         states(&["build 41 of atlas failed", B], None, &replayed);
         states(&[B, N, B], Some(Verdict::Repeat), &replayed);
         states(&[B, B, N], Some(Verdict::Repeat), &replayed);
@@ -948,6 +971,68 @@ mod versioned {
             [BODY; 2],
             "a refused session and a second one"
         );
+        assert_eq!(exits(&world), [Value::Null]);
+    }
+
+    #[test]
+    #[should_panic(expected = "input 0: a run ended with no step and no wait")]
+    fn an_admitted_build_whose_run_leaves_no_wait_stops_the_version() {
+        let mut world = World::new(0);
+        let store = world.ports().record_store;
+        let key = Key::Scope(world.triage.compartment.scope());
+        let stored = store.get(&key).expect("a store that answers");
+        let stored = stored.expect("the triage scope");
+        let expect = Expect::Version(stored.version());
+        let Record::Scope(mut scope) = stored.into_record() else {
+            panic!("a scope under a scope key")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(0));
+        let put = Transaction::new().put(Record::Scope(scope), expect);
+        store.commit(put).expect("the row is put");
+        play_input(&mut world, 0, B.as_bytes());
+    }
+
+    #[test]
+    fn an_input_above_the_envelopes_bound_is_held() {
+        let [most, over] = [ENVELOPE_MAX, ENVELOPE_MAX + 1].map(|length| sized(B, length));
+        let [empty, over_empty] = [ENVELOPE_MAX, ENVELOPE_MAX + 1].map(|length| sized(N, length));
+        let replayed = [WaitState::Completed];
+        states(&[&most], Some(Verdict::New), &replayed);
+        states(&[&empty], Some(Verdict::Quiet), &[]);
+        states(&[&over, B], None, &replayed);
+        states(&[&over_empty, B], None, &replayed);
+        let world = states(&[B, &over, &over_empty], Some(Verdict::New), &replayed);
+        assert_eq!(world.operations().len(), 1);
+    }
+
+    #[test]
+    fn a_case_above_the_envelopes_bound_leaves_the_other_lines() {
+        let over = sized(B, ENVELOPE_MAX + 1);
+        let cases = [("a-over", &*over), ("b-new", B), ("c-quiet", N)];
+        let files = cases.map(|(id, input)| {
+            let case = case(id, Label::Distinct, &[input]);
+            (format!("{id}.json"), render(&case))
+        });
+        let files = files.each_ref().map(|(name, text)| (&**name, &**text));
+        let replayed = directory(&files, None, Memory::Reset, &Agent { world: 0 });
+        let lines = [
+            r#"tod-verdict {"case": "b-new", "verdict": "new"}"#,
+            r#"tod-verdict {"case": "c-quiet", "verdict": "quiet"}"#,
+        ];
+        let expected = Replayed {
+            lines: lines.map(str::to_owned).into(),
+            cases: 3,
+            judged: 2,
+            unreplayable: 0,
+        };
+        assert_eq!(replayed, Ok(expected));
+    }
+
+    #[test]
+    fn the_design_states_its_rule_with_no_prompt_and_no_model() {
+        let design = Agent { world: 0 }.design();
+        assert_eq!(design.rule.as_deref(), Some("triage-scripted"));
+        assert_eq!((design.prompt, design.model), (None, None));
     }
 }
 

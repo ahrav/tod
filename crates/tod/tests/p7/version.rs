@@ -1,5 +1,6 @@
 use serde_json::Value;
 use tod::triage::envelope::{Typed, decode};
+use tod::triage::inputs::ENVELOPE_MAX;
 use tod::triage::route::{Routed, Sorted, Source, sort};
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{DeliveryKey, EventKind, OperationState, TaskId, TaskState, WaitState};
@@ -31,8 +32,15 @@ impl Agent {
     }
 }
 
-fn play_input(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
-    let (source, subjects) = match sort(input) {
+fn admits_a_replay(build: &str) -> bool {
+    let named = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+    build.starts_with(|first: char| first.is_ascii_alphanumeric()) && build.bytes().all(named)
+}
+
+pub fn play_input(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
+    let within = u64::try_from(input.len()).is_ok_and(|length| length <= ENVELOPE_MAX);
+    let sorted = if within { sort(input) } else { Sorted::Held };
+    let (source, subjects) = match sorted {
         Sorted::Bundle(finding) => (Source::Triage, vec![finding]),
         Sorted::Empty => (Source::Triage, Vec::new()),
         Sorted::Held => (Source::Held, Vec::new()),
@@ -60,6 +68,9 @@ fn play_input(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
     if let Some(wait) = waits.find(|wait| wait.state == WaitState::Open) {
         world.finish(wait.correlation_id, "exited 1");
     } else if world.task(task).map(|row| row.state) != Some(TaskState::Done) {
+        let refused =
+            matches!(decode(input), Typed::Bundle { build, .. } if !admits_a_replay(&build));
+        assert!(refused, "input {at}: a run ended with no step and no wait");
         let leased = world.past_the_lease(task);
         assert!(leased, "a run whose replay was refused leaves its lease");
         world.host(Some(script));

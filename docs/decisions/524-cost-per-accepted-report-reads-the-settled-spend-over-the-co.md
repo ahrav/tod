@@ -28,10 +28,15 @@ reading on a deployment, in a provider's prices, will stand far above it, and th
 4. the count of sessions a report: two where the bundle names an artifact, since the first asks a replay, and else one. A
    repeat and an empty delivery run no session.
 
-This entry states no figure of the measure. A run of the bench prints it.
+**This entry states no figure of the measure.** By a ruling of 27 December 2026 the plan keeps its cost figures outside the
+repository. So neither the budget before nor the reading after stands here, and the first row of
+`tests::a_cost_line_rounds_up_to_a_whole_billionth_and_refuses_a_zero` uses a spend of its own. A run of the bench prints the
+reading.
 
 **`cost_line`** takes a `Cost`, whole billionths of a dollar, and a count. It divides in integers, rounds up to a whole
-billionth and prints the shortest decimal form. It gives no line for a spend of 0 or a count of 0.
+billionth and prints the shortest decimal form, by the helper that also prints `bytes_per_event`. It gives no line for a
+spend of 0 or a count of 0. A count of 0 has no quotient. A spend of 0 has the quotient 0, which would read as a report that
+costs nothing, so a run that settled no spend gives no reading.
 
 **The reading function is test support.** Under `crates/tod/src` it would put a scripted session into the shipped library
 and add a second call site of the worker's pass, which a source check of the service forbids. The bench file mounts it by
@@ -106,11 +111,19 @@ for this target:
 - `348-a-handle-s-first-use-compares-the-log-with-the-engine-s-inde.md`: "`cost_per_accepted_report` prints a budget and runs no
   store." It runs the in-memory stores. That entry's conclusion on the readings stands.
 
-Four more landed entries hold a phrase that this change leaves behind, and their conclusions stand:
+Six more landed entries hold a phrase that this change leaves behind, and their conclusions stand:
 `366-the-burst-driver-and-the-recovery-driver-mint-their-ids-from.md` (the place of `BUDGETS`),
 `40-the-package-tod-wires-the-two-stores-behind-two-features.md` ("the budget table", and a bench that removes its scratch
-directory with no recursive removal), `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md` (the three
-measures that run no guard read or count bytes) and
+directory with no recursive removal, a rule that `40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md` now
+holds for the storage benches: this bench removes its tree with `fs::remove_dir_all` when a world drops, and a killed run
+leaves it), `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md` (the three
+measures that run no guard read or count bytes),
+`489-the-pending-scan-lists-its-pages-with-no-body-and-reads-on-p.md` ("The bench measures build no worker, so none of them
+reads a line of this form.": this bench builds a worker for each case),
+`513-a-session-is-launched-by-its-task-into-two-directories-made.md` ("Only a case calls `launch` today." and "A case calls
+`launch` ahead of the pass that submits the run.": this bench calls it at each submit of a run, over sessions that start no
+program and leave the working place empty; no command of the binary calls it, and the ticket that wires the launch into the
+service still owes the bound on the removal) and
 `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` ("its own callers are cases": this bench reaches the
 triage launch through `crates/tod/tests/p7/peer.rs`).
 

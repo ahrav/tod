@@ -42,22 +42,26 @@ const COST_MEASURE: &str = "cost_per_accepted_report";
 /// `burst::MEASURES` lists burst measures.
 pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
+fn decimal(value: u64, places: usize) -> String {
+    let digits = format!("{value:0width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    format!("{whole}{point}{fraction}")
+}
+
 /// Returns `tod-measure {"measure": "cost_per_accepted_report", "value": <value>}`, where the value is `settled`
 /// over `reports` in dollars, rounded up to a whole billionth. `cost_line` returns `None` when `settled` or
 /// `reports` is 0.
 #[must_use]
 pub fn cost_line(settled: Cost, reports: u64) -> Option<String> {
-    const DOLLAR: u64 = 1_000_000_000;
     let settled = settled.billionths();
     if settled == 0 || reports == 0 {
         return None;
     }
-    let quotient = settled.div_ceil(reports);
-    let (dollars, part) = (quotient / DOLLAR, quotient % DOLLAR);
-    let fraction = format!(".{part:09}");
-    let fraction = fraction.trim_end_matches('0').trim_end_matches('.');
+    let value = decimal(settled.div_ceil(reports), 9);
     Some(format!(
-        r#"tod-measure {{"measure": "{COST_MEASURE}", "value": {dollars}{fraction}}}"#
+        r#"tod-measure {{"measure": "{COST_MEASURE}", "value": {value}}}"#
     ))
 }
 
@@ -84,14 +88,7 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
         && footprint.bytes >= footprint.distinct_bytes;
     let value = match measure {
         "hot_bytes" => footprint.bytes.to_string(),
-        "bytes_per_event" => {
-            let (units, part) = (footprint.bytes / mix::EVENTS, footprint.bytes % mix::EVENTS);
-            let fraction = format!(".{part:05}");
-            format!(
-                "{units}{}",
-                fraction.trim_end_matches('0').trim_end_matches('.')
-            )
-        }
+        "bytes_per_event" => decimal(footprint.bytes, 5),
         _ => return None,
     };
     whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
@@ -176,6 +173,7 @@ mod tests {
             (1, 3, "0.000000001"),
             (1_500_000_000, 1, "1.5"),
             (2_000_000_000, 1, "2"),
+            (10_000_000_000, 1, "10"),
         ] {
             let line = cost_line(Cost::from_billionths(settled), reports);
             let expected = format!(
