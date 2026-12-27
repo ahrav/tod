@@ -401,11 +401,10 @@ impl Core {
         let phase = self.phase_index();
         let claims = self.passed_claims[phase].entry(task).or_insert(0);
         *claims = claims.saturating_add(1);
-        let count = *claims;
-        if count == 1 && !claiming_pass {
+        if *claims == 1 && !claiming_pass {
             self.late_first[phase].insert(task);
         }
-        let admitted = count <= self.most_admitted(phase, task);
+        let admitted = *claims <= self.most_admitted(phase, task);
         if !admitted {
             self.guarded[phase].get_or_insert(task);
             self.count(witness::GUARD_OVER);
@@ -816,29 +815,24 @@ impl Run {
         } else {
             return false;
         };
-        let guarded = [0, 1].map(|phase| {
-            let task = guarded[phase]?;
-            Some((task, core.most_admitted(phase, task)))
-        });
-        drop(core);
-        let stops = clipped.into_iter().zip(guarded);
-        for (phase, (clipped, guarded)) in ["fault", "liveness"].into_iter().zip(stops) {
-            if clipped {
+        for (at, phase) in ["fault", "liveness"].into_iter().enumerate() {
+            if clipped[at] {
                 detail += &format!(
                     "; the pass credit of the {phase} phase stopped at its ceiling of {PASS_CREDIT} port calls"
                 );
             }
-            if let Some((task, admitted)) = guarded {
+            if let Some(task) = guarded[at] {
                 let most = most_claims();
-                let claim = admitted + 1;
+                let claim = core.most_admitted(at, task) + 1;
                 detail += &format!(
                     "; the credit outside the ceiling of the {phase} phase stopped at claim {claim} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest"
                 );
-                if admitted > most {
-                    detail += " and the guard admits one more behind a first claim counted at its run's start or end";
+                if claim > most + 1 {
+                    detail += " and the guard admits one more where the task's first counted claim of the phase was counted behind its claiming pass";
                 }
             }
         }
+        drop(core);
         crate::liveness::conclude_bound(self, detail);
         true
     }
