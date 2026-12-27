@@ -11012,8 +11012,16 @@ mod the_status_judges_a_root_as_a_start_does {
         let mut changed = sound.clone();
         changed[32 + frames / 2 * FRAME + 124] ^= 1;
         fs::write(&log, &changed).expect("the changed log");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&log);
+        let set = opened.and_then(|file| file.set_modified(time));
+        set.expect("set the log's time");
         let laid = [&main, &log].map(|file| fs::read(file).expect("a laid file"));
-        let kept = || [&main, &log].map(|file| fs::read(file).expect("a file")) == laid;
+        let kept = || {
+            let found = fs::metadata(&log).and_then(|found| found.modified());
+            found.expect("the log's time") == time
+                && [&main, &log].map(|file| fs::read(file).expect("a file")) == laid
+        };
         let clause = format!(
             "the record store's adapter refused the store: {}: whole commits stand in this log behind a frame \
              that fails; copy the data directory aside with the service stopped and run no word on this root",
@@ -11042,6 +11050,45 @@ mod the_status_judges_a_root_as_a_start_does {
         let mut stored = support::rows(&records, RecordKind::Subject);
         stored.retain(|row| subjects.contains(row));
         assert_eq!(stored.len(), subjects.len(), "each commit of the sound log");
+        case.finish();
+    }
+
+    #[test]
+    fn s10_a_start_refuses_commits_behind_a_failing_frame_and_leaves_the_store_at_level_2() {
+        use rusqlite::config::DbConfig;
+
+        let case = Case::new("status-judged-two-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        let writer = records_file(&data);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the close checkpoint");
+        for _ in 0..2 {
+            let marked = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
+            assert_eq!(marked, Ok(1), "a commit in the log");
+        }
+        drop(writer);
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let log = log_of(&main);
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
+        let [_, mut changed] = files();
+        assert_eq!(changed.len(), 32 + 2 * 4_120, "two frames");
+        assert_ne!(changed[36..40], [0; 4], "the first commit's mark");
+        changed[32 + 124] ^= 1;
+        fs::write(&log, &changed).expect("the changed page byte");
+        let before = files();
+        let line = format!(
+            "stores: {}: the record store's adapter refused the store: {}: whole commits stand in this log \
+             behind a frame that fails; copy the data directory aside with the service stopped and run no word \
+             on this root",
+            data.display(),
+            log.display()
+        );
+        assert_eq!(refused(&case, "stores"), line);
+        assert!(files() == before, "the store file and the log");
+        assert_eq!(level(&data), 2, "behind the word and two starts");
         case.finish();
     }
 

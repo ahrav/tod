@@ -629,6 +629,7 @@ impl SqliteStore {
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
+    /// With `psow=0`, SQLite can repeat a synced commit's final frame to pad the log to a sector boundary. Several commit marks can therefore belong to one transaction, and `open` can return `OpenError::CommitsBehindFailingFrame` for a log where they follow a failing frame.
     /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
     /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
@@ -749,6 +750,7 @@ impl SqliteStore {
                 if full
                     && !keep
                     && error != OpenError::setting(COMPARE)
+                    && !matches!(error, OpenError::CommitsBehindFailingFrame { .. })
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -910,11 +912,16 @@ fn validate(
             if let Some(budget) = early {
                 budget?;
                 empty_log(connection, main, sync, wait)?;
-            } else if filled && meta.level < layout::FORM_LEVEL {
+            } else if filled {
                 // `migrate` refuses a layout 1 store that contains a record.
                 let wal = sidecar(main, "-wal");
-                let (log, _) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
-                rewrite(connection, main, &log, sync)?;
+                let raises = meta.level < layout::FORM_LEVEL;
+                let (log, _) = first_byte(&wal, raises).map_err(OpenError::io(SYNC_LOG))?;
+                if raises {
+                    rewrite(connection, main, &log, sync)?;
+                } else {
+                    locked(connection, |frame| inspect(main, &log, frame).map(drop))?;
+                }
             }
             (meta, schema) = migrate(connection, steps, main)?;
         }
@@ -1279,6 +1286,13 @@ fn rewrite(
     log: &File,
     sync: SyncDir<'_>,
 ) -> Result<(), OpenError> {
+    locked(connection, |frame| compare(main, log, frame, sync))
+}
+
+fn locked(
+    connection: &Connection,
+    step: impl FnOnce(u64) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
     const HELD: OpenError = OpenError::Failed {
         step: EMPTY_LOG,
         class: ErrorClass::Busy,
@@ -1294,7 +1308,7 @@ fn rewrite(
     };
     let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
     let locked = begun.and(require(state == Ok(TransactionState::Write)));
-    let written = locked.and_then(|()| compare(main, log, frame, sync));
+    let written = locked.and_then(|()| step(frame));
     let roll = || match connection.is_autocommit() {
         true => Ok(()),
         false => connection.execute_batch("ROLLBACK"),
@@ -1309,6 +1323,19 @@ fn rewrite(
 /// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
 /// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    let Some((end, salts, sum)) = inspect(main, log, frame)? else {
+        return Ok(());
+    };
+    let written = rewrite_prefix(log, end, frame, &salts).map_err(OpenError::io(SYNC_LOG))?;
+    if written != Some(sum) {
+        return Err(OpenError::setting(COMPARE));
+    }
+    sync(log).map_err(OpenError::io(SYNC_LOG))
+}
+
+type Prefix = (u64, [u8; 8], [u32; 2]);
+
+fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
     let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
@@ -1324,7 +1351,7 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
         return Err(REFUSED);
     }
     if frames == 0 && length < 32 {
-        return Ok(());
+        return Ok(None);
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0)
@@ -1332,25 +1359,26 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     if !whole_header(&head) {
         return Err(REFUSED);
     }
-    let salts = &header[32..40];
+    let salts = header.as_chunks::<8>().0[4];
     let sum = match frames {
         0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
         _ => [word(24), word(28)],
     };
-    if head[16..24] == *salts && later_commit(log, end..length, frame, &head, sum)? {
+    if head[16..24] == salts && later_commit(log, end..length, frame, &head, sum)? {
         let log = sidecar(main, "-wal");
         return Err(OpenError::CommitsBehindFailingFrame { log });
     }
-    if frames == 0 {
-        return Ok(());
-    }
-    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
-    if written != Some(sum) {
-        return Err(REFUSED);
-    }
-    sync(log).map_err(OpenError::io(SYNC_LOG))
+    Ok((frames > 0).then_some((end, salts, sum)))
 }
 
+enum OnMark {
+    Ignore,
+    OwnCommit,
+    LaterCommit,
+}
+
+/// `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md` defines a failing frame and specifies which subsequent chained marks cause the store to refuse the open.
+/// A failing frame leaves `stored_sum` and `computed_sum` as candidate starting checksums. If the next frame passes, its stored checksum becomes the common starting checksum for the following frame.
 /// The most recent failing frame determines how many subsequent passing frames with `mark` set trigger `Ok(true)`: one
 /// if the failing frame has `mark` set, two otherwise.
 /// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
@@ -1366,27 +1394,30 @@ fn later_commit(
     let frame = usize::try_from(frame).unwrap_or(PIECE);
     let span = (PIECE / frame).max(1) * frame;
     let mut piece = vec![0; span];
-    let mut sums = [sum; 2];
-    let mut own_mark_ahead: Option<bool> = None;
+    let (mut stored_sum, mut computed_sum) = (sum, sum);
+    let mut on_mark = OnMark::Ignore;
     for at in (behind.start..end).step_by(span) {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)
             .map_err(OpenError::io(SYNC_LOG))?;
         for each in piece.chunks_exact(frame) {
-            let chain = |sum| checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            let chain = |sum| frame_sum(sum, each, big);
             let words = each.as_chunks::<4>().0;
             let (numbered, mark) = (words[0] != [0; 4], words[1] != [0; 4]);
             let stored = [words[4], words[5]].map(u32::from_be_bytes);
-            let (salted, next) = (each[8..16] == header[16..24], chain(sums[0]));
-            if !(numbered && salted && (next == stored || chain(sums[1]) == stored)) {
-                sums = [stored, next];
-                own_mark_ahead = Some(!mark);
+            let (salted, next) = (each[8..16] == header[16..24], chain(stored_sum));
+            if !(numbered && salted && (next == stored || chain(computed_sum) == stored)) {
+                (stored_sum, computed_sum) = (stored, next);
+                on_mark = match mark {
+                    true => OnMark::LaterCommit,
+                    false => OnMark::OwnCommit,
+                };
                 continue;
             }
-            sums = [stored; 2];
-            match own_mark_ahead {
-                Some(true) if mark => own_mark_ahead = Some(false),
-                Some(false) if mark => return Ok(true),
+            (stored_sum, computed_sum) = (stored, stored);
+            match on_mark {
+                OnMark::OwnCommit if mark => on_mark = OnMark::LaterCommit,
+                OnMark::LaterCommit if mark => return Ok(true),
                 _ => {}
             }
         }
@@ -1440,11 +1471,15 @@ fn rewrite_prefix(
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)?;
         for each in piece.chunks_exact(frame) {
-            sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            sum = frame_sum(sum, each, big);
         }
         log.write_all_at(&piece, at)?;
     }
     Ok(Some(sum))
+}
+
+fn frame_sum(sum: [u32; 2], each: &[u8], big: bool) -> [u32; 2] {
+    checksum(checksum(sum, &each[..8], big), &each[24..], big)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
