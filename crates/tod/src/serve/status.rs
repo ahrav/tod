@@ -10,6 +10,9 @@ pub const LOW: u64 = POSITIONS / 2;
 
 /// `left`, `last`, and `acked` can reflect different spool states. Each read error yields `None` for the
 /// corresponding field.
+///
+/// `read` sets `form_level` to this binary's `FORM_LEVEL`. A caller whose record store stands at another level
+/// sets the field from `SqliteStore::form_level`.
 #[must_use]
 pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u64>) -> Spooled {
     let source = source();

@@ -97,8 +97,10 @@ link's output descriptor, which the link makes just ahead of that start.
 - In `tod::link`, the front, `TurnEnd` and the frame functions compile under no feature. `http` and `run` compile where
   `intake-spool`, `host-os`, `destination-file` and `listener-https` are all on.
 
-**The sentences this decision narrows.** Two stand in `381-a-command-on-a-held-root-goes-through-the-named-front.md` and
-one in `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`. Both files keep their bytes.
+**The sentences this decision narrows.** Two stand in `381-a-command-on-a-held-root-goes-through-the-named-front.md`,
+one in `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md` and three in
+`427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`. The three files keep their bytes. The sentences
+of 381 and 491 come first:
 
 - "`main` reads four names, `TMPDIR` for the load and the drill, and `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`
   for a command on a held root alone." Narrowed: `main` also reads the name `TOD_SESSION_TEST_NO_UNIT`, for the words of
@@ -110,6 +112,23 @@ one in `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`. Bo
   four of them modules of the host adapter. `crates/tod-host-os/src/sigchld.rs` holds one block, the call of
   `libc::signal`, under its own `#[allow(unsafe_code)]` and a `SAFETY` comment. No manifest changes for it, and the
   source of the crate `tod` still holds no unsafe code.
+
+A second `unsafe` block enters `tod-host-os` beside that one: the call of `libc::poll` in `wait_writable` of
+`crates/tod-host-os/src/nowait.rs`, under the module's own `#[allow(unsafe_code)]` and a `SAFETY` comment. The link
+waits there, with no bound, until the peer's pipe takes a byte, so that F writes the last byte of the end frame under
+the handle's lock with no wait there. The call is sound for the reason its `SAFETY` comment gives: "`event` is one
+writable pollfd and `fd` keeps its descriptor open throughout the call." Ahead of this decision the crate's sources
+held six `unsafe` blocks: four in `cache.rs`, one in `exchange.rs` and one in `nowait.rs`. They now hold eight: four in
+`cache.rs`, one in `exchange.rs`, two in `nowait.rs` and one in `sigchld.rs`. No manifest changes for the second block
+either. It narrows these three sentences of `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`:
+
+- "`crates/tod-host-os/src/nowait.rs` holds two public functions." Narrowed: three, `send`, `open_flag` and
+  `wait_writable`. The third stands on every Unix system and on no other.
+- "The module `nowait` stands beside `cache`, each under its own `#[allow(unsafe_code)]`, and holds one unsafe block,
+  the call of `libc::send`, under a `SAFETY` comment." Narrowed: two blocks, the call of `libc::send` and the call of
+  `libc::poll`, each under a `SAFETY` comment.
+- "`crates/tod-host-os/src/nowait.rs` holds `unsafe` too, one block, the third library file of the workspace that does."
+  Narrowed: two blocks. The file is one of the five library files counted above.
 
 **A precondition of the host.** The link opens no descriptor with close-on-exec clear, so the program holds its three
 standard streams and what the host's own process passed on. That the host passes on none is the precondition of
@@ -131,4 +150,11 @@ which a host whose Yama level is 2 or 3 refuses. The case of a pair's name and t
 network address. Nothing ends a descendant of the program, a program whose link was killed, or one that its link may
 not kill. That no configured pair
 holds a credential is stated and not checked: the words of a process are readable by every local user, so no pair
-names a key.
+names a key. An end from outside has two limits of its own:
+
+- Where the link's input closes while the link waits for a traced program behind its kill, the link exits with status 1
+  and writes no end frame. The killed program is left to whoever inherits it; the link does not reap it.
+- Where the input closes behind the end frame less its last byte, and ahead of F's hold on the handle's lock for that
+  byte, a reader of the peer's pipe gets the frame less its last byte, with status 1.
+
+The order of the last byte and the exit holds where the output is a FIFO alone.

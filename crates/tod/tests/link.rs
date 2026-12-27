@@ -752,7 +752,12 @@ fn a_frame_of_another_kind_ends_the_link_from_outside_while_a_call_waits() {
     let mut linked = Linked::new("link-outside-kind", &[Act::Ask(1), Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
     assert_eq!(linked.frame(), LinkFrame::Call(b"b".to_vec()));
-    write_call(&mut linked.input, b"x").expect("a frame of another kind");
+    let mut frame = Vec::new();
+    write_call(&mut frame, b"x").expect("a frame of another kind");
+    linked
+        .input
+        .write_all(&frame)
+        .expect("the frame in one write");
     closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(1));
