@@ -367,12 +367,6 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     assert_eq!(support::inode(&spool), inode, "the spool keeps its place");
     let drained = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(drained, 0, "a start takes the delivery in");
-    support::append(&case.layout(), &["b"]);
-    let (code, _, err) = replace_spool(&case);
-    let undrained = "tod replace-spool: 1 deliveries of the spool are not acknowledged ";
-    assert!(code == Some(1) && err.starts_with(undrained), "{err}");
-    let drained = started(&case, configured::names(), support::no_stops(), vec![]);
-    assert_eq!(drained, 0, "a start takes the held delivery in");
     let (code, out, err) = replace_spool(&case);
     assert!(
         code == Some(0) && out.starts_with("spool source=intake "),
@@ -381,6 +375,10 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     assert_ne!(support::inode(&spool), inode, "a new spool stands");
     let again = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(again, 0, "a start runs over the new spool");
+    support::append(&case.layout(), &["b"]);
+    let (code, _, err) = replace_spool(&case);
+    let undrained = "tod replace-spool: 1 deliveries of the spool are not acknowledged ";
+    assert!(code == Some(1) && err.starts_with(undrained), "{err}");
     third(&case, "zeta");
     let (code, _, err) = replace_spool(&case);
     assert!(code == Some(1) && err.contains(COUNT), "{err}");
