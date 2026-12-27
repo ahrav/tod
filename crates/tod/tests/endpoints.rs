@@ -1875,7 +1875,7 @@ mod ep_11_health_is_the_last_pass {
             append_failure_age_ms: None,
             unread: Some(2),
             pending_after_ms: Some(13),
-            old_work: Some(false),
+            old_work: Some(true),
             refused_direct: 3,
             refused_verified: 2,
             passes: 4,
@@ -1883,8 +1883,16 @@ mod ep_11_health_is_the_last_pass {
         let document = served.health.document(&figures);
         let shown = document.bytes().to_vec();
         assert_ne!(shown, support::parts(&posted).2, "the case's own figures");
-        let last = br#""unread":2,"pending_after_ms":13,"old_work":false}],"gate":{"refused_direct":3,"refused_verified":2}}"#;
-        assert!(shown.ends_with(last), "the last members in their order");
+        let last = concat!(
+            r#""sources":[{"source":"intake","state":"busy","accepted":11,"pending":7,"#,
+            r#""oldest_pending_age_ms":5,"append_failure_kind":null,"append_failure_age_ms":null,"#,
+            r#""unread":2,"pending_after_ms":13,"old_work":true}],"#,
+            r#""gate":{"refused_direct":3,"refused_verified":2}}"#,
+        );
+        assert!(
+            shown.ends_with(last.as_bytes()),
+            "the source's members and the gate in their order"
+        );
         served.board.shown.show(document);
         for _ in 0..2 {
             let answer = served.exchange(&get("/v1/health"));

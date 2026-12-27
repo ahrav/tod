@@ -92,6 +92,8 @@ Each quoted text keeps its bytes where it stands.
 ## The landed lines of the cases that change
 
 - The list of the source's members in `ep_11_health_is_the_last_pass` gains the two names.
+- `the_handler_answers_the_slots_document_with_no_store_call` also compares the bytes of the source and of the gate, so
+  the order of their members is pinned.
 - The literal of the pass's figures gains the two fields in four cases: `a_shown_document_answers_200_with_its_bytes`,
   `the_handler_answers_the_slots_document_with_no_store_call`,
   `the_document_holds_the_hosts_clock_and_the_span_of_a_store_ahead` and
