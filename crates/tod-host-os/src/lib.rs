@@ -2,6 +2,8 @@
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
 //! without waiting.
+//!
+//! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.
 
 #![deny(unsafe_code)]
 

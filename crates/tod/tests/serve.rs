@@ -11563,6 +11563,70 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
+        const ATTACHED: &str = "@attached";
+
+        fn attached(main: &Path) {
+            let connection = rusqlite::Connection::open(main).expect("a connection");
+            let no_pass = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+            let set = connection.set_db_config(no_pass, true);
+            assert_eq!(set, Ok(true), "a close that runs no pass");
+            let read = connection.query_row("SELECT count(*) FROM record", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            assert!(read.is_ok_and(|rows| rows > 0), "the connection reads");
+            let index = beside(main, "-shm");
+            let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+            let shares = table.map(|entry| entry.expect("an entry")).any(|entry| {
+                let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+                let shared = |line: &str| line.contains(" READ ") && line.ends_with(" 128 128");
+                fs::read_link(entry.path()).is_ok_and(|path| path == index)
+                    && fs::read_to_string(info).is_ok_and(|info| info.lines().any(shared))
+            });
+            assert!(shares, "a shared record lock on byte 128 of the index");
+            println!("\n{ATTACHED}");
+            held();
+            drop(connection);
+        }
+
+        #[test]
+        fn s19_the_step_cuts_no_index_that_another_process_has_attached_and_cuts_it_behind_the_close()
+         {
+            if let Some((_, words)) = support::role() {
+                return attached(Path::new(&words[0]));
+            }
+            let (case, main, _, cached) = lost_pass("lost-writes-attached", 0);
+            let thread = std::thread::current();
+            let name = thread.name().expect("the test case's name");
+            let words = [main.to_str().expect("a path of UTF-8")];
+            let mut command = support::rerun(name, "attached", case.root(), &words);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn().expect("the child starts");
+            let out = io::BufReader::new(child.stdout.take().expect("the child's output"));
+            let mut lines = io::BufRead::lines(out);
+            let mark = lines.any(|line| line.is_ok_and(|line| line == ATTACHED));
+            assert!(mark, "the child holds its lock");
+            let index = beside(&main, "-shm");
+            let file = File::options().write(true).open(&index);
+            let laid = file.and_then(|file| file.write_all_at(&cached.0[2], 0));
+            laid.expect("the index of the lost pass");
+            let mains = setup::every_main_file(case.layout().data()).expect("the start's list");
+            let answer = fns().drop_logs(&mains);
+            let kept = fs::read(&index).expect("the index") == cached.0[2];
+            let uncut = tod::stores::Error::Uncut(main.clone(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                (answer, kept),
+                (Err(uncut), true),
+                "beside the child's lock"
+            );
+            drop(child.stdin.take());
+            let ended = child.wait().expect("the child ends");
+            assert_eq!(ended.code(), Some(0), "the child behind its close");
+            cached.lay(&main);
+            assert_eq!(fns().drop_logs(&mains), Ok(()), "behind the child's close");
+            assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");
+            reads_every_event(case, &main);
+        }
+
         #[test]
         fn s16_the_step_cuts_no_index_beside_a_second_handle_and_cuts_it_behind_the_close() {
             let (case, main, before, cached) = spooled("lost-writes-holder", &[]);

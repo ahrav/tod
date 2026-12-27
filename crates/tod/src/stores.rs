@@ -285,6 +285,7 @@ pub fn drop_logs(
     advise: fn(&File) -> io::Result<bool>,
     leased: fn(&File) -> io::Result<bool>,
     read: fn(&File, &File, &Path) -> Option<Option<&'static str>>,
+    lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
     let mut held = Vec::new();
     for main in mains {
@@ -333,7 +334,7 @@ pub fn drop_logs(
         }
         if judged {
             read_back(main, main_lease, log_lease)?;
-            cut_index(main).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
+            cut_index(main, lock).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
         }
     }
     for (main, main_lease, log_lease) in &held {
@@ -355,15 +356,15 @@ fn digest(log: &File) -> io::Result<u64> {
 
 /// `cut_index` truncates the `-shm` file beside `main` to `CUT` bytes. It returns `Ok(())` without truncating where the
 /// path is missing or the entry is non-regular, has multiple links, or is at most `CUT` bytes long.
-fn cut_index(main: &Path) -> io::Result<()> {
+fn cut_index(main: &Path, lock: fn(&File) -> io::Result<()>) -> io::Result<()> {
     let index = beside(main, "-shm");
     match fs::symlink_metadata(&index) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        named => cut_named(&index, &named?),
+        named => cut_named(&index, &named?, lock),
     }
 }
 
-fn cut_named(index: &Path, named: &Metadata) -> io::Result<()> {
+fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) -> io::Result<()> {
     let left = |one: &Metadata| !one.is_file() || one.nlink() > 1 || one.len() <= CUT;
     if left(named) {
         return Ok(());
@@ -381,6 +382,7 @@ fn cut_named(index: &Path, named: &Metadata) -> io::Result<()> {
     if left(&found) {
         return Ok(());
     }
+    lock(&file)?;
     file.set_len(CUT)
 }
 
@@ -1623,6 +1625,7 @@ mod tests {
             },
             |_| Ok(true),
             |_, _, path| panic!("a read of {path:?}"),
+            |file| panic!("a lock of {file:?}"),
         );
         assert_eq!(
             answer,
@@ -1730,11 +1733,20 @@ mod tests {
             called("read the next".to_owned());
             Some(None)
         };
+        let lock: fn(&File) -> std::io::Result<()> = |file| {
+            let index = SHORT.with_borrow(|main| super::beside(main, "-shm"));
+            let named = fs::metadata(index).expect("the index");
+            let found = file.metadata().expect("the locked file");
+            assert_eq!((found.dev(), found.ino()), (named.dev(), named.ino()));
+            called(format!("lock index {}", found.len()));
+            Ok(())
+        };
         let taken = || std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
         let step = |mains: &[PathBuf], plan: Plan| {
             fs::write(log(&short), "x").expect("a log of one byte");
             PLAN.set(plan);
-            (super::drop_logs(mains, sole, advise, leased, read), taken())
+            let answer = super::drop_logs(mains, sole, advise, leased, read, lock);
+            (answer, taken())
         };
         let soles = |main: &Path| [main, &log(main)].map(|file| format!("sole {}", file.display()));
         let behind = |calls: &[&str]| -> Vec<String> {
@@ -1843,10 +1855,11 @@ mod tests {
         let (answer, calls) = step(one, second("index"));
         assert_eq!(answer, Ok(()), "a lost pass over a log that held");
         let cut = ["leased main 3", "leased log 3"];
-        assert_eq!(calls, behind(&[&read_twice[..], &backs, &cut].concat()));
+        let locked = [&backs[..], &["lock index 200"]].concat();
+        assert_eq!(calls, behind(&[&read_twice[..], &locked, &cut].concat()));
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
 
-        let of_short = [&turn[..], &backs].concat();
+        let of_short = [&turn[..], &locked].concat();
         let of_next = ["advise next main", "advise next log", "read the next"];
         let next_cut = ["leased next main 3", "leased next log 3"];
         let next_backs = ["leased next main 200", "leased next log 200"];
@@ -1937,6 +1950,7 @@ mod tests {
             advise,
             leased,
             read,
+            lock,
         );
         assert_eq!(answer, Err(Error::Log(short.clone(), unread.kind())));
         assert_eq!(taken(), behind(&[]), "no read of the pair and no advice");
@@ -1954,7 +1968,7 @@ mod tests {
         fs::write(&index, [7; 200]).expect("an index");
         fs::write(&other, [8; 200]).expect("another file");
         let named = fs::symlink_metadata(&index).expect("the look at the index");
-        let cut = || super::cut_named(&index, &named).map_err(|error| error.kind());
+        let cut = || super::cut_named(&index, &named, |_| Ok(())).map_err(|error| error.kind());
         let whole = |leg: &str| {
             assert_eq!(fs::read(&moved).expect("the index"), [7; 200], "{leg}");
             assert_eq!(fs::read(&other).expect("the other"), [8; 200], "{leg}");
@@ -1986,7 +2000,8 @@ mod tests {
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
         let short = fs::symlink_metadata(&index).expect("the look at three bytes");
         fs::remove_file(&index).expect("the index leaves its name");
-        let unopened = super::cut_named(&index, &short).map_err(|error| error.kind());
+        let unopened = super::cut_named(&index, &short, |file| panic!("a lock of {file:?}"));
+        let unopened = unopened.map_err(|error| error.kind());
         assert_eq!(unopened, Ok(()), "an index of three bytes is not opened");
         fs::write(&index, [7; 3]).expect("an index for the removal");
         case.remove(&[index, other], &[case.path().to_path_buf()])
@@ -2036,6 +2051,7 @@ mod tests {
                 READS.set(READS.get() + 1);
                 Some((READS.get() == 2).then_some("index"))
             },
+            |file| panic!("a lock of {file:?}"),
         );
         assert_eq!(READS.get(), 2, "one read ahead of the advices, one behind");
         if bound {
@@ -2090,6 +2106,7 @@ mod tests {
                     (false, _) => Some(None),
                 }
             },
+            |_| Ok(()),
         );
         assert_eq!(answer, Ok(()));
         let index = |main: &Path| fs::read(super::beside(main, "-shm")).expect("the index");
@@ -2125,6 +2142,7 @@ mod tests {
                 fs::write(&log, "y").expect("another byte in the log");
                 (!first).then_some(Some("index"))
             },
+            |file| panic!("a lock of {file:?}"),
         );
         assert_eq!(moved, Err(Error::Moved(unjudged.clone())));
         assert_eq!(STEPS.take(), ["leased main", "leased log"]);
@@ -2144,6 +2162,7 @@ mod tests {
                 stepped("read", main);
                 first.then_some(None)
             },
+            |file| panic!("a lock of {file:?}"),
         );
         assert_eq!(unread, Ok(()), "a second read that could not judge");
         let read = ["read next main"];
@@ -2163,7 +2182,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_that_is_lost_behind_the_advices_ends_the_step_ahead_of_the_cut() {
+    fn a_lease_lost_behind_the_advices_or_a_lock_that_fails_ends_the_step_ahead_of_the_cut() {
         let case = scratch("late-lease");
         let main = case.path().join("a.db");
         let [log, index] = ["-wal", "-shm"].map(|end| super::beside(&main, end));
@@ -2172,7 +2191,13 @@ mod tests {
         fs::write(&index, [7; 200]).expect("an index");
         SHORT.set(main.clone());
         let backs = ["leased main", "leased log"];
-        for (lost, count) in [("main", 1), ("log", 2)] {
+        let held = Error::Held(main.clone());
+        let uncut = Error::Uncut(main.clone(), ErrorKind::TimedOut);
+        for (lost, ends, ended) in [
+            ("main", &["leased main"][..], held.clone()),
+            ("log", &backs, held),
+            ("lock", &["leased main", "leased log", "lock 200"], uncut),
+        ] {
             LOST.set(lost);
             let answer = super::drop_logs(
                 std::slice::from_ref(&main),
@@ -2192,10 +2217,15 @@ mod tests {
                     stepped("read", main);
                     Some((!first).then_some("index"))
                 },
+                |file| {
+                    let length = file.metadata().expect("the index").len();
+                    STEPS.with_borrow_mut(|steps| steps.push(format!("lock {length}")));
+                    Err(ErrorKind::TimedOut.into())
+                },
             );
-            assert_eq!(answer, Err(Error::Held(main.clone())), "{lost}");
+            assert_eq!(answer, Err(ended), "{lost}");
             let turn = ["advise main", "advise log", "read main"];
-            let steps = [&["read main"][..], &backs, &turn, &backs[..count]];
+            let steps = [&["read main"][..], &backs, &turn, ends];
             assert_eq!(STEPS.take(), steps.concat(), "{lost}");
             assert_eq!(fs::read(&index).expect("the index"), [7; 200], "{lost}");
         }
@@ -2225,6 +2255,7 @@ mod tests {
                 READS.set(READS.get() + 1);
                 Some((READS.get() == 2).then_some("index"))
             },
+            |file| panic!("a lock of {file:?}"),
         );
         assert_eq!(READS.get(), 2, "one read ahead of the advices, one behind");
         let uncut = Error::Uncut(long.clone(), ErrorKind::InvalidFilename);

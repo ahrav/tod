@@ -56,7 +56,11 @@ impl HostFns {
     /// `drop_logs`: closing a descriptor drops the process's record locks on that file.
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
         let read = tod_store_sqlite::read_held;
-        stores::drop_logs(mains, self.sole, self.advise, self.leased, read)
+        #[cfg(feature = "host-os")]
+        let lock = tod_host_os::cache::lock_index;
+        #[cfg(not(feature = "host-os"))]
+        let lock = |_: &File| Err(io::ErrorKind::Unsupported.into());
+        stores::drop_logs(mains, self.sole, self.advise, self.leased, read, lock)
     }
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
