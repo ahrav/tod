@@ -1,4 +1,5 @@
 mod admission;
+mod failing_frame;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
@@ -13358,13 +13359,16 @@ fn a_first_open_refuses_a_log_whose_earlier_page_differs_behind_a_whole_last_fra
     let (log, image) = (log_of(&dir), copy.clone());
     let stop = once(move || overwrite(&log, &image));
     let open = stepped(&dir, false, || {}, stop);
-    refused_open(
-        &dir,
-        open,
-        (&main, &copy),
-        &[arrival("first")],
-        "a changed byte in the page of a's first frame",
+    assert_eq!(
+        (open.opened.map(drop), open.record),
+        (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
+        "a changed byte in the page of a's first frame: the comparison refuses the open with no sync and no checkpoint"
     );
+    assert!(files(&dir) == (main.clone(), copy.clone()), "both files");
+    let later = IntakeSpool::open(&dir).map(drop);
+    let refused = Err(OpenError::CommitsBehindFailingFrame);
+    assert_eq!(later, refused, "the later open, whose index lacks a and b");
+    assert!(files(&dir) == (main, copy), "both files behind it");
     case.remove();
 }
 

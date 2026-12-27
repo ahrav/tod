@@ -1582,7 +1582,21 @@ fn rewrite(
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = compare(share, path, log, 24 + page.unsigned_abs(), sync);
+    let frame = 24 + page.unsigned_abs();
+    let sql = "SELECT rootpage, position, (SELECT coalesce(sum(last - position), 0) FROM main.source)
+               FROM main.sqlite_schema, main.base WHERE type = 'table' AND name = 'source' AND id = 1";
+    let source = connection.query_row(sql, [], |row| {
+        Ok(Source {
+            frame,
+            root: row.get(0)?,
+            base: row.get(1)?,
+            admitted: row.get(2)?,
+        })
+    });
+    let written = match source {
+        Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
+        source => compare(share, path, log, source.unwrap_or(frame.into()), sync),
+    };
     let ended = connection.execute_batch("ROLLBACK");
     written?;
     ended.map_err(OpenError::engine(EMPTY))
@@ -1593,13 +1607,28 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
+#[derive(Default)]
+struct Source {
+    frame: u64,
+    root: u32,
+    base: i64,
+    admitted: i64,
+}
+
+impl From<u64> for Source {
+    fn from(frame: u64) -> Self {
+        let rest = Self::default();
+        Self { frame, ..rest }
+    }
+}
+
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
 fn compare(
     share: Option<&Share>,
     path: &Path,
     log: &File,
-    frame: u64,
+    source: impl Into<Source>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     #[cfg(not(test))]
@@ -1607,6 +1636,8 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
+    let source = source.into();
+    let frame = source.frame;
     let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
@@ -1616,26 +1647,31 @@ fn compare(
         return Err(MISMATCH);
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
-    if frames == 0 {
-        if log.metadata().map_err(&io)?.len() < 32 {
-            return Ok(());
-        }
-        let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0).map_err(&io)?;
-        return whole_header(&header).then_some(()).ok_or(MISMATCH);
+    let length = log.metadata().map_err(&io)?.len();
+    if frames == 0 && length < 32 {
+        return Ok(());
     }
     let end = 32 + frames * frame;
-    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+    if frames > 0 && (u64::from(word(96)) > frames || length < end) {
         return Err(MISMATCH);
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] || !whole_header(&header) {
+    let salted = header[16..24] == index[32..40];
+    if !whole_header(&header) || (frames > 0 && !salted) {
         return Err(MISMATCH);
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
+    let admitted = (word(24), word(28));
+    let from = if frames == 0 { sum } else { admitted };
+    if salted && walk(log, end..length, &header, from, &source).map_err(&io)? {
+        return Err(OpenError::CommitsBehindFailingFrame);
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    log.write_all_at(&header, 0).map_err(&io)?;
     let most = ((1 << 20) / frame).max(1) * frame;
     let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
@@ -1644,15 +1680,102 @@ fn compare(
         let bytes = &mut piece[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
-            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+            sum = continued(big, sum, one);
         }
         log.write_all_at(bytes, at).map_err(&io)?;
         at += bytes.len() as u64;
     }
-    if sum != (word(24), word(28)) {
+    if sum != admitted {
         return Err(MISMATCH);
     }
     sync(log).map_err(&io)
+}
+
+fn walk(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    header: &[u8; 32],
+    sum: (u32, u32),
+    source: &Source,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let (big, frame) = (header[3] & 1 == 1, source.frame);
+    let most = ((1 << 20) / frame).max(1) * frame;
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let end = behind.end - (behind.end - behind.start) % frame;
+    let (mut sums, mut more, mut answered, mut ended) = (vec![sum], 0, false, None);
+    let blank = vec![0; size(most.min(end - behind.start))];
+    let mut piece = blank.clone();
+    for at in (behind.start..end).step_by(size(most)) {
+        piece.truncate(size(end - at));
+        log.read_exact_at(&mut piece, at)?;
+        if piece == blank[..piece.len()] {
+            (sums, ended) = (vec![(0, 0)], Some(false));
+            continue;
+        }
+        for one in piece.chunks_exact(size(frame)) {
+            let word = |at: usize| u32::from_be_bytes(one.as_chunks::<4>().0[at / 4]);
+            let (page, mark, stored) = (word(0), word(4) > 0, (word(16), word(20)));
+            let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
+            if page > 0 && one[8..16] == header[16..24] && over.contains(&stored) {
+                sums = vec![stored];
+                if page == source.root {
+                    let told = told(&one[24..], source.base).unwrap_or(source.admitted);
+                    more = more.max(told.saturating_sub(source.admitted));
+                }
+            } else {
+                sums = std::iter::once(stored).chain(over).take(3).collect();
+                ended = Some(false);
+            }
+            if mark && let Some(later) = ended {
+                if later && (answered || more > 1) {
+                    return Ok(true);
+                }
+                (answered, ended) = (answered || more > 0, Some(true));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `told` subtracts `base` from each decoded second-column value and sums the differences. Subtraction or sum overflow
+/// returns `None`.
+fn told(page: &[u8], base: i64) -> Option<i64> {
+    let short = |at| Some(u16::from_be_bytes(*page.get(at..)?.first_chunk()?).into());
+    let rows: usize = short(3).filter(|_| page[0] == 10)?;
+    let most = (page.len() - 12) * 64 / 255 - 23;
+    let mut told = 0_i64;
+    for row in 0..rows {
+        let mut cell = page.get(short(8 + 2 * row)?..)?;
+        let payload = varint(&mut cell).filter(|payload| *payload <= most)?;
+        let record = cell.get(..payload)?;
+        let mut header = record;
+        let mut next = || varint(&mut header);
+        let (length, name, last) = (next()?, next()?, next()?);
+        let width = *[1, 2, 3, 4, 6, 8].get(last.checked_sub(1)?)?;
+        let body = record.get(length + name.checked_sub(12)? / 2..)?;
+        let last = body.get(..width)?;
+        let sign = i64::from(last[0].cast_signed() >> 7);
+        let value = |high, byte: &u8| high << 8 | i64::from(*byte);
+        told = told.checked_add(last.iter().fold(sign, value).checked_sub(base)?)?;
+    }
+    Some(told)
+}
+
+fn varint(bytes: &mut &[u8]) -> Option<usize> {
+    let mut value = 0;
+    for _ in 0..3 {
+        let byte = *bytes.split_off_first()?;
+        value = value << 7 | usize::from(byte & 0x7f);
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn continued(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
+    checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device

@@ -1,0 +1,658 @@
+use std::fs::{self, File};
+use std::ops::Range;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{Connection, params};
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN, Position, Timestamp};
+
+use super::scratch::Scratch;
+use super::{
+    BASE, NOW, arrival, at, case, files, index_of, log_of, other, positioned, source, summed,
+};
+use crate::{
+    FILE_NAME, HOLD, IntakeSpool, OpenError, Share, Source, index_header, rewrite, told, walk,
+};
+
+const FRAME: usize = 4_120;
+const PAGE_BYTE: usize = 124;
+const STORED_SUM: usize = 16;
+const REFUSED: OpenError = OpenError::CommitsBehindFailingFrame;
+
+fn place(frame: usize) -> usize {
+    32 + frame * FRAME
+}
+
+fn payload(bytes: usize) -> Arrival {
+    let key = DeliveryKey::new("payload").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    Arrival::new(key, kind, Vec::new(), vec![7; bytes])
+}
+
+/// `Kill::of` snapshots the spool's files after `acts`, before it drops the handle. In `acts`, `a` appends a small
+/// delivery, `A` one of 12,000 payload bytes, `M` one of `MAX_BODY_LEN`, and `k` acknowledges one more position.
+struct Kill {
+    case: Scratch,
+    dir: PathBuf,
+    main: Vec<u8>,
+    index: Vec<u8>,
+    earlier: Vec<u8>,
+    log: Vec<u8>,
+    root: u32,
+    ends: Vec<usize>,
+    acts: &'static str,
+    drained: u64,
+}
+
+impl Kill {
+    fn of(anew: bool, acts: &'static str) -> Self {
+        const EARLIER: u64 = 80;
+        let mut case = case("failing-frame");
+        let dir = case.spool("spool");
+        let handle = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW));
+        let mut handle = handle.expect("create");
+        let name = source("producer");
+        let drained = if anew { EARLIER } else { 0 };
+        for before in 0..drained {
+            handle.threshold = if before + 1 == EARLIER { 1 } else { u64::MAX };
+            let appended = handle.append(&name, &arrival("earlier"));
+            appended.expect("an append of an earlier filling");
+        }
+        handle.threshold = u64::MAX;
+        let earlier = fs::read(log_of(&dir)).expect("read the log");
+        let (mut acked, mut ends) = (BASE, Vec::new());
+        for act in acts.chars() {
+            let done = match act {
+                'a' => handle.append(&name, &arrival("small")),
+                'A' => handle.append(&name, &payload(12_000)),
+                'M' => handle.append(&name, &payload(MAX_BODY_LEN)),
+                _ => {
+                    acked += 1;
+                    handle.ack(&name, at(acked)).map(|()| at(acked))
+                }
+            };
+            done.expect("an act of the case");
+            let main = dir.join(FILE_NAME);
+            let share = Share::take(&main);
+            let header = index_header(share.as_ref(), &main).expect("the index's header");
+            let frames = u32::from_ne_bytes(*header[16..].first_chunk().expect("a word"));
+            ends.push(usize::try_from(frames).expect("a frame count"));
+        }
+        let kept = handle.lock();
+        let sql = "SELECT rootpage FROM sqlite_schema WHERE name = 'source'";
+        let connection = kept.as_ref().expect("a live connection");
+        let root = connection.query_row(sql, [], |row| row.get(0));
+        let root = root.expect("read the positions' root page");
+        drop(kept);
+        let ((main, log), index) = (files(&dir), fs::read(index_of(&dir)));
+        let index = index.expect("read the index");
+        drop(handle);
+        let end = place(*ends.last().expect("an act"));
+        assert_eq!(log.len() > end, anew, "an earlier filling behind the log");
+        assert!(ends[0] < 300, "the first act opens the filling");
+        Self {
+            case,
+            dir,
+            main,
+            index,
+            earlier,
+            log,
+            root,
+            ends,
+            acts,
+            drained,
+        }
+    }
+}
+
+impl Kill {
+    fn span(&self, act: usize) -> Range<usize> {
+        let start = if act == 0 { 0 } else { self.ends[act - 1] };
+        start..self.ends[act]
+    }
+
+    fn lay_over(&self, log: &mut Vec<u8>, bytes: Range<usize>) {
+        log.resize(log.len().max(bytes.end), 0);
+        log[bytes.clone()].copy_from_slice(&self.log[bytes]);
+    }
+
+    fn ahead(&self, act: usize) -> Vec<u8> {
+        let mut log = self.earlier.clone();
+        self.lay_over(&mut log, 0..place(self.span(act).start));
+        log
+    }
+
+    fn changed(&self, byte: usize) -> Vec<u8> {
+        let mut log = self.log.clone();
+        log[byte] ^= 1;
+        log
+    }
+
+    fn holds_root(&self, frame: usize) -> bool {
+        self.log[place(frame)..place(frame) + 4] == self.root.to_be_bytes()
+    }
+
+    fn marked(&self, frame: usize) -> bool {
+        self.log[place(frame) + 4..place(frame) + 8] != [0; 4]
+    }
+
+    fn lay(&self, log: &[u8]) {
+        let files = [
+            (self.dir.join(FILE_NAME), self.main.as_slice()),
+            (log_of(&self.dir), log),
+            (index_of(&self.dir), &self.index),
+        ];
+        for (path, bytes) in files {
+            let mut file = File::options();
+            let file = file.write(true).create(true).truncate(true).mode(0o600);
+            let file = file.open(path).expect("open a file of the image");
+            file.write_all_at(bytes, 0).expect("write the image");
+        }
+    }
+
+    #[track_caller]
+    fn refuses(&self, log: &[u8], what: &str) {
+        self.lay(log);
+        for open in [IntakeSpool::open, IntakeSpool::open_sole] {
+            drop(positioned());
+            assert_eq!(open(&self.dir).map(drop), Err(REFUSED), "{what}");
+            let wrote = positioned().iter().any(|call| call.0 == "write");
+            assert!(!wrote, "no write of the log ahead of the refusal: {what}");
+            let (main, kept) = files(&self.dir);
+            assert!(main == self.main, "the spool file keeps its bytes: {what}");
+            assert!(kept == log, "the log keeps its bytes: {what}");
+        }
+    }
+
+    fn kept(&self, log: &[u8]) -> usize {
+        let stands = |act: &usize| {
+            let bytes = place(self.span(*act).start)..place(self.span(*act).end);
+            log.get(bytes.clone()) == Some(&self.log[bytes])
+        };
+        (0..self.acts.len()).take_while(stands).count()
+    }
+
+    #[track_caller]
+    fn opens(&self, log: &[u8], kept: usize, what: &str) {
+        self.lay(log);
+        let handle = IntakeSpool::open(&self.dir);
+        let handle = handle.unwrap_or_else(|error| panic!("{what}: {error}"));
+        let acked = self.acts[..kept].matches('k').count() as u64;
+        let last = self.drained + kept as u64 - acked;
+        let name = source("producer");
+        assert_eq!(
+            (handle.last(&name), handle.acked(&name)),
+            (Ok(at(BASE + last)), Ok(at(BASE + acked))),
+            "the last and the acknowledged position: {what}"
+        );
+        let batch = handle.read(&name, Position::START, 1_000).expect("read");
+        assert_eq!(batch.arrivals().len() as u64, last - acked, "{what}");
+    }
+}
+
+#[test]
+fn a_page_byte_in_an_append_that_the_spool_alone_holds_is_refused() {
+    const SIXTY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for anew in [false, true] {
+        let kill = Kill::of(anew, SIXTY);
+        let middle = kill.ends[SIXTY.len() - 1] / 2;
+        let log = kill.changed(place(middle) + PAGE_BYTE);
+        kill.refuses(&log, &format!("frame {middle}; anew: {anew}"));
+        kill.opens(&kill.log, SIXTY.len(), "the log as the kill left it");
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_stored_sum_byte_in_the_append_ahead_of_the_last_is_refused() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaa");
+        let last = kill.span(1).end - 1;
+        assert!(kill.marked(last), "the append's last frame");
+        let log = kill.changed(place(last) + STORED_SUM);
+        kill.refuses(&log, &format!("frame {last}; anew: {anew}"));
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_page_byte_in_an_append_ahead_of_one_acknowledgement_is_refused() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aak");
+        let roots = kill.span(1).filter(|frame| kill.holds_root(*frame));
+        assert_eq!(roots.count(), 1, "one frame of the positions' page");
+        for frame in kill.span(1) {
+            let log = kill.changed(place(frame) + PAGE_BYTE);
+            let what = format!("frame {frame}; anew: {anew}");
+            if kill.holds_root(frame) {
+                kill.opens(&log, 1, &format!("a stated limit: {what}"));
+            } else {
+                kill.refuses(&log, &what);
+            }
+        }
+        kill.case.remove();
+        let kill = Kill::of(anew, "aaakkk");
+        for frame in kill.span(2) {
+            let log = kill.changed(place(frame) + PAGE_BYTE);
+            kill.refuses(&log, &format!("three behind frame {frame}; anew: {anew}"));
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn each_part_of_an_append_in_flight_opens() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaA");
+        let (frames, ahead) = (kill.span(2), kill.ahead(2));
+        assert!((4..=8).contains(&frames.len()), "{frames:?}");
+        let mut between = frames.start + 1..frames.end - 2;
+        let stale = |frame| ahead.get(place(frame) + 4..place(frame) + 8);
+        let marks = between.any(|frame| stale(frame).is_some_and(|mark| mark != [0; 4]));
+        assert_eq!(marks, anew, "an earlier mark stands inside the append");
+        for written in 0..1_u32 << frames.len() {
+            let mut log = ahead.clone();
+            for (bit, frame) in frames.clone().enumerate() {
+                if written >> bit & 1 == 1 {
+                    kill.lay_over(&mut log, place(frame)..place(frame + 1));
+                }
+            }
+            let kept = 2 + usize::from(written + 1 == 1 << frames.len());
+            kill.opens(&log, kept, &format!("frames {written:b}; anew: {anew}"));
+        }
+        let cut = &kill.log[..place(frames.end - 1) + 2_000];
+        kill.opens(cut, 2, "a log cut inside its last frame");
+        kill.case.remove();
+    }
+}
+
+fn every_tail_opens(acts: &'static str) {
+    let bytes = |frames: Range<usize>| place(frames.start)..place(frames.end);
+    for anew in [false, true] {
+        let kill = Kill::of(anew, acts);
+        let mut stood = kill.ahead(3);
+        stood.resize(kill.log.len(), 0);
+        let mut tails = Vec::new();
+        for written in 0..8 {
+            let lost = (0..3).filter(|act| written >> act & 1 == 0);
+            tails.push(lost.map(|act| bytes(kill.span(3 + act))).collect());
+        }
+        for frame in kill.span(3).start..kill.span(5).end {
+            tails.push(vec![bytes(frame..frame + 1)]);
+            let head = place(frame)..place(frame) + 8;
+            tails.push(vec![head]);
+        }
+        for lost in tails {
+            let mut log = kill.log.clone();
+            for bytes in lost.iter().cloned() {
+                log[bytes.clone()].copy_from_slice(&stood[bytes]);
+            }
+            let kept = kill.kept(&log);
+            assert!(kept >= 3, "each answered append stands ahead of the tail");
+            kill.opens(&log, kept, &format!("{acts}: {lost:?}; anew: {anew}"));
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn each_tail_of_acknowledgements_that_no_sync_followed_opens_with_every_answered_append() {
+    every_tail_opens("aaakkk");
+}
+
+#[test]
+fn each_such_tail_opens_with_the_append_in_flight_whole_behind_it() {
+    every_tail_opens("aaakkka");
+}
+
+#[test]
+fn a_page_byte_in_an_acknowledgement_ahead_of_an_append_that_a_commit_follows_is_refused() {
+    for acts in ["aaaakkkak", "aaaakkkaa"] {
+        for anew in [false, true] {
+            let kill = Kill::of(anew, acts);
+            for frame in kill.span(4).start..kill.span(6).end {
+                let log = kill.changed(place(frame) + PAGE_BYTE);
+                kill.refuses(&log, &format!("{acts}: frame {frame}; anew: {anew}"));
+            }
+            kill.case.remove();
+        }
+    }
+}
+
+#[test]
+fn a_lost_block_across_two_frames_among_appends_is_refused() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaaaaaaaaaaa");
+        let frame = kill.ends[11] / 2;
+        let block = (place(frame) / 4_096 + 1) * 4_096;
+        let edge = place(frame + 1);
+        assert!(block < edge && edge + 24 < block + 4_096, "two frames fail");
+        let lost = [block..edge, edge..block + 4_096];
+        let held = lost.map(|bytes| kill.log[bytes].iter().any(|byte| *byte != 0));
+        assert_eq!(held, [true; 2], "both frames change");
+        let mut log = kill.log.clone();
+        log[block..block + 4_096].fill(0);
+        kill.refuses(&log, &format!("a lost block at {block}; anew: {anew}"));
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_failing_frame_of_the_first_commit_is_refused_at_a_count_of_0() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "Aaa");
+        for frame in kill.span(0) {
+            let what = format!("frame {frame}; anew: {anew}");
+            kill.refuses(&kill.changed(place(frame) + PAGE_BYTE), &what);
+            let index = fs::read(index_of(&kill.dir)).expect("read the index");
+            assert_eq!(index[16..20], [0; 4], "an admitted count of 0: {what}");
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_later_commit_past_the_first_piece_of_the_walk_is_refused() {
+    let kill = Kill::of(false, "aMa");
+    let (first, last) = (kill.span(1).start, kill.span(2).end - 1);
+    let walked = place(last) - place(first);
+    assert!(walked > 1 << 20, "{walked} bytes ahead of the later mark");
+    kill.refuses(&kill.changed(place(first + 1) + PAGE_BYTE), "two pieces");
+    kill.opens(&kill.log, 3, "the log as the kill left it");
+    kill.case.remove();
+}
+
+fn positions_page(size: usize, rows: &[(usize, i64)]) -> Vec<u8> {
+    let mut case = case("positions-page");
+    let file = case.database(case.path().join("page.db"));
+    let made = Connection::open(&file).expect("make a file");
+    let pages = format!("PRAGMA page_size = {size}; {}", crate::layout::STEP_1);
+    made.execute_batch(&pages).expect("make the tables");
+    for (row, (name, last)) in (0_u8..).zip(rows) {
+        let sql = "INSERT INTO source (name, last, acked) VALUES (?1, ?2, 1)";
+        let written = made.execute(sql, params![vec![row; *name], last]);
+        written.expect("write a row of positions");
+    }
+    let sql = "SELECT rootpage FROM sqlite_schema WHERE name = 'source'";
+    let root = made.query_row(sql, [], |row| row.get::<_, u32>(0));
+    let root = root.expect("read the root page's number") as usize;
+    drop(made);
+    let pages = fs::read(&file).expect("read the made file");
+    case.remove();
+    pages[(root - 1) * size..root * size].to_vec()
+}
+
+#[test]
+fn a_page_of_positions_tells_the_appends_of_its_rows() {
+    for (width, base) in [
+        (1, 1),
+        (2, 1_000),
+        (3, 40_000),
+        (4, 1 << 30),
+        (5, 5_000_000_000),
+        (6, BASE.cast_signed()),
+    ] {
+        let page = positions_page(4_096, &[(8, base + 5)]);
+        let cell = usize::from(u16::from_be_bytes([page[8], page[9]]));
+        assert_eq!(page[cell + 3], width, "the integer type over {base}");
+        assert_eq!(told(&page, base), Some(5), "one row over {base}");
+        let rows = [(8, base + 5), (60, base + 1), (200, base + 30)];
+        let page = positions_page(4_096, &rows);
+        assert_eq!(told(&page, base), Some(36), "three rows over {base}");
+    }
+    for (size, types, whole) in [(4_096, 5, 1_002), (65_536, 6, 16_422)] {
+        let read = |payload: usize| {
+            let page = positions_page(size, &[(payload - types - 8, 1 << 60)]);
+            told(&page, 0)
+        };
+        let answers = [whole, whole + 1].map(read);
+        assert_eq!(answers, [Some(1 << 60), None], "{whole} bytes of payload");
+    }
+    assert_eq!(told(&positions_page(4_096, &[]), 1), Some(0), "no row");
+}
+
+#[test]
+fn a_page_that_does_not_read_tells_nothing() {
+    let page = positions_page(4_096, &[(8, 100)]);
+    let cell = usize::from(u16::from_be_bytes([page[8], page[9]]));
+    assert_eq!(page[cell..cell + 5], [13, 4, 28, 1, 9], "the row's cell");
+    let changed = |at: usize, bytes: &[u8]| {
+        let mut page = page.clone();
+        page[at..at + bytes.len()].copy_from_slice(bytes);
+        page
+    };
+    let minus_two = changed(cell + 13, &[0xfe]);
+    assert_eq!(told(&minus_two, -10), Some(8), "a signed integer");
+    for (at, bytes, what) in [
+        (0, &[2][..], "an inner page"),
+        (0, &[13], "a leaf of a table with row ids"),
+        (8, &[0x10, 0], "a cell at the page's end"),
+        (8, &[0xff, 0xff], "a cell past the page"),
+        (cell, &[14], "a payload past the page"),
+        (cell, &[0x80, 0x80, 0x80, 13], "a payload of four bytes"),
+        (cell + 1, &[127], "a header past the page"),
+        (cell + 2, &[11], "a name of no length"),
+        (cell + 2, &[127], "a name past the page"),
+        (cell + 3, &[0], "a second column of no value"),
+        (cell + 3, &[7], "a second column that is no integer"),
+        (cell + 3, &[9], "a second column with no bytes"),
+        (cell + 3, &[4], "a second column past the page"),
+    ] {
+        assert_eq!(told(&changed(at, bytes), 1), None, "{what}");
+    }
+    let mut pointers = [10, 0, 0, 0, 0, 0, 0, 0].to_vec();
+    pointers.extend([0x0c, 4].repeat(2_044));
+    for (rows, answer) in [(2_044_u16, Some(2_044 * 0x040c_040c)), (2_045, None)] {
+        pointers[3..5].copy_from_slice(&rows.to_be_bytes());
+        assert_eq!(told(&pointers, 0), answer, "{rows} pointers");
+    }
+    let most = positions_page(4_096, &[(8, i64::MAX), (9, i64::MAX)]);
+    let answers = (told(&most, -1), told(&most, 0));
+    assert_eq!(answers, (None, None), "a sum past the integers");
+}
+
+const SUM: (u32, u32) = (3, 5);
+
+/// Each letter of `letters` is a frame of 536 bytes, and `!` behind it sets its mark. `f` is a sound frame. A digit
+/// encodes that many appends above base 7 in a sound frame for root page 3, and `u` gives that page the type 2. `p`
+/// changes a page byte, `s` and `t` a stored-sum word, `o` and `q` a salt, and `z` sets page number 0.
+fn made(big: bool, letters: &str) -> Vec<u8> {
+    let mut log = vec![0; 32];
+    log[3] = u8::from(big);
+    log[16..24].fill(6);
+    let mut sum = SUM;
+    for (at, letter) in letters.char_indices().filter(|each| each.1 != '!') {
+        let mut one = vec![0; 536];
+        one[3] = match letter {
+            '0'..='9' | 'u' => 3,
+            'z' => 0,
+            _ => 9,
+        };
+        one[4] = u8::from(letters[at + 1..].starts_with('!'));
+        one[8..16].fill(6);
+        let told = u8::try_from(letter.to_digit(10).unwrap_or(9)).expect("a digit");
+        one[24..34].copy_from_slice(&[10, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        one[280..286].copy_from_slice(&[5, 4, 12, 1, 9, 7 + told]);
+        if letter == 'u' {
+            one[24] = 2;
+        }
+        sum = summed(big, summed(big, sum, &one[..8]), &one[24..]);
+        one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+        let changed = match letter {
+            'p' => Some(40),
+            's' => Some(16),
+            't' => Some(20),
+            'o' => Some(8),
+            'q' => Some(12),
+            _ => None,
+        };
+        if let Some(byte) = changed {
+            one[byte] ^= 1;
+        }
+        log.extend(one);
+    }
+    log
+}
+
+fn walked(log: &[u8], end: usize, admitted: i64) -> std::io::Result<bool> {
+    let mut case = case("walked-frames");
+    let path = case.file(case.path().join("made-wal"));
+    fs::write(&path, log).expect("write the made log");
+    let file = File::open(&path).expect("open the made log");
+    let header = log.first_chunk().expect("a header");
+    let source = Source {
+        frame: 536,
+        root: 3,
+        base: 7,
+        admitted,
+    };
+    let answer = walk(&file, 32..end as u64, header, SUM, &source);
+    case.remove();
+    answer
+}
+
+#[test]
+fn the_walk_refuses_at_a_later_mark_behind_an_answered_append_alone() {
+    for (letters, refused) in [
+        ("1f!2f!3f!", false),
+        ("p!f!f!f!", false),
+        ("p!1f!", false),
+        ("p!1f!f!", true),
+        ("p!1!f!", true),
+        ("p!2f!", true),
+        ("p!2f", false),
+        ("pf!1f!", false),
+        ("pf!1f!f!", true),
+        ("p2f!", false),
+        ("1pf!", false),
+        ("1pf!f!", true),
+        ("1p!", false),
+        ("1p!f!", true),
+        ("1f!p!f!", true),
+        ("1pf!pf!", false),
+        ("1pf!pf!f!", true),
+        ("2p!10f!", true),
+        ("p!uf!f!", false),
+        ("p!uf!1f!", false),
+        ("1s!f!", true),
+        ("1t!f!", true),
+        ("1o!f!", true),
+        ("1q!f!", true),
+        ("1z!f!", true),
+        ("1p!pf!", false),
+        ("1ss!f!", true),
+        ("1sss!f!", false),
+        ("1sss!ff!", false),
+        ("1sss!ff!f!", true),
+        ("1p!s!f!", true),
+    ] {
+        for big in [false, true] {
+            let log = made(big, letters);
+            let answer = walked(&log, log.len(), 0);
+            let what = format!("{letters}; big-endian: {big}");
+            assert_eq!(answer.ok(), Some(refused), "{what}");
+        }
+    }
+    let log = made(false, "4p!4f!5f!f!");
+    let answers = [3, 4, 5].map(|admitted| walked(&log, log.len(), admitted).ok());
+    let expected = [Some(true), Some(true), Some(false)];
+    assert_eq!(answers, expected, "appends over the admitted ones");
+}
+
+#[test]
+fn the_walk_reads_whole_frames_across_its_pieces_and_answers_a_failed_read() {
+    const PIECE: usize = (1 << 20) / 536;
+    for ahead in PIECE - 3..=PIECE {
+        let log = made(false, &format!("{}1p!f!", "f".repeat(ahead)));
+        let answers = [log.len(), log.len() - 1].map(|end| walked(&log, end, 0).ok());
+        assert_eq!(answers, [Some(true), Some(false)], "{ahead} frames ahead");
+        let more = [log.as_slice(), &[1; 535]].concat();
+        let answer = walked(&more, more.len(), 0);
+        assert_eq!(answer.ok(), Some(true), "a part of a frame behind");
+    }
+    for frames in [1, PIECE] {
+        let log = made(false, &"f".repeat(frames));
+        let failed = walked(&log, log.len() + 536, 0).map_err(|error| error.kind());
+        let short = Err(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(failed, short, "a frame past the {frames} of the file");
+    }
+}
+
+struct FailedSum;
+
+impl Aggregate<(), i64> for FailedSum {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn step(&self, _: &mut Context<'_>, (): &mut ()) -> rusqlite::Result<()> {
+        let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_READ);
+        Err(rusqlite::Error::SqliteFailure(error, None))
+    }
+
+    fn finalize(&self, _: &mut Context<'_>, _: Option<()>) -> rusqlite::Result<i64> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn a_failed_read_of_the_positions_tells_nothing_and_refuses_where_it_ends_the_transaction() {
+    let kill = Kill::of(false, "aaa");
+    let log = kill.changed(place(kill.span(1).start) + PAGE_BYTE);
+    let main = kill.dir.join(FILE_NAME);
+    for (row, answer, writes) in [
+        ("a read that passes", Err(REFUSED), false),
+        ("a denied read", Ok(()), true),
+        (
+            "a read that ends the transaction",
+            Err(OpenError::Failed {
+                step: "empty the spool's log",
+                code: rusqlite::ffi::SQLITE_IOERR_READ,
+            }),
+            false,
+        ),
+    ] {
+        kill.lay(&log);
+        let mut connection = other(&kill.dir, Duration::ZERO);
+        let held = connection.set_db_config(HOLD, true);
+        held.expect("keep the log at close");
+        if row == "a denied read" {
+            let deny = |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "source",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            };
+            let denied = connection.authorizer(Some(deny));
+            denied.expect("install the authorizer");
+        }
+        if row == "a read that ends the transaction" {
+            let flags = FunctionFlags::SQLITE_UTF8;
+            let made = connection.create_aggregate_function("sum", 1, flags, FailedSum);
+            made.expect("replace the sum");
+        }
+        let share = Share::take(&main);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(log_of(&kill.dir));
+        let file = file.expect("open the log");
+        drop(positioned());
+        let found = rewrite(&connection, share.as_ref(), &main, &file, &File::sync_all);
+        let wrote = positioned().iter().any(|call| call.0 == "write");
+        assert_eq!((found, wrote), (answer, writes), "{row}");
+        assert!(connection.is_autocommit(), "{row}: no transaction stands");
+        drop((connection, share));
+        assert!(
+            files(&kill.dir) == (kill.main.clone(), log.clone()),
+            "{row}"
+        );
+    }
+    kill.case.remove();
+}
