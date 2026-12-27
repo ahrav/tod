@@ -93,8 +93,7 @@ the line." The loop returns `Ended::NoStep` as before, so no landed case of it c
 peer by a signal (limit L7 of issue 533). It is read from the trace.
 
 **Limit: a refused act reads `document`.** A session that answers `replay` where the course allows none ends with the
-word `document`, as a document out of its form does. The act stands in the trace of no record, so the two are not told
-apart.
+word `document`, as a document out of its form does. No record holds the act, so the two are not told apart.
 
 **Limit: a `Stepped` reply is paired with any request.** `Shell::settle` ends a run as stepped where that reply answers
 a request that was no step and the course exits. The kernel sends it for a step alone. This ticket changes no line of
@@ -142,16 +141,22 @@ The landed files keep their bytes.
 ## The cases that change
 
 None stands under a judged prefix. The first is landed, and the file on what a session is handed names it. The others
-are of the drafts of issues 523 and 550, and each line changes because this ticket's scope names what it holds.
+are of the drafts of issues 523 and 550. The three cases of the cut stand outside the list of the ticket's scope, and
+the campaign's lead ruled on 27 December 2026 that they change so.
 
 | Case | Change |
 |---|---|
 | `no_source_file_names_the_module_of_the_launch_by_a_path` | the list gains two files |
-| `a_cut_reaches_the_course_behind_the_wait_for_the_child`, `a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call`, `a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_their_compare` | a cut session ends with the word `cut` and no longer with no line |
+| `a_cut_reaches_the_course_behind_the_wait_for_the_child`, `a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call`, `a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_their_compare` | the expected ending of a cut session: before, `Ended::NoStep`; now, `Ended::NoResult` of the task with `Cause::Cut`. Every other comparison keeps its line |
 | `the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_configures_nothing` | `Agent` gains the program's words, its pairs and the wrapper's words |
 | `a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_another_none` | the version is of the goal file's bytes, and the submitted task has a row |
 | `the_production_launch_starts_no_program_and_leaves_the_event_pending` | the production launch starts a program now. The case keeps its assertions over a launch of its own that starts none, and is named `a_launch_that_starts_no_program_leaves_the_event_pending_under_a_paced_alert` |
 | the helper `made` of `tests/start/calls.rs` | the construction site takes the function of the hook |
+
+Two lines of the service's code of issue 550 change with them. `sink_alone` keeps what it gives its two callers, the
+set-up's registration and the check of the registration, and takes the one id from the new `sink`. The field `agent` of
+`Wired` stands ahead of `opened`: the launch function holds both stores, so the runner leaves while the data directory's
+lease is held. `the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order.
 
 `the_word_peer_takes_the_words_of_link_and_keeps_them_as_given` keeps its lines: the triage arm is a line of its own,
 and a line without the word reads as before.

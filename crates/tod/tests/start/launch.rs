@@ -4,13 +4,14 @@ use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tod::cli::{self, Line};
 use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
+use tod::stores::{self, Unlocked};
 use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
 use tod::triage::judgment::{Delivery, Observed, Replay};
 use tod_core::message::OWNER;
@@ -464,6 +465,33 @@ fn a_stored_judgment_and_a_replay_s_outcome_are_handed_to_the_peer() {
     });
     assert_eq!(read.replay(), Some(&exited));
     service.finish();
+}
+
+struct AtDrop(PathBuf, Arc<Mutex<Option<Result<(), Unlocked>>>>);
+
+impl Drop for AtDrop {
+    fn drop(&mut self) {
+        let read = stores::lock(&self.0).map(drop);
+        *self.1.lock().expect("the case's reading") = Some(read);
+    }
+}
+
+#[test]
+fn the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held() {
+    configured::close_inherited();
+    let (case, read) = (Case::new("start-launch-lease"), Arc::default());
+    let at_drop = AtDrop(case.layout().data().to_path_buf(), Arc::clone(&read));
+    let launch: agent::OnLaunch = Arc::new(move |launch| {
+        let _ = &at_drop;
+        launch
+    });
+    let wired = configured::wired(&case, configured::names(), launch);
+    let wired = wired.expect("a configured root wires");
+    assert_eq!(*read.lock().expect("the case's reading"), None);
+    drop(wired);
+    let read = read.lock().expect("the case's reading").take();
+    assert_eq!(read, Some(Err(Unlocked::Held)));
+    case.finish();
 }
 
 #[test]
