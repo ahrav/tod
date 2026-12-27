@@ -21,7 +21,8 @@ wake from the context's waits and the inputs. No session is handed it.
 A `replay` is admitted under "allowed" alone, and else ends the run with no step. A report states a reproduction under
 "done" with an exit code other than 0, and else states none. The fifth row is judged ahead of the read of the report, so
 no session is paid behind a result that was not read. The compare of the job's id there is an addition to the
-specification's table: one task holds one wait, so the two ids differ only in inputs that a caller built.
+specification's table: one task holds one wait, so the two ids differ only where a caller hands the course the `Snapshot`
+of another task.
 
 **An open wait parks ahead of every other row of the wake.** The host's wait budget of zero refuses a provider call beside
 a wait that the same run stored, and refuses none beside a wait of an earlier run. So the course's first row is what keeps
