@@ -6,7 +6,7 @@ The first start of a build at form level 3 raises a standing record store from l
 the one way back to an earlier build. This entry decides the rules of the runbook's page on that start,
 `docs/runbook/a-first-start-that-raises-the-record-store.md`, and of its page on a copy,
 `docs/runbook/a-copy-of-the-data-directory.md`. A point is a point of the page named. *Played* and *measured* are the
-rows of 27 December 2026 under "What was measured" of the two pages, which give each row's commit and setting.
+rows of 27 December 2026 that the two pages give, with their setting under "What was measured".
 
 ## The rules of a copy
 

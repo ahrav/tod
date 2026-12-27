@@ -44,8 +44,9 @@ Take points 1 to 3 of `a-copy-of-the-data-directory.md`, with the names set abov
 of every word, on the two grounds of its point 1. The entry asks for a copy of the whole data directory, "taken with the
 service stopped and every connection to the store closed". Its record ends with the end of point 4 here.
 
-Write its path down. Behind the good end of point 4 it is the deployment's own copy that step 6 asks for, and point 7
-lays it. From now on write down each `tod pause`, `tod resume` and `tod cancel` too, since step 6 asks for them.
+Write its path down. With the good end of point 4 on its record it is the deployment's own copy that step 6 asks for,
+and point 7 lays it. That end judges no copy. From now on write down each `tod pause`, `tod resume` and `tod cancel`,
+since step 6 needs the cancels and whether the store was paused.
 
 ## 4. The new build's status word
 
@@ -60,8 +61,9 @@ No landed line says where a deployment keeps that binary: read that its `version
 - **Status 1 or 3:** read the line by "The line of a refusal" of step 5. One that holds `are not of one life` takes the
   first procedure from its start. Each row bars the start of point 5 until its act is done, but for the row of the
   pending layout steps, whose act is the start. None is pending on a store of the earlier build, since both builds print
-  `records_layout=4` (played). Behind such an act the copy of point 3 can lack what the root took in since: keep it, and
-  begin again at point 2 with a new `at`.
+  `records_layout=4` (played). Behind the end of a holder run this word again. Where a holder may have written,
+  or the first procedure ran, the copy of point 3 can lack what the root took in since: keep it, and begin again at
+  point 2 with a new `at`. "Every word" then counts from the new stop.
 - **Any other end:** stop.
 
 ## 5. The first start
@@ -73,7 +75,8 @@ there. These lines write no start by hand.
 - **Started healthy:** the start has raised the store (`open`, `crates/tod/src/serve/setup.rs`), and the procedure ends
   here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
 - **Refused:** stop the unit by step 1. Read the line as point 4 reads the word's, and start again by this point behind
-  the act. Take no new copy: from here on it would be of a root that counts as raised.
+  the act. Take no new copy for point 7, since it would be of a root that counts as raised. The copy aside of the first
+  procedure's step 3 is still taken where the line leads there.
 
 A refused start can have raised the store, by the entry:
 
@@ -110,8 +113,8 @@ with the spool." These lines give no other way back.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
    and a start of the new build raises the laid copy. No landed line gives that command: read that the `version` of the
    `tod` that the unit starts prints `form_level=2`.
-3. Take step 6 as it stands, with the copy of point 3. Where it says "at the refusal", read the stop of act 1. Its
-   status word, by the earlier build, prints `store form_level=2` (played).
+3. Take step 6 as it stands, with the copy of point 3. Where it says "at the refusal", read "at the stop of item 1
+   above". Its status word, by the earlier build, prints `store form_level=2` (played).
 4. Start the unit by step 7.
 
 ## Cleanup

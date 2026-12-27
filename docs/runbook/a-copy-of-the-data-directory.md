@@ -51,8 +51,8 @@ With the unit still stopped, and ahead of any word:
   it does not say that the directory was sound.
 - **Status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
   write it down, and take points 1 and 2 again.
-- **Any other end,** or a word or a start that ran first: stop, and keep the copy. Behind the first word this command
-  tells nothing of it: it then ended at status 1 on a copy that had read status 0 (played).
+- **Any other end,** or a word or a start that ran between the copy and this command: stop, and keep the copy. Behind
+  the first word this command tells nothing of it: it then ended at status 1 on a copy that had read status 0 (played).
 
 Write into the deployment's record, for step 6: the two ends of point 1, the status and the path of the copy, the end of
 its flush, and the end of this command with its time. The record ends with the next `tod status` on `<data>`. Ahead of a
@@ -62,9 +62,10 @@ raise that is point 4 of the page of the raise: go there. Otherwise it is:
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
-- **Any other end:** write it down. Step 6 asks that the root read sound, so this is not the copy that it asks for. Read
-  the line by "The line of a refusal" of step 5. One that holds `are not of one life` takes the first procedure from its
-  start.
+- **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. Behind the end of a holder
+  run the word again: its last end counts. A line that holds `are not of one life` takes the first procedure from its
+  start. Behind that procedure, and where a holder may have written, begin here again at point 1 with a new `at`. At
+  every other line this is not the copy that step 6 asks for, since the root did not read sound.
 
 From that word on "no read of a copy tells one that stopped ahead of its logs" (step 6), and the record alone does.
 
