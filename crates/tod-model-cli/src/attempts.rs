@@ -8,7 +8,7 @@ use std::{fmt, io, thread};
 pub const LIVE_ATTEMPTS: usize = 8;
 
 /// From poll `CLOCKED_FROM` on, `ChildClient::attempt` ends the reap of a killed child at the first clock reading that
-/// is `REAP_MS` milliseconds or more past the attempt's last reading ahead of the reap.
+/// is `REAP_MS` milliseconds or more past the attempt's last reading ahead of the reap, and otherwise at poll `REAPS`.
 pub const REAP_MS: u64 = 2_000;
 
 pub(crate) const POLL: Duration = Duration::from_millis(1);

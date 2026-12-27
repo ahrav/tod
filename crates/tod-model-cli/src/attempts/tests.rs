@@ -11,7 +11,7 @@ use std::thread;
 use tod_core::ports::clock::Clock;
 use tod_core::records::{ModelVersion, Timestamp};
 
-use super::{Attempts, LIVE_ATTEMPTS};
+use super::{Attempts, CLOCKED_FROM, LIVE_ATTEMPTS, REAPS};
 use crate::{ChildClient, Client, Ending};
 
 #[derive(Clone, Copy)]
@@ -174,7 +174,11 @@ impl World {
     fn child(&self) -> Child {
         let mut command = Command::new(&self.client.path);
         let child = command.current_dir(&self.client.home).spawn();
-        child.expect("a child of the case's own")
+        let mut child = child.expect("a child of the case's own");
+        while self.marks().is_empty() && matches!(child.try_wait(), Ok(None)) {
+            thread::yield_now();
+        }
+        child
     }
 }
 
@@ -339,6 +343,7 @@ fn a_reap_ends_at_its_1_000th_poll_and_its_first_249_read_no_clock() {
     assert_eq!(world.attempt(), Ending::Killed);
     let read = world.clock.past_the_first_behind_the_mark();
     assert_eq!(read, (0..=750).collect::<Vec<_>>());
+    assert_eq!((CLOCKED_FROM, REAPS), (250, 1_000));
     assert_eq!(ASKED.get(), 1, "one kill is tried");
     let pid = world.marks().remove(0);
     assert_eq!(world.kept(), [(pid, true)]);

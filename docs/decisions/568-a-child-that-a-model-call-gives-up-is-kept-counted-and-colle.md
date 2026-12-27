@@ -98,6 +98,8 @@ outlives them is kept.
 **Limits.**
 
 - A reap whose first 250 polls take longer than `REAP_MS` is bounded by those polls.
+- A step forward of the clock by `REAP_MS` or more ends a reap at its next reading of the clock, at the 250th poll at
+  the earliest. A child that still runs is then kept.
 - The three cases named above turn red where a killed child still runs at its 250th poll.
 - A kept child that never exits holds its place for the value's life. Eight of them refuse every call until the host
   process ends. Each refused call still takes its units in a region's window, so a caller that tries again can fill the

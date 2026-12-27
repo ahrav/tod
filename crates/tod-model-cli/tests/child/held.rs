@@ -51,9 +51,10 @@ fn a_call_past_the_live_attempts_starts_nothing_until_one_of_them_has_ended() {
     let (ended, ends) = mpsc::channel();
     for draw in 1..=LIVE_ATTEMPTS {
         let (adapter, ended) = (adapter.clone(), ended.clone());
+        let before = waiting();
         let call = move || ended.send(forwarded(&adapter, draw as u128));
         let call = thread::spawn(call);
-        while waiting() < draw && !call.is_finished() {
+        while waiting() == before && !call.is_finished() {
             thread::yield_now();
         }
     }
