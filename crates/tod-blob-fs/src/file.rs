@@ -289,12 +289,15 @@ impl FsBlobStore {
         let mut made = false;
         let checked = self
             .admit(&connection, compartment, saved.is_some(), &mut made)
-            .and_then(|page| Ok((page, held_log(&self.path(compartment))?)));
+            .and_then(|page| {
+                let log = held_log(&self.path(compartment))?;
+                share.as_mut().ok_or(OpenError::OtherFile)?.1 = log;
+                Ok(page)
+            });
         if checked.is_err() && made {
             release(&connection);
         }
-        let (page, log) = checked?;
-        share.as_mut().ok_or(OpenError::OtherFile)?.1 = log;
+        let page = checked?;
         let close = saved.unwrap_or(false);
         let deferred = self.durability == Durability::Full
             && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
