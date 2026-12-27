@@ -488,6 +488,11 @@ fn guards_and_puts(transaction: &Transaction) -> (Vec<Guard>, Vec<(Key, Expect)>
     (transaction.guards().to_vec(), puts.collect())
 }
 
+fn store_gets(calls: &Calls) -> usize {
+    let store = Key::Scope(ScopeId::STORE);
+    calls.gets.iter().filter(|key| **key == store).count()
+}
+
 mod acceptance {
     mod claim_bound {
         use super::super::*;
@@ -683,9 +688,9 @@ mod acceptance {
                 }
                 let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
                 assert_eq!(
-                    answer,
-                    Err(KernelError::Contended),
-                    "{what}: a pause ahead of the last attempt"
+                    (answer, store_gets(&calls)),
+                    (Err(KernelError::Paused), ATTEMPTS + 1),
+                    "{what}: a pause ahead of the last attempt, which one more get of the store's row finds"
                 );
                 let mut conflicts = vec![Err(CommitError::Conflict(Key::Task(task))); ATTEMPTS - 1];
                 conflicts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
@@ -709,6 +714,104 @@ mod acceptance {
                 assert_eq!(fx.store_row().map(|(row, _)| row), Some(paused));
                 fx.refused(task, KernelError::Paused);
                 fx.resume();
+            }
+        }
+
+        #[test]
+        fn a_claims_last_conflict_reads_the_stores_row_on_that_row_alone() {
+            use KernelError::{Contended, Unavailable};
+
+            let fx = Fx::new("a_claims_last_conflict_reads_the_stores_row_on_that_row_alone");
+            let (pending, bound) = (fx.task(), fx.task());
+            fx.grants(bound, RESTART_BOUND);
+            fx.expire();
+            for (task, what) in [(pending, "a grant"), (bound, "a note")] {
+                let row = fx.row(task).0;
+                let note = fx.alert(task).note(row.scope, row.compartment, fx.now());
+                let note = (task == bound).then(|| Record::Note(note.unwrap()));
+                let row = Record::Task(row);
+                let mut lasts = vec![
+                    (row.clone(), ATTEMPTS, Contended),
+                    (fx.rig.store_scope(None), ATTEMPTS + 1, Contended),
+                    (fx.rig.bent_store_scope(None), ATTEMPTS + 1, Unavailable),
+                ];
+                lasts.extend(note.map(|note| (note, ATTEMPTS, Contended)));
+                for (last, gets, want) in lasts {
+                    fx.rig.resume();
+                    let case = format!("{what}: {want:?} at a last conflict on {:?}", last.key());
+                    let mut conflicts = vec![Err(CommitError::Conflict(row.key())); ATTEMPTS - 1];
+                    conflicts.push(Err(CommitError::Conflict(last.key())));
+                    fx.store.before_commit(peer_put(&fx.rig, last));
+                    for _ in 1..ATTEMPTS {
+                        fx.store.before_commit(peer_put(&fx.rig, row.clone()));
+                    }
+                    let (answer, calls) = fx.measured(|| fx.kernel.claim(task));
+                    assert_eq!((answer, store_gets(&calls)), (Err(want), gets), "{case}");
+                    assert_eq!(calls.commits, conflicts, "{case}: no commit applied");
+                    let texts = "the note's commit alone follows a put of its text";
+                    assert_eq!(calls.puts.is_empty(), task == pending, "{case}: {texts}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_seeking_pass_ends_at_a_claim_that_a_pause_refuses_at_its_last_conflict() {
+            use tod_core::ports::runner::InMemoryRunner;
+            use tod_kernel::{PassKind, RunLimits, Worker};
+
+            for page in [1, 2] {
+                let fx = Fx::new(
+                    "a_seeking_pass_ends_at_a_claim_that_a_pause_refuses_at_its_last_conflict",
+                );
+                for _ in 0..3 {
+                    fx.task();
+                }
+                let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                assert_eq!(listed.len(), 3, "page {page}: three tasks to claim");
+                let mut ports: Ports = fx.rig.ports.worker().ports();
+                ports.record_store = fx.store.clone();
+                ports.destination = fx.rig.destination.sharing("seeker", vec![]);
+                let limits = RunLimits::new(1, LEASE_TERM_MS, PageLimit::new(page).unwrap());
+                let runner = Arc::new(InMemoryRunner::default());
+                let mut worker = Worker::new(ports, runner, vec![], limits).unwrap();
+                worker.take_in();
+                let rows = |fx: &Fx| {
+                    listed
+                        .iter()
+                        .map(|&task| fx.row(task).0)
+                        .collect::<Vec<_>>()
+                };
+                let before = rows(&fx);
+                let paused = fx.store_paused(Some(fx.now()));
+                fx.store
+                    .before_commit(peer_put(&fx.rig, Record::Scope(paused)));
+                for _ in 1..ATTEMPTS {
+                    let row = Record::Task(fx.row(listed[0]).0);
+                    fx.store.before_commit(peer_put(&fx.rig, row));
+                }
+                let (pass, calls) = fx.measured(|| worker.pass());
+                assert_eq!(
+                    (pass.did, store_gets(&calls)),
+                    (PassKind::Idle, ATTEMPTS + 1),
+                    "page {page}: the pass ends at the first claim, which reads the store's row once a plan and once more"
+                );
+                let mut conflicts =
+                    vec![Err(CommitError::Conflict(Key::Task(listed[0]))); ATTEMPTS - 1];
+                conflicts.push(Err(CommitError::Conflict(Key::Scope(ScopeId::STORE))));
+                assert_eq!(calls.commits, conflicts, "page {page}: one claim's commits");
+                assert_eq!(rows(&fx), before, "page {page}: nothing granted");
+                fx.resume();
+                let behind = worker.pass().did;
+                let states: Vec<_> = rows(&fx).iter().map(|row| row.state).collect();
+                let pending = TaskState::Pending;
+                assert_eq!(
+                    (behind, states),
+                    (
+                        PassKind::Claimed,
+                        vec![TaskState::Running, pending, pending]
+                    ),
+                    "page {page}: the pass behind the resume starts at the first task listed"
+                );
             }
         }
 

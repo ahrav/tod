@@ -6,8 +6,10 @@ use std::sync::Arc;
 use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
+use tod::link;
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::peer::{self, Ended, LinkProcess};
 use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
@@ -19,6 +21,10 @@ use tod_host_os::OsClock;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
+}
+
+fn in_test() -> bool {
+    std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
 }
 
 fn main() -> ExitCode {
@@ -64,6 +70,24 @@ fn main() -> ExitCode {
                     Exit::Usage
                 }
                 Err(drill::kill::Held::Failed) => Exit::Failed,
+            }
+        }
+        Ok(Line::Link(words)) => {
+            drop(out);
+            let Err(unstarted) = link::run::run(words, in_test());
+            let _ = writeln!(err, "{}", unstarted.line());
+            Exit::Failed
+        }
+        Ok(Line::Peer(words)) => {
+            drop(out);
+            let image = drill::kill::image();
+            let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
+            if let Some(line) = ended.line() {
+                let _ = writeln!(err, "{line}");
+            }
+            match ended {
+                Ended::Stepped => Exit::Ran,
+                Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
             }
         }
         Ok(Line::Version) => {
@@ -169,10 +193,12 @@ fn main() -> ExitCode {
             }
             Ok(Leased::Served(opened)) => {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
+                let mut spooled = status::read(&opened.spool, None, None);
+                spooled.form_level = opened.records.form_level();
                 let beside = operator::Beside {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
-                    spooled: Some(status::read(&opened.spool, None, None)),
+                    spooled: Some(spooled),
                 };
                 operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
@@ -227,7 +253,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
         return Err(Unopened::Refused(refusal));
     }
-    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
+    let stores = stores::open_as_found(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }
 

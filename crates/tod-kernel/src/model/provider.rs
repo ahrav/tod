@@ -91,6 +91,10 @@ impl Kernel {
     ///
     /// `model_call`, `provider_call`, and `run_tool` return `KernelError::Paused` when a read of the store scope finds
     /// `paused_at` set: `docs/decisions/243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`.
+    ///
+    /// After `ModelAccess::forward` runs, `provider_call` returns `KernelError::OutcomeUnknown` where `Turn::close`
+    /// returns `KernelError::Contended`:
+    /// `docs/decisions/547-a-provider-call-that-contends-behind-its-send-answers-outcom.md`.
     pub fn provider_call(
         &self,
         lease: &Lease,
@@ -169,7 +173,11 @@ impl Kernel {
             Ok(Err(error)) => Some(error.fault()),
             _ => None,
         };
-        Ok((turn.close(sent, &admission, charged)?, class))
+        let forwarded = sent.is_ok();
+        match turn.close(sent, &admission, charged) {
+            Err(KernelError::Contended) if forwarded => Err(KernelError::OutcomeUnknown),
+            closed => closed.map(|outcome| (outcome, class)),
+        }
     }
 
     fn request_position(

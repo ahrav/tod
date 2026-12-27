@@ -629,6 +629,8 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "postcard",
  "rcgen",
  "rusqlite",
  "rustls",
@@ -705,6 +707,15 @@ dependencies = [
  "httparse",
  "rcgen",
  "rustls",
+]
+
+[[package]]
+name = "tod-model-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tod-core",
 ]
 
 [[package]]
