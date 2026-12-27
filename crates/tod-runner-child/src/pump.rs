@@ -587,6 +587,31 @@ mod tests {
     }
 
     #[test]
+    fn an_act_ahead_of_the_function_gives_its_one_word_once_the_run_holds_it() {
+        let (_witness, writer) = pipe().expect("a witness pipe");
+        for launch in [roles::asking(&writer, GRACE), Launch::new("/bin/true")] {
+            let run = Run::start(&launch, reaper()).expect("the child starts");
+            let acted = || {
+                let state = run.lock();
+                state.ready() || state.end.is_some()
+            };
+            let mut paces = 0;
+            while !acted() {
+                paces += 1;
+                assert!(paces < BOUND, "the child asks or ends");
+                thread::sleep(PACE);
+            }
+            let (ready, word) = mpsc::channel();
+            run.on_ready(Arc::new(move || {
+                let _ = ready.send(());
+            }));
+            assert_eq!(word.try_iter().count(), 1, "{launch:?}");
+            let ended = roles::guarded("the end", move || run.end(RunEnd::Stopped));
+            assert_eq!(ended, Ok(()), "{launch:?}");
+        }
+    }
+
+    #[test]
     fn an_attempt_past_its_deadline_hands_the_killed_child_to_a_thread() {
         let (run, pid) = lingering(Duration::ZERO);
         run.close(RunEnd::Stopped);
