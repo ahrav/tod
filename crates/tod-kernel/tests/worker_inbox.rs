@@ -1941,4 +1941,97 @@ mod joined_binds {
         assert_eq!(page.applied(), [(0, 1), (2, 9), (1, 1)]);
         assert_eq!(page.rig.event_status(goal), EventStatus::Handled);
     }
+
+    #[test]
+    fn a_page_of_two_unbound_rows_binds_in_one_commit() {
+        let mut page = Page::of(2, 1);
+        assert_eq!(page.worker.take_in().bound, 2);
+        assert_eq!(page.applied(), [(0, 1), (2, 6)]);
+        assert_eq!(page.attempts(), (2, vec![]));
+        assert_eq!(page.reads(), [1; 2], "each event is read once");
+        page.holds(2, "a page of two");
+    }
+
+    #[test]
+    fn each_plan_of_a_group_reads_the_store_s_clock_and_both_scopes() {
+        let reads = |count: usize| {
+            let leg = format!("a page of {count}");
+            let mut page = Page::of(count, 1);
+            assert_eq!(page.worker.take_in().bound, count, "{leg}");
+            page.holds(count, &leg);
+            let scope = |id: ScopeId| page.store.reads(&Key::Scope(id));
+            [
+                page.store.clock_reads(),
+                scope(ScopeId::STORE),
+                scope(page.rig.scope),
+            ]
+        };
+        let (short, long) = (reads(3), reads(23));
+        assert_eq!(
+            [0, 1, 2].map(|at| long[at] - short[at]),
+            [21; 3],
+            "20 plans more, and one planned once more to begin the second group"
+        );
+    }
+
+    #[test]
+    fn a_plan_of_a_second_chain_that_does_not_fit_leaves_no_guard_in_the_full_group() {
+        let rig = Rig::new();
+        let first: Vec<_> = (0..20)
+            .map(|n| rig.take_in(arrival(&format!("first-{n}"))))
+            .collect();
+        let second = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        for id in [rig.scope, second] {
+            rig.put(Record::Scope(rig.scope_record(id, None, &[id])));
+        }
+        let cursor = rig.row(&Key::SourceCursor(rig.source.clone()));
+        let Record::SourceCursor(mut cursor) = cursor.into_record() else {
+            panic!("a source cursor under a cursor key");
+        };
+        (cursor.scope, cursor.compartment) = (second, CompartmentId::of(second));
+        rig.put(Record::SourceCursor(cursor));
+        rig.ports.clock().set(Timestamp::from_millis(START + 1));
+        let mut page = Page::over(rig, 3);
+        page.events.extend(first);
+        assert_eq!(page.worker.take_in().bound, 23);
+        assert_eq!(
+            page.applied()[1..],
+            [(2, 60), (2, 9)],
+            "the full group guards the first chain alone"
+        );
+        page.holds(23, "a second chain behind a full group");
+    }
+
+    #[test]
+    fn the_next_group_begins_behind_the_last_row_of_the_plan_that_committed() {
+        let mut page = Page::of(64, 1);
+        let (peer, taken) = (page.rig.other_worker(), page.events[3]);
+        let bind = move || assert!(peer.bind(taken).unwrap().is_some());
+        page.behind_the_cursor(vec![Box::new(bind)]);
+        assert_eq!(page.worker.take_in().bound, 63);
+        let twice = |at: usize| at <= 21 || at == 41 || at == 61;
+        let reads: Vec<_> = (0..64).map(|at| 1 + usize::from(twice(at))).collect();
+        assert_eq!(
+            page.reads(),
+            reads,
+            "an event is read once by each plan that holds it or that it ends"
+        );
+        page.holds(64, "a peer's bind");
+    }
+
+    #[test]
+    fn a_refused_group_is_planned_again_with_the_event_whose_plan_failed() {
+        let mut page = Page::of(64, 1);
+        let failed = Key::Event(page.events[5]);
+        let kind = PortErrorKind::Unavailable;
+        page.store.fail_get_of(failed.clone(), kind);
+        page.behind_the_cursor(page.store_scope_writes(1));
+        assert_eq!(page.worker.take_in().bound, 64);
+        assert_eq!(page.store.ran().read_faults, 1, "the fault fired");
+        assert_eq!(page.attempts(), (6, store_scope_conflicts(1)));
+        let commits = [(2, 60), (2, 60), (2, 60), (2, 12)];
+        assert_eq!(page.applied()[1..], commits, "the second plan reads it");
+        assert_eq!(page.store.reads(&failed), 2);
+        page.holds(64, "a refused group behind a failed plan");
+    }
 }
