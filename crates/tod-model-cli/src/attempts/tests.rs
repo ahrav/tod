@@ -376,3 +376,75 @@ fn a_reap_ends_at_its_1_000th_poll_and_its_first_249_read_no_clock() {
     assert_eq!(world.kept(), [(pid, true)]);
     world.end_children();
 }
+
+#[test]
+fn a_clock_that_panics_inside_the_reap_leaves_the_count_and_keeps_the_child() {
+    let world = World::new("reap-panic", Kills::Unsent, &[Some(DEADLINE), None]);
+    assert!(catch_unwind(AssertUnwindSafe(|| world.attempt())).is_err());
+    let pid = world.marks().remove(0);
+    assert_eq!(world.kept(), [(pid.clone(), true)]);
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 1 }");
+    assert_eq!(ASKED.get(), 1, "the way out repeats no kill");
+    assert_eq!(world.end_children(), ["0"], "no kill was sent");
+    drop(world.client.attempts.admit());
+    assert!(!stands(&pid));
+}
+
+#[test]
+fn a_child_that_ends_as_the_clock_panics_inside_the_reap_is_collected_on_the_way_out() {
+    let world = World::new("reap-ends", Kills::Unsent, &[]);
+    let mut flight = world.client.attempts.admit().expect("a free place");
+    let child = flight.child.insert(world.child());
+    let pid = child.child.id().to_string();
+    let reap = || {
+        flight.reap(|| {
+            assert_eq!(world.end_children(), ["0"]);
+            panic!("the case's clock breaks")
+        })
+    };
+    assert!(catch_unwind(AssertUnwindSafe(reap)).is_err());
+    drop(flight);
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
+    assert!(!stands(&pid));
+}
+
+#[test]
+fn an_attempt_that_fails_its_form_takes_no_place_and_serves_no_kept_child() {
+    let mut world = World::new("form", Kills::Refused, &[Some(DEADLINE)]);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let pid = world.marks().remove(0);
+    assert_eq!(world.end_children(), ["0"]);
+    for _ in 0..LIVE_ATTEMPTS {
+        assert_eq!(world.attempt_over("client"), Ending::NotStarted);
+    }
+    assert!(stands(&pid), "a refused form collects no kept child");
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 1 }");
+    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert!(!stands(&pid));
+}
+
+#[test]
+fn a_child_given_up_beside_attempts_in_flight_leaves_the_count_once_and_holds_no_pipe_end() {
+    let mut world = World::new("beside", Kills::Refused, &[Some(DEADLINE)]);
+    let places = (0..3).map_while(|_| world.client.attempts.admit());
+    let flights: Vec<_> = places.collect();
+    assert_eq!(world.attempt(), Ending::Killed);
+    assert_eq!(world.shown(), "Attempts { in_flight: 3, kept: 1 }");
+    let ends = |kept: &super::Owned| {
+        let child = &kept.child;
+        [
+            child.stdin.is_some(),
+            child.stdout.is_some(),
+            child.stderr.is_some(),
+        ]
+    };
+    let state = world.client.attempts.state();
+    let held: Vec<_> = state.kept.iter().map(ends).collect();
+    drop(state);
+    assert_eq!(held, [[false; 3]], "the entry holds no pipe end");
+    drop(flights);
+    let pid = world.marks().remove(0);
+    assert_eq!(world.end_children(), ["0"]);
+    assert_eq!(world.attempt_over(ENDS_AT_ONCE), Ending::Exited(0));
+    assert!(!stands(&pid));
+}
