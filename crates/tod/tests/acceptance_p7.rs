@@ -894,6 +894,57 @@ mod measure {
             assert_eq!(String::from_utf8(out), Ok(format!("{line}\n")));
         }
     }
+
+    #[test]
+    fn each_call_of_a_report_posts_the_one_body_of_100_bytes() {
+        use tod_sim::eval::case::{Label, Pin, pin};
+
+        let case = crate::pairs::case("posted", Label::Distinct, &[crate::pairs::B]);
+        let Pin::Replayable(pinned) = pin(&case) else {
+            panic!("the case replays")
+        };
+        let world = crate::version::Agent { world: 0 }.play(&pinned).world;
+        assert_eq!(world.posted(), [[b'b'; 100]; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "p01-act does not replay")]
+    fn a_case_that_does_not_replay_stops_the_reading() {
+        use tod_core::records::ContentHash;
+        use tod_sim::eval::case::{Case, CaseId, Label, Split, hex};
+
+        let mut pair = pairs().swap_remove(0);
+        let address = hex(ContentHash::of(crate::pairs::B.as_bytes()).as_bytes());
+        let id = CaseId::new("p01-act").expect("a valid id");
+        let inputs = vec![(address, None)];
+        let expired = Case::new(id, Split::Dev, Label::Distinct, "atlas", inputs, None);
+        pair.cases[0] = expired.expect("a case");
+        read(&[pair], &mut Vec::new());
+    }
+
+    #[test]
+    fn the_baselines_passing_pairs_stand_first() {
+        use tod_sim::eval::report::passes;
+
+        let passed = pairs().into_iter().map(|pair| {
+            let [act, hold] = &pair.cases;
+            let [stated_act, stated_hold] = pair.kind.baseline;
+            passes(act.label(), Some(stated_act)) && passes(hold.label(), Some(stated_hold))
+        });
+        let passed: Vec<_> = passed.collect();
+        assert_eq!(passed, [[true; 6], [false; 6]].concat());
+    }
+
+    #[test]
+    fn the_design_states_the_one_rule_and_nothing_else() {
+        use tod_sim::eval::version::{Design, Version};
+
+        let rule = Design {
+            rule: Some("triage-scripted".into()),
+            ..Design::default()
+        };
+        assert_eq!(crate::version::Agent { world: 0 }.design(), rule);
+    }
 }
 
 mod versioned {

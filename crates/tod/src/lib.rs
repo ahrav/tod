@@ -188,6 +188,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cost_line_divides_in_whole_billionths_up_to_the_widest_spend() {
+        for (settled, reports, value) in [
+            (9_007_199_254_740_993, 1, "9007199.254740993"),
+            (u64::MAX, 2, "9223372036.854775808"),
+        ] {
+            let line = cost_line(Cost::from_billionths(settled), reports);
+            let expected = format!(
+                r#"tod-measure {{"measure": "cost_per_accepted_report", "value": {value}}}"#
+            );
+            assert_eq!(line, Some(expected), "{settled} over {reports}");
+        }
+    }
+
+    #[test]
     fn each_burst_bench_main_is_the_one_call() {
         let main = concat!(
             "use std::path::Path;\n",

@@ -53,3 +53,72 @@ fn reports(world: &World) -> u64 {
     };
     world.operations().iter().filter(report).count() as u64
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_report_counts_in_the_state_confirmed_alone() {
+        use tod_core::ports::record_store::{Expect, Transaction};
+        use tod_sim::eval::case::Label;
+
+        use super::*;
+        use crate::pairs::{B, case};
+
+        let Pin::Replayable(pinned) = pin(&case("reported", Label::Distinct, &[B])) else {
+            panic!("the case replays")
+        };
+        let world = Agent { world: 0 }.play(&pinned).world;
+        assert_eq!(reports(&world), 1);
+        let rows = world.operations();
+        let [report] = &rows[..] else {
+            panic!("one report: {rows:?}")
+        };
+        let store = world.ports().record_store;
+        for state in [
+            OperationState::Intended,
+            OperationState::Dispatched,
+            OperationState::Failed,
+            OperationState::Unknown,
+        ] {
+            let stored = store.get(&Key::Operation(report.id));
+            let stored = stored.expect("a store that answers");
+            let version = stored.expect("the report's row").version();
+            let mut changed = report.clone();
+            changed.state = state;
+            let put = Transaction::new().put(Record::Operation(changed), Expect::Version(version));
+            store.commit(put).expect("the row is put");
+            assert_eq!(reports(&world), 0, "{state:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "an unsettled call")]
+    fn a_spend_with_a_hold_is_no_settled_reading() {
+        use tod_core::ports::record_store::{Expect, Transaction};
+        use tod_core::records::{Admit, CorrelationId, Hold};
+        use tod_sim::eval::case::Label;
+
+        use super::*;
+        use crate::pairs::{B, case};
+
+        let Pin::Replayable(pinned) = pin(&case("reported", Label::Distinct, &[B])) else {
+            panic!("the case replays")
+        };
+        let world = Agent { world: 0 }.play(&pinned).world;
+        let store = world.ports().record_store;
+        let key = Key::Spend(world.triage.compartment.scope());
+        let stored = store.get(&key).expect("a store that answers");
+        let stored = stored.expect("the scope's spend");
+        let Record::Spend(spend) = stored.record() else {
+            panic!("a spend under a spend key")
+        };
+        let call = CorrelationId::mint(world.now(), 7).expect("an id");
+        let hold = Hold::new(call, Cost::from_billionths(1), world.now());
+        let Admit::Admitted(held) = spend.admit(Cost::from_billionths(u64::MAX), hold) else {
+            panic!("the hold is admitted")
+        };
+        let put = Transaction::new().put(Record::Spend(held), Expect::Version(stored.version()));
+        store.commit(put).expect("the row is put");
+        settled(&world);
+    }
+}
