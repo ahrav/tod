@@ -32,18 +32,20 @@ No command of `tod` makes that call or reads a row's holds (`Line`, `crates/tod/
 - **A store that only the service of `tod serve` wrote** holds no hold, by the last sentence, which holds at both builds
   (`FixedPeer`, `crates/tod/src/serve/peer.rs`). Go on with point 2.
 - **Any other store:** no landed line gives a command. Read the deployment's record of what wrote the store. Stop where
-  a provider was wired, or where the record does not say.
+  a provider was wired, or where the record does not say. Otherwise go on with point 2.
 
 ## 2. The stop
 
-Take step 1 as it stands, to its good end.
+Take step 1 as it stands, to its good end, and keep the unit stopped until point 5.
 
 ## 3. The copy
 
-Take points 1 to 3 of `a-copy-of-the-data-directory.md`, with the names set above. The entry asks for a copy of the
-whole data directory, "taken with the service stopped and every connection to the store closed". Take it ahead of the
-first start attempt and ahead of every word, on the two grounds of point 1 there. Its record ends with the end of
-point 4 here, and its path is the way back of point 7.
+Take points 1 to 3 of `a-copy-of-the-data-directory.md`, with the names set above, ahead of the first start attempt and
+of every word, on the two grounds of its point 1. The entry asks for a copy of the whole data directory, "taken with the
+service stopped and every connection to the store closed". Its record ends with the end of point 4 here.
+
+Write its path down. Behind the good end of point 4 it is the deployment's own copy that step 6 asks for, and point 7
+lays it. From now on write down each `tod pause`, `tod resume` and `tod cancel` too, since step 6 asks for them.
 
 ## 4. The new build's status word
 
@@ -53,12 +55,13 @@ No landed line says where a deployment keeps that binary: read that its `version
 
 - **Good end:** status 0 with the line `store form_level=2 layout=4` (`store`, `crates/tod/src/render.rs`). The word
   leaves the level (played).
-- **Status 0 with `form_level=3`:** the store was raised ahead of this start, so the copy of point 3 is of a raised root
-  and takes no earlier build back. Stop, as at any other level.
+- **Status 0 with `form_level=3`:** the store was raised ahead of this start. The copy of point 3 is then of a raised
+  root, and an earlier build refuses it (point 6). Stop, as at any other level.
 - **Status 1 or 3:** read the line by "The line of a refusal" of step 5. One that holds `are not of one life` takes the
   first procedure from its start. Each row bars the start of point 5 until its act is done, but for the row of the
   pending layout steps, whose act is the start. None is pending on a store of the earlier build, since both builds print
-  `records_layout=4` (played).
+  `records_layout=4` (played). Behind such an act the copy of point 3 can lack what the root took in since: keep it, and
+  begin again at point 2 with a new `at`.
 - **Any other end:** stop.
 
 ## 5. The first start
@@ -67,8 +70,12 @@ Change the unit's program to the new build. No landed line gives that command: r
 the unit starts prints `form_level=3`. Then start the unit by the commands of step 7, and read it as started healthy
 there. These lines write no start by hand.
 
-A start that reads healthy has raised the store (`open`, `crates/tod/src/serve/setup.rs`). So can a refused one, by the
-entry:
+- **Started healthy:** the start has raised the store (`open`, `crates/tod/src/serve/setup.rs`), and the procedure ends
+  here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
+- **Refused:** stop the unit by step 1. Read the line as point 4 reads the word's, and start again by this point behind
+  the act. Take no new copy: from here on it would be of a root that counts as raised.
+
+A refused start can have raised the store, by the entry:
 
 > A start that is refused behind the record store's open, at the spool, the blob root or the listener, or that is killed
 > behind the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start
@@ -76,54 +83,53 @@ entry:
 
 In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
-status word tells it, by `form_level`, only at status 0. Read a refused start's line as point 4 reads the word's.
+status word tells it, by `form_level`, only at status 0, and what it tells changes no act here.
 
 ## 6. The earlier build on a raised, stopped root
 
 A start ends at status 1 with the first line. `tod status` and `tod replace-spool` end at status 1 with the second, and
-`tod pause`, `tod resume` and `tod cancel` with the third, each with its own word for `<word>` (the `Display` of
-`stores::Error`, `crates/tod/src/stores.rs`, read at `42252c27a131`):
+`tod pause`, `tod resume` and `tod cancel` with the third, each with its own word for `<word>`. The lines were read at
+`42252c27a131`: the `Display` of `stores::Error`, `crates/tod/src/stores.rs`, behind the openings of `main`,
+`crates/tod/src/main.rs`, of `said`, `crates/tod/src/serve.rs`, and of `Refusal::new`, `crates/tod/src/serve/health.rs`.
 
     tod serve: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
     tod <word>: the stores did not open: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
     tod <word>: the stores did not open: the record store's form level 3 is newer than this binary's form level 2
 
 In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. Behind any of these
-lines stop the unit by step 1. Then take point 5 again, or point 7.
+lines stop the unit by step 1. Then take point 5 again where the new build is to run, or point 7 where the earlier one
+is.
 
 ## 7. The way back, by the copy alone
 
-The entry says: "Everything committed behind the copy is lost with the rollback. A copy of the record store alone is not
-enough, since a start compares the stored cursor with the spool." These lines give no other way back.
+Take this point where the deployment goes back to the earlier build. The entry says: "Everything committed behind the
+copy is lost with the rollback. A copy of the record store alone is not enough, since a start compares the stored cursor
+with the spool." These lines give no other way back.
 
 1. Stop the unit by step 1.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
    and a start of the new build raises the laid copy. No landed line gives that command: read that the `version` of the
    `tod` that the unit starts prints `form_level=2`.
-3. Take step 6 as it stands, with the copy of point 3. Its status word, by the earlier build, then prints
-   `store form_level=2` (played).
+3. Take step 6 as it stands, with the copy of point 3. Where it says "at the refusal", read the stop of act 1. Its
+   status word, by the earlier build, prints `store form_level=2` (played).
 4. Start the unit by step 7.
 
 ## Cleanup
 
 "Cleanup after recovery" of the first procedure keeps the copy of point 3 until the recorded word of whoever owns the
-deployment. The directory that step 6 moved is the raised root, and it is kept, since a start ran on it.
+deployment. Its removal ends the way back of point 7. The directory that step 6 moved is the raised root, and it is
+kept, since a start ran on it.
 
 ## What was measured
 
 *Played:* a play of 27 December 2026 by release builds of `42252c27a131` (the earlier build) and `65c0137e8a28` (the new
 build) on scratch roots of one host (aarch64, XFS, `cp` 8.32, `diff` 3.8), with no unit and no feed. No start had a key
 named, so one that nothing earlier refused ended at status 1 with `tod serve: listener: the key reference: absent`,
-behind its open of the stores. `crates/tod/src` is equal at both commits.
+behind its open of the stores. The rows that the text marks so, or gives as "in the play", are of this play.
 
-- **The builds (the state, point 4).** The `version` of each printed its level, and both printed `records_layout=4`.
-- **The new build (points 4 and 5).** Its status word ended at status 0 with `store form_level=2 layout=4` and left the
-  level. A start refused at the listener left `store form_level=3`.
-- **The earlier build on the raised root (point 6).** The start and the five words ended with the lines of point 6.
-  Measured on 27 December 2026 on one host and XFS, two runs, with starts that ran the service's library entry by a test
-  program of their own: builds of `7ca134c7b9d6` and `7ff3483cc338` ended 48 words and 8 starts a run on raised roots
-  with that text.
-- **The way back (point 7).** Behind step 6 the status word of the earlier build printed `store form_level=2`.
+*Measured* on 27 December 2026 on one host and XFS, two runs, with starts that ran the service's library entry by a test
+program of their own: builds of `7ca134c7b9d6` and `7ff3483cc338` ended 48 words and 8 starts a run on raised roots with
+the text of point 6.
 
 **Not played:** this page under a unit; a fed root; a start that served; the flush session; the room check; a removal;
 step 6's two `sqlite3` reads, its pause, resume and cancels; the way back with the keys counted; the drain; a kill

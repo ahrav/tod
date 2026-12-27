@@ -17,7 +17,8 @@ rows of 27 December 2026 under "What was measured" of the two pages, which give 
 - **The copy is read back by `diff` ahead of any word, and the deployment's record holds the ends (point 3).** Status 0
   says that `diff` read the same names and bytes in both. It says nothing of a mode, of an owner or of whether the
   directory was sound. Played: behind the first word the same command ended at status 1 on a copy that had read status 0.
-  So from that word on the record alone tells what was read.
+  So from that word on the record alone tells what was read. It ends with the next `tod status` on the data directory,
+  whose status judges no copy.
 - **In a new root `var` and `var/tod` are made at mode 0700 as the service's user (point 4).** This words for an operator
   what `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md` asks of a deployment: "The deployment starts
   the service on a root whose `var` and `var/tod` do not stand or stand at mode 0700". Played on both builds: at 0755
@@ -25,11 +26,9 @@ rows of 27 December 2026 under "What was measured" of the two pages, which give 
   `tod serve: root: <new>/var: a directory, mode 0755, user <uid>: permission denied`, the line whose form
   `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` gave.
 - **A copy taken under a running service is discarded, whatever `tod status` reads on it (point 5).** Measured at
-  `c48f2880e4eb` and `7ca134c7b9d6`: of 32 such copies 31 read status 0 and started healthy, and 28 of them were broken.
-  With two sets side by side 8 of 8 were refused. Measured at `8257a110fe50`: 11 of 66 copies of a 19 MB record store,
-  and 3 of 6 of a 99 MB one, read status 0, started healthy and failed the integrity check, and so did 0 of 19 of a
-  store whose record table's last interior page was less full. The first procedure's row "A copy with no lease", at
-  `7ca134c7b9d6`, stands beside these.
+  `c48f2880e4eb` and `7ca134c7b9d6`, each set alone on the host: of 32 such copies, the main file read over 6 s on a log
+  of the first filling, 31 read status 0 and started healthy, and 28 of them were broken. The page's row "A copy under a
+  running service" gives the rest, with the settings at which such copies were refused.
 - **For a refused comparison that leads to a laying, the act is the whole directory of one copy (point 6).** No file of a
   store is moved or removed by hand, and no file of a copy is laid into a data directory that stands. Measured on the
   production lines of issue 528's change laid on `7ff3483cc338`: a refused record log moved aside left a refused start in
@@ -52,15 +51,12 @@ rows of 27 December 2026 under "What was measured" of the two pages, which give 
 ## The sentence that this entry ends
 
 `docs/runbook/a-start-refused-by-the-word-rows.md`, step 6: "These lines take no such copy and name no place for one."
-The page of a copy takes it now, and lays it beside the data directory on the same volume. A place elsewhere is still
-named by no line. Its home is the decision entry of the ticket that deploys.
+The page of a copy now says how one is taken, read back, kept and discarded, beside the data directory on its volume. No
+line names another place: its home is the decision entry of the ticket that deploys.
 
-## Limits
+## The limit
 
-- The builds' own open is no check of a copy taken under a running service. The service's open reads the pages that a
-  statement touches and no more (`validate`, `crates/tod-store-sqlite/src/lib.rs`). Neither the length of the copy's read
-  nor the size of the store bounds what it misses, and a refusal seen on one try is no evidence for the next. The stop
-  ahead of the copy is the one guard.
-- No landed line changes a unit's program, says where a deployment keeps a second build, or gives the unit of a new root.
-  The pages say so at each such step and name what the operator reads instead.
-- What was not played stands on each page under "What was measured".
+The builds' own open is no check of a copy taken under a running service. The open reads the pages that a statement
+touches, and the comparison ahead of it those that a log leads to (`validate` and `read_pair`,
+`crates/tod-store-sqlite/src/lib.rs`). Neither reads the whole file, and neither the length of the copy's read nor the
+size of the store bounds what they miss. The stop ahead of the copy is the one guard.
