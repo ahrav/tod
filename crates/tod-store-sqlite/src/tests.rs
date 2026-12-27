@@ -12060,6 +12060,37 @@ mod directory_sync {
                     "a failed read of the second piece"
                 );
             }
+
+            #[test]
+            fn a_mark_and_a_page_number_of_256_are_read_by_their_whole_fields() {
+                for anew in [false, true] {
+                    let kill = Kill::of(anew, &[0, 0, 0]);
+                    let (ahead, last) = (kill.ends[1] - 1, kill.ends[2] - 1);
+                    assert_eq!(last, ahead + 1, "two commits of one frame");
+                    let ends = [ahead, last].map(|frame| marked(&kill.log[at(frame)..]));
+                    assert_eq!(ends, [true; 2], "each frame ends a commit");
+                    kill.opens(&kill.log, 3, &format!("the log as left; anew: {anew}"));
+                    let mut log = kill.log.clone();
+                    log[at(ahead) + 4..at(ahead) + 8].copy_from_slice(&[0, 0, 1, 0]);
+                    let what = format!("a mark of 256 in the failing frame; anew: {anew}");
+                    kill.refuses(&log, &what);
+                    for (field, name) in [(4, "a mark"), (0, "a page number")] {
+                        let mut log = kill.changed(at(ahead) + PAGE_BYTE);
+                        let (frame, stored) = (at(last), at(ahead) + STORED_SUM);
+                        log[frame + field..frame + field + 4].copy_from_slice(&[0, 0, 1, 0]);
+                        let words = log[stored..stored + 8].as_chunks::<4>().0;
+                        let sum = [words[0], words[1]].map(u32::from_be_bytes);
+                        let big = log[3] & 1 == 1;
+                        let sum = crate::checksum(sum, &log[frame..frame + 8], big);
+                        let sum = crate::checksum(sum, &log[frame + 24..frame + FRAME], big);
+                        let sum = sum.map(u32::to_be_bytes).concat();
+                        log[frame + 16..frame + 24].copy_from_slice(&sum);
+                        let what = format!("{name} of 256 in the later frame; anew: {anew}");
+                        kill.refuses(&log, &what);
+                    }
+                    remove(&kill.dir);
+                }
+            }
         }
     }
 
