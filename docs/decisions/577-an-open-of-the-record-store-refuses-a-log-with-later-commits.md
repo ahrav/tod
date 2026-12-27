@@ -71,8 +71,9 @@ file's page size gives, up to the first one above 0. Such a frame refuses the op
 engine's index", and the step has written and synced nothing. A log of zeros alone opens as before, and so does a log
 with no whole frame behind its header.
 
-No sound log holds that state: the engine writes and syncs the header ahead of the first frame's write, so a kill or a
-power cut on a device that keeps its syncs leaves no header without the magic ahead of a frame with a page number.
+No sound log holds that state where a power cut leaves each block old or new: the engine writes and syncs the header
+ahead of the first frame's write, so a kill or a power cut of that kind on a device that keeps its syncs leaves no
+header without the magic ahead of a frame with a page number.
 
 The rule narrows the whole-header rule of `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` for the
 record store alone. The spool and the blob store keep theirs until the ticket on the log's first block.
@@ -170,6 +171,10 @@ them, and 22 with 3 gone, where the block starts in the commit ahead of that fra
   stale stored sum, where the header crosses a block's edge at its byte 8 or 16. The frame fails and holds a mark. Where
   the stale frames behind it chain from its stored sum to their own mark, the open refuses. No answered commit is lost.
   Read, not laid.
+- A device that hands back zeros for the log's first block, cut inside the header's write of a log that started anew,
+  leaves a header of zeros ahead of the earlier filling's numbered frames on a store that lost no commit. The open
+  refuses that root with "compare the log with the engine's index" and writes nothing, where the build ahead of this
+  change opened it: read, not laid. Entry 455 already refuses that cut where the header's bytes fail their sum.
 - A log whose only whole frame lies under the zeros names no page. With its first 4,096 bytes zero and that one frame
   behind the header, the log opens and its commit is gone, 3 of 3.
 - An earlier filling's header is whole, and the engine takes its index's salts from it. Each frame of the present
