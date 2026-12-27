@@ -1866,6 +1866,24 @@ mod tests {
             assert_eq!(calls, every, "{mains:?}: each store in its turn");
         }
 
+        let failed = Error::Log(next.clone(), ErrorKind::TimedOut);
+        let lost = Error::Held(next.clone());
+        for (failed_at, lost_part, ended, last) in [
+            (Some("advise next main"), None, failed, "advise next main"),
+            (None, Some("next main"), lost, "leased next main 3"),
+        ] {
+            fs::write(&index, [7; 200]).expect("an index");
+            let plan = Plan {
+                failed_at,
+                lost: lost_part,
+                ..second("index")
+            };
+            let (answer, calls) = step(&[short.clone(), next.clone()], plan);
+            assert_eq!(answer, Err(ended), "{last}: behind the cut of a store");
+            assert_eq!(calls.last().map(String::as_str), Some(last));
+            assert_eq!(fs::read(&index).expect("the index"), [7; 3], "{last}");
+        }
+
         let other = case.path().join("other");
         let left = |leg: &str, length: u64| {
             let (answer, _) = step(one, second("index"));
@@ -1949,6 +1967,11 @@ mod tests {
         fs::write(&index, [7; 200]).expect("the index at its length");
         assert_eq!(cut(), Ok(()), "the index that was looked at");
         assert_eq!(fs::read(&index).expect("the index"), [7; 3]);
+        let short = fs::symlink_metadata(&index).expect("the look at three bytes");
+        fs::remove_file(&index).expect("the index leaves its name");
+        let unopened = super::cut_named(&index, &short).map_err(|error| error.kind());
+        assert_eq!(unopened, Ok(()), "an index of three bytes is not opened");
+        fs::write(&index, [7; 3]).expect("an index for the removal");
         case.remove(&[index, other], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
@@ -2083,11 +2106,62 @@ mod tests {
         );
         assert_eq!(moved, Err(Error::Moved(unjudged.clone())));
         assert_eq!(index(&unjudged), [7; 200], "a log that moved");
+
+        fs::write(super::beside(&judged, "-shm"), [7; 200]).expect("an index");
+        let unread = super::drop_logs(
+            std::slice::from_ref(&judged),
+            |path| File::open(path).map(Some),
+            |_| Ok(true),
+            |file| {
+                stepped("leased", file);
+                Ok(true)
+            },
+            |main, _, _| {
+                let first = STEPS.with_borrow(Vec::is_empty);
+                stepped("read", main);
+                first.then_some(None)
+            },
+        );
+        assert_eq!(unread, Ok(()), "a second read that could not judge");
+        let steps = ["read next main", "read next main"];
+        let backs = ["leased next main", "leased next log"];
+        assert_eq!(STEPS.take(), [steps, backs].concat());
+        assert_eq!(index(&judged), [7; 200], "no cut at such a read");
         case.remove(
             &[files(&unjudged), files(&judged)].concat(),
             &[case.path().to_path_buf()],
         )
         .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn a_look_at_the_index_that_fails_ends_the_step_for_any_user() {
+        let case = scratch("uncut-look");
+        let long = case.path().join("b".repeat(252));
+        let log = case.path().join("a-wal");
+        fs::write(&long, "").expect("a main file");
+        fs::write(&log, "x").expect("a log of one byte");
+        SHORT.set(log.clone());
+        READS.set(0);
+        let answer = super::drop_logs(
+            std::slice::from_ref(&long),
+            |path| {
+                let is_log = path.to_string_lossy().ends_with("-wal");
+                let log = SHORT.with_borrow(Clone::clone);
+                File::open(if is_log { log.as_path() } else { path }).map(Some)
+            },
+            |_| Ok(true),
+            |_| Ok(true),
+            |_, _, _| {
+                READS.set(READS.get() + 1);
+                Some((READS.get() == 2).then_some("index"))
+            },
+        );
+        assert_eq!(READS.get(), 2, "one read ahead of the advices, one behind");
+        let uncut = Error::Uncut(long.clone(), ErrorKind::InvalidFilename);
+        assert_eq!(answer, Err(uncut));
+        case.remove(&[long, log], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 
     #[test]

@@ -10950,7 +10950,7 @@ mod the_status_judges_a_root_as_a_start_does {
         use std::io;
         use std::ops::Range;
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
         use std::path::PathBuf;
         use tod::serve::host::HostFns;
         use tod::serve::setup;
@@ -10987,8 +10987,12 @@ mod the_status_judges_a_root_as_a_start_does {
             VOLUME.set(files.map(|(path, bytes)| (path, bytes.to_vec())).to_vec());
         }
 
+        fn advised(file: &File) -> io::Result<PathBuf> {
+            fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        }
+
         fn from_the_volume(file: &File) -> io::Result<bool> {
-            let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let path = advised(file)?;
             let cached = usize::try_from(file.metadata()?.len()).expect("a length");
             VOLUME.with_borrow(|volume| {
                 let kept = volume.iter().find(|(name, _)| *name == path);
@@ -11040,6 +11044,30 @@ mod the_status_judges_a_root_as_a_start_does {
             EventId::mint(at, u128::from(n) + 1).expect("an event id")
         }
 
+        fn event(n: u64, scope: ScopeId) -> Event {
+            let key = DeliveryKey::new(&format!("event-{n}")).expect("a key");
+            Event::new(
+                event_id(n),
+                DeliveryId::new(support::source(), key),
+                EventKind::new("feed.mail").expect("a kind"),
+                ContentHash::of(&n.to_be_bytes()),
+                scope,
+                CompartmentId::of(scope),
+                Timestamp::from_millis(START),
+            )
+        }
+
+        fn sound(main: &Path) {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let second = rusqlite::Connection::open_with_flags(main, flags);
+            let second = second.expect("a connection of the case");
+            let found = second.query_row("PRAGMA main.integrity_check", [], |row| {
+                row.get::<_, String>(0)
+            });
+            assert_eq!(found.as_deref(), Ok("ok"), "{main:?}");
+        }
+
         struct Records {
             case: Case,
             main: PathBuf,
@@ -11063,17 +11091,8 @@ mod the_status_judges_a_root_as_a_start_does {
 
             fn commit(&self, events: Range<u64>) {
                 for n in events {
-                    let key = DeliveryKey::new(&format!("event-{n}")).expect("a key");
-                    let event = Event::new(
-                        event_id(n),
-                        DeliveryId::new(support::source(), key),
-                        EventKind::new("feed.mail").expect("a kind"),
-                        ContentHash::of(&n.to_be_bytes()),
-                        self.scope,
-                        CompartmentId::of(self.scope),
-                        Timestamp::from_millis(START),
-                    );
-                    let put = Transaction::new().put(Record::Event(event), Expect::Absent);
+                    let event = Record::Event(event(n, self.scope));
+                    let put = Transaction::new().put(event, Expect::Absent);
                     self.store.commit(put).expect("one event a commit");
                 }
             }
@@ -11091,9 +11110,14 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         fn present(opened: &setup::Opened, events: Range<u64>) -> Vec<u64> {
+            let scope = support::registered(&*opened.records);
             let stands = |n: &u64| {
                 let row = opened.records.get(&Key::Event(event_id(*n)));
-                row.expect("a read by key").is_some()
+                let row = row.expect("a read by key");
+                if let Some(row) = &row {
+                    assert_eq!(row.record(), &Record::Event(event(*n, scope)), "event {n}");
+                }
+                row.is_some()
             };
             events.filter(stands).collect()
         }
@@ -11128,11 +11152,12 @@ mod the_status_judges_a_root_as_a_start_does {
 
         #[test]
         fn s10_a_start_over_lost_last_writes_reads_each_event_ahead_of_the_loss() {
-            let (case, ..) = lost_last_writes("lost-writes-last");
+            let (case, main, ..) = lost_last_writes("lost-writes-last");
             let opened = judged(&case).expect("the start comes up");
             let ahead: Vec<u64> = (0..15).collect();
             assert_eq!(present(&opened, 0..63), ahead);
             drop(opened);
+            sound(&main);
             case.finish();
         }
 
@@ -11157,12 +11182,9 @@ mod the_status_judges_a_root_as_a_start_does {
         fn s10_a_start_behind_an_advice_that_failed_on_the_log_is_refused_by_tail() {
             let (case, main, _, cached) = lost_last_writes("lost-writes-last-advice");
             let failing = HostFns {
-                advise: |file| {
-                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-                    match path.to_string_lossy().ends_with("-wal") {
-                        true => Err(io::ErrorKind::TimedOut.into()),
-                        false => from_the_volume(file),
-                    }
+                advise: |file| match advised(file)?.to_string_lossy().ends_with("-wal") {
+                    true => Err(io::ErrorKind::TimedOut.into()),
+                    false => from_the_volume(file),
                 },
                 ..fns()
             };
@@ -11193,34 +11215,34 @@ mod the_status_judges_a_root_as_a_start_does {
             refused_with(case, &main, &cached.0[2], &found, INDEX);
         }
 
-        #[test]
-        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
-            let records = Records::new("lost-writes-pass");
+        fn lost_pass(name: &str, more: u64) -> (Case, PathBuf, Image, Image) {
+            let records = Records::new(name);
             records.commit(0..12);
             pass(&records.main);
             records.commit(12..20);
             let before = records.image();
             pass(&records.main);
+            records.commit(20..20 + more);
             let (case, main, cached) = records.killed();
             assert!(before.0[0] != cached.0[0], "the pass wrote the main file");
             holds(&main, &before.0[0], &cached.0[1]);
+            (case, main, before, cached)
+        }
+
+        #[test]
+        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
+            let (case, main, ..) = lost_pass("lost-writes-pass", 0);
             let opened = judged(&case).expect("the start comes up");
             let every: Vec<u64> = (0..20).collect();
             assert_eq!(present(&opened, 0..20), every);
             drop(opened);
+            sound(&main);
             case.finish();
         }
 
         #[test]
         fn s12_a_start_behind_a_lease_that_was_lost_ahead_of_the_cut_is_refused_by_index() {
-            let records = Records::new("lost-writes-pass-lease");
-            records.commit(0..12);
-            pass(&records.main);
-            records.commit(12..20);
-            let before = records.image();
-            pass(&records.main);
-            let (case, main, cached) = records.killed();
-            holds(&main, &before.0[0], &cached.0[1]);
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-lease", 0);
             let unleased = HostFns {
                 leased: |_| Ok(false),
                 ..fns()
@@ -11233,20 +11255,13 @@ mod the_status_judges_a_root_as_a_start_does {
 
         #[test]
         fn s12_a_start_whose_first_read_could_not_judge_a_lost_pass_is_refused_by_index() {
-            let records = Records::new("lost-writes-pass-unjudged");
-            records.commit(0..12);
-            pass(&records.main);
-            records.commit(12..20);
-            let before = records.image();
-            pass(&records.main);
-            let (case, main, cached) = records.killed();
-            holds(&main, &before.0[0], &cached.0[1]);
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-unjudged", 0);
             let [index, aside] = ["-shm", "-aside"].map(|end| beside(&main, end));
             fs::rename(&index, &aside).expect("the index leaves its name");
             std::os::unix::fs::symlink(&aside, &index).expect("a link at the index's name");
             let late = HostFns {
                 advise: |file| {
-                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                    let path = advised(file)?;
                     if !path.to_string_lossy().ends_with("-wal") {
                         fs::rename(beside(&path, "-aside"), beside(&path, "-shm"))?;
                     }
@@ -11261,16 +11276,9 @@ mod the_status_judges_a_root_as_a_start_does {
         #[test]
         fn s13_a_lost_pass_behind_a_log_that_started_anew_refuses_the_start() {
             for more in [1, 3] {
-                let records = Records::new(&format!("lost-writes-anew-{more}"));
-                records.commit(0..12);
-                pass(&records.main);
-                records.commit(12..20);
-                let before = records.image();
-                pass(&records.main);
-                records.commit(20..20 + more);
-                let (case, main, cached) = records.killed();
+                let name = format!("lost-writes-anew-{more}");
+                let (case, main, before, cached) = lost_pass(&name, more);
                 assert!(before.0[1][..32] != cached.0[1][..32], "a log anew");
-                holds(&main, &before.0[0], &cached.0[1]);
                 refused_with(case, &main, &cached.0[2], TAIL, TAIL);
             }
         }
@@ -11309,12 +11317,7 @@ mod the_status_judges_a_root_as_a_start_does {
         fn reads_every_spooled(opened: &setup::Opened) {
             let batch = opened.spool.read(&support::source(), Position::START, 64);
             let batch = batch.expect("a read of the spool");
-            let keys: Vec<&str> = batch
-                .arrivals()
-                .iter()
-                .map(|one| one.key().as_str())
-                .collect();
-            assert_eq!(keys, SPOOLED);
+            assert_eq!(batch.arrivals(), SPOOLED.map(support::arrival));
         }
 
         #[test]
@@ -11329,6 +11332,7 @@ mod the_status_judges_a_root_as_a_start_does {
             let opened = judged(&case).expect("the start comes up");
             reads_every_spooled(&opened);
             drop(opened);
+            sound(&main);
             case.finish();
         }
 
@@ -11467,7 +11471,7 @@ mod the_status_judges_a_root_as_a_start_does {
             holds(&main, &cached.0[0], &log);
             let ending = HostFns {
                 advise: |file| {
-                    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                    let path = advised(file)?;
                     from_the_volume(file)?;
                     match path.to_string_lossy().ends_with("-wal") {
                         true => Err(io::ErrorKind::TimedOut.into()),
@@ -11507,10 +11511,29 @@ mod the_status_judges_a_root_as_a_start_does {
             let laid = bytes_under(&data);
             let holder = File::open(&main).expect("a second handle");
             let held = tod::stores::Error::Held(main.clone());
-            assert_eq!(fns.drop_logs(&mains), Err(held));
+            assert_eq!(fns.drop_logs(&mains), Err(held.clone()));
             assert_eq!(ADVICES.get(), 0, "no advice beside the holder");
             assert!(bytes_under(&data) == laid, "the step changed a file");
             drop(holder);
+            let met = HostFns {
+                advise: |file| {
+                    let path = advised(file)?;
+                    if !path.to_string_lossy().ends_with("-wal") {
+                        let mut options = File::options();
+                        options
+                            .read(true)
+                            .custom_flags(tod_store_sqlite::READ_FLAGS);
+                        assert!(options.open(&path).is_err(), "an open that meets the lease");
+                    }
+                    VOLUME.with_borrow(|volume| fs::write(&volume[0].0, &volume[0].1))?;
+                    Ok(true)
+                },
+                ..HostFns::system()
+            };
+            assert_eq!(met.drop_logs(&mains), Err(held));
+            let kept = fs::read(&index).expect("the index");
+            assert!(kept == cached.0[2], "a cut behind a lease that an open met");
+            fs::write(&index, &before.0[2]).expect("the index from ahead of the pass");
             assert_eq!(fns.drop_logs(&mains), Ok(()));
             assert_eq!(ADVICES.get(), 2, "the main file and its log");
             assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");

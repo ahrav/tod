@@ -13722,6 +13722,23 @@ mod directory_sync {
             }
 
             #[test]
+            fn a24_a_held_pair_whose_rows_cannot_load_a_page_is_not_judged() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-held-unread-page", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let files = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                for (length, answer) in [(files.main.len(), Some(None)), (2_048, None)] {
+                    let dir = image(&files.main[..length], &files.log[..32], &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    assert_eq!(read, answer, "a main file of {length} bytes");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
             fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
                 let clock = rising();
                 let (dir, _, tree) = seed("rows-unread-page", &clock);
