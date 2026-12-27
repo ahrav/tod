@@ -16,7 +16,8 @@ use super::{
     summed,
 };
 use crate::{
-    FILE_NAME, HOLD, IntakeSpool, OpenError, Share, Source, index_header, rewrite, told, walk,
+    FILE_NAME, HOLD, IntakeSpool, OpenError, Share, Source, compare, index_header, rewrite, told,
+    walk,
 };
 
 const FRAME: usize = 4_120;
@@ -644,6 +645,48 @@ fn a_failed_read_of_the_walk_refuses_the_open_at_the_logs_step_with_the_systems_
     };
     assert_eq!(answer, Err(failed), "the walk's first read");
     assert_eq!(positioned(), [("read", 0, 32)], "no write of the log");
+    assert!(files(&kill.dir) == (kill.main.clone(), log), "both files");
+    kill.case.remove();
+}
+
+#[test]
+fn at_a_count_of_0_the_walk_runs_beside_an_index_that_holds_the_logs_salts_alone() {
+    let kill = Kill::of(false, "aaa");
+    let log = kill.changed(place(0) + PAGE_BYTE);
+    kill.lay(&log);
+    let main = kill.dir.join(FILE_NAME);
+    let share = Share::take(&main);
+    let mut file = File::options();
+    let file = file.read(true).write(true).open(log_of(&kill.dir));
+    let file = file.expect("open the log");
+    let salted = |salts: &[u8]| {
+        let mut copy = super::made(0);
+        copy[32..40].copy_from_slice(salts);
+        let sum = summed(cfg!(target_endian = "big"), (0, 0), &copy[..40]);
+        copy[40..44].copy_from_slice(&sum.0.to_ne_bytes());
+        copy[44..48].copy_from_slice(&sum.1.to_ne_bytes());
+        [copy.clone(), copy, vec![0; 40]].concat()
+    };
+    let mut first = log[16..24].to_vec();
+    first[0] ^= 1;
+    let mut second = log[16..24].to_vec();
+    second[7] ^= 1;
+    for (salts, answer) in [
+        (&log[16..24], Err(REFUSED)),
+        (&first, Ok(())),
+        (&second, Ok(())),
+    ] {
+        fs::write(index_of(&kill.dir), salted(salts)).expect("write the index");
+        let source = Source {
+            frame: 4_120,
+            root: kill.root,
+            base: BASE.cast_signed(),
+            admitted: 0,
+        };
+        let found = compare(share.as_ref(), &main, &file, source, &File::sync_all);
+        assert_eq!(found, answer, "an index of the salts {salts:?}");
+    }
+    drop(share);
     assert!(files(&kill.dir) == (kill.main.clone(), log), "both files");
     kill.case.remove();
 }
