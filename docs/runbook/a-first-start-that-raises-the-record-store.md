@@ -91,12 +91,10 @@ ahead of the raise:
 loses everything committed behind the copy. Where the raise is to wait, say so here, behind the good ends of point 4:
 leave the unit's program as it is and start the unit by step 7 (second play). A later raise begins at "Set the names".
 
-Change the unit's program to the new build. No landed line gives that command: read that the `version` of the `tod` that
-the unit starts prints `form_level=3`. That is the program that the manager holds for the unit:
-`systemctl show -p ExecStart <unit>` prints its path behind `path=`. An edited unit file counts only once the manager has
-loaded it (`daemon-reload`, `systemctl(1)`), and on a stopped unit that command printed an edited drop-in's program ahead
-of `daemon-reload` too (second play). So have the manager load the edit first, and then read the path. Then start
-the unit by the commands of step 7, and read it as started healthy there. These lines write no start by hand.
+Change the unit's program to the new build. No landed line gives a command for that change or for identifying the loaded
+executable. Read the deployment's record that the manager loaded the change and the absolute path of the program it
+will start. Run that program's `version`: it must print `form_level=3`. If either the record or the version does not
+match, stop. Then start the unit by the commands of step 7, and read it as started healthy there.
 
 - **Started healthy:** the start has raised the store (`open`, `crates/tod/src/serve/setup.rs`), and the procedure ends
   here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
@@ -149,8 +147,9 @@ with the spool." These lines give no other way back.
 
 1. Stop the unit by step 1.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
-   and a start of the new build raises the laid copy. No landed line gives that command: read, by the command of point 5,
-   that the `version` of the `tod` that the unit starts prints `form_level=2`.
+   and a start of the new build raises the laid copy. No landed line gives that command. As at point 5, read the loaded
+   change and the executable's absolute path from the deployment's record. Its `version` must print `form_level=2`;
+   otherwise, or if the record does not identify the loaded executable, stop before laying the copy.
 3. Take step 6 as it stands, with the copy of point 3, behind the stop that point 3 of `a-copy-of-the-data-directory.md`
    puts ahead of step 6. Where it says "at the refusal", read "at the stop of item 1 above". Its status word, by the
    earlier build, prints `store form_level=2` (played). A word of the earlier build that ended at status 1 on the raised
@@ -201,8 +200,8 @@ printed. The text marks what it took from this play as "second play". A row is o
   answered 202 ahead of the copy, 1,200 of 1,200 and 1,425 of 1,425 were handled once. Of those answered behind it, 400
   of 400 and 1,000 of 1,000 were absent. One probe beside the acts said again the cancel that point 6 had refused: it
   ended at status 1 with `tod cancel: <id>: no task stands at the id`, the end at which step 6 keeps the unit stopped.
-- **The program that the manager holds (points 5 and 7).** `systemctl show -p ExecStart` ended at status 0. Its rows, and
-  the probe on a stopped unit, stand on the page of a copy, as does the removal of a copy aside.
+- **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
+  rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
 
 **Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`; a read of the holders with root's rights; a
 host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`

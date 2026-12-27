@@ -8,9 +8,7 @@ the one way back to an earlier build. This entry decides the rules of the runboo
 `docs/runbook/a-copy-of-the-data-directory.md`. A point is a point of the page named. *Played* and *measured* are the
 rows of 27 December 2026 that the two pages give, with their setting under "What was measured". A session that built
 neither page played both at `dc315488ed94`: 18 plays, 397 acts, 353 at their good end, 39 at another end that the page
-names, 4 at neither and 1 unrun at a password prompt. The lines of the pages that changed behind that play are commands
-that it ran, ends that it read, or sentences that send an operator to a stop or to a record, and they were not played
-again.
+names, 4 at neither and 1 unrun at a password prompt. Those results describe the procedures at that commit.
 
 ## The rules of a copy
 

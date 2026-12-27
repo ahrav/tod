@@ -90,13 +90,11 @@ the copy is kept. A start behind a copy that lacks files can read healthy: measu
 blob file of an earlier moment beside later records started healthy with 40 of 960 named blobs absent and no line.
 
 The ends of the taking close with the next `tod status` on `<data>`. Ahead of a raise that is point 4 of the page of the
-raise: go there. Otherwise it is:
+raise: go there. Otherwise run the `tod` that the unit starts (`README.md`). No landed line gives a command to identify
+that executable. Read its absolute path from the deployment's record of the unit configuration loaded by the manager.
+If the record does not identify it, stop. Use that path in place of `tod` below:
 
     env -u TOD_FRONT_FOR tod status "$data"
-
-Run the `tod` that the unit starts (`README.md`): `systemctl show -p ExecStart <unit>` prints its path behind `path=`. On
-a stopped unit it printed an edited drop-in's program ahead of `daemon-reload` (second play), so that path need not be the
-program that last ran.
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
@@ -130,6 +128,10 @@ While the unit of `<root>` still runs, set the name:
 Good end: status 0 with the path. Any other end: the path is wrong; correct it and run the command again. Where the shell
 answers a later command with a line on `new`, run this one again and then that command. `df -h "$new"` prints the mount
 point in its last column. `xfs_info <mount point>` ends at status 0 on XFS: at any other end take another `<new>`.
+
+Before stopping either unit, check that the printed `new` is outside `data`: it must neither equal the recorded path
+nor begin with that path followed by `/`. If it names the same directory or a directory below it through another mount,
+the same rule holds. If the paths overlap this way or their relationship is unknown, stop without creating `var`.
 
 No landed line gives the unit that starts there, *the new unit*: read instead that
 `systemctl show -p WorkingDirectory <the new unit>` prints `<new>` behind `WorkingDirectory=`. Where it prints another
@@ -218,8 +220,9 @@ discarded one there keeps its mark. Each kept copy can take room later (point 2)
 scratch roots of one host (aarch64, XFS, `cp` 8.32, `diff` 3.8), with no unit and no feed. The rows that the text marks
 so are of this play, and so are the command that names a new root, the making of its two directories by one `mkdir`, the
 copy's command there and both read backs, with no guard on a name. *Run in the review of these lines,* on 27 December 2026
-on scratch directories of one host (aarch64, XFS): the command that makes a new root with its mark and the one that takes
-the mark away, each at status 0. Over a `var` that stands or is a link the first ended at status 1 and made nothing. No
+on scratch directories of one host (aarch64, XFS), using the commands recorded in `dc315488ed94`: the command that makes
+a new root with its mark and the one that takes the mark away, each at status 0. Over a `var` that stands or is a link
+the first ended at status 1 and made nothing. No
 start and no word ran there.
 
 *The second play:* on 27 December 2026 a session that built neither this page nor the page of the raise played both at
@@ -236,9 +239,9 @@ play". A row is one run where it gives no count:
   ended at status 0 with the path, each `syncfs` gave the prompt back with no line, and each read back ended at status 0
   with no line. The unrun act is the read of the holders with root's rights. Without them it ended at status 1 with no
   line, 10 times of 10, and the session went on.
-- **The word that closes the taking (point 3): 15 acts, all good,** in two runs. `systemctl show -p ExecStart` ended at
-  status 0, `tod status` by the path that it printed ended at status 0, and the start read healthy twice. The print on a
-  stopped unit ahead of `daemon-reload` is one probe beside the acts.
+- **The word that closes the taking (point 3): 15 acts, all good,** in two runs. The manager reported the executable's
+  path, `tod status` by that path ended at status 0, and the start read healthy twice. In a separate probe on a stopped
+  unit the manager reported an edited drop-in's program before reload.
 - **The start on a new root (point 4): 101 acts, 91 good, 10 at another named end.** Behind the modes of point 4 the start
   read healthy twice, and 1,600 of 1,600 keys were handled once there. With `var` and `var/tod` at 0755, once by the new
   build and once by the earlier one, `tod status` on the copy ended at status 0. The start was refused with the line of
