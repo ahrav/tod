@@ -56,26 +56,29 @@ struct Progress {
     ended: bool,
     first_count: Option<i64>,
     rows: Vec<String>,
-    posts: Vec<(usize, thread::JoinHandle<Vec<u8>>)>,
     silent: Vec<&'static str>,
 }
 
 type Shared = Arc<Mutex<Progress>>;
 
-fn request(stream: &mut impl Read) -> io::Result<(String, String)> {
+fn request(stream: &mut impl Read) -> io::Result<(String, Vec<u8>)> {
     let mut stream = BufReader::new(stream);
     let mut head = Vec::new();
     let mut room = stream.by_ref().take(KEPT);
     loop {
         let mut line = String::new();
         room.read_line(&mut line)?;
-        if !line.ends_with('\n') {
+        if !line.ends_with("\r\n") {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        match line.trim_end_matches("\r\n") {
-            "" => break,
-            line => head.push(line.to_owned()),
+        line.truncate(line.len() - 2);
+        if line.is_empty() {
+            break;
         }
+        if line.contains(['\\', '|']) {
+            line = line.replace('\\', "\\\\").replace('|', "\\|");
+        }
+        head.push(line);
     }
     let length = head
         .iter()
@@ -84,12 +87,11 @@ fn request(stream: &mut impl Read) -> io::Result<(String, String)> {
     let length = length.filter(|&length| length as u64 <= KEPT);
     let mut body = vec![0; length.ok_or(ErrorKind::InvalidData)?];
     stream.read_exact(&mut body)?;
-    // The returned body includes any bytes the `BufReader` read ahead beyond `Content-Length`.
+    if (body.len() + stream.buffer().len()) as u64 > KEPT {
+        return Err(ErrorKind::InvalidData.into());
+    }
     body.extend(stream.buffer());
-    Ok((
-        head.join(" | "),
-        String::from_utf8_lossy(&body).into_owned(),
-    ))
+    Ok((head.join(" | "), body))
 }
 
 pub fn answer(status: &str, lines: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
@@ -101,11 +103,9 @@ pub fn answer(status: &str, lines: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
     [head.as_bytes(), body].concat()
 }
 
-fn runtime(progress: &Shared, socket: &mut TcpStream) -> Option<()> {
-    let (head, body) = request(socket).ok()?;
-    let address = socket.local_addr().ok()?.to_string();
-    let head = head.replace(&address, "RUNTIME");
-    let mut progress = progress.lock().unwrap();
+fn runtime(shared: &Shared, socket: &mut TcpStream) -> Option<()> {
+    let (head, mut body) = request(socket).ok()?;
+    let mut progress = shared.lock().unwrap();
     let open = std::fs::read_dir(format!("/proc/{}/fd", progress.program));
     let open = open.and_then(|mut open| open.try_fold(0, |count, entry| entry.map(|_| count + 1)));
     let open: Option<i64> = open.ok();
@@ -114,21 +114,26 @@ fn runtime(progress: &Shared, socket: &mut TcpStream) -> Option<()> {
         let more = more.map_or("unread".to_owned(), |(now, first)| {
             format!("{:+}", now - first)
         });
-        let row = format!("runtime: {head} || {body} || descriptors {more}");
-        if let Ok(post) = socket.try_clone() {
-            // The row includes bytes that `post` yields past `body` before EOF or a read error, so the comparison
-            // detects trailing data.
-            let past = thread::spawn(move || {
-                let mut past = Vec::new();
-                let _ = post.take(KEPT).read_to_end(&mut past);
-                past
-            });
-            let at = progress.rows.len();
-            progress.posts.push((at, past));
-        }
-        progress.rows.push(row);
+        let row = |body: &[u8]| {
+            format!(
+                "runtime: {head} || {} || descriptors {more}",
+                String::from_utf8_lossy(body)
+            )
+        };
+        let index = progress.rows.len();
+        progress.rows.push(row(&body));
         drop(progress);
-        let _ = socket.write_all(&answer("202 Accepted", "", ""));
+        socket.write_all(&answer("202 Accepted", "", "")).ok()?;
+        // A client waiting for response EOF can then close its write half.
+        socket.shutdown(Shutdown::Write).ok()?;
+        let room = KEPT - body.len() as u64;
+        let seen = match socket.take(room + 1).read_to_end(&mut body) {
+            Ok(0) => return Some(()),
+            Ok(n) if n as u64 <= room => row(&body),
+            Ok(_) => format!("runtime: {head} || post body exceeds {KEPT} bytes"),
+            Err(fault) => format!("runtime: {head} || post did not reach EOF: {fault}"),
+        };
+        shared.lock().unwrap().rows[index] = seen;
         return Some(());
     }
     progress.rows.push(format!("runtime: {head}"));
@@ -191,7 +196,10 @@ fn host(configs: &[Arc<ServerConfig>; 3], progress: &Shared, socket: &mut TcpStr
         None => "no client certificate",
     };
     let name = stream.conn.server_name().unwrap_or("none");
-    let row = format!("host: {kind:?} | {certificate} | SNI {name} | {head} || {body}");
+    let row = format!(
+        "host: {kind:?} | {certificate} | SNI {name} | {head} || {}",
+        String::from_utf8_lossy(&body)
+    );
     let mut progress = progress.lock().unwrap();
     progress.rows.push(row);
     let answer = progress.scene.answers.pop_front();
@@ -286,6 +294,11 @@ impl Peers {
     pub fn play(&self, scene: Scene, stated: &[String]) {
         let name = scene.name;
         let rows = self.rows(scene);
+        let host = format!("Host: {}", self.address("runtime"));
+        let stated: Vec<_> = stated
+            .iter()
+            .map(|row| row.replacen("Host: RUNTIME", &host, 1))
+            .collect();
         let differs = (0..rows.len().max(stated.len())).find(|&at| rows.get(at) != stated.get(at));
         if let Some(at) = differs {
             let stated = stated.get(at).map_or("no row", String::as_str);
@@ -309,13 +322,6 @@ impl Peers {
         let connections_of_the_wait = 1;
         let progress = mem::take(&mut *self.progress.lock().unwrap());
         let mut rows = progress.rows;
-        for (at, past) in progress.posts {
-            let past = past.join().expect("the end of a post's connection");
-            let past = String::from_utf8_lossy(&past);
-            if let Some((document, figure)) = rows[at].rsplit_once(" || ") {
-                rows[at] = format!("{document}{past} || {figure}");
-            }
-        }
         for (name, _) in &self.peers {
             let silent = progress.silent.iter().filter(|peer| *peer == name).count();
             let row = format!("{name}: a connection with no whole request");
@@ -340,12 +346,14 @@ impl Peers {
         }
     }
 
+    fn address(&self, peer: &str) -> SocketAddr {
+        let found = self.peers.iter().find(|(name, _)| *name == peer);
+        let (_, address) = found.unwrap_or_else(|| panic!("no peer has the name {peer}"));
+        *address
+    }
+
     fn run(&self, scene: Scene) -> [String; 2] {
-        let at = |peer: &str| {
-            let found = self.peers.iter().find(|(name, _)| *name == peer);
-            let (_, address) = found.unwrap_or_else(|| panic!("no peer has the name {peer}"));
-            address.to_string()
-        };
+        let at = |peer| self.address(peer).to_string();
         let unset = scene.unset;
         let variables = [
             ("AWS_LAMBDA_RUNTIME_API", at("runtime")),
@@ -374,6 +382,7 @@ impl Peers {
         progress.program = program.id();
         drop(progress);
 
+        let deadline = std::time::Instant::now() + BOUND;
         let streams = program.stdout.take().zip(program.stderr.take());
         let (log, fault) = streams.expect("the program's two streams");
         let (sender, ended) = mpsc::channel();
@@ -381,19 +390,24 @@ impl Peers {
             let fault = thread::spawn(move || text(fault));
             sender.send([text(log), fault.join().expect("the end of standard error")])
         });
-        let texts = ended.recv_timeout(BOUND);
-        let late = texts.is_err();
-        let texts = texts.or_else(|_| {
-            program.kill().expect("the target ends the program");
-            ended.recv()
-        });
-        let [log, fault] = texts.expect("the ends of the two streams");
-        let status = program.wait().expect("the program's status");
-        let end = if late {
-            format!("the target's kill at its bound of {BOUND:?}")
-        } else {
-            status.to_string()
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let texts = ended.recv_timeout(remaining());
+        // Both pipes can reach EOF while the program still runs. Its exit shares the pipes' deadline.
+        let end = loop {
+            if texts.is_ok()
+                && let Some(status) = program.try_wait().expect("the program's status")
+            {
+                break status.to_string();
+            }
+            if texts.is_err() || remaining().is_zero() {
+                program.kill().expect("the target ends the program");
+                program.wait().expect("the killed program's status");
+                break format!("the target's kill at its bound of {BOUND:?}");
+            }
+            thread::yield_now();
         };
+        let [log, fault] =
+            texts.unwrap_or_else(|_| [String::new(), "output streams did not close".into()]);
         [log, format!("end: {end} | {}", fault.trim_end())]
     }
 }

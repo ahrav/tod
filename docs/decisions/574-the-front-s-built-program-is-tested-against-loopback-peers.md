@@ -29,7 +29,9 @@ program takes one step at a time, so the rows of a scene stand in one list in th
 follow them: one for each connection that gave a peer no whole request, one for each line of the program's log, and the
 program's end. A connection of the first kind has no place in the program's order, since the program goes on before the
 host reads the end of a handshake that the program refused. The case states each row as text or builds it from its
-stated parts, and a failure names the scene, the first row that differs and the rows from there on.
+stated parts, and a failure names the scene, the first row that differs and the rows from there on. The expected
+runtime `Host` contains the bound listener's address. Within a header line the peer escapes backslashes and vertical
+bars, so a literal vertical bar in a value remains distinct from the separator between lines.
 
 The target is compiled on Linux alone, since the runtime interface's peer counts the entries of `/proc/<pid>/fd` for
 FW-6. On another system the test binary holds no such case, so a run on Linux gives the verdict on FW-1 to FW-6. The
@@ -53,7 +55,7 @@ row shows that.
 | FW-5, the parameter read | the root, the key and the certificate read once, with the session token; where the first event's read of the key gives a plain `String`, the root and the key read at that event and all three at the next, so the root and the key twice and the certificate once; and no ask where the token is not set | the served events and the second root for the one read; the faults for the reads around a plain key; the unset token for no ask |
 | FW-6, no open descriptor | at each answer the count of the program's open descriptors equals the count at its first request | each scene with an answer |
 
-**The bound of 30 seconds.** The target waits for the end of the program's two streams. A program that is still running
+**The bound of 30 seconds.** The program's exit and the end of its two streams share one deadline. A program that is still running
 after 30 seconds is ended by the target, and the case fails under the scene's name. No passing run reaches that bound.
 Each read of a peer's socket has the same bound, which starts again at each read, so one silent connection from another
 process ends as a row. Behind the program's end the target opens one connection to each peer and waits at most 60
@@ -61,9 +63,12 @@ seconds for its close, so that each earlier connection has its row. A peer that 
 wait, by single bytes or by several silent connections, fails the case under the names of the scene and the peer. That
 limit is a failure's path alone as well.
 
-**What is kept.** The target keeps at most 64 KiB each of a request's head, of its body and of the program's two
-streams. A request past that is a connection with no whole request. The two streams are read side by side and each to its
-end, and a further line states the count of the bytes that are not kept, so an overrun matches no stated row.
+**What is kept.** The target limits a request's head and body to 64 KiB each, measured in wire bytes before it
+formats the row. Bytes read ahead past `Content-Length` count toward the body limit. For a runtime POST, the peer
+sends its answer and closes its write half. It adds later bytes to the same post's row up to the body limit. One
+extra byte detects an overrun. An overrun or a read error, including a timeout, fails the scene. In a completed scene
+the target reads the program's two streams side by side to EOF. It keeps the first 64 KiB of each and reports the count of omitted bytes
+on a further line.
 
 **The port.** The function asks its parameter reader at port 2773 on the loopback addresses of `localhost` and nowhere
 else, so the case binds that port on `127.0.0.1`, which `localhost` has to give. The port has to be free on each other
