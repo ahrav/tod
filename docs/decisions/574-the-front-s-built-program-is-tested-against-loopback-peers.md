@@ -49,8 +49,8 @@ row shows that.
 | FW-1, the loop | one ask for each event, one answer under that event's id ahead of the next ask, and the end with exit status 1 where the runtime interface closes an ask or has no address | all five |
 | FW-2, the request as sent | the method, the path, the host's name, one principal line, the length and the body, with nothing else of the caller's | the served events, the faults |
 | FW-3, the answer's form | the host's status, content type and body; for a fault the empty 502 and one log line with no byte of an event or of the host's body | the served events and the faults for the host's answer; the faults, the second root and the unset token for the empty 502 and its log line |
-| FW-4, the trust | a full handshake for each request, with the client certificate and the host's name, and no request to a host under another root | the served events and the faults for the handshake; the second root for no request |
-| FW-5, the parameter read | the root, the key and the certificate read once, with the session token, and no ask where the token is not set | the served events, the faults and the second root for the one read; the unset token for no ask |
+| FW-4, the trust | a full handshake for each request, with the client certificate and the host's name, no request to a host under another root, and no request to a host under another name | the served events and the faults for the handshake; the second root for no request, by the root at its first event and by the name at its second |
+| FW-5, the parameter read | the root, the key and the certificate read once, with the session token; where the first event's read of the key gives a plain `String`, the root and the key read at that event and all three at the next, so the root and the key twice and the certificate once; and no ask where the token is not set | the served events and the second root for the one read; the faults for the reads around a plain key; the unset token for no ask |
 | FW-6, no open descriptor | at each answer the count of the program's open descriptors equals the count at its first request | each scene with an answer |
 
 **The bound of 30 seconds.** The target waits for the end of the program's two streams. A program that is still running
@@ -76,9 +76,10 @@ binary three times and states the exit status and the line of each run: with no 
 
 **What the target leaves out.**
 
-- Five further scenes: a reader that fails the key once, a reader's answer with no value, a post that is answered 400
-  and 500, a post that is cut, and a host's name that is not set. In a sketch with ten scenes these five alone caught
-  six wrong builds, and one of the 31 cases fails on each of the six.
+- Five further scenes: a reader that answers the key with an error status, a reader's answer with no value, a post that
+  is answered 400 and 500, a post that is cut, and a host's name that is not set. In a sketch with ten scenes these five
+  alone caught six wrong builds, and one of the 31 cases fails on each of the six. The scene of faults between served
+  events holds a first read of the key that ends in a fault by its kind, with status 200.
 - Four limits of a wait: the host's socket, the post's dial and the reader's dial with no limit, and the wait for an
   event under the post's limit. A build with one of these faults passes the 31 cases and this target. A case would show
   it by a peer that holds a request for longer than 28 or 5 seconds, and would last that long.
@@ -87,12 +88,8 @@ binary three times and states the exit status and the line of each run: with no 
 - A build that ends the process where the host refuses the connect, or where each loopback address of `localhost` refuses
   the reader's. Every scene's peers accept on `127.0.0.1`. A build that ends at one refused dial of the reader can fail
   the target only on a host where `localhost` gives an address with no listener ahead of `127.0.0.1`.
-- A build whose `parameter` hands `held` another name than the key's variable, so that the check for a sealed parameter
-  passes over the key. The scripted key is always a `SecureString`, and the 31 cases call `held` alone.
 - The time at which a log line is written: a build that writes it behind the answer's post, or holds it back until the
   program ends. The target reads the log at the program's end.
-- A TLS client whose verifier takes a certificate for any name. The host's two certificates hold the right name. Such a
-  verifier needs the TLS library's `danger` module, which the source does not name.
 - Bytes that a build sends to the host behind a whole request, where they arrive after the host has read that request.
 - Whether the service's own listener admits the request. The host is a peer of this target: it records the request, answers
   by the scene's list and applies no rule of the gate in `crates/tod-listener-https`. That gate admits
