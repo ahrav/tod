@@ -2,9 +2,9 @@
 mod log_entry;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -14,7 +14,9 @@ use tod_core::records::{CompartmentId, ContentHash};
 use super::{compartment, numbered, open, stored};
 use crate::file::{held_log, open_file, sidecar};
 use crate::{FsBlobStore, OpenError};
-use log_entry::{FILE, HELD, OTHERS, PIPE, held_by_a_writer, lay, read_only, unlay};
+use log_entry::{
+    FILE, HELD, OTHERS, PIPE, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+};
 
 fn at() -> CompartmentId {
     compartment(585)
@@ -41,18 +43,8 @@ fn hooked(
 
 fn reads(store: &FsBlobStore, log: &Path, draw: usize, row: &str) {
     put(store, draw, row);
-    let passes = Arc::new(AtomicU64::new(0));
-    let seen = Arc::clone(&passes);
-    hooked(store, move |context| {
-        if let AuthAction::Pragma {
-            pragma_name: "wal_checkpoint",
-            pragma_value: Some("TRUNCATE"),
-        } = context.action
-        {
-            seen.fetch_add(1, Ordering::Relaxed);
-        }
-        Authorization::Allow
-    });
+    let (passes, hook) = passes("TRUNCATE");
+    hooked(store, hook);
     for (next, above, ran) in [(1, 1, 0), (2, 0, 1)] {
         put(store, draw + next, row);
         let length = fs::symlink_metadata(log).expect("the log's entry").len();
@@ -79,6 +71,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
+            let plain = fs::File::open(&log).map(drop);
+            let plain = plain.map_err(OpenError::io("check the log's length"));
+            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
         }
         let store = open(&root);
         let read = store.get(at(), &first);
@@ -176,6 +173,26 @@ fn a_retired_compartment_leaves_no_descriptor_of_its_log_and_the_next_read_opens
     let read = store.get(at(), &ContentHash::of(b"first"));
     assert_eq!(read, Ok(Some(b"first".to_vec())), "the read opens anew");
     assert_eq!(read_only(&log), [HELD], "one behind the read");
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_put_reads_0_where_the_seek_fails_or_the_handle_holds_no_log() {
+    let (dir, root) = stored("held_unread", at(), b"first");
+    let store = open(&root);
+    put(&store, 1, "the first put");
+    let (passes, hook) = passes("TRUNCATE");
+    hooked(&store, hook);
+    for (draw, log) in [(2, Some(end_of_a_pipe())), (3, None)] {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.share.as_mut().expect("its share").1 = log;
+        state.bound = 1;
+        drop(state);
+        put(&store, draw, "a put goes on");
+        assert_eq!(passes.load(Ordering::Relaxed), 0, "put {draw} runs no pass");
+    }
     drop(store);
     dir.finish();
 }

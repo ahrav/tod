@@ -4,8 +4,9 @@ Area: SQLite record store
 The record store reads its log's length once at a commit, the blob store once at a put that holds an unstored row,
 and the intake spool once at an append or an advancing acknowledgement. Each of those reads was a metadata read by
 the log's name, which also asks the operating system for the file's times. A search outside the repository, at
-`42252c27a131` on one Linux 6.18 host, read every sync of the record store's log as two device writes beside those
-reads, and as one device write with the length read through a kept descriptor. This entry gives each handle one
+`42252c27a131` on one Linux 6.18 host with the service's loop running, read every sync of the record store's log as two
+device writes beside those reads, and as one device write with the length read through a kept descriptor. This entry
+gives each handle one
 descriptor on its log and makes each of the three reads a seek to that descriptor's end. What a sync makes durable,
 the bounds, the checkpoints and every stored record stay as they are. A build with this entry opens a root that a
 build without it wrote, and the reverse, since no stored form changes; a reader and a writer of the two builds may
@@ -32,7 +33,9 @@ descriptor's close ends none. Entry 386's sentence "no descriptor of the step ou
 set-up takes its write leases ahead of every open of a store, so no held descriptor meets a lease.
 
 **The read.** Each of the three reads is one seek to the held descriptor's end, and its answer is the length. A handle
-with no descriptor (a connection with no path, a log absent at the open) answers 0.
+with no descriptor (a connection with no path, a log absent at the open, a spool file in another journal mode) answers
+0. The blob store's `adopt` refuses with `OtherFile` where its first metadata read of the compartment's file failed,
+since no `Share` then stands to hold the descriptor.
 
 **The kind is judged once, at the open.** The store judges the opened descriptor by the descriptor's own metadata and
 keeps a regular file. A link, a directory, a named pipe, a socket or a device at the name is refused there:
@@ -47,7 +50,8 @@ An open that the system refuses (a link, a socket, a process out of descriptors)
 the name. An absent name, and in the spool a name under an entry that is no directory, leaves the handle with no
 descriptor. The landed checks of the name refuse each such entry ahead of the engine's open wherever a store opens
 its own connection; the held open's judgement decides alone for a named pipe under a connection that a caller hands to
-the blob store's `adopt`. The reads at a commit judge no kind, and none can hold a commit.
+the blob store's `adopt`, which admitted it before this entry. The three length reads judge no kind, and none can hold a
+commit.
 
 **What each read does with an error.** The record store's read ahead of a commit and the blob store's read take a failed
 seek as 0, as they took a failed metadata read. The spool's read refuses at its step "read the spool's metadata" and its
@@ -93,16 +97,27 @@ for the three, `crates/tod-store-sqlite/tests/support/log_entry.rs`. It binds a 
 | H4 | `a_retired_compartment_leaves_no_descriptor_of_its_log_and_the_next_read_opens_one`, the blob store's | Behind a put that leaves its transaction open no read-only descriptor stands on the log; behind the next read one does |
 
 The record store holds one case more,
-`a_connection_closed_behind_a_denied_rollback_leaves_no_descriptor_of_the_log`.
+`a_connection_closed_behind_a_denied_rollback_leaves_no_descriptor_of_the_log`. Each store holds one for a failed seek
+and for a handle with no descriptor: `a_commit_reads_0_where_the_seek_fails_or_the_handle_holds_no_log`,
+`a_put_reads_0_where_the_seek_fails_or_the_handle_holds_no_log` and
+`an_append_reads_0_where_the_handle_holds_no_log_and_refuses_where_the_seek_fails`.
 
 Two landed cases change. `file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata` gains the line named above.
 `alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open` of the package
 `tod` asserted that behind the set-up the process holds no read-only descriptor of a store's main file or log. It now
-asserts one on the record store's log, one on the spool's, and none on the compartment's log or on a main file.
+asserts one on the record store's log, one on the spool's, and none on the compartment's log or on a main file. It reads
+no index, before and behind this entry: the comparison of the first-use step keeps a read-only descriptor of the record
+store's index and one of the spool's.
 
 ## The limits
 
 - *A replaced name.* A name that another entry takes behind the open is seen at the store's next open.
+- *The spool's header read.* `header_page` still opens the log by its name, with no no-wait flag, where the log's length
+  counted in the smallest frames leaves no room for the write. Before this entry a named pipe at the name read as a
+  length of 0 and never reached that open. Now the held log's length can reach it, and the open would wait for a writer
+  under the write lock. With the frame bound a handle starts with, an append reaches it beside a log of about 144 GB.
+- *Another journal mode.* A spool file that opens in another journal mode holds no descriptor for the handle's life, so
+  its reads answer 0 also where a foreign client turns the file to a write-ahead log beside the live handle.
 - *One descriptor more.* Each record store handle, open compartment and spool handle holds one descriptor more.
 - *The tick.* Each log still pays a second device write in each kernel tick in which it is written.
 - *The host.* A file whose times are read and then written makes the next sync of every other file on the host pay the
@@ -110,6 +125,6 @@ asserts one on the record store's log, one on the spool's, and none on the compa
 - *Unproven.* That a write behind a read of the file's times takes a finer time, and that its sync then writes the inode
   through the journal, is a reading of the Linux v6.18 source and of counted device writes.
 - *The other form*, a read by the name with the flags at each read, carries the same gain in the loop's passes and pays
-  at a lengthening log: of the record store's first 260 syncs behind a start 13 to 47 percent were one device write,
-  against 98.8 percent with the held descriptor and 99.6 percent without this entry. It would have shown a replaced
-  name at the next read.
+  at a lengthening log: in another reading of the search, of the record store's first 260 syncs behind a start, 13 to 47
+  percent were one device write, against 98.8 percent with the held descriptor and 99.6 percent without this entry. It
+  would have shown a replaced name at the next read.

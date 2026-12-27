@@ -2,17 +2,19 @@
 mod log_entry;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::{AuthContext, Authorization};
 use tod_core::ports::intake::Intake;
 use tod_core::records::Timestamp;
 
 use super::{FAIL_METADATA, NOW, arrival, case, source, spool};
 use crate::{FILE_NAME, IntakeSpool, LOG, OpenError, THRESHOLD, held_log, sidecar, whole};
-use log_entry::{FILE, HELD, OTHERS, held_by_a_writer, lay, read_only, unlay};
+use log_entry::{
+    FILE, HELD, OTHERS, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+};
 
 const REFUSED: OpenError = OpenError::Failed { step: LOG, code: 0 };
 
@@ -21,24 +23,19 @@ fn log_in(dir: &Path) -> PathBuf {
     sidecar(&dir.join(FILE_NAME), "-wal")
 }
 
-fn reads(handle: &mut IntakeSpool, log: &Path, key: &str, row: &str) {
-    let readings = Arc::new(AtomicU64::new(0));
-    let seen = Arc::clone(&readings);
-    let hook = move |context: AuthContext<'_>| {
-        if let AuthAction::Pragma {
-            pragma_name: "wal_checkpoint",
-            pragma_value: Some("NOOP"),
-        } = context.action
-        {
-            seen.fetch_add(1, Ordering::Relaxed);
-        }
-        Authorization::Allow
-    };
+fn hooked(
+    handle: &IntakeSpool,
+    hook: impl for<'c> FnMut(AuthContext<'c>) -> Authorization + Send + 'static,
+) {
     let mut slot = handle.lock();
     let connection = slot.as_mut().expect("a live connection");
     let set = connection.authorizer(Some(hook));
     set.expect("set the authorizer");
-    drop(slot);
+}
+
+fn reads(handle: &mut IntakeSpool, log: &Path, key: &str, row: &str) {
+    let (readings, hook) = passes("NOOP");
+    hooked(handle, hook);
     let name = source("producer");
     for (call, above, ran) in [
         ("append", 1, 0),
@@ -81,6 +78,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
+            let plain = fs::File::open(&log).map(drop);
+            let plain = plain.map_err(OpenError::io(LOG));
+            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
         }
         let mut handle = IntakeSpool::open(&dir).expect(kind);
         reads(&mut handle, &log, kind, kind);
@@ -157,5 +159,31 @@ fn a_live_handle_reads_its_own_log_behind_each_entry_laid_at_the_name_and_the_ne
             reads(&mut next, &log, "next", "the next open's own log");
         }
     }
+    case.remove();
+}
+
+#[test]
+fn an_append_reads_0_where_the_handle_holds_no_log_and_refuses_where_the_seek_fails() {
+    let mut case = case("held-unread");
+    let (_, mut handle) = spool(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    let (readings, hook) = passes("NOOP");
+    let hold = |handle: &IntakeSpool, log| {
+        let mut slot = handle.lock();
+        slot.as_mut().expect("a live connection").log = log;
+    };
+    hooked(&handle, hook);
+    hold(&handle, None);
+    handle.threshold = 1;
+    handle.append(&name, &arrival("b")).expect("no log");
+    assert_eq!(readings.load(Ordering::Relaxed), 0, "no log: no reading");
+    hold(&handle, Some(end_of_a_pipe()));
+    let failed = handle.append(&name, &arrival("c"));
+    let failed = failed.expect_err("a pipe has no end to seek to");
+    let detail = "read the spool's metadata failed with code 29";
+    assert_eq!(failed.detail(), detail, "the failed seek");
+    assert!(handle.is_dead(), "the slot is empty");
+    drop(handle);
     case.remove();
 }

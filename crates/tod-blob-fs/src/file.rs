@@ -294,9 +294,7 @@ impl FsBlobStore {
             release(&connection);
         }
         let (page, log) = checked?;
-        if let Some(share) = &mut share {
-            share.1 = log;
-        }
+        share.as_mut().ok_or(OpenError::OtherFile)?.1 = log;
         let close = saved.unwrap_or(false);
         let deferred = self.durability == Durability::Full
             && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
@@ -843,7 +841,7 @@ pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
 
 /// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
 /// Each `Share` owns its optional log descriptor and closes it on drop.
-pub(crate) struct Share((u64, u64), Option<File>);
+pub(crate) struct Share((u64, u64), pub(crate) Option<File>);
 
 impl Share {
     pub(crate) fn take(file: &Metadata) -> Self {

@@ -2,16 +2,18 @@
 mod log_entry;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
 use super::{clock, connect, fresh, remove, subject};
 use crate::{FILE_NAME, OpenError, SqliteStore, held_log, sidecar};
-use log_entry::{FILE, HELD, OTHERS, held_by_a_writer, lay, read_only, unlay};
+use log_entry::{
+    FILE, HELD, OTHERS, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
+};
 
 fn made(name: &str) -> (PathBuf, PathBuf, SqliteStore) {
     let dir = fresh(name);
@@ -42,18 +44,8 @@ fn hooked(
 }
 
 fn reads(store: &SqliteStore, log: &Path, draw: u128, row: &str) {
-    let passes = Arc::new(AtomicU64::new(0));
-    let seen = Arc::clone(&passes);
-    hooked(store, move |context| {
-        if let AuthAction::Pragma {
-            pragma_name: "wal_checkpoint",
-            pragma_value: Some("TRUNCATE"),
-        } = context.action
-        {
-            seen.fetch_add(1, Ordering::Relaxed);
-        }
-        Authorization::Allow
-    });
+    let (passes, hook) = passes("TRUNCATE");
+    hooked(store, hook);
     for (next, above, ran) in [(0, 1, 0), (1, 0, 1)] {
         store.commit(put(draw + next)).expect(row);
         let length = fs::symlink_metadata(log).expect("the log's entry").len();
@@ -78,6 +70,11 @@ fn an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_
         if kind == FILE {
             lay(kind, &log);
             assert!(matches!(held_log(&main), Ok(Some(_))), "{kind}");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("take its bits");
+            let plain = fs::File::open(&log).map(drop);
+            let plain = plain.map_err(OpenError::io("check the log's length"));
+            assert_eq!(held_log(&main).map(drop), plain, "{kind} with no read bit");
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("give them");
         }
         let store = SqliteStore::open(&dir, clock()).expect(kind);
         reads(&store, &log, draw, kind);
@@ -162,6 +159,26 @@ fn a_connection_closed_behind_a_denied_rollback_leaves_no_descriptor_of_the_log(
     );
     assert!(store.raw().connection.is_none(), "the connection is closed");
     assert_eq!(read_only(&log), [], "none behind the close");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn a_commit_reads_0_where_the_seek_fails_or_the_handle_holds_no_log() {
+    let (dir, _, store) = made("held-unread");
+    store.commit(put(1)).expect("the first commit");
+    let (passes, hook) = passes("TRUNCATE");
+    hooked(&store, hook);
+    for (draw, log) in [(2, Some(end_of_a_pipe())), (3, None)] {
+        store.raw().log = log;
+        store.raw().bound = 1;
+        store.commit(put(draw)).expect("a commit goes on");
+        assert_eq!(
+            passes.load(Ordering::Relaxed),
+            0,
+            "commit {draw} runs no pass"
+        );
+    }
     drop(store);
     remove(&dir);
 }

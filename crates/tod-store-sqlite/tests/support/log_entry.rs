@@ -1,8 +1,12 @@
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 pub const FILE: &str = "a file of 16 bytes";
 pub const PIPE: &str = "a named pipe";
@@ -42,11 +46,12 @@ pub fn lay(kind: &str, log: &Path) {
             let made = std::process::Command::new("mkfifo").arg(log).status();
             assert!(made.expect("run mkfifo").success(), "{kind}");
         }
-        _ => {
+        "a socket" => {
             let dir = File::open(log.parent().expect("a parent")).expect("open the directory");
             let through = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
             drop(UnixListener::bind(through).expect(kind));
         }
+        _ => panic!("no entry of the kind {kind}"),
     }
 }
 
@@ -61,6 +66,33 @@ pub fn held_by_a_writer(kind: &str, log: &Path) -> Option<File> {
     let mut both = OpenOptions::new();
     let both = both.read(true).write(true);
     (kind == PIPE).then(|| both.open(log).expect(kind))
+}
+
+pub fn end_of_a_pipe() -> File {
+    let (read, _) = std::io::pipe().expect("make a pipe");
+    File::from(OwnedFd::from(read))
+}
+
+pub fn passes(
+    mode: &'static str,
+) -> (
+    Arc<AtomicU64>,
+    impl for<'c> FnMut(AuthContext<'c>) -> Authorization + Send + 'static,
+) {
+    let passes = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&passes);
+    let hook = move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some(value),
+        } = context.action
+            && value == mode
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    };
+    (passes, hook)
 }
 
 pub fn read_only(log: &Path) -> Vec<u32> {
