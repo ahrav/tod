@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
@@ -16,6 +17,8 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
+    /// The words behind `serve`, which `serve::start` parses.
+    Serve(Vec<OsString>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +32,7 @@ pub struct Hold {
 pub struct Link {
     pub session: PathBuf,
     pub place: PathBuf,
+    pub limit: Option<NonZeroU32>,
     pub pairs: Vec<(String, String)>,
     pub program: String,
     pub words: Vec<String>,
@@ -92,6 +96,8 @@ pub const DRILL_USAGE: &str =
 
 pub const HOLDER: &str = "drill-holder";
 
+const LIMIT: &str = "--output-limit";
+
 fn hold(words: &[OsString]) -> Option<Hold> {
     let [dir, at, seed] = words else {
         return None;
@@ -110,6 +116,11 @@ fn hold(words: &[OsString]) -> Option<Hold> {
     })
 }
 
+fn limit(text: &str) -> Option<NonZeroU32> {
+    let limit: NonZeroU32 = text.parse().ok()?;
+    (limit.to_string() == text).then_some(limit)
+}
+
 pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     let [session, place, rest @ ..] = args else {
         return None;
@@ -119,15 +130,20 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
         .map(|word| word.to_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let at = rest.iter().position(|word| word == "--")?;
+    let (limit, pairs) = match &rest[..at] {
+        [name, text, pairs @ ..] if name == LIMIT => (Some(limit(text)?), pairs),
+        pairs => (None, pairs),
+    };
     let pair = |word: &String| {
         let (name, value) = word.split_once('=')?;
         (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
     };
-    let pairs = rest[..at].iter().map(pair).collect::<Option<_>>()?;
+    let pairs = pairs.iter().map(pair).collect::<Option<_>>()?;
     let (program, words) = rest[at + 1..].split_first()?;
     Path::new(program).is_absolute().then(|| Link {
         session: session.into(),
         place: place.into(),
+        limit,
         pairs,
         program: program.clone(),
         words: words.to_vec(),
@@ -143,7 +159,10 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
-    let args: Vec<OsString> = args.into_iter().collect();
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|word| word == "serve") {
+        return Ok(Line::Serve(args.split_off(1)));
+    }
     if args.first().is_some_and(|word| word == HOLDER) {
         return hold(&args[1..]).map(Line::Hold).ok_or(USAGE);
     }
@@ -254,17 +273,30 @@ mod tests {
         ] {
             assert_eq!(line(words.clone()), Err(LOAD_USAGE), "{words:?}");
         }
-        for words in [
-            args(&[]),
-            args(&["Load", "burst", "--json"]),
-            args(&["serve"]),
-        ] {
+        for words in [args(&[]), args(&["Load", "burst", "--json"])] {
             assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
         }
     }
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn line_hands_every_word_behind_serve_on() {
+        use super::{Line, USAGE, line};
+
+        for words in [&[][..], &["--mode", "shadow"], &["serve", "status", "r"]] {
+            let whole = [&["serve"], words].concat();
+            assert_eq!(
+                line(args(&whole)),
+                Ok(Line::Serve(args(words))),
+                "{whole:?}"
+            );
+        }
+        for words in [args(&["Serve"]), args(&["--mode", "serve"])] {
+            assert_eq!(line(words.clone()), Err(USAGE), "{words:?}");
+        }
     }
 
     #[test]
@@ -315,6 +347,7 @@ mod tests {
         let link = Link {
             session: PathBuf::from("s"),
             place: PathBuf::from("w"),
+            limit: None,
             pairs: pairs
                 .map(|(name, value)| (name.into(), value.into()))
                 .into(),
@@ -511,21 +544,6 @@ mod tests {
             args(&["cancel", "r", &id[1..]]),
             args(&["cancel", "r", &id.to_uppercase()]),
             args(&["cancel", "r", &id, "x"]),
-            args(&[
-                "serve",
-                "--mode",
-                "shadow",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "8443",
-                "--destination",
-                "private",
-                "--region",
-                "r1",
-                "--secret",
-                "name",
-            ]),
         ];
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");

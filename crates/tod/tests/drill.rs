@@ -1076,27 +1076,6 @@ mod usage_lines {
     }
 
     #[test]
-    fn the_deployments_line_of_serve_still_reads_the_existing_usage_line() {
-        let case = Case::new("drill-serve-guard");
-        let (tmp, cwd) = (dir(&case, "tmp", 0o700), dir(&case, "cwd", 0o700));
-        let mut words = vec!["serve"];
-        words.extend(support::LINE);
-        let output = binary(&words, &tmp, &cwd, Stream::Err);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert_eq!(output.stdout, b"");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!("{USAGE}\n")
-        );
-        assert_eq!(
-            USAGE,
-            "usage: tod status|pause|resume <root> | tod cancel <root> <task id of 32 lowercase hexadecimal digits>"
-        );
-        assert_eq!(support::listing(&cwd), Vec::new());
-        case.finish();
-    }
-
-    #[test]
     fn no_source_file_of_the_binary_reads_tod_seed() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let found = fs::symlink_metadata(&src).expect("the sources read");

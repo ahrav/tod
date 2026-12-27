@@ -51,9 +51,11 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         place: link.place,
     });
     let (serving, reading) = (Arc::clone(&session), Arc::clone(&session));
+    let limit = link.limit;
     let serves = thread::Builder::new().spawn(move || {
+        let accept = || listener.accept().map(|(stream, _)| stream);
         let outside = move || reading.end_from_outside();
-        let _ = http::serve(&listener, io::stdin(), &serving.output, outside);
+        let _ = http::serve_within(limit, accept, io::stdin(), &serving.output, outside);
         serving.end_by_turn(TurnEnd::Failed, None);
     });
     let mut lines = BufReader::new(lines);

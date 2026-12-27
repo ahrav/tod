@@ -83,12 +83,24 @@ fn main() -> ExitCode {
             let image = drill::kill::image();
             let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
             if let Some(line) = ended.line() {
-                let _ = writeln!(err, "{line}");
+                let _ = err.write_all(format!("{line}\n").as_bytes());
             }
             match ended {
                 Ended::Stepped => Exit::Ran,
-                Ended::NoStep | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+                Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => {
+                    Exit::Failed
+                }
             }
+        }
+        Ok(Line::Serve(words)) => {
+            drop((out, err));
+            let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let values = [
+                std::env::var_os("TOD_TLS_KEY"),
+                std::env::var_os("TOD_TLS_CERT"),
+                std::env::var_os("TOD_FRONT_CERT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values));
         }
         Ok(Line::Version) => {
             let line = format!(

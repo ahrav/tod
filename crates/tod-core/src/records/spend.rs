@@ -3,7 +3,8 @@
 //! `admit` returns `OverCap` if the total exceeds the range of `Cost`; `settle` returns `Overflow` if
 //! `settled + charge` exceeds that range.
 
-use super::{CompartmentId, CorrelationId, Cost, SchemaVersion, ScopeId, Timestamp};
+use super::{CompartmentId, CorrelationId, Cost, RunId, SchemaVersion, ScopeId, Timestamp};
+use crate::ports::record_store::RecordKind;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A `Hold` reserves `amount` against the cap while the request is in flight.
@@ -12,6 +13,8 @@ pub struct Hold {
     pub correlation: CorrelationId,
     pub amount: Cost,
     pub reserved_at: Timestamp,
+    /// `Kernel::provider_call` records `(run, position)` in the hold; `position` identifies the call within `run`.
+    pub call: Option<(RunId, u64)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -59,6 +62,7 @@ impl Hold {
             correlation,
             amount,
             reserved_at,
+            call: None,
         }
     }
 }
@@ -72,7 +76,7 @@ impl Spend {
             scope,
             compartment,
             created_at,
-            schema_version: SchemaVersion::INITIAL,
+            schema_version: RecordKind::Spend.level(),
         }
     }
 

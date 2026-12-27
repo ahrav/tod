@@ -357,6 +357,15 @@ impl Kernel {
         }
     }
 
+    pub(crate) fn last_conflict(&self, key: Key) -> KernelError {
+        if key != Key::Scope(ScopeId::STORE) {
+            return KernelError::Contended;
+        }
+        self.unpaused_store()
+            .err()
+            .unwrap_or(KernelError::Contended)
+    }
+
     /// Judges the pause of `scope`'s chain from `store`, the store's scope as the caller read it, and the chain
     /// walk that follows that read. `rows` gains the store's scope and then each scope the walk loaded, each with
     /// its version or as absent, so the caller guards every row the judgment rests on. For a chain the walk

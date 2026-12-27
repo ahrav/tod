@@ -278,8 +278,12 @@ fn full(kind: RecordKind) -> Record {
         }
         Record::Spend(spend) => {
             spend.settled = Cost::from_billionths(9);
+            let linked = Hold::new(correlation(), Cost::from_billionths(5), at(600));
             spend.holds = vec![
-                Hold::new(correlation(), Cost::from_billionths(5), at(600)),
+                Hold {
+                    call: Some((run_id(), 4)),
+                    ..linked
+                },
                 Hold::new(other_correlation(), Cost::from_billionths(7), at(601)),
             ];
         }
@@ -525,11 +529,11 @@ goldens! {
         3030303509026369404142434445464748494a4b4c4d4e4f5051525354555657\
         58595a5b5c5d5e5f53636f70652069642030303030303031436f6d706172746d\
         656e742030303033c80101";
-    spend_plain: Spend, plain, "01000053636f70652069642030303030303031436f6d706172746d656e742030\
-        303033c80101";
-    spend_full: Spend, full, "010902436f7272656c6174696f6e203030303805d804436f7272656c6174696f\
-        6e203030313807d90453636f70652069642030303030303031436f6d70617274\
-        6d656e742030303033c80101";
+    spend_plain: Spend, plain, "03000053636f70652069642030303030303031436f6d706172746d656e742030\
+        303033c80103";
+    spend_full: Spend, full, "030902436f7272656c6174696f6e203030303805d8040152756e206964203030\
+        3030303030313004436f7272656c6174696f6e203030313807d9040053636f70\
+        652069642030303030303031436f6d706172746d656e742030303033c80103";
     connection_plain: Connection, plain, "0106696e74616b650c696e74616b652d73706f6f6c0131808182838485868788\
         898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f00000053636f706520\
         69642030303030303031436f6d706172746d656e742030303033c80101";
@@ -540,7 +544,7 @@ goldens! {
         303031436f6d706172746d656e742030303033c80101";
 }
 
-pub(in crate::records) const LEVEL_1_GOLDENS: [(RecordKind, &str, &str); 4] = [
+pub(in crate::records) const LEVEL_1_GOLDENS: [(RecordKind, &str, &str); 6] = [
     (
         RecordKind::Event,
         "plain",
@@ -576,6 +580,19 @@ pub(in crate::records) const LEVEL_1_GOLDENS: [(RecordKind, &str, &str); 4] = [
         6c6d6e6f707172737475767778797a7b7c7d7e7f0753636f7065206964203030\
         3030303031436f6d706172746d656e742030303033c80101",
     ),
+    (
+        RecordKind::Spend,
+        "plain",
+        "01000053636f70652069642030303030303031436f6d706172746d656e742030\
+        303033c80101",
+    ),
+    (
+        RecordKind::Spend,
+        "full",
+        "010902436f7272656c6174696f6e203030303805d804436f7272656c6174696f\
+        6e203030313807d90453636f70652069642030303030303031436f6d70617274\
+        6d656e742030303033c80101",
+    ),
 ];
 
 fn level_1_bodies() -> impl Iterator<Item = (RecordKind, Vec<u8>)> {
@@ -608,27 +625,58 @@ fn with_fill(mut record: Record) -> Record {
             entry.component = None;
             entry.outcome = None;
         }
+        Record::Spend(spend) => {
+            for hold in &mut spend.holds {
+                hold.call = None;
+            }
+        }
         other => panic!("{:?} has no level 1 golden of its own", other.kind()),
     }
     record
 }
 
-fn fill_bytes(kind: RecordKind) -> Vec<u8> {
+fn trailing_fill(kind: RecordKind) -> Vec<u8> {
     match kind {
         RecordKind::Event => vec![0],
         RecordKind::TraceEntry => vec![0; 7],
+        RecordKind::Spend => vec![],
         other => panic!("{other:?} has no fill"),
     }
 }
 
+/// `refilled` returns `fields`, the `Spend` fields ahead of `schema_version`, with the `old` bytes behind each
+/// hold's `reserved_at` replaced by `new`.
+fn refilled(fields: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let past_varint = |at: usize| {
+        let len = fields[at..].iter().position(|byte| byte & 0x80 == 0);
+        at + len.expect("a varint ends") + 1
+    };
+    let holds_at = past_varint(0);
+    let mut at = past_varint(holds_at);
+    let count: u64 = whole(&fields[holds_at..at]).expect("a count of holds");
+    let mut out = fields[..at].to_vec();
+    for _ in 0..count {
+        let end = past_varint(past_varint(at + 16));
+        out.extend_from_slice(&fields[at..end]);
+        at = end + old.len();
+        assert_eq!(fields[end..at], *old, "the bytes behind a hold's time");
+        out.extend_from_slice(new);
+    }
+    out.extend_from_slice(&fields[at..]);
+    out
+}
+
 fn raised(kind: RecordKind, body: &[u8]) -> Vec<u8> {
     let level = u8::try_from(kind.level().get()).expect("a one-byte level");
-    let last = body.len() - 1;
-    [&[level][..], &body[1..last], &[level], &fill_bytes(kind)].concat()
+    let mut fields = body[1..body.len() - 1].to_vec();
+    if kind == RecordKind::Spend {
+        fields = refilled(&fields, &[], &[0]);
+    }
+    [&[level][..], &fields, &[level], &trailing_fill(kind)].concat()
 }
 
 #[test]
-fn each_level_1_golden_reads_through_the_fill_and_writes_at_level_2() {
+fn each_level_1_golden_reads_through_the_fill_and_writes_at_its_kind_s_level() {
     let lengths = LEVEL_1_GOLDENS.map(|(kind, shape, golden)| (kind, shape, hex(golden).len()));
     assert_eq!(
         lengths,
@@ -637,6 +685,8 @@ fn each_level_1_golden_reads_through_the_fill_and_writes_at_level_2() {
             (RecordKind::Event, "full", 174),
             (RecordKind::TraceEntry, "plain", 128),
             (RecordKind::TraceEntry, "full", 152),
+            (RecordKind::Spend, "plain", 38),
+            (RecordKind::Spend, "full", 76),
         ]
     );
     for (kind, shape, golden) in LEVEL_1_GOLDENS {
@@ -721,15 +771,24 @@ fn a_level_1_body_is_judged_at_level_1() {
             Err(FormError::NotCanonical),
             "a padded created_at, {kind:?} {shape}"
         );
-        let level_2 = encode(&filled(kind, shape)).expect("a filled record encodes");
+        let current = encode(&filled(kind, shape)).expect("a filled record encodes");
+        let (later, under_2) = match (kind, shape) {
+            (RecordKind::Spend, "plain") => {
+                let body = 3;
+                let mismatch = FormError::TagMismatch { kind, tag: 1, body };
+                (mismatch, FormError::Malformed)
+            }
+            (RecordKind::Spend, _) => (FormError::TrailingBytes, FormError::Malformed),
+            _ => (FormError::TrailingBytes, FormError::Truncated),
+        };
         assert_eq!(
-            decode(kind, &replaced(&level_2, 0, &[1])),
-            Err(FormError::TrailingBytes),
-            "a level 2 body under tag 1, {kind:?} {shape}"
+            decode(kind, &replaced(&current, 0, &[1])),
+            Err(later),
+            "a body of the kind's level under tag 1, {kind:?} {shape}"
         );
         assert_eq!(
             decode(kind, &replaced(&body, 0, &[2])),
-            Err(FormError::Truncated),
+            Err(under_2),
             "a level 1 body under tag 2, {kind:?} {shape}"
         );
         for len in 0..body.len() {
@@ -987,6 +1046,123 @@ fn event_golden_by_hand() {
     let delivered_by = [&[2, 6][..], b"intake"].concat();
     let fields = [&level_2[..], &[&delivered_by[..]]].concat();
     assert_eq!(encode(&full(RecordKind::Event)), Ok(fields.concat()));
+}
+
+#[test]
+fn spend_golden_by_hand() {
+    let level_1: [&[u8]; 15] = [
+        &[1],                // tag
+        &[9],                // settled
+        &[2],                // holds: a list of 2
+        b"Correlation 0008", // the first hold's correlation
+        &[5],                // its amount
+        &[0xd8, 0x04],       // its reserved_at: 600
+        &[],                 // its call: level 1 holds none
+        b"Correlation 0018", // the second hold's correlation
+        &[7],                // its amount
+        &[0xd9, 0x04],       // its reserved_at: 601
+        &[],                 // its call
+        b"Scope id 0000001", // scope
+        b"Compartment 0003", // compartment
+        &[0xc8, 0x01],       // created_at
+        &[1],                // schema_version
+    ];
+    let unlinked = filled(RecordKind::Spend, "full");
+    assert_eq!(
+        decode(RecordKind::Spend, &level_1.concat()).as_ref(),
+        Ok(&unlinked)
+    );
+    let linked = [&[1][..], b"Run id 000000010", &[4]].concat();
+    for (record, call) in [(unlinked, &[0][..]), (full(RecordKind::Spend), &linked)] {
+        let mut level_3 = level_1;
+        level_3[0] = &[3];
+        level_3[6] = call;
+        level_3[10] = &[0];
+        level_3[14] = &[3];
+        assert_eq!(encode(&record), Ok(level_3.concat()));
+        assert_eq!(
+            decode(RecordKind::Spend, &level_3.concat()).as_ref(),
+            Ok(&record)
+        );
+    }
+}
+
+#[test]
+fn a_spend_body_tagged_2_is_malformed() {
+    let kind = RecordKind::Spend;
+    let bodies = level_1_bodies().chain(golden_bodies());
+    let bodies: Vec<_> = bodies.filter(|(of, _)| *of == kind).collect();
+    assert_eq!(bodies.len(), 4, "two shapes at each of two levels");
+    for (_, body) in bodies {
+        let last = body.len() - 1;
+        for version in [body[last], 2] {
+            let tagged = replaced(&replaced(&body, last, &[version]), 0, &[2]);
+            assert_eq!(
+                decode(kind, &tagged),
+                Err(FormError::Malformed),
+                "version {version} under tag 2"
+            );
+        }
+    }
+    for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+        assert_eq!(decode(kind, bytes), Err(FormError::Malformed));
+    }
+}
+
+#[test]
+fn a_level_1_spend_row_of_55_187_smallest_holds_reads_and_is_too_large_at_level_3() {
+    use super::MAX_BODY_LEN;
+    let (kind, shape, golden) = LEVEL_1_GOLDENS[4];
+    assert_eq!((kind, shape), (RecordKind::Spend, "plain"));
+    let empty = hex(golden);
+    let list_at = 2;
+    assert_eq!(
+        empty[..=list_at],
+        [1, 0, 0],
+        "the tag, nothing settled and an empty list of holds"
+    );
+    let smallest = |n: usize| {
+        let id = CorrelationId::from_bytes((n as u128).to_be_bytes());
+        (id, Cost::from_billionths(0), at(0))
+    };
+    assert_eq!(
+        stored(&smallest(1)).len(),
+        18,
+        "an id of 16 bytes and two numbers of one byte each"
+    );
+    let level_1_row_of = |count: usize| {
+        let holds: Vec<_> = (0..count).map(smallest).collect();
+        replaced(&empty, list_at, &stored(&holds))
+    };
+    let encodes_again =
+        |count| decode(kind, &level_1_row_of(count)).is_ok_and(|row| encode(&row).is_ok());
+    let (mut largest, mut refused) = (0, MAX_BODY_LEN / 16);
+    while refused - largest > 1 {
+        let middle = usize::midpoint(largest, refused);
+        if encodes_again(middle) {
+            largest = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    let measured = [largest, largest + 1].map(|count| {
+        let older = level_1_row_of(count);
+        let row = decode(kind, &older).expect("the row reads from its level 1 bytes");
+        let Record::Spend(spend) = &row else {
+            unreachable!("a spend body reads as a spend row");
+        };
+        assert_eq!(spend.holds.len(), count);
+        let level_3_len = stored(&(3u64, spend)).len();
+        let written = encode(&row).map(|body| body.len());
+        (count, older.len(), level_3_len, written)
+    });
+    assert_eq!(
+        measured,
+        [
+            (55_186, 993_388, 1_048_574, Ok(1_048_574)),
+            (55_187, 993_406, 1_048_593, Err(FormError::TooLarge)),
+        ]
+    );
 }
 
 #[test]
@@ -1621,13 +1797,11 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
         }),
         RecordKind::Spend => Record::Spend(Spend {
             settled: Cost::from_billionths(d.number()),
-            holds: d.list(|d| {
-                let correlation = d.id();
-                Hold::new(
-                    correlation,
-                    Cost::from_billionths(d.number()),
-                    at(d.number()),
-                )
+            holds: d.list(|d| Hold {
+                correlation: d.id(),
+                amount: Cost::from_billionths(d.number()),
+                reserved_at: at(d.number()),
+                call: (d.below(2) == 1).then(|| (d.id(), d.number())),
             }),
             scope,
             compartment,
@@ -1854,7 +2028,10 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             compartment: _,
             created_at: _,
             schema_version: _,
-        }) => (vec![], vec![holds.len()]),
+        }) => {
+            let linked = holds.iter().any(|hold| hold.call.is_some());
+            (vec![linked], vec![holds.len()])
+        }
         Record::Connection(Connection {
             id: _,
             connector: _,
@@ -1894,16 +2071,21 @@ fn seeded_records_round_trip() {
     }
 }
 
-fn lowered(kind: RecordKind, level_2: &[u8]) -> Vec<u8> {
-    let fill = fill_bytes(kind);
-    let end = level_2.len() - fill.len();
-    assert_eq!(level_2[end..], fill, "{kind:?} ends in the fill's bytes");
+fn lowered(kind: RecordKind, current: &[u8]) -> Vec<u8> {
+    let fill = trailing_fill(kind);
+    let end = current.len() - fill.len();
+    assert_eq!(current[end..], fill, "{kind:?} ends in the fill's bytes");
+    let level = if kind == RecordKind::Spend { 3 } else { 2 };
     assert_eq!(
-        (level_2[0], level_2[end - 1]),
-        (2, 2),
-        "{kind:?} holds tag 2 and version 2"
+        (current[0], current[end - 1]),
+        (level, level),
+        "{kind:?} holds its level as tag and version"
     );
-    [&[1][..], &level_2[1..end - 1], &[1]].concat()
+    let mut fields = current[1..end - 1].to_vec();
+    if kind == RecordKind::Spend {
+        fields = refilled(&fields, &[0], &[]);
+    }
+    [&[1][..], &fields, &[1]].concat()
 }
 
 #[test]
@@ -1912,15 +2094,15 @@ fn seeded_level_1_bodies_read_through_the_fill() {
         let body = hex(golden);
         assert_eq!(lowered(kind, &raised(kind, &body)), body, "{kind:?}");
     }
-    for kind in [RecordKind::Event, RecordKind::TraceEntry] {
+    for kind in [RecordKind::Event, RecordKind::TraceEntry, RecordKind::Spend] {
         let (mut costs, mut times, mut longest) = (0, 0, 0);
         for seed in SEEDS {
             naming(&format!("{kind:?} seed {seed}"), || {
                 let record = with_fill(seeded(kind, seed));
-                let level_2 = encode(&record).expect("a seeded record with the fill encodes");
-                let level_1 = lowered(kind, &level_2);
+                let current = encode(&record).expect("a seeded record with the fill encodes");
+                let level_1 = lowered(kind, &current);
                 assert_eq!(decode(kind, &level_1).as_ref(), Ok(&record));
-                assert_eq!(raised(kind, &level_1), level_2);
+                assert_eq!(raised(kind, &level_1), current);
                 match &record {
                     Record::Event(event) => {
                         times += usize::from(event.created_at.as_millis() > u64::from(u32::MAX));
@@ -1930,15 +2112,22 @@ fn seeded_level_1_bodies_read_through_the_fill() {
                         costs += usize::from(entry.cost.billionths() > u64::from(u32::MAX));
                         times += usize::from(entry.created_at.as_millis() > u64::from(u32::MAX));
                     }
+                    Record::Spend(spend) => {
+                        let wide = |hold: &&Hold| hold.amount.billionths() > u64::from(u32::MAX);
+                        costs += spend.holds.iter().filter(wide).count();
+                        times += usize::from(spend.created_at.as_millis() > u64::from(u32::MAX));
+                        longest = longest.max(spend.holds.len());
+                    }
                     other => unreachable!("{:?} is seeded as its own kind", other.kind()),
                 }
             });
         }
         assert!(times >= 1, "{kind:?}: a time past 32 bits at {times} seeds");
-        if kind == RecordKind::Event {
-            assert!(longest >= 3, "the longest subject list holds {longest}");
-        } else {
-            assert!(costs >= 1, "a cost past 32 bits at {costs} seeds");
+        if kind != RecordKind::TraceEntry {
+            assert!(longest >= 3, "{kind:?}: the longest list holds {longest}");
+        }
+        if kind != RecordKind::Event {
+            assert!(costs >= 1, "{kind:?}: {costs} costs past 32 bits");
         }
     }
 }
@@ -2135,14 +2324,19 @@ fn an_option_holding_zero_bytes_stays_set() {
             Record::Connection(connection) => {
                 connection.definition = Some(hash_of_bytes([0; 32]));
             }
+            Record::Spend(spend) => {
+                spend.holds = vec![Hold {
+                    call: Some((RunId::from_bytes([0; 16]), 0)),
+                    ..Hold::new(correlation(), Cost::from_billionths(0), zero)
+                }];
+            }
             // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
             Record::Wait(_)
             | Record::Operation(_)
             | Record::Subject(_)
             | Record::Link(_)
             | Record::Claim(_)
-            | Record::Note(_)
-            | Record::Spend(_) => continue,
+            | Record::Note(_) => continue,
         }
         let (options, _) = shape(&record);
         assert!(options.iter().all(|set| *set), "{kind:?}");
@@ -2152,9 +2346,9 @@ fn an_option_holding_zero_bytes_stays_set() {
     }
     assert_eq!(
         checked,
-        11 + 7 + 1,
+        11 + 7 + 1 + 1,
         "the ten optional ids, times and failures, a purpose of one space, the seven options of a trace \
-         entry, and a connection's definition"
+         entry, a connection's definition and a hold's call"
     );
 }
 
@@ -2221,8 +2415,9 @@ fn a_tag_above_the_level_is_newer_than_the_reader() {
             };
             assert_eq!(newer, Err(refused), "the tag is read before the body");
         }
-        if reader == 2 {
-            for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+        if reader >= 2 {
+            let own = above - 1;
+            for bytes in [&[own][..], &[own, 0xff], &[own, 0, 0]] {
                 let cut = decode(kind, bytes);
                 assert_eq!(cut, Err(FormError::Truncated), "{kind:?} {bytes:02x?}");
             }
@@ -2391,7 +2586,7 @@ fn encode_refuses_a_record_off_the_level() {
     }
     assert_eq!(
         RecordKind::ALL.map(|kind| kind.level().get()),
-        [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1]
+        [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 3, 1]
     );
 }
 
@@ -2399,7 +2594,7 @@ fn encode_refuses_a_record_off_the_level() {
 fn the_form_level_is_the_highest_level_of_a_kind() {
     let levels = RecordKind::ALL.map(|kind| kind.level().get());
     assert_eq!(levels.into_iter().max(), Some(FORM_LEVEL.get()));
-    assert_eq!(FORM_LEVEL.get(), 2);
+    assert_eq!(FORM_LEVEL.get(), 3);
 }
 
 fn stored<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
@@ -3487,9 +3682,10 @@ fn records_keep_the_largest_numbers() {
                 for hold in &mut spend.holds {
                     hold.amount = Cost::from_billionths(u64::MAX);
                     hold.reserved_at = largest;
+                    hold.call = hold.call.map(|(run, _)| (run, u64::MAX));
                 }
                 spend.created_at = largest;
-                6
+                7
             }
         };
         records.push((kind, record, fields));
@@ -3497,8 +3693,8 @@ fn records_keep_the_largest_numbers() {
     let total: usize = records.iter().map(|(_, _, fields)| fields).sum();
     assert_eq!(
         total,
-        32 + 1,
-        "the base's 32 largest numbers and a connection's created_at"
+        32 + 1 + 1,
+        "the base's 32 largest numbers, a connection's created_at and the position of a hold's call"
     );
     for (kind, record, fields) in records {
         let body = encode(&record).expect("a record at the level encodes");
@@ -3644,10 +3840,15 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
         );
     }
     for (kind, body) in level_1_bodies() {
+        let refused = if kind == RecordKind::Spend {
+            FormError::Malformed
+        } else {
+            FormError::Truncated
+        };
         assert_eq!(
             decode(kind, &replaced(&body, 0, &[0x82, 0x00])),
-            Err(FormError::Truncated),
-            "a padded tag 2 over a level 1 {kind:?} body reads the level 2 shape"
+            Err(refused),
+            "a padded tag 2 over a level 1 {kind:?} body"
         );
     }
 }
@@ -3738,7 +3939,11 @@ fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
                 let correlation = CorrelationId::from_bytes(spend.scope.to_bytes());
                 let amount = Cost::from_billionths(spend.created_at.as_millis());
                 spend.settled = amount;
-                spend.holds = vec![Hold::new(correlation, amount, spend.created_at); 2];
+                let hold = Hold {
+                    call: Some((RunId::from_bytes(spend.scope.to_bytes()), 200)),
+                    ..Hold::new(correlation, amount, spend.created_at)
+                };
+                spend.holds = vec![hold; 2];
             }
             Record::Connection(connection) => {
                 connection.connector = text(ConnectorName::new, connection.id.as_str());

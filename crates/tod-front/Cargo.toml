@@ -1,0 +1,17 @@
+[package]
+name = "tod-front"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "The managed front's function: it takes a request that the platform's gateway admitted, sends it to Tod's host over TLS under the deployment's root with the caller as the one principal line, and bounds the head and the length of each answer it reads."
+
+[package.metadata.tod]
+layer = "bin"
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

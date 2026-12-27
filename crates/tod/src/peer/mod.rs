@@ -6,11 +6,11 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use tod_core::records::EventId;
+use tod_core::records::{EventId, TaskId};
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WakeContext};
 
-use crate::link::{LinkFrame, TurnEnd, read_link, write_answer};
+use crate::link::{FrameFault, LinkFrame, TurnEnd, read_link, write_answer};
 use document::{Act, check};
 
 pub trait HostSide {
@@ -33,17 +33,57 @@ pub trait Hosting {
 pub enum Ended {
     Stepped,
     NoStep,
+    NoResult(TaskId, Cause),
     OutsideTest,
     NoRunner,
 }
 
 impl Ended {
     #[must_use]
-    pub const fn line(self) -> Option<&'static str> {
+    pub fn line(self) -> Option<String> {
         match self {
             Self::Stepped | Self::NoStep => None,
-            Self::OutsideTest => Some("tod peer: no session runs outside a test"),
-            Self::NoRunner => Some("tod peer: this build holds no child-process runner"),
+            Self::NoResult(task, cause) => Some(format!(
+                "tod peer: task {task} ended with no result: {}",
+                cause.word()
+            )),
+            Self::OutsideTest => Some("tod peer: no session runs outside a test".to_owned()),
+            Self::NoRunner => Some("tod peer: this build holds no child-process runner".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Turn(TurnEnd),
+    Frame,
+    Link,
+    Call(RunRefusal),
+    Unit,
+    Host,
+}
+
+impl Cause {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Turn(TurnEnd::Failed) => "failed",
+            Self::Turn(TurnEnd::MaxTokens) => "max_tokens",
+            Self::Turn(TurnEnd::MaxTurnRequests) => "max_turn_requests",
+            Self::Turn(TurnEnd::Refusal) => "refusal",
+            Self::Turn(TurnEnd::Cancelled) => "cancelled",
+            Self::Turn(TurnEnd::EndTurn) => "document",
+            Self::Frame => "frame",
+            Self::Link => "link",
+            Self::Call(RunRefusal::Busy) => "call-busy",
+            Self::Call(RunRefusal::Invalid) => "call-invalid",
+            Self::Call(RunRefusal::Denied) => "call-denied",
+            Self::Call(RunRefusal::Quiet) => "call-quiet",
+            Self::Call(RunRefusal::OutcomeUnknown) => "call-unknown",
+            Self::Call(RunRefusal::WrongTask) => "call-wrong-task",
+            Self::Call(RunRefusal::TooLarge) => "call-too-large",
+            Self::Call(RunRefusal::Recover(_)) => "call-recover",
+            Self::Unit => "unit",
+            Self::Host => "host",
         }
     }
 }
@@ -61,8 +101,8 @@ pub enum Move {
     Ask(RunRequest),
     /// `Shell::start` takes the run's one `Hosting`; a later `Move::Session` returns `Ended::OutsideTest`.
     Session,
-    /// For `Move::Exit`, `Shell::hand` returns `State::Exit(Ended::Stepped)` if the event is
-    /// `Event::Reply(RunReply::Stepped)`, and `State::Exit(Ended::NoStep)` otherwise.
+    /// For `Move::Exit`, `Shell::hand` returns its argument `exit`. `Shell::settle` passes
+    /// `State::Exit(Ended::Stepped)` as `exit` if the reply is `RunReply::Stepped`.
     Exit,
 }
 
@@ -80,8 +120,9 @@ enum State<H: Hosting> {
     Serving(Session<H>),
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
-    Broken,
-    AwaitReply,
+    Broken(Cause),
+    AwaitReply(RunRequest),
+    NoResult(Cause),
     Exit(Ended),
 }
 
@@ -113,24 +154,38 @@ pub fn run_course<H: Hosting>(
     hosting: Option<H>,
     course: &mut dyn Course,
 ) -> Ended {
-    let mut shell = Shell { course, hosting };
-    let mut state = Shell::ask(&mut host, &RunRequest::WakeContext, State::AwaitContext);
+    let mut shell = Shell {
+        course,
+        hosting,
+        task: None,
+    };
+    let mut state = Shell::open(&mut host);
     loop {
         state = match state {
             State::AwaitContext => shell.take_context(&mut host),
             State::Serving(session) => session.serve(&mut host),
-            State::InCall(session, call) => session
-                .answer(&mut host, call)
-                .unwrap_or_else(|refusal| shell.hand(&mut host, Event::Refused(refusal))),
-            State::EndTaken(session, end, document) => {
-                if session.end_behind_frame() {
-                    shell.hand(&mut host, Event::Ended(end, document))
-                } else {
-                    State::Broken
-                }
+            State::InCall(session, call) => {
+                session.answer(&mut host, call).unwrap_or_else(|refusal| {
+                    let exit = State::NoResult(Cause::Call(refusal));
+                    shell.hand(&mut host, Event::Refused(refusal), exit)
+                })
             }
-            State::Broken => shell.hand(&mut host, Event::Ended(TurnEnd::Failed, Vec::new())),
-            State::AwaitReply => shell.settle(&mut host),
+            State::EndTaken(session, end, document) => match session.end_behind_frame() {
+                Ok(()) => {
+                    let exit = State::NoResult(Cause::Turn(end));
+                    shell.hand(&mut host, Event::Ended(end, document), exit)
+                }
+                Err(cause) => State::Broken(cause),
+            },
+            State::Broken(cause) => {
+                let failed = Event::Ended(TurnEnd::Failed, Vec::new());
+                shell.hand(&mut host, failed, State::NoResult(cause))
+            }
+            State::AwaitReply(asked) => shell.settle(&mut host, &asked),
+            State::NoResult(cause) => {
+                let task = shell.task.expect("a task behind the context");
+                return Ended::NoResult(task, cause);
+            }
             State::Exit(ended) => return ended,
         };
     }
@@ -149,14 +204,15 @@ impl<H: Hosting> Session<H> {
                 self.call(host, Asked::first(RunRequest::ProviderCall(body)))
             }
             Ok(LinkFrame::End(end, document)) => State::EndTaken(self, end, document),
-            Err(_) => self.close(),
+            Err(FrameFault::Cut) => self.close(Cause::Link),
+            Err(FrameFault::Kind | FrameFault::Bound | FrameFault::End) => self.close(Cause::Frame),
         }
     }
 
     fn call(self, host: &mut impl HostSide, call: Asked) -> State<H> {
         match host.send(&call.request) {
             Ok(()) => State::InCall(self, call),
-            Err(_) => self.close(),
+            Err(_) => self.close(Cause::Host),
         }
     }
 
@@ -175,13 +231,13 @@ impl<H: Hosting> Session<H> {
                 self.end();
                 Err(refusal)
             }
-            _ => Ok(self.close()),
+            _ => Ok(self.close(Cause::Host)),
         }
     }
 
-    fn close(self) -> State<H> {
+    fn close(self, cause: Cause) -> State<H> {
         self.end();
-        State::Broken
+        State::Broken(cause)
     }
 
     fn end(self) {
@@ -191,12 +247,16 @@ impl<H: Hosting> Session<H> {
         let _ = H::end(self.child);
     }
 
-    fn end_behind_frame(mut self) -> bool {
+    fn end_behind_frame(mut self) -> Result<(), Cause> {
         drop(self.input);
         let rest = self.output.read_exact(&mut [0]);
         drop(self.output);
-        H::end(self.child).is_ok()
-            && rest.is_err_and(|error| error.kind() == ErrorKind::UnexpectedEof)
+        let ended = H::end(self.child).map_err(|_| Cause::Link);
+        match rest {
+            Ok(()) => Err(Cause::Frame),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => ended,
+            Err(_) => Err(Cause::Link),
+        }
     }
 }
 
@@ -228,13 +288,21 @@ impl Course for Plain {
 struct Shell<'a, H> {
     course: &'a mut dyn Course,
     hosting: Option<H>,
+    task: Option<TaskId>,
 }
 
 impl<H: Hosting> Shell<'_, H> {
-    fn ask(host: &mut impl HostSide, request: &RunRequest, then: State<H>) -> State<H> {
-        match host.send(request) {
-            Ok(()) => then,
+    fn open(host: &mut impl HostSide) -> State<H> {
+        match host.send(&RunRequest::WakeContext) {
+            Ok(()) => State::AwaitContext,
             Err(_) => State::Exit(Ended::NoStep),
+        }
+    }
+
+    fn ask(host: &mut impl HostSide, request: RunRequest) -> State<H> {
+        match host.send(&request) {
+            Ok(()) => State::AwaitReply(request),
+            Err(_) => State::NoResult(Cause::Host),
         }
     }
 
@@ -242,16 +310,15 @@ impl<H: Hosting> Shell<'_, H> {
         let Ok(Some(RunReply::WakeContext(context))) = host.reply() else {
             return State::Exit(Ended::NoStep);
         };
-        self.hand(host, Event::Context(context))
+        self.task = Some(context.task.id);
+        self.hand(host, Event::Context(context), State::Exit(Ended::NoStep))
     }
 
-    fn hand(&mut self, host: &mut impl HostSide, event: Event) -> State<H> {
-        let stepped = event == Event::Reply(RunReply::Stepped);
+    fn hand(&mut self, host: &mut impl HostSide, event: Event, exit: State<H>) -> State<H> {
         match self.course.next(event) {
-            Move::Ask(request) => Self::ask(host, &request, State::AwaitReply),
+            Move::Ask(request) => Self::ask(host, request),
             Move::Session => self.start(),
-            Move::Exit if stepped => State::Exit(Ended::Stepped),
-            Move::Exit => State::Exit(Ended::NoStep),
+            Move::Exit => exit,
         }
     }
 
@@ -265,15 +332,21 @@ impl<H: Hosting> Shell<'_, H> {
                 output,
                 child,
             }),
-            Err(_) => State::Exit(Ended::NoStep),
+            Err(_) => State::NoResult(Cause::Unit),
         }
     }
 
-    fn settle(&mut self, host: &mut impl HostSide) -> State<H> {
-        match host.reply() {
-            Ok(Some(reply)) => self.hand(host, Event::Reply(reply)),
-            _ => State::Exit(Ended::NoStep),
-        }
+    fn settle(&mut self, host: &mut impl HostSide, asked: &RunRequest) -> State<H> {
+        let Ok(Some(reply)) = host.reply() else {
+            return State::NoResult(Cause::Host);
+        };
+        let exit = match (asked, &reply) {
+            (_, RunReply::Stepped) => State::Exit(Ended::Stepped),
+            (RunRequest::Read(_), RunReply::Record(_))
+            | (RunRequest::RequestEffect(_), RunReply::Effect(..)) => State::Exit(Ended::NoStep),
+            _ => State::NoResult(Cause::Host),
+        };
+        self.hand(host, Event::Reply(reply), exit)
     }
 }
 
@@ -317,11 +390,17 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use tod_core::records::{CompartmentId, ScopeId, Serves, Task, TaskId, Timestamp};
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{
+        CompartmentId, DestinationId, EffectKind, Key, OperationId, OperationState, ScopeId,
+        Serves, Task, TaskId, Timestamp,
+    };
     use tod_core::run::{RunRefusal, RunReply, RunRequest};
-    use tod_core::verbs::WakeContext;
+    use tod_core::verbs::{EffectRequest, WakeContext};
 
-    use super::{Course, Ended, Event, HostSide, Hosting, LinkProcess, Move, run_course};
+    use super::{
+        Cause, Course, Ended, Event, HostSide, Hosting, LinkProcess, Move, finish, run_course,
+    };
     use crate::link::{TurnEnd, write_call, write_end};
 
     fn context() -> WakeContext {
@@ -370,11 +449,43 @@ mod tests {
             guarded(move || run_course(Answers(replies), none, &mut course))
         };
         assert_eq!(ended(&[], &[]), Ended::NoStep);
-        assert_eq!(ended(&[RunReply::Model(vec![])], &asked), Ended::NoStep);
+        let host = Ended::NoResult(context().task.id, Cause::Host);
+        assert_eq!(ended(&[RunReply::Model(vec![])], &asked), host);
         assert_eq!(ended(&[RunReply::Stepped], &asked), Ended::Stepped);
         let (twice, last) = ([asked.clone(), asked].concat(), RunReply::Model(vec![]));
-        assert_eq!(ended(&[last, RunReply::Stepped], &twice), Ended::NoStep);
+        assert_eq!(ended(&[last, RunReply::Stepped], &twice), host);
         assert_eq!(ended(&[], &[Move::Session]), Ended::OutsideTest);
+    }
+
+    #[test]
+    fn a_course_that_exits_behind_the_kind_of_reply_it_asked_for_reads_no_step() {
+        let row = context().task;
+        let to = DestinationId::new("reports").unwrap();
+        let kind = EffectKind::new("report").unwrap();
+        let id = OperationId::derive(row.compartment, row.id, row.serves, &kind, &to);
+        let read = Move::Ask(RunRequest::Read(Key::Task(row.id)));
+        let effect = EffectRequest::new(kind, to, vec![]);
+        let effect = Move::Ask(RunRequest::RequestEffect(effect));
+        let host = Ended::NoResult(row.id, Cause::Host);
+        let record = RunReply::Record(Record::Task(row));
+        let unknown = RunReply::Effect(id, OperationState::Unknown);
+        let denied = RunReply::Refused(RunRefusal::Denied);
+        for (asked, reply, expected) in [
+            (&read, &record, Ended::NoStep),
+            (&effect, &unknown, Ended::NoStep),
+            (&read, &unknown, host),
+            (&effect, &record, host),
+            (&read, &denied, host),
+            (&effect, &denied, host),
+            (&finish(vec![]), &record, host),
+            (&finish(vec![]), &unknown, host),
+        ] {
+            let replies = vec![reply.clone(), RunReply::WakeContext(context())];
+            let mut course = Moves(vec![asked.clone()]);
+            let none: Option<LinkProcess> = None;
+            let ended = guarded(move || run_course(Answers(replies), none, &mut course));
+            assert_eq!(ended, expected, "{asked:?} {reply:?}");
+        }
     }
 
     struct Scripted {
@@ -424,7 +535,7 @@ mod tests {
 
     #[test]
     fn every_end_of_a_session_reaches_the_course_behind_the_wait_for_the_child() {
-        let seen = |written: &[u8], behind, waited, reply: Option<RunReply>| {
+        let seen = |written: &[u8], behind, waited, reply: Option<RunReply>, cause| {
             let written = written.to_vec();
             let (run, mut events) = guarded(move || {
                 let ended = Rc::new(Cell::new(false));
@@ -440,7 +551,7 @@ mod tests {
                 let run = run_course(Answers(replies), Some(hosting), &mut course);
                 (run, course.1)
             });
-            assert_eq!(run, Ended::NoStep);
+            assert_eq!(run, Ended::NoResult(context().task.id, cause));
             events.split_off(1)
         };
         let (mut end, mut call) = (vec![], vec![]);
@@ -451,13 +562,15 @@ mod tests {
         let failed = [Event::Ended(TurnEnd::Failed, vec![])];
         let refused = [Event::Refused(RunRefusal::Denied)];
         let denied = Some(RunReply::Refused(RunRefusal::Denied));
-        assert_eq!(seen(&end, None, None, None), framed);
-        assert_eq!(seen(&[], None, None, None), failed);
-        assert_eq!(seen(&longer, None, None, None), failed);
-        assert_eq!(seen(&end, broken, None, None), failed);
-        assert_eq!(seen(&end, None, broken, None), failed);
-        assert_eq!(seen(&call, None, None, None), failed);
-        assert_eq!(seen(&call, None, None, denied), refused);
+        let turn = Cause::Turn(TurnEnd::EndTurn);
+        let call_denied = Cause::Call(RunRefusal::Denied);
+        assert_eq!(seen(&end, None, None, None, turn), framed);
+        assert_eq!(seen(&[], None, None, None, Cause::Link), failed);
+        assert_eq!(seen(&longer, None, None, None, Cause::Frame), failed);
+        assert_eq!(seen(&end, broken, None, None, Cause::Link), failed);
+        assert_eq!(seen(&end, None, broken, None, Cause::Link), failed);
+        assert_eq!(seen(&call, None, None, None, Cause::Host), failed);
+        assert_eq!(seen(&call, None, None, denied, call_denied), refused);
     }
 
     struct Frames(Vec<u8>);
