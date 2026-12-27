@@ -207,9 +207,10 @@ another.
 - `the_link_starts_nothing_where_the_test_variable_does_not_hold_1` and
   `a_refused_link_opens_no_prompt_that_would_block_it` read one `names` frame and the new line in place of no frame and
   the old line.
-- `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` leaves with its file
-  `crates/tod/tests/link_unstarted.rs`. A live link's first acts now open `/proc/self/status` and write to a descriptor
-  it holds, and `crates/tod/tests/link/live.rs` holds what follows them.
+- `the_test_variable_is_judged_ahead_of_every_act_that_takes_a_descriptor` stays in
+  `crates/tod/tests/link_unstarted.rs` and expects `Unstarted::Processes` in place of `Unstarted::OutsideTest`. A live
+  link's first act now opens `/proc/self/status`, which fails under the case's full descriptor table, and
+  `crates/tod/tests/link/live.rs` holds what follows that act.
 - `the_word_link_takes_two_directories_the_pairs_and_the_programs_words` gains `--port` in its line, in the value it
   reads, in its refused lines and in the usage text.
 

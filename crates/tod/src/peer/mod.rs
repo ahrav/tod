@@ -165,7 +165,7 @@ impl<H: Hosting> Session<H> {
         if differ && write_answer(&mut self.input, &[]).is_ok() {
             State::Serving(self)
         } else {
-            self.close()
+            self.close(Cause::Unit)
         }
     }
 

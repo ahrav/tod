@@ -466,7 +466,9 @@ fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_
             let reply = wire::reply_frame(&RunReply::Stepped).expect("the reply encodes");
             let _ = input.write_all(&reply);
             let ran = child.wait_with_output().expect("the peer's exit");
-            assert_eq!(ran.stderr, b"", "{value:?}");
+            let line = format!("tod peer: task {} ended with no result: unit\n", task());
+            let line = if status == 0 { "" } else { &line };
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line, "{value:?}");
             assert_eq!(ran.status.code(), Some(status), "{value:?}");
             let report = place.join(agent::REPORT).exists();
             assert_eq!(report, status == 0, "the program's report");

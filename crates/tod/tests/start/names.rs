@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::link::{TurnEnd, write_answer, write_call, write_end, write_names};
-use tod::peer::{Ended, HostSide, Hosting, run};
+use tod::peer::{Cause, Ended, HostSide, Hosting, run};
 use tod_core::records::{CompartmentId, ScopeId, Serves, Task, Timestamp};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WakeContext};
@@ -171,6 +171,10 @@ fn hosted_by(
     (ended, log.clone())
 }
 
+fn unfinished(cause: Cause) -> Ended {
+    Ended::NoResult(task(), cause)
+}
+
 fn opened(rest: &[Entry]) -> Vec<Entry> {
     let opened = [Entry::Sent(RunRequest::WakeContext), Entry::Started];
     [&opened, rest].concat()
@@ -196,7 +200,7 @@ fn a_link_that_reads_no_answer_ends_with_no_step_and_no_request_behind_its_names
     let frames = [names(LINK), session()].concat();
     let found = hosted_by(false, Some(OWN), Some(frames));
     let expected = opened(&[Entry::WriteFailed, Entry::Ended]);
-    assert_eq!(found, (Ended::NoStep, expected));
+    assert_eq!(found, (unfinished(Cause::Unit), expected));
 }
 
 #[test]
@@ -219,7 +223,7 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
         with(0, "user:[04026531837]\n"),
         with(0, "cgroup:[4026532705]\n"),
     ]);
-    let ended = (Ended::NoStep, opened(&[Entry::Ended]));
+    let ended = (unfinished(Cause::Unit), opened(&[Entry::Ended]));
     for link in refused {
         let frames = [names(&link), session()].concat();
         assert_eq!(hosted(Some(OWN), Some(frames)), ended, "{link:?}");
@@ -271,7 +275,7 @@ fn the_built_link_runs_its_session_only_under_a_peer_with_four_other_names() {
             b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n".to_vec(),
             Ended::Stepped,
         ),
-        (shared, Ended::NoStep),
+        (shared, unfinished(Cause::Unit)),
     ] {
         let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
         let sessions = Sessions::new("names-live", &acts);
@@ -290,20 +294,22 @@ fn another_first_frame_a_second_names_frame_and_a_unit_that_does_not_start_send_
     let behind = [call, names(LINK), session()].concat();
     for frames in [session(), behind, Vec::new()] {
         let found = hosted(Some(OWN), Some(frames));
-        assert_eq!(found, (Ended::NoStep, opened(&[Entry::Ended])));
+        let ended = (unfinished(Cause::Unit), opened(&[Entry::Ended]));
+        assert_eq!(found, ended);
     }
     let twice = [names(LINK), names(LINK), session()].concat();
     let empty = Entry::Wrote(frame(|frame| write_answer(frame, b"")));
-    let ended = opened(&[empty, Entry::Ended]);
-    assert_eq!(hosted(Some(OWN), Some(twice)), (Ended::NoStep, ended));
-    assert_eq!(hosted(Some(OWN), None), (Ended::NoStep, opened(&[])));
+    let ended = (unfinished(Cause::Frame), opened(&[empty, Entry::Ended]));
+    assert_eq!(hosted(Some(OWN), Some(twice)), ended);
+    let unstarted = (unfinished(Cause::Unit), opened(&[]));
+    assert_eq!(hosted(Some(OWN), None), unstarted);
 }
 
 #[test]
 fn a_byte_behind_a_names_bracket_and_a_number_out_of_its_form_end_the_link_on_each_line() {
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
     let own: Vec<&str> = OWN.split_inclusive('\n').collect();
-    let ended = (Ended::NoStep, opened(&[Entry::Ended]));
+    let ended = (unfinished(Cause::Unit), opened(&[Entry::Ended]));
     let forms = |line: &str| {
         let whole = line.trim_end();
         let (kind, number) = whole.split_once(":[").expect("a name of the literal");
