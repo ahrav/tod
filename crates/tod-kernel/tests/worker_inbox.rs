@@ -542,7 +542,8 @@ mod seeking_take_in {
 
     #[test]
     fn the_bound_is_a_64th_of_the_cursor_s_own_staleness_in_whole_milliseconds() {
-        for (stale, bound) in [(63, 0), (64, 1), (640, 10)] {
+        let bounds = [(63, 0), (64, 1), (640, 10), (u64::MAX, (1 << 58) - 1)];
+        for (stale, bound) in bounds {
             let rig = rig(stale);
             let mut worker = seeker(&rig, rig.worker_ports().0, 1);
             let (version, _) = check(&rig);
@@ -707,6 +708,115 @@ mod seeking_take_in {
         assert_eq!(check(&rig), (version + 2, Some(1)), "the peer's commit");
         assert_eq!(stored(&rig).0.last_failure, None);
         reads(&rig, HealthState::Quiet, SourceState::Quiet);
+    }
+
+    #[test]
+    fn a_failure_stored_behind_a_peer_s_cursor_read_stands_until_the_peer_s_next_pass() {
+        let rig = rig(STALE_MS);
+        let (ports, store) = hooked(&rig);
+        let mut peer = seeker(&rig, ports, 1);
+        let failing = Arc::new(Mutex::new(seeker(&rig, rig.worker_ports().0, 1)));
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+
+        set(&rig, 1);
+        rig.ports.intake().fail_next_reads(&rig.source, 1);
+        let (seen, beside) = (rig.worker_store(), Arc::clone(&failing));
+        let cursor = Key::SourceCursor(rig.source.clone());
+        let key = cursor.clone();
+        store.after_get(cursor, move || {
+            assert_eq!(locked(&beside).pass().did, PassKind::Idle);
+            let row = seen.get(&key).unwrap().expect("the cursor's row");
+            assert_eq!(row.version(), version + 1, "the failure's commit");
+        });
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        assert_eq!(store.ran().after_get, 1, "the failing pass ran");
+        assert_eq!(check(&rig), (version + 1, Some(0)), "no commit of the peer");
+        let failed = stored(&rig).0.last_failure.expect("a stored failure");
+        assert_eq!(failed.at().as_millis(), START + 1);
+        reads(&rig, HealthState::Unreadable, SourceState::Unreadable);
+
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 2, Some(1)), "the peer's commit");
+        assert_eq!(stored(&rig).0.last_failure, None);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+    }
+
+    #[test]
+    fn each_source_of_one_seeking_pass_is_judged_by_its_own_cursor() {
+        let rig = rig(STALE_MS);
+        let side = source(&rig, "z-side");
+        let limits = RunLimits::new(200, DEADLINE_MS, PageLimit::new(1).unwrap());
+        let sources = vec![rig.source.clone(), side.clone()];
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(rig.worker_ports().0, runner, sources, limits).unwrap();
+        let row = |of: &SourceId| rig.row(&Key::SourceCursor(of.clone()));
+        let versions = || [&rig.source, &side].map(|of| row(of).version());
+        let failed = || match row(&side).into_record() {
+            Record::SourceCursor(cursor) => cursor.last_failure.is_some(),
+            other => panic!("{other:?} under a cursor key"),
+        };
+        rig.kernel.intake(&side, 1).unwrap();
+        let [first, second] = versions();
+        let past = STALE_AFTER_MS / 64 + 1;
+        for (at, failures, commits, scene) in [
+            (0, 0, [1, 0], "the first source has no check"),
+            (past, 0, [1, 1], "the second check is past its bound"),
+            (past + 1, 1, [1, 2], "the second source's read fails"),
+            (past + 2, 0, [1, 3], "the second source reads well again"),
+        ] {
+            set(&rig, at);
+            rig.ports.intake().fail_next_reads(&side, failures);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{scene}");
+            let expected = [first + commits[0], second + commits[1]];
+            assert_eq!(versions(), expected, "{scene}");
+            assert_eq!(failed(), failures == 1, "{scene}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_stops_behind_a_spared_commit_reads_stale_from_the_stored_check() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        set(&rig, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let kept = check(&rig);
+        assert_eq!(kept.1, Some(1));
+        set(&rig, 1 + BOUND_MS);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), kept, "the last pass spares its commit");
+        let status = rig.kernel.status().unwrap();
+        let shown = status.sources[0].health.checked_at.expect("a good check");
+        let age = status.at.as_millis() - shown.as_millis();
+        assert_eq!(age, BOUND_MS, "the status word's age of the check");
+        set(&rig, 1 + STALE_MS);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+        set(&rig, 1 + STALE_MS + 1);
+        reads(&rig, HealthState::Stale, SourceState::Stale);
+    }
+
+    #[test]
+    fn a_run_claimed_behind_a_spared_commit_counts_its_source_s_staleness_from_the_older_check() {
+        let fits = (1_280, 20, HealthState::Busy, SourceState::Busy);
+        let short = (1_010, 15, HealthState::Stale, SourceState::Stale);
+        for (stale, bound, health, state) in [fits, short] {
+            let rig = rig(stale);
+            let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+            let event = rig.take_in(arrival("held"));
+            rig.kernel.bind(event).unwrap().expect("a new task");
+            let kept = check(&rig);
+            set(&rig, bound);
+            assert_eq!(worker.pass().did, PassKind::Claimed);
+            assert_eq!(check(&rig), kept, "{stale}: the claiming pass");
+            assert_eq!(worker.pass().did, PassKind::Started);
+            let due = bound + 1_000;
+            set(&rig, due);
+            reads(&rig, health, state);
+            assert_eq!(worker.pass().did, PassKind::Quiet);
+            let taken = (kept.0 + 1, Some(due));
+            assert_eq!(check(&rig), taken, "{stale}: the take-in beside the run");
+            reads(&rig, HealthState::Busy, SourceState::Busy);
+        }
     }
 }
 

@@ -64,6 +64,10 @@ impl Taking {
         }
     }
 
+    /// For a seeking pass, `take_chunk` preserves the stored cursor when `end == start`,
+    /// `cursor.last_failure.is_none()`, and `cursor.checked_at` is at most `cursor.stale_after_ms / FRESH_SHARE`
+    /// milliseconds older than the chunk's `self.now()` reading; see
+    /// `docs/decisions/589-a-seeking-pass-spares-the-commit-of-a-fresh-good-check.md`.
     pub(crate) const fn seeking(max: usize) -> Self {
         let mut taking = Self::new(max);
         taking.chunk.seeking = true;
@@ -148,6 +152,7 @@ impl Kernel {
             if prefix.remaining == 0 {
                 chunk.prefix = None;
             } else {
+                // A chunk that consumes no delivery is the last chunk of its `Taking`.
                 prefix.version += 1;
             }
         }

@@ -4,7 +4,8 @@ Area: Worker loop
 A seeking pass is a pass of a worker that holds no run. It takes in from each source ahead of its claim. Where a source
 held nothing unread, that take-in still committed the source's cursor: the position unchanged and `checked_at` new, one
 synced commit a pass over the SQLite store (#589). A search outside the repository read 94 such commits a second while a
-recovery ran. Such a take-in now spares the commit while the stored check is fresh.
+recovery ran; the ticket names no commit of the repository for that reading. Such a take-in now spares the commit while
+the stored check is fresh.
 
 ## The rule
 
@@ -58,7 +59,10 @@ Three readings set it, each at the service's `stale_after_ms` of 60,000 ms:
   (`TAKE_IN_MS`) and the 5,000 ms wait behind an idle pass (`serve::run::IDLE`). A pass behind a whole idle wait commits
   as before, and the spare acts only where passes follow each other faster.
 - At 94 passes a second a source with nothing unread takes about one commit in 940 ms in the place of 94 a second. By
-  arithmetic that keeps about 158 of the 160 s that the search laid to these commits.
+  arithmetic that keeps about 158 of the 160 s that the search laid to these commits. The 160 s is arithmetic too: the
+  search laid it to a recovery of 86,400 events at an earlier commit. No measured row holds this form, so the saving is
+  unmeasured. Two readings on base and head would confirm it, both while seeking passes with nothing unread follow each
+  other inside the bound: the cursor's commits a second, and the time of that recovery.
 - `stale` can lose at most 937 of its 60,000 ms.
 
 ## Why no test of a dated prefix
@@ -123,6 +127,16 @@ reads as unchanged and the liveness phase ends at quiescence with no failure.
 > One worker a case: an idle pass commits the source's cursor, so two would wake each other.
 
 The first clause holds for an idle pass past the bound. The rule of one worker a case stands.
+
+In `480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`:
+
+> The kernel sets that position behind the chunk's commit and ahead of its acknowledgement, so a chunk that commits while
+> its acknowledgement fails counts as reached. A take that reports no commit reads `Position::START`.
+
+A spared chunk sets the stored position with no commit, also ahead of its acknowledgement. Its take therefore counts as
+reached at that position, also where the acknowledgement fails, and a due wait is timed out behind it as behind a commit.
+`Position::START` now stands for a take in which no chunk reported a position. The doc of `Worker::reached` in
+`crates/tod-kernel/src/worker/mod.rs` speaks of a take that committed no chunk, and this exception holds for it too.
 
 These entries stand as written, since the verb and the drill `stop-intake` commit as before: 171, 173 and 221, and 10 and
 11 of the reference kernel.

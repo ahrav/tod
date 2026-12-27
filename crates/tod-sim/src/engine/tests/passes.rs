@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use tod_core::ports::record_store::PageLimit;
@@ -222,6 +222,44 @@ fn two_slots_that_each_pass_an_idle_worker_end_at_the_liveness_bound() {
         let text = format!("{PASS_CREDIT} for the passes of its workers");
         assert!(detail.contains(&text), "seed {seed}: {detail}");
         assert!(detail.contains(LIVENESS_STOP), "seed {seed}: {detail}");
+    }
+}
+
+#[test]
+fn two_slots_that_each_pass_an_idle_worker_inside_the_bound_end_with_no_failure() {
+    for seed in 0..8 {
+        let live = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let role = |_| {
+            let live = Arc::clone(&live);
+            vec![script(move |ctx| {
+                live.store(ctx.phase() == Phase::Liveness, Ordering::Relaxed);
+                idle_pass(ctx);
+                Ok(Did::Idle)
+            })]
+        };
+        let case = scenario((0..2).map(role).collect(), Vec::new());
+        let (log, noted) = (Arc::clone(&calls), Arc::clone(&live));
+        let hooks = Hooks {
+            watch: Some(Box::new(move |slot, call, _, _| {
+                let kept = matches!(call.method, Method::Commit | Method::Ack);
+                if kept && noted.load(Ordering::Relaxed) {
+                    hold(&log, "calls").push((slot, call.method));
+                }
+            })),
+            ..Hooks::default()
+        };
+        let (report, _) = execute(case, CASE, seed, Oracle::Off, hooks);
+        passed(&report);
+        let calls = hold(&calls, "calls");
+        let commit = |(_, method): &(SlotId, Method)| *method == Method::Commit;
+        let commits = calls.iter().filter(|call| commit(call)).count();
+        assert!(commits <= 1, "seed {seed}: {calls:?}");
+        let rest = calls.iter().rposition(commit).map_or(0, |at| at + 1);
+        for slot in [SlotId(0), SlotId(1)] {
+            let acked = calls[rest..].contains(&(slot, Method::Ack));
+            assert!(acked, "seed {seed}: {slot:?} in {calls:?}");
+        }
     }
 }
 
