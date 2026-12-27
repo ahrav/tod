@@ -38,7 +38,10 @@ rule, beside `paused` and the state `paused`.
 - `old_work` is null where that read, the read of the store's clock or `intake_health` fails.
 
 Each null stands as a member. A null `old_work` says that the pass has no verdict, and a reader does not take it for
-`false`. A failed read of the store's own pause leaves both members as the other reads give them.
+`false`.
+
+A failed read of the store's own pause leaves both members as the other reads give them. The ticket's list of the reads
+that make a null does not name that read. This is a reading of the builder that the campaign's lead took.
 
 ## What stays
 
@@ -88,6 +91,21 @@ Each quoted text keeps its bytes where it stands.
   The bound of 120 s that it names is that alarm's own and not `pending_after_ms`.
 - `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`: "The health document gains no member." is a
   sentence on that change, and this entry names it so that it is not read as a rule.
+
+## The cases
+
+Four cases in `figures_of_a_pass` of `crates/tod/tests/endpoints.rs` hold the rules above, over the stepper and a store
+whose clock the case moves, with a stored bound of 20,000 ms:
+
+- `the_source_shows_the_cursors_bound_and_reads_old_work_1_ms_past_it`: the stored bound, the comparison at the bound and
+  1 ms past it, and no stored onset.
+- `an_empty_source_reads_no_old_work_beside_a_stored_onset_with_no_further_store_call`: `false` where nothing is pending,
+  also beside a stored onset, in nine store calls a pass, as before this change.
+- `old_work_reads_true_under_each_pause_and_the_loop_leaves_the_health_file`: both pauses, and the file's bytes behind a
+  pass of the loop.
+- `a_failed_read_of_the_clock_the_summary_or_the_cursors_root_reads_null_old_work`: the nulls.
+
+The first three also read `status` and `reason` as the last write of the health file left them.
 
 ## The landed lines of the cases that change
 
