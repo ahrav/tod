@@ -1450,8 +1450,8 @@ fn read_files(main: File, log: File, index: &Path) -> Option<Option<&'static str
     if uncovered(size, pages, valid.last, &named) {
         return Some(Some("cover"));
     }
-    let count = copied(index, indexed.as_ref(), salts)?;
-    let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
+    let (copied, admitted) = index_counts(index, indexed.as_ref(), salts)?;
+    let (first, later) = valid.frames.split_at(copied.min(valid.frames.len()));
     let pair = Pair {
         main,
         log,
@@ -1471,7 +1471,8 @@ fn read_files(main: File, log: File, index: &Path) -> Option<Option<&'static str
     let counts = rows::read(&header, &pair, &valid, rows::BUDGET).ok()?;
     let told = counts.is_some_and(|counts| counts.tell());
     let word = told.then_some("rows");
-    (word.is_some() || count <= valid.frames.len()).then_some(word)
+    let complete = copied == 0 || (copied <= admitted && admitted <= valid.frames.len());
+    (word.is_some() || complete).then_some(word)
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
@@ -1493,22 +1494,27 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
     (pages + 1..=u64::from(last)).any(|page| page != lock && !named.contains(&page))
 }
 
-/// `copied` returns the word at byte 96 of the index, the count of frames that a checkpoint copied. It returns 0
-/// where `named` is `None` or its length is below 136, where the header's two copies differ, or where bytes 32 to 39
-/// differ from `salts`. It returns `None` where the open or the read fails.
-fn copied(index: &Path, named: Option<&fs::Metadata>, salts: [u8; 8]) -> Option<usize> {
+/// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
+/// index, differing header copies, or salts from another log.
+fn index_counts(
+    index: &Path,
+    named: Option<&fs::Metadata>,
+    salts: [u8; 8],
+) -> Option<(usize, usize)> {
     let mut header = [0; 136];
     let Some(named) = named.filter(|named| named.len() >= 136) else {
-        return Some(0);
+        return Some((0, 0));
     };
     same_file(index, named)?
         .read_exact_at(&mut header, 0)
         .ok()?;
     if header[..48] != header[48..96] || header[32..40] != salts {
-        return Some(0);
+        return Some((0, 0));
     }
-    let count = u32::from_ne_bytes(header.as_chunks::<4>().0[24]);
-    Some(usize::try_from(count).unwrap_or(usize::MAX))
+    let words = header.as_chunks::<4>().0;
+    let count =
+        |at: usize| usize::try_from(u32::from_ne_bytes(words[at / 4])).unwrap_or(usize::MAX);
+    Some((count(96), count(16)))
 }
 
 struct Pair {

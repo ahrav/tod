@@ -94,13 +94,12 @@ pub fn leased(_: &File) -> io::Result<bool> {
 #[cfg(target_os = "linux")]
 pub fn lock_index(index: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let lock = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
-        l_start: 128,
-        l_len: 1,
-        l_pid: 0,
-    };
+    // SAFETY: Linux `flock` contains only integer fields and padding, so zero is valid on each ABI.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock.l_start = 128;
+    lock.l_len = 1;
     // SAFETY: `fcntl` with `F_SETLK` reads one `flock` record through the pointer; `lock` is that record, initialized
     // and alive across the call. The descriptor stays open across the call, since `index` is borrowed for it.
     match unsafe { libc::fcntl(index.as_raw_fd(), libc::F_SETLK, &raw const lock) } {

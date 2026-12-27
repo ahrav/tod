@@ -39,7 +39,7 @@ impl HostFns {
             #[cfg(feature = "host-os")]
             sole: tod_host_os::cache::sole,
             #[cfg(feature = "host-os")]
-            advise: tod_host_os::cache::drop_cached,
+            advise: tod_host_os::residency::drop_and_check,
             #[cfg(feature = "host-os")]
             leased: tod_host_os::cache::leased,
             #[cfg(not(feature = "host-os"))]

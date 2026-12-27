@@ -11347,6 +11347,29 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         #[test]
+        fn a_cached_wal_refuses_a_spool_cut_even_when_advice_reports_success() {
+            let (case, main, before, cached) = spooled("resident-wal", &[]);
+            holds(&main, &before.0[0], &cached.0[1]);
+            let host = HostFns {
+                advise: |file| {
+                    if advised(file)?.to_string_lossy().ends_with("-wal") {
+                        Ok(false)
+                    } else {
+                        from_the_volume(file)
+                    }
+                },
+                ..fns()
+            };
+            let answer = host.drop_logs(std::slice::from_ref(&main));
+            assert_eq!(answer, Err(tod::stores::Error::Told(main.clone(), "index")));
+            assert_eq!(
+                fs::read(beside(&main, "-shm")).expect("the index"),
+                cached.0[2]
+            );
+            case.finish();
+        }
+
+        #[test]
         fn s14_the_step_of_a_word_cuts_the_index_of_a_spool_that_the_word_does_not_open() {
             let (case, main, before, cached) = spooled("lost-writes-spool", &[]);
             holds(&main, &before.0[0], &cached.0[1]);
@@ -11523,7 +11546,18 @@ mod the_status_judges_a_root_as_a_start_does {
         #[test]
         fn s18_a_log_that_was_short_ahead_of_the_first_digest_earns_no_cut_and_is_refused_by_index()
         {
-            let records = Records::new("lost-writes-short-silent");
+            for partial in [false, true] {
+                short_before_digest(partial);
+            }
+        }
+
+        fn short_before_digest(partial: bool) {
+            ADVICES.set(0);
+            let records = Records::new(if partial {
+                "lost-writes-short-partial"
+            } else {
+                "lost-writes-short-silent"
+            });
             records.commit(0..60);
             let second = rusqlite::Connection::open(&records.main).expect("a second connection");
             let emptied = second.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
@@ -11537,8 +11571,27 @@ mod the_status_judges_a_root_as_a_start_does {
             let again = Transaction::new().put(row.record().clone(), again);
             records.store.commit(again).expect("the source's row again");
             let moment = records.image();
+            let reader = partial.then(|| {
+                let reader = rusqlite::Connection::open(&records.main).expect("a reader");
+                reader
+                    .execute_batch("BEGIN; SELECT count(*) FROM record")
+                    .expect("a snapshot before the last four commits");
+                reader
+            });
             records.commit(60..64);
-            pass(&records.main);
+            if partial {
+                let checkpoint = rusqlite::Connection::open(&records.main).expect("a checkpoint");
+                let (admitted, copied): (u32, u32) = checkpoint
+                    .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                        Ok((row.get(1)?, row.get(2)?))
+                    })
+                    .expect("a partial checkpoint");
+                assert_eq!(usize::try_from(copied).unwrap(), pages(&moment.0[1]).len());
+                assert!(copied > 0 && admitted > copied);
+            } else {
+                pass(&records.main);
+            }
+            drop(reader);
             let (case, main, cached) = records.killed();
             let (kept, every) = (pages(&moment.0[1]), pages(&cached.0[1]));
             assert!(cached.0[1].starts_with(&moment.0[1]), "one log");

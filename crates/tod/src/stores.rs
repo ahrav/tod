@@ -24,7 +24,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::{HostClock, READ_FLAGS, SqliteStore, system_clock};
+#[cfg(feature = "host-os")]
+use tod_host_os::INDEX_OPEN_FLAGS;
+#[cfg(not(feature = "host-os"))]
+use tod_store_sqlite::READ_FLAGS as INDEX_OPEN_FLAGS;
+use tod_store_sqlite::{HostClock, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
@@ -323,9 +327,8 @@ pub fn drop_logs(
     let firsts = digests.into_iter().zip(judged);
     for ((main, main_lease, log_lease), (first, judged)) in held.iter().zip(firsts) {
         read_back(main, main_lease, log_lease)?;
-        for lease in [main_lease, log_lease] {
-            advise(lease).map_err(|error| log_error(main, error))?;
-        }
+        advise(main_lease).map_err(|error| log_error(main, error))?;
+        let cold = advise(log_lease).map_err(|error| log_error(main, error))?;
         if read(main_lease, log_lease, main) != Some(Some("index")) {
             continue;
         }
@@ -334,6 +337,9 @@ pub fn drop_logs(
         }
         if judged {
             read_back(main, main_lease, log_lease)?;
+            if !cold {
+                return Err(Error::Told((*main).clone(), "index"));
+            }
             cut_index(main, lock).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
         }
     }
@@ -369,12 +375,7 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     if left(named) {
         return Ok(());
     }
-    if cfg!(target_os = "linux") && READ_FLAGS == 0 {
-        return Err(ErrorKind::Unsupported.into());
-    }
-    let mut options = File::options();
-    let options = options.write(true).custom_flags(READ_FLAGS);
-    let file = options.open(index)?;
+    let file = open_index(index, INDEX_OPEN_FLAGS)?;
     let found = file.metadata()?;
     if !Lock::matches_identity(&found, (named.dev(), named.ino())) {
         return Err(ErrorKind::NotFound.into());
@@ -384,6 +385,13 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     }
     lock(&file)?;
     file.set_len(CUT)
+}
+
+fn open_index(index: &Path, flags: i32) -> io::Result<File> {
+    if flags == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    File::options().write(true).custom_flags(flags).open(index)
 }
 
 fn beside(main: &Path, suffix: &str) -> PathBuf {
@@ -1962,6 +1970,17 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_index_open_flags_refuse_before_resolving_the_name() {
+        let case = scratch("no-cut-flags");
+        let absent = case.path().join("absent");
+        assert_eq!(
+            super::open_index(&absent, 0).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        case.remove(&[], &[case.path().to_path_buf()]).unwrap();
+    }
+
+    #[test]
     fn the_cut_writes_the_index_that_it_looked_at_and_no_other_entry_at_its_name() {
         let case = scratch("cut-names");
         let [index, moved, other] = ["a-shm", "moved", "other"].map(|name| case.path().join(name));
@@ -1969,6 +1988,13 @@ mod tests {
         fs::write(&other, [8; 200]).expect("another file");
         let named = fs::symlink_metadata(&index).expect("the look at the index");
         let cut = || super::cut_named(&index, &named, |_| Ok(())).map_err(|error| error.kind());
+        if super::INDEX_OPEN_FLAGS == 0 {
+            assert_eq!(cut(), Err(ErrorKind::Unsupported));
+            assert_eq!(fs::read(&index).expect("the unchanged index"), [7; 200]);
+            case.remove(&[index, other], &[case.path().to_path_buf()])
+                .unwrap();
+            return;
+        }
         let whole = |leg: &str| {
             assert_eq!(fs::read(&moved).expect("the index"), [7; 200], "{leg}");
             assert_eq!(fs::read(&other).expect("the other"), [8; 200], "{leg}");

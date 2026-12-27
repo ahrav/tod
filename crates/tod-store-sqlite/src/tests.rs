@@ -13755,6 +13755,27 @@ mod directory_sync {
             }
 
             #[test]
+            fn a_partial_checkpoint_needs_the_uncopied_commit_in_the_held_log() {
+                let (mut files, _) = lives(3, Second::Passes);
+                files.count(2);
+                let older = files.main.clone();
+                files.pass(1);
+                let prefix = files.frame(2).0;
+                for (main, length, answer, word) in [
+                    (&files.main, files.log.len(), Some(None), None),
+                    (&files.main, prefix, None, None),
+                    (&older, prefix, Some(Some("index")), Some("index")),
+                ] {
+                    let dir = image(main, &files.log[..length], &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), word);
+                    assert_eq!(read_held(&held[0], &held[1], &main), answer);
+                    remove(&dir);
+                }
+            }
+
+            #[test]
             fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
                 let clock = rising();
                 let (dir, _, tree) = seed("rows-unread-page", &clock);

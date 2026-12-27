@@ -4319,6 +4319,20 @@ mod the_host_reads {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg(feature = "host-os")]
+    fn successful_advice_over_a_resident_final_wal_page_is_unconfirmed() {
+        use std::os::unix::fs::FileExt;
+        let path = Path::new("/dev/shm").join(format!("tod-residency-{}", std::process::id()));
+        let file = fs::File::create_new(&path).expect("a tmpfs file");
+        fs::remove_file(path).expect("the descriptor holds the unlinked file");
+        file.write_all_at(b"x", 1 << 22)
+            .expect("one resident byte after a hole");
+        let advice = (HostFns::system().advise)(&file).expect("the advice succeeds");
+        assert!(!advice, "the final partial page still holds the byte");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_hosts_own_lease_and_advice_answer_for_a_file_of_the_case_and_a_pipe() {
         let case = Case::new("host-leases");
         let system = HostFns::system();
@@ -4328,6 +4342,7 @@ mod the_host_reads {
         let pipe = fs::File::from(std::os::fd::OwnedFd::from(read));
         let on_pipe = (system.advise)(&pipe).map_err(|error| error.raw_os_error());
         let plain = fs::File::open(&path).expect("a plain descriptor");
+        plain.sync_all().expect("the leased page starts clean");
         let on_plain = (system.leased)(&plain).map_err(|error| error.raw_os_error());
         drop(plain);
         let held = (system.sole)(&path).expect("the lease's call");
