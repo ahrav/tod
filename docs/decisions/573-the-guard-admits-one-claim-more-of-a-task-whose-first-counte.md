@@ -1,10 +1,11 @@
-# The guard admits one claim more of a task whose first counted claim no claiming pass made
+# The guard admits one claim more of a task whose first counted claim was counted behind its claiming pass
 Area: Simulation rig
 
 The rig credits a hired worker's claims of a passed task outside the ceiling of a phase up to `most_claims()`, 13, by
 `500-a-worker-meets-a-task-at-the-restart-bound-and-no-grant-fall.md`, called the entry of #500 below. That entry names a
-schedule of a correct kernel that makes a 14th counted claim and meets the guard. This change gives such a task one place
-more. No line of the kernel, the core or a store changes, no listed case enters, and no record's stored shape moves.
+schedule of a correct kernel that makes a 14th counted claim and meets the guard. This change gives the task of that
+schedule one place more in a phase where the late claim is its first counted one. No line of the kernel, the core or a store
+changes, no listed case enters, and no record's stored shape moves.
 Figures made from `liveness::PER_WAKE` are those of `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`, at 28.
 
 **The place.** A *late first claim* is a task's first counted claim in a phase where the mark that counts it is of a pass
@@ -25,10 +26,12 @@ and ends in one clause more:
 Every other text of a bound's failure keeps its bytes.
 
 **The place is walked, as `most_claims` is.** A late first claim is of a task that was open at its claim. Its run can commit
-a step, which sets the kernel's count of the task to 0, so the walk's 13 grants stand behind that claim. They stand at the
-terms 1 to 8, 19, 30, 51, 92 and 173 behind its grant, inside the walk's window of 321 terms, and the next stands at 334.
-Seed 423498 shows these marks under the switch of "The rows" at `36db9d5c`: a claim of the fault phase whose run commits its
-step and whose end mark counts it as the first of the liveness phase, then 13 claims at those distances behind that mark.
+a step, which sets the kernel's count of the task to 0, so the walk's 13 grants stand behind that claim. The walk starts at
+the last renewal of that claim's lease, which is its grant where nothing renewed it. The 13 grants stand at the terms 1 to 8,
+19, 30, 51, 92 and 173 behind that start, inside the walk's window of 321 terms, and the next stands at 334. Seed 423498
+shows these marks under the switch of "The rows" at `36db9d5c`: a claim of the fault phase whose run commits its step and
+whose end mark counts it as the first of the liveness phase, then 13 claims at those distances behind that mark. The lease
+of that claim was renewed at the store time of the mark, 345 terms behind its grant, so the mark is the walk's start there.
 Where that run commits no step, the restart rule grants the task 13 claims in all at the most, and the place is room. "The
 trade" states what that room costs.
 
@@ -36,50 +39,76 @@ trade" states what that room costs.
 
 - The premise of the window is the sentence of the entry of #500 on a second rest, under "Limits": "A second rest of the open
   task inside one liveness phase was not found and is not proven absent."
-- By the core's figures a phase that lasts past 10,020 s behind the first mark can hold a 15th claim. At seed 423498 the
-  phase ends at that instant with none, and no walked line holds one. A line of the unchanged kernel that holds one is a
-  defect ticket with its seed.
-- Not read: limits of 9 to 12 under the switch; `I6_WORKER` and `I6_PAGED` under it; seeds past 1,572,863; why no line at 15
-  grants or more holds the witness; which claimer makes the 14th claim at a limit of 13.
+- By the core's figures a phase that lasts past 10,020 s, 334 terms, behind the walk's start can hold a 15th claim. Measured
+  from the grant of the late first claim, that is the earliest instant. At seed 423498, under the switch at 14 at `36db9d5c`,
+  the store's last move in the phase is to 10,020 s and 14 ms behind the start, the first instant at which the restart rule
+  admits a 15th claim. The phase ends there with none, and no walked line holds one. A line of the unchanged kernel with one
+  hired worker that holds one is a defect ticket with its seed.
+- With two hired workers the place follows the order of the end marks, which can differ from the order of the grants. One
+  worker's run commits a step and its end mark is still to come; the other worker claims the task, and that claim is counted
+  first. The late claim is then the second count and brings no place, so the 14th counted claim of a correct kernel can meet
+  the guard. Where the late claim is counted first, an older claim of the other worker that is counted behind it can make a
+  15th. Both orders are read from the code. Each listed worker case hires one worker, and the entry of #500 leaves a form for
+  two to the decision panel.
+- Not read: natural lines under the switch at limits of 9 to 12; `I6_WORKER` and `I6_PAGED` under it; natural lines under the
+  switch at 14 past the seed 1,572,863 of the walk at `7ff3483c`; why no natural line of that walk at 15 grants or more holds
+  the witness; which claimer makes the 14th claim at a limit of 13.
 
 **The fault phase's figure stays measured.** The entry of #500 derives 13 for the liveness phase alone. The place applies in
 both phases, and for the fault phase it rests on walks as the figure does.
 
 **The unit rows** stand in `engine/tests/passed_tasks.rs`, with the oracle off.
 
-| The unit row | What the slot does | It ends in |
+| | The unit row | What the slot does | It ends in |
+|---|---|---|---|
+| M | `a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_reads_it_passed` | a claim whose operation is lost behind the start, then 14 claims | 1 outside at that end; the guard at the 14th claim behind it |
+| N | `a_first_claim_counted_behind_its_claiming_pass_has_a_place_more_in_that_phase_alone` | three tasks, below | two `guard.over`, and the liveness bound with the sentence above for the second task |
+| T | `the_text_of_the_run_s_cap_names_a_place_more_in_the_phase_that_counted_the_first_claim` | two tasks, below | the run's cap, whose text names claim 14 for the fault phase and claim 15 for the liveness phase, both of the second task |
+| E | `a_claim_that_an_ending_pass_makes_brings_no_place_and_one_counted_at_an_end_with_no_start_does` | a scripted pass that claims a passed task and ends; then an open task, claimed, lost and ended with no start, claimed late once more, and 12 claims behind that | the guard at the first task's 14th claim and at the second's 15th |
+| F | `a_place_of_the_fault_phase_ends_at_its_fourteenth_claim_and_the_run_s_cap_names_the_next` | a claim of the fault phase counted at its run's start, then 14 claims | the guard at the 15th, which earns nothing outside; the run's cap, whose text names claim 15 for the fault phase |
+| K | `thirteen_claims_of_the_kernel_s_worker_behind_a_step_of_a_late_first_claim_meet_no_guard` | the kernel's worker claims and starts in the fault phase, commits the step in the liveness phase and loses the delivery; then 13 claims at the restart rule's distances | 14 counted claims in the liveness phase, no `guard.over` |
+
+M is the moved row, and the five others are new. In the fault phase of N the first task makes a late first claim at its
+run's end and the third one at its run's start, and each makes 13 more with no mark. In the liveness phase the second task
+does as the first did, and its next claim meets the guard. The third task, late again, has 13 more admitted. The first makes
+one claim that its claiming pass counts, one that is counted at its run's end and 11 more, and its 14th counts the second
+`guard.over`.
+
+T holds which phase's place the text reads, and which phase the place belongs to. In the fault phase the first task makes a
+late first claim and the second, which is passed, is marked at its 14th. The second is then open again and claimed there, and
+its run starts and ends in the liveness phase, so that phase counts the claim as its first. It has 13 more admitted there, and
+the next is marked.
+
+In K the count that the kernel stores for the task goes from 1 to 0 by the step that the worker's own run commits. K shows
+that the worker's marks bring the place and that the 14th counted claim meets no guard. It is one schedule, and 14 as the
+most of every schedule stays unproven.
+
+Each wrong build was planted alone in a scratch copy, over the 312 cases of the package's module `engine`. A row of the table
+is one build. *Landed* counts the red rows that #500 landed, the moved row aside.
+
+| The wrong build | Red among M to K | Landed |
 |---|---|---|
-| `a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_reads_it_passed` | a claim whose operation is lost behind the start, then 14 claims | 1 outside at that end; the guard at the 14th claim behind it |
-| `a_task_whose_first_counted_claim_no_claiming_pass_made_has_a_place_more_in_that_phase_alone` | three tasks, below | two `guard.over`, and the liveness bound with the sentence above for the second task |
-| `the_text_of_the_run_s_cap_names_a_place_more_in_the_phase_that_counted_the_first_claim` | two tasks, below | the run's cap, whose text names claim 14 for the fault phase and claim 15 for the liveness phase, both of the second task |
-
-In the fault phase of the first new row the first task makes a late first claim at its run's end and the third one at its run's
-start, and each makes 13 more with no mark. In the liveness phase the second task does as the first did, and its next claim
-meets the guard. The third task, late again, has 13 more admitted. The first makes one claim that its claiming pass counts,
-one that is counted at its run's end and 11 more, and its 14th counts the second `guard.over`.
-
-The second new row holds what two reviews of this change found free: which phase's place the text reads, and which phase the
-place belongs to. In the fault phase the first task makes a late first claim and the second, which is passed, is marked at its
-14th. The second is then open again and claimed there, and its run starts and ends in the liveness phase, so that phase counts
-the claim as its first. It has 13 more admitted there, and the next is marked.
-
-Each wrong build was planted alone in a scratch copy, over the 309 cases of the package's module `engine`. The first nine are
-red at the first new row, and the last three at the second alone:
-
-| The wrong build | The other rows that are red |
-|---|---|
-| the guard ahead of this change | the moved row and the second new row |
-| a place for every task | eight landed rows and the second new row |
-| a place kept across phases | none |
-| no place for a task that held one in the phase before | none |
-| one mark for all tasks of a phase | the second new row |
-| one kept task a phase, the first or the last | none |
-| a place at a run's end alone | none |
-| a place at any late counted claim, first or not | none |
-| a sentence that names claim 14 | the second new row |
-| a text that reads the liveness phase's places for both phases | none |
-| a text that names claim 15 where any task of the phase holds a place | none |
-| a place in the phase of the grant | none |
+| the guard ahead of this change | M, N, T, E, F, K | 0 |
+| a place for every task | N, T, E | 8 |
+| a place of the fault phase that the task has in the liveness phase too | N | 0 |
+| no place in the liveness phase for a task that has one in the fault phase | N | 0 |
+| a place for every task of a phase in which one task has a late first claim | N, T | 0 |
+| one kept task a phase, the first with a late first claim | N | 0 |
+| one kept task a phase, the last with a late first claim | N | 0 |
+| a place at a run's end alone | N, F | 0 |
+| a place at any late counted claim, first or not | N | 0 |
+| a sentence that names claim 14 | N, T, F | 0 |
+| a text that reads the liveness phase's places for both phases | T, F | 0 |
+| a text that names claim 15 where any task of the phase has a place | T | 0 |
+| a place in the phase of the grant | T, K | 0 |
+| the start and end flags of the mark read in place of the claiming pass | E | 0 |
+| no place at an end with no start | E | 0 |
+| a place that a second late claim takes away | E | 0 |
+| no place for the third task of N in the liveness phase, and one for the first | N | 0 |
+| no upper limit for a place of the fault phase | F | 0 |
+| a text that leaves out the fault phase's places | F | 0 |
+| a text with the new clause for every marked task | T | 5 |
+| a text with the new clause for every task marked in the liveness phase | none | 5 |
 
 **The control.** The unchanged kernel with the oracle on, at the base `65c0137e8a28` and with this change on it. Each line of
 the head equals the base's line byte for byte, each passes and none holds `guard.over`:
@@ -94,15 +123,18 @@ the head equals the base's line byte for byte, each passes and none holds `guard
 
 - *The switch at L:* the role `Restarts` takes a task while its count stands under L and makes 2 L claims of it at the most.
   The landed role stops at 8 and at 16.
-- *Lost:* the destination drops every delivery, so each sent operation ends `Unknown` with no write.
-- *Written at 14:* lost, and at the start of the liveness phase the count of one task is written at 14. The task is the first
-  of the plan, in plan order, that has an open row, is `Pending` or `Running` and holds an expiry. The write goes to the store
-  past the engine's wrappers, and the engine's last snapshot is taken again behind it, so the oracle judged no such write.
+- *Lost:* `Wrapper::deliver` drops every request on its way to the destination, whatever the fault plan granted, so each sent
+  operation ends `Unknown` with no write.
+- *Written at 14:* lost, and at the end of `Run::stop_faults`, the start of the liveness phase, the count of one task is
+  written at 14. The task is the first of the plan, in plan order, that has an open row, is `Pending` or `Running` and holds
+  an expiry. The write goes to the store past the engine's wrappers, and the engine's last snapshot is taken again behind it,
+  so the oracle judged no such write.
+- *A page of p:* the case's stepper is built with `Stepper::paged` at that page. The listed page is 4.
 
 | The row | The case and its page | Seeds | Lines with `guard.over` at the base | At the head |
 |---|---|---|---|---|
 | (a) natural, the switch at 14 | `I6_RESTED`, 4 | the ten held seeds | 4 of 10 | 0 |
-| (a) the same, at `36db9d5c` | `I6_RESTED`, 4 | the ten held seeds | 10 of 10 | 0 |
+| (a) the same, on `36db9d5c` and on it with this change | `I6_RESTED`, 4 | the ten held seeds | 10 of 10 on `36db9d5c` | 0 with this change |
 | (b) lost, the switch at 14 | `I6_RESTED`, 4 | 0 to 65,535 | 77 | 0 |
 | (b) lost, the switch at 20 | `I6_RESTED`, 4 | 0 to 65,535 | 117 | 0 |
 | (c) written at 14 | `I6_RESTED`, 4 | 0 to 9,215 | 1,294 | 0 |
@@ -119,6 +151,12 @@ hold the witness, and at the head their bound stands higher by the credit of the
 and seed 4,321 passes. No line that passes at the base fails at the head. In the rows written at 14, 3 to 8 lines of each
 fail by `resume.late` on both sides alike. The write rests a task that a step had parked at a count of 0, a state that the
 kernel does not store, and the rule still expects its resume. The four such seeds of the listed page pass without the write.
+
+The search outside the repository that the ticket cites read other counts for (b) and (c), without the place: 5 and 16 for
+(b), at `f5f8abcf`; 67 for (c) at the listed page and 27 for `I6_WORKER`, at `4c89a990`; 103, 73 and 65 for (c) at pages of
+1, 2 and 8 and 51 under the switch, at `7ff3483c`. The change of #500 was laid on `f5f8abcf` and `4c89a990`. Ten other
+choices of the written task and a drop at the engine, tried on `36db9d5c`, gave none of the search's counts. The cause of
+the difference is not known, so the lines of the table are this change's own rows.
 
 The held seeds are 423498, 645063, 778887, 1043282, 1156595, 1233314, 1263778, 1341839, 1370971 and 1378503. A search
 outside the repository found them at `7ff3483c`, whose rig, kernel and core are those of `36db9d5c`, as the only lines with
@@ -144,12 +182,13 @@ line holds `guard.over`:
 
 The entry of #500 has r2 at 32, 21 and 11 and r6 at 60, on a base ahead of `062425cc389a`.
 
-**The trade.** Measured outside this lane with a scratch form of the place, on rows of `I6_RESTED` and `I6_WORKER` with a
-written count, seeds 0 to 9,215, 18,432 lines, at `4c89a990` with the change of #500 laid. With the place the guard sets fewer
-marks on two wrong kernels. Both read a task once more at a run's start and clear its count: one at a count of 2 under a token
-that is a multiple of 4, the other at a count of 3 and a multiple of 8. At a written count of 12 the first is marked in 36
-lines without the place and in none with it. At 14 the second is marked in 87 and in 15. No line there fails under the guard
-with the place or without it.
+**The trade.** Measured outside this lane with a scratch form of the place, on the search's own rows of `I6_RESTED` and
+`I6_WORKER` with a written count, whose construction is not known to be the one of "The rows". They hold the seeds 0 to
+9,215, 18,432 lines, at `4c89a990` with the change of #500 laid. With the place the guard sets fewer marks on two wrong
+kernels. Both read a task once more at a run's start and clear its count: one at a count of 2 under a token that is a
+multiple of 4, the other at a count of 3 and a multiple of 8. At a written count of 12 the first is marked in 36 lines
+without the place and in none with it. At 14 the second is marked in 87 and in 15. No line there fails under the guard with
+the place or without it.
 
 **The sentences this file changes.** Each file named here keeps its bytes. In the entry of #500, under "The guard":
 
@@ -161,9 +200,10 @@ It stops there for every task but one with a late first claim in the phase, whos
 > of the new terms, and its 16 and 26 stay in the landed sum, inside the ceiling.
 
 The count is at most what `Core::most_admitted` answers, 13 or 14, and a claim past that keeps its 16 and 28 in the landed
-sum.
+sum. Under "The limit past the count":
 
-> so a kernel whose extra claims end by themselves passes: in the measured lines with 7 to 26 claims past the count.
+> A claim past it keeps its landed credit under a ceiling that the term has emptied, so a kernel whose extra claims end by
+> themselves passes: in the measured lines with 7 to 26 claims past the count.
 
 The figure was measured on the guard with no place. Under "The figure is 13":
 
@@ -179,14 +219,16 @@ counted claim it takes one of the places that the task has. The paragraph "A cor
 > bound's text would call it a claim past the rule. No walked line holds such a claim. The ruled form of the guard keeps
 > its count of 13.
 
-The guard admits that 14th claim now: it counts no `guard.over` and keeps its credit. The lines that "The rows" counts at the
-base under (a) to (c) hold such a claim, and still no walked line of a listed case does. The guard keeps its count of 13 for
-every other task. A correct kernel meets it at such a task only by the 15th claim that "What is unproven" names. In the paragraph behind it:
+Where that late claim is its task's first counted one in the phase, the guard admits the 14th claim now: it counts no
+`guard.over` and keeps its credit. The lines that "The rows" counts at the base under (a) to (c) hold such a claim, and still
+no walked line of a listed case does. The guard keeps its count of 13 for every other task. With one hired worker a correct
+kernel meets it at a task that holds the place only by the 15th claim that "What is unproven" names. That section names the
+orders of two workers as well. In the paragraph behind it:
 
 > The guard reads the core's constants, so a kernel ticket that moves the figure turns red the row that asserts 13 and the
 > six rows whose bounds are literals at 13.
 
-The two new rows are red then too, since their text holds 15 and 13 as literals.
+The three new rows that read the guard's sentence are red then too, since their text holds 15 and 13 as literals.
 
 > The row that asserts 13 is red on both, every failing line of either kernel fails by `rest.early`, and no verdict differs from
 > that of a guard at a fixed 13. The price of the derived count: a kernel that holds both faults passes 455 of 110,592 edited
@@ -216,12 +258,12 @@ more ahead of its mark now. Under the unit rows' tables:
 
 > Eleven of the 34 rows read `most_claims`, two of them through the helper `stop`.
 
-Thirteen of 36 do.
+Sixteen of 39 do.
 
 > Six of the eleven also state a bound that holds at a count of 13 alone: 877, 793, 735, 1,428, 693 and the cap of 2,558.
 
-At a `PER_WAKE` of 28 those are 911, 823, 763, 1,482, 719 and the cap of 2,614. They hold as they stood, and each new
-row states a text that holds at 13 alone. Of the moved row:
+At a `PER_WAKE` of 28 those are 911, 823, 763, 1,482, 719 and the cap of 2,614. They hold as they stood, and three of the
+new rows state a text that holds at 13 alone. Of the moved row:
 
 > a claim whose operation is lost behind the start, then 13 claims
 
@@ -239,24 +281,27 @@ Both hold behind a late first claim, which takes a place of its own. Under "Limi
 > While one task rests, the stepper does not rest for a task whose rows are all passed beside it, so the worker claims that
 > task again at each end of its lease, 13 claims at the most inside one rest.
 
-A task with a late first claim whose run committed a step has that claim and 13 behind it.
+With one hired worker, a task with a late first claim whose run committed a step has that claim and 13 behind it.
 
 > Measured outside this lane over the seeds 0 to 65,535 of the three worker cases, no grant of a hired worker met a row that
 > was not stored or not bound, and the most claims of one passed task in a phase was 13, at an edited count of 14.
 
-The ten held lines have 14 in the liveness phase, at a natural count of 14 under the switch.
+At `36db9d5c` the ten held lines have 14 in the liveness phase, at a natural count of 14 under the switch. At the base of
+this change the four held seeds that "The rows" names have it.
 
 > The most grants of one passed task with no step on a natural seed is 11, at a page of 1 and at a page of 2, measured outside
 > this lane. So the margin under the guard's 13 is 2 claims on the walked seeds.
 
-The margin of a task that holds the place is 2 as well: 12 counted claims under 14.
+On those walked natural seeds the margin of a task that holds the place is 2 as well: 12 counted claims under 14. The held
+lines under the switch stand at the last place, with a margin of 0.
 
 > The round's code counts the claim of an open task that is passed at that claim's start or end, so such a task has 12 further
 > claims in that phase where it had 13, and the margin on the walked seeds is at least 1. It is a walk's figure and no proof:
 > "The guard" names a schedule of a correct kernel that has none.
 
-Such a task has 13 further claims again where that claim is its first counted one in the phase. The schedule that "The guard" names ends at the last place, with
-no margin behind it. In `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`:
+Such a task has 13 further claims again where that claim is its first counted one in the phase. There the schedule that
+"The guard" names ends at the last place, with no margin behind it. In
+`528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`:
 
 > A claim past the 13 of `most_claims` earns that and sends 51, so it loses 7, as it did at 26.
 

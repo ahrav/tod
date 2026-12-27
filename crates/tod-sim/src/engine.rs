@@ -827,7 +827,7 @@ impl Run {
                 detail += &format!(
                     "; the credit outside the ceiling of the {phase} phase stopped at claim {claim} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest"
                 );
-                if claim > most + 1 {
+                if core.late_first[at].contains(&task) {
                     detail += " and the guard admits one more where the task's first counted claim of the phase was counted behind its claiming pass";
                 }
             }
