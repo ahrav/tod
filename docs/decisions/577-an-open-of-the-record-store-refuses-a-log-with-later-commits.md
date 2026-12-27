@@ -26,8 +26,8 @@ filling.
    equals the sum continued over its first 8 bytes and its page, in the log header's byte order. The sum starts as the
    index header's sum of the last admitted frame, and at a count of 0 as the log header's own sum.
 3. A frame that does not chain is a failing frame. Up to the first one the walk judges nothing. Behind a failing frame
-   the walk holds two sums, the frame's stored sum and the sum computed over it, and the next frame chains from
-   either. A chained frame leaves its stored sum as both.
+   the walk holds three sums: the frame's stored sum, and the first and the second sum held ahead of it, each continued
+   over it. The next frame chains from any of the three. A chained frame leaves its stored sum as all three.
 4. Where the failing frame holds no mark, the first chained mark behind it is its own commit's. Every other chained
    mark is a later commit's, and the first of them refuses the open. Each further failing frame starts anew, by its
    own mark.
@@ -70,10 +70,13 @@ refusal, as behind "compare the log with the engine's index".
 later commit also stands behind a failing frame, the step answers "compare the log with the engine's index". The walk
 takes the byte order and the salts from that header, so its verdict rests on a whole one.
 
-**The sum computed over a second failing frame continues the first one's stored sum.** Behind two neighbouring failing
-frames there are two sums to continue. A frame whose page or mark changed keeps the stored sum from which its writer
-went on, so the walk continues that one. Where both frames lost their stored sums, the next frame fails too and starts
-the walk anew from its own, so a sole later commit is not told. "The limits" holds the counts.
+**The walk holds three sums.** Scope item 1 of the ticket orders two, and the lead ruled the third behind round 1 of
+the review. A frame whose page or mark changed keeps the stored sum from which its writer went on, so the walk goes on
+from that one. Over a frame that lost its stored sum, the writer's sum is the one computed. Behind two neighbouring
+frames that each lost their stored sum, the third sum alone is the writer's, and a sole later commit chains from it. No
+sound log chains through the third sum, since a frame whose first 8 bytes and page stand as written while its stored sum
+does not is no state that a kill or a power cut leaves. Three neighbouring frames that each lost their stored sum are a
+limit.
 
 ## Why
 
@@ -92,9 +95,10 @@ with the log's salts and each ending in its own mark. "Why a broken checksum sil
 reason for one such run, and its case A14 lays two. The engine never counted them. The first frame of each run fails,
 since it continues a frame that a later commit overwrote, and the run's mark is its own. A torn header that keeps the
 overwritten frame's stored sum is the exception that "The limits" names. A damaged log can hold the
-same shape: where each of the last commits holds a failing frame ahead of its mark, or where the last frame of the
-commit ahead of the last lost its mark, no mark tells an answered commit from a stale run. The step opens both. A rule
-that refused that shape would refuse a sound store at every start.
+same shape, where each of the last commits holds a failing frame ahead of its mark: no mark tells an answered commit
+from a stale run, and the step opens both. A rule that refused that shape would refuse a sound store at every start.
+The walk reads a failing frame's mark from its size field as it stands in the log. So where the last frame of the
+commit ahead of the last lost its mark, the last commit's mark counts as that frame's own, and the step opens.
 
 **Why no stored number is raised.** Every build that opens a store at this form level and lacks this rule serves a
 root that this rule refuses, without the commits behind the failing frame, and empties the log at its first word. A
@@ -118,7 +122,7 @@ anew. The first count is of the rig of issue 577, and the second is of this buil
 | that frame under a lost block to its byte 8 or 16 | opens without the last 2 or 3 commits | 20 of 20 | 24 and 18 of 42 |
 | that frame's whole header lost under a block | opens without the last 2 or 3 commits | 20 of 20 | 24 and 18 of 42 |
 | that frame under a block lost from its byte 8 or 16 on | opens without the last 2 commits | not laid | 42 of 42 |
-| a stored-sum byte in that frame and in the frame ahead of it | opens without the last 2 or 3 commits | not laid | 12 and 9 of 21 |
+| a stored-sum byte in that frame and in the two ahead of it | opens without the last 2 or 4 commits | not laid | 12 and 9 of 21 |
 | a failing frame ahead of the mark of each of the last 2 commits | opens without both | read, not laid | 9 of 9 |
 | a failing frame ahead of the mark of each of the last 3 commits | opens without all three | read, not laid | 3 of 3 |
 | a log cut at a byte | opens with each commit whole ahead of the cut | 10 of 10 | 252 of 252 |
@@ -202,8 +206,10 @@ record store alone; for the spool and the blob store each sentence stands as it 
   more read of the header and its checksum. Where the log header's salts are the index's, it also holds a read of the
   whole frames behind the count, in pieces of at most 1 MiB. Their number follows the file's length, and a log that
   started anew keeps its earlier filling there. The read ends behind the piece that holds the mark that refuses, or at
-  the last whole frame where none refuses. A chained frame costs one checksum or two, a failing frame under the log's
-  salts with a page number above 0 two, and a frame with page number 0 or under other salts one.
+  the last whole frame where none refuses. A frame that chains from the first sum costs one checksum. The second and the
+  third sum are continued only over a frame that does not chain from the first, and the third only where that frame
+  holds the log's salts and a page number above 0. A held sum equal to the first is not summed again, so an earlier
+  filling's frames, each chained to the one ahead of it, cost one checksum each from the third one on.
 - Lines 87 to 88: "A first use beside a whole header, or beside a log of fewer than 32 bytes at a count of 0, answers
   as it did." Now: a first use beside a whole header is refused where the walk finds a later commit's mark behind a
   failing frame.

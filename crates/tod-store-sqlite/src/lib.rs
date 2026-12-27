@@ -1377,7 +1377,7 @@ enum OnMark {
 }
 
 /// `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md` defines a failing frame and specifies which subsequent chained marks cause the store to refuse the open.
-/// A failing frame leaves `stored_sum` and `computed_sum` as candidate starting checksums. If the next frame passes, its stored checksum becomes the common starting checksum for the following frame.
+/// A failing frame leaves three candidate starting checksums for the next frame: `stored_sum` holds the frame's stored checksum; `computed_sum` and `carried_sum` extend the previous `stored_sum` and `computed_sum`, respectively, through the frame. A passing frame sets all three candidates to its stored checksum.
 /// The most recent failing frame determines how many subsequent passing frames with `mark` set trigger `Ok(true)`: one
 /// if the failing frame has `mark` set, two otherwise.
 /// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
@@ -1393,7 +1393,7 @@ fn later_commit(
     let frame = usize::try_from(frame).unwrap_or(PIECE);
     let span = (PIECE / frame).max(1) * frame;
     let mut piece = vec![0; span];
-    let (mut stored_sum, mut computed_sum) = (sum, sum);
+    let (mut stored_sum, mut computed_sum, mut carried_sum) = (sum, sum, sum);
     let mut on_mark = OnMark::Ignore;
     for at in (behind.start..end).step_by(span) {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
@@ -1404,16 +1404,21 @@ fn later_commit(
             let words = each.as_chunks::<4>().0;
             let (numbered, mark) = (words[0] != [0; 4], words[1] != [0; 4]);
             let stored = [words[4], words[5]].map(u32::from_be_bytes);
-            let (salted, next) = (each[8..16] == header[16..24], chain(stored_sum));
-            if !(numbered && salted && (next == stored || chain(computed_sum) == stored)) {
-                (stored_sum, computed_sum) = (stored, next);
-                on_mark = match mark {
-                    true => OnMark::LaterCommit,
-                    false => OnMark::OwnCommit,
-                };
-                continue;
+            let own = numbered && each[8..16] == header[16..24];
+            let next = chain(stored_sum);
+            if !(own && next == stored) {
+                let other = |sum| if sum == stored_sum { next } else { chain(sum) };
+                let second = other(computed_sum);
+                if !(own && (second == stored || other(carried_sum) == stored)) {
+                    (stored_sum, computed_sum, carried_sum) = (stored, next, second);
+                    on_mark = match mark {
+                        true => OnMark::LaterCommit,
+                        false => OnMark::OwnCommit,
+                    };
+                    continue;
+                }
             }
-            (stored_sum, computed_sum) = (stored, stored);
+            (stored_sum, computed_sum, carried_sum) = (stored, stored, stored);
             match on_mark {
                 OnMark::OwnCommit if mark => on_mark = OnMark::LaterCommit,
                 OnMark::LaterCommit if mark => return Ok(true),

@@ -11699,6 +11699,23 @@ mod directory_sync {
             }
 
             #[test]
+            fn two_neighbouring_frames_without_their_stored_sums_ahead_of_a_later_commit_are_refused()
+             {
+                for anew in [false, true] {
+                    let kill = Kill::of(anew, &[0, 1_000, 0]);
+                    let (last, later) = (kill.ends[1] - 1, kill.ends[2] - 1);
+                    assert_eq!(later, last + 1, "a later commit of one frame");
+                    let marks = [last - 1, last].map(|frame| marked(&kill.log[at(frame)..]));
+                    assert_eq!(marks, [false, true], "the last two frames of a commit");
+                    let mut log = kill.changed(at(last - 1) + STORED_SUM);
+                    log[at(last) + STORED_SUM] ^= 1;
+                    let what = format!("frames {} and {last}; anew: {anew}", last - 1);
+                    kill.refuses(&log, &what);
+                    remove(&kill.dir);
+                }
+            }
+
+            #[test]
             fn a_lost_block_across_two_frames_is_refused() {
                 for anew in [false, true] {
                     let kill = Kill::of(anew, &[0; 120]);
@@ -11906,7 +11923,7 @@ mod directory_sync {
             }
 
             #[test]
-            fn the_walk_judges_each_failing_frame_by_its_own_mark_and_both_sums() {
+            fn the_walk_judges_each_failing_frame_by_its_own_mark_and_three_sums() {
                 let dir = fresh("walked-frames");
                 fs::create_dir(&dir).expect("make the store directory");
                 let main = dir.join(FILE_NAME);
@@ -11958,7 +11975,9 @@ mod directory_sync {
                     ("NF", true),
                     ("SF", true),
                     ("TF", true),
-                    ("sSF", false),
+                    ("sSF", true),
+                    ("psSF", true),
+                    ("ssSF", false),
                     ("sSFF", true),
                     ("zF", false),
                     ("zFF", true),
