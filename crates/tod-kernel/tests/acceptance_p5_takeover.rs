@@ -8766,5 +8766,189 @@ mod acceptance {
             assert_eq!(hand.answered(2), RunReply::Correlation(wait.correlation_id));
             assert_eq!(world.submitted().len(), 1, "the served call submits once");
         }
+
+        fn once_behind_the_send(world: &World, edit: impl FnOnce() + Send + 'static) {
+            let edit = Mutex::new(Some(edit));
+            let hook = move || {
+                let edit = locked(&edit).take().expect("one send");
+                edit();
+            };
+            world.rig.ports.model_access().on_call(Box::new(hook));
+        }
+
+        fn contend_behind_the_send(world: &World, store: &Arc<Hooked>, task: TaskId) {
+            let leased = world.rig.task(task).0;
+            let mut raised = leased.clone();
+            raised.fencing_token = raised.fencing_token.successor().unwrap();
+            let puts = [&leased, &raised, &leased];
+            let [rewrite, raise, lower] =
+                puts.map(|row| peer_put(&world.rig, Record::Task(row.clone())));
+            let store = Arc::downgrade(store);
+            once_behind_the_send(world, move || {
+                rewrite();
+                let again = store.clone();
+                let at_the_lease_read = move || {
+                    raise();
+                    again.upgrade().unwrap().before_commit(lower);
+                };
+                let store = store.upgrade().unwrap();
+                store.before_get(Key::Task(task), at_the_lease_read);
+            });
+        }
+
+        fn cancel_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let peer = world.rig.other_worker();
+            once_behind_the_send(world, move || {
+                assert_eq!(peer.cancel_task(task), Ok(()), "the host cancels the task");
+            });
+        }
+
+        fn leave_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let mut left = world.rig.task(task).0;
+            (left.lease_holder, left.lease_expires_at) = (None, None);
+            once_behind_the_send(world, peer_put(&world.rig, Record::Task(left)));
+        }
+
+        fn park_behind_the_send(world: &World, _: &Arc<Hooked>, task: TaskId) {
+            let mut parked = world.rig.task(task).0;
+            parked.state = TaskState::Waiting;
+            once_behind_the_send(world, peer_put(&world.rig, Record::Task(parked)));
+        }
+
+        fn public_run(world: &World) -> (Arc<Hooked>, Kernel, Lease, RunId) {
+            world.set_cap(ROOMY);
+            let task = world.task("public");
+            let store = Hooked::over(world.rig.worker_store());
+            let kernel = kernel_on(&world.rig, store.clone());
+            let lease = kernel.claim(task).unwrap();
+            let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            kernel.begin_run(&lease, run, &[]).unwrap();
+            (store, kernel, lease, run)
+        }
+
+        #[test]
+        fn contention_alone_reads_outcome_unknown_behind_a_provider_send() {
+            type Edit = fn(&World, &Arc<Hooked>, TaskId);
+            let name = "contention_alone_reads_outcome_unknown_behind_a_provider_send";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (policy, body) = (provider_policy(&mut draws), provider_body(&mut draws));
+            let edits: [(Edit, KernelError); 4] = [
+                (contend_behind_the_send, KernelError::OutcomeUnknown),
+                (cancel_behind_the_send, KernelError::TaskCancelled),
+                (leave_behind_the_send, KernelError::NotLeased),
+                (park_behind_the_send, KernelError::IllegalTransition),
+            ];
+            for (edit, want) in edits {
+                let world = World::new();
+                let (store, kernel, lease, run) = public_run(&world);
+                edit(&world, &store, lease.task);
+                let limit = Cost::from_billionths(u64::MAX);
+                let answer = kernel.provider_call(&lease, run, &policy, &body, limit);
+                assert_eq!(answer.map(|_| ()), Err(want));
+                forwarded(&world, &policy, std::slice::from_ref(&body));
+                settled(&world, 228_000);
+            }
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_model_send_reads_contended() {
+            let name = "a_lease_read_that_contends_behind_a_model_send_reads_contended";
+            let mut draws = Stream::new(tod_seed(), name);
+            let (policy, text) = (policy(&mut draws), drawn_bytes(&mut draws, 1, 64));
+            let world = World::new();
+            let (store, kernel, lease, run) = public_run(&world);
+            contend_behind_the_send(&world, &store, lease.task);
+            let limit = Cost::from_billionths(u64::MAX);
+            let answer = kernel.model_call(&lease, run, &policy, &text, limit);
+            assert_eq!(answer.map(|_| ()), Err(KernelError::Contended));
+            let moved = Err(CommitError::Conflict(Key::Task(lease.task)));
+            let last = [moved.clone(), moved];
+            let rule = "the release check and the lease read conflict";
+            assert!(store.commit_attempts().ends_with(&last), "{rule}");
+            let sent = world.rig.ports.model_access().calls().len();
+            assert_eq!(sent, 1, "one send");
+            let output = one_entry(&world, lease.task, TraceLabel::Output);
+            settled(&world, output.cost.billionths());
+        }
+
+        #[track_caller]
+        fn unknown_behind_the_send(
+            world: &World,
+            hand: &mut Hand,
+            task: TaskId,
+            (seq, charge): (u64, u64),
+        ) {
+            let leased = world.rig.task(task).0;
+            contend_behind_the_send(world, &hand.store, task);
+            let tried = hand.store.commit_attempts().len();
+            let refused = turn(hand.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::OutcomeUnknown));
+            let unknown = RunReply::Refused(RunRefusal::OutcomeUnknown);
+            assert_eq!(hand.answered(seq), unknown);
+            let moved = Err(CommitError::Conflict(Key::Task(task)));
+            let attempts = [Ok(()), Ok(()), Ok(()), Ok(()), moved.clone(), moved];
+            assert_eq!(
+                hand.store.commit_attempts()[tried..],
+                attempts,
+                "the hold, the request, the output, the settle, the release check and the lease read"
+            );
+            assert_eq!(world.rig.task(task).0, leased, "the lease's token is back");
+            let sent = world.rig.ports.model_access().forwards().len();
+            assert_eq!(sent, 1, "one send");
+            world.rig.ports.model_access().on_call(Box::new(|| ()));
+            one_entry(world, task, TraceLabel::Request);
+            let output = one_entry(world, task, TraceLabel::Output);
+            assert_eq!(output.cost.billionths(), charge);
+            settled(world, charge);
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown() {
+            let name = "a_lease_read_that_contends_behind_a_provider_send_reads_outcome_unknown";
+            let mut draws = Stream::new(tod_seed(), name);
+            let policy = provider_policy(&mut draws);
+            let bodies = [0; 3].map(|_| provider_body(&mut draws));
+            for (budget, sends) in [(583_999, 1), (584_000, 2)] {
+                let world = World::new();
+                let task = world.task("edited");
+                let wait = wait_on(world.rig.correlation(), START + LONG);
+                let mut run = vec![Step::Ask(RunRequest::RegisterWait(wait))];
+                run.extend(bodies.iter().map(|body| asks(body)));
+                let mut hand = provider_hand(&world, &policy, vec![run]);
+                hand.worker = hand
+                    .worker
+                    .with_provider(policy.clone(), Cost::from_billionths(budget));
+                hand.start();
+                assert_eq!(turn(hand.did(), RequestKind::RegisterWait).refused, None);
+                unknown_behind_the_send(&world, &mut hand, task, (2, 228_000));
+                assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+                let answer = hand.answered(3);
+                let quiet = RunReply::Refused(RunRefusal::Quiet);
+                if sends == 2 {
+                    assert!(
+                        matches!(answer, RunReply::Model(_)),
+                        "budget {budget}: {answer:?}"
+                    );
+                } else {
+                    assert_eq!(answer, quiet, "budget {budget}");
+                }
+                assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+                assert_eq!(hand.answered(4), quiet, "budget {budget}");
+                forwarded(&world, &policy, &bodies[..sends]);
+            }
+        }
+
+        #[test]
+        fn a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown() {
+            let name =
+                "a_lease_read_that_contends_behind_a_free_provider_send_reads_outcome_unknown";
+            let mut policy = provider_policy(&mut Stream::new(tod_seed(), name));
+            policy.max_output = 0;
+            let world = World::new();
+            let task = world.task("free");
+            let mut hand = provider_hand(&world, &policy, vec![vec![asks(&[])]]);
+            hand.start();
+            unknown_behind_the_send(&world, &mut hand, task, (1, 0));
+        }
     }
 }
