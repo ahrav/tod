@@ -15,9 +15,8 @@ use tod_core::ports::model_access::{ModelAccess, ModelFault, ProviderRequest};
 use tod_core::records::{CorrelationId, Cost, ModelVersion, Timestamp};
 
 use super::{
-    Attempts, Bytes, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of, failed_start,
+    Attempts, Bytes, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of, failed_start, hold,
 };
-use crate::child::hold;
 use crate::{ChildClient, Client, Ending, ModelCli, Values};
 
 #[derive(Clone, Copy)]
@@ -207,7 +206,15 @@ impl World {
         (&self.hold)
             .write_all(words.as_bytes())
             .expect("the hold takes a line for each child");
-        pids.iter().map(|pid| exit_code(pid)).collect()
+        let codes = pids.iter().map(|pid| exit_code(pid)).collect();
+        seen(|| self.unfinished() == 0);
+        codes
+    }
+
+    fn unfinished(&self) -> usize {
+        let state = self.client.attempts.state();
+        let threads = state.kept.iter().flat_map(|kept| &kept.threads);
+        threads.filter(|thread| !thread.is_finished()).count()
     }
 
     fn child(&self) -> Owned {
@@ -581,14 +588,12 @@ read -r line <&3"#;
         let one = "Attempts { in_flight: 0, kept: 1 }";
         assert_eq!(world.shown(), one, "{case}");
         assert!(world.kept().is_empty(), "{case}: the child is collected");
-        let blocked = || {
-            let state = world.client.attempts.state();
-            let threads = state.kept[0].threads.iter();
-            threads.filter(|thread| !thread.is_finished()).count()
-        };
+        let blocked = || world.unfinished();
         seen(|| blocked() == threads);
         drop(world.client.attempts.admit());
         assert_eq!(world.shown(), one, "{case}: the pipe is still held");
+        let stand = world.client.attempts.state().kept[0].threads.len();
+        assert_eq!(stand, threads, "{case}: each finished handle is dropped");
         (&world.hold)
             .write_all(b"\n")
             .expect("the hold takes a line");
@@ -599,7 +604,60 @@ read -r line <&3"#;
 }
 
 #[test]
-fn a_thread_that_waits_in_its_read_holds_no_byte_once_its_attempt_let_the_buffer_go() {
+fn a_child_that_closed_its_pipes_keeps_its_place_with_no_thread_left() {
+    let mut world = World::new("closed", Kills::Refused, &[Some(DEADLINE)]);
+    let closes = "exec 3< hold < /dev/null > /dev/null 2>&1\necho $$ >> pids\nread -r line <&3";
+    world.client.path = world.script("closes", closes);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let pid = world.marks().remove(0);
+    seen(|| world.unfinished() == 0);
+    drop(world.client.attempts.admit());
+    assert_eq!(world.kept(), [(pid, false)], "no thread is left");
+    assert_eq!(world.end_children(), ["0"]);
+}
+
+#[test]
+fn a_kept_childs_threads_keep_its_entry_behind_its_exit() {
+    let mut world = World::new("outlived", Kills::Refused, &[Some(DEADLINE)]);
+    let outlived = r#"( exec 3< hold
+while [ -d /proc/$$ ]; do :; done
+read -r line <&3 ) &
+exec 3< hold
+echo $$ >> pids
+read -r line <&3"#;
+    world.client.path = world.script("outlived", outlived);
+    let end_one = || {
+        (&world.hold)
+            .write_all(b"\n")
+            .expect("the hold takes a line")
+    };
+    assert_eq!(world.attempt(), Ending::Killed);
+    let pid = world.marks().remove(0);
+    assert_eq!(world.kept(), [(pid.clone(), false)]);
+    end_one();
+    assert_eq!(exit_code(&pid), "0");
+    drop(world.client.attempts.admit());
+    assert!(world.kept().is_empty(), "the child is collected");
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 1 }");
+    end_one();
+    seen(|| world.unfinished() == 0);
+    drop(world.client.attempts.admit());
+    assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
+}
+
+#[test]
+fn threads_that_finished_ahead_of_the_return_leave_no_entry() {
+    let attempts = Attempts::default();
+    let mut flight = attempts.admit().expect("a free place");
+    flight.pipes.extend(hold(io::empty(), 1));
+    seen(|| flight.pipes[0].is_finished());
+    drop(flight);
+    let none = "Attempts { in_flight: 0, kept: 0 }";
+    assert_eq!(format!("{attempts:?}"), none);
+}
+
+#[test]
+fn a_thread_that_waits_in_its_read_keeps_no_buffer_that_its_attempt_let_go() {
     let (reader, mut writer) = io::pipe().expect("a pipe");
     let pipe = hold(reader, 1_024).expect("a thread");
     let buffer = BUFFERS.take().remove(0);
@@ -613,7 +671,6 @@ fn a_thread_that_waits_in_its_read_holds_no_byte_once_its_attempt_let_the_buffer
     seen(|| buffer.strong_count() == 0);
     let further = vec![b'f'; 1_048_576];
     writer.write_all(&further).expect("the thread reads on");
-    assert_eq!(buffer.strong_count(), 0);
     assert!(!thread.is_finished(), "the thread waits for the pipe's end");
     drop(writer);
     assert!(thread.join().is_ok_and(|read| read.is_ok()));
@@ -661,35 +718,31 @@ fn a_start_that_fails_for_a_passing_shortage_is_held_and_takes_no_place() {
     let held = "the host held the call ahead of its client's start".to_owned();
     assert_eq!(refused(&world, &marks), (ModelFault::Overloaded, held));
     assert!(world.marks().is_empty(), "no client started");
+    assert_eq!(world.attempt_over(&marks), Ending::Exited(0));
+    assert_eq!(world.marks().len(), 1, "a start leaves its mark");
 }
 
 #[test]
 fn a_file_with_no_permission_to_run_is_not_started_and_reads_invalid() {
     let mut world = World::new("permission", Kills::Sent, &[]);
     let marks = world.script("marks", "echo $$ >> pids");
-    fs::set_permissions(&marks, Permissions::from_mode(0o600)).expect("the file's mode");
+    let mode = |mode| fs::set_permissions(&marks, Permissions::from_mode(mode));
+    mode(0o600).expect("the file's mode");
     assert_eq!(world.attempt_over(&marks), Ending::NotStarted);
     let invalid = "the client did not start or refused its input".to_owned();
     assert_eq!(refused(&world, &marks), (ModelFault::Invalid, invalid));
     assert!(world.marks().is_empty(), "no client started");
+    mode(0o700).expect("the file's mode");
+    assert_eq!(world.attempt_over(&marks), Ending::Exited(0));
+    assert_eq!(world.marks().len(), 1, "a start leaves its mark");
 }
 
 #[test]
 fn four_numbers_alone_hold_a_failed_start() {
-    let ending = |number| failed_start(&io::Error::from_raw_os_error(number));
-    let held: Vec<_> = (0..200)
-        .filter(|&number| ending(number) == Ending::Held)
-        .collect();
-    assert_eq!(held, [11, 12, 23, 24]);
-    for lasting in [2, 13, 8, 26] {
-        assert_eq!(ending(lasting), Ending::NotStarted, "{lasting}");
-    }
+    let ending = |number| failed_start(io::Error::from_raw_os_error(number));
+    let held = |number: &i32| ending(*number) == Ending::Held;
+    assert_eq!((0..200).filter(held).collect::<Vec<_>>(), [11, 12, 23, 24]);
     for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
-        let ending = failed_start(&kind.into());
-        assert_eq!(
-            ending,
-            Ending::NotStarted,
-            "{kind}, an error with no number"
-        );
+        assert_eq!(failed_start(kind.into()), Ending::NotStarted, "{kind}");
     }
 }

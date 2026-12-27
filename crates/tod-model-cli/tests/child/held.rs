@@ -130,6 +130,7 @@ if [ -e waiting ]; then exec 3< hold; echo >> waiting; read -r line <&3; /bin/ca
 
     let held = call(1);
     clock.advance(LONG);
+    seen(|| held.is_finished().then_some(()));
     let (class, _) = refused(held.join().expect("the call ends at its deadline"));
     assert_eq!(class, ModelFault::Unknown);
     assert_eq!(shown(), "Attempts { in_flight: 0, kept: 1 }");

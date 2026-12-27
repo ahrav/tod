@@ -1,10 +1,11 @@
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::{fmt, io, mem};
+use std::{fmt, mem};
 
 use crate::Ending;
 
@@ -21,6 +22,8 @@ pub(crate) const POLL: Duration = Duration::from_millis(1);
 const REAPS: u32 = 1_000;
 
 const CLOCKED_FROM: u32 = 250;
+
+const PART: usize = 8 * 1024;
 
 const ECHILD: i32 = 10;
 
@@ -75,7 +78,7 @@ impl Attempts {
 
     pub(crate) fn start(&self, command: &mut Command) -> Result<Flight<'_>, Ending> {
         let mut flight = self.admit().ok_or(Ending::Held)?;
-        let child = spawn(command).map_err(|error| failed_start(&error))?;
+        let child = spawn(command).map_err(failed_start)?;
         flight.child = Some(Owned {
             child,
             killed: false,
@@ -92,7 +95,7 @@ fn spawn(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-fn failed_start(error: &io::Error) -> Ending {
+fn failed_start(error: io::Error) -> Ending {
     match error.raw_os_error() {
         Some(EAGAIN | ENOMEM | ENFILE | EMFILE) if cfg!(unix) => Ending::Held,
         _ => Ending::NotStarted,
@@ -220,6 +223,26 @@ fn taken(bytes: &Bytes) -> Vec<u8> {
     mem::take(&mut bytes.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<Pipe> {
+    Pipe::spawn(move |bytes| {
+        let mut part = [0; PART];
+        loop {
+            let read = match pipe.read(&mut part) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(bytes) = bytes.upgrade() {
+                let mut held = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                let part = &part[..read.min(most - held.len())];
+                held.try_reserve(part.len())?;
+                held.extend_from_slice(part);
+            }
+        }
+    })
+}
+
 pub(crate) struct Flight<'a> {
     attempts: &'a Attempts,
     child: Option<Owned>,
@@ -249,12 +272,10 @@ impl Drop for Flight<'_> {
             child: self.child.take(),
             threads: self.pipes.drain(..).map(Pipe::release).collect(),
         };
-        let stands = left.stands();
-        // Holding the lock across both updates lets `admit` count a remaining child in exactly one of `in_flight` and
-        // `kept`.
+        // Holding the lock across both updates lets `admit` count `left` in exactly one of `in_flight` and `kept`.
         let mut state = self.attempts.state();
         state.in_flight -= 1;
-        state.kept.extend(stands.then_some(left));
+        state.kept.extend(left.stands().then_some(left));
     }
 }
 

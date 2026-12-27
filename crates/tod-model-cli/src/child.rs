@@ -1,13 +1,13 @@
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::{mem, thread};
 
 use tod_core::ports::clock::Clock;
 use tod_core::records::ModelVersion;
 
-use crate::attempts::{Attempts, Flight, POLL, Pipe, REAP_MS, end_of};
+use crate::attempts::{Attempts, Flight, POLL, Pipe, REAP_MS, end_of, hold};
 use crate::{Client, Ending, Exchange, MAX_ANSWER_LEN};
 
 const ARGUMENTS: [&str; 15] = [
@@ -42,8 +42,6 @@ const OUTPUT_HELD: usize = MAX_ANSWER_LEN + 1;
 
 const ERROR_HELD: usize = 16 * 1024 + 1;
 
-const PART: usize = 8 * 1024;
-
 pub(crate) fn fits_region(text: &str) -> bool {
     let label = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     (1..=63).contains(&text.len())
@@ -70,7 +68,7 @@ pub struct ChildClient {
     pub deadline_ms: u64,
     pub clock: Arc<dyn Clock>,
     /// `start` returns `Err(Ending::Held)` when `in_flight + kept.len() >= LIVE_ATTEMPTS` after `admit` serves `kept`,
-    /// or when `failed_start` maps the error of `spawn` to `Ending::Held`.
+    /// or when `spawn` fails on Unix with the error number 11, 12, 23 or 24.
     /// Dropping or replacing `attempts` drops the handle of each child in `kept`.
     pub attempts: Attempts,
 }
@@ -130,25 +128,6 @@ impl ChildClient {
     }
 }
 
-pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<Pipe> {
-    Pipe::spawn(move |bytes| {
-        let mut part = [0; PART];
-        loop {
-            let read = match pipe.read(&mut part) {
-                Ok(0) => return Ok(()),
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            if let Some(bytes) = bytes.upgrade() {
-                let mut held = bytes.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = most - held.len();
-                held.extend_from_slice(&part[..read.min(room)]);
-            }
-        }
-    })
-}
-
 impl Client for ChildClient {
     fn attempt(&self, region: &str, model: &ModelVersion, body: &[u8]) -> Exchange {
         let bare = |ending| Exchange {
@@ -169,6 +148,8 @@ impl Client for ChildClient {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Read};
+
     use super::*;
 
     #[test]
