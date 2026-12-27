@@ -106,12 +106,12 @@ fn runtime(progress: &Shared, socket: &mut TcpStream) -> Option<()> {
             format!("{:+}", now - first)
         });
         let row = format!("runtime: {head} || {body} || descriptors {more}");
-        if let Ok(mut post) = socket.try_clone() {
+        if let Ok(post) = socket.try_clone() {
             // The row includes bytes that `post` yields past `body` before EOF or a read error, so the comparison
             // detects trailing data.
             let past = thread::spawn(move || {
                 let mut past = Vec::new();
-                let _ = post.read_to_end(&mut past);
+                let _ = post.take(KEPT).read_to_end(&mut past);
                 past
             });
             let at = progress.rows.len();
