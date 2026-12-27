@@ -9,13 +9,15 @@ const N: &str = r#"{"v":1,"feed":"dst","id":"night-45","body":null}"#;
 
 const PAIRS_OF_A_KIND: usize = 3;
 
-/// `agent` and `baseline` list the verdicts of `act` and then of `hold`.
+/// `agent` and `baseline` list the verdicts of `act` and then of `hold`. `reports` is the sum over both cases.
 pub struct Kind {
     act: &'static [&'static str],
     hold: &'static [&'static str],
     label: Label,
     pub agent: [Verdict; 2],
     pub baseline: [Verdict; 2],
+    pub reports: u64,
+    pub sessions_a_report: u64,
 }
 
 static KINDS: [Kind; 4] = [
@@ -25,6 +27,8 @@ static KINDS: [Kind; 4] = [
         label: Label::Duplicate,
         agent: [Verdict::New, Verdict::Repeat],
         baseline: [Verdict::New, Verdict::Repeat],
+        reports: 2,
+        sessions_a_report: 2,
     },
     Kind {
         act: &[A],
@@ -32,6 +36,8 @@ static KINDS: [Kind; 4] = [
         label: Label::Duplicate,
         agent: [Verdict::New, Verdict::Repeat],
         baseline: [Verdict::New, Verdict::Repeat],
+        reports: 2,
+        sessions_a_report: 1,
     },
     Kind {
         act: &[B_AT_ANOTHER_BUILD, B],
@@ -39,6 +45,8 @@ static KINDS: [Kind; 4] = [
         label: Label::Duplicate,
         agent: [Verdict::New, Verdict::Repeat],
         baseline: [Verdict::New, Verdict::New],
+        reports: 3,
+        sessions_a_report: 2,
     },
     Kind {
         act: &[B],
@@ -46,6 +54,8 @@ static KINDS: [Kind; 4] = [
         label: Label::Quiet,
         agent: [Verdict::New, Verdict::Quiet],
         baseline: [Verdict::New, Verdict::New],
+        reports: 1,
+        sessions_a_report: 2,
     },
 ];
 

@@ -1,3 +1,5 @@
+#[path = "p7/cost.rs"]
+mod cost;
 #[path = "p7/draws.rs"]
 mod draws;
 #[path = "p7/hosting.rs"]
@@ -825,6 +827,45 @@ mod acceptance {
                     ]
                 );
             }
+        }
+    }
+}
+
+mod measure {
+    use tod::cost_line;
+    use tod_core::ports::model_access::{InMemoryModelAccess, ModelAccess, ProviderRequest};
+    use tod_core::records::{CorrelationId, Cost, ModelVersion, Timestamp};
+
+    use crate::cost::read;
+    use crate::pairs::{Pair, pairs};
+    use crate::version::BODY;
+
+    fn price_of_a_call() -> u64 {
+        let request = ProviderRequest {
+            body: &BODY,
+            model: &ModelVersion::new("model-1").expect("a model"),
+            max_output: u32::MAX,
+        };
+        let id = CorrelationId::mint(Timestamp::from_millis(5), 1).expect("an id");
+        let answer = InMemoryModelAccess::new(0).forward(id, &request);
+        let output = answer.expect("an answer").output.len() as u64;
+        let input = BODY.len() as u64;
+        InMemoryModelAccess::PRICE_IN * input + InMemoryModelAccess::PRICE_OUT * output
+    }
+
+    #[test]
+    fn the_bench_reads_the_settled_spend_over_the_confirmed_reports() {
+        let all = pairs();
+        for (pairs, calls, reports) in [(&all[..], 42, 24), (&all[6..7], 6, 3)] {
+            let counted = |of: fn(&Pair) -> u64| pairs.iter().map(of).sum::<u64>();
+            let sessions = |pair: &Pair| pair.kind.reports * pair.kind.sessions_a_report;
+            assert_eq!(counted(sessions), calls);
+            assert_eq!(counted(|pair| pair.kind.reports), reports);
+            let spend = Cost::from_billionths(calls * price_of_a_call());
+            let line = cost_line(spend, reports).expect("a line");
+            let mut out = Vec::new();
+            read(pairs.iter().flat_map(|pair| &pair.cases), &mut out);
+            assert_eq!(String::from_utf8(out), Ok(format!("{line}\n")));
         }
     }
 }
