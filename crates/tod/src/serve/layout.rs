@@ -13,6 +13,10 @@ pub const HEALTH_NEW: &str = "health.json.new";
 pub const HEALTH_NEXT: &str = "health.json.next";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
+pub const AGENT: &str = "agent";
+pub const SESSIONS: &str = "sessions";
+pub const WORK: &str = "work";
+pub const INPUTS: &str = "inputs";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
@@ -114,11 +118,26 @@ impl Layout {
         stores::make_owned_dir(&self.client, self.user)
     }
 
+    /// `make_agent` pairs an error with the directory that it judged.
+    pub fn make_agent(&self) -> Result<(), (PathBuf, io::Error)> {
+        let agent = self.tod.join(AGENT);
+        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        for dir in [agent].into_iter().chain(parts) {
+            stores::make_owned_dir(&dir, self.user).map_err(|error| (dir, error))?;
+        }
+        Ok(())
+    }
+
+    fn keeps(&self, name: &OsStr) -> bool {
+        let configured = self.triage_cap.is_some() && name == AGENT;
+        configured || KEPT.iter().any(|kept| name == *kept)
+    }
+
     pub fn leftovers(&self) -> io::Result<usize> {
         let mut count = 0;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            count += usize::from(!KEPT.iter().any(|kept| name == *kept));
+            count += usize::from(!self.keeps(&name));
         }
         Ok(count)
     }
@@ -129,7 +148,7 @@ impl Layout {
         let mut first: Option<OsString> = None;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            let own = KEPT.iter().any(|kept| name == *kept) || staging(&name);
+            let own = self.keeps(&name) || staging(&name);
             if !own && first.as_ref().is_none_or(|first| name < *first) {
                 first = Some(name);
             }

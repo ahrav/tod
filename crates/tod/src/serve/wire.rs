@@ -32,6 +32,8 @@ use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+use super::launch::Launcher;
 use super::peer;
 use super::run::POSITIONS;
 use super::setup::Opened;
@@ -77,9 +79,9 @@ pub struct Wired {
     /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
     /// reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
+    pub agent: Option<Made>,
     pub opened: Opened,
     pub fixed: Fixed,
-    pub agent: Option<Made>,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
@@ -163,12 +165,23 @@ pub fn wire(
             let made: Option<Result<Made, Refusal>> = None;
             #[cfg(feature = "agent")]
             let made = args.agent.as_ref().map(|(agent, on_launch)| {
+                let tod = layout.tod().display();
+                let launcher = Launcher::new(agent, &layout, &opened);
+                let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
+                let on_launch = on_launch.clone();
+                let launch = move |task| Ok(on_launch(launcher.launch(task)?));
                 agent
-                    .made(on_launch, program, layout.client(), Arc::new(steady()))
+                    .made(launch, program, layout.client(), Arc::new(steady()))
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
             capped(&layout, &opened)?;
+            if made.is_some() {
+                layout.make_agent().map_err(|(dir, error)| {
+                    let (entry, found) = setup::unmade(&dir, &error);
+                    Refusal::new(Reason::Stores, entry, found)
+                })?;
+            }
             Ok((opened, entropy, listener, producer, made))
         },
     );

@@ -28,9 +28,14 @@ fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
 }
 
-fn hosted(words: Vec<OsString>, unit: Option<cli::UnitSettings>, err: &mut dyn Write) -> Exit {
+fn hosted(
+    words: Vec<OsString>,
+    unit: Option<cli::UnitSettings>,
+    inputs: Option<cli::Inputs>,
+    err: &mut dyn Write,
+) -> Exit {
     let image = drill::kill::image();
-    let ended = peer::host::run(LinkProcess { image, words }, unit, in_test());
+    let ended = peer::host::run(LinkProcess { image, words }, unit, inputs, in_test());
     if let Some(line) = ended.line() {
         let _ = err.write_all(format!("{line}\n").as_bytes());
     }
@@ -93,11 +98,15 @@ fn main() -> ExitCode {
         }
         Ok(Line::Peer(words)) => {
             drop(out);
-            hosted(words, None, &mut err)
+            hosted(words, None, None, &mut err)
         }
         Ok(Line::PeerWithUnit(words, unit)) => {
             drop(out);
-            hosted(words, Some(unit), &mut err)
+            hosted(words, Some(unit), None, &mut err)
+        }
+        Ok(Line::PeerForTriage(words, unit, inputs)) => {
+            drop(out);
+            hosted(words, Some(unit), Some(inputs), &mut err)
         }
         Ok(Line::Serve(words)) => {
             drop((out, err));

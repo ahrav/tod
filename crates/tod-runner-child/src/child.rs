@@ -32,12 +32,13 @@ const ESRCH: i32 = 3;
 /// `ChildRunner::submit`, whether inherited from the host's parent or opened by code outside std, reaches the
 /// child. The host must close or mark such descriptors close-on-exec before every submit if they must remain
 /// private. The end sequence reaps the direct child alone.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Launch {
     program: OsString,
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     grace: Duration,
+    host_errors: bool,
 }
 
 impl Launch {
@@ -50,6 +51,7 @@ impl Launch {
             args: Vec::new(),
             env: Vec::new(),
             grace: DEFAULT_GRACE,
+            host_errors: false,
         }
     }
 
@@ -81,6 +83,13 @@ impl Launch {
         Ok(self)
     }
 
+    /// The child writes to the standard error of the host. A launch without this setting gives it the null device.
+    #[must_use]
+    pub fn host_errors(mut self) -> Self {
+        self.host_errors = true;
+        self
+    }
+
     pub(crate) fn grace_of(&self) -> Duration {
         self.grace
     }
@@ -95,13 +104,18 @@ impl Launch {
                 "an environment name is empty or holds '='",
             ));
         }
+        let errors = if self.host_errors {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .env_clear()
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(errors)
             .spawn()
             .map_err(|error| unavailable("the child failed to start", &error))?;
         let input = child.stdin.take().expect("the child's input is piped");

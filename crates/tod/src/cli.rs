@@ -18,6 +18,7 @@ pub enum Line {
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
+    PeerForTriage(Vec<OsString>, UnitSettings, Inputs),
     /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
 }
@@ -46,6 +47,12 @@ pub struct UnitSettings {
     pub hide: PathBuf,
     pub cover: PathBuf,
     pub show: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    pub file: PathBuf,
+    pub task: TaskId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +106,7 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]... [--inputs <file named by a task id>]] [<name>=<value>]... -- <program> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -165,16 +172,23 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     })
 }
 
+fn inputs_of(file: &OsString) -> Option<Inputs> {
+    let task = Path::new(file).file_name()?.to_str()?.parse().ok()?;
+    let file = file.into();
+    Some(Inputs { file, task })
+}
+
 fn peer(args: &[OsString]) -> Option<Line> {
     let (places, mut rest) = args.split_at_checked(2)?;
     let (mut wrap, mut show) = (Vec::new(), Vec::new());
-    let (mut hide, mut cover) = (None, None);
+    let (mut hide, mut cover, mut inputs) = (None, None, None);
     while let [name, value, behind @ ..] = rest {
         match name.to_str() {
             Some("--wrap") => wrap.push(value.clone()),
             Some("--hide") if hide.is_none() => hide = Some(value.into()),
             Some("--cover") if cover.is_none() => cover = Some(value.into()),
             Some("--show") => show.push(value.into()),
+            Some("--inputs") if inputs.is_none() => inputs = Some(inputs_of(value)?),
             _ => break,
         }
         rest = behind;
@@ -198,7 +212,10 @@ fn peer(args: &[OsString]) -> Option<Line> {
         cover,
         show,
     };
-    Some(Line::PeerWithUnit(words, unit))
+    Some(match inputs {
+        None => Line::PeerWithUnit(words, unit),
+        Some(inputs) => Line::PeerForTriage(words, unit, inputs),
+    })
 }
 
 /// `line` expects the arguments after the program name.

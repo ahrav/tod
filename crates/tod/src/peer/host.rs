@@ -8,9 +8,12 @@ mod wire {
     use tod_core::run::{RunReply, RunRequest};
     use tod_runner_child::wire::{read_reply, request_frame};
 
-    use crate::cli::UnitSettings;
+    use crate::cli::{Inputs, UnitSettings};
     use crate::peer::unit::SessionUnit;
-    use crate::peer::{self, Ended, HostSide, LinkProcess};
+    use crate::peer::{Cause, Course, Ended, HostSide, LinkProcess, Plain, run_course};
+    use crate::serve::setup::sink;
+    use crate::triage::course::Triage;
+    use crate::triage::inputs::Snapshot;
 
     struct Wire<I, O> {
         input: I,
@@ -33,17 +36,34 @@ mod wire {
         Wire { input, output }
     }
 
-    pub fn run(link: LinkProcess, unit: Option<UnitSettings>, test: bool) -> Ended {
+    pub fn run(
+        link: LinkProcess,
+        unit: Option<UnitSettings>,
+        inputs: Option<Inputs>,
+        test: bool,
+    ) -> Ended {
+        let mut course: Box<dyn Course> = match inputs {
+            None => Box::new(Plain::default()),
+            Some(Inputs { file, task }) => match Snapshot::read(&file) {
+                Ok(inputs) => Box::new(Triage::new(sink(), inputs)),
+                Err(_) => return Ended::NoResult(task, Cause::Host),
+            },
+        };
         let host = over(io::stdin().lock(), io::stdout().lock());
         if test {
-            return peer::run(host, Some(link));
+            return run_course(host, Some(link), &mut *course);
         }
         let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
-        peer::run(host, hosting)
+        run_course(host, hosting, &mut *course)
     }
 }
 
 #[cfg(not(feature = "runner-child"))]
-pub fn run(_: super::LinkProcess, _: Option<crate::cli::UnitSettings>, _: bool) -> super::Ended {
+pub fn run(
+    _: super::LinkProcess,
+    _: Option<crate::cli::UnitSettings>,
+    _: Option<crate::cli::Inputs>,
+    _: bool,
+) -> super::Ended {
     super::Ended::NoRunner
 }

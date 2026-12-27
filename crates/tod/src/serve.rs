@@ -4,6 +4,8 @@ pub mod args;
 pub mod endpoints;
 pub mod health;
 pub mod host;
+#[cfg(feature = "agent")]
+pub mod launch;
 pub mod layout;
 pub mod peer;
 pub mod replace;

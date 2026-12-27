@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use tod::serve::agent::{self, Agent, Names, OnLaunch};
 use tod::serve::wire::{self, Wired};
-use tod_core::records::{CorrelationId, Cost, ModelVersion, TaskId, Timestamp};
+use tod_core::ports::record_store::Record;
+use tod_core::records::{CorrelationId, Cost, ModelVersion, Serves, Task, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_model_cli::Values;
 
@@ -101,7 +102,12 @@ fn judged(names: Names) -> Option<Agent> {
 fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_configures_nothing() {
     assert_eq!(judged(Names::default()), None);
     let count = |count| NonZeroU64::new(count).expect("a count above 0");
+    let words = |text: &str| text.split(' ').map(str::to_owned).collect();
+    let pair = |(name, value): (&str, &str)| (name.to_owned(), value.to_owned());
     let expected = Agent {
+        program: words("/opt/agent run --port {port}"),
+        pairs: [("LANG", "C"), ("PORT", "{port}")].map(pair).into(),
+        wrap: words("/usr/bin/wrap --user"),
         model: ModelVersion::new(MODEL).expect("a model"),
         cap: Cost::from_billionths(CAP),
         values: Values {
@@ -140,7 +146,8 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
     let wiring = wired(&case, configured::names()).expect("the root wires");
     let made = wiring.agent.as_ref().expect("the site's three values");
     let model = ModelVersion::new(MODEL).expect("a model");
-    let version = agent::version(b"", 2_000);
+    let goal = include_bytes!("../../goal/triage.md");
+    let version = agent::version(goal, 2_000);
     let policy = ProviderPolicy::new(model.clone(), version, 2_000);
     assert_eq!(made.policy, policy);
     let quote = made.model_access.quote(&model, 10, 2_000);
@@ -149,6 +156,10 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
     let at = Timestamp::from_millis(1);
     let run = CorrelationId::mint(at, 1).expect("an id");
     let task = TaskId::mint(at, 2).expect("an id");
+    let records = &*wiring.opened.records;
+    let scope = configured::registered(records, "triage").1;
+    let row = Task::new(task, Serves::Goal, scope.id, scope.compartment, at);
+    crate::launch::put(records, Record::Task(row));
     let before = crate::peer::live_children();
     made.runner.submit(run, task).expect("the run is accepted");
     let children = crate::peer::live_children();

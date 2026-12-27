@@ -1,0 +1,102 @@
+# A triage session is handed the prompt and three typed values of its own task
+Area: Triage
+
+Ticket 551. On a service configured for the agent, each task of the source `triage` starts one session through
+`tod peer`. This file states what that session is handed. It is the first shipped code path that starts a triage
+session, and `bundle.json` is the first file that hands a host read to a session, so the question of a task's facts
+(OQ-B3 of issue 517) returns here.
+
+**The ruling.** None is recorded yet. The decision panel reads the form as built. Until its ruling stands in this file
+the pull request stays a draft, no line of it lands, and no session of a real program starts.
+
+## What a session is handed
+
+| File | What it holds | Who reads it |
+|---|---|---|
+| `sessions/<task>/prompt.md` | the bytes of `crates/tod/goal/triage.md`, compiled in. For a bundle's task one more line: the absolute path of `bundle.json` | the link, which gives the text to the program |
+| `sessions/<task>/bundle.json` | one JSON object with the members `build`, `seed` and `invariant`, in that order and with no white space. A task of an empty delivery gets no such file and no such line | the program |
+| `work/<task>/` | nothing. The session's unit mounts its capped place there | the program |
+
+`Launcher::launch` in `crates/tod/src/serve/launch.rs` writes them. The inputs file beside them is for `tod peer` and
+no unit shows it to a program: `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md` holds its form.
+
+- *Three typed values of the task's own one pending event.* `arrived` in `crates/tod/src/triage/inputs.rs` reads the
+  event behind the shared check `owns` and types its payload. The file is written from those typed values. The stored
+  payload's bytes are never copied, so an unknown member, a spelling and white space of the sender do not reach it.
+- *No locator.* A locator is a sender's text of up to 2,048 bytes and can hold a signed address. A session's unit
+  reaches no address, so it could open none.
+- *Nothing of another task.* Each read names the task of the submit. The launch hands the program no store handle and
+  no path of the data directory.
+- *The build and the invariant are a sender's text,* of at most 256 bytes each. A program reads them as data beside
+  its instructions, and a sender can write words there that read as an instruction. What bounds the effect is what a
+  session can do: it answers one of four forms, `check` judges the form, and the course sends one effect to the private
+  sink alone. A sender could so bring about a report or a suppression of its own failure.
+- *No credential.* The words, the one pair of the peer's environment and the written files hold configured values,
+  paths, the goal file and typed values. The configured values are public.
+
+**Which task gets a session.** The launch reads the task's row and its scope's row ahead of every write. It goes on
+only where that scope publishes to the private sink's id alone and that id is not the owner's destination. A task with
+no row, a scope with no row and every other publish set fail the launch. A start refuses such a registration, so on a
+service this check guards a state that no start admits.
+
+**The line that names the file is the path alone.** Section 2.13 of the companion of issue 533 writes it so. The goal
+file still says "You are handed no record of the failure", which is no longer true of a bundle's session. That file is
+in work under issue 523, so this ticket leaves its bytes and asks the campaign's lead for the change of the sentence.
+
+## The sentences this ends or narrows
+
+Each holds from here on for a launch outside the service alone. The published texts and the landed files keep their
+bytes.
+
+- Issue #517, TR14: "Host code fixes the three host reads from the task's own records and takes typed values from them.
+  They feed the course and the payload. A session is handed the prompt alone, which is fixed text (B22)." The first two
+  sentences stand. A service's session is also handed `bundle.json`, and its prompt has one line that names it.
+- Issue #517, V9: "The three host reads are fixed by host code from the task's own records and give typed values to the
+  course and the payload; a session is handed the prompt alone, and no row of another task reaches a session". The first
+  and the third clause stand.
+- Issue #517, B22, its title: "Three host reads, fixed by host code from the task's own records, and a session that is
+  handed the prompt alone." The first half stands.
+- The companion of #517 (`docs/properties/triage-agent-scripted-sessions.md` at `40a2477a0064`), section 2.9: "No byte
+  of a host read is written into the session directory: it holds `prompt.md` and no other file that host code wrote."
+  Three typed values of read (a) are written there.
+- The same section, row 4 of its table: "The host reads are fixed by host code from the task's own records; no output of
+  a session chooses one; each answers none for a row of another task or of another compartment; and a session is handed
+  the prompt alone", and beside it "the launch writes the prompt and nothing else into the session directory". The last
+  clause of the first ends. The second stands for `tod::triage::session::launch` itself: its two cases keep their lines,
+  and the service writes behind that call's return.
+- The same companion, IN-3: "A session is handed the prompt alone: the session directory holds `prompt.md` with the goal
+  file's bytes and no other file (TR14; B22; V9)." It stands for that launch.
+- `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`, its title: "Host code reads the task's one
+  delivery, and a session is handed the prompt alone". The first half stands.
+- The same file: "The session directory holds `prompt.md` and no other file that host code wrote. No byte of a host read
+  reaches a session." Both end for a service's session of a bundle's task.
+- The same file: "The first half is narrowed: the triage launch is the one caller in the library, no command of the
+  binary and no arm of `main` calls either launch, and the triage launch has no caller under `crates/tod/src`." The
+  triage launch is still the one caller of `session::launch`. `Launcher::launch` is the triage launch's one caller, and
+  the word `serve` reaches it on a configured service.
+- Issue #522, its acceptance line: "A search of the sources under `crates/tod/src` finds one caller of
+  `session::launch`, the triage launch, and no caller of the triage launch." It finds one caller of each.
+- Issue #509: "**No session outside a test.** `session::launch` has no caller in `crates/tod/src`, and `tod peer` and
+  `tod link` each refuse without the test variable (R20)." The first half ends. The second was narrowed by
+  `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`.
+- `523-a-killed-run-is-finished-from-the-task-s-own-rows.md`: "So a `Snapshot` that such a caller holds has either value
+  from the reads of a launch alone." `Snapshot::read` is a second way. It is public, and it gives the values of the file
+  that it is handed. The service's peer reads the file that the launch wrote.
+- `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md`, its heading "**Two limits of a session that is told
+  nothing.**" A bundle's session is told the three values. Both limits stand, since it is told neither the replay's
+  standing nor its outcome.
+
+## The cases that hold it
+
+All stand in `crates/tod/tests/start/launch.rs`.
+
+- `a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_working_place`
+- `a_task_of_an_empty_delivery_is_handed_the_goal_file_alone`
+- `a_task_whose_scope_publishes_to_another_set_than_the_private_sink_is_not_launched`
+
+## The landed cases that change
+
+None stands under a judged prefix. `no_source_file_names_the_module_of_the_launch_by_a_path` in
+`crates/tod/tests/session.rs` lists two files beside `src/triage/session.rs`: `src/serve/launch.rs`, which calls the
+triage launch, and `src/serve/agent.rs`, which reads the goal file for the policy's instruction version. The file on the
+launch hook lists the cases of the drafts of issues 523 and 550 that change.

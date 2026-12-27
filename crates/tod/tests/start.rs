@@ -24,6 +24,8 @@ mod configured;
 mod deliveries;
 #[path = "start/door.rs"]
 mod door;
+#[path = "start/launch.rs"]
+mod launch;
 #[path = "start/names.rs"]
 mod names;
 #[path = "../../tod-runner-child/tests/support/peer.rs"]
@@ -36,6 +38,8 @@ mod root;
 mod session_unit;
 #[path = "service/support.rs"]
 mod support;
+#[path = "start/triage_arm.rs"]
+mod triage_arm;
 #[path = "start/wired.rs"]
 mod wired;
 #[path = "../../tod-runner-child/tests/support/world.rs"]

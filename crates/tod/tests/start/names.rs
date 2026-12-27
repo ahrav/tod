@@ -338,7 +338,7 @@ fn a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_th
     let RunReply::WakeContext(woken) = context() else {
         panic!("the reply that holds a context");
     };
-    let cut = (Event::Cut, Ended::NoStep);
+    let cut = (Event::Cut, unfinished(Cause::Cut));
     let quiet = Event::Ended(TurnEnd::EndTurn, QUIET.as_bytes().to_vec());
     let ended = (quiet, unfinished(Cause::Turn(TurnEnd::EndTurn)));
     let failed = Event::Ended(TurnEnd::Failed, Vec::new());

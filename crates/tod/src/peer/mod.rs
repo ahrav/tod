@@ -70,6 +70,7 @@ pub enum Cause {
     Call(RunRefusal),
     Unit,
     Host,
+    Cut,
 }
 
 impl Cause {
@@ -93,6 +94,7 @@ impl Cause {
             Self::Call(RunRefusal::Recover(_)) => "call-recover",
             Self::Unit => "unit",
             Self::Host => "host",
+            Self::Cut => "cut",
         }
     }
 }
@@ -199,7 +201,7 @@ pub fn run_course<H: Hosting>(
                 let failed = Event::Ended(TurnEnd::Failed, Vec::new());
                 shell.hand(&mut host, failed, State::NoResult(cause))
             }
-            State::Cut => shell.hand(&mut host, Event::Cut, State::Exit(Ended::NoStep)),
+            State::Cut => shell.hand(&mut host, Event::Cut, State::NoResult(Cause::Cut)),
             State::AwaitReply(asked) => shell.settle(&mut host, &asked),
             State::NoResult(cause) => {
                 let task = shell.task.expect("a task behind the context");
@@ -709,7 +711,7 @@ mod tests {
                 let run = run_course(Answers(replies), Some(hosting), &mut course);
                 (run, course.0.1)
             });
-            assert_eq!(run, Ended::NoStep);
+            assert_eq!(run, Ended::NoResult(context().task.id, Cause::Cut));
             assert_eq!(events, [Event::Context(context()), Event::Cut]);
         }
     }

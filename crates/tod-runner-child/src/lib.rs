@@ -77,12 +77,18 @@ pub struct ChildRunner {
     runs: Mutex<BTreeMap<CorrelationId, (TaskId, Arc<Run>)>>,
 }
 
+type Launches = Box<dyn Fn(TaskId) -> Result<Launch, PortError> + Send>;
+
 /// Each start reads the launch and the sender stored when the reaper thread first starts.
 struct Starts {
-    launch: Launch,
+    launch: Launches,
     reaper: Option<mpsc::Sender<Handed>>,
     /// `ChildRunner` records correlation ids in the order it observes runs as reaped, oldest first.
     ended: VecDeque<CorrelationId>,
+}
+
+fn every(launch: Launch) -> Launches {
+    Box::new(move |_| Ok(launch.clone()))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,7 +100,7 @@ impl ChildRunner {
     pub fn new(launch: Launch) -> Self {
         Self {
             starts: Mutex::new(Starts {
-                launch,
+                launch: every(launch),
                 reaper: None,
                 ended: VecDeque::new(),
             }),
@@ -104,7 +110,13 @@ impl ChildRunner {
 
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
-        lock(&self.starts).launch = launch;
+        lock(&self.starts).launch = every(launch);
+    }
+
+    /// Later starts use the launch that `launch` returns for the task of the submit. `submit` calls it once for each
+    /// free id, under the lock of the starts. An error from it is the error of `submit` and leaves the id free.
+    pub fn on_submit(&self, launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static) {
+        lock(&self.starts).launch = Box::new(launch);
     }
 
     fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
@@ -154,7 +166,7 @@ impl Runner for ChildRunner {
             Some(reaper) => reaper.clone(),
             None => starts.reaper.insert(reaper::start()?).clone(),
         };
-        let run = Run::start(&starts.launch, reaper)?;
+        let run = Run::start(&(starts.launch)(task)?, reaper)?;
         lock(&self.runs).insert(correlation, (task, run));
         Ok(Submitted::New)
     }

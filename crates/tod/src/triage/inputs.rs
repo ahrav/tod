@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{self, ErrorKind, Read as _};
+use std::path::Path;
+
 use tod_core::message::is_owner_bound;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
@@ -6,8 +10,8 @@ use tod_core::ports::record_store::{
     IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
 use tod_core::records::{
-    CompartmentId, CorrelationId, Event, EventStatus, Key, Operation, OperationId, OperationState,
-    Serves, SubjectId, Task, TaskId, Wait, WaitState,
+    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Key,
+    Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
 };
 
 use super::envelope::{Typed, decode};
@@ -77,6 +81,70 @@ impl From<Inputs> for Snapshot {
             intended: None,
             replay: None,
         }
+    }
+}
+
+/// The bounds of a typed bundle and of the reads of a stored judgment and of a replay's result, in bytes.
+pub const INPUTS_MAX: u64 = 164_368;
+
+type Handed = (
+    Option<(DeliveryKey, EventId, ContentHash, Option<(SubjectId, Seen)>)>,
+    Option<(OperationId, Vec<u8>)>,
+    Option<(CorrelationId, Option<(EventId, u8)>)>,
+);
+type Seen = (String, u64, String);
+
+impl Snapshot {
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        let delivered = self.delivered.map(|Delivered { delivery, bundle }| {
+            let bundle = bundle.map(|Bundle { finding, observed }| {
+                let seen = (observed.build, observed.seed, observed.invariant);
+                (finding, seen)
+            });
+            (delivery.key, delivery.event, delivery.payload, bundle)
+        });
+        let replay = self.replay.map(|outcome| match outcome {
+            Outcome::Exited(Replay { job, event, exit }) => (job, Some((event, exit))),
+            Outcome::Untyped(job) => (job, None),
+        });
+        let handed: Handed = (delivered, self.intended, replay);
+        serde_json::to_vec(&handed).expect("each part of the inputs has a JSON form")
+    }
+
+    pub fn read(file: &Path) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        let mut file = File::open(file)?.take(INPUTS_MAX + 1);
+        file.read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > INPUTS_MAX {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
+        let (delivered, intended, replay) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
+            delivery: Delivery {
+                key,
+                event,
+                payload,
+            },
+            bundle: bundle.map(|(finding, (build, seed, invariant))| Bundle {
+                finding,
+                observed: Observed {
+                    build,
+                    seed,
+                    invariant,
+                },
+            }),
+        });
+        let replay = replay.map(|(job, exited)| match exited {
+            Some((event, exit)) => Outcome::Exited(Replay { job, event, exit }),
+            None => Outcome::Untyped(job),
+        });
+        Ok(Self {
+            delivered,
+            intended,
+            replay,
+        })
     }
 }
 
@@ -1005,5 +1073,68 @@ mod tests {
         assert_eq!(arrived, Some(delivery(&event)));
         assert_eq!(read.intended, Some((row.id, b"judged".to_vec())));
         assert_eq!(records.gets.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    mod file {
+        use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
+
+        use super::*;
+        use crate::stores::Scratch;
+        use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Snapshot};
+
+        fn round(name: &str, inputs: Snapshot) -> (usize, Snapshot) {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), name).unwrap();
+            let (file, bytes) = (case.path().join("inputs"), inputs.into_bytes());
+            std::fs::write(&file, &bytes).unwrap();
+            let read = Snapshot::read(&file).unwrap();
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
+            (bytes.len(), read)
+        }
+
+        #[test]
+        fn the_most_that_the_three_reads_give_stands_inside_the_file_s_bound_and_reads_back() {
+            let most = |len: usize| "\u{1}".repeat(len);
+            let observed = Observed {
+                build: most(MAX_BUILD_LEN),
+                seed: u64::MAX,
+                invariant: most(MAX_INVARIANT_LEN),
+            };
+            let id = OperationId::derive(
+                CompartmentId::of(scope(1)),
+                TaskId::mint(AT, 7).unwrap(),
+                Serves::Goal,
+                &report(),
+                &DestinationId::new("private").unwrap(),
+            );
+            let event = EventId::mint(AT, 1).unwrap();
+            let whole = Snapshot {
+                delivered: Some(Delivered {
+                    delivery: Delivery {
+                        key: DeliveryKey::new(&most(DeliveryKey::MAX_LEN)).unwrap(),
+                        event,
+                        payload: ContentHash::of(b"payload"),
+                    },
+                    bundle: Some(Bundle {
+                        finding: finding(&observed.build, observed.seed, &observed.invariant)
+                            .unwrap(),
+                        observed,
+                    }),
+                }),
+                intended: Some((id, vec![255; JUDGMENT_BYTES_MAX as usize])),
+                replay: Some(Outcome::Exited(Replay {
+                    job: job(1),
+                    event,
+                    exit: 255,
+                })),
+            };
+            let (len, read) = round("inputs-most", whole.clone());
+            assert_eq!(read, whole);
+            assert!(len as u64 <= INPUTS_MAX, "{len} bytes");
+            let mut untyped = Snapshot::from(None);
+            untyped.replay = Some(Outcome::Untyped(job(2)));
+            assert_eq!(round("inputs-untyped", untyped.clone()).1, untyped);
+        }
     }
 }

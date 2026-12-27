@@ -8,7 +8,7 @@ use tod_core::records::TaskId;
 use super::inputs::{Snapshot, snapshot};
 use crate::session::{self, Settings};
 
-const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
+pub const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlaunched {
