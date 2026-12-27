@@ -74,6 +74,8 @@ pub struct Beside {
     /// `render::fleet`, which adds `host_ms` and `store_ahead_ms` to the status header.
     pub host: Option<Box<dyn Fn() -> Timestamp>>,
     pub service: Option<LastWord>,
+    /// A caller sets `spooled` for a judged service root alone. Where it is set and the fleet lists the source
+    /// `triage`, `status` raises and prints the stale-intake and old-work alerts of that source alone.
     pub spooled: Option<Spooled>,
 }
 
@@ -207,7 +209,7 @@ fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), F
     };
     let mut raised = true;
     let (sources, triage) = (read()?.sources, Source::Triage.id());
-    let configured = sources.iter().any(|one| one.source == triage);
+    let configured = beside.spooled.is_some() && sources.iter().any(|one| one.source == triage);
     let watched = |source: &SourceId| !configured || *source == triage;
     for source in sources.iter().filter(|one| watched(&one.source)) {
         raised &= kernel.raise_alerts(&source.source).is_ok();

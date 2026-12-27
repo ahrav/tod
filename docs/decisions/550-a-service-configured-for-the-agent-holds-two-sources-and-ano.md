@@ -42,8 +42,11 @@ configuration on a root that holds the `triage` scope, end `unhealthy` with `sto
 unset or differs from the stored triage cap, <cap>`, where `<cap>` is the stored one in billionths of a dollar, or
 `unread`.
 
-**The words over a stopped root.** `wire::judged` admits both registrations and compares no cap. `tod status` and the
-operator endpoint raise and print the stale and old-work alerts of `triage` alone where the store holds that source.
+**The words over a stopped root.** `wire::judged` admits both registrations and compares no cap. On a judged service
+root whose store holds `triage`, `tod status` and the operator endpoint raise and print the stale and old-work alerts of
+`triage` alone. `Beside::spooled` tells a judged service root: those two callers set it there, and every other caller
+leaves it empty. Every other store keeps the rule of decision 71, one that holds a source named `triage` too: the alerts
+of each source are raised and printed.
 `tod replace-spool` refuses while a `triage` delivery stands unacknowledged, and it finds nothing to replace only where
 both sources have their whole range left.
 
@@ -91,8 +94,9 @@ bytes.
   service's construction site does.
 - `71-status-records-what-began-before-it-prints-what-holds.md`: "`tod status` reads the fleet's value for its list of
   sources, calls `raise_alerts` for each source, where a failed call stops no other, reads the value again, and prints
-  that second value". Where the store holds `triage` it calls `raise_alerts` for `triage` alone, and prints the
-  stale-intake and old-work alerts of `triage` alone.
+  that second value". On a judged service root whose store holds `triage` it calls `raise_alerts` for `triage` alone, and
+  prints the stale-intake and old-work alerts of `triage` alone. The sentence holds for every other store, one that is
+  no service root and holds a source named `triage` among them.
 - `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`: "Narrowed: the word names the service's one
   source, `intake`, and reads no other." and "It refuses where the whole range is left, so a second word directly behind
   a first replaces nothing." On every root, an unconfigured one too, the word reads the positions of `triage` behind the

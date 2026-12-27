@@ -10103,6 +10103,34 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn tod_status_on_a_store_that_is_no_service_root_raises_each_source_beside_triage() {
+        let case = Case::new("status-plain-triage");
+        let root = case.root().join("plain");
+        let made = tod::stores::create(&root).expect("both stores are made");
+        let at = Timestamp::from_millis(START);
+        let scope = ScopeId::mint(at, 1).expect("a scope's id");
+        for name in ["intake", "triage"] {
+            let name = SourceId::new(name).expect("a source's name");
+            let cursor = SourceCursor::new(name, 60_000, scope, CompartmentId::of(scope), at);
+            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            made.records.commit(put).expect("a source cursor");
+        }
+        drop(made);
+        let ran = word("status", &root, None);
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(0), String::new()));
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let alerts: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("alert "))
+            .collect();
+        let onset = START + 60_000;
+        let stale = ["intake", "triage"]
+            .map(|name| format!("alert kind=stale subject={name} onset_ms={onset} recorded=yes"));
+        assert_eq!(alerts, stale, "{out}");
+        case.finish();
+    }
+
+    #[test]
     fn tod_status_over_a_newer_record_store_prints_both_numbers_in_the_refusals_form() {
         let case = Case::new("status-judged-newer");
         assert_eq!(start(&case), 0);
