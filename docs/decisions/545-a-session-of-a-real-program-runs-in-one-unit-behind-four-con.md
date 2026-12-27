@@ -219,7 +219,12 @@ another.
   socket file there.
 - Each path of `--show` is the deployment's word, and one below a home opens what it names.
 - The peer reads each path once, ahead of the start. A link that takes a path's place between that read and the
-  manager's mounts is not seen, and neither is a bind mount that shows a covered directory at another path.
+  manager's mounts is not seen, and neither is a bind mount that shows a covered directory at another path. Each user that
+  can write a directory above one of the paths can make that swap: the service's own user outside every unit, root, or a
+  step of a deployment. The swap gives an admitted unit that holds another directory than the one the peer read, with the
+  four names unchanged. So a deployment keeps this precondition: no user but the service's own or root can write the
+  directories above the session directories, the working places, the hidden directory and each shown path, and no step of
+  a deployment replaces a component of those paths while the service runs.
 - A path with a link in it, a hidden directory under a cover or a wrapper program under one ends the session with no
   step and no line of its own. A wrapper program that is itself a link into a covered directory is not seen as one, and
   the unit's command then fails.
