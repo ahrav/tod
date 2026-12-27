@@ -1760,3 +1760,41 @@ fn a_run_stopped_inside_a_move_that_panics_keeps_its_entry_beside_a_full_window(
     answers_as_ended(&runner, run, RunEnd::Stopped);
     assert_eq!(runner.runs().len(), ENDED_RUNS_KEPT + 1);
 }
+
+struct ExitsBehindItsOwnStop {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+}
+
+impl ScriptedPeer for ExitsBehindItsOwnStop {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if reply.is_none() {
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        }
+        let runner = self.runner.upgrade().expect("the test holds the runner");
+        assert_eq!(runner.stop(self.run, task()), Ok(()));
+        PeerMove::Exit
+    }
+}
+
+#[test]
+fn a_run_stopped_inside_a_move_that_exits_joins_the_window_once() {
+    let runner = Arc::new(InMemoryRunner::dropping_ended_logs());
+    let run = id(0, 1);
+    let weak = Arc::downgrade(&runner);
+    runner.on_submit(Box::new(move |_| {
+        Box::new(ExitsBehindItsOwnStop {
+            runner: Weak::clone(&weak),
+            run,
+        })
+    }));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.answer(run, task(), 1, RunReply::Stepped), Ok(()));
+    assert_eq!(runner.lock().ended.len(), 1, "one end is one join");
+    stopped_behind(&runner, 0..N - 1);
+    answers_as_ended(&runner, run, RunEnd::Stopped);
+    stopped_behind(&runner, N - 1..N);
+    answers_as_free(&runner, run);
+}

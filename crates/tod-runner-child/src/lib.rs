@@ -1409,4 +1409,96 @@ mod tests {
         idle_run(&runner, id);
         drop(seams);
     }
+
+    #[test]
+    fn runs_reaped_between_two_submits_join_the_window_in_the_order_of_their_ids() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let [low, high] = [run_id(0), run_id(1)];
+        for id in [low, high] {
+            idle_run(&runner, id);
+        }
+        for id in [high, low] {
+            let stopped = call(&runner, "a stop", move |runner| runner.stop(id, task()));
+            assert_eq!(stopped, Ok(()));
+        }
+        stopped_behind(&runner, 2..N + 1);
+        repeats(&runner, high);
+        let polled = call(&runner, "a poll", move |runner| runner.poll(low, task()));
+        let free = PortError::new(PortErrorKind::Refused, "no run of this task under this id");
+        assert_eq!(polled, Err(free), "the lower id leaves first");
+    }
+
+    #[test]
+    fn a_submit_that_returns_an_error_moves_the_window() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let held = |runs: u128| format!("ChildRunner {{ runs: {runs}, .. }}");
+        let free = PortError::new(PortErrorKind::Refused, "no run of this task under this id");
+        stopped_behind(&runner, 0..N + 1);
+        assert_eq!(format!("{runner:?}"), held(N + 1));
+        let [another, _] = others();
+        let kept = run_id(1);
+        let foreign = with_starts(&runner, "a submit for another task", move |runner| {
+            runner.submit(kept, another)
+        });
+        assert_eq!(foreign, (Err(free.clone()), 0));
+        assert_eq!(format!("{runner:?}"), held(N), "behind the refused submit");
+        let oldest = run_id(0);
+        let polled = call(&runner, "a poll", move |runner| runner.poll(oldest, task()));
+        assert_eq!(polled, Err(free.clone()));
+
+        stopped_behind(&runner, N + 1..N + 2);
+        assert_eq!(format!("{runner:?}"), held(N + 1));
+        runner.set_launch(Launch::new("/nonexistent/tod-runner-child-program"));
+        let fresh = run_id(N + 2);
+        let failed = call(&runner, "a submit whose program names no file", {
+            move |runner| runner.submit(fresh, task())
+        });
+        assert!(
+            matches!(&failed, Err(error) if error.kind() == PortErrorKind::Unavailable),
+            "{failed:?}"
+        );
+        assert_eq!(format!("{runner:?}"), held(N), "behind the failed start");
+        let polled = call(&runner, "a poll", move |runner| runner.poll(kept, task()));
+        assert_eq!(polled, Err(free));
+    }
+
+    #[test]
+    fn a_submit_holds_the_launchs_lock_while_it_joins_the_window() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let id = run_id(0);
+        let held = super::lock(&runner.runs);
+        let (entered, entry) = mpsc::channel();
+        let submitting = {
+            let runner = Arc::clone(&runner);
+            thread::spawn(move || {
+                let own = std::fs::read_link("/proc/thread-self").expect("the thread's entry");
+                entered.send(own).expect("the case reads the entry");
+                runner.submit(id, task())
+            })
+        };
+        let entry = entry.recv().expect("the submitting thread's entry");
+        let stat = std::path::Path::new("/proc").join(entry).join("stat");
+        loop {
+            assert!(
+                !submitting.is_finished(),
+                "the submit returned while the case held the lock of the runs"
+            );
+            let line = std::fs::read_to_string(&stat).expect("the thread's state");
+            let state = line
+                .rsplit(") ")
+                .next()
+                .and_then(|rest| rest.chars().next());
+            if state == Some('S') {
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(
+            runner.starts.try_lock().is_err(),
+            "the submit waits for the lock of the runs with the launch's lock held"
+        );
+        drop(held);
+        let submitted = submitting.join().expect("the submit returns");
+        assert_eq!(submitted, Ok(Submitted::New));
+    }
 }
