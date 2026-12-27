@@ -34,17 +34,19 @@ case `invariant::i1::cursor_after_durable_intake` red, which counts one applied 
 `checked_at` stays the store's time of a stored good check. A seeking pass stores a good check only where the stored one
 is absent or older than the bound, so the stored time can be up to the bound older than the source's last good read by a
 seeking pass. No record's stored shape, stored enum or record kind changes. The core's comment of `SourceCursor` keeps
-its bytes, since the field is still the store's time of the last stored good check.
+its bytes.
 
 The stale-intake alert and `intake_health` read the stored `checked_at` as before. Behind seeking passes with nothing
 unread the stored check is at most the bound older than the last pass, so both read as before for as long as the loop
-passes at least once in `stale_after_ms` less the bound. Three readings differ:
+takes in at least once in `stale_after_ms` less the bound. Three readings differ:
 
 1. A loop that stops straight behind passes inside the bound reads `Stale` sooner, by at most the bound: 937 ms of
    60,000.
 2. The status word's `last_good_check_age_ms` reads up to the bound more.
 3. With two workers, a failed read that one worker dated inside the bound is stored where a peer's good check kept it
-   out before. The status word then reads `unreadable` until the next pass, which commits and clears the failure.
+   out before. It also stays stored where the peer read the cursor ahead of the failure's commit: before, the peer's own
+   commit met the moved version, planned again and cleared it. The status word then reads `unreadable` until the next
+   pass, which commits and clears the failure.
 
 Each difference is on the safe side: the stored evidence is older than before and never newer.
 
@@ -64,9 +66,8 @@ Three readings set it, each at the service's `stale_after_ms` of 60,000 ms:
 The form that the search measured also tested that the chunk holds no dated prefix, the date that a short read ahead of a
 refused arrival keeps (rule R7 of `173-a-refused-arrival-is-a-stored-failure-and-its-prefix-is-take.md`). This form does
 not. Under the intake port's contract a read at an unmoved position that gives no arrival meets no dated prefix, since
-the prefix's arrivals still stand unread there. Where an adapter breaks that contract, `intake_chunk` raises the
-prefix's version behind the spared commit while the cursor's version stands, so the next plan drops the prefix and dates
-its events anew.
+the prefix's arrivals still stand unread there. Where an adapter breaks that contract, the spared chunk consumes nothing,
+so the pass closes the source's slot and drops the prefix with it, and the next pass's plan dates the events anew.
 
 ## The landed cases that change
 
@@ -93,6 +94,13 @@ Each file named here keeps its bytes. In `276-a-held-run-s-pass-takes-in-at-a-bo
 It stands for the take-in beside a held run, of which it speaks. A seeking pass's take-in moves no version where it
 spares its commit.
 
+> A host registers a cursor whose `stale_after_ms` stands above 1,000 ms plus three of its longest store times between
+> two passes of a worker, seeking passes included, plus the longest time one pass spends inside its port calls.
+
+The count can now start from a check that is up to the bound older than the claiming pass. So that sum has to lie under
+`stale_after_ms` less the bound. The service keeps the rule: at 5,000 ms between two passes the sum is 16,000 ms plus
+its longest pass, and 60,000 ms less the bound of 937 ms leaves that pass up to 43,063 ms.
+
 In `473-a-listed-case-steps-the-kernel-s-worker-over-the-plan-s-rows.md`:
 
 > 16 is a seeking pass with nothing to take: the pass's clock read, 1; the empty chunk's cursor read, source read, two
@@ -104,7 +112,7 @@ place of 6: the cursor read, the source read, one clock read and the acknowledge
 
 > An empty chunk makes 6 port calls and holds one read, which would earn 16.
 
-This holds for an empty chunk that commits; a spared one makes 4 calls and earns the same.
+This holds for an empty chunk that commits; a spared one earns the same.
 
 > Two slots that pass an idle worker lift each other's rest, since each idle pass commits the cursor, which is a change
 > outside the other slot.
