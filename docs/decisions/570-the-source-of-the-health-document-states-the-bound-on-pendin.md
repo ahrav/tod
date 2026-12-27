@@ -7,8 +7,8 @@ The one object of `sources` in the answer of `GET /v1/health` gains two members,
 - `pending_after_ms`: the `pending_after_ms` of the source cursor of `intake`, as the pass read it. This is the bound
   past which the kernel calls a pending event old work.
 - `old_work`: `true` where the pass read an oldest pending event and `at_ms` less that event's time is more than
-  `pending_after_ms`; `false` where that age is at or under the bound, and where the pass read all three and nothing is
-  pending.
+  `pending_after_ms`; `false` where that age is at or under the bound, and where the pass read the store's clock, the
+  cursor with its scope and `intake_health` and nothing is pending.
 
 The document stays at `v` 1. The top level keeps its fifteen members and the gate its two, and no landed member moves
 or changes its value. The entry `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` lets the service
@@ -47,7 +47,9 @@ would tie a deployment's one read of it to a backlog at one instant, on a figure
 file keeps its eight members and its bytes. The five words of `state`, `raise_alerts` with its notes and the lines of
 `tod status` stay as they are.
 
-The end of the spool's range is not covered. A refused post makes no event, so no age tells it.
+The end of the spool's range is not covered. A refused post makes no event, so no age tells it. A delivery that the
+spool holds unread has no age either, so `old_work` can read `false` while `unread` grows. The reader's rule of
+`417-the-health-document-counts-the-spool-s-unread-deliveries.md` stands.
 
 ## Two limits
 
@@ -57,7 +59,9 @@ The end of the spool's range is not covered. A refused post makes no event, so n
 2. The verdict is the pass's own and not the stored alert's: at one instant the onset in the cursor and the old-work
    note can say otherwise than `old_work`.
 
-A reader of a build without the two members keeps judging the age against a figure of its own.
+A document without the two members comes from an earlier build, and a null comes from a pass that could not read. A
+reader of an earlier build keeps judging the age against a figure of its own, and so does a deployment's alarm for as
+long as the first limit holds.
 
 ## The sentences this entry extends or narrows
 
@@ -77,9 +81,11 @@ Each quoted text keeps its bytes where it stands.
 - The same file: "A figure whose read fails at a pass reads null in that document, and `state` then reads
   `unreadable`" holds for both members, for the reads of the store's clock, the cursor with its scope, and
   `intake_health`. "An empty source's null `oldest_pending_age_ms` is no failed read" stands, and `old_work` reads
-  `false` beside that null.
+  `false` beside that null where the pass also read the cursor with its scope.
 - `417-the-health-document-counts-the-spool-s-unread-deliveries.md`: "The member stands last in the source, behind
   `append_failure_age_ms`" is narrowed: `unread` keeps its place and the two members stand behind it.
+- `223-every-start-calls-the-connections-writer-outside-the-build-o.md`: "so a deployment's alarm reads the age" stands.
+  The bound of 120 s that it names is that alarm's own and not `pending_after_ms`.
 - `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`: "The health document gains no member." is a
   sentence on that change, and this entry names it so that it is not read as a rule.
 

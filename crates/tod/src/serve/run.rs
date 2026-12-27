@@ -108,18 +108,17 @@ impl Stepper {
     /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
     /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
-    /// `old_work` is `Some(true)` when `age` exceeds the cursor's `pending_after_ms`, `Some(false)` when `age` is at
-    /// or under it or no event is pending, and `None` when `at`, `root` or `health` is `None`.
+    /// `old_work` is `None` when `at`, `root` or `health` is `None`. Otherwise it is `Some(true)` when `age` exceeds
+    /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let root = super::setup::intake_root(&*self.store)
-            .map(|(cursor, scope)| (scope.paused_at.is_some(), cursor.pending_after_ms));
-        let (source_paused, pending_after_ms) = root.unzip();
-        let chain = paused.zip(source_paused);
-        let chain = chain.map(|(store, source)| store || source);
+        let root = super::setup::intake_root(&*self.store);
+        let pending_after_ms = root.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
+        let chain = paused.zip(root);
+        let chain = chain.map(|(store, (_, scope))| store || scope.paused_at.is_some());
         let health = self.reader.intake_health(&source()).ok();
         let (accepted, last) = accepted(spool).unzip();
         let acked = spool.acked(&source()).ok().map(Position::get);
