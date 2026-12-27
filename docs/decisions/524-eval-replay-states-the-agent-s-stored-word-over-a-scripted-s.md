@@ -26,12 +26,16 @@ task holds no wait, and `new` behind the wait. Every other input gets a session 
 body of 100 bytes ahead of its document. The script reads no label and no recording.
 
 **A bundle whose build admits no replay still gets its word.** The course refuses a `replay` for such a build and ends the
-run with no step. The version then moves the store's clock past the lease and hosts a session that answers `new`. The
-specification fixes `replay` for a task's first session. This entry adds what the second session answers there. The case
-`versioned::a_bundle_whose_build_admits_no_replay_gets_its_word` holds it.
+run with no step. The version then moves the store's clock past the lease and hosts a session that answers `new`. Section
+2.13 of the specification's companion fixes `replay` for a task's first session. This entry adds what the second session
+answers there. The version takes this road behind each run that leaves its task unfinished with no open wait, so it does not
+tell why the run ended. `versioned::a_bundle_whose_build_admits_no_replay_gets_its_word` holds the word and that no wait
+stands. `versioned::the_word_is_the_first_inputs_behind_every_later_input` holds that an admitted build leaves one
+`Completed` wait. An input above 1,048,576 bytes that types as a bundle or an empty delivery ends the replay with a panic.
+The service's door refuses such a body.
 
-**The memory words.** The version reads no memory byte, so a case gets one word under `reset`, `frozen` and `updating`. A
-pass of a memory reading over this version says nothing about an agent that reads memory.
+**The memory words.** The version reads no memory byte, so a case gets one word under `reset`, `frozen` and `updating`, with
+a memory file or without one. A pass of a memory reading over this version says nothing about an agent that reads memory.
 
 **The fixtures.** `crates/tod/tests/eval_cases/` keeps its bytes. Its case `dev-q0` holds zero bytes and gets `quiet`. The
 inputs of `dev-d0` and `dev-r0` are texts and no bundles, so they get no line. The new directory
@@ -46,7 +50,10 @@ split `dev`, from five invented envelopes. There are four kinds of three pairs:
 | `p01` to `p03` | the same bundle again | `new`, `repeat` | `new`, `repeat` |
 | `p04` to `p06` | the same bundle again, with no artifact | `new`, `repeat` | `new`, `repeat` |
 | `p07` to `p09` | the same failure under another id and another artifact | `new`, `repeat` | `new`, `new` |
-| `p10` to `p12` | an empty delivery | `new`, `quiet` | `new`, `new` |
+| `p10` to `p12` | an envelope with a `null` body | `new`, `quiet` | `new`, `new` |
+
+The baseline reads zero bytes as `quiet` and an envelope with a `null` body as a finding. So the choice of that envelope
+decides three of its six misses.
 
 `acceptance::p7::paired::act_and_abstain_are_reported_beside_the_scripted_baseline` replays the 24 cases under the version
 and under `Scripted::MatchKnown`. It writes three lines to standard error, each in one write: a line for each version with its
@@ -54,8 +61,9 @@ three counts and the interval of `interval::suite` at the seed 0 over one value 
 
 **What the figure says.** The agent passes 12 of 12 pairs and the baseline 6 of 12. The pairs are built from the rule that
 they test, over a scripted session and the model stand-in. The figure shows that the path stores its rule's word and that
-the rig prints it. It is no grade of triage on a live model. Three pairs of a kind pass or fail together, so the independent
-units are nearer four than twelve, and this entry reads neither interval against the other.
+the version returns it to the rig. It is no grade of triage on a live model. The three pairs of a kind hold equal inputs and
+pass or fail together, so there are at most four independent units. Both printed intervals are too narrow for that, and this
+entry reads neither against the other.
 
 **The sentences that this entry ends.** `229-the-wire-of-eval-replay-writes-every-line-to-standard-error.md` keeps its bytes.
 
@@ -68,3 +76,8 @@ units are nearer four than twelve, and this entry reads neither interval against
   and no verdict line." This is that change. The case is now
   `acceptance::p9::child_runs::eval_replay_ends_zero_with_a_verdict_line_for_each_judged_case`. It keeps its six settings over the
   landed directory, with one line and `judged=1`, and runs the same six over the new one, with three lines and `judged=3`.
+
+**A sentence of ticket 523 that a judged case ends.** `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md` says of a
+`quiet` behind a run that failed: "A unit row holds the suppression, and no case holds that both rows stay." The case
+`acceptance::p7::replay::a_quiet_behind_a_failed_exit_is_one_suppression_beside_the_settled_wait` now reads the wait
+`Completed` at version 2 and its completion event `Handled` beside the one suppression.

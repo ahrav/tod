@@ -14,7 +14,6 @@ mod pairs;
 #[allow(dead_code, reason = "the bench runs a part of the mounted world")]
 mod peer;
 #[path = "../tests/p7/version.rs"]
-#[allow(dead_code, reason = "the bench reads the worlds and no word")]
 mod version;
 #[path = "../tests/p7/world.rs"]
 #[allow(dead_code, reason = "the bench runs a part of the mounted world")]
@@ -25,7 +24,5 @@ fn main() {
         let text = failure.to_string().replace('\n', " ");
         eprintln!("the bench failed: {text}");
     }));
-    let pairs = pairs::pairs();
-    let cases = pairs.iter().flat_map(|pair| &pair.cases);
-    cost::read(cases, &mut io::stdout().lock());
+    cost::read(&pairs::pairs(), &mut io::stdout().lock());
 }

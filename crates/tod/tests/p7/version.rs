@@ -23,15 +23,15 @@ pub struct Played {
 impl Agent {
     pub fn play(&self, pinned: &Pinned) -> Played {
         let (mut world, inputs) = (World::new(self.world), pinned.inputs());
-        let mut first = None;
-        for at in (1..inputs.len()).chain([0]) {
-            first = judge(&mut world, at, &inputs[at]);
+        for (at, input) in inputs.iter().enumerate().skip(1) {
+            play_input(&mut world, at, input);
         }
+        let first = play_input(&mut world, 0, &inputs[0]);
         Played { world, first }
     }
 }
 
-fn judge(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
+fn play_input(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
     let (source, subjects) = match sort(input) {
         Sorted::Bundle(finding) => (Source::Triage, vec![finding]),
         Sorted::Empty => (Source::Triage, Vec::new()),
@@ -51,14 +51,18 @@ fn judge(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
     }
     world.push(Routed { source, arrival });
     world.step_to_idle();
-    let event = world.event(&world.triage, &key)?;
+    if source == Source::Held {
+        return None;
+    }
+    let event = world.event(&world.triage, &key).expect("a stored event");
     let task = event.task.expect("a bound event");
     let mut waits = world.waits(task).into_iter().map(|(wait, _)| wait);
     if let Some(wait) = waits.find(|wait| wait.state == WaitState::Open) {
         world.finish(wait.correlation_id, "exited 1");
     } else if world.task(task).map(|row| row.state) != Some(TaskState::Done) {
+        let leased = world.past_the_lease(task);
+        assert!(leased, "a run whose replay was refused leaves its lease");
         world.host(Some(script));
-        world.past_the_lease(task);
     }
     world.step_to_idle();
     Some(task)
@@ -67,12 +71,12 @@ fn judge(world: &mut World, at: usize, input: &[u8]) -> Option<TaskId> {
 impl Played {
     pub fn word(&self) -> Option<Verdict> {
         let first = self.first?;
-        let rows = self.world.operations().into_iter();
-        let mut own =
-            rows.filter(|row| row.task == first && row.state == OperationState::Confirmed);
-        let judgment = own
-            .next()
-            .expect("a confirmed judgment of the first input's task");
+        let mut own = self.world.operations();
+        own.retain(|row| row.task == first);
+        let [judgment] = &own[..] else {
+            panic!("one judgment of the first input's task: {own:?}")
+        };
+        assert_eq!(judgment.state, OperationState::Confirmed);
         let blobs = self.world.ports().blob_store;
         let stored = blobs.get(judgment.compartment, &judgment.payload_hash);
         let payload = stored

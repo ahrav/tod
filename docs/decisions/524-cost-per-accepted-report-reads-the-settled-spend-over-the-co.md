@@ -6,8 +6,12 @@ Decisions B12 and B28 of the specification in issue 517, for its requirement TR1
 
 **What the bench reads.** `read` of `crates/tod/tests/p7/cost.rs` plays the 24 cases of the twelve pairs of
 `crates/tod/tests/p7/pairs.rs` through the triage agent's version at the world seed 0, each in a new world. It adds up the
-settled spend of each world's triage scope, and the count of the `Confirmed` operations of the kind `report`. It writes one
-line, the sum of the first over the sum of the second, by `cost_line` of the library.
+settled spend of each world's triage scope, and the count of the `Confirmed` operations of the kind `report`. A hold that
+still stands at the end of a case fails the run. It writes one line, the sum of the first over the sum of the second, by
+`cost_line` of the library.
+
+The stores of each world are in memory. The launch of a session makes its directories on disk, under a new directory
+`p7-<process>-<nanoseconds>-<count>` of `CARGO_TARGET_TMPDIR`. The world removes that directory and what it holds at its end.
 
 **What the measure means from here on.** Until a deployment's first reading, the measure reads the model spend that the
 triage scope settles while the pair set's 24 cases are replayed over a scripted session, at the model stand-in's prices,
@@ -15,12 +19,14 @@ divided by the count of confirmed reports. The repository holds no independent c
 counts as accepted. The fall from the budget to the first reading is a change of what is read and no saving. The first
 reading on a deployment, in a provider's prices, will stand far above it, and that change is a change of meaning too.
 
-**Four inputs fix the figure.** A change of one of them moves a gated reading:
+**Four inputs fix the figure.** A change of one of them moves the reading:
 
 1. the input lists of the pair set's 24 cases;
 2. the body of 100 bytes that each scripted session posts, `BODY` of `crates/tod/tests/p7/version.rs`;
-3. the stand-in's prices, `InMemoryModelAccess::PRICE_IN` and `InMemoryModelAccess::PRICE_OUT`, with its 32 output bytes;
-4. the count of sessions a report: two where the bundle names an artifact, since the first asks a replay, and else one.
+3. the stand-in's prices, `InMemoryModelAccess::PRICE_IN` and `InMemoryModelAccess::PRICE_OUT`, with its 32 output bytes,
+   which stand while the world's provider policy admits at least 32;
+4. the count of sessions a report: two where the bundle names an artifact, since the first asks a replay, and else one. A
+   repeat and an empty delivery run no session.
 
 This entry states no figure of the measure. A run of the bench prints it.
 
@@ -91,7 +97,22 @@ the process ends with a failure status. No case runs the bench's `main` as a chi
   worker. It reads the call's settled cost and no time and no count of store calls, so "equal readings of the gate say
   nothing about this verb's cost" stands for those.
 
-The entries of tickets 224, 348, 369 and 482 describe this bench as one that prints a budget; their other claims stand.
+The entries of tickets 224, 348, 369 and 482 describe this bench as one that prints a budget. Two of them say more that ends
+for this target:
+
+- `224-a-derived-limit-stands-beside-each-hardware-measure-close-is.md`: "No hardware bounds it and nothing of it is measured:
+  its bench target prints a budget, no code path spends on a model, and the replay set holds no case." No hardware bounds it
+  still. The bench measures it, and its run spends at the stand-in's prices over the pair set.
+- `348-a-handle-s-first-use-compares-the-log-with-the-engine-s-inde.md`: "`cost_per_accepted_report` prints a budget and runs no
+  store." It runs the in-memory stores. That entry's conclusion on the readings stands.
+
+Four more landed entries hold a phrase that this change leaves behind, and their conclusions stand:
+`366-the-burst-driver-and-the-recovery-driver-mint-their-ids-from.md` (the place of `BUDGETS`),
+`40-the-package-tod-wires-the-two-stores-behind-two-features.md` ("the budget table", and a bench that removes its scratch
+directory with no recursive removal), `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md` (the three
+measures that run no guard read or count bytes) and
+`522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` ("its own callers are cases": this bench reaches the
+triage launch through `crates/tod/tests/p7/peer.rs`).
 
 **The ruling.** The decision panel rules on the changed meaning and on the six changed lines of `crates/tod/tests/eval.rs` as
 built. This entry names the ruling with its date before the merge.

@@ -639,6 +639,11 @@ mod acceptance {
                 let payload = quiet.quiet(parked.event, "judged");
                 case.judged(parked.task, verdict, &payload);
                 case.submitted_once(&quiet, parked.job);
+                let bodies = &quiet.script().bodies;
+                let twice = [&bodies[..], bodies].concat();
+                assert!(case.world.posted().ends_with(&twice), "{}", case.at);
+                let runs = case.world.run_tasks();
+                assert!(runs.ends_with(&[parked.task; 2]), "{}", case.at);
             }
 
             #[test]
@@ -777,7 +782,7 @@ mod acceptance {
 
         mod paired {
             use tod_sim::eval::case::{Case, Verdict};
-            use tod_sim::eval::interval::suite;
+            use tod_sim::eval::interval::{MILLION, suite};
             use tod_sim::eval::replay::{Outcome, replay};
             use tod_sim::eval::report::passes;
             use tod_sim::eval::version::{Condition, Scripted, Version};
@@ -786,6 +791,7 @@ mod acceptance {
             use crate::seed::{Stream, tod_seed};
             use crate::version::Agent;
 
+            const SEED: u64 = 0;
             const SCOPE: &str = "act-abstain scope: twelve pairs built from the rule under test, a scripted session and the model stand-in; no grade of triage on a live model";
 
             fn word(case: &Case, version: &dyn Version) -> Option<Verdict> {
@@ -798,15 +804,15 @@ mod acceptance {
             fn line(version: &dyn Version, passed: &[[bool; 2]]) -> String {
                 let arm = version.design().rule.expect("a rule");
                 let both: Vec<_> = passed.iter().map(|[act, hold]| [*act && *hold]).collect();
-                let interval = suite(&both, 0).expect("an interval of the pairs");
-                let bound = |parts: u32| format!("{}.{:06}", parts / 1_000_000, parts % 1_000_000);
+                let interval = suite(&both, SEED).expect("an interval of the pairs");
+                let bound = |parts: u32| format!("{}.{:06}", parts / MILLION, parts % MILLION);
                 let (lower, upper) = (bound(interval.lower()), bound(interval.upper()));
                 let pairs = passed.len();
                 let act = passed.iter().filter(|[act, _]| *act).count();
                 let abstain = passed.iter().filter(|[_, hold]| *hold).count();
                 let both = both.iter().filter(|[both]| *both).count();
                 format!(
-                    "act-abstain arm={arm} pairs={pairs} act={act}/{pairs} abstain={abstain}/{pairs} both={both}/{pairs} interval={lower}..{upper} seed=0"
+                    "act-abstain arm={arm} pairs={pairs} act={act}/{pairs} abstain={abstain}/{pairs} both={both}/{pairs} interval={lower}..{upper} seed={SEED}"
                 )
             }
 
@@ -874,7 +880,8 @@ mod measure {
     #[test]
     fn the_bench_reads_the_settled_spend_over_the_confirmed_reports() {
         let all = pairs();
-        for (pairs, calls, reports) in [(&all[..], 42, 24), (&all[6..7], 6, 3)] {
+        let one_changed_build = &all[6..7];
+        for (pairs, calls, reports) in [(&all[..], 42, 24), (one_changed_build, 6, 3)] {
             let counted = |of: fn(&Pair) -> u64| pairs.iter().map(of).sum::<u64>();
             let sessions = |pair: &Pair| pair.kind.reports * pair.kind.sessions_a_report;
             assert_eq!(counted(sessions), calls);
@@ -882,31 +889,57 @@ mod measure {
             let spend = Cost::from_billionths(calls * price_of_a_call());
             let line = cost_line(spend, reports).expect("a line");
             let mut out = Vec::new();
-            read(pairs.iter().flat_map(|pair| &pair.cases), &mut out);
+            read(pairs, &mut out);
             assert_eq!(String::from_utf8(out), Ok(format!("{line}\n")));
         }
     }
 }
 
 mod versioned {
-    use tod_sim::eval::case::{Label, Verdict};
-    use tod_sim::eval::replay::{Outcome, replay};
-    use tod_sim::eval::version::Condition;
+    use tod_core::records::WaitState;
+    use tod_sim::eval::case::{Label, Pin, Verdict, pin};
+    use tod_sim::eval::version::{Condition, Version};
 
-    use crate::pairs::case;
+    use crate::pairs::{B, N, case};
     use crate::version::Agent;
+
+    #[track_caller]
+    fn states(inputs: &[&str], word: Option<Verdict>, replays: &[WaitState]) {
+        let case = case("versioned", Label::Distinct, inputs);
+        let Pin::Replayable(pinned) = pin(&case) else {
+            panic!("{inputs:?} do not replay")
+        };
+        let agent = Agent { world: 0 };
+        let memory = || Some(br#"["a known failure"]"#.to_vec());
+        for condition in [
+            Condition::Reset,
+            Condition::Frozen(memory()),
+            Condition::Updating(memory()),
+        ] {
+            let stated = agent.attempt(&pinned, &condition);
+            assert_eq!(stated, word, "{inputs:?} under {condition:?}");
+        }
+        let world = agent.play(&pinned).world;
+        let tasks = world.tasks().into_iter();
+        let waits = tasks.flat_map(|task| world.waits(task.id));
+        let waits: Vec<_> = waits.map(|(wait, _)| wait.state).collect();
+        assert_eq!(waits, replays, "{inputs:?}");
+    }
+
+    #[test]
+    fn the_word_is_the_first_inputs_behind_every_later_input() {
+        let replayed = [WaitState::Completed];
+        states(&[N, B], Some(Verdict::Quiet), &replayed);
+        states(&[B, N], Some(Verdict::New), &replayed);
+        states(&["build 41 of atlas failed", B], None, &replayed);
+        states(&[B, N, B], Some(Verdict::Repeat), &replayed);
+        states(&[B, B, N], Some(Verdict::Repeat), &replayed);
+    }
 
     #[test]
     fn a_bundle_whose_build_admits_no_replay_gets_its_word() {
-        let bundle = r#"{"v":1,"feed":"dst","id":"night-46","body":{"build":"an atlas","seed":7,"invariant":"login_times_out","artifacts":["runs/46/trace"]}}"#;
-        for (inputs, word) in [
-            (&[bundle][..], Verdict::New),
-            (&[bundle; 2], Verdict::Repeat),
-        ] {
-            let case = case("outside-the-grammar", Label::Distinct, inputs);
-            let stated = replay(&case, &Agent { world: 0 }, &Condition::Reset);
-            assert_eq!(stated, Outcome::Attempted(Some(word)));
-        }
+        let bundle = B.replace("atlas-41", "an atlas");
+        states(&[&bundle, &bundle], Some(Verdict::Repeat), &[]);
     }
 }
 

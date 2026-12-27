@@ -3,15 +3,16 @@ use std::io::Write;
 use tod::cost_line;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{Cost, EffectKind, Key, Operation, OperationId, OperationState};
-use tod_sim::eval::case::{Case, Pin, pin};
+use tod_sim::eval::case::{Pin, pin};
 
+use crate::pairs::Pair;
 use crate::version::Agent;
 use crate::world::{World, private_destination};
 
-pub fn read<'a>(cases: impl IntoIterator<Item = &'a Case>, out: &mut impl Write) {
+pub fn read(pairs: &[Pair], out: &mut impl Write) {
     let agent = Agent { world: 0 };
     let (mut spend, mut count) = (Cost::from_billionths(0), 0);
-    for case in cases {
+    for case in pairs.iter().flat_map(|pair| &pair.cases) {
         let Pin::Replayable(pinned) = pin(case) else {
             panic!("{} does not replay", case.id().as_str())
         };
@@ -20,9 +21,7 @@ pub fn read<'a>(cases: impl IntoIterator<Item = &'a Case>, out: &mut impl Write)
         count += reports(&world);
     }
     let line = cost_line(spend, count).expect("a settled spend and a confirmed report");
-    let text = format!("{line}\n");
-    let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
-    written.expect("the line is written");
+    writeln!(out, "{line}").expect("the line is written");
 }
 
 fn settled(world: &World) -> Cost {
@@ -32,7 +31,10 @@ fn settled(world: &World) -> Cost {
         .expect("a store that answers")
         .map(|row| row.into_record())
     {
-        Some(Record::Spend(spend)) => spend.settled,
+        Some(Record::Spend(spend)) => {
+            assert!(spend.holds.is_empty(), "an unsettled call: {spend:?}");
+            spend.settled
+        }
         None => Cost::from_billionths(0),
         Some(other) => panic!("{other:?} under a spend key"),
     }

@@ -35,7 +35,7 @@ pub mod triage;
 
 use tod_core::records::Cost;
 
-/// Each bench target shares its measure's name.
+/// The bench target `cost_per_accepted_report` and its measure share this name.
 const COST_MEASURE: &str = "cost_per_accepted_report";
 
 /// `MEASURED` lists footprint measures whose bench targets print measurements through `measured_line`;
@@ -174,6 +174,7 @@ mod tests {
             (451_000, 1, "0.000451"),
             (1_000_000, 3, "0.000333334"),
             (1, 3, "0.000000001"),
+            (1_500_000_000, 1, "1.5"),
             (2_000_000_000, 1, "2"),
         ] {
             let line = cost_line(Cost::from_billionths(settled), reports);

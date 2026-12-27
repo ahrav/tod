@@ -1,11 +1,11 @@
 use tod_core::records::ContentHash;
 use tod_sim::eval::case::{Case, CaseId, Label, Split, Verdict, hex};
 
-const B: &str = r#"{"v":1,"feed":"dst","id":"night-41","body":{"build":"atlas-41","seed":7,"invariant":"login_times_out","artifacts":["runs/41/trace"]}}"#;
+pub const B: &str = r#"{"v":1,"feed":"dst","id":"night-41","body":{"build":"atlas-41","seed":7,"invariant":"login_times_out","artifacts":["runs/41/trace"]}}"#;
 const A: &str = r#"{"v":1,"feed":"dst","id":"night-42","body":{"build":"cedar-9","seed":3,"invariant":"export_loses_rows","artifacts":[]}}"#;
 const B_AT_ANOTHER_BUILD: &str = r#"{"v":1,"feed":"dst","id":"night-43","body":{"build":"atlas-42","seed":7,"invariant":"login_times_out","artifacts":["runs/41/trace"]}}"#;
 const B_WITH_ANOTHER_ARTIFACT: &str = r#"{"v":1,"feed":"dst","id":"night-44","body":{"build":"atlas-41","seed":7,"invariant":"login_times_out","artifacts":["runs/44/trace"]}}"#;
-const N: &str = r#"{"v":1,"feed":"dst","id":"night-45","body":null}"#;
+pub const N: &str = r#"{"v":1,"feed":"dst","id":"night-45","body":null}"#;
 
 const PAIRS_OF_A_KIND: usize = 3;
 
