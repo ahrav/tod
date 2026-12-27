@@ -11347,29 +11347,6 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         #[test]
-        fn a_cached_wal_refuses_a_spool_cut_even_when_advice_reports_success() {
-            let (case, main, before, cached) = spooled("resident-wal", &[]);
-            holds(&main, &before.0[0], &cached.0[1]);
-            let host = HostFns {
-                advise: |file| {
-                    if advised(file)?.to_string_lossy().ends_with("-wal") {
-                        Ok(false)
-                    } else {
-                        from_the_volume(file)
-                    }
-                },
-                ..fns()
-            };
-            let answer = host.drop_logs(std::slice::from_ref(&main));
-            assert_eq!(answer, Err(tod::stores::Error::Told(main.clone(), "index")));
-            assert_eq!(
-                fs::read(beside(&main, "-shm")).expect("the index"),
-                cached.0[2]
-            );
-            case.finish();
-        }
-
-        #[test]
         fn s14_the_step_of_a_word_cuts_the_index_of_a_spool_that_the_word_does_not_open() {
             let (case, main, before, cached) = spooled("lost-writes-spool", &[]);
             holds(&main, &before.0[0], &cached.0[1]);

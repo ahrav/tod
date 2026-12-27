@@ -48,9 +48,9 @@ The states, measured outside the repository on a device that reports writes as d
    the advices answers `index`, the step takes the log's digest again.
    - *Equal, so the log held.* Where the first read judged the pair silent, the step has seen a lost pass. It reads the
      store's two leases back once more, and where either is no write lease it ends with `Error::Held` and cuts nothing.
-     A cut also requires a cache check immediately after log advice, before another read can bring pages back. If the
-     kernel reports a resident page or cannot report the count, the step refuses by `index` and preserves the file.
-     With confirmed eviction it takes the engine's lock on the store's index without waiting and cuts the index to three bytes, and where the
+     Where the read behind the advices answered `HeldRead::ShortIndex`, the step ends with `Error::Told` and the word
+     `index` and cuts nothing.
+     Else it takes the engine's lock on the store's index without waiting and cuts the index to three bytes, and where the
      lock is refused it ends with `Error::Uncut` and cuts nothing. Where the first read could not judge the pair, the step
      makes no read back ahead of a cut and no cut, and `read_pairs` answers for that store behind the step.
    - *Unequal, so the log moved.* The step ends with `Error::Moved`, which holds the main file, with no read back behind
@@ -60,16 +60,17 @@ The states, measured outside the repository on a device that reports writes as d
    back" under "Limits".
 5. **The read back** of every lease, and the release, as entry 386 has them.
 
-**The rule of the cut.** The step cuts when a judged, silent first read becomes `index`, the WAL digest matches after
-confirmed eviction, both leases still hold, and the index passes its identity and lock checks. The cut sets the length of the
+**The rule of the cut.** The step cuts at the word `index` behind its own drop, over a log whose bytes held and whose
+valid frames are at least as many as the index that gave the word counts as admitted, in a store whose first read judged
+the pair silent, under both leases read back, and nowhere else. The cut sets the length of the
 regular file at the name `-shm` to three bytes. An
 index that is absent, is no regular file, has more than one link or holds at most three bytes is left. The cut opens the
-name with `O_NOFOLLOW` and `O_NONBLOCK`, which follow no link in the last part of the
+name with the flags of the reads, `tod_store_sqlite::READ_FLAGS`, which on Linux follow no link in the last part of the
 path and wait at no pipe. It writes only where the opened file has the device and the inode of the entry that it looked at,
 and it reads kind, link count and length again from the opened file, by the same rule. So a link, a pipe or another file
 that takes the name behind the look ends the step with `Error::Uncut`. That look at the opened file is a snapshot too: a
-hard link added to the file behind it goes unseen. The Unix store build requires both flags to be nonzero. Ahead of
-the resize it takes the engine's lock on the opened file: see
+hard link added to the file behind it goes unseen. On a Linux architecture for which the constant holds no flags the
+step cuts nothing and ends with `Error::Uncut`. Ahead of the resize it takes the engine's lock on the opened file: see
 "The cut" and "What the lock gives" below. A failed cut, a refused lock among them, ends the step with `Error::Uncut`,
 which holds the main file.
 
@@ -145,7 +146,7 @@ and the admitted count to be at most the number of valid committed frames before
 It obtains both counts from the same index read. With no copied frame there is no page on which `index` can report a mismatch.
 
 **What the text gives up and what the step keeps.** A store in state 2 whose files are read cold needs a whole copy, as
-with the step of entry 386, although its log holds every frame. When the host confirms WAL eviction, the warm start over state 2 comes up by the step's own
+with the step of entry 386, although its log holds every frame. The warm start over state 2 comes up by the step's own
 cut.
 
 **The procedure follows the text.** In `docs/runbook/a-start-refused-by-the-word-rows.md` a line with `index` takes steps
@@ -166,8 +167,8 @@ page names an act by hand on a `-shm` file.
   read, and it was silent. Between that
   silence and the word `index` the advice on the main file alone stands. So at a page that a counted frame names, the
   volume's main file lacks the image that the cached one held, and the log, as the page cache gives it, holds that image in
-  a valid frame. Pages that only an earlier lost pass wrote are no part of this judgment: see "Limits". The cache check
-  protects the cut if advice leaves a log page resident. The admitted count also checks the log suffix that a partial pass
+  a valid frame. Pages that only an earlier lost pass wrote are no part of this judgment: see "Limits". Nor is a page of
+  the log that stayed in the cache behind its advice. The admitted count also checks the log suffix that a partial pass
   has not copied.
 - **The cut** takes the index from no connection that stood when the step read the store's leases back. Every engine
   connection holds a descriptor of the main file from its open to its close, and the write lease read there proves that
@@ -210,7 +211,7 @@ over copies of a store's files.
   shapes.
 - **A log one generation back** (read from the code, not measured). Here the volume lost the writes of a log's new start
   and kept a later pass's writes of the main file, so the log of the generation before stands beside a newer main file.
-  The index holds other salts than that log's header, so `copied` answers 0, `index` is silent, and the step takes no
+  The index holds other salts than that log's header, so both counts read as 0, `index` is silent, and the step takes no
   second digest. Where that log is whole, fits the main file and no other read speaks, the engine makes its index from
   the log at the store's open and copies the older frames over the newer main file, with a cut by the step or without
   one. Events of the later generation are then lost, or stand beside older pages, with no line. The shape reaches the
@@ -267,11 +268,9 @@ over copies of a store's files.
   page that no valid frame names, at a kept size with no left-over frame, the engine makes a store of two ages and no read
   tells it (read, not laid).
 - **The advice** can leave pages that are dirty or under writeback. The start can still read such a main page beside
-  a log from the volume. Both digests can also read the same cached log page. The system therefore checks the kernel's
-  page-cache count over the whole log immediately after advice. Linux provides `cachestat` from version 6.5. When a page
-  remains, or the kernel, syscall filter, or target ABI cannot supply the count,
-  an unchanged digest cannot authorize a cut. A stopped-root word leaves the spool's index untouched in that case.
-  After remount, the next start can use only the index bytes the volume retained. Where a device reports
+  a log from the volume. Two cached reads of a log can agree while the volume lacks a page of it, and the step then cuts
+  the index over a log that the volume does not hold. This ticket builds no check of what the cache holds. The check is a
+  row of a later ticket of the stores, measured on a device. Where a device reports
   its write errors, the advice drops a clean cached page that the volume lacks, so `rows` can refuse a record store whose log holds the frames.
 - **A read that fails** gives no word, as in entry 482. The ticket's Scope item 9 says that behind a first read that
   could not read, a second read's `index` over a log that held earns a cut over a pair that no read judged. This entry

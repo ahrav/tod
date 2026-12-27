@@ -13,9 +13,6 @@ pub mod cache;
 pub mod exchange;
 #[allow(unsafe_code)]
 pub mod nowait;
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-mod residency;
 
 use std::fmt;
 use std::fs::File;

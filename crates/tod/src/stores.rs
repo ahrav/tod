@@ -24,17 +24,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::{HeldRead, HostClock, SqliteStore, system_clock};
+use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
 const PIECE: usize = 1 << 20;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
-const INDEX_OPEN_FLAGS: i32 = {
-    assert!(libc::O_NOFOLLOW != 0 && libc::O_NONBLOCK != 0);
-    libc::O_NOFOLLOW | libc::O_NONBLOCK
-};
 
 #[derive(Debug)]
 pub struct Stores {
@@ -327,8 +323,9 @@ pub fn drop_logs(
     let firsts = digests.into_iter().zip(judged);
     for ((main, main_lease, log_lease), (first, judged)) in held.iter().zip(firsts) {
         read_back(main, main_lease, log_lease)?;
-        advise(main_lease).map_err(|error| log_error(main, error))?;
-        let cold = advise(log_lease).map_err(|error| log_error(main, error))?;
+        for lease in [main_lease, log_lease] {
+            advise(lease).map_err(|error| log_error(main, error))?;
+        }
         let after = read(main_lease, log_lease, main);
         if after.and_then(HeldRead::word) != Some("index") {
             continue;
@@ -338,7 +335,7 @@ pub fn drop_logs(
         }
         if judged {
             read_back(main, main_lease, log_lease)?;
-            if !cold || after == Some(HeldRead::ShortIndex) {
+            if after == Some(HeldRead::ShortIndex) {
                 return Err(Error::Told((*main).clone(), "index"));
             }
             cut_index(main, lock).map_err(|error| Error::Uncut((*main).clone(), error.kind()))?;
@@ -376,10 +373,12 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     if left(named) {
         return Ok(());
     }
-    let file = File::options()
-        .write(true)
-        .custom_flags(INDEX_OPEN_FLAGS)
-        .open(index)?;
+    if cfg!(target_os = "linux") && READ_FLAGS == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let mut options = File::options();
+    let options = options.write(true).custom_flags(READ_FLAGS);
+    let file = options.open(index)?;
     let found = file.metadata()?;
     if !Lock::matches_identity(&found, (named.dev(), named.ino())) {
         return Err(ErrorKind::NotFound.into());
