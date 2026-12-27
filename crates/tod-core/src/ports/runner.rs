@@ -538,8 +538,8 @@ impl Runner for InMemoryRunner {
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
 /// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
-/// accepts, and each id stays accepted while its run lives and until `ENDED_RUNS_KEPT` later runs of the adapter
-/// value have ended. A run ends when its peer exits or the
+/// accepts, and each id stays accepted while its run lives and until the runner retains `ENDED_RUNS_KEPT` runs it
+/// recorded as ended later; a runner may keep it longer. A run ends when its peer exits or the
 /// caller calls `stop`.
 /// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
 /// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.

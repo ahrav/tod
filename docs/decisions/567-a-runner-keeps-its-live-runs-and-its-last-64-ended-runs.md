@@ -5,13 +5,14 @@ Both runners kept an entry for every run that ever ended, for the life of the ru
 lives as long as its process, so its memory grew with every run. The ticket's measurement of a service under a
 counting allocator read 344 bytes for each ended run in the in-memory runner, over 108,036 runs with no bend.
 
-A runner now keeps every live run and the last N ended runs, and drops the oldest ended run past that. N is the
-constant `ENDED_RUNS_KEPT` of `crates/tod-core/src/ports/runner.rs`, 64, which both runners read. An id inside the
-window answers as before: `submit` answers `Duplicate` to the run's task and `Refused` to another, `poll` the first
-cause, `answer` `Refused` with "the run has ended", and `stop` `Ok`. An id past the window is free, as an id under
-which no run was accepted: `poll`, `answer` and `stop` answer `Refused`, and a `submit` answers `New` and starts one
-peer. A run stays through N - 1 later ends and leaves at the Nth; in the child-process runner an end counts at its
-join. An ended run that has yet to join stands beside the window; the two join rules below say when a run joins.
+A runner now keeps every live run and the last N runs it recorded as ended, and drops the one it recorded first past
+that. N is the constant `ENDED_RUNS_KEPT` of `crates/tod-core/src/ports/runner.rs`, 64, which both runners read. An id
+inside the window answers as before: `submit` answers `Duplicate` to the run's task and `Refused` to another, `poll`
+the first cause, `answer` `Refused` with "the run has ended", and `stop` `Ok`. An id past the window is free, as an id
+under which no run was accepted: `poll`, `answer` and `stop` answer `Refused`, and a `submit` answers `New` and starts
+one peer. An ended run stays until the runner retains N runs it recorded as ended later, and leaves at the Nth such
+record. A run joins the window when the runner records it, which can be later than its end; until then it stands beside
+the window. The two join rules below say when a run joins.
 
 ## The figure
 
@@ -31,19 +32,22 @@ A changed figure is a decision file.
 
 **In memory, on a runner made by `InMemoryRunner::dropping_ended_logs()`.** The service and the simulation's worker
 role make their runner by it. A run joins at its end: where its peer's move is `Exit`, and where `stop`
-ends a run between two moves. Where `stop` ends a run while its peer's move runs, the run joins when that move
-returns, since the returning move reads the run's entry, and a `submit` of a freed id could have started a second
-run under it. The oldest run past N leaves the map and the order list. A runner made by `default()` keeps every
-entry, so the test controls and the kernel's cases, which run over it, keep their results.
+ends a run between two moves. The runner records a run that `stop` ended inside a peer's move when that move returns,
+since the returning move reads the run's entry, and a `submit` of a freed id could have started a second run under it.
+The factory call of a `submit` counts with the peer's first move: a run stopped inside either joins in `settle`, behind
+both. Limit 3 names the runs that never reach `settle`. The run recorded first past N leaves the map and the order
+list. A runner made by `default()` keeps every entry, so the test controls and the kernel's cases, which run over it,
+keep their results.
 
-**In the child-process runner.** A run joins once its child is reaped, and never at the record of its end. A run
-whose child stands, behind a refused kill or a reap that the adapter's thread has yet to finish, keeps its entry
-whatever the count, so its id cannot start a second child. The join is the first step of `ChildRunner::submit`,
-under the launch's lock and ahead of the check of the id. It holds the map's lock and reads each run's state under
-that run's own lock. The runs that were reaped since the last `submit` join in the order of their ids, so an end
-counts at its join and not at its instant. `poll`, `answer` and `stop` keep their code: between two calls of
-`submit` no entry leaves the map, and a call that began on an entry ends on it. `submit` holds the join because it
-is the one call that recurs: the reaper thread can reap a run behind the last call that names it.
+**In the child-process runner.** A run joins once its child is reaped, and never at the record of its end. The runner
+records the runs it reaped at its next `submit`, in the order of their ids, so an end counts at its join and not at
+its instant. A run whose child is not reaped keeps its entry whatever the count, so its id cannot start a second
+child. That holds behind a refused kill, behind a status wait that the system refused once the kill was sent, behind a
+status wait that reports a stop, and behind a reap that the adapter's thread has yet to finish; limit 1 names each
+case. The join is the first step of `ChildRunner::submit`, under the launch's lock and ahead of the check of the id. It
+holds the map's lock and reads each run's state under that run's own lock. `poll`, `answer` and `stop` keep their code:
+between two calls of `submit` no entry leaves the map, and a call that began on an entry ends on it. `submit` holds the
+join because it is the one call that recurs: the reaper thread can reap a run behind the last call that names it.
 
 The locks are taken in one order: the launch's, the map's, a run's state. No path takes the map's lock or the
 launch's lock while it holds a run's state. No path holds a run's state across a wait on the child or on a pipe, and
@@ -53,8 +57,9 @@ a child or a pipe.
 
 ## The sentences that narrow
 
-Each sentence below holds while its run lives and until N later runs of the value have ended. The entries keep
-their bytes. The sandbox and the model access port keep the rule of the three submit ports as it stood.
+Each sentence below holds while its run lives and until the runner retains N runs it recorded as ended later; a runner
+may keep the run longer. The entries keep their bytes. The sandbox and the model access port keep the rule of the three
+submit ports as it stood.
 
 The rustdoc of `crates/tod-core/src/ports/runner.rs` and `crates/tod-runner-child/src/lib.rs`:
 
@@ -66,7 +71,7 @@ The rustdoc of `crates/tod-core/src/ports/runner.rs` and `crates/tod-runner-chil
 | `Runner::stop`, on later polls | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended`, whatever that `stop` call returns." | "If `run` holds accepted work of `task` when `stop` is called, every later successful poll of `run` returns `Idle` or `Ended` while the runner keeps the run, whatever that `stop` call returns." |
 | `Runner::stop`, on an ended run | "On an ended run `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." | "On an ended run that the runner keeps, `stop` keeps the first cause and returns `Ok` once any required cleanup is complete." |
 | `InMemoryRunner::runs` | "The accepted ids in the order of their acceptance." | "The runner returns its retained run ids in acceptance order." |
-| `conformance` | "The suite stops none of the five runs it accepts, and each id stays accepted for the adapter value's life." | "The suite stops none of the five runs it accepts, and each id stays accepted while its run lives and until `ENDED_RUNS_KEPT` later runs of the adapter value have ended." |
+| `conformance` | "The suite stops none of the five runs it accepts, and each id stays accepted for the adapter value's life." | "The suite stops none of the five runs it accepts, and each id stays accepted while its run lives and until the runner retains `ENDED_RUNS_KEPT` runs it recorded as ended later; a runner may keep it longer." |
 | `ChildRunner` | "Each `ChildRunner` keeps its accepted correlation ids until it drops, through `stop` and every end." | "Each `ChildRunner` keeps the correlation id of each run that `submit` has yet to observe as reaped, and of the last `ENDED_RUNS_KEPT` runs that `submit` observed as reaped." |
 
 The rustdoc of `submits_once` keeps its sentence, "Every repeat is `Duplicate`, so an adapter that forgets an id once
@@ -86,7 +91,8 @@ The sentences of earlier entries, each narrowed for the runner alone:
 - `83-the-child-process-runner-s-threads-and-its-end-sequence.md`: "A recorded id answers `Duplicate`, whether its
   child lives or its run ended, and starts nothing." The id of a run that ended is recorded inside the window.
 - The same entry: "The acceptance history is the adapter value's memory, so a new value knows no id." The value's
-  memory now drops the oldest reaped run past N.
+  memory now drops the run it recorded first past N, and each `submit` records first the lowest id among the runs it
+  then records.
 - The same entry: "The map of accepted runs has a lock of its own, taken for a lookup or an insert alone, so `poll`,
   `answer` and `stop` of an accepted run proceed while another submission starts its child." `submit` also takes that
   lock for the join, which reads the state of each run outside the window and removes the oldest entries. No child
@@ -98,7 +104,8 @@ The sentences of earlier entries, each narrowed for the runner alone:
   with the task of its accepted submit and judges that task on every call." It keeps an ended run inside the window.
 - `216-the-limits-of-the-service-and-its-loop.md`, which quotes issue #209: "the in-memory runner keeps each accepted
   run for the process's life, so memory grows with ended runs". The limit ends: the service's runner keeps at most N
-  ended runs, beside a run stopped inside a move that has yet to return.
+  runs it recorded as ended. Beside them stands each run that `stop` ended while its factory call or its peer's move
+  runs, and each run whose factory call or move never returned, as limit 3 says.
 - `371-a-runner-made-to-drop-ended-logs-empties-a-run-s-log-at-its.md`, five sentences:
   - "On a runner made by the constructor a run keeps its entry of `State::runs` and of `State::order` for the value's
     life, and no log." It keeps them until it leaves the window.
@@ -120,18 +127,31 @@ The sentences of earlier entries, each narrowed for the runner alone:
   and every later one `Duplicate`" narrows the same way.
 
 A further sentence of an earlier entry, or of the rustdoc of the two files, that states what a call behind a run's end
-answers is read the same way. The first line of the child-process crate's doc, "`ChildRunner` starts one child per
+answers is read the same way. The trait's sentence "An end is final" and the sentences on what a later call reads, in
+the docs of `Runner::poll`, `Runner::stop` and `ChildRunner`, keep their words until a later ticket on the documents
+narrows them where they stand. The first line of the child-process crate's doc, "`ChildRunner` starts one child per
 accepted correlation id.", counts an id that a later `submit` accepts anew once more.
 
 ## The limits
 
-- A run of the child-process runner that is never reaped keeps its entry: a kill that the system refused with no
-  later call, a child whose status wait reports a stop, or an end that no later call names.
-- In the child-process runner a `submit` moves the window whatever it answers. A repeat, a refusal and a failed start
-  can each drop an ended run. Where more than N runs were reaped since the last `submit`, the next one drops the
-  first of them by id at once.
-- In memory, a run that is stopped inside a move that never returns, as behind a peer's panic, keeps its entry.
-- Past the window `runs()` and `log()` read as for an id that was never accepted.
+- **Limit 1.** A run of the child-process runner that is never reaped keeps its entry. The cases:
+  - a kill that the system refused, or a status wait that it refused behind a sent kill. The child stays with the run.
+    An owner's `poll`, `answer` or `stop` can try the end again, with no second kill where one was sent, and may meet
+    the same refusal;
+  - a child whose status wait reports a stop;
+  - an end that no later `poll`, `answer` or `stop` of the owner names;
+  - a killed child that outlasts the end's bound. The adapter's thread waits for its exit with no further call, and
+    where that thread has ended the child stays with the run, as behind a refused status wait.
+
+  A repeated `submit` runs no end sequence and reaps nothing.
+- **Limit 2.** In the child-process runner a `submit` moves the window whatever it answers. A repeat, a refusal and a
+  failed start can each drop an ended run. Where more than N runs were reaped since the last `submit`, the next one
+  drops the first of them by id at once.
+- **Limit 3.** In memory, a run stopped while its factory call or its peer's move runs joins the window in `settle`:
+  behind the factory call and the peer's first move that `submit` makes, or behind the move that `answer` makes. A run
+  whose call never returns, as behind a panic of the factory or of the peer, keeps its entry. A `stop` behind such a
+  panic ends the run and leaves the entry too.
+- **Limit 4.** Past the window `runs()` and `log()` read as for an id that was never accepted.
 
 ## What was weighed
 
