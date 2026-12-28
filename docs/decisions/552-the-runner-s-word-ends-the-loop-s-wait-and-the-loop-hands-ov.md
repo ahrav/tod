@@ -12,7 +12,9 @@ but here first reached on a service. One seat admitted it as built, the other wi
 for each streak of failed passes. A change of the acts that give the runner's word, the pass's place, those three
 failures, the adapter's ports or a line of the triage course returns to it; a round's fix under the form, with its case,
 does not. It ran no unit, placed program, provider's call or case; the first review round and the probe came later. By
-its rulings on the session's unit, no real program's session starts on a deployment ahead of its host-run lines.
+its rulings on the session's unit, no real program's session starts on a deployment ahead of its host-run lines. The
+commit `69272d11e`, by which `on_ready` drops a replaced ready function with the lock of the starts free, is the second
+review's fix under the form read, with its case, and did not return to the panel.
 
 ## The runner's word
 
