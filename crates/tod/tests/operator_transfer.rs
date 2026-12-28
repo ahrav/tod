@@ -273,6 +273,8 @@ fn send(side: &Path) -> i32 {
         let read: serde_json::Value = serde_json::from_str(body).expect("one JSON document");
         let id = read["id"].as_str().expect("a body's id");
         let request = support::post("/v1/intake", body.as_bytes());
+        let hash = tod_core::records::ContentHash::of(body.as_bytes());
+        let hash = support::hex(hash.as_bytes());
         if lose.contains(&id) {
             let mut stream = support::shaken(at, &config);
             let written = stream.write_all(&request).and_then(|()| stream.flush());
@@ -289,7 +291,7 @@ fn send(side: &Path) -> i32 {
         if status == "HTTP/1.1 202 Accepted" {
             taken += 1;
             if let Some(acks) = acks.as_mut() {
-                writeln!(acks, "{id}").expect("an acknowledged id is recorded");
+                writeln!(acks, "{id} {hash}").expect("an acknowledged id is recorded");
             }
         } else {
             other += 1;
@@ -318,13 +320,14 @@ fn rows() -> i32 {
     for event in support::events(&opened.records) {
         let task = tasks.iter().find(|task| Some(task.id) == event.task);
         println!(
-            "event source={} key={} status={:?} task={} state={} scope={}",
+            "event source={} key={} status={:?} task={} state={} scope={} hash={}",
             event.delivery_id.source().as_str(),
             event.delivery_id.key().as_str(),
             event.status,
             task.map_or_else(dash, |task| task.id.to_string()),
             task.map_or_else(dash, |task| format!("{:?}", task.state)),
             event.scope,
+            support::hex(event.payload_hash.as_bytes()),
         );
     }
     for task in &tasks {
