@@ -95,7 +95,14 @@ fn child() {
     let clock = StoreClock::at(START);
     let host = support::host(&clock, wait, stops);
     let (references, client) = support::given();
-    let status = tod::serve::entry(support::line(), &root, host, references, &client);
+    let status = tod::serve::entry(
+        support::line(),
+        &root,
+        host,
+        references,
+        &client,
+        Default::default(),
+    );
     panic!("the child's entry returned {status} before its point");
 }
 

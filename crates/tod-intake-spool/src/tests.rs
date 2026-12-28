@@ -1,8 +1,10 @@
 mod admission;
 mod failing_frame;
+mod held_log;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
+mod turns;
 mod unsynced;
 
 use std::fs::File;
@@ -4833,6 +4835,7 @@ fn file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata() {
         ),
         "the fixture's error is of another kind: {error:?}"
     );
+    FAIL_METADATA.set(Some(super::sidecar(&unreadable, "-wal")));
     let pages = pragma(&created, "page_count");
     let rows = [
         ("used pages", pages, super::MAX_FRAMES),
@@ -6321,16 +6324,23 @@ fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    stand_in(path, || std::fs::symlink_metadata(path))
+}
+
+pub(super) fn stand_in<T>(
+    path: &Path,
+    read: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     before_read(path);
     let armed = FAIL_METADATA.with_borrow(|fail| fail.as_deref() == Some(path));
     if armed && PASS_METADATA.get() > 0 {
         PASS_METADATA.set(PASS_METADATA.get() - 1);
-        return std::fs::symlink_metadata(path);
+        return read();
     }
     if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
         return Err(std::io::Error::from_raw_os_error(5));
     }
-    let found = std::fs::symlink_metadata(path);
+    let found = read();
     let after = AFTER_METADATA.with_borrow_mut(|after| after.take_if(|(at, _)| at == path));
     if let Some((_, after)) = after {
         after();
@@ -12226,9 +12236,8 @@ fn a_commit_whose_threshold_checkpoint_cannot_read_the_busy_timeout_leaves_the_h
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
+fn is_dead_answers_during_a_call_in_flight_and_reads_the_call_s_end_behind_it() {
     use std::sync::mpsc;
 
     let mut case = case("dead-behind-call-in-flight");
@@ -12255,50 +12264,21 @@ fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
     let call = std::thread::spawn(move || calling.append(&refused, &arrival("in flight")));
     held.recv_timeout(Duration::from_secs(10))
         .expect("the call holds the handle inside its commit");
-    let (named, tid) = mpsc::channel();
     let reading = Arc::clone(&handle);
-    let read = std::thread::spawn(move || {
-        let task = std::fs::read_link("/proc/thread-self").expect("the thread's own entry");
-        named.send(task).expect("the case reads the thread's state");
-        reading.is_dead()
-    });
-    let task = tid
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the reading thread's entry");
-    let stat = Path::new("/proc").join(task).join("stat");
-    let guard = std::time::Instant::now() + Duration::from_secs(10);
-    let observed = loop {
-        if read.is_finished() {
-            break Ok(());
-        }
-        let state = std::fs::read_to_string(&stat).map(|text| {
-            let rest = text.rsplit_once(") ").map(|(_, rest)| rest.to_owned());
-            rest.and_then(|rest| rest.bytes().next())
-        });
-        match state {
-            Ok(Some(b'S')) => break Ok(()),
-            Ok(Some(_)) => {}
-            Ok(None) => break Err(format!("a stat line with no state: {}", stat.display())),
-            Err(error) if !read.is_finished() => break Err(format!("the stat read: {error}")),
-            Err(_) => {}
-        }
-        if std::time::Instant::now() >= guard {
-            break Err("the reading thread never slept within the hang guard".to_owned());
-        }
-        std::thread::yield_now();
-    };
-    let ahead = read.is_finished();
+    let during = turns::call(move || reading.is_dead()).within();
     release.send(()).expect("the call goes on");
     let answer = call.join().expect("the call returns");
-    let dead = read.join().expect("the read returns");
-    observed.expect("the case observes the reading thread");
+    let behind = handle.is_dead();
     assert_eq!(
         answer.map_err(|error| error.kind()),
         Err(PortErrorKind::OutcomeUnknown),
         "the refused commit closes the handle"
     );
-    assert!(!ahead, "is_dead answered while the call held the handle");
-    assert!(dead, "is_dead reads the call's end");
+    assert_eq!(
+        (during, behind),
+        (false, true),
+        "is_dead reads false inside the call that closes the handle and true behind its return"
+    );
     drop(handle);
     case.remove();
 }

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +26,23 @@ fn parent() -> PathBuf {
 
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+fn hosted(
+    words: Vec<OsString>,
+    unit: Option<cli::UnitSettings>,
+    inputs: Option<cli::Inputs>,
+    err: &mut dyn Write,
+) -> Exit {
+    let image = drill::kill::image();
+    let ended = peer::host::run(LinkProcess { image, words }, unit, inputs, in_test());
+    if let Some(line) = ended.line() {
+        let _ = err.write_all(format!("{line}\n").as_bytes());
+    }
+    match ended {
+        Ended::Stepped => Exit::Ran,
+        Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+    }
 }
 
 fn main() -> ExitCode {
@@ -80,17 +98,15 @@ fn main() -> ExitCode {
         }
         Ok(Line::Peer(words)) => {
             drop(out);
-            let image = drill::kill::image();
-            let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
-            if let Some(line) = ended.line() {
-                let _ = err.write_all(format!("{line}\n").as_bytes());
-            }
-            match ended {
-                Ended::Stepped => Exit::Ran,
-                Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => {
-                    Exit::Failed
-                }
-            }
+            hosted(words, None, None, &mut err)
+        }
+        Ok(Line::PeerWithUnit(words, unit)) => {
+            drop(out);
+            hosted(words, Some(unit), None, &mut err)
+        }
+        Ok(Line::PeerForTriage(words, unit, inputs)) => {
+            drop(out);
+            hosted(words, Some(unit), Some(inputs), &mut err)
         }
         Ok(Line::Serve(words)) => {
             drop((out, err));
@@ -100,7 +116,18 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_TLS_CERT"),
                 std::env::var_os("TOD_FRONT_CERT"),
             ];
-            return ExitCode::from(tod::serve::start(words, &root, values));
+            let agent = [
+                std::env::var_os("TOD_AGENT"),
+                std::env::var_os("TOD_AGENT_ENV"),
+                std::env::var_os("TOD_UNIT_WRAP"),
+                std::env::var_os("TOD_MODEL"),
+                std::env::var_os("TOD_SPEND_CAP"),
+                std::env::var_os("TOD_MODEL_REGIONS"),
+                std::env::var_os("TOD_REGION_UNITS"),
+                std::env::var_os("TOD_PRICE_IN"),
+                std::env::var_os("TOD_PRICE_OUT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values, agent));
         }
         Ok(Line::Version) => {
             let line = format!(
@@ -259,8 +286,13 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
     let fns = HostFns::system();
     let mains = tod::serve::setup::every_main_file(root)
         .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
-    fns.drop_logs(&mains)
-        .map_err(|error| Unopened::Failed(Some(error)))?;
+    fns.drop_logs(&mains).map_err(|error| match &error {
+        stores::Error::Told(main, _) => {
+            let reason = tod::serve::setup::reason(main);
+            Unopened::Refused(Refusal::new(reason, main.display(), &error))
+        }
+        _ => Unopened::Failed(Some(error)),
+    })?;
     if let Some((main, found)) = fns.read_pairs(&mains) {
         let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
         return Err(Unopened::Refused(refusal));

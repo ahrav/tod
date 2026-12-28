@@ -1,13 +1,15 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
+use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Position, Timestamp};
+use tod_core::records::{Position, SourceId, Timestamp};
+use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
     Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
@@ -15,12 +17,14 @@ use tod_kernel::{
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
+use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
-use super::layout::SPOOL;
-use super::setup::{Opened, source};
+use super::layout::{SANDBOX, SPOOL};
+use super::setup::{Opened, root_of};
 use super::stop::Stop;
 use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
+use crate::triage::route::Source;
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -56,8 +60,12 @@ pub struct Stepper {
     worker: Worker,
     reader: Kernel,
     store: Arc<dyn RecordStore>,
+    /// `worker` lists the first source, and `step` takes in each source behind it.
+    sources: Vec<Source>,
+    more: bool,
     seeking: bool,
     passes: u64,
+    pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
 impl Stepper {
@@ -67,18 +75,38 @@ impl Stepper {
     ///
     /// The error of `Worker::new`.
     pub fn new(ports: Ports, runner: Arc<dyn Runner>) -> Result<Self, KernelError> {
-        let worker = Worker::new(ports.clone(), runner, vec![source()], LIMITS)?;
+        Self::under(ports, runner, None)
+    }
+
+    pub fn under(
+        ports: Ports,
+        runner: Arc<dyn Runner>,
+        policy: Option<ProviderPolicy>,
+    ) -> Result<Self, KernelError> {
+        let triage = policy.as_ref().map(|_| Source::Triage);
+        let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
+        let mut worker = Worker::new(ports.clone(), runner, vec![sources[0].id()], LIMITS)?;
+        if let Some(policy) = policy {
+            worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
+        }
         Ok(Self {
             worker,
             reader: operator::kernel(&ports),
             store: ports.record_store,
+            sources,
+            more: false,
             seeking: true,
             passes: 0,
+            jobs: None,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
+        for held in &self.sources[1..] {
+            let took = self.reader.intake(&held.id(), PAGE.get());
+            self.more = took.is_ok_and(|took| took.stored.len() + took.duplicates == PAGE.get());
+        }
         if self.seeking {
             match self.reader.store_scope_row() {
                 Err(_) => return Stepped::Unread,
@@ -112,16 +140,25 @@ impl Stepper {
     /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
+        self.figures_of(&Source::Held.id(), spool, refused)
+    }
+
+    fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
+        let read = |source: &Source| (*source, self.figures_of(&source.id(), spool, refused));
+        self.sources.iter().map(read).collect()
+    }
+
+    fn figures_of(&self, source: &SourceId, spool: &IntakeSpool, refused: GateCounts) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let root = super::setup::intake_root(&*self.store);
+        let root = root_of(&*self.store, source);
         let pending_after_ms = root.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
         let chain = paused.zip(root);
         let chain = chain.map(|(store, (_, scope))| store || scope.paused_at.is_some());
-        let health = self.reader.intake_health(&source()).ok();
-        let (accepted, last) = accepted(spool).unzip();
-        let acked = spool.acked(&source()).ok().map(Position::get);
+        let health = self.reader.intake_health(source).ok();
+        let (accepted, last) = accepted(spool, source).unzip();
+        let acked = spool.acked(source).ok().map(Position::get);
         let position = health.as_ref().map(|health| health.position.get());
         let unread = crate::render::unread(last, acked, position);
         let state = match (&health, chain, at, accepted) {
@@ -161,16 +198,16 @@ impl Stepper {
 /// When `spool.left` returns `0`, `accepted` uses the second `spool.last` remainder, interpreting `0` as
 /// `POSITIONS`.
 /// `accepted` pairs the count with the latest `spool.last` value.
-fn accepted(spool: &IntakeSpool) -> Option<(u64, u64)> {
-    let last = spool.last(&source()).ok()?.get();
+fn accepted(spool: &IntakeSpool, source: &SourceId) -> Option<(u64, u64)> {
+    let last = spool.last(source).ok()?.get();
     let count = last % POSITIONS;
     if count != 0 {
         return Some((count, last));
     }
-    if spool.left(&source()).ok()? != 0 {
+    if spool.left(source).ok()? != 0 {
         return Some((0, last));
     }
-    let last = spool.last(&source()).ok()?.get();
+    let last = spool.last(source).ok()?.get();
     let full = last % POSITIONS;
     Some((if full == 0 { POSITIONS } else { full }, last))
 }
@@ -202,9 +239,11 @@ impl Board {
         spool: Arc<IntakeSpool>,
         refused: Refused,
     ) -> Self {
-        let figures = stepper.figures(&spool, refused());
+        let listed = stepper.listed(&spool, refused());
+        let mut shown = Shown::new(health.listing(&listed));
+        shown.routed = listed.len() > 1;
         Self {
-            shown: Shown::new(health.document(&figures)),
+            shown,
             spool,
             refused,
         }
@@ -212,15 +251,20 @@ impl Board {
 
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
-        let mut figures = stepper.figures(&self.spool, (self.refused)());
-        let (failed, since) = self.shown.sample(figures.at_ms);
+        let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
+        let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
+        self.shown.show(health.listing(&listed));
+    }
+
+    fn failing(&self, (source, mut figures): (Source, Figures)) -> (Source, Figures) {
+        let (failed, since) = self.shown.sample(source, figures.at_ms);
         if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
             figures.append_failure_kind = Some(crate::render::kind(kind));
             let age = figures.at_ms.zip(since);
             figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
-        self.shown.show(health.document(&figures));
+        (source, figures)
     }
 }
 
@@ -232,7 +276,7 @@ pub enum Woke {
 
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
-/// The intake's handler calls the host's `Wake` after each append returns.
+/// The intake and operator handlers call the host's `Wake`; the runner receives the callback through `Made::on_ready`.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Each call of the returned `Wait` answers `Woke::Again` at the first of three events: a wake that the channel holds
@@ -261,6 +305,7 @@ pub struct Faults {
     spool: Arc<IntakeSpool>,
     producer: Arc<IntakeSpool>,
     unread: AtomicUsize,
+    unsent: OnceLock<PortError>,
 }
 
 impl Faults {
@@ -272,6 +317,7 @@ impl Faults {
             spool: opened.spool.clone(),
             producer: Arc::clone(producer),
             unread: AtomicUsize::new(0),
+            unsent: OnceLock::new(),
         }
     }
 
@@ -287,6 +333,7 @@ impl Faults {
             Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
             Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
             Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+            Faulted::Unsent(error) => (SANDBOX, error.to_string()),
             Faulted::Unread => {
                 let found = format!("the store's scope did not read at {UNREAD} steps in a row");
                 (RECORDS, found)
@@ -308,6 +355,9 @@ impl Faults {
         if self.producer.is_dead() {
             return Some(Faulted::Producer);
         }
+        if let Some(error) = self.unsent.get() {
+            return Some(Faulted::Unsent(error.clone()));
+        }
         (self.unread.load(Ordering::Relaxed) >= UNREAD).then_some(Faulted::Unread)
     }
 
@@ -325,6 +375,7 @@ enum Faulted {
     Blobs(tod_blob_fs::Fault),
     Spool,
     Producer,
+    Unsent(PortError),
     Unread,
 }
 
@@ -341,13 +392,23 @@ pub fn run(
     health: &mut HealthFile,
     board: &Board,
 ) -> u8 {
-    let (source, store) = (source(), stepper.store.clone());
+    let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
+    #[cfg(feature = "agent")]
+    let streak = &mut (health.layout.data().join(SANDBOX), false);
     loop {
         if stop_asked() {
             return 0;
         }
-        let before = position(&*store);
+        #[cfg(feature = "agent")]
+        if let Some(jobs) = &stepper.jobs
+            && let Ok(now) = store.now()
+            && let Err(error) = hand_over(jobs, now, &faults.producer, &board.shown, stops, streak)
+        {
+            let _ = faults.unsent.set(error);
+            return ended(&stepper, health, board);
+        }
+        let before = position(&stepper);
         let stepped = stepper.step();
         faults.counted(&stepped);
         if let Ok(now) = store.now()
@@ -364,7 +425,7 @@ pub fn run(
         // `worker.midway()` reports the most recent pass, so only `Stepped::Passed(_)` gives a result for the current
         // step.
         let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
-        if stepped.idle() && !midway && !behind(before, &*store, &board.spool) {
+        if stepped.idle() && !midway && !stepper.more && !behind(before, &stepper, &board.spool) {
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);
@@ -376,13 +437,42 @@ pub fn run(
     }
 }
 
-fn position(store: &dyn RecordStore) -> Option<Position> {
-    super::setup::intake_root(store).map(|(cursor, _)| cursor.position)
+#[cfg(feature = "agent")]
+pub fn hand_over(
+    jobs: &UnitDirectory,
+    now: Timestamp,
+    producer: &IntakeSpool,
+    shown: &Shown,
+    stops: &Stops,
+    streak: &mut (std::path::PathBuf, bool),
+) -> Result<(), PortError> {
+    let swept = jobs.sweep(now);
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    if let (Err(error), (sandbox, false)) = (&swept, &*streak) {
+        super::said(Refusal::new(FAULTED, sandbox.display(), error));
+    }
+    streak.1 = swept.is_err();
+    for arrival in swept.unwrap_or_default() {
+        let order = shown.appending();
+        let appended = producer.append(&Source::Triage.id(), &arrival);
+        shown.fail(Source::Triage, appended.as_ref().err().map(PortError::kind));
+        drop(order);
+        if let (Ok(_), Some(job)) = (appended, arrival.correlation_id()) {
+            stops(Stop::Appended);
+            jobs.sent(job)?;
+        }
+    }
+    Ok(())
 }
 
-/// An idle step that advances the intake cursor with spool entries remaining skips the `IDLE` wait.
-fn behind(before: Option<Position>, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
-    let read = (before, position(store), spool.last(&source()).ok());
+fn position(stepper: &Stepper) -> Option<Position> {
+    root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
+}
+
+/// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
+fn behind(before: Option<Position>, stepper: &Stepper, spool: &IntakeSpool) -> bool {
+    let now = position(stepper);
+    let read = (before, now, spool.last(&stepper.sources[0].id()).ok());
     matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
 }
 

@@ -12,12 +12,15 @@ use crate::child::{self, Launch, Outcome, REAP_BOUND};
 use crate::reaper::Handed;
 use crate::wire;
 
+pub(crate) type Ready = Arc<dyn Fn() + Send + Sync>;
+
 /// The reader and the writer share one run's `State` with the port calls.
 pub(crate) struct Run {
     state: Mutex<State>,
     changed: Condvar,
     grace: Duration,
     reaper: mpsc::Sender<Handed>,
+    ready: OnceLock<Ready>,
 }
 
 #[derive(Default)]
@@ -74,6 +77,10 @@ impl State {
             self.asked
         }
     }
+
+    fn ready(&self) -> bool {
+        self.written == self.asked && self.parked.is_some()
+    }
 }
 
 fn refused(detail: &str) -> PortError {
@@ -116,6 +123,7 @@ impl Run {
             changed: Condvar::new(),
             grace: launch.grace_of(),
             reaper,
+            ready: OnceLock::new(),
         });
         let reader = Arc::clone(&run);
         let writer = Arc::clone(&run);
@@ -140,6 +148,22 @@ impl Run {
 
     pub(crate) fn grace(&self) -> Duration {
         self.grace
+    }
+
+    pub(crate) fn on_ready(&self, ready: Ready) {
+        let state = self.lock();
+        let _ = self.ready.set(ready);
+        if state.end.is_some() || state.ready() {
+            self.call_ready(state);
+        }
+    }
+
+    fn call_ready(&self, state: MutexGuard<'_, State>) {
+        let ready = self.ready.get();
+        drop(state);
+        if let Some(ready) = ready {
+            ready();
+        }
     }
 
     /// `finish` releases the state lock before `child::end`, and `write` releases it before the pipe write.
@@ -188,7 +212,7 @@ impl Run {
                 request: request.clone(),
             });
         }
-        if state.written == state.asked
+        if state.ready()
             && let Some(request) = state.parked.take()
         {
             state.asked += 1;
@@ -388,13 +412,17 @@ impl Run {
 
     /// The reaper thread collected the run's child.
     pub(crate) fn collected(&self) {
-        self.lock().reaped = true;
+        let mut state = self.lock();
+        state.reaped = true;
         self.changed.notify_all();
+        self.call_ready(state);
     }
 
     /// `status` returned `Status::Stopped` for the child.
     pub(crate) fn stuck(&self) {
-        self.lock().unended = Some(stuck());
+        let mut state = self.lock();
+        state.unended = Some(stuck());
+        self.call_ready(state);
     }
 
     fn read(&self, mut output: ChildStdout) {
@@ -407,6 +435,12 @@ impl Run {
             let cause = match read {
                 Ok(Some(request)) => {
                     state.parked = Some(request);
+                    #[cfg(test)]
+                    self.changed.notify_all();
+                    if state.ready() {
+                        self.call_ready(state);
+                        state = self.lock();
+                    }
                     while state.parked.is_some() && state.end.is_none() {
                         state = self.wait(state);
                     }
@@ -419,6 +453,7 @@ impl Run {
                 Err(_) => RunEnd::Broken,
             };
             self.record(&mut state, cause);
+            self.call_ready(state);
             return;
         }
     }
@@ -440,6 +475,7 @@ impl Run {
             let mut state = self.lock();
             if written.is_err() {
                 self.record(&mut state, RunEnd::Exited);
+                self.call_ready(state);
                 return;
             }
             state.written += 1;
@@ -447,13 +483,17 @@ impl Run {
                 return;
             }
             state.input = Some(input);
+            if state.ready() {
+                self.call_ready(state);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read, pipe};
+    use std::io::{self, Read, Write, pipe};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
@@ -526,6 +566,17 @@ mod tests {
         panic!("the child's request arrives in {BOUND} paces");
     }
 
+    #[track_caller]
+    fn observed(run: &Arc<Run>, stands: impl Fn(&super::State) -> bool + Send + 'static) {
+        let run = Arc::clone(run);
+        roles::guarded("the reader's transition", move || {
+            let mut state = run.lock();
+            while !stands(&state) {
+                state = run.wait(state);
+            }
+        });
+    }
+
     struct HeldClock(u32);
 
     impl HeldClock {
@@ -547,6 +598,56 @@ mod tests {
             witness.read_to_end(&mut seen).map(|_| seen)
         })
         .expect("the witness pipe reads to its end")
+    }
+
+    #[test]
+    fn an_act_ahead_of_the_function_gives_its_one_word_once_the_run_holds_it() {
+        let (_witness, writer) = pipe().expect("a witness pipe");
+        for launch in [roles::asking(&writer, GRACE), Launch::new("/bin/true")] {
+            let run = Run::start(&launch, reaper()).expect("the child starts");
+            observed(&run, |state| state.ready() || state.end.is_some());
+            let (ready, word) = mpsc::channel();
+            run.on_ready(Arc::new(move || {
+                let _ = ready.send(());
+            }));
+            assert_eq!(word.try_iter().count(), 1, "{launch:?}");
+            let ended = roles::guarded("the end", move || run.end(RunEnd::Stopped));
+            assert_eq!(ended, Ok(()), "{launch:?}");
+        }
+    }
+
+    #[test]
+    fn a_written_reply_gives_the_word_for_a_request_that_stands_parked_behind_it() {
+        let (output, mut requests) = pipe().expect("a pipe of requests");
+        let frame = wire::request_frame(&roles::request()).expect("the request fits one frame");
+        let sent = requests.write_all(&frame.repeat(2));
+        sent.expect("the pipe holds two requests");
+        let output = format!("/proc/{}/fd/{}", std::process::id(), output.as_raw_fd());
+        let copies = Launch::new("/bin/cat").arg(output);
+        let run = Run::start(&copies, reaper()).expect("the child starts");
+        observed(&run, super::State::ready);
+        assert_eq!(
+            run.poll(),
+            Ok(RunPoll::Asked {
+                seq: 1,
+                request: roles::request()
+            })
+        );
+        observed(&run, |state| state.parked.is_some());
+        let (ready, word) = mpsc::channel();
+        run.on_ready(Arc::new(move || {
+            let _ = ready.send(());
+        }));
+        assert_eq!(word.try_iter().count(), 0, "the first reply is unwritten");
+        assert_eq!(run.answer(1, &RunReply::Stepped), Ok(()));
+        let written = word.recv_timeout(roles::HANG_GUARD);
+        written.expect("the writer's word");
+        let request = roles::request();
+        assert_eq!(run.poll(), Ok(RunPoll::Asked { seq: 2, request }));
+        assert_eq!(word.try_iter().count(), 0, "one word");
+        drop(requests);
+        let ended = roles::guarded("the end", move || run.end(RunEnd::Stopped));
+        assert_eq!(ended, Ok(()));
     }
 
     #[test]

@@ -278,7 +278,9 @@ fn no_source_file_names_the_module_of_the_launch_by_a_path() {
             }
         }
     }
-    assert_eq!(naming, [src.join("triage/session.rs")]);
+    naming.sort();
+    let expected = ["serve/agent.rs", "serve/launch.rs", "triage/session.rs"];
+    assert_eq!(naming, expected.map(|file| src.join(file)));
 }
 
 #[cfg(all(

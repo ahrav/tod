@@ -3,6 +3,8 @@
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
 //! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
 //! On Unix, [`nowait::wait_writable`] waits indefinitely for write readiness or a terminal event.
+//!
+//! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.
 
 #![deny(unsafe_code)]
 

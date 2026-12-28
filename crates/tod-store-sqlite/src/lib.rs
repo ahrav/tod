@@ -35,6 +35,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -113,7 +114,8 @@ const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const PAIR_FRAMES: u64 = 1 << 20;
-const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+/// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
+pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
     0
 } else if cfg!(any(
     target_arch = "arm",
@@ -186,7 +188,7 @@ struct Inner {
     /// `create` and `open` set `wait` to `BUSY_TIMEOUT`, matching the handler timeout `open_file` configures via
     /// `store::poll`; `from_connection` leaves `wait` at `None`.
     wait: Option<Duration>,
-    main: Option<PathBuf>,
+    log: Option<File>,
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
     stamp: Option<i64>,
@@ -433,12 +435,13 @@ impl SqliteStore {
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
-    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `locked` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
-    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes.
+    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes, or if `numbered` returns `Ok(true)` and either their first word is neither `0x377f_0682` nor `0x377f_0683` or `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
+    /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `open` returns `OpenError::CommitsBehindFailingFrame` before rewriting the log prefix.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
@@ -608,8 +611,7 @@ impl SqliteStore {
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
-    /// A WAL comparison or sync failure leaves the sidecars in place. Other refusals use the same empty-log
-    /// cleanup as `open` after `synchronous=FULL` reads back and the caller's settings permit cleanup.
+    /// A WAL comparison failure, a `SYNC_LOG` failure, or `OpenError::CommitsBehindFailingFrame` skips explicit sidecar cleanup. For other refusals, empty-log cleanup requires `synchronous=FULL` readback, `keep == false`, a successful `PersistWal` query returning `0`, a nonempty main database path, and a successful connection close.
     ///
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
@@ -627,6 +629,7 @@ impl SqliteStore {
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
+    /// With `psow=0`, SQLite can repeat a synced commit's final frame to pad the log to a sector boundary. Several commit marks can therefore belong to one transaction. Where such marks follow a failing frame, `from_connection` and `open` can return `OpenError::CommitsBehindFailingFrame`. `open_as_found` can return it too when no layout step is pending.
     /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
     /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
@@ -672,8 +675,9 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `frames == 0` and `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
-    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error. For `frames == 0`, `numbered` returning `Ok(true)` yields the same error where the header's first word is neither `0x377f_0682` nor `0x377f_0683`, or where `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
+    /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `compare` returns `OpenError::CommitsBehindFailingFrame` before `rewrite_prefix` rewrites the log prefix.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, or `first_byte` or a read of the log by `inspect` fails before `migrate`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
@@ -739,13 +743,17 @@ impl SqliteStore {
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
-        let (meta, schema) = match checked {
+        let named = main.or_else(|| connection.path().map(Path::new));
+        let named = named.filter(|main| !main.as_os_str().is_empty());
+        let checked = checked.and_then(|read| Ok((read, named.map_or(Ok(None), held_log)?)));
+        let ((meta, schema), log) = match checked {
             Ok(value) => value,
             Err(error) => {
                 let mut persist = -1;
                 if full
                     && !keep
                     && error != OpenError::setting(COMPARE)
+                    && error != OpenError::CommitsBehindFailingFrame
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -755,10 +763,7 @@ impl SqliteStore {
                         .is_ok()
                     && persist == 0
                 {
-                    let main = main
-                        .or_else(|| connection.path().map(Path::new))
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(Path::to_owned);
+                    let main = named.map(Path::to_owned);
                     if let Some(main) = main
                         && connection.close().is_ok()
                     {
@@ -768,12 +773,10 @@ impl SqliteStore {
                 return Err(error);
             }
         };
-        let named = connection.path().map(PathBuf::from);
-        let main = main.map(Path::to_owned).or(named);
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema, main))
+        Ok(Self::new(connection, clock, meta, schema, log))
     }
 
     fn owning(self, share: Option<Share>) -> Self {
@@ -802,7 +805,7 @@ impl SqliteStore {
         clock: HostClock,
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
-        main: Option<PathBuf>,
+        log: Option<File>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -815,7 +818,7 @@ impl SqliteStore {
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 wait: None,
-                main,
+                log,
                 counted: BTreeMap::new(),
                 stamp: None,
                 _share: None,
@@ -907,11 +910,16 @@ fn validate(
             if let Some(budget) = early {
                 budget?;
                 empty_log(connection, main, sync, wait)?;
-            } else if filled && meta.level < layout::FORM_LEVEL {
+            } else if filled {
                 // `migrate` refuses a layout 1 store that contains a record.
                 let wal = sidecar(main, "-wal");
-                let (log, _) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
-                rewrite(connection, main, &log, sync)?;
+                let raises = meta.level < layout::FORM_LEVEL;
+                let (log, _) = first_byte(&wal, raises).map_err(OpenError::io(SYNC_LOG))?;
+                if raises {
+                    rewrite(connection, main, &log, sync)?;
+                } else {
+                    locked(connection, |frame| inspect(main, &log, frame).map(drop))?;
+                }
             }
             (meta, schema) = migrate(connection, steps, main)?;
         }
@@ -1205,6 +1213,20 @@ fn log_len(main: &Path) -> std::io::Result<u64> {
     }
 }
 
+/// `held_log` returns a read-only handle to the `-wal` sidecar when the opened file is regular, and `None` when
+/// `regular` finds no entry at its name. An entry of another kind yields `NotRegularFile`, and a regular file
+/// whose open fails yields `Failed` at `LOG_LENGTH` with the system's code.
+fn held_log(main: &Path) -> Result<Option<File>, OpenError> {
+    let name = sidecar(main, "-wal");
+    let mut options = OpenOptions::new();
+    let opened = options.read(true).custom_flags(READ_FLAGS).open(&name);
+    match opened.and_then(|log| Ok((log.metadata()?.is_file(), log))) {
+        Ok((true, log)) => Ok(Some(log)),
+        Ok(_) => Err(OpenError::NotRegularFile),
+        Err(error) => regular(&name)?.map_or(Ok(None), |_| Err(OpenError::io(LOG_LENGTH)(error))),
+    }
+}
+
 fn sidecar(main: &Path, suffix: &str) -> PathBuf {
     let mut name = main.as_os_str().to_owned();
     name.push(suffix);
@@ -1276,6 +1298,13 @@ fn rewrite(
     log: &File,
     sync: SyncDir<'_>,
 ) -> Result<(), OpenError> {
+    locked(connection, |frame| compare(main, log, frame, sync))
+}
+
+fn locked(
+    connection: &Connection,
+    step: impl FnOnce(u64) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
     const HELD: OpenError = OpenError::Failed {
         step: EMPTY_LOG,
         class: ErrorClass::Busy,
@@ -1291,7 +1320,7 @@ fn rewrite(
     };
     let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
     let locked = begun.and(require(state == Ok(TransactionState::Write)));
-    let written = locked.and_then(|()| compare(main, log, frame, sync));
+    let written = locked.and_then(|()| step(frame));
     let roll = || match connection.is_autocommit() {
         true => Ok(()),
         false => connection.execute_batch("ROLLBACK"),
@@ -1306,6 +1335,19 @@ fn rewrite(
 /// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
 /// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    let Some((end, salts, sum)) = inspect(main, log, frame)? else {
+        return Ok(());
+    };
+    let written = rewrite_prefix(log, end, frame, &salts).map_err(OpenError::io(SYNC_LOG))?;
+    if written != Some(sum) {
+        return Err(OpenError::setting(COMPARE));
+    }
+    sync(log).map_err(OpenError::io(SYNC_LOG))
+}
+
+type Prefix = (u64, [u8; 8], [u32; 2]);
+
+fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
     let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
@@ -1316,28 +1358,109 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
         return Err(REFUSED);
     }
     let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
-    if frames == 0 {
-        if length < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0)
-            .map_err(OpenError::io(SYNC_LOG))?;
-        return whole_header(&head).then_some(()).ok_or(REFUSED);
-    }
     let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
-    if copied > frames || length < end {
+    if frames > 0 && (copied > frames || length < end) {
         return Err(REFUSED);
     }
-    let salts = &header[32..40];
-    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
-    let Some(sum) = written else {
+    if frames == 0 && length < 32 {
+        return Ok(None);
+    }
+    let mut head = [0; 32];
+    log.read_exact_at(&mut head, 0)
+        .map_err(OpenError::io(SYNC_LOG))?;
+    if !whole_header(&head) {
         return Err(REFUSED);
+    }
+    let [magic, page] = [0, 2].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at]));
+    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
+    if frames == 0 && (magic & !1 != 0x377f_0682 || !sized) && numbered(log, length, frame)? {
+        return Err(REFUSED);
+    }
+    let salts = header.as_chunks::<8>().0[4];
+    if head[16..24] != salts {
+        return if frames == 0 { Ok(None) } else { Err(REFUSED) };
+    }
+    let sum = match frames {
+        0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
+        _ => [word(24), word(28)],
     };
-    if sum != [word(24), word(28)] {
-        return Err(REFUSED);
+    if later_commit(log, end..length, frame, &head, sum)? {
+        return Err(OpenError::CommitsBehindFailingFrame);
     }
-    sync(log).map_err(OpenError::io(SYNC_LOG))
+    Ok((frames > 0).then_some((end, salts, sum)))
+}
+
+/// `numbered` returns `Ok(true)` where bytes 0 to 3 of a whole frame, its page number, hold a value above 0.
+fn numbered(log: &File, length: u64, frame: u64) -> Result<bool, OpenError> {
+    let step = usize::try_from(frame).unwrap_or(PIECE);
+    let mut page = [0; 4];
+    for at in (32..=length.saturating_sub(frame)).step_by(step) {
+        log.read_exact_at(&mut page, at)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        if page != [0; 4] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+enum OnMark {
+    Ignore,
+    OwnCommit,
+    LaterCommit,
+}
+
+/// `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md` defines a failing frame and specifies which subsequent chained marks cause the store to refuse the open.
+/// A failing frame leaves three candidate starting checksums for the next frame: `stored_sum` holds the frame's stored checksum; `computed_sum` and `carried_sum` extend the previous `stored_sum` and `computed_sum`, respectively, through the frame. A passing frame sets all three candidates to its stored checksum.
+/// The most recent failing frame determines how many subsequent passing frames with `mark` set trigger `Ok(true)`: one
+/// if the failing frame has `mark` set, two otherwise.
+/// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
+fn later_commit(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+    sum: [u32; 2],
+) -> Result<bool, OpenError> {
+    let big = header[3] & 1 == 1;
+    let end = behind.end - (behind.end - behind.start) % frame;
+    let frame = usize::try_from(frame).unwrap_or(PIECE);
+    let span = (PIECE / frame).max(1) * frame;
+    let mut piece = vec![0; span];
+    let (mut stored_sum, mut computed_sum, mut carried_sum) = (sum, sum, sum);
+    let mut on_mark = OnMark::Ignore;
+    for at in (behind.start..end).step_by(span) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(span));
+        log.read_exact_at(&mut piece, at)
+            .map_err(OpenError::io(SYNC_LOG))?;
+        for each in piece.chunks_exact(frame) {
+            let chain = |sum| frame_sum(sum, each, big);
+            let words = each.as_chunks::<4>().0;
+            let (numbered, mark) = (words[0] != [0; 4], words[1] != [0; 4]);
+            let stored = [words[4], words[5]].map(u32::from_be_bytes);
+            let own = numbered && each[8..16] == header[16..24];
+            let next = chain(stored_sum);
+            if !(own && next == stored) {
+                let other = |sum| if sum == stored_sum { next } else { chain(sum) };
+                let second = other(computed_sum);
+                if !(own && (second == stored || other(carried_sum) == stored)) {
+                    (stored_sum, computed_sum, carried_sum) = (stored, next, second);
+                    on_mark = match mark {
+                        true => OnMark::LaterCommit,
+                        false => OnMark::OwnCommit,
+                    };
+                    continue;
+                }
+            }
+            (stored_sum, computed_sum, carried_sum) = (stored, stored, stored);
+            match on_mark {
+                OnMark::OwnCommit if mark => on_mark = OnMark::LaterCommit,
+                OnMark::LaterCommit if mark => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `index_header` reads the header through the index descriptor held by the store file's `SHARES` entry.
@@ -1386,11 +1509,15 @@ fn rewrite_prefix(
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)?;
         for each in piece.chunks_exact(frame) {
-            sum = checksum(checksum(sum, &each[..8], big), &each[24..], big);
+            sum = frame_sum(sum, each, big);
         }
         log.write_all_at(&piece, at)?;
     }
     Ok(Some(sum))
+}
+
+fn frame_sum(sum: [u32; 2], each: &[u8], big: bool) -> [u32; 2] {
+    checksum(checksum(sum, &each[..8], big), &each[24..], big)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
@@ -1419,8 +1546,42 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if logged.len() <= LOG_HEADER {
         return None;
     }
-    let indexed = regular(&index).ok()?;
-    let (main, log) = (same_file(main, &named)?, same_file(&log, &logged)?);
+    read_files(same_file(main, &named)?, same_file(&log, &logged)?, &index)?.word()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldRead {
+    Silent,
+    Mismatch(&'static str),
+    ShortIndex,
+}
+
+impl HeldRead {
+    #[must_use]
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Silent => None,
+            Self::Mismatch(word) => Some(word),
+            Self::ShortIndex => Some("index"),
+        }
+    }
+}
+
+/// `main` and `log` identify open files. `path` is the main file's path; `read_held` finds the index at that path with
+/// `-shm` appended.
+///
+/// `read_held` returns `None` if a clone, open, or read fails.
+///
+/// The caller must close all connections to the store across all threads in its process before calling `read_held`:
+/// closing a descriptor drops the process's record locks on that file.
+#[must_use]
+pub fn read_held(main: &File, log: &File, path: &Path) -> Option<HeldRead> {
+    let index = sidecar(path, "-shm");
+    read_files(main.try_clone().ok()?, log.try_clone().ok()?, &index)
+}
+
+fn read_files(main: File, log: File, index: &Path) -> Option<HeldRead> {
+    let indexed = regular(index).ok()?;
     let held = main.metadata().ok()?.len();
     let mut header = [0; 100];
     main.read_exact_at(&mut header, 0).ok()?;
@@ -1439,10 +1600,11 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     let pages = held / size;
     let named = valid.frames.iter().map(|one| u64::from(one.0)).collect();
     if uncovered(size, pages, valid.last, &named) {
-        return Some("cover");
+        return Some(HeldRead::Mismatch("cover"));
     }
-    let count = copied(&index, indexed.as_ref(), salts)?;
-    let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
+    let (copied, admitted) = index_counts(index, indexed.as_ref(), salts)?;
+    let complete = copied == 0 || (copied <= admitted && admitted <= valid.frames.len());
+    let (first, later) = valid.frames.split_at(copied.min(valid.frames.len()));
     let pair = Pair {
         main,
         log,
@@ -1451,17 +1613,25 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     };
     let past = |one: &(u32, u64)| u64::from(one.0) > pages;
     if pair.strays(first, later).ok()? || first.iter().any(past) {
-        return Some("index");
+        return Some(if complete {
+            HeldRead::Mismatch("index")
+        } else {
+            HeldRead::ShortIndex
+        });
     }
     // `strays` takes the page images of the last transaction in `older` as later images. Only pages named before that
     // transaction can trigger `"tail"`.
     let (left, last) = older.frames.split_at(older.before);
     if pair.strays(left, &[last, &valid.frames].concat()).ok()? {
-        return Some("tail");
+        return Some(HeldRead::Mismatch("tail"));
     }
-    rows::read(&header, &pair, &valid, rows::BUDGET)?
-        .tell()
-        .then_some("rows")
+    let counts = rows::read(&header, &pair, &valid, rows::BUDGET).ok()?;
+    let told = counts.is_some_and(|counts| counts.tell());
+    if told {
+        Some(HeldRead::Mismatch("rows"))
+    } else {
+        complete.then_some(HeldRead::Silent)
+    }
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
@@ -1483,22 +1653,27 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
     (pages + 1..=u64::from(last)).any(|page| page != lock && !named.contains(&page))
 }
 
-/// `copied` returns the word at byte 96 of the index, the count of frames that a checkpoint copied. It returns 0
-/// where `named` is `None` or its length is below 136, where the header's two copies differ, or where bytes 32 to 39
-/// differ from `salts`. It returns `None` where the open or the read fails.
-fn copied(index: &Path, named: Option<&fs::Metadata>, salts: [u8; 8]) -> Option<usize> {
+/// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
+/// index, differing header copies, or salts from another log.
+fn index_counts(
+    index: &Path,
+    named: Option<&fs::Metadata>,
+    salts: [u8; 8],
+) -> Option<(usize, usize)> {
     let mut header = [0; 136];
     let Some(named) = named.filter(|named| named.len() >= 136) else {
-        return Some(0);
+        return Some((0, 0));
     };
     same_file(index, named)?
         .read_exact_at(&mut header, 0)
         .ok()?;
     if header[..48] != header[48..96] || header[32..40] != salts {
-        return Some(0);
+        return Some((0, 0));
     }
-    let count = u32::from_ne_bytes(header.as_chunks::<4>().0[24]);
-    Some(usize::try_from(count).unwrap_or(usize::MAX))
+    let words = header.as_chunks::<4>().0;
+    let count =
+        |at: usize| usize::try_from(u32::from_ne_bytes(words[at / 4])).unwrap_or(usize::MAX);
+    Some((count(96), count(16)))
 }
 
 struct Pair {

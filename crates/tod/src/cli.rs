@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
@@ -17,6 +17,8 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
+    PeerWithUnit(Vec<OsString>, UnitSettings),
+    PeerForTriage(Vec<OsString>, UnitSettings, Inputs),
     /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
 }
@@ -32,10 +34,25 @@ pub struct Hold {
 pub struct Link {
     pub session: PathBuf,
     pub place: PathBuf,
+    pub port: Option<NonZeroU16>,
     pub limit: Option<NonZeroU32>,
     pub pairs: Vec<(String, String)>,
     pub program: String,
     pub words: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitSettings {
+    pub wrap: Vec<OsString>,
+    pub hide: PathBuf,
+    pub cover: PathBuf,
+    pub show: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    pub file: PathBuf,
+    pub task: TaskId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +104,9 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
-pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]...";
+pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]... [--inputs <file named by a task id>]] [<name>=<value>]... -- <program> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -125,6 +142,10 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     let [session, place, rest @ ..] = args else {
         return None;
     };
+    let (port, rest) = match rest {
+        [name, port, rest @ ..] if name == "--port" => (Some(port.to_str()?.parse().ok()?), rest),
+        _ => (None, rest),
+    };
     let rest: Vec<String> = rest
         .iter()
         .map(|word| word.to_str().map(str::to_owned))
@@ -143,10 +164,57 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
     Path::new(program).is_absolute().then(|| Link {
         session: session.into(),
         place: place.into(),
+        port,
         limit,
         pairs,
         program: program.clone(),
         words: words.to_vec(),
+    })
+}
+
+fn inputs_of(file: &OsString) -> Option<Inputs> {
+    let task = Path::new(file).file_name()?.to_str()?.parse().ok()?;
+    let file = file.into();
+    Some(Inputs { file, task })
+}
+
+fn peer(args: &[OsString]) -> Option<Line> {
+    let (places, mut rest) = args.split_at_checked(2)?;
+    let (mut wrap, mut show) = (Vec::new(), Vec::new());
+    let (mut hide, mut cover, mut inputs) = (None, None, None);
+    while let [name, value, behind @ ..] = rest {
+        match name.to_str() {
+            Some("--wrap") => wrap.push(value.clone()),
+            Some("--hide") if hide.is_none() => hide = Some(value.into()),
+            Some("--cover") if cover.is_none() => cover = Some(value.into()),
+            Some("--show") => show.push(value.into()),
+            Some("--inputs") if inputs.is_none() => inputs = Some(inputs_of(value)?),
+            _ => break,
+        }
+        rest = behind;
+    }
+    let words = [places, rest].concat();
+    link(&words).filter(|link| link.port.is_none())?;
+    if words.len() == args.len() {
+        return Some(Line::Peer(words));
+    }
+    let (hide, cover) = (hide?, cover?);
+    let switched = |word: &OsString| {
+        let word = word.to_string_lossy();
+        word.contains("TOD_SESSION_TEST_NO_UNIT")
+    };
+    if wrap.is_empty() || wrap.iter().any(switched) {
+        return None;
+    }
+    let unit = UnitSettings {
+        wrap,
+        hide,
+        cover,
+        show,
+    };
+    Some(match inputs {
+        None => Line::PeerWithUnit(words, unit),
+        Some(inputs) => Line::PeerForTriage(words, unit, inputs),
     })
 }
 
@@ -182,9 +250,7 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
     }
     if args.first().is_some_and(|word| word == "peer") {
-        return link(&args[1..])
-            .map(|_| Line::Peer(args[1..].to_vec()))
-            .ok_or(PEER_USAGE);
+        return peer(&args[1..]).ok_or(PEER_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -238,6 +304,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Usage>
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::num::NonZeroU16;
     use std::path::PathBuf;
 
     use tod_core::records::{TaskId, Timestamp};
@@ -335,6 +402,8 @@ mod tests {
             "link",
             "s",
             "w",
+            "--port",
+            "8470",
             "A=1",
             "B=x={port}",
             "--",
@@ -347,6 +416,7 @@ mod tests {
         let link = Link {
             session: PathBuf::from("s"),
             place: PathBuf::from("w"),
+            port: NonZeroU16::new(8470),
             limit: None,
             pairs: pairs
                 .map(|(name, value)| (name.into(), value.into()))
@@ -363,6 +433,10 @@ mod tests {
             args(&["link", "s", "w", "=1", "--", "/bin/p"]),
             args(&["link", "s", "w", "--", "bin/p"]),
             args(&["link", "s", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "0", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "65536", "--", "/bin/p"]),
+            args(&["link", "s", "w", "--port", "--", "/bin/p"]),
+            args(&["link", "s", "w", "A=1", "--port", "1", "--", "/bin/p"]),
             args(&["link", "s"]),
             args(&["link"]),
         ] {
@@ -370,8 +444,26 @@ mod tests {
         }
         assert_eq!(
             LINK_USAGE,
-            "usage: tod link <session directory> <working place> [<name>=<value>]... -- <absolute program path> [<word>]..."
+            "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
+    }
+
+    #[test]
+    fn the_word_link_takes_the_limit_word_behind_the_port_word_and_keeps_both_values() {
+        use super::{LINK_USAGE, Line, line};
+
+        let both = ["--port", "8470", "--output-limit", "2000"];
+        let rest = ["A=1", "--", "/bin/p"];
+        let Ok(Line::Link(link)) = line(args(&[&["link", "s", "w"], &both[..], &rest].concat()))
+        else {
+            panic!("the two words in their order are refused");
+        };
+        assert_eq!(link.port, NonZeroU16::new(8470));
+        assert_eq!(link.limit.map(u32::from), Some(2000));
+        assert_eq!(link.pairs, [("A".to_owned(), "1".to_owned())]);
+        let swapped = [&both[2..], &both[..2]].concat();
+        let swapped = args(&[&["link", "s", "w"], &swapped[..], &rest].concat());
+        assert_eq!(line(swapped), Err(LINK_USAGE));
     }
 
     #[test]
@@ -396,6 +488,97 @@ mod tests {
             assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
         }
         assert!(PEER_USAGE.starts_with("usage: tod peer <session directory> "));
+    }
+
+    #[test]
+    fn the_word_peer_takes_a_units_settings_whole_and_hands_the_link_none_of_them() {
+        use super::{Line, PEER_USAGE, UnitSettings, line};
+
+        let behind = ["A=1", "--", "/bin/p", "--wrap", "x"];
+        let words = |settings: &[&str]| args(&[&["peer", "s", "w"], settings, &behind].concat());
+        let whole = [
+            "--cover", "c", "--wrap", "/w", "--show", "p", "--wrap", "--", "--hide", "h", "--show",
+            "q",
+        ];
+        let unit = UnitSettings {
+            wrap: args(&["/w", "--"]),
+            hide: PathBuf::from("h"),
+            cover: PathBuf::from("c"),
+            show: ["p", "q"].map(PathBuf::from).into(),
+        };
+        let link = args(&[&["s", "w"], &behind[..]].concat());
+        assert_eq!(line(words(&whole)), Ok(Line::PeerWithUnit(link, unit)));
+        for refused in [
+            &["--hide", "h", "--cover", "c"][..],
+            &["--wrap", "/w", "--cover", "c"],
+            &["--wrap", "/w", "--hide", "h"],
+            &["--show", "p"],
+            &["--wrap", "/w"],
+            &[
+                "--wrap",
+                "/w",
+                "--wrap",
+                "TOD_SESSION_TEST_NO_UNIT=1",
+                "--hide",
+                "h",
+                "--cover",
+                "c",
+            ],
+            &["--wrap", "/w", "--hide", "h", "--cover", "c", "--hide", "x"],
+            &[
+                "--wrap", "/w", "--hide", "h", "--cover", "c", "--cover", "x",
+            ],
+            &["--port", "7"],
+        ] {
+            assert_eq!(line(words(refused)), Err(PEER_USAGE), "{refused:?}");
+        }
+        assert_eq!(line(args(&["peer", "s"])), Err(PEER_USAGE));
+    }
+
+    #[test]
+    fn the_word_peer_takes_one_inputs_file_that_a_task_id_names_beside_a_units_settings_alone() {
+        use super::{Inputs, Line, PEER_USAGE, line};
+
+        let task = TaskId::mint(Timestamp::from_millis(1), 0xabc).unwrap();
+        let file = format!("/i/{task}");
+        let unit = ["--wrap", "/w", "--hide", "h", "--cover", "c"];
+        let words = |own: &[&str]| args(&[&["peer", "s", "w"], own, &["--", "/bin/p"]].concat());
+        let good = [&["--inputs", &*file], &unit[..]].concat();
+        let Ok(Line::PeerForTriage(link, _, inputs)) = line(words(&good)) else {
+            panic!("the triage arm is refused");
+        };
+        assert_eq!(link, args(&["s", "w", "--", "/bin/p"]));
+        let read = PathBuf::from(&file);
+        assert_eq!(inputs, Inputs { file: read, task });
+        for own in [
+            [&unit[..], &["--inputs", "/i/none"]].concat(),
+            [&good[..], &good[..2]].concat(),
+            good[..2].to_vec(),
+        ] {
+            assert_eq!(line(words(&own)), Err(PEER_USAGE), "{own:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_word_outside_utf_8_is_refused_where_it_holds_the_variables_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        use super::{Line, PEER_USAGE, line};
+
+        let words = |word: &[u8]| {
+            let mut words = args(&[
+                "peer", "s", "w", "--wrap", "/w", "--wrap", "", "--hide", "h", "--cover", "c",
+                "--", "/bin/p",
+            ]);
+            words[6] = OsString::from_vec(word.to_vec());
+            words
+        };
+        let named = words(b"\xffTOD_SESSION_TEST_NO_UNIT=1");
+        assert_eq!(line(named), Err(PEER_USAGE));
+        let Ok(Line::PeerWithUnit(_, unit)) = line(words(b"\xffA=1")) else {
+            panic!("a raw word with no such name is kept");
+        };
+        assert_eq!(unit.wrap[1].as_encoded_bytes(), b"\xffA=1");
     }
 
     #[test]

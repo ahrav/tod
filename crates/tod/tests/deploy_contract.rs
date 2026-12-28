@@ -35,7 +35,7 @@ fn child() {
         let woke = (host.wait)(Duration::ZERO);
         assert_eq!(woke, Woke::Again, "a period with no wake ends the wait");
         let before = core();
-        let status = tod::serve::start(words, &dir, [None, None, None]);
+        let status = tod::serve::start(words, &dir, [None, None, None], Default::default());
         println!("@core {before} then {}", core());
         std::process::exit(i32::from(status));
     }
@@ -53,7 +53,7 @@ fn child() {
         other => panic!("an unknown role {other}"),
     };
     let (references, client) = support::given();
-    let status = tod::serve::entry(words, &dir, host, references, &client);
+    let status = tod::serve::entry(words, &dir, host, references, &client, Default::default());
     std::process::exit(i32::from(status));
 }
 

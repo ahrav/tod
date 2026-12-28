@@ -45,6 +45,7 @@ use tod_core::run::RunReply;
 
 pub use child::Launch;
 use child::REAP_BOUND;
+use pump::Ready;
 #[cfg(not(test))]
 use pump::Run;
 use reaper::Handed;
@@ -77,9 +78,12 @@ pub struct ChildRunner {
     runs: Mutex<BTreeMap<CorrelationId, (TaskId, Arc<Run>)>>,
 }
 
-/// Each start reads the launch and the sender stored when the reaper thread first starts.
+type Launches = Box<dyn Fn(TaskId) -> Result<Launch, PortError> + Send>;
+
+/// Each start calls `launch` for its task and reads the sender stored when the reaper thread first starts.
 struct Starts {
-    launch: Launch,
+    launch: Launches,
+    ready: Ready,
     reaper: Option<mpsc::Sender<Handed>>,
     /// `ChildRunner` records correlation ids in the order it observes runs as reaped, oldest first.
     ended: VecDeque<CorrelationId>,
@@ -94,7 +98,8 @@ impl ChildRunner {
     pub fn new(launch: Launch) -> Self {
         Self {
             starts: Mutex::new(Starts {
-                launch,
+                launch: Box::new(move |_| Ok(launch.clone())),
+                ready: Arc::new(|| {}),
                 reaper: None,
                 ended: VecDeque::new(),
             }),
@@ -104,7 +109,21 @@ impl ChildRunner {
 
     /// Later starts use `launch`; a live run keeps its child.
     pub fn set_launch(&self, launch: Launch) {
-        lock(&self.starts).launch = launch;
+        self.on_submit(move |_| Ok(launch.clone()));
+    }
+
+    /// For each free correlation id, `submit` calls `launch(task)` once and uses the returned `Launch` to start the run.
+    pub fn on_submit(&self, launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static) {
+        let replaced = std::mem::replace(&mut lock(&self.starts).launch, Box::new(launch));
+        drop(replaced);
+    }
+
+    /// Subsequent `submit` calls register `ready` with each run they start. During registration, `submit` calls `ready` on
+    /// its own thread if a request is ready or the run has ended. `call_ready` drops the run's lock before it calls
+    /// `ready`. Blocking in `ready` stalls the caller; a panic propagates to the caller.
+    pub fn on_ready(&self, ready: impl Fn() + Send + Sync + 'static) {
+        let replaced = std::mem::replace(&mut lock(&self.starts).ready, Arc::new(ready));
+        drop(replaced);
     }
 
     fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
@@ -154,8 +173,12 @@ impl Runner for ChildRunner {
             Some(reaper) => reaper.clone(),
             None => starts.reaper.insert(reaper::start()?).clone(),
         };
-        let run = Run::start(&starts.launch, reaper)?;
-        lock(&self.runs).insert(correlation, (task, run));
+        let launch = (starts.launch)(task)?;
+        let run = Run::start(&launch, reaper)?;
+        let ready = Arc::clone(&starts.ready);
+        lock(&self.runs).insert(correlation, (task, Arc::clone(&run)));
+        drop(starts);
+        run.on_ready(ready);
         Ok(Submitted::New)
     }
 
@@ -216,7 +239,7 @@ mod tests {
     use std::ops::Range;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Weak, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -443,6 +466,37 @@ mod tests {
             end,
             RunPoll::Ended(RunEnd::Stopped),
             "a poll behind the reap reads the run's end"
+        );
+    }
+
+    #[test]
+    fn each_act_of_the_reaper_calls_the_function_of_on_ready() {
+        let runner = Arc::new(ChildRunner::new(roles::lingering(Duration::ZERO)));
+        let (ready, word) = mpsc::channel();
+        runner.on_ready(move || {
+            let _ = ready.send(());
+        });
+        let id = run_id(1);
+        let submitted = call(&runner, "the submit", move |runner| {
+            runner.submit(id, task())
+        });
+        assert_eq!(submitted, Ok(Submitted::New));
+        let run = runner.run(id, task()).expect("the accepted run");
+        let ending = Arc::clone(&run);
+        let ended = roles::guarded("the attempt", move || {
+            ending.close(RunEnd::Stopped);
+            ending.finish(Duration::ZERO, Duration::ZERO)
+        });
+        ended.expect_err("the attempt hands the killed child over");
+        let collected = word.recv_timeout(roles::HANG_GUARD);
+        collected.expect("the reaper's word at the collection");
+        let polled = call(&runner, "the poll", move |runner| runner.poll(id, task()));
+        assert_eq!(polled, Ok(RunPoll::Ended(RunEnd::Stopped)));
+        run.stuck();
+        assert_eq!(
+            word.try_recv(),
+            Ok(()),
+            "the word of a child that reads stopped"
         );
     }
 
@@ -1524,5 +1578,61 @@ mod tests {
         drop(held);
         let submitted = submitting.join().expect("the submit returns");
         assert_eq!(submitted, Ok(Submitted::New));
+    }
+
+    fn starts_are_free(runner: &Weak<ChildRunner>) -> bool {
+        let runner = runner.upgrade().expect("the case holds the runner");
+        runner.starts.try_lock().is_ok()
+    }
+
+    #[test]
+    fn a_submit_calls_the_function_with_the_lock_of_the_starts_held() {
+        let runner = Arc::new(ChildRunner::new(Launch::new("/nonexistent/program")));
+        let (own, (called, calls)) = (Arc::downgrade(&runner), mpsc::channel());
+        let refusal = || PortError::new(PortErrorKind::Unavailable, "the case gives no launch");
+        runner.on_submit(move |_| {
+            called.send(starts_are_free(&own)).expect("the case reads");
+            Err(refusal())
+        });
+        assert_eq!(runner.submit(run_id(0), task()), Err(refusal()));
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [false]);
+    }
+
+    struct AtDrop(Weak<ChildRunner>, mpsc::Sender<bool>);
+
+    impl Drop for AtDrop {
+        fn drop(&mut self) {
+            let _ = self.1.send(starts_are_free(&self.0));
+        }
+    }
+
+    #[test]
+    fn a_replaced_ready_function_is_dropped_with_the_lock_of_the_starts_free() {
+        let runner = Arc::new(ChildRunner::new(Launch::new("/nonexistent/program")));
+        let (dropped, drops) = mpsc::channel();
+        let held = AtDrop(Arc::downgrade(&runner), dropped);
+        runner.on_ready(move || {
+            let _ = &held;
+        });
+        runner.on_ready(|| {});
+        assert_eq!(drops.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn a_replaced_function_is_dropped_with_the_lock_of_the_starts_free() {
+        let runner = Arc::new(ChildRunner::new(Launch::new("/nonexistent/program")));
+        let (dropped, drops) = mpsc::channel();
+        let hook = || {
+            let held = AtDrop(Arc::downgrade(&runner), dropped.clone());
+            move |_| {
+                let _ = &held;
+                Ok(Launch::new("/nonexistent/program"))
+            }
+        };
+        runner.on_submit(hook());
+        runner.on_submit(hook());
+        assert_eq!(drops.try_iter().collect::<Vec<_>>(), [true]);
+        runner.set_launch(Launch::new("/nonexistent/program"));
+        assert_eq!(drops.try_iter().collect::<Vec<_>>(), [true]);
     }
 }

@@ -55,6 +55,7 @@ pub enum OpenError {
     /// file path. `gate` or `empty_log` found a `-wal` entry that `regular`
     /// refuses, or one that `shared` reports as having a second link or the device and inode of the store file or
     /// the index.
+    /// `held_log` requires the opened `-wal` file to be a regular file.
     NotRegularFile,
     /// The directory, the store file or an engine file has a group or other mode bit.
     ModeBits,
@@ -109,6 +110,7 @@ pub enum OpenError {
         /// The bytes of log the frame guard admits.
         admitted: u64,
     },
+    CommitsBehindFailingFrame,
     /// Any other engine or filesystem error, at a named step.
     Failed {
         /// The name of the step that failed.
@@ -190,6 +192,9 @@ impl fmt::Display for OpenError {
             Self::LogBudget { step, budget, admitted } => write!(
                 f,
                 "{step}: the step's log could reach {budget} bytes, above the {admitted} bytes the frame guard admits"
+            ),
+            Self::CommitsBehindFailingFrame => f.write_str(
+                "whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root",
             ),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }

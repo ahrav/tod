@@ -7,8 +7,8 @@ use tod_core::records::{DeliveryKey, EventKind, Position};
 use tod_listener_https::{Admission, Answer, Code};
 
 use super::{Endpoints, read, refused, unavailable};
-use crate::serve::setup::source;
 use crate::serve::stop::Stop;
+use crate::triage::route::{Routed, Source, route};
 
 const KIND_PREFIX: &str = "feed.";
 
@@ -24,12 +24,16 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         Ok(bytes) => bytes,
         Err(answer) => return answer,
     };
-    let Some(arrival) = arrival(bytes) else {
+    let routed = match endpoints.shown.routed {
+        true => route(&bytes).map(|Routed { source, arrival }| (source, arrival)),
+        false => arrival(bytes).map(|arrival| (Source::Held, arrival)),
+    };
+    let Some((source, arrival)) = routed else {
         return refused();
     };
     let order = endpoints.shown.appending();
-    let appended = endpoints.producer.append(&source(), &arrival);
-    endpoints.shown.fail(failed(&appended));
+    let appended = endpoints.producer.append(&source.id(), &arrival);
+    endpoints.shown.fail(source, failed(&appended));
     drop(order);
     (endpoints.wake)();
     if let Err(error) = appended {
