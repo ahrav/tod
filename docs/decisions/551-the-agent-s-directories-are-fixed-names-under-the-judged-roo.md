@@ -79,7 +79,11 @@ one more seam of the entry.
   names the file itself. The same holds for a link below one of the fixed covers.
 - The start does not judge the path of the service's own image, nor whether a program or a wrapper stands below the
   root's own `data` or `agent`. Where the unit refuses one of those paths, each session leaves the line with the word
-  `unit`.
+  `unit`. The start could judge both without judging the root's place: a test root below a home is the reason for the
+  limit on the root alone. A later ticket builds these two refusals.
+- The start judges the program's resolved path alone. A link in the middle of the configured name is not judged: where it
+  stands below a home or a fixed cover, the unit does not show it, and each session leaves the line with the word
+  `link`.
 - Where the path does not stand at the start, the start hands on its configured text, and each session leaves the line
   with the word `unit`. A file that later stands at that exact path ends this with no restart. A link that later stands
   in the path does not: the peer refuses the path, which differs from the one it resolves to, until the service starts

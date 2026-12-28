@@ -11,8 +11,9 @@ task's facts (OQ-B3 of issue 517) returns here.
 a service's session is handed the prompt and, for a bundle's task, three typed values of its own failure in `bundle.json` with the one path line;
 the goal file's sentences stand as this file quotes them; the removal by name and the start's own sessions root meet the panel's two rows of 26
 December 2026. As the first review round changed it at `67bf7880`: the seed of `bundle.json` is a text of its decimal digits, and a configured start
-refuses a wrapper and a program that no session's unit takes; the publish set's check as its own function, the replaced launch function dropped with
-the lock free and the assertion over the inputs file's bound keep the form's conduct. A later commit returns to the panel where it changes what a
+refuses a wrapper and a program that no session's unit takes, but for the limits that the file on the agent's directories states; the publish set's
+check as its own function, the replaced launch function dropped with the lock free and the assertion over the inputs file's bound keep the form's
+conduct. A later commit returns to the panel where it changes what a
 session is handed, the seed's text form included, the publish set's check, the hook's place in `submit`, the inputs file's form or bound, or a byte
 of the goal file; a review round's fix under the form, with its case, does not. Neither reading started a unit, a placed program or a provider's
 call, so the bounds that name a unit stay a host's readings (the lines DH-2 to DH-6 of issue 533), and no session of a real program starts on a
