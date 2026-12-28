@@ -28,8 +28,11 @@ a second, where it finishes 95 with no post. Every post was answered 202 and not
    places: in `lock`, where a call's entry finds the handle lowered or the file marked, and at the end of `run`, where
    the call closed the connection. A call closes it by a fault, by a failed copy behind a commit, or because its
    rollback left the transaction open. Nothing clears the flag.
-2. **The file's flag, `fault_flag`.** `Indexed::meets` sets it where it sets the mark. Every handle of the file holds a
-   clone of it.
+2. **The file's flag, `fault_flag`.** `Indexed::mark` sets the mark and this flag under one hold of the lock of
+   `INDEXES`. It has two callers. `Indexed::meets` calls it where the engine answers an I/O error on a file that holds a
+   lowered commit. The last close, in `IntakeSpool::drop`, calls it where its open or its sync of the emptied log fails
+   on such a file. Nothing clears the flag. Every handle of the file holds a clone of it. A question asked behind the
+   mark reads `true`. A question that races the mark may read either answer.
 3. **`is_dead`** answers `true` where either flag stands. It takes no lock and closes no connection.
 
 What a caller reads:
@@ -45,7 +48,8 @@ What a caller reads:
   lowered. The loop's next call on its handle is its next read of the spool.
 
 The file needs a flag of its own: without it, a handle whose file a peer marked would read `false` until its next
-call.
+call. The ticket gave the last close's mark no flag, since no question follows it. A handle that joined inside that
+close can still ask, so the lead's ruling of 28 December 2026 has that mark set the flag too.
 
 ## The gate's two orders
 
@@ -148,7 +152,10 @@ a scratch copy.
 
 A flag stored at a call's end alone is red in the two landed cases of a lowered handle and in the row `poll-first`
 below. A file's flag that is never set is red in the landed case
-`handles_that_joined_ahead_of_the_mark_close_at_their_next_call`. A question that closes a lowered handle is red in the
+`handles_that_joined_ahead_of_the_mark_close_at_their_next_call`. A last close that sets the mark and no flag is red in
+the row `lowered-failing` of
+`a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file`, where the joined handle
+is asked ahead of any call on it. A question that closes a lowered handle is red in the
 row `poll-first`. B1 has one append that asks ahead of the acknowledgement and three behind it. With no append ahead of
 it, an acknowledgement in the order of asking takes the first release too, and a wake that reaches one waiter reaches
 it first.
@@ -169,6 +176,10 @@ Two landed cases change:
   The row sets the handle's lowered mark by hand and asks with no call. It read `true`. Now it reads `false` with the
   connection kept, and
   `true` behind the handle's next call, which answers the closed handle's text.
+
+A third landed case, `a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file`,
+gains one reading and keeps the others. A handle that joined inside the close answers `is_dead` with no call before
+it: `true` in the row `lowered-failing`, `false` in the rows `lowered-passing` and `unlowered-failing`.
 
 ## The sentences of landed files
 
@@ -338,8 +349,6 @@ wake. The other counts stand.
   posts' wait are unread on this build. In the outside search, whose form also held an acknowledgement at a free gate,
   one hold over 156,400 posts reached 50 ms. In its slow seconds the loop's syncs of the blob compartment's main file
   shared the volume with the appends' syncs of the spool's log, and the posts waited at `appending`.
-- The last close can mark the file where its open or its sync of the emptied log fails. That mark sets no flag. A
-  handle that joined inside that close reads `false` until its next call, which answers the closed handle's text.
 - No case plants a holder that ends without a return or an unwind. Such a gate answers each asker busy at its timeout.
 - B4 samples. Its second thread reads the entry again and again beside twenty acknowledgements. A build that waits a
   moment at a free gate and counts itself turns the case red only where a read falls inside a wait. A build that counts

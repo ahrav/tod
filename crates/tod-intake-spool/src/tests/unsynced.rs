@@ -2628,10 +2628,11 @@ fn a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_
         let joined = found.expect("the last close ran its checkpoint");
         let joined = joined.expect("a plain open joins inside the close");
         assert_eq!(
-            (stood, SYNCED.take(), file_faulted(&dir)),
-            (true, vec![0], marked),
+            (stood, SYNCED.take(), file_faulted(&dir), joined.is_dead()),
+            (true, vec![0], marked, marked),
             "{row}: the log held frames ahead of the drop, the close called the handle's sync one time, on the log \
-             at 0 bytes, and the file is marked where that sync fails beside a lowered commit"
+             at 0 bytes, and the file is marked where that sync fails beside a lowered commit, which the joined \
+             handle's fault question answers ahead of any call on it"
         );
         drop(joined);
         case.remove();

@@ -200,8 +200,6 @@ struct Indexed {
     index: Option<File>,
     lowered: bool,
     faulted: bool,
-    /// `meets` sets the shared `fault_flag` when `faulted` is true. After `Checkpoint::Complete` on last close, a
-    /// failed log open or `log_sync` sets only `faulted` when `lowered` is true.
     fault_flag: Arc<AtomicBool>,
     gate: Option<std::thread::ThreadId>,
     /// `queue` stores each waiting append's thread ID in `gate` request order.
@@ -215,10 +213,14 @@ struct Indexed {
 }
 
 impl Indexed {
-    fn meets(&mut self, error: &rusqlite::Error) -> bool {
-        self.faulted |= self.lowered && code(error) & 0xff == rusqlite::ffi::SQLITE_IOERR;
+    fn mark(&mut self, fault: bool) -> bool {
+        self.faulted |= fault;
         self.fault_flag.fetch_or(self.faulted, Ordering::Relaxed);
         self.faulted
+    }
+
+    fn meets(&mut self, error: &rusqlite::Error) -> bool {
+        self.mark(self.lowered && code(error) & 0xff == rusqlite::ffi::SQLITE_IOERR)
     }
 
     fn owned(&mut self) -> bool {
@@ -409,7 +411,7 @@ impl Drop for IntakeSpool {
             && let Err(_) =
                 File::open(sidecar(&self.path, "-wal")).and_then(|log| (self.log_sync)(&log))
         {
-            connection.file(|entry| entry.faulted = entry.faulted || entry.lowered);
+            connection.file(|entry| entry.mark(entry.lowered));
         }
         let answer =
             ran.and_then(|(statement, restored)| checkpoint_answer(statement, restored, false));
@@ -1168,9 +1170,9 @@ impl IntakeSpool {
         })
     }
 
-    /// `is_dead` returns `true` after a call returns with the handle's connection closed, or after `Indexed::meets`
-    /// marks the handle's file. Later calls that use the connection return `Unavailable`; [`IntakeSpool`] lists the
-    /// causes.
+    /// `is_dead` returns `true` after a call returns with the handle's connection closed, or after `Indexed::mark`
+    /// marks the handle's file. A call that races `Indexed::mark` may return either answer. Later calls that use the
+    /// connection return `Unavailable`; [`IntakeSpool`] lists the causes.
     #[must_use]
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed) || self.fault_flag.load(Ordering::Relaxed)
