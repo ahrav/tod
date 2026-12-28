@@ -4403,6 +4403,18 @@ mod the_host_reads {
         case.finish(&[path], &[]);
     }
 
+    #[test]
+    fn the_hosts_own_range_read_ends_at_a_ranges_end_inside_the_files_second_piece() {
+        let case = Case::new("host-range-second-piece");
+        let path = case.dir().join("range");
+        fs::write(&path, vec![7; (1 << 20) + 5_000]).expect("a file of the case");
+        let file = fs::File::open(&path).expect("the file opens");
+        let length = (1 << 20) + 100;
+        let read = (HostFns::system().read_range)(&file, 0, length);
+        assert_eq!(read.ok(), Some(length), "100 bytes of the second piece");
+        case.finish(&[path], &[]);
+    }
+
     #[cfg(target_os = "linux")]
     const MASKED: &str = "serve-parts-host-mask-child";
 

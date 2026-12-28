@@ -2320,6 +2320,42 @@ mod tests {
     }
 
     #[test]
+    fn the_read_back_goes_on_behind_a_store_whose_log_is_shorter_than_its_header() {
+        let case = scratch("named-blocks-short-log");
+        let [short, main] = ["a.db", "b.db"].map(|name| case.path().join(name));
+        let [short_log, log] = [&short, &main].map(|main| super::beside(main, "-wal"));
+        for file in [&short, &main] {
+            let file = File::create(file).expect("a main file");
+            file.set_len(8 * 4_096).expect("8 blocks");
+        }
+        fs::write(&short_log, &header(512)[..31]).expect("a log of 31 bytes");
+        let bytes = [header(512), frame(1, [7; 8])].concat();
+        fs::write(&log, bytes).expect("a log of one frame");
+        super::read_named_blocks(&[short.clone(), main.clone()], ranged);
+        assert_eq!(RANGES.take(), [(0, 0)], "the store behind the short log");
+        let files = [short_log, log, short, main];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_lays_a_page_whose_first_byte_stands_at_four_gibibytes_to_its_own_block() {
+        let case = scratch("named-blocks-far-page");
+        let main = case.path().join("a.db");
+        let log = super::beside(&main, "-wal");
+        let file = File::create(&main).expect("a main file");
+        let far = 1 << 20;
+        let sparse = file.set_len((far + 1) * 4_096);
+        sparse.expect("a sparse file of 4 GiB and one block");
+        let bytes = [header(512), frame((1 << 23) + 1, [7; 8])].concat();
+        fs::write(&log, bytes).expect("a log of one frame");
+        super::read_named_blocks(std::slice::from_ref(&main), ranged);
+        assert_eq!(RANGES.take(), [(far, far)], "the block at 4 GiB");
+        case.remove(&[log, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
     fn the_step_lists_each_advised_store_and_none_where_one_file_proves_nothing() {
         let case = scratch("advised-list");
         let mains = ["a.db", "b.db"].map(|name| case.path().join(name));
