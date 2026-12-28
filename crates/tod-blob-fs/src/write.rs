@@ -296,15 +296,15 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
     )
 }
 
-/// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
+/// `pass_at` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
 fn copy(
     connection: &mut Connection,
-    threshold: u64,
+    pass_at: u64,
     own: Option<Duration>,
     put_off: bool,
 ) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark)) if due(frames, mark, threshold) && !put_off => {
+        Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off => {
             pass(connection, FULL, false, own).map(drop)
         }
         reading => reading.map(drop),

@@ -5,7 +5,8 @@ A put or a batch that finds its compartment's log at the handle's count runs a f
 `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md` and
 `227-a-new-compartment-s-file-takes-512-byte-pages.md`. In the service that put stands on the thread of the loop, and
 the writes and the sync of the compartment's file share the volume with the syncs that the spool's appends wait for.
-This entry puts the pass off while the service takes arrivals and runs it where the arrivals pause.
+This entry puts the pass off while the service takes arrivals. The first write into the compartment that finds the last
+note 250 ms old or older runs it.
 
 Below, a *due reading* is the landed reading behind a commit, in `copy`, whose row shows first column 0, at least the
 compartment's `pass_at` frames and more frames than the mark. The *note* is the instant of the last call of `arrivals`
@@ -13,19 +14,22 @@ on a handle. The *window* is the 250 ms behind the note. The figures of this ent
 repository, which drove the adapter alone at the durability that the service's stores admit. Each figure of the
 candidates below is one run.
 
-**The price.** While arrivals are taken, a compartment's log is not copied into its main file. It grows by about 2.3 KB
-for an event of 512 bytes, up to the landed bound of 256 MiB: 205.5 MB for 90,000 rows on the rig. One long pass copies
-it behind the burst (97.7 to 2,385.2 ms over 123 to 206 MB in 7 readings) or at the bound (235.2 to 2,642.9 ms in 5
-readings). A write into a growing log took 2.1 to 2.6 ms at the median, where a write into a log of settled length took
+**The price.** While the note is under 250 ms old, a compartment's log is not copied into its main file. It grows by
+about 2.3 KB for an event of 512 bytes, up to the landed bound of 256 MiB and the one transaction that crosses it: 205.5
+MB for 90,000 rows on the rig. One long pass copies it behind the first write outside the window (97.7 to 2,385.2 ms
+over 123 to 206 MB in 7 readings) or ahead of a write at the bound (235.2 to 2,642.9 ms in 5 readings). That first write
+can be the first chunk of the next arrivals. During a run a note can be older than 250 ms at a take-in. The limits below
+state both. A write into a growing log took 2.1 to 2.6 ms at the median, where a write into a log of settled length took
 1.0 to 1.1. A kill inside a burst leaves the whole log to the next first use: 0.5 to 2.5 s at 150 to 250 MB, against 20
 to 30 ms at 1 MB.
 
 ## The rule
 
 1. **The note.** `FsBlobStore::arrivals` reads the handle's clock under the handle's lock and keeps that instant in the
-   handle's state. It counts its calls in an atomic beside `puts`, which the public method `notes` reads. It returns
-   nothing, makes no engine call and no file call, and does the same on a quarantined handle. No port gains an item, and
-   no line of the kernel or of the core changes.
+   handle's state. The lock comes first, so a wait for another thread's pass does not age the note. It counts its calls
+   in an atomic beside `puts`, which the public method `notes` reads. It returns nothing, makes no engine call and no
+   file call, and does the same on a quarantined handle. No port gains an item, and no line of the kernel or of the core
+   changes.
 2. **The clock.** The handle holds `clock: fn() -> Instant`, `Instant::now` from every constructor, as it holds `sync`.
    The crate's unit tests plant it. The age of the note is taken saturating, so a note ahead of the clock reads as inside
    the window.
@@ -38,12 +42,15 @@ to 30 ms at 1 MB.
    count of passes put off ends it sooner.
 5. **What stays.** The truncating pass ahead of a write at `bound`, patient, whatever the note says. The step of a first
    use. The last close, which copies the log and removes it. Each answer, class and quarantine of an error of the reading
-   and of the pass. A store of `Durability::NoSync` takes the hold as one of `Full` does.
+   and of the pass. A store of `Durability::NoSync` takes the hold as one of `Full` does; the limits below state
+   what that puts off there.
 6. **The caller.** `run` of `crates/tod/src/serve/run.rs` reads the cursor's position ahead of each step, as it did. It
    keeps the last reading that answered a position. Where the reading ahead of a step is another position, a step since
    that reading took arrivals in, and `run` calls `arrivals` on the handle that the kernel's port writes through, ahead of
    the step. The first pass and a failed reading call nothing. No store is read more often than before. The call is one
-   pass late, so a burst's first chunk stands outside the window.
+   pass late. So the puts of the step that first moves the cursor stand outside this burst's window: one chunk where a
+   seeking pass claims a task behind it, and otherwise up to a page of 64 arrivals, which a full backlog takes as chunks
+   of 30, 30 and 4. A note of earlier arrivals can still hold them.
 
 The cursor that `run` reads is that of the worker's first source: `intake` on an unconfigured service and `triage` on a
 configured one, as `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md` has it for the idle wait: "A
@@ -57,17 +64,21 @@ The landed entries keep their bytes. Each sentence is quoted whole.
 | Landed sentence | What holds now |
 |---|---|
 | `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`: "Where that reading is one row with first column 0, at least `threshold` frames and more frames than the mark, the handle runs the function with the full statement, not patient." | It does so where the handle holds no note or the note is 250 ms old or older. Inside the window it runs no pass, and the put answers `Ok`. |
-| The same entry, under "What changes for a caller": "Behind a commit whose byte gate opens and whose reading shows at least 1,000 frames in total and at least one frame above the mark, which can be one put that writes after the commit that reaches 1,000 frames, the handle's own pass holds the checkpoint lock and the write lock while it copies, and where a peer reads behind the log's end or writes, its lock stops that pass before its first page write." | Inside the window such a commit is followed by the reading alone, and the handle takes neither lock. The first due reading behind the window runs the pass, over every frame that the window left. |
+| The same entry, under "What changes for a caller": "Behind a commit whose byte gate opens and whose reading shows at least 1,000 frames in total and at least one frame above the mark, which can be one put that writes after the commit that reaches 1,000 frames, the handle's own pass holds the checkpoint lock and the write lock while it copies, and where a peer reads behind the log's end or writes, its lock stops that pass before its first page write." | Inside the window such a commit is followed by the reading alone, which takes neither lock where the index's header reads consistent; where it does not, the reading takes the write lock. The first due reading behind the window runs the pass, over every frame that the window left. |
 | The same entry, its row for `38-a-handle-s-lock-and-its-open-compartments.md`: "The threshold is the handle's own, 1,000 frames, and the handle's pass runs where the engine's did, behind the put's commit, or one put that writes later, a put that samples the length after the crossing." | Inside the window the pass waits for the first due reading behind it. |
+| The next sentence of that row: "A reader behind the log's end holds the whole pass back, where it made the engine's stop short; the log's file then grows to the bound and one transaction's frames for each handle that writes, and at the bound a whole truncating pass empties it, while a held-back one refuses the put." | It stands. Inside the window the log's file grows so with no reader too. |
 | The same entry, under "The costs": "Behind its commit, below the bound and with the set-up and the restore passing, it runs one statement more past the gate, the reading, and four where the reading calls for a pass: the reading, two reads of `PRAGMA busy_timeout` and the checkpoint statement; the restore of the timeout is a call of the binding." | Where the reading calls for a pass inside the window, the put runs the one statement, the reading. |
-| The same entry, under "The costs": "Beside a reader whose snapshot ends above the mark, each such put past the threshold runs a pass that builds its page index over the uncopied log and syncs the log before the interrupt is seen, and copies nothing; that work grows with the uncopied log up to the bound, and a peer inside a write transaction holds such a pass back in the same way." and "Beside a reader above the mark this holds on each such put, since the held-back pass runs again." | Inside the window such a put runs the reading alone. Behind it both sentences stand. |
+| The same entry, under "The costs": "Beside a reader whose snapshot ends above the mark, each such put past the threshold runs a pass that builds its page index over the uncopied log and syncs the log before the interrupt is seen, and copies nothing; that work grows with the uncopied log up to the bound, and a peer inside a write transaction holds such a pass back in the same way." and "Beside a reader above the mark this holds on each such put, since the held-back pass runs again." | Inside the window such a put below the bound runs the reading alone, and one at the bound runs the truncating pass ahead of its write as well. Outside the window both sentences stand. |
 | The same entry, "Behind a put's commit": "Whole or held back, the put answers `Ok`; a held-back pass runs again behind the next commit whose reading shows the same." | A held-back pass runs again behind the next such commit outside the window. |
 | `227-a-new-compartment-s-file-takes-512-byte-pages.md`: "Behind a commit the handle's reading runs a full pass where the log holds at least the handle's `threshold` frames of 1,024-byte pages counted in the file's own pages, rounded down, and more frames than the mark." | It does so where the handle holds no note or the note is 250 ms old or older. The count stands. |
 | The same entry: "It is no cap. A transaction larger than the threshold writes all its frames into the log before the pass, and a reader's snapshot holds a pass back as that entry states, so the log can grow past the count." | The log grows past the count inside the window too, up to the bound of 256 MiB and one transaction. |
-| The same entry, its row for `38-a-handle-s-lock-and-its-open-compartments.md`: "A commit that leaves the log at the handle's count for the file's page size or more, 2,000 frames at 512 bytes; with steady small puts a pass runs about once for each MiB of pages written, at 512-byte pages as at 1,024." | With steady small puts and no note a pass runs about once for each MiB of pages written. Under notes that never leave 250 ms between two of them, a pass runs at the bound alone. |
+| The same entry, its row for `38-a-handle-s-lock-and-its-open-compartments.md`: "A commit that leaves the log at the handle's count for the file's page size or more, 2,000 frames at 512 bytes; with steady small puts a pass runs about once for each MiB of pages written, at 512-byte pages as at 1,024." | With steady small puts and no note inside the last 250 ms a pass runs about once for each MiB of pages written. Under notes that never leave 250 ms between two of them, a pass runs at the bound alone. |
 | The same entry, its row for `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`: "Behind the store's own handles, whose pass is due at 1,024,000 bytes of pages, a log the step finds holds about 1 MiB of page images at every page size: 2,000 frames at 512 bytes, 1,000 at 1,024 and 250 at 4,096." | Behind a kill inside a burst, or behind one with no write into the compartment since, a log the step finds holds every frame since the last whole pass, up to 256 MiB and one transaction. |
-| The same entry, its two rows for `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`: "Join those that wait in the log under the handle's count for the file's page size, 2,000 frames at 512 bytes and 1,000 at 1,024." and "Where that reading shows at least the handle's count for the file's page size, 2,000 frames at 512 bytes, and more frames than the mark, it runs one full pass." | They hold outside the window. Inside it a batch's frames join every frame since the last whole pass, and the batch runs no pass. |
+| The same entry, its two rows for `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`: "Join those that wait in the log under the handle's count for the file's page size, 2,000 frames at 512 bytes and 1,000 at 1,024." and "Where that reading shows at least the handle's count for the file's page size, 2,000 frames at 512 bytes, and more frames than the mark, it runs one full pass." | They hold outside the window. Inside it a batch's frames join every frame since the last whole pass, and no full pass runs behind the batch's commit. The truncating pass ahead of a write at the bound stands. |
 | The same entry: "On a file of pages larger than 1,024 bytes, the held-back pass of that entry's costs, with its build of the index and, where the reader leaves frames above the mark, its sync of the log, runs behind each writing put whose gate opens below the bound from the smaller count on, 250 frames at 4,096 bytes, where it ran from 1,000." | It runs so outside the window. |
+| The same entry: "On a file of pages larger than 1,024 bytes, with steady small puts and passes that no reader holds back, a pass with its sync of the log and of the file is now due about once for each 1 MiB of pages written where it was due at 1,000 frames: about four times as often at 4,096 bytes." | A pass is due as often. Inside the window a due pass does not run. |
+| The same entry: "A transaction that already crosses 1,000 frames runs one pass at either count." | It does so where the handle holds no note or the note is 250 ms old or older. Inside the window the reading alone follows its commit. |
+| The same entry: "The handle's pass runs on an adopted connection at the size rule of that file's page size, as it ran at 1,000 frames before." | It runs so where the handle holds no note or the note is 250 ms old or older. The note is the handle's, so inside the window the handle's own pass is put off on an adopted connection too. The automatic checkpoint of such a connection, or a peer's, can still copy the log there. |
 | `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`: "Read with these: the open log grows to the frames of its largest batch and can pass them, since a batch's frames join those that wait in the log under the handle's threshold of 1,000 frames and a peer's read or write can hold back the handle's pass and the log's restart; the store leaves `journal_size_limit` at the engine's default and runs a truncating checkpoint at two points alone, a first use under `Full` that finds bytes in the log and a put or a batch that writes beside a log of 256 MiB or more, so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start after a restart, until one of those passes is whole or the compartment's last connection closes, and a truncating checkpoint that any connection completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner." | What the log grows to widens: inside the window a batch's frames join every frame since the last whole pass, up to the bound of 256 MiB, and one transaction can pass the bound. The two points of a truncating checkpoint stay the only two. The log keeps its greatest length as that sentence has it, and that length can now be the bound's. |
 | The same entry: "Behind a batch's commit the handle runs its own pass by the rule of "A handle runs every checkpoint itself, and each copies every frame or none", once for the batch and through `copy`, the function that a put's commit calls: where the log's length read ahead of the write and the summed length of the payloads that the first probes found unstored reach 536,000 bytes, the handle reads the log's frame count and the mark, and where that reading shows at least 1,000 frames and more frames than the mark it runs one full pass." | It runs that pass where the handle holds no note or the note is 250 ms old or older. The gate and the reading stand. |
 
@@ -80,7 +91,8 @@ the same rate with no note, and then one note a second.
 
 - **A rule inside the adapter, with no caller:** no pass while the last write is under 250 ms old. It holds the burst
   alike. It turned 12 landed cases of the crate red. It copied nothing through 15,000 writes with no arrival, while the log
-  grew from 205.5 to 251.4 MB, and ran the whole copy, 1,729.3 ms, behind the next arrival's write.
+  grew from 205.5 to 251.4 MB, and ran the whole copy, 1,729.3 ms, behind the next arrival's write. The built
+  form's copy can stand behind such a write too, as the limits state.
 - **An item of the port:** about 12 production lines in three crates. At `d77b4455597a` 43 places
   implement the trait, and each wrapper must pass the item on. Not built.
 - **Another window.** At 100 ms a stalled writer let 1 pass through in a burst and 3 in a steady feed, up to 5,107.9 ms.
@@ -95,49 +107,66 @@ the same rate with no note, and then one note a second.
 
 ## The cases
 
-The adapter's four stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window, the
-window's end and a later note, the pass at the bound, and a failed reading inside the window. Each plants the clock. The
-loop's case stands in `crates/tod/tests/serve.rs` and reads `notes()` behind one delivery, and the unit case of `moved`
-stands in `run.rs`. No case sleeps or bounds a time.
+The adapter's seven stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window,
+the window's end and a later note, the pass at the bound with the reading behind its put, two compartments under one
+note, a failed reading inside the window, the note's reading under the handle's lock, and the clock that the constructor
+sets. The first five and the case of the lock plant the clock. The loop's two cases stand in `crates/tod/tests/serve.rs`:
+one reads `notes()` behind one delivery, and one reads it at each put and finds the note ahead of the next step's put.
+The unit case of `moved` stands in `run.rs`. No case sleeps or bounds a time.
 
 No case lays a kill's image. The landed cases of the first use hold a log of uncopied frames, and the first use does not
 change.
 
 ## The limits
 
-- Up to 256 MiB of answered puts stand in the log alone where about 1 MB stood, and a first use behind a kill writes them
-  again.
-- A compartment that gets no write behind the window keeps its log uncopied until its next write, the bound, the last
-  close or a first use.
+- Up to 256 MiB of log and one transaction hold answered puts that no main file holds, where steady small puts with no
+  reader left about 1 MiB. The figure is that of one writing handle that can read the log's length. A first use behind a
+  kill writes again the frames that the recovery admits.
+- Under `Durability::NoSync` the engine syncs at a checkpoint and where the log starts or restarts, and the hold puts off
+  the handle's own checkpoint. So a crash of the operating system or a power cut can drop answered puts of that same
+  span. The pass at the bound, another connection's checkpoint or the last close can end it sooner. A kill of the process
+  drops none of them, and under `Durability::Full` each commit syncs the log. The service opens `Full` stores alone.
+- A compartment that gets no write behind the window keeps its log uncopied until its next write outside a window, the
+  bound, the last close or a first use. A pause alone starts no copy. Where the worker is level with the feed and nothing
+  else writes into the compartment, that next write can be the first chunk of the next arrivals. The whole copy then runs
+  behind that chunk, on the thread of the loop and beside the posts of that feed. No row of this entry reads a post there.
 - Each compartment that the handle writes inside a window can hold a log up to the bound and one transaction. The service
   writes the compartment of `intake`, on a configured service that of `triage` too, and a pause puts one text into the
   store's own.
 - A stall of 250 ms between a note and the write behind it lets a pass through.
-- While a run is on, the worker takes arrivals once a second at most, and passes run between the notes as landed where
-  something writes more than 250 ms behind a note. A step of a run that only took arrivals in reads idle, so the loop
-  waits behind it, up to 5 s or until the next append wakes it, and makes the note at that wake. The put of the next
-  arrival then stands inside the window. So arrivals up to 5 s apart in a run that writes nothing else put each pass off,
-  up to the bound.
+- While a run is on, the worker takes arrivals once in 1,000 ms of the store's clock at most. A step of a run that only
+  took arrivals in reads idle, so the loop waits behind it, up to 5 s or until the next append wakes it, and makes the
+  note at that wake. Whether a pass is put off hangs on the note's age at the reading behind the commit, and not on the
+  arrivals' spacing alone. Steady arrivals about 1 to 5 s apart in a run that writes nothing else can put each pass off,
+  up to the bound, since the wake that makes the note also takes the next arrival in. With steady arrivals 500 ms apart
+  the first wake makes the note and takes nothing in, and the take-in at the second puts 500 ms behind it, so a due pass
+  runs as landed. Uneven arrivals can fall on either side.
 - On a configured service an arrival under `intake` makes no note. A burst under `intake` alone runs its passes as landed.
 - The log's file keeps its greatest length until the pass at the bound, a first use or the last close. A start behind a
   kill reads it whole from the volume, as the set-up reads each log it finds; the rig did not read that. The adapter's
   first use over a kept file of 150 and 250 MB took 24 and 26 ms from the cache and 238 and 135 ms from the volume,
-  against 15 and 42 ms at 1 MB. The read of every frame behind the admitted count that issues #588 and #598 add took 46
-  to 127 ms and 451 to 1,033 ms more, one reading each.
+  against 15 and 42 ms at 1 MB. This build holds neither of the reads that issues #588 and #598 ask for. On the rig a
+  read of every frame behind the admitted count took 46 to 127 ms and 451 to 1,033 ms more, one reading each.
 - The set-up drops the cached pages of a compartment's file and of its log ahead of the open. So the first use behind a
   kill copies into a cold file, where a write of one 512-byte page first reads its block of 4,096 bytes. The hash index
   scatters its pages over the whole file, so the blocks that one copy touches grow in number with the main file. This
   entry holds no time of a first use over a long-served root.
-- A recovery ends at the first frame that fails its checks and drops the frames behind it, as before. The log that it can
-  cut now holds up to 256 MiB of answered puts. Issues #588 and #598 add the read that refuses such a log.
+- A recovery ends at the first frame that fails its checks and drops the frames behind it, as before. The first use then
+  empties the log and serves the root with no line. This build holds no read that refuses such a log, and what it can cut
+  now holds up to 256 MiB of log and one transaction of answered puts. Issue #588 asks for a refusal where a later
+  commit's mark stands behind the failing frame, and issue #598 for one where the log's first block does not stand as
+  written, both at the first use of a `Full` store. Neither repairs a log: with them the same fault leaves that span
+  behind a refused start, and a damaged frame of the last put still reads as a torn end. This entry does not settle
+  whether it lands ahead of those two.
 - A copy needs room in the main file for the pages that the log adds, up to the log's own length. On a volume with no such
   room the pass behind a commit quarantines the handle, and a first use refuses the start. The log keeps the rows.
 - Read on the rig: a `get` through a log of 190 MB took 9 to 10 microseconds at the median against 3 at 1 MB, and the
   engine's index held 2.9 MB. A clean last close took 153.4 ms at 150 MB and 229.4 ms at 250 MB against 21.8 ms, and left
   no log. Behind a kill at 150 and 250 MB every answered put read back in 24 of 24 opens.
 - The pass runs on the thread of the loop and under the handle's lock, as landed. So the one long pass holds the loop and
-  every other call of the handle for its whole length.
-- Untested: a post's time on the built form; a power cut; a second volume; a row of another size.
+  every other call of the handle for its whole length, also where new posts arrive beside it.
+- Untested: a post's time on the built form, beside the long pass above all; the loop's note on a configured service; a
+  power cut; a second volume; a row of another size.
 
 No part of this entry: a bound on the loop's turn at the spool's gate, the passes of the spool and of the record store, a
 setting for the window, and a pass with no write behind it.

@@ -312,7 +312,7 @@ struct State {
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
-    /// `noted` anchors the `PUT_OFF` window.
+    /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
 }
 
@@ -398,6 +398,7 @@ impl FsBlobStore {
     pub fn arrivals(&self) {
         self.notes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.lock();
+        // Reading `clock` after `lock` returns excludes the wait for the lock from the note's age.
         state.noted = Some((self.clock)());
     }
 

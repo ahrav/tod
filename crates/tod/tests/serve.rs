@@ -12191,6 +12191,10 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
     use super::*;
     use tod::serve::run::{Faults, Stepper};
     use tod::serve::wire::{self, Wired};
+    use tod_blob_fs::FsBlobStore;
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash};
 
     #[test]
     fn one_delivery_is_one_note_in_a_run_of_three_steps_or_more() {
@@ -12221,6 +12225,65 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
         assert!(steps.len() >= 3, "{steps:?}");
         drop((health, faults, stops, opened));
         support::delivered(&case.layout(), &clock, &["a"]);
+        case.finish();
+    }
+
+    struct Noting(Arc<FsBlobStore>, Arc<Mutex<Vec<u64>>>);
+
+    impl BlobStore for Noting {
+        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            let mut read = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            read.push(self.0.notes());
+            drop(read);
+            self.0.put(compartment, bytes)
+        }
+
+        fn get(
+            &self,
+            compartment: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.0.get(compartment, hash)
+        }
+    }
+
+    #[test]
+    fn the_note_of_a_moved_cursor_stands_ahead_of_the_next_step_s_put() {
+        let case = Case::new("serve-arrivals-order");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        support::pause(&layout, &clock);
+        support::append(&layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        ports.blob_store = Arc::new(Noting(Arc::clone(&opened.blobs), Arc::clone(&read)));
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let second = Mutex::new(Some("b"));
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop
+                && let Some(id) = second.lock().unwrap_or_else(PoisonError::into_inner).take()
+            {
+                support::append(&layout, &[id]);
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!((status, read), (0, vec![0, 1]), "the notes at each put");
+        drop((health, faults, stops, opened));
         case.finish();
     }
 }

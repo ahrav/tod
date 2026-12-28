@@ -15244,7 +15244,11 @@ mod put_off {
         }
 
         fn log(&self) -> (i64, i64) {
-            open_file(&self.store.path(at()))
+            self.log_of(at())
+        }
+
+        fn log_of(&self, compartment: CompartmentId) -> (i64, i64) {
+            open_file(&self.store.path(compartment))
                 .expect("open a third connection")
                 .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
                     assert_eq!(row.get(0), Ok(0), "the reading is not busy");
@@ -15350,12 +15354,18 @@ mod put_off {
         let mut burst = Burst::noted("put_off_bound", Durability::Full, 0, 1);
         let (ahead, _) = burst.log();
         let length = burst.length().expect("the log stands");
-        burst.store.lock().bound = 1;
+        let mut state = burst.store.lock();
+        (state.bound, state.threshold) = (1, 1);
+        drop(state);
         burst.put();
-        let (behind, _) = burst.log();
+        let (behind, mark) = burst.log();
         assert!(
             behind < ahead,
             "the pass at the bound empties the log: {ahead}, {behind}"
+        );
+        assert!(
+            behind >= FRAMES / 2 && mark == 0,
+            "the window holds the reading behind that put: {behind}, {mark}"
         );
         assert!(
             burst.length() < Some(length),
@@ -15364,6 +15374,88 @@ mod put_off {
         burst.read_back();
         drop(burst.store);
         burst.dir.finish();
+    }
+
+    #[test]
+    fn one_note_holds_and_ends_the_window_of_each_compartment() {
+        let mut burst = Burst::noted("put_off_two", Durability::Full, 0, 249);
+        let other = compartment(601);
+        made_store(&burst.dir, &burst.root, &[other]);
+        let put = |store: &FsBlobStore, n: usize| {
+            let bytes = numbered(n, 100);
+            assert_eq!(store.put(other, &bytes), Ok(ContentHash::of(&bytes)));
+        };
+        put(&burst.store, 0);
+        put(&burst.store, 1);
+        for (frames, mark) in [burst.log(), burst.log_of(other)] {
+            assert!(frames >= FRAMES && mark == 0, "held: {frames}, {mark}");
+        }
+        burst.set(250);
+        burst.put();
+        put(&burst.store, 2);
+        for (frames, mark) in [burst.log(), burst.log_of(other)] {
+            assert!(
+                frames >= FRAMES && mark == frames,
+                "whole: {frames}, {mark}"
+            );
+        }
+        burst.read_back();
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    thread_local! {
+        static WATCHED: std::cell::RefCell<Option<std::rc::Rc<FsBlobStore>>> =
+            const { std::cell::RefCell::new(None) };
+        static HELD: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    fn watching() -> Instant {
+        WATCHED.with_borrow(|store| {
+            let state = &store.as_ref().expect("the case names its handle").state;
+            let held = matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            HELD.set(Some(held));
+        });
+        planted()
+    }
+
+    #[test]
+    fn a_note_reads_the_clock_under_the_handle_s_lock() {
+        let dir = fresh("put_off_lock");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[]);
+        let mut store = created(&dir, &root, Durability::Full);
+        store.clock = watching;
+        let store = std::rc::Rc::new(store);
+        let read = Instant::now();
+        NOW.set(Some(read));
+        WATCHED.set(Some(std::rc::Rc::clone(&store)));
+        store.arrivals();
+        WATCHED.set(None);
+        assert_eq!(HELD.get(), Some(true), "the lock is held at the reading");
+        assert_eq!(store.lock().noted, Some(read));
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_handle_reads_the_host_s_steady_clock() {
+        let dir = fresh("put_off_clock");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[]);
+        let store = created(&dir, &root, Durability::Full);
+        let ahead = Instant::now();
+        let first = (store.clock)();
+        let between = Instant::now();
+        assert!(ahead <= first && first <= between, "the first reading");
+        let mut later = Instant::now();
+        while later <= between {
+            later = Instant::now();
+        }
+        let second = (store.clock)();
+        assert!(later <= second && second <= Instant::now(), "the second");
+        drop(store);
+        dir.finish();
     }
 
     #[test]

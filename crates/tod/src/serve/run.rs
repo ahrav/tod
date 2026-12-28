@@ -420,13 +420,17 @@ pub fn run(
     }
 }
 
+/// `position` tracks the `Source::Triage` cursor when `policy` is `Some` and the `Source::Held` cursor when `policy` is
+/// `None`.
 fn position(stepper: &Stepper) -> Option<Position> {
     root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
 }
 
-fn moved(seen: &mut Option<Position>, now: Option<Position>) -> bool {
-    let Some(now) = now else { return false };
-    seen.replace(now).is_some_and(|before| before != now)
+/// `moved` returns `true` when successive `Some` positions differ. The first position returns `false`. A failed
+/// reading (`None`) makes `moved` return `false` and leaves `seen` unchanged for the next comparison.
+fn moved(seen: &mut Option<Position>, read: Option<Position>) -> bool {
+    let Some(read) = read else { return false };
+    seen.replace(read).is_some_and(|last| last != read)
 }
 
 /// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
@@ -498,6 +502,8 @@ mod tests {
             ("the same behind a move", Some(5), false),
             ("a failed reading", None, false),
             ("another behind a failed reading", Some(6), true),
+            ("a second failed reading", None, false),
+            ("the same behind a failed reading", Some(6), false),
         ] {
             assert_eq!(
                 moved(&mut seen, now.and_then(Position::new)),
