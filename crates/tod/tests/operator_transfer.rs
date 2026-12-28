@@ -1,0 +1,360 @@
+//! The shell script selects one role per invocation through `TOD_TRANSFER_ROLE`.
+#![cfg(all(
+    target_os = "linux",
+    feature = "agent",
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use tod::link::stream::events;
+use tod::serve::Host;
+use tod::serve::agent::Names;
+use tod::serve::host::HostFns;
+use tod::serve::run::{Wait, Wake, Woke};
+use tod::stores;
+use tod_core::ports::record_store::{Record, RecordKind};
+
+use agent::Act;
+
+#[path = "link/agent.rs"]
+#[allow(dead_code, reason = "the made agent takes a part of the fixture")]
+mod agent;
+#[path = "service/support.rs"]
+mod support;
+
+const ROLE: &str = "TOD_TRANSFER_ROLE";
+const SIDE: &str = "TOD_TRANSFER_SIDE";
+const PORT: &str = "TOD_TRANSFER_PORT";
+const MODE: &str = "TOD_TRANSFER_MODE";
+const BODIES: &str = "TOD_TRANSFER_BODIES";
+const ACKS: &str = "TOD_TRANSFER_ACKS";
+const LOSE: &str = "TOD_TRANSFER_LOSE";
+const DATA: &str = "TOD_TRANSFER_DATA";
+const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
+const PART: &str = "part";
+const TOD: &str = env!("CARGO_BIN_EXE_tod");
+const MODEL: &str = "case.model-1";
+const CAP: u64 = 9_000_000_000;
+const PRICE_IN: u64 = 3;
+const PRICE_OUT: u64 = 7;
+const UNITS: u64 = 100_000_000;
+const CALLS: usize = 2;
+const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
+const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
+
+/// The test binary executes the built `tod` when `TOD_SESSION_TEST_NO_UNIT` equals `1` and the first and fourth
+/// arguments are `peer` and `--inputs`, respectively.
+extern "C" fn become_tod() {
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let arm = [words.first(), words.get(3)];
+    if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
+        if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
+            let _ = Command::new(TOD).args(words).exec();
+        }
+        exit(1);
+    }
+}
+
+#[used]
+// SAFETY: the loader calls `become_tod` once before `main` through `.init_array`; it uses the C ABI and ignores the
+// loader's arguments.
+#[unsafe(link_section = ".init_array")]
+static BECOME_TOD: extern "C" fn() = become_tod;
+
+#[test]
+fn part() {
+    agent::play();
+}
+
+#[test]
+fn role() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    let side = PathBuf::from(std::env::var_os(SIDE).unwrap_or_default());
+    let code = match role.as_str() {
+        "make" => make(&side),
+        "serve" => serve(&side),
+        "send" => send(&side),
+        "health" => shown(&side, "/v1/health"),
+        "reports" => shown(&side, "/v1/reports"),
+        "rows" => rows(),
+        _ => 2,
+    };
+    let _ = std::io::stdout().flush();
+    exit(code);
+}
+
+fn put(side: &Path, name: &str, text: &str) {
+    let new = side.join(format!("{name}.new"));
+    fs::write(&new, text).expect("a file of the side");
+    fs::rename(new, side.join(name)).expect("a file of the side takes its name");
+}
+
+fn runs(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("the script runs");
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().collect();
+    let byte = |pair: &[u8]| {
+        let pair = std::str::from_utf8(pair).expect("two hexadecimal digits");
+        u8::from_str_radix(pair, 16).expect("a byte")
+    };
+    digits.chunks(2).map(byte).collect()
+}
+
+fn stored_keys(side: &Path) -> support::Keys {
+    let text = fs::read_to_string(side.join("keys.json")).expect("the side's keys");
+    let read: serde_json::Value = serde_json::from_str(&text).expect("the keys' document");
+    let member = |name: &str| read[name].as_str().expect("a text member").to_owned();
+    support::Keys {
+        key_pem: member("key_pem"),
+        chain_pem: member("chain_pem"),
+        authority: unhex(&member("authority")).into(),
+        front_key_pem: member("front_key_pem"),
+        front_pem: member("front_pem"),
+    }
+}
+
+fn make(side: &Path) -> i32 {
+    let text = side.to_str().expect("a UTF-8 side path");
+    let plain = !text.contains(['\'', '"', '$', '`', '\\', ' ', '%']);
+    assert!(plain, "the side's path quotes plainly: {text}");
+    let keys = support::keys();
+    let stored = serde_json::json!({
+        "key_pem": keys.key_pem,
+        "chain_pem": keys.chain_pem,
+        "authority": support::hex(keys.authority.as_ref()),
+        "front_key_pem": keys.front_key_pem,
+        "front_pem": keys.front_pem,
+    });
+    put(side, "keys.json", &stored.to_string());
+    let names = support::references();
+    let answers = [
+        (names.key, "SecureString", &keys.key_pem),
+        (names.chain, "String", &keys.chain_pem),
+        (names.anchor, "String", &keys.front_pem),
+    ];
+    for (name, kind, pem) in answers {
+        let name = name.expect("a reference's name");
+        put(side, &format!("answer-{name}"), &support::answer(kind, pem));
+    }
+    let client = format!(
+        "#!/bin/sh\ndir='{text}'\n\
+         if [ \"$1\" = bedrock-runtime ]; then\n\
+         printf '%s\\n' \"$*\" >> \"$dir/model-calls\"\n\
+         /bin/cat >> \"$dir/model-bodies\"\n\
+         printf '%s' '{ANSWER}'\n\
+         exit 0\nfi\n\
+         for name; do :; done\n\
+         printf '%s %s\\n' \"$$\" \"$name\" >> \"$dir/calls\"\n\
+         exec /bin/cat \"$dir/answer-$name\"\n"
+    );
+    put(side, "client", &client);
+    runs(&side.join("client"));
+    let post = Act::Post {
+        body: ASKED.to_owned(),
+        answer: events(ANSWER.as_bytes()).expect("the answer's stream"),
+    };
+    let report = r#"{"act":"new","cause":"a guess"}"#.to_owned();
+    let mut acts = vec![post; CALLS];
+    acts.extend([Act::Result(report), Act::End("end_turn".to_owned())]);
+    let mut words = agent::words(PART, Path::new("/dev/null"), &acts);
+    let port = words.pop().expect("the port's word");
+    let quoted = words.iter().map(|word| {
+        let word = word.to_str().expect("a UTF-8 word");
+        format!("'{}' ", word.replace('\'', r"'\''"))
+    });
+    let script = format!("exec {}\"$1\"\n", quoted.collect::<String>());
+    put(side, "program", &script);
+    let port = port.to_str().expect("a UTF-8 word");
+    put(
+        side,
+        "agent-words",
+        &format!("/bin/sh {text}/program {port}"),
+    );
+    println!("made {text}");
+    0
+}
+
+fn configured(side: &Path) -> Names {
+    let text = |text: String| Some(OsString::from(text));
+    let words = fs::read_to_string(side.join("agent-words")).expect("the agent's words");
+    [
+        text(words),
+        text(agent::pairs().join(" ")),
+        text("/usr/bin/wrap --user".to_owned()),
+        text(MODEL.to_owned()),
+        text(CAP.to_string()),
+        text("region-b region-a".to_owned()),
+        text(UNITS.to_string()),
+        text(PRICE_IN.to_string()),
+        text(PRICE_OUT.to_string()),
+    ]
+}
+
+fn address() -> SocketAddr {
+    let port = std::env::var(PORT).expect("the script names the port");
+    SocketAddr::from(([127, 0, 0, 1], port.parse::<u16>().expect("a port")))
+}
+
+fn close_inherited() {
+    for fd in tod::descriptors::inherited().expect("the descriptor table reads") {
+        let fd = i32::try_from(fd).expect("a descriptor");
+        // SAFETY: `F_SETFD` takes one integer and touches no memory of this process.
+        let set = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(set, 0, "the flags of descriptor {fd} are set");
+    }
+}
+
+fn serve(side: &Path) -> i32 {
+    let root = std::env::current_dir().expect("the working directory");
+    let (waker, woken) = mpsc::channel::<()>();
+    let wake: Wake = Arc::new(move || {
+        let _ = waker.send(());
+    });
+    let wait: Wait = Box::new(move |period| {
+        let _ = woken.recv_timeout(period);
+        while woken.try_recv().is_ok() {}
+        Woke::Again
+    });
+    let wake_at_stop = wake.clone();
+    let caught = tod_host_os::signals::on_stop(move || wake_at_stop());
+    let host = Host {
+        store_clock: tod::load::host_clock(),
+        wait,
+        wake,
+        stop_asked: Arc::new(caught.expect("the stop signals are caught")),
+        stops: support::no_stops(),
+        on_launch: Arc::new(|launch| launch.env(VARIABLE, "1")),
+        fns: HostFns::system(),
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: Box::new(tod_reference_reader::Ended::within),
+    };
+    let port = std::env::var(PORT).expect("the script names the port");
+    let line = support::LINE.map(|word| if word == "0" { port.as_str() } else { word });
+    let names = if std::env::var(MODE).is_ok_and(|mode| mode == "configured") {
+        configured(side)
+    } else {
+        Names::default()
+    };
+    close_inherited();
+    let (words, references) = (support::words(&line), support::references());
+    let status = tod::serve::entry(words, &root, host, references, &side.join("client"), names);
+    i32::from(status)
+}
+
+fn send(side: &Path) -> i32 {
+    let (config, at) = (support::client(&stored_keys(side), true), address());
+    let bodies = std::env::var_os(BODIES).expect("the script names the bodies' file");
+    let bodies = fs::read_to_string(bodies).expect("the bodies' file");
+    let lose = std::env::var(LOSE).unwrap_or_default();
+    let lose: Vec<&str> = lose.split(',').filter(|id| !id.is_empty()).collect();
+    let mut acks = std::env::var_os(ACKS).map(|path| {
+        let file = fs::File::options().create(true).append(true).open(path);
+        file.expect("the file of acknowledged ids")
+    });
+    let (mut taken, mut unread, mut other) = (0, 0, 0);
+    for body in bodies.lines().filter(|line| !line.is_empty()) {
+        let read: serde_json::Value = serde_json::from_str(body).expect("one JSON document");
+        let id = read["id"].as_str().expect("a body's id");
+        let request = support::post("/v1/intake", body.as_bytes());
+        if lose.contains(&id) {
+            let mut stream = support::shaken(at, &config);
+            let written = stream.write_all(&request).and_then(|()| stream.flush());
+            written.expect("the request is written");
+            std::thread::sleep(Duration::from_millis(300));
+            drop(stream);
+            unread += 1;
+            println!("sent {id} answer=unread");
+            continue;
+        }
+        let answer = support::exchange(at, &config, &request);
+        let status = support::parts(&answer).0;
+        println!("sent {id} answer={status}");
+        if status == "HTTP/1.1 202 Accepted" {
+            taken += 1;
+            if let Some(acks) = acks.as_mut() {
+                writeln!(acks, "{id}").expect("an acknowledged id is recorded");
+            }
+        } else {
+            other += 1;
+        }
+    }
+    println!("sender: acknowledged={taken} unread={unread} other={other}");
+    0
+}
+
+fn shown(side: &Path, path: &str) -> i32 {
+    let config = support::client(&stored_keys(side), true);
+    let asked = String::from_utf8(support::admitted()).expect("a request");
+    let asked = asked.replace("/v1/health", path);
+    let answer = support::exchange(address(), &config, asked.as_bytes());
+    let (status, _, body) = support::parts(&answer);
+    println!("{status}");
+    println!("{}", String::from_utf8_lossy(&body));
+    i32::from(status != "HTTP/1.1 200 OK")
+}
+
+fn rows() -> i32 {
+    let data = PathBuf::from(std::env::var_os(DATA).expect("the script names the data directory"));
+    let opened = stores::open_on(&data, tod::load::host_clock()).expect("the stores open");
+    let tasks = support::tasks(&opened.records);
+    let dash = || "-".to_owned();
+    for event in support::events(&opened.records) {
+        let task = tasks.iter().find(|task| Some(task.id) == event.task);
+        println!(
+            "event source={} key={} status={:?} task={} state={} scope={}",
+            event.delivery_id.source().as_str(),
+            event.delivery_id.key().as_str(),
+            event.status,
+            task.map_or_else(dash, |task| task.id.to_string()),
+            task.map_or_else(dash, |task| format!("{:?}", task.state)),
+            event.scope,
+        );
+    }
+    for task in &tasks {
+        println!(
+            "task id={} state={:?} scope={} grants={}",
+            task.id,
+            task.state,
+            task.scope,
+            task.fencing_token.get()
+        );
+    }
+    for record in support::rows(&opened.records, RecordKind::Spend) {
+        if let Record::Spend(spend) = record {
+            println!(
+                "spend scope={} settled={} holds={}",
+                spend.scope,
+                spend.settled.billionths(),
+                spend.holds.len()
+            );
+        }
+    }
+    for record in support::rows(&opened.records, RecordKind::Scope) {
+        if let Record::Scope(scope) = record {
+            println!(
+                "scope id={} parent={} cap={}",
+                scope.id,
+                scope.parent.map_or_else(dash, |parent| parent.to_string()),
+                scope.budget.cap().billionths()
+            );
+        }
+    }
+    0
+}
