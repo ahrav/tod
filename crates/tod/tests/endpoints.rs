@@ -574,7 +574,7 @@ fn child() {
     if woken {
         host.wake = wake;
     }
-    let status = tod::serve::entry(words, &dir, host, references, &client);
+    let status = tod::serve::entry(words, &dir, host, references, &client, Default::default());
     std::process::exit(i32::from(status));
 }
 
@@ -2707,6 +2707,7 @@ mod figures_of_a_pass {
             producer: Arc::new(producer),
             opened,
             fixed: wire::Fixed::default(),
+            agent: None,
             clock: host,
             entropy,
             reader,

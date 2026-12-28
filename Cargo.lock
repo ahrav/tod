@@ -643,6 +643,7 @@ dependencies = [
  "tod-intake-spool",
  "tod-kernel",
  "tod-listener-https",
+ "tod-model-cli",
  "tod-reference-reader",
  "tod-runner-child",
  "tod-sim",

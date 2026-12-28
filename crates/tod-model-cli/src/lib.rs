@@ -22,7 +22,7 @@ use tod_core::records::{CorrelationId, Cost, ModelVersion};
 
 pub use attempts::{Attempts, LIVE_ATTEMPTS, REAP_MS};
 use budget::Budget;
-pub use child::ChildClient;
+pub use child::{ChildClient, fits_model, fits_region};
 pub use ended::MAX_ANSWER_LEN;
 use ended::{Object, Part};
 
