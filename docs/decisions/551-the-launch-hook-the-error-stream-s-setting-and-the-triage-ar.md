@@ -134,7 +134,8 @@ The landed files keep their bytes.
   the null device". The last clause holds for a launch without `host_errors`.
 - `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "**One caller, a case.** A case hands the launch
   to the runner with the landed `ChildRunner::set_launch`, ahead of the pass that submits the run. No command of the
-  binary calls `launch`." The word `serve` of a configured service now does, through the triage launch.
+  binary calls `launch`." The word `serve` of a configured service now launches sessions, through
+  `session::launch_into_absent`.
 - `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "Under the child-process runner the peer's
   error stream is the null device, so a case is the one reader today." The service's error stream is the reader.
 - The same file: "An exit ahead of the wake context, which knows no task and returns `Ended::NoStep`." Under the triage

@@ -108,8 +108,8 @@ bytes.
 - The same section, row 4 of its table: "The host reads are fixed by host code from the task's own records; no output of
   a session chooses one; each answers none for a row of another task or of another compartment; and a session is handed
   the prompt alone", and beside it "the launch writes the prompt and nothing else into the session directory". The last
-  clause of the first ends. The second stands for `tod::triage::session::launch` itself: its two cases keep their lines,
-  and the service writes behind that call's return.
+  clause of the first ends. The second stands for `tod::triage::session::launch` itself, whose two cases keep their
+  lines. The service calls `launch_with` of the same module and writes behind that call's return.
 - The same companion, IN-3: "A session is handed the prompt alone: the session directory holds `prompt.md` with the goal
   file's bytes and no other file (TR14; B22; V9)." It stands for that launch.
 - `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`, its title: "Host code reads the task's one
@@ -118,12 +118,15 @@ bytes.
   reaches a session." Both end for a service's session of a bundle's task.
 - The same file: "The first half is narrowed: the triage launch is the one caller in the library, no command of the
   binary and no arm of `main` calls either launch, and the triage launch has no caller under `crates/tod/src`." The
-  triage launch is still the one caller of `session::launch`. `Launcher::launch` is the triage launch's one caller, and
-  the word `serve` reaches it on a configured service.
+  triage launch is still the one caller of `session::launch`, and it still has no caller there. The word `serve` reaches
+  the forms beside the two on a configured service: `Launcher::launch` calls `launch_with`, which makes the host reads
+  and calls `session::launch_into_absent`.
 - Issue #522, its acceptance line: "A search of the sources under `crates/tod/src` finds one caller of
-  `session::launch`, the triage launch, and no caller of the triage launch." It finds one caller of each.
+  `session::launch`, the triage launch, and no caller of the triage launch." It holds for these two names. The same
+  search finds one caller of `launch_with` beside the triage launch, `Launcher::launch`.
 - Issue #509: "**No session outside a test.** `session::launch` has no caller in `crates/tod/src`, and `tod peer` and
-  `tod link` each refuse without the test variable (R20)." The first half ends. The second was narrowed by
+  `tod link` each refuse without the test variable (R20)." The first half ends: a configured service launches sessions.
+  The second was narrowed by
   `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`.
 - `523-a-killed-run-is-finished-from-the-task-s-own-rows.md`: "So a `Snapshot` that such a caller holds has either value
   from the reads of a launch alone." `Snapshot::read` is a second way. It is public, and it gives the values of the file
@@ -148,8 +151,8 @@ The last stands in `crates/tod/src/serve/launch.rs` and the others in `crates/to
 Three change, and none stands under a judged prefix.
 
 - `no_source_file_names_the_module_of_the_launch_by_a_path` in `crates/tod/tests/session.rs` lists two files beside
-  `src/triage/session.rs`: `src/serve/launch.rs`, which calls the triage launch, and `src/serve/agent.rs`, which reads
-  the goal file for the policy's instruction version.
+  `src/triage/session.rs`: `src/serve/launch.rs`, which calls `launch_with` over `launch_into_absent`, and
+  `src/serve/agent.rs`, which reads the goal file for the policy's instruction version.
 - `a_cut_reaches_the_course_behind_the_wait_for_the_child` and
   `a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call`, both of issue 523, expect
   `Ended::NoResult` of the task with `Cause::Cut` in the place of `Ended::NoStep`. They stand outside the list of the

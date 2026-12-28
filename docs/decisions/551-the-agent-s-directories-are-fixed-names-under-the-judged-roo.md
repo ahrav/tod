@@ -81,8 +81,8 @@ one more seam of the entry.
   root's own `data` or `agent`. Where the unit refuses one of those paths, each session leaves the line with the word
   `unit`. The start could judge both without judging the root's place: a test root below a home is the reason for the
   limit on the root alone. A later ticket builds these two refusals.
-- The start judges the program's resolved path alone. A link in the middle of the configured name is not judged: where it
-  stands below a home or a fixed cover, the unit does not show it, and each session leaves the line with the word
+- The start judges the program's resolved path alone. A link in the middle of the configured name is not judged: where
+  it stands below a home or a fixed cover, the unit does not show it, and each session leaves the line with the word
   `link`.
 - Where the path does not stand at the start, the start hands on its configured text, and each session leaves the line
   with the word `unit`. A file that later stands at that exact path ends this with no restart. A link that later stands
@@ -104,18 +104,24 @@ directory `work/<task>` on the host stays empty. The session directory is bound 
 program in an admitted unit has no path by which it could write one of them. That rests on the manager's properties,
 which a deployment's lines DH-4 and DH-5 of issue 533 read.
 
-The launch holds the rule without resting on them. `cleared` in `crates/tod/src/serve/launch.rs` runs ahead of
-`session::launch`. It removes `prompt.md` and `bundle.json` from the session directory by name and then each of the two
-directories by the call that removes an empty one. Any other entry fails the launch with that entry, and what a link
-among them leads to, unharmed. A link in the place of one of the two directories fails it too. So `session::launch`
-finds both paths absent, and its `remove_dir_all` removes nothing on a service. That holds while no other process writes
-at the two paths between `cleared` and the create, which is the condition on the sessions root and on the working root
-below. The two directories leave ahead of the host reads, so a launch that fails at a read leaves the task with neither.
-The next launch makes both anew.
+The launch holds the rule without resting on them. `cleared` in `crates/tod/src/serve/launch.rs` removes `prompt.md` and
+`bundle.json` from the session directory by name and then each of the two directories by the call that removes an empty
+one. Any other entry fails the launch with that entry, and what a link among them leads to, unharmed. A link in the
+place of one of the two directories fails it too. The launch then makes the host reads and calls
+`session::launch_into_absent`, which creates the two directories and removes nothing. An entry that another process made
+at either path in between fails the create and stays with what it holds: a directory with a tree, an empty one, a file
+or a link. So the service's launch walks no tree, whenever one came to stand there.
+
+The two directories leave ahead of the host reads, so a launch that fails at a read leaves the task with neither. One
+that fails at the second create leaves an empty session directory, which the next launch removes. `session::launch` and
+the triage launch keep the form that replaces what stands, for a caller outside the service.
 
 - *What this bounds.* A launch makes the same few calls whatever stands in the two directories. `ChildRunner::submit`
   calls it under the lock of its starts and in the worker's pass, so the time of a removal would stand there. No tree is
   walked, so its depth, a mount below it and a directory without its owner's write bit do not matter.
+- *What this does not bound.* The removals by name in `cleared`, the create of `bundle.json` and the append to
+  `prompt.md` still resolve their paths by name. A directory that is swapped for another between two of these calls is
+  outside the rule, and the condition on the sessions root below covers it.
 - *What it costs.* A task whose directory holds a foreign entry gets no session until a hand removes that entry. Each
   such launch leaves one line on the service's error stream with the task's id and the kind of the failure. Under a
   unit no program can bring that about. A session under the test variable has no unit, and there a second session of one
@@ -123,6 +129,8 @@ The next launch makes both anew.
 
 `an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_to` plants a link in each of the two
 directories, and one in the place of each, and reads the target unharmed.
+`an_entry_made_during_the_host_reads_fails_the_launch_and_stays_with_what_it_holds` plants each of the four entries at
+each of the two paths from the store's read of the payload, reads it unharmed, and launches the task again behind it.
 
 ## The condition on the sessions root
 
@@ -154,7 +162,8 @@ The landed files keep their bytes. The first five are of
 `513-a-session-is-launched-by-its-task-into-two-directories-made.md`.
 
 - "The ticket that wires the launch into the service bounds the removal itself or runs it outside the worker's process,
-  since a depth that is read ahead of the removal can grow behind the read." The service's launch removes no tree.
+  since a depth that is read ahead of the removal can grow behind the read." `session::launch_into_absent` meets it: the
+  service's launch removes no tree, also not one that came behind the reads.
 - "This ticket builds no bound in code: a depth and a device check on the handles of the removal are a row of the ticket
   that launches a session in such a unit." With no walk there is no depth and no device to check.
 - "The ticket that wires the launch into the service reads these settings and judges them once, at its start." It does,
@@ -163,8 +172,7 @@ The landed files keep their bytes. The first five are of
   work." The roots are fixed names. The removal is not built (limit L12 of issue 533): the files of ended tasks stay, at
   most about 240 KiB a task, and `var/tod/agent` grows with the count of tasks. A task's next launch replaces its own.
 - "What stands at the task's two paths is removed by `std::fs::remove_dir_all`, which removes a symbolic link as a
-  link." It stands for `session::launch`. On a service nothing stands there by then, under the condition on the sessions
-  root and on the working root above.
+  link." It stands for `session::launch`. The service calls `session::launch_into_absent`, which removes nothing.
 - `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`: "A path with a link in it, a hidden directory
   under a cover or a wrapper program under one ends the session with no step and no line of its own." On a service such
   a session leaves the line with the word `unit`, a link ahead of `var/tod` is resolved at the start, and a wrapper

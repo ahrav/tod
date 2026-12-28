@@ -15,7 +15,7 @@ use tod_sandbox_unit::unit::Unit;
 use super::agent::{Agent, Launch, MAX_OUTPUT};
 use super::layout::{AGENT, DATA, INPUTS, Layout, SESSIONS, WORK};
 use super::setup::sink;
-use crate::session::{PROMPT_MAX, Settings};
+use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
 use crate::triage::inputs::Snapshot;
 use crate::triage::session::{self, GOAL};
 
@@ -100,8 +100,8 @@ impl Launcher {
         let session = self.settings.sessions.join(&name);
         cleared(&session, &[PROMPT, BUNDLE]).map_err(failed)?;
         cleared(&self.settings.working.join(&name), &[]).map_err(failed)?;
-        let (records, blobs) = (&*self.records, &*self.blobs);
-        let launched = session::launch(&self.settings, records, blobs, task);
+        let (create, stores) = (launch_into_absent, (&*self.records, &*self.blobs));
+        let launched = session::launch_with(create, &self.settings, stores, task);
         let (mut words, read) = launched.map_err(Unlaunched::Session)?;
         let inputs = self.inputs.join(&name);
         handed_over(&session, &inputs, read).map_err(failed)?;

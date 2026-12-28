@@ -12,7 +12,9 @@ use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
 use tod::serve::run::Woke;
+use tod::session;
 use tod::stores::{self, Unlocked};
+use tod::triage;
 use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
 use tod::triage::judgment::{Delivery, Observed, Replay};
 use tod_core::message::OWNER;
@@ -566,6 +568,79 @@ fn an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_t
     failed(ErrorKind::IsADirectory, &inputs);
     fs::remove_dir(&inputs).expect("the directory is removed");
     launcher.launch(task()).expect("a launch");
+    service.finish();
+}
+
+struct Reading(InMemoryBlobStore, Box<dyn Fn() + Send + Sync>);
+
+impl BlobStore for Reading {
+    fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.0.put(home, bytes)
+    }
+
+    fn get(&self, home: CompartmentId, hash: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+        (self.1)();
+        self.0.get(home, hash)
+    }
+}
+
+#[test]
+fn an_entry_made_during_the_host_reads_fails_the_launch_and_stays_with_what_it_holds() {
+    type Plant = (
+        &'static str,
+        fn(&Path, &Path) -> io::Result<()>,
+        Option<&'static str>,
+    );
+    let service = Service::new("start-launch-between");
+    let layout = service.0.layout();
+    let [session, work, _] = service.places();
+    let outside = service.0.root().join("outside");
+    fs::create_dir(&outside).expect("a directory outside the session");
+    fs::write(outside.join("kept"), "kept").expect("a file outside the session");
+    let tree = |at: &Path, _: &Path| {
+        fs::create_dir_all(at.join("tree"))?;
+        fs::write(at.join("tree/kept"), "kept")
+    };
+    let plants: [Plant; 4] = [
+        ("a tree", tree, Some("tree/kept")),
+        ("an empty directory", |at, _| fs::create_dir(at), None),
+        ("a file", |at, _| fs::write(at, "kept"), Some("")),
+        ("a link", |at, outside| symlink(outside, at), Some("kept")),
+    ];
+    for (place, (what, plant, held)) in [&session, &work]
+        .into_iter()
+        .flat_map(|place| plants.map(|plant| (place, plant)))
+    {
+        let (at, to) = (place.clone(), outside.clone());
+        let (records, blobs) = stored(&["private"], STORED);
+        let planting = Box::new(move || plant(&at, &to).expect("the planted entry"));
+        let ports: Ports = (Arc::new(records), Arc::new(Reading(blobs, planting)));
+        let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
+        let failed = session::Unlaunched::Directory(ErrorKind::AlreadyExists);
+        let failed = Unlaunched::Session(triage::session::Unlaunched::Session(failed));
+        assert_eq!(
+            launcher.launch(task()),
+            Err(failed),
+            "{what} at {}",
+            place.display()
+        );
+        let found = fs::symlink_metadata(place).expect("the planted entry stands");
+        assert_eq!(found.is_symlink(), what == "a link", "{what}");
+        if let Some(held) = held {
+            let held: PathBuf = place.join(held).components().collect();
+            assert_eq!(fs::read_to_string(held).expect("a file"), "kept", "{what}");
+        }
+        let removed = if found.is_dir() {
+            fs::remove_dir_all(place)
+        } else {
+            fs::remove_file(place)
+        };
+        removed.expect("the planted entry is removed");
+        let next = service.launcher(&layout, &["private"], STORED);
+        assert_eq!(next.launch(task()), Ok(expected(&service)), "behind {what}");
+        assert_eq!(names(&session), ["bundle.json", "prompt.md"], "{what}");
+        assert_eq!(names(&work), Vec::<String>::new(), "{what}");
+    }
     service.finish();
 }
 
