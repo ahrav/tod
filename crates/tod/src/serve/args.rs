@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
 
+use super::agent::{Agent, OnLaunch};
+
 pub const USAGE: &str = "usage: tod serve --mode shadow [--bind ADDRESS] --port PORT --destination private --region REGION [--secret NAME]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct Args {
     port: u16,
     region: Region,
     secret: Option<Reference>,
+    pub agent: Option<(Agent, OnLaunch)>,
 }
 
 impl Args {
@@ -118,6 +121,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
         port: seen.port.ok_or(Usage)?,
         region: seen.region.ok_or(Usage)?,
         secret: seen.secret,
+        agent: None,
     })
 }
 

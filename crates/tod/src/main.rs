@@ -107,7 +107,18 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_TLS_CERT"),
                 std::env::var_os("TOD_FRONT_CERT"),
             ];
-            return ExitCode::from(tod::serve::start(words, &root, values));
+            let agent = [
+                std::env::var_os("TOD_AGENT"),
+                std::env::var_os("TOD_AGENT_ENV"),
+                std::env::var_os("TOD_UNIT_WRAP"),
+                std::env::var_os("TOD_MODEL"),
+                std::env::var_os("TOD_SPEND_CAP"),
+                std::env::var_os("TOD_MODEL_REGIONS"),
+                std::env::var_os("TOD_REGION_UNITS"),
+                std::env::var_os("TOD_PRICE_IN"),
+                std::env::var_os("TOD_PRICE_OUT"),
+            ];
+            return ExitCode::from(tod::serve::start(words, &root, values, agent));
         }
         Ok(Line::Version) => {
             let line = format!(
@@ -266,8 +277,13 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
     let fns = HostFns::system();
     let mains = tod::serve::setup::every_main_file(root)
         .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
-    fns.drop_logs(&mains)
-        .map_err(|error| Unopened::Failed(Some(error)))?;
+    fns.drop_logs(&mains).map_err(|error| match &error {
+        stores::Error::Told(main, _) => {
+            let reason = tod::serve::setup::reason(main);
+            Unopened::Refused(Refusal::new(reason, main.display(), &error))
+        }
+        _ => Unopened::Failed(Some(error)),
+    })?;
     if let Some((main, found)) = fns.read_pairs(&mains) {
         let refusal = Refusal::new(tod::serve::setup::reason(main), main.display(), found);
         return Err(Unopened::Refused(refusal));

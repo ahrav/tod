@@ -305,6 +305,7 @@ fn shadow_child() {
                 sandbox,
                 compute,
             },
+        agent,
         clock: host_clock,
         entropy,
         reader,
@@ -352,6 +353,7 @@ fn shadow_child() {
         model_access,
         sandbox,
         compute,
+        agent,
         host_clock,
         entropy,
         reader,
@@ -384,7 +386,14 @@ fn shadow_child() {
     stand_in.serve(&keys);
     let (references, program) = (support::references(), stand_in.program());
     assert_eq!(
-        tod::serve::entry(support::line(), &root, host, references, program),
+        tod::serve::entry(
+            support::line(),
+            &root,
+            host,
+            references,
+            program,
+            Default::default()
+        ),
         0
     );
     assert_eq!(stand_in.order(), order.repeat(3), "entry start");
