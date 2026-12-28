@@ -12181,7 +12181,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let (pages, frames) = (read.pages, read.frames);
                 let line = format!(
                     "check records=whole pages={pages} frames={frames} rows={rows} indexes={indexes} events=3 \
-                     unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0\n"
+                     unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0\n"
                 );
                 ((Some(0), line, String::new()), frames, rows)
             };
@@ -12738,12 +12738,13 @@ mod the_status_judges_a_root_as_a_start_does {
 
                 /// The five members that a pass holds at 0 are the adapters' counts on a copy of the root.
                 fn counts(&self, members: &str) {
-                    let told = ["unheld", "pending", "apart", "lineless", "shared"].map(|name| {
-                        let member = members
-                            .split(' ')
-                            .find_map(|member| member.strip_prefix(name)?.strip_prefix('='));
-                        member.expect("a member").parse::<usize>().expect("a count")
-                    });
+                    let told =
+                        ["unheld", "pending_unheld", "apart", "lineless", "shared"].map(|name| {
+                            let member = members
+                                .split(' ')
+                                .find_map(|member| member.strip_prefix(name)?.strip_prefix('='));
+                            member.expect("a member").parse::<usize>().expect("a count")
+                        });
                     let copy = self.case.root().join("copy");
                     copied(&self.data, &copy);
                     assert_eq!(told, counted(&copy, &self.clock), "{members}");
@@ -12837,15 +12838,18 @@ mod the_status_judges_a_root_as_a_start_does {
                     "serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0";
                 let root = Root::new("across-payload");
                 root.logged()
-                    .passes(&format!("events=3 unheld=0 pending=0 {rest}"));
+                    .passes(&format!("events=3 unheld=0 pending_unheld=0 {rest}"));
                 let kept = root.kept("blobs");
                 support::pause(&root.case.layout(), &root.clock);
                 root.take(&["d"]);
                 root.logged()
-                    .passes(&format!("events=4 unheld=0 pending=0 {rest}"));
+                    .passes(&format!("events=4 unheld=0 pending_unheld=0 {rest}"));
                 let later = root.kept("blobs");
                 root.lay("blobs", &kept);
-                root.refused(&format!("events=4 unheld=1 pending=1 {rest}"), "payload");
+                root.refused(
+                    &format!("events=4 unheld=1 pending_unheld=1 {rest}"),
+                    "payload",
+                );
 
                 root.lay("blobs", &later);
                 support::resume(&root.case.layout(), &root.clock);
@@ -12867,16 +12871,22 @@ mod the_status_judges_a_root_as_a_start_does {
                     Some(main_file),
                     "the log alone holds it"
                 );
-                root.passes(&format!("events=4 unheld=0 pending=0 {rest}"));
+                root.passes(&format!("events=4 unheld=0 pending_unheld=0 {rest}"));
                 let log = File::options().write(true).open(log_of(&main));
                 log.and_then(|log| log.set_len(cut))
                     .expect("the last commit goes");
-                root.refused(&format!("events=4 unheld=1 pending=0 {rest}"), "payload");
+                root.refused(
+                    &format!("events=4 unheld=1 pending_unheld=0 {rest}"),
+                    "payload",
+                );
 
                 for file in [log_of(&main), main] {
                     fs::remove_file(file).expect("a file of the compartment goes");
                 }
-                root.refused(&format!("events=4 unheld=4 pending=0 {rest}"), "payload");
+                root.refused(
+                    &format!("events=4 unheld=4 pending_unheld=0 {rest}"),
+                    "payload",
+                );
                 root.case.finish();
             }
 
@@ -12893,17 +12903,21 @@ mod the_status_judges_a_root_as_a_start_does {
                 }
                 root.event(1, other, b"one");
                 root.logged()
-                    .passes(&format!("events=4 unheld=0 pending=0 {rest}"));
+                    .passes(&format!("events=4 unheld=0 pending_unheld=0 {rest}"));
                 root.event(2, root.own, b"two");
-                root.logged()
-                    .refused(&format!("events=5 unheld=1 pending=1 {rest}"), "payload");
+                root.logged().refused(
+                    &format!("events=5 unheld=1 pending_unheld=1 {rest}"),
+                    "payload",
+                );
                 root.event(3, root.own, b"two");
-                root.logged()
-                    .refused(&format!("events=6 unheld=2 pending=2 {rest}"), "payload");
+                root.logged().refused(
+                    &format!("events=6 unheld=2 pending_unheld=2 {rest}"),
+                    "payload",
+                );
                 root.case.finish();
             }
 
-            const HELD: &str = "unheld=0 pending=0 serves=1";
+            const HELD: &str = "unheld=0 pending_unheld=0 serves=1";
             const UNSENT: &str = "lines=0 part=0 receipt=0 lineless=0 shared=0";
 
             fn apart(
@@ -13032,7 +13046,7 @@ mod the_status_judges_a_root_as_a_start_does {
 
             #[test]
             fn a_receipt_above_the_sink_s_whole_lines_or_on_two_operations_is_refused() {
-                let rest = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0";
+                let rest = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0";
                 let root = Root::new("across-receipts");
                 root.publish(1..=3);
                 let mut elsewhere = root.made(9);
@@ -13074,7 +13088,7 @@ mod the_status_judges_a_root_as_a_start_does {
             fn receipts_are_numbers_a_part_line_alone_passes_and_the_first_class_is_named() {
                 let root = Root::new("across-ten");
                 let members = |heads: &str, lines: &str| format!("{heads} {lines} shared=0");
-                let rest = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0";
+                let rest = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0";
                 let (spool, position) = (root.kept("spool"), root.spool().last(&support::source()));
                 let position = position.expect("the last position").get();
                 root.publish(1..=10);
@@ -13094,13 +13108,13 @@ mod the_status_judges_a_root_as_a_start_does {
 
                 root.take(&["d"]);
                 root.lay("spool", &spool);
-                let rest = "events=4 unheld=0 pending=0 serves=1 cursors=1 apart=1";
+                let rest = "events=4 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=1";
                 let at = format!("cursor={} acked={position} last={position}", position + 1);
                 root.logged()
                     .refused(&members(rest, lines), &format!("position {at}"));
                 fs::remove_file(root.blobs()).expect("the compartment's file goes");
                 fs::remove_file(log_of(&root.blobs())).expect("the compartment's log goes");
-                let rest = "events=4 unheld=4 pending=0 serves=1 cursors=1 apart=1";
+                let rest = "events=4 unheld=4 pending_unheld=0 serves=1 cursors=1 apart=1";
                 root.refused(&members(rest, lines), &format!("payload {at}"));
                 root.case.finish();
             }
@@ -13339,7 +13353,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 fs::remove_file(&sink).expect("the sink goes");
                 fs::remove_dir_all(root.data.join("spool")).expect("the spool goes");
                 root.passes(
-                    "events=3 unheld=0 pending=0 serves=0 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0",
+                    "events=3 unheld=0 pending_unheld=0 serves=0 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0",
                 );
                 root.case.finish();
             }
@@ -13348,7 +13362,7 @@ mod the_status_judges_a_root_as_a_start_does {
             fn the_first_reason_is_told_where_two_reads_do_not_judge_a_root() {
                 let root = Root::new("across-reasons");
                 root.publish(1..=2);
-                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=2 part=0 \
+                let members = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=2 part=0 \
                                receipt=2 lineless=0 shared=0";
                 root.logged().passes(members);
                 let sound = bytes_under(&root.data);
@@ -13401,7 +13415,7 @@ mod the_status_judges_a_root_as_a_start_does {
             #[test]
             fn a_file_of_another_application_id_and_a_spool_of_another_layout_are_not_judged() {
                 let root = Root::new("across-numbers");
-                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
+                let members = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
                                receipt=0 lineless=0 shared=0";
                 root.logged().passes(members);
                 let sound = bytes_under(&root.data);
@@ -13429,7 +13443,7 @@ mod the_status_judges_a_root_as_a_start_does {
             #[test]
             fn a_name_made_in_the_spool_s_directory_moves_the_look_at_the_files() {
                 let root = Root::new("across-names");
-                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
+                let members = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
                                receipt=0 lineless=0 shared=0";
                 root.logged().passes(members);
                 let mains = tod::serve::setup::every_main_file(&root.data).expect("the main files");

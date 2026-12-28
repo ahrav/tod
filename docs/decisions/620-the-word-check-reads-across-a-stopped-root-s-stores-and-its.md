@@ -83,7 +83,7 @@ root holds them.
 
 | Class | What fails | Counts |
 |---|---|---|
-| `payload` | an event whose payload hash does not stand in the unique index on `hash` of its own compartment's file | `unheld`, and `pending` for those of them that are pending |
+| `payload` | an event whose payload hash does not stand in the unique index on `hash` of its own compartment's file | `unheld`, and `pending_unheld` for those of them that are pending |
 | `position` | a stored source cursor above the spool's last position of its source, or one that `covered` of `crates/tod/src/serve/wire.rs` does not take | `apart` |
 | `receipt` | a receipt of a confirmed operation above the sink's whole lines | `lineless` |
 | `shared` | a receipt of a confirmed operation that an earlier one holds | `shared` |
@@ -128,16 +128,20 @@ directory. A file made later moves its directory's time of change.
 
 A pass, on standard output at status 0, is the line of a whole root with eleven members behind its last:
 
-    check records=whole pages=<n> frames=<n> rows=<n> indexes=14 events=<n> unheld=0 pending=0 serves=<0|1> cursors=<n> apart=0 lines=<n> part=<n> receipt=<n> lineless=0 shared=0
+    check records=whole pages=<n> frames=<n> rows=<n> indexes=14 events=<n> unheld=0 pending_unheld=0 serves=<0|1> cursors=<n> apart=0 lines=<n> part=<n> receipt=<n> lineless=0 shared=0
 
 A refusal, on standard error at status 1, holds the eleven members with the counts as read and the first class of the table
 above whose count is above 0. Where `apart` is above 0, the positions of the first stored cursor that fails, in the walk's
 order, follow:
 
-    tod check: events=<n> unheld=<n> pending=<n> serves=<0|1> cursors=<n> apart=<n> lines=<n> part=<n> receipt=<n> lineless=<n> shared=<n> class=<class> cursor=<n> acked=<n> last=<n>
+    tod check: events=<n> unheld=<n> pending_unheld=<n> serves=<0|1> cursors=<n> apart=<n> lines=<n> part=<n> receipt=<n> lineless=<n> shared=<n> class=<class> cursor=<n> acked=<n> last=<n>
 
 `events` and `cursors` count the stored rows, `lines` the whole lines, `part` the part line's bytes, and `receipt` is the
-highest receipt or 0. Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of `a stored
+highest receipt or 0. The lead renamed the member `pending` to `pending_unheld` on 28 December 2026, ahead of the line's
+landing, since it counts the pending events whose payload is not held and so reads 0 at every good end, while `tod status`
+prints `pending` for all pending events of a source.
+
+Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of `a stored
 body`; `the spool or the sink`, or `a read failed: <kind>` where the look at the two fails; `a file changed under the walk`
 where a main file that a read would open stands and the list lacks it, or `a read failed: <kind>` where the look at such a
 name fails; `blobs: ` or `spool: ` with a reason of the reader or `page <n>`; `a receipt`; `sink: a read failed: <kind>`; and

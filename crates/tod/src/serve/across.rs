@@ -119,7 +119,7 @@ impl fmt::Display for Found {
         let (lineless, shared) = (self.lineless, self.shared);
         write!(
             f,
-            "events={events} unheld={unheld} pending={pending} serves={serves} cursors={cursors} apart={apart} \
+            "events={events} unheld={unheld} pending_unheld={pending} serves={serves} cursors={cursors} apart={apart} \
              lines={lines} part={part} receipt={receipt} lineless={lineless} shared={shared}"
         )
     }

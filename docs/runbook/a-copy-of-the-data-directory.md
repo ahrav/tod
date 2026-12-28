@@ -204,13 +204,15 @@ nothing shows that this root has its mark.
 Step 6 of the first procedure says what the good end of this word tells. The word walks the record store alone. Behind the
 walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor and
 each receipt of an operation confirmed to `private` (not played). With `serves=0` on its line the root holds neither a spool
-nor a sink: take that as any other end. `pending` on the line counts the pending events whose payload is not held, so it is 0
-at every good end. It is not the `pending` of `tod status`, and says nothing of what is left to do.
+nor a sink: take that as any other end. `pending_unheld` on the line counts the pending events whose payload is not held, so
+it is 0 at every good end.
 
 The good end leaves two things open (not played). A sink of a later moment than the record store passes: `lines` above
 `receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An operation that
-was sent and not yet confirmed shows either as well, so neither is a stop. And the word compares no payload of a record
-other than an event: a hash that stands is no proof that a read answers its bytes.
+was sent and not yet confirmed shows either as well, so neither is a stop. A `part` above 0 at the good end is no line: the
+next start removes those bytes and publishes the operation whose line they began, where its row stands `Dispatched`, and
+until then `tod status` leaves them in place. And the word compares no payload of a record other than an event: a hash that
+stands is no proof that a read answers its bytes.
 
 The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
 Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played). Make it

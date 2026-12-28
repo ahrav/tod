@@ -375,14 +375,15 @@ compares the stores and the sink of this root with each other (`read`, `crates/t
   the acknowledged position and the cursor, and `tod status` does.
 - No receipt of an operation confirmed to `private` stands above the whole lines of the sink or on two operations.
 
-With `serves=0` the root holds neither a spool nor a sink. Take that as any other end. `pending` on the line counts the
-pending events whose payload is not held, so it is 0 at every good end. It is not the `pending` of `tod status`, and says
-nothing of what is left to do.
+With `serves=0` the root holds neither a spool nor a sink. Take that as any other end. `pending_unheld` on the line counts
+the pending events whose payload is not held, so it is 0 at every good end.
 
 With `serves=1` too the good end leaves two things open (not played). A sink of a later moment than the record store passes:
 `lines` above `receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An
-operation that was sent and not yet confirmed shows either as well, so neither is a stop. And the word compares no payload of
-a record other than an event: a hash that stands is no proof that a read answers its bytes.
+operation that was sent and not yet confirmed shows either as well, so neither is a stop. A `part` above 0 at the good end is
+no line: the next start removes those bytes and publishes the operation whose line they began, where its row stands
+`Dispatched`, and until then `tod status` leaves them in place. And the word compares no payload of a record other than an
+event: a hash that stands is no proof that a read answers its bytes.
 
 The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
 so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
