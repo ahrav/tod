@@ -43,9 +43,11 @@ connection.
    such page fails the step.
 7. **The refusal's condition.** The walk refuses the open at a mark behind a failing frame, the failing frame's own mark
    field among them, where told more is above 1. It refuses at its end where it met a failing frame and told more is
-   above 1. It also keeps one flag, *answered*: a commit that has ended told an append beyond the admitted ones. At a
-   later commit's chained mark the open is refused where the flag is set. At each mark behind a failing frame that passes,
-   the flag is set where told more is above 0. The flag and told more stay behind each further failing frame.
+   above 1. It also keeps one flag: at the last mark behind the latest failing frame, told more was above 0. A mark is
+   judged by the flag first and sets it then. At a later commit's chained mark the open is refused where the flag is
+   set, and each mark behind a failing frame that passes sets the flag to whether told more is above 0. A failing frame
+   clears the flag ahead of the judgment of its own mark, and a piece of zeros clears it too. Told more stays behind
+   both.
 
 A failed read of a frame answers the system's error at "sync the spool's log", as the step's other failed reads of the
 log do. A failed read of the three values that ends the step's transaction, as an I/O error does, answers the engine's

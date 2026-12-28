@@ -1834,15 +1834,15 @@ fn walk(
     use tests::recorded::unnoted::FileExt;
     let (big, size) = (header[3] & 1 == 1, piece_size(frame));
     let end = behind.end - (behind.end - behind.start) % frame;
-    let (mut sums, mut more, mut answered) = (vec![sum], 0, false);
-    let (mut failed, mut own_ended) = (false, false);
+    let (mut sums, mut more) = (vec![sum], 0);
+    let (mut failed, mut told_ended) = (false, false);
     let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
     for at in (behind.start..end).step_by(size(u64::MAX)) {
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {
-            (sums, failed, own_ended) = (vec![(0, 0)], true, false);
+            (sums, failed, told_ended) = (vec![(0, 0)], true, false);
             continue;
         }
         for one in piece.chunks_exact(size(frame)) {
@@ -1859,13 +1859,13 @@ fn walk(
                 }
             } else {
                 sums = std::iter::once(stored).chain(over).take(3).collect();
-                (failed, own_ended) = (true, false);
+                (failed, told_ended) = (true, false);
             }
             if mark && failed {
-                if more > 1 || (own_ended && answered) {
+                if more > 1 || told_ended {
                     return Ok(true);
                 }
-                (answered, own_ended) = (answered || more > 0, true);
+                told_ended = more > 0;
             }
         }
     }
