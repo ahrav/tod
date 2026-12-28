@@ -1,7 +1,10 @@
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tod::serve::Stops;
 use tod::serve::layout::{SINK, SPOOL};
 use tod::serve::stop::Stop;
 use tod::stores::{BLOBS, RECORDS};
@@ -258,10 +261,12 @@ fn k5_a_start_that_refuses_a_root_leaves_its_form_level() {
     case.finish();
 }
 
+/// Moving `LOCK_FILE` prevents the producer from joining on the first start.
 #[test]
 fn a_start_runs_a_pending_layout_step_ahead_of_its_refusal() {
     let case = two_lives("refused-layout", RECORDS);
-    let main = data(&case).join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let records = data(&case).join(RECORDS);
+    let main = records.join(tod_store_sqlite::FILE_NAME);
     for sql in [
         "DROP INDEX record_at_restart_bound",
         "ALTER TABLE record DROP COLUMN at_restart_bound",
@@ -270,9 +275,21 @@ fn a_start_runs_a_pending_layout_step_ahead_of_its_refusal() {
     ] {
         run_keeping(&main, sql);
     }
-    let ran = support::spawn("child", crate::CHILD, case.root(), &LINE);
-    let line = format!("tod serve: {}\n", above(&case));
-    assert_eq!((ran.status.code(), crate::stderr(&ran)), (Some(1), line));
+    let start = || {
+        let ran = support::spawn("child", crate::CHILD, case.root(), &LINE);
+        (ran.status.code(), crate::stderr(&ran))
+    };
+    let lock = data(&case).join(SPOOL).join(LOCK_FILE);
+    let moved = case.root().join("moved.lock");
+    fs::rename(&lock, &moved).expect("the lock file moves away");
+    let ran = laid(&case).around("a start whose producer does not join", start);
+    assert_eq!(ran, (Some(1), unjoined(&case)));
+    fs::rename(&moved, &lock).expect("the lock file moves back");
+    fs::write(data(&case).join(SINK), br#"{"key":"torn"#).expect("a part line");
+    let mut laid = laid(&case);
+    laid.changing = Some(records);
+    let ran = laid.around("a start that runs the layout step", start);
+    assert_eq!(ran, (Some(1), format!("tod serve: {}\n", above(&case))));
     let store = rusqlite::Connection::open(main).expect("a connection of the case");
     let layout = store.query_row("SELECT layout FROM meta", [], |row| row.get::<_, i64>(0));
     assert_eq!(layout, Ok(tod_store_sqlite::LAYOUT));
@@ -328,6 +345,29 @@ fn a_word_and_an_open_of_the_two_stores_empty_the_record_store_s_log() {
     case.finish();
 }
 
+#[test]
+fn an_open_of_the_two_stores_over_a_quarantined_handle_keeps_the_record_store_s_files() {
+    let case = killed("refused-open");
+    let records = data(&case).join(RECORDS);
+    let laid = laid(&case);
+    let opened = laid.around("an open with no directory handle", || {
+        let mode = |bits| fs::set_permissions(&records, fs::Permissions::from_mode(bits));
+        mode(0o300).expect("a directory that does not read");
+        let opened = tod::stores::open_on(&data(&case), StoreClock::at(START).host());
+        mode(0o700).expect("the directory reads again");
+        opened.map(drop)
+    });
+    let refusal = opened.expect_err("a quarantined handle");
+    let quarantined = matches!(refusal, tod::stores::Error::Quarantined(_));
+    assert!(quarantined, "{refusal:?}");
+    case.finish();
+}
+
+fn unjoined(case: &Case) -> String {
+    let found = "hold the live spool failed with code 0";
+    format!("tod serve: {}\n", at(case, "spool", SPOOL, found))
+}
+
 /// The start waits out the spool's bound of 5,000 ms once, since no lock file lets the producer join.
 #[test]
 fn k12_a_refused_producer_keeps_each_main_file_and_each_log() {
@@ -338,9 +378,7 @@ fn k12_a_refused_producer_keeps_each_main_file_and_each_log() {
     let start = || support::spawn("child", crate::CHILD, case.root(), &LINE);
     let ran = laid.around("a start with no lock file", start);
     assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let found = "hold the live spool failed with code 0";
-    let line = format!("tod serve: {}\n", at(&case, "spool", SPOOL, found));
-    assert_eq!(crate::stderr(&ran), line);
+    assert_eq!(crate::stderr(&ran), unjoined(&case));
     let health = support::status(&case.layout());
     assert_eq!(health, support::unhealthy("spool"));
     let ran = word("status", &data(&case));
@@ -354,44 +392,140 @@ fn change_the_header(log: &Path) {
     fs::write(log, bytes).expect("the changed header");
 }
 
+fn changing(log: PathBuf) -> Stops {
+    let clears = AtomicUsize::new(0);
+    support::stops(move |stop| {
+        if let Stop::Cleared = stop
+            && clears.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            change_the_header(&log);
+        }
+    })
+}
+
+fn start_with(root: &Path, words: Vec<OsString>, stops: Stops) -> u8 {
+    let clock = StoreClock::at(START);
+    let host = support::host(&clock, support::done_at_first_wait(), stops);
+    support::entry(words, root, host)
+}
+
+#[test]
+fn changing_child() {
+    let Some((log, words)) = support::role() else {
+        return;
+    };
+    let root = std::env::current_dir().expect("the child's working directory");
+    let status = start_with(&root, words, changing(log.into()));
+    std::process::exit(i32::from(status));
+}
+
+fn unacknowledged(name: &str) -> Case {
+    let case = Case::new(name);
+    assert_eq!(crate::start(&case), 0);
+    let dir = data(&case).join(SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let last = spool.append(&support::source(), &support::arrival("a"));
+    last.expect("a delivery");
+    close_keeping(&dir, spool);
+    let files = files(&dir);
+    killed_at_its_first_wait("child", &case);
+    lay(&files);
+    laid(&case);
+    case
+}
+
 #[test]
 fn a_failed_second_step_is_refused_and_leaves_the_logs_behind_it() {
-    let parts = [(RECORDS, "stores"), (BLOBS, "stores"), (SPOOL, "spool")];
-    for (failing, (part, reason)) in parts.into_iter().enumerate() {
-        let case = Case::new("refused-second-step");
-        assert_eq!(crate::start(&case), 0);
-        let dir = data(&case).join(SPOOL);
-        let spool = IntakeSpool::open(&dir).expect("the case's handle");
-        spool
-            .append(&support::source(), &support::arrival("a"))
-            .expect("a delivery");
-        close_keeping(&dir, spool);
-        let unacknowledged = files(&dir);
-        killed_at_its_first_wait("child", &case);
-        lay(&unacknowledged);
-        laid(&case);
+    let refused = "the record store's adapter refused the store";
+    let unread = "the blob of no bytes does not read back: unavailable";
+    let step = "compare the log with the engine's index failed";
+    let parts = [
+        (
+            "stores",
+            "",
+            format!(": {refused}: {step}: other error, code 0"),
+        ),
+        (
+            "stores",
+            "/blobs",
+            format!(": {unread}: {step}: other error, code 0"),
+        ),
+        ("spool", "/spool", format!(": {step} with code 0")),
+    ];
+    for (failing, (reason, part, found)) in parts.into_iter().enumerate() {
+        let case = unacknowledged("refused-second-step");
         let compartment = compartment(&case);
         let name = compartment.to_str().expect("a UTF-8 name");
         let logs = [
             data(&case).join(RECORDS).join("store.db-wal"),
             PathBuf::from(format!("{name}-wal")),
-            dir.join("spool.db-wal"),
+            data(&case).join(SPOOL).join("spool.db-wal"),
         ];
-        let (changed, clears) = (logs[failing].clone(), AtomicUsize::new(0));
-        let stops = support::stops(move |stop| {
-            if let Stop::Cleared = stop
-                && clears.fetch_add(1, Ordering::SeqCst) == 1
-            {
-                change_the_header(&changed);
-            }
+        let log = logs[failing].to_str().expect("a UTF-8 name");
+        let behind = logs[failing + 1..].iter().flat_map(|log| {
+            let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
+            [log.clone(), main.expect("a UTF-8 name").into()]
         });
-        let clock = StoreClock::at(START);
-        let host = support::host(&clock, support::done_at_first_wait(), stops);
-        let status = support::entry(support::line(), case.root(), host);
+        let read = |at: PathBuf| (at.clone(), fs::read(at).expect("a file of a later store"));
+        let behind: Vec<_> = behind.map(read).collect();
+        let child = "service::refused_root::changing_child";
+        let ran = support::spawn(child, log, case.root(), &LINE);
+        let data = data(&case);
+        let line = format!("tod serve: {reason}: {}{part}{found}\n", data.display());
+        assert_eq!((ran.status.code(), crate::stderr(&ran)), (Some(1), line));
         let health = support::status(&case.layout());
-        assert_eq!((status, health), (1, support::unhealthy(reason)), "{part}");
-        let emptied = logs.map(|log| fs::metadata(log).map_or(0, |log| log.len()) == 0);
-        assert_eq!(emptied, [failing > 0, failing > 1, false], "{part}");
+        assert_eq!(health, support::unhealthy(reason), "{log}");
+        let lengths = logs.map(|log| fs::metadata(log).map_or(0, |log| log.len()));
+        let emptied = lengths.map(|length| length == 0);
+        assert_eq!(emptied, [failing > 0, failing > 1, false], "{lengths:?}");
+        for (at, bytes) in behind {
+            assert!(
+                fs::read(&at).is_ok_and(|now| now == bytes),
+                "{}",
+                at.display()
+            );
+        }
+        case.finish();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_refused_behind_its_first_write_closes_each_store_ahead_of_the_lease() {
+    use crate::support::watch::{CLOSE_NOWRITE, CLOSE_WRITE, Queue};
+    for reason in ["stores", "connections"] {
+        let case = unacknowledged("refused-close-order");
+        let [records, blobs, spool] = [RECORDS, BLOBS, SPOOL].map(|part| data(&case).join(part));
+        let stops = if reason == "stores" {
+            changing(records.join("store.db-wal"))
+        } else {
+            let kind = tod_core::ports::record_store::RecordKind::Connection.code();
+            let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+            let changed = run_keeping(&records.join(tod_store_sqlite::FILE_NAME), &sql);
+            assert_eq!(changed, 2, "the two connection rows");
+            support::no_stops()
+        };
+        let mains = [
+            records.join(tod_store_sqlite::FILE_NAME),
+            compartment(&case),
+            spool.join(tod_intake_spool::FILE_NAME),
+        ];
+        let watched = vec![data(&case), records, blobs, spool];
+        let mut queue = Queue::new(watched, CLOSE_WRITE | CLOSE_NOWRITE);
+        let status = start_with(case.root(), support::line(), stops);
+        let events = queue.drain();
+        let health = support::status(&case.layout());
+        assert_eq!((status, health), (1, support::unhealthy(reason)));
+        let last = |at: &Path| {
+            events
+                .iter()
+                .rposition(|(dir, _, name)| dir.join(name) == *at)
+        };
+        let lease = last(&data(&case)).expect("the lease's close");
+        for main in mains {
+            let closed = last(&main).expect("a store's close");
+            assert!(closed < lease, "{reason}: {}: {events:?}", main.display());
+        }
         case.finish();
     }
 }

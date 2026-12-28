@@ -192,15 +192,16 @@ struct Inner {
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
     stamp: Option<i64>,
-    /// `held` holds the store file's path until `fold` takes it, and `true` where `fold` raises the form level.
-    held: Option<(PathBuf, bool)>,
+    /// `holding` holds the store file's path until `fold` clears it, and `true` where `fold` raises the form level.
+    holding: Option<(PathBuf, bool)>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let (Some((main, _)), Some(connection)) = (self.held.take(), self.connection.take())
+        if let Some((main, _)) = self.holding.take()
+            && let Some(connection) = self.connection.take()
             && connection.close().is_ok()
         {
             clean_empty_log(&main, &File::sync_all);
@@ -514,19 +515,20 @@ impl SqliteStore {
     }
 
     pub fn fold(&self) -> Result<(), OpenError> {
-        let sync = &File::sync_all;
+        self.fold_by(&File::sync_all)
+    }
+
+    fn fold_by(&self, sync: SyncDir<'_>) -> Result<(), OpenError> {
         let mut inner = self.raw();
-        let Some((main, raises)) = inner.held.take() else {
-            let open = inner.connection.as_ref().map(drop);
-            return open.ok_or(OpenError::setting(OPEN_FILE));
+        let Some((main, rise)) = inner.holding.clone() else {
+            return Ok(());
         };
+        if inner.fault.is_some() {
+            return Err(OpenError::setting("fold a quarantined handle"));
+        }
         let connection = inner.connection.take();
-        let mut connection = connection.ok_or(OpenError::setting(OPEN_FILE))?;
-        let older = if raises {
-            Older::Migrate
-        } else {
-            Older::AsFound
-        };
+        let mut connection = connection.ok_or(OpenError::setting("fold a closed handle"))?;
+        let older = if rise { Older::Migrate } else { Older::AsFound };
         let checked = gate(&main, sync).and_then(|filled| {
             let (steps, wait) = (layout::STEPS, Some(BUSY_TIMEOUT));
             validate(&mut connection, steps, older, &main, filled, sync, wait)
@@ -537,6 +539,7 @@ impl SqliteStore {
         inner.connection = folded.connection.take();
         (inner.meta, inner.log) = (folded.meta, folded.log.take());
         inner.schema.clone_from(&folded.schema);
+        inner.holding = None;
         Ok(())
     }
 
@@ -651,7 +654,7 @@ impl SqliteStore {
         let store = Self::settle(connection, clock, keep, true, Some(&path), checked, sync)?;
         let store = store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT);
         if let Older::Held { raises } = older {
-            store.raw().held = Some((path, raises));
+            store.raw().holding = Some((path, raises));
         }
         Ok(store)
     }
@@ -890,7 +893,7 @@ impl SqliteStore {
                 log,
                 counted: BTreeMap::new(),
                 stamp: None,
-                held: None,
+                holding: None,
                 _share: None,
             }),
             clock,
@@ -998,14 +1001,14 @@ fn validate(
         }
         Older::Migrate | Older::AsFound | Older::Held { .. } => {}
     }
-    if filled && matches!(older, Older::Held { .. }) {
+    if filled && !matches!(older, Older::Held { .. }) {
+        empty_log(connection, main, sync, wait)?;
+    } else if filled && gate(main, sync)? {
         let (log, _) =
             first_byte(&sidecar(main, "-wal"), false).map_err(OpenError::io(SYNC_LOG))?;
         locked(connection, |frame| {
             prefix(main, &log, frame, &Unwritten(&log)).map(drop)
         })?;
-    } else if filled {
-        empty_log(connection, main, sync, wait)?;
     }
     Ok((meta, schema))
 }

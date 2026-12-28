@@ -531,22 +531,6 @@ pub fn judge(
     judge_with(data, uid, store_clock, lease, fns, open_stores, |_| Ok(()))
 }
 
-/// `judge_as_found` preserves the record store's form level.
-///
-/// # Errors
-///
-/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_as_found_on` returns an error.
-pub fn judge_as_found(
-    data: &Path,
-    uid: u32,
-    store_clock: &HostClock,
-    lease: Lock,
-    fns: HostFns,
-) -> Result<Opened, Refusal> {
-    let open_stores = stores::open_held_as_found_on;
-    judge_with(data, uid, store_clock, lease, fns, open_stores, |_| Ok(()))
-}
-
 /// `judge_with` passes the pinned descriptor path to `repair` and opens the destination on that path only if
 /// `repair` succeeds.
 fn judge_with(

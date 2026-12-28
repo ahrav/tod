@@ -54,14 +54,16 @@ fn killed_life(case: &Case, ids: &[&str]) {
     let spool = IntakeSpool::open(&part(case, SPOOL)).expect("the case's handle");
     let triage = SourceId::new("triage").expect("a source");
     for id in ids {
-        let last = spool.append(&triage, &support::arrival(id));
-        last.expect("a triage delivery");
+        for source in [&triage, &support::source()] {
+            let last = spool.append(source, &support::arrival(id));
+            last.expect("a delivery");
+        }
     }
     drop(spool);
     killed_at_its_first_wait("refused_root::child", case);
 }
 
-/// A root that a first configured start made and whose service took one triage delivery in and ended by signal 9.
+/// The first configured start creates the root. The service ingests one delivery per source before SIGKILL terminates it.
 fn killed(name: &str) -> Case {
     let case = Case::new(name);
     assert!(started(&case, configured::names()), "a first start");
@@ -73,10 +75,7 @@ fn laid(case: &Case) -> Laid {
     let laid = Laid::of(case);
     let logs = laid.logs();
     let framed = logs.iter().filter(|(_, length)| *length > 32).count();
-    assert_eq!(
-        framed, 3,
-        "the record store, the spool and triage: {logs:?}"
-    );
+    assert_eq!((logs.len(), framed), (4, 4), "{logs:?}");
     laid
 }
 
@@ -150,6 +149,7 @@ fn a_start_with_no_key_reference_has_stored_the_connection_rows_and_raised_the_l
     let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
     let lowered = run_keeping(&main, "UPDATE meta SET form_level = 2");
     assert_eq!(lowered, 1, "the meta row");
+    laid(&case);
     let mut command = support::rerun("root::child", "configured", case.root(), &LINE);
     let mut references = support::references();
     references.key = None;
@@ -159,6 +159,9 @@ fn a_start_with_no_key_reference_has_stored_the_connection_rows_and_raised_the_l
     let line = "tod serve: listener: the key reference: absent\n";
     assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
     assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let left = Laid::of(&case);
+    let logs = left.logs();
+    assert!(logs.iter().all(|(_, length)| *length == 0), "{logs:?}");
     let store = rusqlite::Connection::open(main).expect("a connection of the case");
     let read = |sql: &str| store.query_row(sql, [], |row| row.get::<_, i64>(0));
     let level = read("SELECT form_level FROM meta");

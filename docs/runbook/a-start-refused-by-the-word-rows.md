@@ -263,7 +263,7 @@ of the blob store where single files were laid (`a-copy-of-the-data-directory.md
 
     copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
 
-Good end: status 0 with the path. The files and directories are those that a start asks for (`judge`,
+Good end: status 0 with the path. The files and directories are those that a start asks for (`first_steps`,
 `crates/tod/src/serve/setup.rs`). Write down when the copy was taken: the arrivals since then are the loss. At any other
 end the path is wrong or the copy lacks a part: correct the path and run the command again, or stop.
 

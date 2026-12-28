@@ -250,11 +250,11 @@ mod root;
 mod tests;
 mod write;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -294,7 +294,6 @@ pub struct FsBlobStore {
     /// its failed open.
     root_handle: Result<File, Fault>,
     puts: AtomicU64,
-    holding: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -302,6 +301,8 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
+    /// `holding` records compartments for which `compare_held` returned `Ok` during `read`.
+    holding: Option<BTreeSet<CompartmentId>>,
     /// The count in frames of 1,024-byte pages from which the handle's pass is due; a file of other pages counts
     /// the same bytes in its own pages, as [`Compartment::pass_at`] gives. The reading behind a commit that opens
     /// the byte gate runs a `FULL` pass where its row is not busy and the log holds more frames than the mark.
@@ -348,10 +349,10 @@ impl FsBlobStore {
             remove: |path| fs::remove_file(path),
             root_handle,
             puts: AtomicU64::new(0),
-            holding: AtomicBool::new(false),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
+                holding: None,
                 threshold: write::THRESHOLD,
                 bound: write::LOG_BOUND,
             }),

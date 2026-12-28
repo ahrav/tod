@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::collections::BTreeSet;
 
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Params, Row};
@@ -8,7 +8,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{Failure, read_failure};
 use crate::write::{FIRST_USE, finish, quarantined};
-use crate::{Compartment, Durability, FsBlobStore};
+use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
 
@@ -75,9 +75,21 @@ impl FsBlobStore {
         {
             return Err(quarantined(fault));
         }
+        let holding = state.holding.as_ref();
+        let compared = holding.map(|compared| compared.contains(&compartment));
+        let mut passed = false;
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
-                let used = self.use_first(compartment, entry);
+                let owed = self.durability == Durability::Full
+                    && !entry.used
+                    && compared != Some(true)
+                    && self.compare_root().is_ok();
+                let used = match compared {
+                    _ if !owed => Ok(()),
+                    None => self.first_use(compartment, entry, &self.sync),
+                    Some(_) => self.compare_held(compartment, entry),
+                };
+                passed = owed && used.is_ok();
                 used.and_then(|()| {
                     let connection = &entry.connection;
                     let read = match sql {
@@ -93,35 +105,42 @@ impl FsBlobStore {
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
+        if let Some(compared) = state.holding.as_mut().filter(|_| passed) {
+            compared.insert(compartment);
+        }
         finish(&mut state, compartment, read)
     }
 
-    fn use_first(
-        &self,
-        compartment: CompartmentId,
-        entry: &mut Compartment,
-    ) -> Result<(), Failure> {
-        let full = self.durability == Durability::Full;
-        if full && !entry.used && self.compare_root().is_ok() {
-            self.first_use(compartment, entry, &self.sync)?;
-        }
-        Ok(())
-    }
-
-    /// While `holding` is set, `first_use` opens the log read-only.
+    /// During a hold under `Durability::Full`, a read calls `compare_held` when `entry.used` is false, the compartment
+    /// is absent from the hold's set, and `compare_root` succeeds.
     pub fn hold(&self) {
-        self.holding.store(true, Ordering::Relaxed);
+        self.lock().holding = Some(BTreeSet::new());
     }
 
+    /// Under `Durability::Full`, `release` calls `compare_root` for each unused open entry it reaches and calls
+    /// `first_use` only if `compare_root` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// If `state.fault` is set, `release` returns `quarantined(fault)`. During the scan, `release` stops at the first
+    /// error from `finish`.
     pub fn release(&self) -> Result<(), PortError> {
-        self.holding.store(false, Ordering::Relaxed);
         let mut state = self.lock();
-        let read: Vec<CompartmentId> = state.open.keys().copied().collect();
-        for compartment in read {
-            let entry = state.open.get_mut(&compartment);
-            let used = entry.map_or(Ok(()), |entry| self.use_first(compartment, entry));
+        if let Some(fault) = state.fault {
+            return Err(quarantined(fault));
+        }
+        let open: Vec<CompartmentId> = state.open.keys().copied().collect();
+        for compartment in open {
+            let used = match state.open.get_mut(&compartment) {
+                Some(entry) if self.durability == Durability::Full && !entry.used => self
+                    .compare_root()
+                    .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))
+                    .and_then(|()| self.first_use(compartment, entry, &self.sync)),
+                _ => Ok(()),
+            };
             finish(&mut state, compartment, used)?;
         }
+        state.holding = None;
         Ok(())
     }
 }

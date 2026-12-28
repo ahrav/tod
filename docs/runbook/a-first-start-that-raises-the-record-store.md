@@ -113,7 +113,8 @@ ticket on, a start that the spool's open, the blob root, the sink, the registrat
 level, where no layout step was pending. These have raised the store: a start refused at the later log steps of the blob
 store and of the spool, at the connections writer, the client's directory, the listener, the gate or the agent's set-up,
 and one that is killed behind the raise's commit. A line does not always tell the two apart: a later log step prints its
-store's own words.
+store's own words. The record store's own later step can fail ahead of the raise's commit or behind it, and its line opens
+as the line of its open does.
 
 In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's

@@ -103,6 +103,10 @@ impl FsBlobStore {
         if let Some(fault) = state.fault {
             return Err(quarantined(fault));
         }
+        if state.holding.is_some() {
+            let detail = "a held store puts nothing ahead of its release";
+            return Err(PortError::new(PortErrorKind::Unavailable, detail));
+        }
         let written = self.write(&mut state, compartment, rows);
         finish(&mut state, compartment, written)
     }
@@ -210,30 +214,23 @@ impl FsBlobStore {
             Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
         };
         let path = self.path(compartment);
-        let back = (!self.holding.load(Ordering::Relaxed)).then_some(sync);
         let log = log_entry(&sidecar(&path, "-wal"), |path| {
-            let write = back.is_some();
-            File::options().read(true).write(write).open(path)
+            File::options().read(true).write(true).open(path)
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
         let step = if held {
             let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
-            rewrite(&entry.connection, &log, index, back, failed).and_then(|()| match back {
-                Some(_) => empty(&mut entry.connection, entry.wait),
-                None => Ok(()),
-            })
+            rewrite(&entry.connection, &log, index, Some(sync), failed)
+                .and_then(|()| empty(&mut entry.connection, entry.wait))
         } else {
             Ok(())
         };
-        let step = step.and_then(|()| back.map_or(Ok(()), |sync| sync(&log).map_err(failed)));
+        let step = step.and_then(|()| sync(&log).map_err(failed));
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
         step?;
-        if back.is_none() {
-            return Ok(());
-        }
         if let Some(close) = entry.close {
             let restored = entry
                 .connection
@@ -242,6 +239,26 @@ impl FsBlobStore {
         }
         entry.used = true;
         Ok(())
+    }
+
+    /// `compare_held` makes the comparison of `first_use` read-only and leaves the first use owed.
+    pub(crate) fn compare_held(
+        &self,
+        compartment: CompartmentId,
+        entry: &Compartment,
+    ) -> Result<(), Failure> {
+        let failed = |error| Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable);
+        let path = self.path(compartment);
+        let log = log_entry(&sidecar(&path, "-wal"), |path| File::open(path))?.map_err(failed)?;
+        if log.read_at(&mut [0; 1], 0).map_err(failed)? == 0 {
+            return Ok(());
+        }
+        let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
+        let step = rewrite(&entry.connection, &log, index, None, failed);
+        if step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+            drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+        }
+        step
     }
 }
 

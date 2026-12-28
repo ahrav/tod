@@ -4,10 +4,10 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
-use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
 use super::{clock, connect, fresh, remove, subject};
-use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore, layout, sidecar};
+use crate::{ErrorClass, FILE_NAME, Older, OpenError, Phase, Share, SqliteStore, layout, sidecar};
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
@@ -66,11 +66,15 @@ fn k6_a_first_step_whose_directory_sync_fails_leaves_the_main_file_and_the_log_a
     let before = main_and_log(&dir);
     let open = |path: &Path| File::open(path);
     let sync = |_: &File| Err(std::io::Error::from_raw_os_error(5));
-    let older = crate::Older::Held { raises: true };
+    let older = Older::Held { raises: true };
     let store = SqliteStore::enter_by(&dir, clock(), older, &open, &sync).expect("a handle");
     let fault = store.fault().expect("the failed sync's fault");
     let found = (fault.phase(), fault.class(), fault.code());
     assert_eq!(found, (Phase::DirectorySync, ErrorClass::Io, 5));
+    let (step, class, code) = ("fold a quarantined handle", ErrorClass::Other, 0);
+    let refusal = OpenError::Failed { step, class, code };
+    assert_eq!(store.fold(), Err(refusal));
+    assert!(holds_the_record(&store), "a quarantined handle reads");
     drop(store);
     assert!(main_and_log(&dir) == before, "the store file and the log");
     remove(&dir);
@@ -107,6 +111,90 @@ fn a_fold_empties_the_log_and_the_handle_commits_and_closes_as_an_open_one() {
     drop(store);
     assert_eq!(log_length(&dir), None, "the last close removes the log");
     remove(&dir);
+}
+
+#[test]
+fn a_held_handle_refuses_a_commit_and_commits_behind_its_fold() {
+    for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+        let dir = killed("held-commit");
+        let before = main_and_log(&dir);
+        let store = held(&dir, clock()).expect("a held handle");
+        assert_eq!(store.commit(put(2)), Err(CommitError::Unavailable));
+        assert_eq!(store.fault(), None);
+        assert!(main_and_log(&dir) == before);
+        store.fold().expect("the second step");
+        assert_eq!(store.commit(put(2)), Ok(()));
+        drop(store);
+        remove(&dir);
+    }
+}
+
+#[test]
+fn a_first_step_refuses_a_log_that_gained_a_second_name_behind_the_gate() {
+    let dir = killed("held-linked-log");
+    let (main, sync) = (file(&dir, ""), File::sync_all);
+    let share = Share::take(&fs::metadata(&main).expect("the store file"));
+    let validated = || {
+        let mut store = connect(&dir);
+        let kept = store.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        kept.expect("the close checkpoint is off");
+        let older = Older::Held { raises: true };
+        crate::validate(&mut store, layout::STEPS, older, &main, true, &sync, None).map(drop)
+    };
+    let before = main_and_log(&dir);
+    assert_eq!(validated(), Ok(()), "one name");
+    let second = dir.join("second");
+    fs::hard_link(file(&dir, "-wal"), &second).expect("a second name");
+    assert_eq!(validated(), Err(OpenError::NotRegularFile));
+    fs::remove_file(second).expect("the second name goes");
+    drop(share);
+    assert!(main_and_log(&dir) == before);
+    remove(&dir);
+}
+
+#[test]
+fn a_fold_whose_sync_fails_closes_the_handle_and_its_drop_changes_nothing() {
+    let failed = || Err(std::io::Error::from_raw_os_error(5));
+    let behind_the_pass = |log: &File| match log.metadata()?.len() {
+        0 => failed(),
+        _ => Ok(()),
+    };
+    let syncs: [(crate::SyncDir<'_>, bool); 2] = [(&|_| failed(), false), (&behind_the_pass, true)];
+    for (sync, passed) in syncs {
+        let dir = killed("held-fold-sync");
+        let before = main_and_log(&dir);
+        let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+        let (step, class, code) = ("sync the store's log", ErrorClass::Io, 5);
+        assert_eq!(
+            store.fold_by(sync),
+            Err(OpenError::Failed { step, class, code })
+        );
+        let left = main_and_log(&dir);
+        assert_eq!(left == before, !passed);
+        assert_eq!(
+            log_length(&dir) == Some(0),
+            passed,
+            "the pass empties the log"
+        );
+        let (step, class) = ("fold a closed handle", ErrorClass::Other);
+        let closed = OpenError::Failed {
+            step,
+            class,
+            code: 0,
+        };
+        assert_eq!(store.fold(), Err(closed), "a second call");
+        let read = store.get(&subject(1).key()).expect_err("a closed handle");
+        assert_eq!(
+            read.detail(),
+            "this handle closed its connection at a failed fold"
+        );
+        drop(store);
+        assert!(main_and_log(&dir) == left, "behind the drop");
+        assert!(holds_the_record(
+            &SqliteStore::open(&dir, clock()).expect("open")
+        ));
+        remove(&dir);
+    }
 }
 
 #[test]
@@ -147,6 +235,7 @@ fn a_pending_layout_step_is_named_by_a_held_handle_run_by_its_fold_and_refused_a
     assert!(main_and_log(&dir) == before, "the first steps");
     store.fold().expect("the second step");
     assert!(!store.layout_pending() && holds_the_record(&store));
+    store.commit(put(2)).expect("a commit over the new layout");
     drop(store);
     remove(&dir);
 }

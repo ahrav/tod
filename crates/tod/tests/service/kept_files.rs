@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use rusqlite::config::DbConfig;
 
@@ -16,6 +17,19 @@ use crate::support::{self, Case, Ran};
 
 /// The length of an index that the engine made for a log of at most 4,062 frames: one region of 32 KiB.
 const INDEX: usize = 32_768;
+
+fn page_size() -> usize {
+    const AT_PAGESZ: usize = 6;
+    let vector = fs::read("/proc/self/auxv").expect("the auxiliary vector");
+    let (words, _) = vector.as_chunks::<{ size_of::<usize>() }>();
+    let words: Vec<_> = words
+        .iter()
+        .map(|word| usize::from_ne_bytes(*word))
+        .collect();
+    let mut entries = words.as_chunks::<2>().0.iter();
+    let size = entries.find(|entry| entry[0] == AT_PAGESZ);
+    size.expect("the page size's entry")[1]
+}
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
@@ -62,17 +76,18 @@ pub struct Laid {
     data: PathBuf,
     files: Files,
     pub masked: Option<(PathBuf, u32)>,
+    pub changing: Option<PathBuf>,
 }
 
 impl Laid {
     pub fn of(case: &Case) -> Self {
         let data = case.layout().data().to_path_buf();
         let files = files(&data);
-        let masked = None;
         Self {
             data,
             files,
-            masked,
+            masked: None,
+            changing: None,
         }
     }
 
@@ -86,9 +101,13 @@ impl Laid {
     /// bytes, and that beside each log with bytes its index stands by name at `INDEX` bytes.
     pub fn stands(&self, what: &str) {
         let found = files(&self.data);
+        let changing = |at: &Path| {
+            let dir = self.changing.as_ref();
+            dir.is_some_and(|dir| at.starts_with(dir))
+        };
         let read = |files: &Files| -> Files {
             let empty = |at: &Path, bytes: &[u8]| named(at, "-wal") && bytes.is_empty();
-            let files = files.iter();
+            let files = files.iter().filter(|(at, _)| !changing(at));
             let files = files.filter(|(at, bytes)| !named(at, "-shm") && !empty(at, bytes));
             files
                 .map(|(at, bytes)| (at.clone(), bytes.clone()))
@@ -102,11 +121,26 @@ impl Laid {
             assert_eq!(now.len(), bytes.len(), "{what}: the length of {at}");
             assert!(now == bytes, "{what}: the bytes of {at}");
         }
-        for (log, _) in self.logs().iter().filter(|(_, length)| *length > 0) {
-            let name = log.to_str().expect("a UTF-8 name").replace("-wal", "-shm");
+        let length = INDEX.max(page_size());
+        for log in laid.keys().filter(|at| named(at, "-wal")) {
+            let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
+            let name = format!("{}-shm", main.expect("a UTF-8 name"));
             let index = found.get(Path::new(&name)).map(Vec::len);
-            assert_eq!(index, Some(INDEX), "{what}: {name}");
+            assert_eq!(index, Some(length), "{what}: {name}");
         }
+    }
+
+    fn written(&self) -> Vec<(&Path, SystemTime)> {
+        let kept = |(at, bytes): &(&PathBuf, &Vec<u8>)| {
+            let changing = self.changing.as_ref();
+            !changing.is_some_and(|dir| at.starts_with(dir))
+                && !named(at, "-shm")
+                && !bytes.is_empty()
+        };
+        let kept = self.files.iter().filter(kept);
+        let written = |at: &Path| fs::metadata(at).and_then(|found| found.modified());
+        kept.map(|(at, _)| (at.as_path(), written(at).expect("a file's time")))
+            .collect()
     }
 
     /// Lays the root, runs `run` and asserts that the root stands as laid.
@@ -120,11 +154,13 @@ impl Laid {
         if let Some((at, bits)) = &self.masked {
             mode(at, *bits);
         }
+        let before = self.written();
         let ran = run();
         if let Some((at, _)) = &self.masked {
             mode(at, 0o600);
         }
         self.stands(what);
+        assert_eq!(self.written(), before, "{what}: the last writes");
         ran
     }
 

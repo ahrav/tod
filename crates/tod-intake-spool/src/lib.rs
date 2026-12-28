@@ -227,8 +227,8 @@ struct Indexed {
     #[cfg(test)]
     waits: usize,
     sole: Option<File>,
-    /// While `held` is set, `compare` checks the log read-only, and dropping the last sole handle preserves the log.
-    held: bool,
+    /// While `holding` is set, `compare` checks the log read-only, and dropping the last sole handle preserves the log.
+    holding: bool,
     /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
     /// `Share::drop` releases them.
     closing: usize,
@@ -268,8 +268,8 @@ impl Share {
         read(list.entry(self.0).or_default())
     }
 
-    fn held(&self) -> bool {
-        self.with(|entry| entry.held)
+    fn holding(&self) -> bool {
+        self.with(|entry| entry.holding)
     }
 
     fn clear(self) -> Result<Self, OpenError> {
@@ -424,7 +424,7 @@ impl Drop for IntakeSpool {
             let last = sole
                 && entry.closing == entry.shares
                 && !entry.faulted
-                && !entry.held
+                && !entry.holding
                 && entry.gate.is_none();
             if last {
                 entry.gate = Some(std::thread::current().id());
@@ -744,17 +744,22 @@ impl IntakeSpool {
         Self::enter_by(Some(lock), dir, connect, hold, sync, now, sleep_to_retry)
     }
 
-    /// If `empty_log` fails, `fold` restores `entry.held` to `true`, so dropping the last sole handle preserves the log.
+    /// If `empty_log` fails, `fold` restores `entry.holding` to `true`, so dropping the last sole handle preserves the log.
     pub fn fold(&self) -> Result<(), OpenError> {
         let mut slot = self.lock();
         let (step, code) = (CLOSED, 0);
         let connection = slot.as_mut().ok_or(OpenError::Failed { step, code })?;
-        if connection.file(|entry| std::mem::take(&mut entry.held)) != Some(true) {
+        let share = connection.indexed.as_ref().ok_or(MISMATCH)?;
+        let _gate = Gate(Some(share.0));
+        let turn = share.turn(Asker::Ack, std::time::Instant::now(), BUSY_TIMEOUT);
+        let (step, code) = (EMPTY, 5);
+        turn.ok_or(OpenError::Failed { step, code })?;
+        if !share.with(|entry| std::mem::take(&mut entry.holding)) {
             return Ok(());
         }
-        let (share, owed) = (connection.indexed.as_ref(), Owed::Bytes);
+        let (share, owed) = (Some(share), Owed::Stood);
         let folded = empty_log(&mut connection.db, share, &self.path, owed, &self.log_sync);
-        connection.file(|entry| entry.held = folded.is_err());
+        connection.file(|entry| entry.holding = folded.is_err());
         folded
     }
 
@@ -1024,7 +1029,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            connection.file(|entry| entry.held = lock == Lock::Held);
+            connection.file(|entry| entry.holding = lock == Lock::Held);
             empty_log(
                 &mut connection.db,
                 connection.indexed.as_ref(),
@@ -1710,7 +1715,7 @@ fn empty_log(
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
         rewrite(connection, share, path, &log, sync)?;
-        if share.is_some_and(Share::held) {
+        if share.is_some_and(Share::holding) {
             return Ok(());
         }
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
@@ -1769,8 +1774,8 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
-    let held = share.is_some_and(Share::held);
-    let back = |bytes: &[u8], at| match held {
+    let holding = share.is_some_and(Share::holding);
+    let back = |bytes: &[u8], at| match holding {
         true => Ok(()),
         false => log.write_all_at(bytes, at).map_err(&io),
     };
@@ -1819,7 +1824,7 @@ fn compare(
     if sum != (word(24), word(28)) {
         return Err(MISMATCH);
     }
-    if held {
+    if holding {
         return Ok(());
     }
     sync(log).map_err(&io)
@@ -1889,6 +1894,8 @@ fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, F
     let begun = match share.map(|share| share.turn(asker, started, timeout)) {
         Some(Some(true)) => return Err(Fault::Closed),
         Some(None) => Err(held()),
+        // `turn` waits for a running `fold` to release the gate before `Share::holding` reads the flag.
+        _ if share.is_some_and(Share::holding) => Err(held()),
         None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
                 Err(error) if busy(&error) && started.elapsed() < timeout => {
