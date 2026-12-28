@@ -487,6 +487,98 @@ fn a_triage_cursor_past_the_spool_s_last_position_ends_the_start() {
     case.finish();
 }
 
+fn moved(case: &Case, source: &str, position: Position) {
+    let records = opened(case);
+    let (mut cursor, _) = configured::registered(&records, source);
+    let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+    let version = row.expect("a read").expect("the cursor").version();
+    cursor.position = position;
+    let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+    records.commit(planted).expect("the planted cursor");
+}
+
+#[test]
+fn a_cursor_of_either_source_past_its_last_position_keeps_the_spool_s_log() {
+    let case = Case::new("start-cursor-log-kept");
+    wired(&case);
+    let dir = case.layout().data().join(SPOOL);
+    let main = dir.join(tod_intake_spool::FILE_NAME);
+    let log = dir.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let [held, triage] = ["intake", "triage"].map(|name| SourceId::new(name).expect("a source"));
+    let append = |id| spool.append(&triage, &support::arrival(id));
+    let base = spool.last(&held).expect("the last position");
+    let last = append("a").expect("a triage delivery");
+    let admitted = std::fs::read(&log).expect("the log").len();
+    let lost = append("b").expect("a second triage delivery");
+    let [file, mut bytes] = [&main, &log].map(|path| std::fs::read(path).expect("a file"));
+    drop(spool);
+    bytes.pop();
+    assert!(bytes.len() > admitted, "bytes behind the admitted frames");
+    std::fs::write(&main, &file).expect("the spool's file");
+    std::fs::write(&log, &bytes).expect("the log short of its last byte");
+    let found = IntakeSpool::last_as_found(&dir, &triage).expect("a sound log");
+    assert_eq!(
+        found, last,
+        "the second append is behind the admitted frames"
+    );
+
+    let files = || {
+        let mut names = Vec::new();
+        support::files_under(&dir, &mut names);
+        names.retain(|name| !name.to_string_lossy().ends_with("-shm"));
+        names.sort();
+        let read = |name: PathBuf| (std::fs::read(&name).expect("a file"), name);
+        names.into_iter().map(read).collect::<Vec<_>>()
+    };
+    let laid = files();
+    let refused = |stored: Position, last: Position| {
+        let (stored, last) = (stored.get(), last.get());
+        let found = format!("the stored cursor {stored} stands past the last position {last}");
+        refuses_at(&case, "configured", ("spool", SPOOL), &found);
+        assert!(files() == laid, "the spool's files behind a start: {found}");
+        for name in ["status", "replace-spool"] {
+            let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
+            word.arg(name).arg(case.layout().data());
+            let ran = support::ran_with(word, name, "");
+            let at = dir.display();
+            let line = format!("tod {name}: the stores did not open: spool: {at}: {found}\n");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            assert_eq!(ran.status.code(), Some(1), "{name}: {found}");
+            assert!(files() == laid, "the spool's files behind {name}: {found}");
+        }
+    };
+    moved(&case, "triage", lost);
+    refused(lost, last);
+    moved(&case, "intake", last);
+    refused(last, base);
+    moved(&case, "intake", Position::START);
+    moved(&case, "triage", Position::START);
+    assert_eq!(judged(&case), Ok(()), "the cursors alone were refused");
+    case.finish();
+}
+
+#[test]
+fn a_cursor_past_its_last_position_is_refused_beside_a_held_lock_file_of_the_spool() {
+    let case = Case::new("start-cursor-lock-held");
+    wired(&case);
+    let dir = case.layout().data().join(SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    let last = spool.last(&triage).expect("the last position");
+    drop(spool);
+    let above = Position::new(last.get() + 1).expect("a position");
+    moved(&case, "triage", above);
+    let lock = std::fs::File::open(dir.join(tod_intake_spool::LOCK_FILE));
+    let lock = lock.expect("the spool's lock file");
+    lock.lock().expect("the case holds the lock file");
+    let (stored, last) = (above.get(), last.get());
+    let found = format!("the stored cursor {stored} stands past the last position {last}");
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    drop(lock);
+    case.finish();
+}
+
 #[test]
 fn a_triage_acknowledgement_above_the_stored_cursor_ends_the_start() {
     use tod_core::ports::intake::Intake;
@@ -577,6 +669,53 @@ fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigure
     );
     let out = String::from_utf8_lossy(&ran.stdout);
     assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    case.finish();
+}
+
+#[test]
+fn child_of_a_triage_scope_that_fails_to_read() {
+    let Some((_, words)) = support::role() else {
+        return;
+    };
+    configured::close_inherited();
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let (references, client) = support::given();
+    let wait = support::done_at_first_wait();
+    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    host.on_launch = configured::child("fixed");
+    let layout = Layout::new(&dir).expect("the case root resolves");
+    let read = support::guarded_read();
+    let once = Once::new();
+    host.read_wait = Box::new(move |ended, within| {
+        once.call_once(|| {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            let scope = Key::Scope(configured::registered(&records, "triage").1.id);
+            drop(records);
+            let store = layout.data().join("records").join("store.db");
+            let store = rusqlite::Connection::open(store).expect("the case's connection");
+            let sql = "UPDATE record SET body = x'00' WHERE kind = ?1 AND key = ?2";
+            let row = rusqlite::params![scope.kind().code(), scope.to_bytes()];
+            assert_eq!(store.execute(sql, row), Ok(1), "the scope of triage");
+        });
+        read(ended, within)
+    });
+    let status = tod::serve::entry(words, &dir, host, references, &client, Names::default());
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_triage_scope_that_fails_to_read_behind_the_check_answers_the_cap_s_line() {
+    let case = Case::new("start-scope-bytes");
+    wired(&case);
+    let child = "root::child_of_a_triage_scope_that_fails_to_read";
+    let ran = support::spawn(child, "a scope that fails to read", case.root(), &LINE);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let records = case.layout().data().join(tod::stores::RECORDS);
+    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
+    let line = format!("tod serve: stores: {}: {found}\n", records.display());
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
     case.finish();

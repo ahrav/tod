@@ -44,7 +44,11 @@ fn hosted(
     }
     match ended {
         Ended::Stepped => Exit::Ran,
-        Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+        Ended::NoStep
+        | Ended::NoResult(..)
+        | Ended::OutsideTest
+        | Ended::UnitInTest
+        | Ended::NoRunner => Exit::Failed,
     }
 }
 
@@ -109,7 +113,7 @@ fn main() -> ExitCode {
         }
         Ok(Line::PeerForTriage(words, unit, inputs)) => {
             drop(out);
-            hosted(words, Some(unit), Some(inputs), &mut err)
+            hosted(words, unit, Some(inputs), &mut err)
         }
         Ok(Line::Serve(words)) => {
             drop((out, err));

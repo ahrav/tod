@@ -25,6 +25,10 @@ pub fn intake_connection() -> ConnectionId {
     ConnectionId::new(INTAKE_CONNECTION).expect("`INTAKE_CONNECTION` is a label")
 }
 
+/// When `chunk.seeking`, `end == start`, and `cursor.last_failure.is_none()`, `take_chunk` preserves an existing
+/// `cursor.checked_at` up to `cursor.stale_after_ms / FRESH_SHARE` milliseconds old.
+const FRESH_SHARE: u64 = 64;
+
 enum Unread {
     Failed(IntakeFailure, u64),
     Refused,
@@ -39,6 +43,7 @@ struct DatedPrefix {
 struct Chunk {
     limit: usize,
     prefix: Option<DatedPrefix>,
+    seeking: bool,
 }
 
 /// `Taking` holds one source's `Chunk` and its count of deliveries still to take across calls of `take`.
@@ -54,8 +59,19 @@ impl Taking {
             chunk: Chunk {
                 limit: 0,
                 prefix: None,
+                seeking: false,
             },
         }
+    }
+
+    /// For a seeking pass, `take_chunk` preserves the stored cursor when `end == start`,
+    /// `cursor.last_failure.is_none()`, and `cursor.checked_at` is at most `cursor.stale_after_ms / FRESH_SHARE`
+    /// milliseconds older than the chunk's `self.now()` reading; see
+    /// `docs/decisions/589-a-seeking-pass-spares-the-commit-of-a-fresh-good-check.md`.
+    pub(crate) const fn seeking(max: usize) -> Self {
+        let mut taking = Self::new(max);
+        taking.chunk.seeking = true;
+        taking
     }
 
     /// `Ok(true)` tells the caller to take another chunk from `source`.
@@ -136,6 +152,7 @@ impl Kernel {
             if prefix.remaining == 0 {
                 chunk.prefix = None;
             } else {
+                // A chunk that consumes no delivery is the last chunk of its `Taking`.
                 prefix.version += 1;
             }
         }
@@ -178,6 +195,17 @@ impl Kernel {
             return Err(KernelError::Unavailable);
         }
         let checked_at = self.now()?;
+        let fresh = |at: Timestamp| {
+            let age = checked_at.as_millis().checked_sub(at.as_millis());
+            age.is_some_and(|age| age <= cursor.stale_after_ms / FRESH_SHARE)
+        };
+        if chunk.seeking
+            && end == start
+            && cursor.last_failure.is_none()
+            && cursor.checked_at.is_some_and(fresh)
+        {
+            return Ok(Plan::Done(Ok(IntakeOutcome::new(Vec::new(), 0, end))));
+        }
         // `seen` catches repeated delivery keys within the chunk even when the first arrival is still pending.
         // `witness` calls `event_by_delivery` once per distinct delivery key in the chunk. The commit checks each
         // event found at the version its lookup read, so a found event that a peer changed since the lookup makes
