@@ -249,11 +249,15 @@ fn child() {
             PassKind::Relayed(_) => kinds[4] += 1,
         }
     });
+    let wake_at_stop = wake.clone();
+    let stop_asked = tod_host_os::signals::on_stop(move || wake_at_stop());
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
         wake,
+        stop_asked: Arc::new(stop_asked.expect("the stop signals are caught")),
         stops,
+        on_launch: Arc::new(|launch| launch),
         fns: HostFns::system(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: Box::new(tod_reference_reader::Ended::within),
@@ -267,7 +271,14 @@ fn child() {
     let port = std::env::var(PORT).unwrap_or_else(|_| "0".to_owned());
     let line = support::LINE.map(|word| if word == "0" { port.as_str() } else { word });
     note(&mut open(), &format!("entry {}", std::process::id()));
-    let status = tod::serve::entry(support::words(&line), &root, host, names, &client);
+    let status = tod::serve::entry(
+        support::words(&line),
+        &root,
+        host,
+        names,
+        &client,
+        Default::default(),
+    );
     note(&mut open(), &format!("left {status}"));
     std::process::exit(i32::from(status));
 }

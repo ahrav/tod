@@ -3712,7 +3712,9 @@ impl Began {
 }
 
 fn mark_text(root: &Path) -> String {
-    match std::fs::read(data(root).join("mark")) {
+    let beside = data(root).parent().map(|home| home.join("reached"));
+    let beside = beside.filter(|path| path.exists());
+    match std::fs::read(beside.unwrap_or_else(|| data(root).join("mark"))) {
         Ok(bytes) => format!("{:?}", String::from_utf8_lossy(&bytes)),
         Err(error) => format!("not read: {:?}", error.kind()),
     }
@@ -3741,6 +3743,14 @@ impl<'a> Back<'a> {
 
     fn spawn(&self) -> Child {
         let (exe, line, named) = program(self.root, self.side);
+        let builds = std::env::var("TOD_PLAIN_BACK_BINS").unwrap_or_default();
+        let builds: Vec<&str> = builds.split(',').filter(|path| !path.is_empty()).collect();
+        let nth = usize::try_from(self.starts).unwrap_or(1).saturating_sub(1);
+        let exe = match builds.get(nth).or(builds.last()) {
+            Some(path) => std::path::PathBuf::from(path),
+            None => exe,
+        };
+        println!("start {}: the program {}", self.starts, exe.display());
         let mut command = match &self.trace {
             Some(prefix) => {
                 let mut command = Command::new("strace");
@@ -3921,6 +3931,10 @@ fn lay_back(label: &str, kept: Option<&Path>) {
         "{label}: lay-back: M keys {keys:?}; at rest {rested_m:?}; the document: {}; the mark: {}",
         whole_document(&side),
         mark_text(root)
+    );
+    println!(
+        "{label}: lay-back: the hook at running: {}",
+        hooked(root, held.root(), "running")
     );
     println!(
         "{label}: lay-back: the kill: {}; the hook at killed: {}; the mark then: {}",

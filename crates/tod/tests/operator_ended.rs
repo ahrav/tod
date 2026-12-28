@@ -147,17 +147,27 @@ fn child() {
             *steps.counts.entry(name).or_default() += 1;
         }
     });
+    let stop_asked = tod_host_os::signals::on_stop(|| {});
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
         wake: Arc::new(|| {}),
+        stop_asked: Arc::new(stop_asked.expect("the stop signals are caught")),
         stops,
+        on_launch: Arc::new(|launch| launch),
         fns: tod::serve::host::HostFns::system(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: Box::new(tod_reference_reader::Ended::within),
     };
     let names = support::references();
-    let status = tod::serve::entry(words, &root, host, names, Path::new(&client));
+    let status = tod::serve::entry(
+        words,
+        &root,
+        host,
+        names,
+        Path::new(&client),
+        Default::default(),
+    );
     let steps = steps.lock().expect("the steps");
     let counts = steps.counts.iter();
     let counts: Vec<String> = counts
