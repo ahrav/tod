@@ -1,0 +1,806 @@
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tod::serve::agent::Names;
+use tod::serve::health::Status;
+use tod::serve::layout::{Layout, SINK, SPOOL};
+use tod::serve::projects::label;
+use tod::serve::stop::Stop;
+use tod::serve::{Stops, wire};
+use tod_core::ports::record_store::{
+    Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+};
+use tod_core::records::{
+    Alias, AliasSet, Authority, Budget, CompartmentId, CorrelationId, Cost, DestinationId,
+    GoalVersion, Hold, Position, Scope, ScopeId, ScopeName, SourceCursor, SourceId, Spend,
+    Timestamp,
+};
+use tod_intake_spool::IntakeSpool;
+use tod_store_sqlite::SqliteStore;
+
+use crate::configured::{self, CAP};
+use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
+
+const COUNT: &str = "the store holds another count of source cursors than one";
+const UNSOUND: &str =
+    "a project of TOD_PROJECTS holds a scope or a cursor that differs from the triage root's";
+const CROWDED: &str = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
+const UNKNOWN: &str =
+    "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
+const OVER: &str =
+    "the shares of TOD_PROJECTS and the triage root's spend sum to more than its cap";
+const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+
+const ALPHA: &str = "acme/alpha";
+const BETA: &str = "acme/beta";
+const A: &str = "acme/alpha:5000000000";
+const B: &str = "acme/beta:4000000000";
+
+fn names(projects: &str) -> Names {
+    let mut names = configured::names();
+    names[9] = Some(projects.into());
+    names
+}
+
+fn both() -> String {
+    format!("{A} {B}")
+}
+
+fn opened(case: &Case) -> SqliteStore {
+    support::open_records(&case.layout(), &StoreClock::at(START))
+}
+
+type Rows = Vec<Vec<Versioned>>;
+
+/// `served` runs one start to its end at status 0 and returns the rows that stood at its settled write.
+fn served(case: &Case, names: Names) -> Rows {
+    let (rows, layout) = (Arc::new(Mutex::new(None)), case.layout());
+    let read = Arc::clone(&rows);
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            *read.lock().expect("the rows") = Some(support::versioned(&records));
+        }
+    });
+    let stand_in = StandIn::serving(&support::keys());
+    let wait = support::done_at_first_wait();
+    let mut host = support::host(&StoreClock::at(START), wait, stops);
+    host.on_launch = configured::child("fixed");
+    let status = configured::entry(case.root(), host, stand_in.program(), names);
+    assert_eq!(status, 0, "the start serves");
+    let rows = rows.lock().expect("the rows").take();
+    rows.expect("one settled write")
+}
+
+fn standing(name: &str, projects: &str) -> Case {
+    let case = Case::new(name);
+    served(&case, names(projects));
+    case
+}
+
+#[derive(Debug, PartialEq)]
+struct Stood {
+    rows: Rows,
+    positions: Vec<(Position, Position, u64)>,
+    sink: Vec<u8>,
+}
+
+fn stood(case: &Case) -> Stood {
+    let layout = case.layout();
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let position = |source: String| {
+        let source = SourceId::new(&source).expect("a source");
+        let last = spool.last(&source).expect("the last position");
+        let acked = spool.acked(&source).expect("the acknowledged position");
+        let left = spool.left(&source).expect("the positions left");
+        (last, acked, left)
+    };
+    let sources = [
+        "intake".to_owned(),
+        "triage".to_owned(),
+        label(ALPHA),
+        label(BETA),
+    ];
+    Stood {
+        rows: support::versioned(&opened(case)),
+        positions: sources.into_iter().map(position).collect(),
+        sink: std::fs::read(layout.data().join(SINK)).expect("the sink's bytes"),
+    }
+}
+
+/// A role is `<fault>|<projects>`, and an empty second part leaves `TOD_PROJECTS` unset.
+#[test]
+fn child() {
+    let Some((role, words)) = support::role() else {
+        return;
+    };
+    configured::close_inherited();
+    let (fault, projects) = role.split_once('|').expect("a fault and the projects");
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let layout = Layout::new(&dir).expect("the case root resolves");
+    let (mut references, client) = support::given();
+    let mut names = configured::names();
+    names[9] = (!projects.is_empty()).then(|| projects.into());
+    let null = std::fs::File::open("/dev/null").expect("the null device");
+    let mut stops = support::no_stops();
+    let mut behind: Option<fn(&Layout) -> Option<rusqlite::Connection>> = None;
+    match fault {
+        "none" => {}
+        "store held" => behind = Some(write_lock),
+        "scope moved" => behind = Some(orphaned),
+        "intake unread" => {
+            names = Names::default();
+            behind = Some(damaged);
+        }
+        "killed" => stops = support::stops(killed),
+        "unsettled" => stops = unsettled(&layout),
+        "key" => references.key = None,
+        "descriptor" => {
+            configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
+        }
+        "cap" => names[4] = Some((CAP + 1).to_string().into()),
+        other => panic!("an unknown fault {other}"),
+    }
+    let wait = support::done_at_first_wait();
+    let mut host = support::host(&StoreClock::at(START), wait, stops);
+    host.on_launch = configured::child("fixed");
+    if let Some(act) = behind {
+        let (read, held) = (support::guarded_read(), Mutex::new(None));
+        host.read_wait = Box::new(move |ended, within| {
+            let mut held = held.lock().expect("the act's place");
+            held.get_or_insert_with(|| act(&layout));
+            read(ended, within)
+        });
+    }
+    let status = tod::serve::entry(words, &dir, host, references, &client, names);
+    std::process::exit(i32::from(status));
+}
+
+fn killed(stop: Stop<'_>) {
+    if let Stop::Written(Status::Healthy) = stop {
+        // SAFETY: both calls take integers and touch no memory of this process.
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+}
+
+fn unsettled(layout: &Layout) -> Stops {
+    let (cleared, new) = (AtomicUsize::new(0), layout.health_new().to_path_buf());
+    support::stops(move |stop| {
+        if let Stop::Cleared = stop
+            && cleared.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            std::fs::write(&new, "x").expect("a file at the temporary name");
+        }
+    })
+}
+
+fn orphaned(layout: &Layout) -> Option<rusqlite::Connection> {
+    let records = support::open_records(layout, &StoreClock::at(START));
+    let (_, mut scope) = configured::registered(&records, &label(ALPHA));
+    scope.parent = Some(configured::registered(&records, "intake").1.id);
+    put(&records, Record::Scope(scope));
+    None
+}
+
+fn store(layout: &Layout) -> rusqlite::Connection {
+    let store = layout.data().join("records").join("store.db");
+    rusqlite::Connection::open(store).expect("the case's connection")
+}
+
+fn damaged(layout: &Layout) -> Option<rusqlite::Connection> {
+    let sql =
+        "UPDATE record SET body = x'00' WHERE kind = 10 AND instr(key, CAST('intake' AS BLOB)) > 0";
+    assert_eq!(
+        store(layout).execute(sql, []),
+        Ok(1),
+        "the cursor of intake"
+    );
+    None
+}
+
+fn write_lock(layout: &Layout) -> Option<rusqlite::Connection> {
+    let store = store(layout);
+    let held = store.execute_batch("BEGIN IMMEDIATE");
+    held.expect("the store's write lock");
+    Some(store)
+}
+
+fn spawned(case: &Case, role: &str, words: &[&str]) -> support::Ran {
+    support::spawn("projects::child", role, case.root(), words)
+}
+
+fn refused(case: &Case, role: &str, words: &[&str]) -> String {
+    let ran = spawned(case, role, words);
+    assert_eq!(ran.status.code(), Some(1), "{role}: {ran:?}");
+    let line = String::from_utf8(ran.stderr).expect("UTF-8");
+    let one = line.strip_suffix('\n').filter(|line| !line.contains('\n'));
+    one.unwrap_or_else(|| panic!("one line: {line}")).to_owned()
+}
+
+fn at_records(case: &Case, found: &str) -> String {
+    let records = case.layout().data().join(tod::stores::RECORDS);
+    format!("stores: {}: {found}", records.display())
+}
+
+fn refuses(case: &Case, role: &str, found: &str) {
+    let before = stood(case);
+    let line = refused(case, role, &LINE);
+    assert_eq!(line, format!("tod serve: {}", at_records(case, found)));
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"), "{role}: {found}");
+    assert_eq!(stood(case), before, "{role}: {found}");
+}
+
+fn counts(rows: &Rows) -> (usize, usize) {
+    let count = |kind| {
+        let rows = rows.iter().flatten();
+        rows.filter(|row| row.record().kind() == kind).count()
+    };
+    (count(RecordKind::Scope), count(RecordKind::SourceCursor))
+}
+
+fn pair(case: &Case, name: &str) -> (SourceCursor, Scope) {
+    configured::registered(&opened(case), &label(name))
+}
+
+#[test]
+fn a_fresh_root_gains_both_projects_ahead_of_the_settled_write_in_either_order_of_the_entries() {
+    let texts = [both(), format!("{B} {A}")].map(|projects| {
+        let case = Case::new("projects-fresh");
+        let settled = served(&case, names(&projects));
+        assert_eq!(counts(&settled), (4, 4), "{projects}");
+        let records = opened(&case);
+        let (_, root) = configured::registered(&records, "triage");
+        let compartment = CompartmentId::of(root.id);
+        let sink = DestinationId::new("private").expect("a destination");
+        let own = Authority::empty().with_read(compartment);
+        let own = own.with_publish(sink);
+        let shares = [(ALPHA, 5_000_000_000), (BETA, 4_000_000_000)];
+        let texts = shares.map(|(name, share)| {
+            let (cursor, scope) = pair(&case, name);
+            let budget = Budget::capped_at(Cost::from_billionths(share));
+            assert_eq!((&scope.authority, scope.budget), (&own, budget));
+            assert_eq!((scope.parent, scope.scope), (Some(root.id), scope.id));
+            assert_eq!(scope.compartment, compartment);
+            assert_eq!(scope.goal_version, root.goal_version);
+            assert_eq!((cursor.scope, cursor.compartment), (scope.id, compartment));
+            let aliases: Vec<_> = scope.aliases.iter().map(Alias::as_str).collect();
+            assert_eq!(aliases, [name]);
+            (scope.name, cursor.source)
+        });
+        case.finish();
+        texts
+    });
+    assert_eq!(texts[0], texts[1], "the order of the entries is no input");
+}
+
+fn gained(before: &Rows, after: &Rows, added: usize) {
+    let (before, after): (Vec<_>, Vec<_>) = (
+        before.iter().flatten().collect(),
+        after.iter().flatten().collect(),
+    );
+    assert_eq!(after.len(), before.len() + added);
+    assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+}
+
+#[test]
+fn a_standing_root_gains_the_projects_that_it_lacks_and_the_next_start_writes_no_row() {
+    for (first, added) in [(names(A), 2), (configured::names(), 4)] {
+        let case = Case::new("projects-standing");
+        served(&case, first);
+        let before = stood(&case).rows;
+        let settled = served(&case, names(&both()));
+        gained(&before, &settled, added);
+        let before = stood(&case).rows;
+        assert_eq!(counts(&before), (4, 4));
+        assert_eq!(served(&case, names(&both())), before, "a second start");
+        case.finish();
+    }
+}
+
+#[test]
+fn a_kill_behind_the_gain_s_commit_leaves_the_whole_gain_and_the_next_start_writes_no_row() {
+    use std::os::unix::process::ExitStatusExt;
+    let case = standing("projects-killed", A);
+    let before = stood(&case).rows;
+    let ran = spawned(&case, &format!("killed|{}", both()), &LINE);
+    assert_eq!(ran.status.signal(), Some(libc::SIGKILL), "{ran:?}");
+    assert_eq!(support::status(&case.layout()).0, "starting");
+    let left = stood(&case).rows;
+    gained(&before, &left, 2);
+    assert_eq!(served(&case, names(&both())), left);
+    assert_eq!(support::status(&case.layout()), support::healthy());
+    case.finish();
+}
+
+#[test]
+fn a_settled_write_that_fails_leaves_the_gain_whole() {
+    let case = standing("projects-unsettled", A);
+    let before = stood(&case).rows;
+    let line = refused(&case, &format!("unsettled|{}", both()), &LINE);
+    let health = case.layout().health().display().to_string();
+    let opens = format!("tod serve: root: {health}: ");
+    assert!(line.starts_with(&opens), "{line}");
+    let left = stood(&case).rows;
+    gained(&before, &left, 2);
+    assert_eq!(served(&case, names(&both())), left);
+    case.finish();
+}
+
+#[test]
+fn a_gain_whose_commit_the_store_does_not_take_ends_the_start_and_the_next_start_gains() {
+    let case = standing("projects-held", A);
+    refuses(&case, &format!("store held|{}", both()), UNKNOWN);
+    assert_eq!(counts(&served(&case, names(&both()))), (4, 4));
+    case.finish();
+}
+
+/// On store-clock call `at` (counting from 1), a second handle rewrites the triage root's scope to simulate a
+/// concurrent update.
+fn clocked(case: &Case, at: usize) -> (u8, usize) {
+    let (layout, clock) = (case.layout(), StoreClock::at(START));
+    let [calls, settled] = [0; 2].map(|count| Arc::new(AtomicUsize::new(count)));
+    let (counted, last) = (Arc::clone(&calls), Arc::clone(&settled));
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            last.store(counted.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    });
+    let stand_in = StandIn::serving(&support::keys());
+    let mut host = support::host(&clock, support::done_at_first_wait(), stops);
+    host.on_launch = configured::child("fixed");
+    let read = clock.host();
+    host.store_clock = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) + 1 == at {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            let (_, root) = configured::registered(&records, "triage");
+            put(&records, Record::Scope(root));
+        }
+        read()
+    });
+    let names = names(&both());
+    let status = configured::entry(case.root(), host, stand_in.program(), names);
+    (status, settled.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_gain_refused_for_a_row_that_moved_is_tried_once_and_the_next_start_gains() {
+    let twin = standing("projects-moved-twin", A);
+    let (status, last) = clocked(&twin, usize::MAX);
+    assert_eq!((status, counts(&stood(&twin).rows)), (0, (4, 4)));
+    twin.finish();
+    let case = standing("projects-moved", A);
+    assert_eq!(clocked(&case, last), (1, 0), "no settled write");
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    assert_eq!(counts(&stood(&case).rows), (3, 3), "no row of the gain");
+    assert_eq!(counts(&served(&case, names(&both()))), (4, 4));
+    case.finish();
+}
+
+#[test]
+fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path() {
+    const KEYS: [&str; 10] = [
+        "TOD_AGENT",
+        "TOD_AGENT_ENV",
+        "TOD_UNIT_WRAP",
+        "TOD_MODEL",
+        "TOD_SPEND_CAP",
+        "TOD_MODEL_REGIONS",
+        "TOD_REGION_UNITS",
+        "TOD_PRICE_IN",
+        "TOD_PRICE_OUT",
+        "TOD_PROJECTS",
+    ];
+    let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
+    let mut alone = Names::default();
+    alone[9] = Some(A.into());
+    let rows = [
+        (names("acme/alpha:1:word"), "TOD_PROJECTS: outside its form"),
+        (names(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
+        (
+            names("acme/alpha:1 acme/alpha:2"),
+            "TOD_PROJECTS: one name twice",
+        ),
+        (
+            names("acme/alpha:5000000000 acme/beta:4000000001"),
+            "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
+        ),
+        (alone, "TOD_AGENT: absent"),
+    ];
+    for (names, found) in rows {
+        let case = Case::new("projects-form");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("serve").args(LINE).current_dir(case.root());
+        for (key, value) in KEYS.into_iter().zip(names) {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        let ran = support::ran_with(command, "tod", "");
+        let line = format!("tod serve: agent: {found}\n");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(support::listing(case.root()), [], "{found}");
+        case.finish();
+    }
+    let case = standing("projects-form-standing", A);
+    let health = || std::fs::read(case.layout().health()).expect("the health file");
+    let before = (stood(&case), health());
+    let line = refused(&case, &format!("none|{A} {A}"), &LINE);
+    assert_eq!(line, "tod serve: agent: TOD_PROJECTS: one name twice");
+    assert_eq!((stood(&case), health()), before, "a standing root");
+    case.finish();
+}
+
+fn put(records: &SqliteStore, record: Record) {
+    let row = records.get(&record.key()).expect("a read");
+    let expect = row.map_or(Expect::Absent, |row| Expect::Version(row.version()));
+    let planted = Transaction::new().put(record, expect);
+    records.commit(planted).expect("the planted row");
+}
+
+/// `words` runs `tod status` and `tod replace-spool` over the stopped root and asserts that neither writes a health file.
+fn words(case: &Case) -> [(Option<i32>, String); 2] {
+    let layout = case.layout();
+    std::fs::remove_file(layout.health()).expect("the health file is removed");
+    let ran = ["status", "replace-spool"].map(|word| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg(word).arg(layout.data());
+        let ran = support::ran_with(command, word, "");
+        let line = String::from_utf8(ran.stderr).expect("UTF-8");
+        (ran.status.code(), line)
+    });
+    assert!(!layout.health().exists(), "a word writes no health file");
+    ran
+}
+
+fn refused_everywhere(case: &Case, projects: &str, found: &str) {
+    let before = stood(case);
+    let line = at_records(case, found);
+    let said = ["status", "replace-spool"].map(|word| {
+        (
+            Some(1),
+            format!("tod {word}: the stores did not open: {line}\n"),
+        )
+    });
+    assert_eq!(words(case), said, "{found}");
+    assert_eq!(stood(case), before, "{found}");
+    refuses(case, &format!("none|{projects}"), found);
+}
+
+fn other() -> ScopeId {
+    ScopeId::mint(Timestamp::from_millis(START), 99).expect("an id")
+}
+
+fn aliases(names: &[&str]) -> AliasSet {
+    let alias = |name: &&str| Alias::new(name).expect("an alias");
+    AliasSet::new(names.iter().map(alias)).expect("an alias set")
+}
+
+type Change = fn(&mut SourceCursor, &mut Scope);
+
+#[test]
+fn a_project_whose_scope_or_cursor_differs_from_the_triage_root_s_ends_a_start_and_both_words() {
+    let rows: [(&str, Change); 12] = [
+        ("the scope's own id field", |_, scope| {
+            scope.scope = scope.parent.expect("the triage root");
+        }),
+        ("the scope's compartment", |_, scope| {
+            scope.compartment = CompartmentId::of(scope.id);
+        }),
+        ("the cursor's compartment", |cursor, scope| {
+            cursor.compartment = CompartmentId::of(scope.id);
+        }),
+        ("a further publish id", |_, scope| {
+            let another = DestinationId::new("another").expect("a destination");
+            scope.authority = scope.authority.clone().with_publish(another);
+        }),
+        ("an empty publish set", |_, scope| {
+            scope.authority = Authority::empty().with_read(scope.compartment);
+        }),
+        ("a further read grant", |_, scope| {
+            let read = CompartmentId::of(other());
+            scope.authority = scope.authority.clone().with_read(read);
+        }),
+        ("another goal version", |_, scope| {
+            scope.goal_version = GoalVersion::INITIAL.successor().expect("a version");
+        }),
+        ("another scope name", |_, scope| {
+            scope.name = ScopeName::new(&label("acme/gamma")).expect("a scope's name");
+        }),
+        ("no alias", |_, scope| scope.aliases = aliases(&[])),
+        ("a second alias", |_, scope| {
+            scope.aliases = aliases(&[ALPHA, BETA]);
+        }),
+        ("an alias of two parts more", |_, scope| {
+            scope.aliases = aliases(&["/srv/tod/data"]);
+        }),
+        ("an alias with no owner", |_, scope| {
+            scope.aliases = aliases(&["alpha"]);
+        }),
+    ];
+    for (at, (changed, change)) in rows.into_iter().enumerate() {
+        let case = standing("projects-planted", &both());
+        let (mut cursor, mut scope) = pair(&case, [ALPHA, BETA][at % 2]);
+        change(&mut cursor, &mut scope);
+        let records = opened(&case);
+        put(&records, Record::Scope(scope));
+        put(&records, Record::SourceCursor(cursor));
+        drop(records);
+        println!("{changed}");
+        refused_everywhere(&case, &both(), UNSOUND);
+        case.finish();
+    }
+}
+
+fn planted(case: &Case, at: u128, label: &str, name: &str) {
+    let records = opened(case);
+    let (mut cursor, mut scope) = configured::registered(&records, "triage");
+    let root = scope.id;
+    let id = ScopeId::mint(Timestamp::from_millis(START), at).expect("an id");
+    (scope.id, scope.scope, scope.parent) = (id, id, Some(root));
+    scope.name = ScopeName::new(label).expect("a scope's name");
+    scope.aliases = aliases(&[name]);
+    scope.budget = Budget::capped_at(Cost::from_billionths(1));
+    cursor.source = SourceId::new(label).expect("a source");
+    (cursor.scope, cursor.position) = (id, Position::START);
+    put(&records, Record::Scope(scope));
+    put(&records, Record::SourceCursor(cursor));
+}
+
+fn admitted(case: &Case) {
+    let layout = case.layout();
+    let lease = tod::stores::lock(layout.data()).expect("the root's lease");
+    let judged = wire::judged(layout.data(), lease).map(drop);
+    assert_eq!(judged, Ok(()));
+}
+
+fn crowded(case: &Case, further: std::ops::Range<u8>) {
+    for at in further {
+        let name = format!("acme/p{at}");
+        planted(case, u128::from(at) + 1, &label(&name), &name);
+    }
+}
+
+#[test]
+fn a_ninth_and_a_tenth_project_end_a_start_and_both_words() {
+    let case = standing("projects-crowded", A);
+    crowded(&case, 0..7);
+    admitted(&case);
+    for at in 7..9 {
+        crowded(&case, at..at + 1);
+        refused_everywhere(&case, A, CROWDED);
+    }
+    case.finish();
+    let case = standing("projects-full", A);
+    crowded(&case, 0..7);
+    let (mut cursor, _) = configured::registered(&opened(&case), "triage");
+    cursor.source = SourceId::new("zeta").expect("a source");
+    put(&opened(&case), Record::SourceCursor(cursor));
+    refused_everywhere(&case, A, COUNT);
+    case.finish();
+}
+
+#[test]
+fn a_third_cursor_whose_scope_is_no_child_of_the_triage_root_reads_the_landed_count_line() {
+    type Parent = fn(&Case) -> ScopeId;
+    let rows: [(&str, Parent); 3] = [
+        ("the triage root", |case| {
+            configured::registered(&opened(case), "triage").1.id
+        }),
+        ("the held root", |case| {
+            configured::registered(&opened(case), "intake").1.id
+        }),
+        ("no stored row", |_| other()),
+    ];
+    for (named, scope) in rows {
+        let case = standing("projects-third", A);
+        let (mut cursor, _) = pair(&case, ALPHA);
+        cursor.source = SourceId::new("zeta").expect("a source");
+        cursor.scope = scope(&case);
+        put(&opened(&case), Record::SourceCursor(cursor));
+        println!("{named}");
+        refused_everywhere(&case, A, COUNT);
+        case.finish();
+    }
+    let case = standing("projects-grandchild", A);
+    let (_, mut scope) = pair(&case, ALPHA);
+    scope.parent = Some(configured::registered(&opened(&case), "intake").1.id);
+    put(&opened(&case), Record::Scope(scope));
+    refused_everywhere(&case, A, COUNT);
+    case.finish();
+}
+
+#[test]
+fn a_stored_project_that_the_configuration_lacks_or_gives_another_share_ends_a_start_alone() {
+    let case = standing("projects-compared-both", &both());
+    for (projects, name) in [(B, ALPHA), (A, BETA)] {
+        let found = format!("TOD_PROJECTS lacks {name}, which the root holds");
+        refuses(&case, &format!("none|{projects}"), &found);
+    }
+    case.finish();
+    let case = standing("projects-compared", A);
+    admitted(&case);
+    let lacks = "TOD_PROJECTS lacks acme/alpha, which the root holds";
+    let share = "the share of acme/alpha in TOD_PROJECTS differs from the stored cap, 5000000000";
+    let rows = [
+        ("", lacks),
+        ("acme/alpha:5000000001", share),
+        ("acme/alpha:4999999999", share),
+    ];
+    for (projects, found) in rows {
+        refuses(&case, &format!("none|{projects}"), found);
+    }
+    let before = stood(&case).rows;
+    assert_eq!(served(&case, names(A)), before, "the stored set serves");
+    case.finish();
+}
+
+#[test]
+fn a_stored_project_that_stops_reading_behind_the_check_ends_the_start_ahead_of_the_gain() {
+    let case = standing("projects-orphaned", A);
+    let line = refused(&case, "scope moved|acme/alpha:1 acme/beta:1", &LINE);
+    let found = "the rows that TOD_PROJECTS is compared with did not read";
+    assert_eq!(line, format!("tod serve: {}", at_records(&case, found)));
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    assert_eq!(counts(&stood(&case).rows), (3, 3), "no row of the gain");
+    case.finish();
+}
+
+#[test]
+fn an_unconfigured_start_compares_no_project() {
+    let case = Case::new("projects-unconfigured");
+    served(&case, Names::default());
+    let ran = spawned(&case, "intake unread|", &LINE);
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(out.contains(tod::serve::STARTED), "{ran:?}");
+    case.finish();
+}
+
+#[test]
+fn a_stored_label_of_another_function_ends_a_start_alone() {
+    let case = Case::new("projects-label");
+    served(&case, configured::names());
+    planted(&case, 1, &label("acme/Alpha"), ALPHA);
+    admitted(&case);
+    let found = "the stored label of acme/alpha, which TOD_PROJECTS names, is not this build's";
+    refuses(&case, "none|acme/alpha:1", found);
+    case.finish();
+}
+
+#[test]
+fn a_project_s_cursor_that_the_spool_does_not_cover_ends_a_start_and_the_words() {
+    let case = standing("projects-spool", &both());
+    let last = stood(&case).positions[2].0.get();
+    let above = last + 1;
+    let found = format!("the stored cursor {above} stands past the last position {last}");
+    unspooled(&case, ALPHA, above, &found);
+    case.finish();
+    let case = standing("projects-no-event", &both());
+    let spool = IntakeSpool::open(&case.layout().data().join(SPOOL)).expect("the case's handle");
+    let source = SourceId::new(&label(BETA)).expect("a source");
+    let last = spool.append(&source, &support::arrival("a"));
+    let last = last.expect("a delivery").get();
+    drop(spool);
+    let found =
+        format!("the delivery at position {last}, under the stored cursor {last}, has no event");
+    unspooled(&case, BETA, last, &found);
+    case.finish();
+}
+
+fn unspooled(case: &Case, name: &str, position: u64, found: &str) {
+    let (mut cursor, _) = pair(case, name);
+    cursor.position = Position::new(position).expect("a position");
+    put(&opened(case), Record::SourceCursor(cursor));
+    let before = stood(case);
+    let spool = case.layout().data().join(SPOOL);
+    let line = format!("spool: {}: {found}", spool.display());
+    for (code, said) in words(case) {
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.ends_with(&format!("{line}\n")), "{said}");
+    }
+    let refused = refused(case, &format!("none|{}", both()), &LINE);
+    assert_eq!(refused, format!("tod serve: {line}"));
+    assert_eq!(support::status(&case.layout()), support::unhealthy("spool"));
+    assert_eq!(stood(case), before);
+}
+
+fn spent(case: &Case, settled: u64, held: u64) {
+    let records = opened(case);
+    let (_, root) = configured::registered(&records, "triage");
+    let at = Timestamp::from_millis(START);
+    let mut spend = Spend::new(root.id, root.compartment, at);
+    spend.settled = Cost::from_billionths(settled);
+    let run = CorrelationId::mint(at, 5).expect("an id");
+    let held = Cost::from_billionths(held);
+    spend.holds.push(Hold::new(run, held, at));
+    put(&records, Record::Spend(spend));
+}
+
+#[test]
+fn a_gain_that_the_triage_root_s_spend_leaves_no_room_for_ends_the_start() {
+    let case = standing("projects-spent", A);
+    spent(&case, 20, 10);
+    refuses(
+        &case,
+        "none|acme/alpha:5000000000 acme/beta:3999999971",
+        OVER,
+    );
+    let room = names("acme/alpha:5000000000 acme/beta:3999999970");
+    assert_eq!(counts(&served(&case, room.clone())), (4, 4));
+    spent(&case, CAP, 0);
+    let before = stood(&case).rows;
+    assert_eq!(served(&case, room), before, "a start with nothing to gain");
+    case.finish();
+}
+
+/// Under this limit of the address space the listener's workers start and the writer of the start line does not.
+#[cfg(target_pointer_width = "64")]
+fn unwritten(case: &Case, stacks: usize) -> support::Ran {
+    const STACK: usize = 1 << 30;
+    let role = format!("none|{}", both());
+    let child = support::rerun("projects::child", &role, case.root(), &LINE);
+    let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", stacks * STACK / 1024);
+    let mut limited = Command::new("/bin/sh");
+    let given = child.get_envs();
+    limited
+        .args(["-c", &limit])
+        .arg(child.get_program())
+        .args(child.get_args())
+        .envs(given.filter_map(|(name, value)| Some((name, value?))))
+        .env("RUST_MIN_STACK", STACK.to_string())
+        .current_dir(case.root());
+    support::ran(limited, "projects")
+}
+
+#[test]
+fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project() {
+    let case = standing("projects-refused", A);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
+    let port = taken.local_addr().expect("its address").port().to_string();
+    let mut bound = LINE;
+    bound[5] = &port;
+    let both = both();
+    let rows = [
+        (
+            "key",
+            LINE,
+            "listener: the key reference: absent",
+            "listener",
+        ),
+        ("none", bound, "listener: 127.0.0.1:", "listener"),
+        (
+            "descriptor",
+            LINE,
+            "stores: the process's descriptors: ",
+            "stores",
+        ),
+        ("cap", LINE, &at_records(&case, OTHER_CAP), "stores"),
+    ];
+    let before = stood(&case);
+    for (fault, words, opens, reason) in rows {
+        let line = refused(&case, &format!("{fault}|{both}"), &words);
+        let found = line.strip_prefix("tod serve: ").unwrap_or(&line);
+        assert!(found.starts_with(opens), "{fault}: {line}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy(reason), "{fault}");
+        assert_eq!(stood(&case), before, "{fault}");
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let ran = unwritten(&case, 10);
+        let line = String::from_utf8_lossy(&ran.stderr);
+        let writer = line.starts_with("tod serve: listener: 127.0.0.1:")
+            && line.ends_with("(os error 11)\n");
+        assert!(ran.status.code() == Some(1) && writer, "{ran:?}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"), "the writer");
+        assert_eq!(stood(&case), before, "the writer's thread");
+    }
+    assert_eq!(counts(&served(&case, names(&both))), (4, 4), "the control");
+    case.finish();
+}

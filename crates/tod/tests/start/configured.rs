@@ -43,6 +43,7 @@ pub fn names() -> Names {
         text(&UNITS.to_string()),
         text(&PRICE_IN.to_string()),
         text(&PRICE_OUT.to_string()),
+        None,
     ]
 }
 

@@ -1,0 +1,471 @@
+#![cfg(all(feature = "intake-spool", feature = "destination-file"))]
+
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tod::serve::agent::{self, Names};
+use tod::serve::projects::{Project, gain, judged, label};
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
+};
+use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::records::{
+    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DestinationId, GoalVersion, Hold,
+    Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
+};
+use tod_core::verbs::Lease;
+use tod_sim::ports::{Call, Engine, Grant, Keys, Method, Outcome, Probe, SlotId, Verb, slot_ports};
+
+const CAP: u64 = 100;
+const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read";
+const UNKNOWN: &str =
+    "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
+const REFUSED: &str = "the store refused the commit of the projects of TOD_PROJECTS";
+const OVER: &str =
+    "the shares of TOD_PROJECTS and the triage root's spend sum to more than its cap";
+
+fn cost(billionths: u64) -> Cost {
+    Cost::from_billionths(billionths)
+}
+
+fn projects(entries: &[(&str, u64)]) -> Vec<Project> {
+    let entry = |(name, share): &(&str, u64)| format!("{name}:{share}");
+    let text = entries.iter().map(entry).collect::<Vec<_>>().join(" ");
+    let text = (!text.is_empty()).then_some(OsStr::new(&text));
+    judged(text, cost(u64::MAX)).expect("a text in its form")
+}
+
+#[test]
+fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
+    let part = "p".repeat(100);
+    let longest = format!("{part}/{part}:7");
+    let eight = (0..8).map(|at| format!("acme/p{at}:1"));
+    let eight = eight.collect::<Vec<_>>().join(" ");
+    let numbered: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
+    type Entries<'a> = Vec<(&'a str, u64)>;
+    let admitted: [(&str, u64, Entries<'_>); 6] = [
+        ("acme/alpha:5", 5, vec![("acme/alpha", 5)]),
+        (
+            "Acme-1/al.pha_2:60 acme/beta:40",
+            CAP,
+            vec![("Acme-1/al.pha_2", 60), ("acme/beta", 40)],
+        ),
+        (
+            "acme/alpha:1 acme/Alpha:1",
+            CAP,
+            vec![("acme/alpha", 1), ("acme/Alpha", 1)],
+        ),
+        (&longest, CAP, vec![(&longest[..201], 7)]),
+        (
+            &eight,
+            8,
+            numbered.iter().map(|name| (name.as_str(), 1)).collect(),
+        ),
+        (
+            "acme/alpha:18446744073709551615",
+            u64::MAX,
+            vec![("acme/alpha", u64::MAX)],
+        ),
+    ];
+    for (text, cap, entries) in admitted {
+        let read = judged(Some(OsStr::new(text)), cost(cap)).expect(text);
+        let read = read
+            .iter()
+            .map(|project| (project.name.as_str(), project.share.billionths()));
+        assert_eq!(read.collect::<Vec<_>>(), entries, "{text}");
+    }
+    assert_eq!(judged(None, cost(CAP)), Ok(Vec::new()), "the name unset");
+    let long = format!("{part}q/b:1");
+    let behind = format!("a/{part}q:1");
+    let formless = [
+        "",
+        " ",
+        "a/b",
+        "a/b:",
+        "a/b:0",
+        "a/b:+5",
+        "a/b:-5",
+        "a/b:1.5",
+        "a/b: 7",
+        "a/b:7 ",
+        " a/b:7",
+        "a/b:07",
+        "a/b:18446744073709551616",
+        "a/b:1  a/c:1",
+        "ab:1",
+        "/b:1",
+        "a/:1",
+        "a/b/c:1",
+        "a/b%:1",
+        "a/b\u{e9}:1",
+        "a b/c:1",
+        "a/b:1:word",
+        "a/b:1:",
+        ":1",
+        &long,
+        &behind,
+    ];
+    for text in formless {
+        refused(text, CAP, "outside its form");
+    }
+    refused(&format!("{eight} acme/p8:1"), CAP, "more than 8 entries");
+    refused("a/b:1 a/c:1 a/b:2", CAP, "one name twice");
+    let over = "the shares sum to more than TOD_SPEND_CAP";
+    refused("a/b:60 a/c:41", CAP, over);
+    refused("a/b:18446744073709551615 a/c:1", u64::MAX, over);
+}
+
+fn refused(text: &str, cap: u64, found: &str) {
+    let line = format!("agent: TOD_PROJECTS: {found}");
+    assert_eq!(
+        judged(Some(OsStr::new(text)), cost(cap)),
+        Err(line),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_no_utf_8_text_is_outside_its_form() {
+    use std::os::unix::ffi::OsStrExt;
+    let read = judged(Some(OsStr::from_bytes(b"a/b\xff:1")), cost(CAP));
+    let line = "agent: TOD_PROJECTS: outside its form".to_owned();
+    assert_eq!(read, Err(line));
+}
+
+#[test]
+fn the_label_of_one_name_is_a_literal_and_the_case_of_a_letter_changes_it() {
+    assert_eq!(label("acme/alpha"), "p-e34aecf15fe84f1e11c304b7");
+    assert_ne!(label("acme/alpha"), label("acme/Alpha"));
+}
+
+type Act = Box<dyn FnOnce(&InMemoryRecordStore) + Send>;
+
+type Fault = (Method, usize, Grant);
+
+/// `Rig` runs `act` once, ahead of the first commit it sees. It answers the grant of `fault` to one call of the
+/// method that `fault` names, the call of that number.
+struct Rig {
+    family: Arc<InMemoryPorts>,
+    fault: Fault,
+    calls: AtomicUsize,
+    act: Mutex<Option<Act>>,
+    commits: Mutex<Vec<Call>>,
+}
+
+impl Engine for Rig {
+    fn before(&self, _: SlotId, call: &Call) -> Grant {
+        if call.method == Method::Commit {
+            self.commits.lock().expect("the calls").push(call.clone());
+            if let Some(act) = self.act.lock().expect("the act").take() {
+                act(self.family.record_store());
+            }
+        }
+        let (method, at, grant) = self.fault;
+        let faulted = call.method == method && self.calls.fetch_add(1, Ordering::SeqCst) + 1 == at;
+        if faulted { grant } else { Grant::Proceed }
+    }
+
+    fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+
+    fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+
+    fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+
+    fn local(&self, _: SlotId) -> bool {
+        true
+    }
+}
+
+struct Root {
+    family: Arc<InMemoryPorts>,
+    id: ScopeId,
+}
+
+impl Root {
+    fn new() -> Self {
+        let family = Arc::new(InMemoryPorts::new(605));
+        let at = Timestamp::from_millis(1);
+        let id = ScopeId::mint(at, 9).expect("an id");
+        let compartment = CompartmentId::of(id);
+        let sink = DestinationId::new("private").expect("a destination");
+        let own = Authority::empty().with_read(compartment).with_publish(sink);
+        let mut root = Scope::new(id, own, Budget::capped_at(cost(CAP)), compartment, at);
+        root.goal_version = GoalVersion::INITIAL.successor().expect("a version");
+        let triage = SourceId::new("triage").expect("a source");
+        let cursor = SourceCursor::new(triage, 60_000, id, compartment, at);
+        let pair = Transaction::new()
+            .put(Record::Scope(root), Expect::Absent)
+            .put(Record::SourceCursor(cursor), Expect::Absent);
+        family.record_store().commit(pair).expect("the triage pair");
+        Self { family, id }
+    }
+
+    fn rows(&self) -> Vec<Versioned> {
+        let scan = |kind| self.family.record_store().scan(kind).expect("a scan");
+        RecordKind::ALL.into_iter().flat_map(scan).collect()
+    }
+
+    fn row(&self, key: &Key) -> Option<Versioned> {
+        self.family.record_store().get(key).expect("a read")
+    }
+
+    fn root(&self) -> Scope {
+        scope(self.row(&Key::Scope(self.id)))
+    }
+
+    fn project(&self, name: &str) -> (Scope, SourceCursor) {
+        let source = SourceId::new(&label(name)).expect("a source");
+        let cursor = self.row(&Key::SourceCursor(source)).expect("a cursor");
+        let Record::SourceCursor(cursor) = cursor.into_record() else {
+            panic!("a cursor's row");
+        };
+        (scope(self.row(&Key::Scope(cursor.scope))), cursor)
+    }
+
+    fn gain(&self, entries: &[(&str, u64)]) -> (Result<(), &'static str>, Vec<Call>) {
+        self.gain_under(entries, (Method::Commit, 1, Grant::Proceed), None)
+    }
+
+    fn gain_under(
+        &self,
+        entries: &[(&str, u64)],
+        fault: Fault,
+        act: Option<Act>,
+    ) -> (Result<(), &'static str>, Vec<Call>) {
+        let rig = Arc::new(Rig {
+            family: Arc::clone(&self.family),
+            fault,
+            calls: AtomicUsize::new(0),
+            act: Mutex::new(act),
+            commits: Mutex::default(),
+        });
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&self.family), rig.clone());
+        let ids = (&*ports.clock, &*ports.entropy);
+        let answer = gain(&*ports.record_store, ids, &projects(entries));
+        let commits = rig.commits.lock().expect("the calls").clone();
+        (answer, commits)
+    }
+}
+
+fn scope(row: Option<Versioned>) -> Scope {
+    let Record::Scope(scope) = row.expect("a scope").into_record() else {
+        panic!("a scope's row");
+    };
+    scope
+}
+
+const A: (&str, u64) = ("acme/alpha", 60);
+const B: (&str, u64) = ("acme/beta", 40);
+
+fn put_scopes(call: &Call) -> usize {
+    let Keys::Puts(keys) = &call.keys else {
+        panic!("a commit's puts");
+    };
+    let count = |kind| keys.iter().filter(|key| key.kind() == kind).count();
+    let (scopes, cursors) = (count(RecordKind::Scope), count(RecordKind::SourceCursor));
+    assert_eq!(
+        (scopes, scopes + cursors),
+        (cursors, keys.len()),
+        "{keys:?}"
+    );
+    scopes
+}
+
+#[test]
+fn a_gain_writes_the_two_rows_of_each_project_that_the_root_lacks_in_one_commit() {
+    let root = Root::new();
+    let before = root.rows();
+    let (answer, commits) = root.gain(&[A, B]);
+    assert_eq!((answer, commits.len()), (Ok(()), 1));
+    assert_eq!(put_scopes(&commits[0]), 2);
+    let guards = vec![
+        (Key::Scope(root.id), Expect::Version(1)),
+        (Key::Spend(root.id), Expect::Absent),
+    ];
+    assert_eq!(commits[0].checks, guards);
+    let gained = root.rows();
+    assert_eq!(gained.len(), before.len() + 4);
+    assert!(before.iter().all(|row| gained.contains(row)), "{gained:?}");
+    let own = root.root();
+    for (name, share) in [A, B] {
+        let (scope, cursor) = root.project(name);
+        let aliases: Vec<&str> = scope.aliases.iter().map(Alias::as_str).collect();
+        assert_eq!(aliases, [name]);
+        assert_eq!(scope.name.as_str(), label(name));
+        assert_eq!(scope.budget, Budget::capped_at(cost(share)));
+        assert_eq!((scope.parent, scope.scope), (Some(root.id), scope.id));
+        assert_eq!(scope.compartment, own.compartment);
+        assert_eq!(scope.authority, own.authority);
+        assert_eq!(scope.goal_version, own.goal_version);
+        assert_eq!(
+            (cursor.scope, cursor.compartment),
+            (scope.id, own.compartment)
+        );
+        assert_eq!(cursor.stale_after_ms, 60_000);
+    }
+    let (answer, commits) = root.gain(&[B, A]);
+    assert_eq!(
+        (answer, commits),
+        (Ok(()), Vec::new()),
+        "nothing is lacking"
+    );
+    assert_eq!(root.rows(), gained);
+}
+
+#[test]
+fn a_failed_commit_leaves_all_rows_of_the_gain_or_none_and_is_called_once() {
+    let rows = [(Grant::FailBefore, 0), (Grant::ApplyAndFail, 4)];
+    for (grant, added) in rows {
+        let root = Root::new();
+        let before = root.rows();
+        let (answer, commits) = root.gain_under(&[A, B], (Method::Commit, 1, grant), None);
+        assert_eq!((answer, commits.len()), (Err(UNKNOWN), 1), "{grant:?}");
+        assert_eq!(root.rows().len(), before.len() + added, "{grant:?}");
+        let (answer, commits) = root.gain(&[A, B]);
+        let second = usize::from(added == 0);
+        assert_eq!((answer, commits.len()), (Ok(()), second), "{grant:?}");
+        let gained = root.rows();
+        assert_eq!(gained.len(), before.len() + 4, "{grant:?}");
+        assert_eq!(root.gain(&[A, B]), (Ok(()), Vec::new()), "{grant:?}");
+        assert_eq!(root.rows(), gained, "{grant:?}");
+    }
+}
+
+fn moved(records: &InMemoryRecordStore, key: &Key) {
+    let row = records.get(key).expect("a read").expect("a row");
+    let version = Expect::Version(row.version());
+    let same = Transaction::new().put(row.into_record(), version);
+    records.commit(same).expect("the row moves");
+}
+
+impl Root {
+    fn spent(&self, settled: u64, held: u64) -> Record {
+        let at = Timestamp::from_millis(1);
+        let mut spend = Spend::new(self.id, CompartmentId::of(self.id), at);
+        spend.settled = cost(settled);
+        let run = CorrelationId::mint(at, 3).expect("an id");
+        spend.holds.push(Hold::new(run, cost(held), at));
+        Record::Spend(spend)
+    }
+
+    fn spend(&self, settled: u64, held: u64) {
+        let put = Transaction::new().put(self.spent(settled, held), Expect::Absent);
+        let put = self.family.record_store().commit(put);
+        put.expect("the triage root's spend");
+    }
+}
+
+#[test]
+fn a_row_that_moves_between_the_gain_s_read_and_its_commit_refuses_the_gain() {
+    let root = Root::new();
+    let (scope, spend) = (Key::Scope(root.id), Key::Spend(root.id));
+    let first = root.spent(1, 1);
+    let absent = move |records: &InMemoryRecordStore| {
+        let put = Transaction::new().put(first, Expect::Absent);
+        records.commit(put).expect("a first spend");
+    };
+    let rows: [(&str, bool, Act); 3] = [
+        (
+            "the scope",
+            false,
+            Box::new(move |records| moved(records, &scope)),
+        ),
+        ("the absent spend", false, Box::new(absent)),
+        (
+            "the spend",
+            true,
+            Box::new(move |records| moved(records, &spend)),
+        ),
+    ];
+    for (moves, spent, act) in rows {
+        let root = Root::new();
+        if spent {
+            root.spend(0, 1);
+        }
+        let entries = [("acme/alpha", 10), ("acme/beta", 10)];
+        let proceed = (Method::Commit, 1, Grant::Proceed);
+        let (answer, commits) = root.gain_under(&entries, proceed, Some(act));
+        assert_eq!((answer, commits.len()), (Err(REFUSED), 1), "{moves}");
+        let scopes = root.family.record_store().scan(RecordKind::Scope);
+        assert_eq!(scopes.expect("a scan").len(), 1, "{moves}: no project");
+        assert_eq!(root.gain(&entries).0, Ok(()), "{moves}: the next call");
+    }
+}
+
+#[test]
+fn a_pair_that_another_writer_commits_ahead_of_the_gain_s_commit_refuses_it_whole() {
+    let root = Root::new();
+    let family = Arc::clone(&root.family);
+    let act = move |records: &InMemoryRecordStore| {
+        let ports = family.worker().ports();
+        let ids = (&*ports.clock, &*ports.entropy);
+        assert_eq!(gain(records, ids, &projects(&[B])), Ok(()));
+    };
+    let proceed = (Method::Commit, 1, Grant::Proceed);
+    let (answer, commits) = root.gain_under(&[A, B], proceed, Some(Box::new(act)));
+    assert_eq!((answer, commits.len()), (Err(REFUSED), 1));
+    let scopes = root.family.record_store().scan(RecordKind::Scope);
+    assert_eq!(scopes.expect("a scan").len(), 2, "the other writer's alone");
+    let kept = root.project(B.0);
+    let (answer, commits) = root.gain(&[A, B]);
+    assert_eq!((answer, commits.len()), (Ok(()), 1));
+    assert_eq!(put_scopes(&commits[0]), 1);
+    assert_eq!(root.project(B.0), kept);
+    assert_eq!(root.gain(&[A, B]), (Ok(()), Vec::new()));
+}
+
+#[test]
+fn a_gain_counts_every_share_and_what_the_triage_root_settled_and_holds() {
+    let gained = |spend: Option<(u64, u64)>, stored: &[(&str, u64)], entries: &[(&str, u64)]| {
+        let root = Root::new();
+        assert_eq!(root.gain(stored).0, Ok(()));
+        if let Some((settled, held)) = spend {
+            root.spend(settled, held);
+        }
+        let before = root.rows();
+        let (answer, commits) = root.gain(entries);
+        assert_eq!(commits.len(), usize::from(answer.is_ok()));
+        assert_eq!(root.rows() == before, answer.is_err());
+        answer
+    };
+    let (a, b) = (A.0, B.0);
+    assert_eq!(gained(None, &[], &[(a, 60), (b, 40)]), Ok(()));
+    assert_eq!(gained(None, &[], &[(a, 60), (b, 41)]), Err(OVER));
+    assert_eq!(gained(None, &[A], &[A, (b, 40)]), Ok(()));
+    assert_eq!(
+        gained(None, &[A], &[A, (b, 41)]),
+        Err(OVER),
+        "a stored share"
+    );
+    let spent = Some((10, 5));
+    assert_eq!(gained(spent, &[], &[(a, 45), (b, 40)]), Ok(()));
+    assert_eq!(gained(spent, &[], &[(a, 46), (b, 40)]), Err(OVER));
+    assert_eq!(gained(Some((1, 0)), &[], &[(a, u64::MAX)]), Err(OVER));
+    assert_eq!(gained(Some((u64::MAX, 1)), &[], &[(a, 1)]), Err(OVER));
+}
+
+#[test]
+fn a_gain_whose_read_fails_at_any_place_commits_nothing() {
+    let reads = (1..=5).map(|at| (Method::Get, at));
+    for (method, at) in reads.chain([(Method::Now, 1)]) {
+        let root = Root::new();
+        let before = root.rows();
+        let answer = root.gain_under(&[A], (method, at, Grant::FailBefore), None);
+        assert_eq!(answer, (Err(UNREAD), Vec::new()), "{method:?} {at}");
+        assert_eq!(root.rows(), before, "{method:?} {at}");
+    }
+}
+
+#[test]
+fn the_name_on_a_service_with_no_agent_reads_the_landed_refusal() {
+    let mut names = Names::default();
+    names[9] = Some("acme/alpha:1".into());
+    let found = if cfg!(feature = "agent") {
+        "TOD_AGENT: absent"
+    } else {
+        "the feature agent: absent from this build"
+    };
+    assert_eq!(agent::judged(names), Err(format!("agent: {found}")));
+}

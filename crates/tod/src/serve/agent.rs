@@ -23,8 +23,8 @@ const TRIAGE_REQUESTS: u32 = 36;
 const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 
 /// Callers supply `Names` in this order: `agent`, `env`, `wrap`, `model`, `cap`, `regions`, `units`, `input`,
-/// `output`.
-pub type Names = [Option<OsString>; 9];
+/// `output`, `projects`.
+pub type Names = [Option<OsString>; 10];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
@@ -80,7 +80,7 @@ mod configured {
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
-        let [agent, env, wrap, model, cap, regions, units, input, output] = names;
+        let [agent, env, wrap, model, cap, regions, units, input, out, _] = names;
         let words = needed("TOD_AGENT", agent, program)?;
         let pairs = match env {
             Some(_) => needed("TOD_AGENT_ENV", env, pairs)?,
@@ -103,7 +103,7 @@ mod configured {
         let values = Values {
             budget: units.get(),
             price_in: needed("TOD_PRICE_IN", input, count)?,
-            price_out: needed("TOD_PRICE_OUT", output, count)?,
+            price_out: needed("TOD_PRICE_OUT", out, count)?,
             framing: FRAMING,
             regions,
             window_ms: NonZeroU64::new(WINDOW_MS).expect("the window is above 0"),

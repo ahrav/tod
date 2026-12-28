@@ -8,6 +8,11 @@ pub mod host;
 pub mod launch;
 pub mod layout;
 pub mod peer;
+#[cfg_attr(
+    not(all(feature = "host-os", feature = "listener-https")),
+    allow(dead_code, reason = "`wire` alone reads the stored projects")
+)]
+pub mod projects;
 pub mod replace;
 pub mod run;
 pub mod setup;
@@ -149,7 +154,11 @@ impl Announcer {
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
-    let refusal = Refusal::new(Reason::Listener, address, found);
+    down(health, Refusal::new(Reason::Listener, address, found))
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn down(health: &mut HealthFile, refusal: Refusal) -> u8 {
     let _ = health.write(Status::Unhealthy(refusal.reason()));
     said(refusal)
 }
@@ -274,7 +283,8 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
-/// listener's workers, and returns 1.
+/// listener's workers, and returns 1. If `projects::gain` fails, `entry` passes `down` a `Refusal` of
+/// `Reason::Stores` and returns the status of `down`.
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
@@ -291,9 +301,22 @@ pub fn entry(
     let Ok(args) = args::parse(words) else {
         return usage();
     };
-    agent::judged(agent).map_or_else(said, |agent| {
-        served(args, root, host, references, client, agent)
+    configured(agent).map_or_else(said, |configured| {
+        served(args, root, host, references, client, configured)
     })
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+type Configured = (Option<agent::Agent>, Vec<projects::Project>);
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn configured(names: Names) -> Result<Configured, String> {
+    let named = names[9].clone();
+    let Some(agent) = agent::judged(names)? else {
+        return Ok((None, Vec::new()));
+    };
+    let projects = projects::judged(named.as_deref(), agent.cap)?;
+    Ok((Some(agent), projects))
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -303,9 +326,10 @@ fn served(
     host: Host,
     references: References,
     client: &Path,
-    agent: Option<agent::Agent>,
+    (agent, projects): Configured,
 ) -> u8 {
     args.agent = agent.map(|agent| (agent, host.on_launch));
+    args.projects = projects;
     let reads = Reads {
         references,
         client: std::path::absolute(client).unwrap_or_else(|_| client.to_path_buf()),
@@ -348,6 +372,7 @@ fn served(
         }
     });
     let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
+    let (clock, entropy) = (ports.clock.clone(), ports.entropy.clone());
     let settled_flag = Arc::new(AtomicBool::new(false));
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
@@ -369,6 +394,10 @@ fn served(
         Ok(announcer) => announcer,
         Err(error) => return listener_down(&mut health, address, error),
     };
+    let records = &*wired.opened.records;
+    if let Err(found) = projects::gain(records, (&*clock, &*entropy), &args.projects) {
+        return down(&mut health, wire::at_records(wired.layout.data(), found));
+    }
     if let Err(error) = health.write(settled) {
         return said(rooted(wired.layout.health().display(), error));
     }
@@ -410,7 +439,7 @@ fn served(
 /// If `args::parse` fails, `start` returns 2 before it calls `forbid`. If `forbid` or `Host::system` fails, `start`
 /// returns 1 before it accesses `root`. Otherwise it returns the status of `served`. `start` undoes neither the
 /// changes of `forbid` nor the signal handlers of `Host::system` when it returns.
-/// `Host::system` registers the stop signals only after `agent::judged` accepts the agent configuration.
+/// `Host::system` registers the stop signals only after `configured` accepts `agent`.
 ///
 /// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, and `TOD_FRONT_CERT`, in that order. `None` denotes an unset
 /// reference. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
@@ -434,8 +463,8 @@ fn start_under(
     if let Err(error) = forbid() {
         return said(rooted("the core dumps", error));
     }
-    let agent = match agent::judged(agent) {
-        Ok(agent) => agent,
+    let configured = match configured(agent) {
+        Ok(configured) => configured,
         Err(line) => return said(line),
     };
     let host = match Host::system() {
@@ -446,7 +475,7 @@ fn start_under(
     let [key, chain, anchor] = values.map(named);
     let references = References { key, chain, anchor };
     let client = Path::new(CLIENT_PROGRAM);
-    served(args, root, host, references, client, agent)
+    served(args, root, host, references, client, configured)
 }
 
 #[cfg(all(test, feature = "host-os", feature = "listener-https"))]

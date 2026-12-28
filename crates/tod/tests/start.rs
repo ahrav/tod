@@ -32,6 +32,8 @@ mod names;
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
+#[path = "start/projects.rs"]
+mod projects;
 #[path = "start/root.rs"]
 mod root;
 #[path = "start/session_unit.rs"]
