@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::fs::{self, File};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
@@ -456,8 +457,8 @@ fn rewrite(
 /// Where `later_commit` returns true, `compare` returns the detail `LATER_COMMIT` and a fault at `BEHIND` ahead of
 /// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
 /// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
-pub(crate) fn compare(
-    log: &File,
+pub(crate) fn compare<L: FileExt + Borrow<File>>(
+    log: &L,
     index: Option<[u8; 100]>,
     page: u32,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -477,38 +478,46 @@ pub(crate) fn compare(
     }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
-    let length = log.metadata().map_err(&failed)?.len();
-    if admitted == 0 && length < 32 {
-        return Ok(());
+    let length = log.borrow().metadata().map_err(&failed)?.len();
+    let walked = |head: &[u8; 32], sum| {
+        if later_commit(log, end..length, frame, head, sum).map_err(&failed)? {
+            return Err(Failure {
+                error: PortError::new(PortErrorKind::Unavailable, LATER_COMMIT),
+                fault: Some(Fault::other(BEHIND)),
+            });
+        }
+        Ok(())
+    };
+    if admitted == 0 {
+        if length < 32 {
+            return Ok(());
+        }
+        let mut head = [0; 32];
+        log.read_exact_at(&mut head, 0).map_err(&failed)?;
+        if !whole_header(&head) {
+            return Err(refused());
+        }
+        // Recovery ignores an unrecognized WAL magic and leaves the index salts at zero. An all-zero header therefore
+        // satisfies `same_salts`; checking `magic` avoids scanning a potentially large sparse log.
+        let same_salts = head[16..24] == *salts;
+        let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & !1;
+        if !same_salts || magic != 0x377f_0682 {
+            return Ok(());
+        }
+        return walked(&head, checksum(head[3] & 1 == 1, (0, 0), &head[..24]));
     }
-    if admitted > 0 && (copied > admitted || length < end) {
+    if copied > admitted || length < end {
         return Err(refused());
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    let same_salts = head[16..24] == *salts;
-    if !whole_header(&head) || (admitted > 0 && !same_salts) {
+    if head[16..24] != *salts || !whole_header(&head) {
         return Err(refused());
     }
-    // Recovery ignores an unrecognized WAL magic and leaves the index salts at zero. An all-zero header therefore
-    // satisfies `same_salts`; checking `magic` avoids scanning a potentially large sparse log.
-    let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & !1;
-    if admitted == 0 && !(same_salts && magic == 0x377f_0682) {
-        return Ok(());
-    }
+    walked(&head, frame_cksum)?;
+    log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &head[..24]);
-    let last = if admitted == 0 { sum } else { frame_cksum };
-    if later_commit(log, end..length, frame, &head, last).map_err(&failed)? {
-        return Err(Failure {
-            error: PortError::new(PortErrorKind::Unavailable, LATER_COMMIT),
-            fault: Some(Fault::other(BEHIND)),
-        });
-    }
-    if admitted == 0 {
-        return Ok(());
-    }
-    log.write_all_at(&head, 0).map_err(&failed)?;
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
@@ -523,15 +532,29 @@ pub(crate) fn compare(
     if sum != frame_cksum {
         return Err(refused());
     }
-    sync(log).map_err(failed)
+    sync(log.borrow()).map_err(failed)
 }
 
-/// `later_commit` reads the whole frames of `behind` and returns true at a chained frame with a nonzero mark, its
-/// bytes 4 to 7, where `own_ended` is `Some(true)`. A frame chains where its page number is above 0, it holds the
-/// log header's salts and its stored checksum is one of `sums`. After a chain break, `later_commit` uses three
-/// checksum seeds for the next frame: the broken frame's stored checksum and the first two of `sums`.
+enum OnMark {
+    Ignore,
+    OwnCommit,
+    LaterCommit,
+}
+
+/// `later_commit` reads the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
+/// in bytes 4 through 7 after the most recent failing frame's own commit has ended. That commit ends at the failing
+/// frame where it holds a mark, and otherwise at the first chained mark behind it.
+///
+/// `behind` starts at a frame boundary after the admitted frames, and `frame` is the page size plus 24 header bytes.
+/// `sum` is the running checksum of the last admitted frame, or the log header's own at an admitted count of 0.
+///
+/// A frame chains where its page number is above 0, it holds the log header's salts and its stored checksum equals one
+/// of three seeds continued over it. The third seed chains a frame behind two adjacent frames with damaged stored
+/// checksums.
+///
+/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
 pub(crate) fn later_commit(
-    log: &File,
+    log: &impl FileExt,
     behind: Range<u64>,
     frame: usize,
     head: &[u8; 32],
@@ -542,7 +565,7 @@ pub(crate) fn later_commit(
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     let mut held = [sum; 3];
-    let mut own_ended = None;
+    let mut on_mark = OnMark::Ignore;
     for at in behind.clone().step_by(piece) {
         let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
         let read = &mut buffer[..left / frame * frame];
@@ -557,14 +580,19 @@ pub(crate) fn later_commit(
             let stored = (word(&frame[16..]), word(&frame[20..]));
             if word(frame) == 0 || frame[8..16] != head[16..24] || !sums.contains(&stored) {
                 held = [stored, sums[0], sums[1]];
-                own_ended = Some(mark);
+                on_mark = if mark {
+                    OnMark::LaterCommit
+                } else {
+                    OnMark::OwnCommit
+                };
                 continue;
             }
             held = [stored; 3];
-            if mark && own_ended == Some(true) {
-                return Ok(true);
+            match on_mark {
+                OnMark::OwnCommit if mark => on_mark = OnMark::LaterCommit,
+                OnMark::LaterCommit if mark => return Ok(true),
+                _ => {}
             }
-            own_ended = own_ended.map(|ended| ended || mark);
         }
     }
     Ok(false)

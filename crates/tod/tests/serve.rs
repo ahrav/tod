@@ -11002,6 +11002,45 @@ mod the_status_judges_a_root_as_a_start_does {
         case.finish();
     }
 
+    #[test]
+    fn puts_behind_a_failing_frame_of_the_stores_compartment_refuse_a_pause_and_no_status() {
+        use tod_core::ports::blob_store::BlobStore;
+        let case = Case::new("status-judged-refused-pause");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let blobs = data.join("blobs");
+        let at = CompartmentId::of(ScopeId::STORE);
+        let main = blobs.join(format!("{}.db", support::hex(&at.scope().to_bytes())));
+        let paths = [main.clone(), log_of(&main)];
+        let read = || paths.each_ref().map(|path| fs::read(path).ok());
+        let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("the blob store");
+        for byte in 1..=3 {
+            store.put(at, &[byte; 700]).expect("a put of the case");
+        }
+        let mut laid = read();
+        drop(store);
+        laid[1].as_mut().expect("the log")[32 + 124] ^= 1;
+        for (path, bytes) in paths.iter().zip(&laid) {
+            fs::write(path, bytes.as_ref().expect("a file")).expect("lay the file");
+            mode(path, 0o600);
+        }
+        let running = |what: &str| {
+            let ran = status(&case);
+            assert_eq!(ran.status.code(), Some(0), "{what}: {ran:?}");
+            let text = String::from_utf8_lossy(&ran.stdout).into_owned();
+            assert!(text.contains(" paused=no"), "{what}: {text}");
+            assert!(read() == laid, "the compartment's files behind {what}");
+        };
+        running("the status ahead of the pause");
+        let ran = word("pause", &data, None);
+        let line = "tod pause: a store is unavailable: unavailable: whole commits stand in this compartment's log \
+                    behind a frame that fails; copy the data directory aside with the service stopped and run no \
+                    word on this root\n";
+        assert_eq!((ran.status.code(), stderr(&ran).as_str()), (Some(1), line));
+        running("the refused pause");
+        case.finish();
+    }
+
     /// `fed` returns the case after its holder accepts all ten deliveries and receives SIGKILL. The second value is the
     /// spool log's byte length before the final append.
     fn fed(name: &str) -> (Case, usize) {
@@ -11045,6 +11084,10 @@ mod the_status_judges_a_root_as_a_start_does {
         let answer = (Some(1), format!("{FAILED}{line}\n"));
         assert_eq!((ran.status.code(), stderr(&ran)), answer);
         kept("the status");
+        let ran = word("replace-spool", case.layout().data(), None);
+        let answer = format!("tod replace-spool: the stores did not open: {line}\n");
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), answer));
+        kept("the replacement word");
         assert_eq!(start(&case), 1);
         kept("a start");
         assert_eq!(refused(&case, reason), line);

@@ -531,6 +531,7 @@ fn judge_with(
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
+    // `open_sole` empties the spool's log, so this check runs first and its refusal keeps the log's bytes.
     if let Some((cursor, _)) = intake_root(&opened.records) {
         let last = IntakeSpool::last_as_found(&spool, &source())
             .map_err(refused(Reason::Spool, spool.display()))?;

@@ -15723,10 +15723,12 @@ mod commits_behind_a_failing_frame {
 
     /// A made log and the running checksum ahead of its first frame and behind each one. An uppercase letter gives the
     /// frame a mark. `f` is sound. Behind its sum `p` changes a page byte, `c` and `d` a word of the stored checksum, and
-    /// `s` and `u` a salt. `n` holds page number 0, and `r` starts from another checksum than the frame ahead.
+    /// `s` and `u` a salt, and `o` both. `n` holds page number 0, and `r` starts from another checksum than the frame ahead.
     fn made(big: bool, letters: &str) -> (Vec<u8>, Vec<(u32, u32)>) {
         let mut log = [0; 32];
         log[..4].copy_from_slice(&(0x377f_0682 | u32::from(big)).to_be_bytes());
+        log[4..8].copy_from_slice(&3_007_000_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
         log[16..24].copy_from_slice(&SALTS);
         let mut sum = checksum(big, (0, 0), &log[..24]);
         log[24..].copy_from_slice(&stored(sum));
@@ -15743,16 +15745,17 @@ mod commits_behind_a_failing_frame {
             }
             sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
             frame[16..24].copy_from_slice(&stored(sum));
-            let changed = match kind {
-                'p' => Some(PAGE_BYTE),
-                'c' => Some(16),
-                'd' => Some(20),
-                's' => Some(8),
-                'u' => Some(12),
-                _ => None,
+            let changed: &[usize] = match kind {
+                'p' => &[PAGE_BYTE],
+                'c' => &[16],
+                'd' => &[20],
+                's' => &[8],
+                'u' => &[12],
+                'o' => &[8, 12],
+                _ => &[],
             };
-            if let Some(byte) = changed {
-                frame[byte] ^= 1;
+            for byte in changed {
+                frame[*byte] ^= 1;
             }
             log.extend(frame);
             sums.push(sum);
@@ -15762,7 +15765,9 @@ mod commits_behind_a_failing_frame {
 
     fn index(count: u32, salts: [u8; 8], sum: (u32, u32)) -> [u8; 100] {
         let mut index = [0; 100];
+        index[..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
         index[12] = 1;
+        index[14..16].copy_from_slice(&512_u16.to_ne_bytes());
         index[16..20].copy_from_slice(&count.to_ne_bytes());
         index[24..28].copy_from_slice(&sum.0.to_ne_bytes());
         index[28..32].copy_from_slice(&sum.1.to_ne_bytes());
@@ -15825,6 +15830,8 @@ mod commits_behind_a_failing_frame {
             ("sF", false),
             ("SF", true),
             ("UF", true),
+            ("oF", false),
+            ("OF", true),
             ("nF", false),
             ("NF", true),
             ("PNfF", true),
@@ -15860,6 +15867,63 @@ mod commits_behind_a_failing_frame {
                     let walked = expected.filter(|_| count > 0);
                     assert_eq!(answer, walked, "another magic; {what}");
                 }
+            }
+        }
+        dir.finish();
+    }
+
+    struct Unread {
+        log: File,
+        from: u64,
+    }
+
+    impl std::borrow::Borrow<File> for Unread {
+        fn borrow(&self) -> &File {
+            &self.log
+        }
+    }
+
+    impl FileExt for Unread {
+        fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+            if at + bytes.len() as u64 > self.from {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            self.log.read_at(bytes, at)
+        }
+
+        fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+            self.log.write_at(bytes, at)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_behind_the_count_fails_the_step_ahead_of_its_first_write() {
+        const SYNC: &str = "sync the compartment's log";
+        let dir = fresh("a_failed_read_behind_the_count");
+        let path = dir.made_file(dir.join("log"));
+        for tail in ["fF", "pfFfF"] {
+            let (bytes, sums) = made(false, &["fF", tail].concat());
+            for (count, sum) in [(0, (0, 0)), (2, sums[2])] {
+                let from = 32 + u64::from(count) * FRAME as u64;
+                let log = laid(&path, &bytes);
+                let log = Unread { log, from };
+                let syncs = std::cell::Cell::new(0);
+                let sync = |_: &File| {
+                    syncs.set(syncs.get() + 1);
+                    Ok(())
+                };
+                let failed = |error: std::io::Error| {
+                    Fault::io(SYNC, &error).quarantine(PortErrorKind::Unavailable)
+                };
+                let answer = compare(&log, Some(index(count, SALTS, sum)), 512, &sync, failed);
+                let what = format!("{tail:?} behind a count of {count}");
+                let answer = answer.map_err(|failure| (failure.error.kind(), failure.fault));
+                let (step, class, code) = (SYNC, ErrorClass::Io, 5);
+                let fault = Some(Fault { step, class, code });
+                assert_eq!(answer, Err((PortErrorKind::Unavailable, fault)), "{what}");
+                let time = log.log.metadata().and_then(|log| log.modified()).ok();
+                assert_eq!((time, syncs.get()), (Some(past()), 0), "{what}");
+                assert!(fs::read(&path).is_ok_and(|log| log == bytes), "{what}");
             }
         }
         dir.finish();

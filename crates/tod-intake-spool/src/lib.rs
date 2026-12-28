@@ -1094,6 +1094,8 @@ impl IntakeSpool {
         })
     }
 
+    /// `last_as_found` returns `source`'s stored `last`, defaulting to the spool's base for a missing row. The lookup
+    /// preserves the contents of `spool.db`, its log, and its index.
     pub fn last_as_found(dir: &Path, source: &SourceId) -> Result<Position, OpenError> {
         let path = resolve(dir)
             .map_err(OpenError::io(RESOLVE))?

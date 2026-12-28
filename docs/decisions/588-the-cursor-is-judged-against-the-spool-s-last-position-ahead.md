@@ -1,12 +1,13 @@
 # The cursor is judged against the spool's last position ahead of the spool's open
 Area: Intake spool
 
-A start and `tod status` judge the stored cursor of `intake` against the spool's last position before they open the
-spool. This check leaves `spool.db`, its log and its index as it finds them, and a word that it refuses opens no spool. This
-entry adds one public function to the spool's adapter and one step to `judge_with` of `crates/tod/src/serve/setup.rs`. It
-widens entries `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` and
-`369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md`, and one limit of
-`482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`, each sentence quoted under "The landed sentences".
+A start, `tod status` and `tod replace-spool` judge the stored cursor of `intake` against the spool's last position
+before they open the spool. This check leaves `spool.db`, its log and its index as it finds them, and a word that it
+refuses opens no spool. This entry adds one public function to the spool's adapter and one step to `judge_with` of
+`crates/tod/src/serve/setup.rs`. It widens entries `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`
+and `369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md`, and one limit of
+`482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`, each sentence quoted under "The landed
+sentences".
 
 ## The read of the last position
 
@@ -21,6 +22,9 @@ no row: the position that `IntakeSpool::last` of a later open reads.
   landed ones: `NoSpoolFile`, `ApplicationId`, `Layout`, `Schema` and `Failed` with its step. A failed query, or a stored
   position under 1, is `Failed` at "read the application id, the layout number and the base".
 - It writes no byte of the three files and syncs nothing.
+- It checks no mode bit of the spool's directory or of `spool.db`, and a parent that is absent is `Failed` at "resolve the
+  spool path", where the open answers `NoSpoolFile`. `judge_with` refuses a wrong mode of either path ahead of the call,
+  and another caller checks the modes itself.
 
 **The caller's duty.** The caller holds the lease of the data directory that contains `dir`. `last_as_found` takes
 neither the lock of the spool's directory nor that of `spool.lock`, so the lease alone keeps another process of the
@@ -38,10 +42,11 @@ these two sentences in the function's rustdoc, so they stand here in its place, 
 3. Where the cursor stands past that position it refuses the word with the reason `spool`, the spool's directory and the
    landed line, `the stored cursor <n> stands past the last position <m>`. The spool is not opened.
 
-`registered_in` of `crates/tod/src/serve/wire.rs` keeps its own test of the two positions, with the same line, behind the
-opens. No case reaches that line now. A build without that one test still refused such a cursor behind the opens with the
-reason `spool`, by the read of the deliveries under it. Both roads of a word pass `judge_with`: a start, and `tod status`
-on a stopped root. `tod pause`, `tod resume` and `tod cancel` open no spool and end as landed.
+`registered_in` of `crates/tod/src/serve/wire.rs` keeps its own test of the two positions, with the same line, behind
+the opens. No case reaches that line now. A build without that one test still refused such a cursor behind the opens
+with the reason `spool`, by the read of the deliveries under it. Each road of a word that judges a root passes
+`judge_with`: a start, and `tod status` and `tod replace-spool` on a stopped root. `tod pause`, `tod resume` and `tod
+cancel` open no spool and end as landed.
 
 ## Why
 
@@ -84,10 +89,10 @@ issue 588, outside the repository, and the second is of this build.
   the opens, as landed.
 - **The index ahead of this step.** The step of issue 386 runs ahead of the stores' opens and can cut a store's index to
   three bytes where the cached pages and the volume differ (issue 564). This entry changes nothing there.
-- **What it costs.** One more read of `spool.db` and of the log at each start and each `tod status` on a stopped root:
-  0.10 ms beside an empty log, 0.14 ms beside one of 123,632 bytes and 0.72 ms beside one of 2,537,952, medians of 25 in a
-  release build on one aarch64 host with the files cached. The two reads of the record store by `intake_root` stand beside
-  it, untimed. No bench of the workspace times a start.
+- **What it costs.** One more read of `spool.db` and of the log at each start and each `tod status` or `tod
+  replace-spool` on a stopped root: 0.10 ms beside an empty log, 0.14 ms beside one of 123,632 bytes and 0.72 ms beside
+  one of 2,537,952, medians of 25 in a release build on one aarch64 host with the files cached. The two reads of the
+  record store by `intake_root` stand beside it, untimed. No bench of the workspace times a start.
 - The spool's own walk (issue 587), its log kept behind every refusal and a repair are no part of this step.
 
 ## The landed sentences
@@ -124,5 +129,7 @@ Each sentence is quoted whole from its entry, with its line at commit `b33dc9667
 ### The runbook
 
 The page `docs/runbook/a-copy-of-the-data-directory.md` said that behind the cursor's line the spool's log was empty. That
-now holds for an earlier build, and the page says so. The page `docs/runbook/a-start-refused-by-the-word-rows.md` names
-where the line is made, the line of a compartment's refusal and the busy read of a holder.
+now holds for an earlier build, and the page says so. The page `docs/runbook/a-start-refused-by-the-word-rows.md` gives
+the line of a compartment's refusal, its fault line in a running service and the cursor's line one act, the copy aside and
+the stop, under "Three lines end at the copy aside", and names the busy read of a holder. The page
+`docs/runbook/the-replacement-word.md` gains a row for the busy read and one for the two refusals.

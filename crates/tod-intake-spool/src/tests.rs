@@ -1247,6 +1247,43 @@ fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
 }
 
 #[test]
+fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_absent_parent() {
+    use std::os::unix::fs::FileExt;
+    let mut case = case("last-as-found-unread");
+    let (dir, handle) = spool(&mut case);
+    let fed = source("producer");
+    assert_eq!(handle.append(&fed, &arrival("a")), Ok(at(BASE + 1)));
+    drop(handle);
+    let edit = other(&dir, Duration::from_secs(5));
+    let number = |sql| {
+        let read = edit.query_row(sql, [], |row| row.get::<_, u32>(0));
+        u64::from(read.expect("a number of the file"))
+    };
+    assert_eq!(number("PRAGMA wal_checkpoint(TRUNCATE)"), 0, "not busy");
+    let root = number("SELECT rootpage FROM sqlite_schema WHERE name = 'source'");
+    let page = (root - 1) * number("PRAGMA page_size");
+    drop(edit);
+    let main = dir.join(FILE_NAME);
+    let file = std::fs::File::options().write(true).open(&main);
+    let zeroed = file.and_then(|file| file.write_all_at(&[0; 8], page));
+    zeroed.expect("zero the page's header");
+    let paths = [main.clone(), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let laid = bytes();
+    let user = super::run_user().expect("the user");
+    let checked = super::check_quiescent(&main, user).map(|(base, _)| base);
+    assert_eq!(checked, Ok(BASE.cast_signed()), "the open's own check");
+    let failed = |step, code| Err(OpenError::Failed { step, code });
+    let found = IntakeSpool::last_as_found(&dir, &fed);
+    assert_eq!(found, failed(super::CHECK, 11), "the damaged page");
+    assert_eq!(bytes(), laid, "the three files");
+    let absent = case.path().join("absent").join("spool");
+    let found = IntakeSpool::last_as_found(&absent, &fed);
+    assert_eq!(found, failed(super::RESOLVE, 2), "an absent parent");
+    case.remove();
+}
+
+#[test]
 fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
     let mut case = case("last-as-found");
     let (dir, handle) = spool(&mut case);

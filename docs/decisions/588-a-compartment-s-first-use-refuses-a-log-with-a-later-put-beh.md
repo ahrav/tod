@@ -51,7 +51,15 @@ checkpoint held, so the handle's drop leaves both files as they are.
 On a root that serves, `tod status` prints
 `tod status: the stores did not open: stores: <data directory>/blobs: the blob of no bytes does not read back:
 unavailable: ` on one line, then the text, at status 1. A start prints the same from `stores: ` on, behind `tod serve: `,
-with the reason `stores`. `tod pause`, `tod resume` and `tod cancel` use no compartment and end as landed.
+with the reason `stores`. `tod replace-spool` on a stopped root prints the same from `stores: ` on, behind
+`tod replace-spool: the stores did not open: `, at status 1.
+
+`tod resume` and `tod cancel` run no first use and end as landed. The ticket says the same of `tod pause`, and that does
+not hold: a pause of a store that is not paused puts its alert's text into the compartment of the store's own scope,
+ahead of the commit of the record store (`set_paused`, `crates/tod/src/operator.rs`). Where this rule refuses that
+compartment's log, the word ends at status 1 with `tod pause: a store is unavailable: unavailable: ` and the text, and
+neither the pause nor its note is committed. A pause of a store that is paused returns ahead of the put. `tod status` and
+a start open the compartment of the intake's root scope alone, so `tod status` ends at 0 on such a root.
 
 ## Why
 
@@ -118,6 +126,10 @@ refused, and no answered put is lost in them:
 
 - **Tails of a kill.** Each subset of the last put's frames, every other frame as it stood, opens with each blob of the
   moment ahead: 0 of 514 refused on the rig, 0 of 464 on this build. A log cut at a byte is a shorter log, 506 of 506.
+- **A lost block of the last put.** The two counts above are of whole frames and of shorter files. Of 172 images of one
+  put of 70,000 bytes on a log that started anew, each with one block of 512 or 4,096 bytes as it stood ahead of the put,
+  171 open on this build and 1 is refused. That one holds the first row of the second table: the block's end cuts a
+  frame's header behind an earlier commit's mark. These are laid images and no reading of a device.
 - **Puts that no sync followed.** Of the subsets of the last two puts' frames the walk refuses 42 of 536 on the rig and 200
   of 2,336 on this build. A store of `NoSync` leaves such tails at a power cut, and it runs no block. A store of `Full` is
   refused there where another writer or a changed marker left them.
