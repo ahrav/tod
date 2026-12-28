@@ -619,6 +619,26 @@ fn a_log_cut_inside_its_admitted_positions_page_answers_the_comparisons_refusal(
 }
 
 #[test]
+fn a_log_cut_inside_its_header_beside_admitted_frames_answers_the_comparisons_refusal() {
+    for cut in [1, 31] {
+        let kill = Kill::of(false, "aaa");
+        kill.lay(&kill.log);
+        let log = log_of(&kill.dir);
+        let stop = once(move || set_len(&log, cut as u64));
+        let open = stepped(&kill.dir, false, || {}, stop);
+        assert_eq!(
+            (open.opened.map(drop), open.record),
+            (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
+            "the length's refusal at {cut} bytes, with no sync and no checkpoint"
+        );
+        assert_eq!(positioned(), [], "no call on the log of {cut} bytes");
+        let kept = files(&kill.dir) == (kill.main.clone(), kill.log[..cut].to_vec());
+        assert!(kept, "both files behind the cut at {cut} bytes");
+        kill.case.remove();
+    }
+}
+
+#[test]
 fn a_later_commit_past_the_first_piece_of_the_walk_is_refused() {
     let kill = Kill::of(false, "aMa");
     let (first, last) = (kill.span(1).start, kill.span(2).end - 1);
@@ -896,6 +916,53 @@ fn the_walk_reads_whole_frames_across_its_pieces_and_answers_a_failed_read() {
     assert_eq!(answers, expected, "a piece of zeros between sound frames");
 }
 
+#[test]
+fn a_frame_behind_a_piece_of_zeros_continues_no_sum_from_ahead_of_the_zeros() {
+    const PIECE: usize = (1 << 20) / 536;
+    for letters in ["1!f!", "2!", "1!f!f!"] {
+        let sound = made(false, letters);
+        let (header, frames) = sound.split_at(32);
+        let log = [header, &vec![0; PIECE * 536], frames].concat();
+        let answers = [&sound, &log].map(|log| walked(log, log.len(), 0).ok());
+        let expected = [Some(false), Some(false)];
+        assert_eq!(answers, expected, "{letters} with no zeros and behind them");
+    }
+}
+
+#[test]
+fn two_appends_told_ahead_of_a_piece_of_zeros_at_the_logs_end_are_refused() {
+    const PIECE: usize = (1 << 20) / 536;
+    for (told, refused) in [("2", true), ("2f!", true), ("1", false), ("1f!", false)] {
+        let frames = told.matches(|letter| letter != '!').count();
+        let sound = made(false, &format!("{told}{}", "f".repeat(PIECE - frames)));
+        assert_eq!(sound.len(), 32 + PIECE * 536, "a piece of sound frames");
+        let log = [sound.as_slice(), &vec![0; PIECE * 536]].concat();
+        let answers = [&sound, &log].map(|log| walked(log, log.len(), 0).ok());
+        let expected = [Some(false), Some(refused)];
+        assert_eq!(answers, expected, "{told} ahead of the zeros");
+    }
+}
+
+#[test]
+fn the_first_mark_behind_a_piece_of_zeros_ends_the_commit_that_the_zeros_stand_in() {
+    const PIECE: usize = (1 << 20) / 536;
+    let ahead = made(false, &format!("p!1f!{}", "f".repeat(PIECE - 3)));
+    let mut behind = made(false, "f!f!").split_off(32);
+    let mut sum = (0, 0);
+    for one in behind.chunks_mut(536) {
+        sum = summed(false, summed(false, sum, &one[..8]), &one[24..]);
+        one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    let zeros = vec![0; PIECE * 536];
+    let answers = [536, 1_072].map(|kept| {
+        let log = [ahead.as_slice(), &zeros, &behind[..kept]].concat();
+        walked(&log, log.len(), 0).ok()
+    });
+    let expected = [Some(false), Some(true)];
+    assert_eq!(answers, expected, "one mark and two behind the zeros");
+}
+
 struct FailedSum;
 
 impl Aggregate<(), i64> for FailedSum {
@@ -1075,6 +1142,35 @@ fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
             "{row}"
         );
     }
+    kill.case.remove();
+}
+
+#[test]
+fn a_read_of_the_positions_that_ends_the_transaction_ends_the_step_at_the_logs_header() {
+    let kill = Kill::of(false, "aaa");
+    let main = kill.dir.join(FILE_NAME);
+    kill.lay(&kill.log);
+    let connection = other(&kill.dir, Duration::ZERO);
+    let held = connection.set_db_config(HOLD, true);
+    held.expect("keep the log at close");
+    let flags = FunctionFlags::SQLITE_UTF8;
+    let made = connection.create_aggregate_function("sum", 1, flags, FailedSum);
+    made.expect("replace the sum");
+    let share = Share::take(&main);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(log_of(&kill.dir));
+    let file = file.expect("open the log");
+    drop(positioned());
+    let found = rewrite(&connection, share.as_ref(), &main, &file, &File::sync_all);
+    let refusal = emptying(rusqlite::ffi::SQLITE_IOERR_READ);
+    assert_eq!(found, Err(refusal), "the engine's code");
+    let header = [("read", 0, 32)];
+    assert_eq!(positioned(), header, "no call on the log behind its header");
+    drop((connection, share));
+    let kept = files(&kill.dir) == (kill.main.clone(), kill.log.clone());
+    assert!(kept, "both files");
     kill.case.remove();
 }
 
