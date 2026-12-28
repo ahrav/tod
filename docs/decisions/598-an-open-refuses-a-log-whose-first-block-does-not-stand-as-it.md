@@ -170,8 +170,9 @@ landed step read one header. The pieces read a hole at 9 to 12 GB a second, the 
 | `open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages`, spool, debug build | 0.32 seconds | 13 to 15 seconds |
 | `a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes`, spool, debug build; it lays the log twice | 0.73 seconds | 50 to 61 seconds |
 
-The cases ran one at a time, this build's twice. A frame that the engine wrote holds a page number, so the test reaches a
-piece only over bytes that the engine did not write or that a volume lost. No write of the service makes such a hole.
+The four cases ran side by side for the first column, where one at a time they took 0.04 to 0.33 seconds, and one at a time
+and twice for the second. A frame that the engine wrote holds a page number, so the test reaches a piece only over bytes
+that the engine did not write or that a volume lost. No write of the service makes such a hole.
 
 ## The limits
 
