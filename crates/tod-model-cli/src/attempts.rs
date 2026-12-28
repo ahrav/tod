@@ -230,6 +230,7 @@ fn taken(bytes: &Bytes) -> Vec<u8> {
 pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<Pipe> {
     Pipe::spawn(move |bytes| {
         let mut part = [0; PART];
+        let mut collecting = true;
         loop {
             let read = match pipe.read(&mut part) {
                 Ok(0) => return Ok(()),
@@ -237,17 +238,22 @@ pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
-            let Some(bytes) = bytes.upgrade() else { break };
-            let mut held = bytes.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(held) = held.as_mut() else { break };
-            let part = &part[..read.min(most - held.len())];
-            held.try_reserve(part.len())?;
-            held.extend_from_slice(part);
-            if held.len() == most {
-                break;
+            if collecting {
+                collecting = if let Some(bytes) = bytes.upgrade()
+                    && let Some(held) = bytes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_mut()
+                {
+                    let chunk = &part[..read.min(most - held.len())];
+                    held.try_reserve(chunk.len())?;
+                    held.extend_from_slice(chunk);
+                    held.len() < most
+                } else {
+                    false
+                };
             }
         }
-        io::copy(&mut pipe, &mut io::sink()).map(|_| ())
     })
 }
 

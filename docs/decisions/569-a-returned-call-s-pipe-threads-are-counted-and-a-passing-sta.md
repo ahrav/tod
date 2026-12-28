@@ -69,7 +69,7 @@ In entry 568:
 **The buffer is the attempt's.** Each of a child's three pipes has one thread and one buffer. The attempt owns the
 buffer, and the thread holds a weak handle of it. A reader reads at most 8,192 bytes at a time into a read buffer of its
 own. The reader holds the buffer lock during each append. Once the buffer is closed or full, the reader drains the rest
-of the pipe into a sink without taking the lock again. The input's thread puts nothing into its buffer.
+of the pipe with its fixed read buffer, without taking the lock again. The input's thread puts nothing into its buffer.
 
 | The way out | Who has the bytes |
 |---|---|
@@ -158,7 +158,7 @@ number, since no case makes the host run short. It stands behind the admission a
 - No case makes the host run short, so none observes which number a real shortage gives. No case makes the start of a
   thread fail either.
 - A case holds a strong buffer handle across release, feeds more bytes through the reader and checks that the buffer
-  stays closed through the end of the pipe.
+  stays closed. It drops the handle and checks that the buffer is gone while the pipe is still open.
 - The private-copy case feeds 144 MiB through a reader under a 256 MiB address-space limit. A second reservation of
   the same size must fail before release and succeed after it, while the reader is still running. The case then feeds
   another 144 MiB. It does not measure resident memory or exclude smaller private copies.
