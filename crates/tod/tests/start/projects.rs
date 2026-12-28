@@ -648,7 +648,7 @@ fn replace_refuses_projects_that_it_cannot_read_whole_and_makes_nothing() {
     type Plant = fn(&Case);
     let unread = format!("the positions of {} did not read: ", label(ALPHA));
     let ninth = format!("{CROWDED} found=-");
-    let rows: [(&str, Plant, &str); 4] = [
+    let rows: [(&str, Plant, &str); 5] = [
         (
             "a cursor of no project",
             |case| {
@@ -659,6 +659,19 @@ fn replace_refuses_projects_that_it_cannot_read_whole_and_makes_nothing() {
             "the stored projects did not read found=-",
         ),
         ("a ninth project", |case| crowded(case, 0..7), &ninth),
+        (
+            "a delivery of no project",
+            |case| {
+                let (mut cursor, _) = configured::registered(&opened(case), "triage");
+                cursor.source = SourceId::new("zeta").expect("a source");
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let appended = spool.append(&cursor.source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
+                put(&opened(case), Record::SourceCursor(cursor));
+            },
+            "the stored projects did not read found=-",
+        ),
         (
             "a delivery with no source row",
             |case| {
@@ -824,7 +837,7 @@ fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
 }
 
 #[test]
-fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_it() {
+fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_its_alert() {
     let case = standing("projects-status", &both());
     let notes = || support::rows(&opened(&case), RecordKind::Note);
     assert_eq!(notes(), [], "no alert stands ahead of the word");
@@ -836,8 +849,14 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_
     for name in [ALPHA, BETA] {
         let label = label(name);
         let lines: Vec<_> = out.lines().filter(|line| line.contains(&label)).collect();
-        let opens = format!("source={label} state=stale ");
-        assert!(lines.len() == 1 && lines[0].starts_with(&opens), "{out}");
+        let opens = [
+            format!("source={label} state=stale "),
+            format!("alert kind=stale subject={label} "),
+            format!("spool source={label} "),
+        ];
+        let mut pairs = lines.iter().zip(&opens);
+        let opened = pairs.all(|(line, opens)| line.starts_with(opens));
+        assert!(lines.len() == 3 && opened, "{out}");
     }
     let control = "alert kind=stale subject=triage ";
     assert!(out.lines().any(|line| line.starts_with(control)), "{out}");
@@ -845,8 +864,12 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_
         Record::Note(note) => note.sources,
         other => panic!("{other:?} under a note's key"),
     });
-    let triage = Key::SourceCursor(SourceId::new("triage").expect("a source"));
-    assert_eq!(sources.collect::<Vec<_>>(), [[triage]], "one alert note");
+    let mut sources: Vec<_> = sources.collect();
+    sources.sort_unstable();
+    let mut keys = [&label(ALPHA), &label(BETA), "triage"]
+        .map(|own| [Key::SourceCursor(SourceId::new(own).expect("a source"))]);
+    keys.sort_unstable();
+    assert_eq!(sources, keys, "one alert note a source");
     case.finish();
 }
 
@@ -1236,7 +1259,8 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
     let data = layout.data();
     std::os::unix::fs::symlink(data, &link).expect("a link to data");
     let ports = InMemoryPorts::new(605).worker().ports();
-    let list = judged(Some(both().as_ref()), Cost::from_billionths(CAP)).expect("both projects");
+    let list =
+        judged(Some(worded(&both()).as_ref()), Cost::from_billionths(CAP)).expect("both projects");
     let gain = |data: &Path| gain(data, (&*ports.clock, &*ports.entropy), &list);
     let refuses = |data: &Path, found: String| {
         let before = stood(&case);
