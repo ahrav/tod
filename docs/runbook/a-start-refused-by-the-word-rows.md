@@ -349,7 +349,7 @@ It takes the lease, compares each main file with its log as a start does, walks 
 store, and changes no file (`check`, `crates/tod/src/main.rs`). It prints nothing until it ends. Let it end: no time counts
 as hung.
 
-- **Good end:** status 0 with one line that opens with `check records=whole`. Go on with `tod status`.
+- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with `tod status`.
 - **Status 3:** a start came first, and the root is no longer as laid. End that start and lay the copy again: act as the
   paragraph above says for a start that came inside a laying.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
@@ -371,7 +371,8 @@ With `serves=0` the root holds neither a spool nor a sink. Take that as any othe
 The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
 so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
 gives a command for it (not played): compare the root with the deliveries that each sender records as acknowledged ahead of
-the copy, and stop where one is missing. The arrivals since the copy are the loss that this step states.
+the copy. Where one is missing, take that as any other end. Where you cannot make the comparison, write that into the
+deployment's record and go on. The arrivals since the copy are the loss that this step states.
 
 Then run `tod status`:
 

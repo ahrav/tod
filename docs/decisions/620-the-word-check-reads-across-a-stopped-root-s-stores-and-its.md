@@ -44,9 +44,10 @@ The caller's `false` is a refusal of the cell and ends the read, and cells can h
 rowid column reads as null. A row holds at most 19 values, the bound of the walk. The order of the cells is no key order.
 
 It ends as not judged, with the reasons of `NotJudged`: `Layout` with the number at another layout; `Header` at another
-application id; `PageSize` at a size that the engine does not take; `Log` where `walk` answers nothing; `Schema` where a
-named tree is absent; `Read` for a failed read; and the new reason `Page` with the page's number. A page ends so where it
-does not read as its tree's, is reached twice, or holds a cell that passes into another page or that the caller refuses.
+application id; `PageSize` at a size that the engine does not take, or where the laid-over page 1 states another size than
+the main file; `Log` where `walk` answers nothing; `Schema` where a named tree is absent; `Read` for a failed read; and the
+new reason `Page` with the page's number. A page ends so where it does not read as its tree's, is reached twice, or holds a
+cell that passes into another page or that the caller refuses.
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` says that a third reader of pages brings one shared
 reader. `Laid` is that reader for the walk and for `read_cells`: it opens the laid-over file, checks page 1 and fetches each
@@ -71,8 +72,9 @@ hash in another compartment's file holds nothing. Every stored event is read, a 
 *Positions.* The word takes each stored cursor by its own source's name, with no fixed list. A source with no row in the
 spool takes the position of the table `base` for its last and its acknowledged position. The word calls `covered` itself, the
 function by which a start compares them, so the exception for a spool that acknowledged nothing holds here too. What the
-source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row, and a source whose two positions
-stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`.
+source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row, and a source whose two positions are
+not negative and stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`. A negative
+position, and a base that is no multiple of 2^20, are values that the page's table does not take: `page <n>`.
 
 *Receipts.* The word reads the sink once, in pieces. A receipt is the `<n>` of `line-<n>`, the line's ordinal from 1 in
 digits with no leading 0, compared as a number. An operation stored `Confirmed` to `private` with no receipt, or with one of
@@ -104,8 +106,8 @@ order, follow:
 
 `events` and `cursors` count the stored rows, `lines` the whole lines, `part` the part line's bytes, and `receipt` is the
 highest receipt or 0. Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of `a stored
-body`; `the spool or the sink`; `blobs: ` or `spool: ` with a reason of the reader or `page <n>`; `a receipt`; `sink: a read
-failed: <kind>`; and `a file changed under the walk`.
+body`; `the spool or the sink`, or `a read failed: <kind>` where the look at the two fails; `blobs: ` or `spool: ` with a
+reason of the reader or `page <n>`; `a receipt`; `sink: a read failed: <kind>`; and `a file changed under the walk`.
 
 No member of the word's earlier lines changes its bytes or its place, and the statuses stay. A later ticket may add a member
 behind `shared`, on both lines, and changes none that stands. A count and a position are numbers. No line holds a key, a

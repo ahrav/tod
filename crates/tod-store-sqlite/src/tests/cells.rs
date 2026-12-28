@@ -9,7 +9,7 @@ use rusqlite::types::Value as Cell;
 
 use super::{fresh, remove};
 use crate::trees::seam::{READS, Read};
-use crate::{NotJudged, Value, read_cells};
+use crate::{NotJudged, Value, checksum, frame_sum, read_cells};
 
 const NUMBERS: (i64, i64) = (0x546F_6454, 7);
 const TREES: [&str; 4] = ["plain", "keyed", "sqlite_autoindex_hashed_1", "bare"];
@@ -416,4 +416,31 @@ fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
         made.finish();
     }
     assert!(met > 0, "no length left page 1 with no cell");
+}
+
+#[test]
+fn a_laid_page_1_of_another_page_size_ends_as_not_judged_with_its_size() {
+    let made = Made::new(1_024, 1);
+    let main = fs::read(&made.main).expect("the main file");
+    for stated in [1_024_u16, 2_048] {
+        let words = [0x377f_0682_u32, 3_007_000, 1_024, 0, 7, 9].map(u32::to_be_bytes);
+        let mut log = words.concat();
+        let sum = checksum([0, 0], &log, false);
+        log.extend(sum.map(u32::to_be_bytes).concat());
+        let pages = u32::try_from(main.len() / made.size).expect("a count of pages");
+        let head = [1, pages, 7, 9, 0, 0].map(u32::to_be_bytes).concat();
+        let mut frame = [&head[..], &main[..made.size]].concat();
+        frame[24 + 16..24 + 18].copy_from_slice(&stated.to_be_bytes());
+        let sum = frame_sum(sum, &frame, false);
+        frame[16..24].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+        log.extend(frame);
+        fs::write(made.log(), log).expect("a log of page 1");
+        let read = made.read(&TREES).map(|_| ());
+        let answer = match stated {
+            1_024 => Ok(()),
+            _ => Err(NotJudged::PageSize(stated.into())),
+        };
+        assert_eq!(read, answer, "page 1 states {stated}");
+    }
+    made.finish();
 }

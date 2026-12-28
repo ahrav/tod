@@ -175,8 +175,8 @@ asks for it, with status 0 as its good end:
 
     : "${new:?}" && mkdir "$new/var/tod/restoring"
 
-- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Go on with "Which
-  root serves".
+- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
+  file. Go on with "Which root serves".
 - **Status 3:** a start came first, and the root is no longer as laid. Stop the new unit by step 1, lay the mark again,
   record the path as discarded, and take this point again with another `<new>`.
 - **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
@@ -191,7 +191,8 @@ nor a sink: take that as any other end.
 
 The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
 Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played): compare
-the root with the deliveries that each sender records as acknowledged ahead of the copy, and stop where one is missing.
+the root with the deliveries that each sender records as acknowledged ahead of the copy. Where one is missing, take that as
+any other end. Where you cannot make the comparison, write that into the deployment's record and go on.
 Point 5 holds whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as

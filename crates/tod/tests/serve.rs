@@ -13093,7 +13093,22 @@ mod the_status_judges_a_root_as_a_start_does {
                     fs::remove_file(log_of(&root.spooled())).unwrap();
                 };
                 let sunken = "UPDATE base SET position = -1";
-                let rows: [(&str, &dyn Fn()); 26] = [
+                let bared = || {
+                    fs::remove_file(root.blobs()).unwrap();
+                    fs::remove_file(log_of(&root.blobs())).unwrap();
+                };
+                let to_base = "UPDATE source SET last = (SELECT position FROM base), \
+                               acked = (SELECT position FROM base)";
+                let rows: [(&str, &dyn Fn()); 29] = [
+                    (&format!("spool: page {base}"), &|| {
+                        change(&root.spooled(), "UPDATE base SET position = position - 1");
+                    }),
+                    (&format!("spool: {unread}: invalid data"), &|| {
+                        change(&root.spooled(), to_base);
+                    }),
+                    (&format!("spool: {unread}: invalid data"), &|| {
+                        unchecked(&root.spooled(), "UPDATE source SET acked = last + 1");
+                    }),
                     ("a stored body", &|| body(RecordKind::Event)),
                     ("a stored body", &|| body(RecordKind::SourceCursor)),
                     ("a stored body", &|| {
@@ -13114,8 +13129,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         unchecked(&root.spooled(), sunken);
                     }),
                     (&format!("spool: page {base}"), &|| {
-                        fs::remove_file(root.blobs()).unwrap();
-                        fs::remove_file(log_of(&root.blobs())).unwrap();
+                        bared();
                         unchecked(&root.spooled(), sunken);
                     }),
                     (&format!("spool: page {source}"), &|| {
@@ -13155,11 +13169,15 @@ mod the_status_judges_a_root_as_a_start_does {
                         fs::remove_file(&sink).unwrap();
                         fs::create_dir(&sink).unwrap();
                     }),
-                    ("a receipt", &|| given(Some("line-0"))),
+                    ("a receipt", &|| {
+                        given(Some("line-0"));
+                        bared();
+                    }),
                     ("a receipt", &|| given(Some("line-02"))),
                     ("a receipt", &|| given(Some("line-+2"))),
                     ("a receipt", &|| given(Some("row-2"))),
                     (&format!("sink: {unread}: invalid input parameter"), &|| {
+                        bared();
                         fs::remove_file(&sink).unwrap();
                         fs::create_dir(&sink).unwrap();
                     }),
@@ -13231,11 +13249,9 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(at("across::read(&data, stored, &open)") < at("if stamps()? != ahead"));
                 assert!(at("across::stamps(own, &data, &mains)") < at("let ahead = stamps()?;"));
                 at("stores::stamps(&main).and_then(others)");
-                assert_eq!(
-                    calls("= counted("),
-                    [one("serve/across.rs")],
-                    "one read of the sink"
-                );
+                let counted = ("serve/across.rs".to_owned(), 2);
+                let found = calls("counted(").contains(&counted);
+                assert!(found, "the head and one read of the sink");
             }
         }
     }

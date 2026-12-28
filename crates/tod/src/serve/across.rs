@@ -218,7 +218,7 @@ fn positions(
     cells(main, SPOOLED, &trees, open, &mut |tree, row| match row {
         [Value::Null, Value::Integer(position)] if tree == 0 => {
             base = whole(*position);
-            base.is_some()
+            base.is_some_and(|base| base > 0 && base.is_multiple_of(POSITIONS))
         }
         [
             Value::Blob(name),
