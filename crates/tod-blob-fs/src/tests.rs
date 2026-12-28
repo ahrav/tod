@@ -15872,6 +15872,31 @@ mod commits_behind_a_failing_frame {
         dir.finish();
     }
 
+    #[test]
+    fn a_count_of_0_walks_where_both_of_the_headers_salts_are_the_indexs() {
+        let dir = fresh("a_made_tail_under_one_other_salt");
+        let path = dir.made_file(dir.join("log"));
+        let (bytes, _) = made(false, "pfFfF");
+        let step = |salts: [u8; 8]| {
+            let file = laid(&path, &bytes);
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            let index = Some(index(0, salts, (0, 0)));
+            let answer = compare(&file, index, 512, &|_: &File| Ok(()), failed);
+            let step = answer.err().and_then(|failure| failure.fault);
+            assert!(fs::read(&path).is_ok_and(|log| log == bytes), "the bytes");
+            step.map(|fault| fault.step)
+        };
+        assert_eq!(step(SALTS), Some(STEP), "both salts are the index's");
+        for byte in [0, 3, 4, 7] {
+            let mut salts = SALTS;
+            salts[byte] ^= 1;
+            assert_eq!(step(salts), None, "byte {byte} of the index's salts");
+        }
+        dir.finish();
+    }
+
     struct Unread {
         log: File,
         from: u64,
@@ -15970,6 +15995,42 @@ mod commits_behind_a_failing_frame {
             matches!(walked, Ok(true)),
             "a later mark behind a hole longer than a piece"
         );
+        dir.finish();
+    }
+
+    struct Counted {
+        log: File,
+        reads: std::cell::RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl FileExt for Counted {
+        fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+            self.reads.borrow_mut().push((at, bytes.len()));
+            self.log.read_exact_at(bytes, at).map(|()| bytes.len())
+        }
+
+        fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+            self.log.write_at(bytes, at)
+        }
+    }
+
+    #[test]
+    fn the_walk_reads_the_most_whole_frames_within_1_mib_and_then_the_rest() {
+        let dir = fresh("a_made_tail_read_in_pieces");
+        let path = dir.made_file(dir.join("log"));
+        let (bytes, sums) = made(false, &"f".repeat(2_002));
+        let head = bytes[..32].try_into().expect("32 bytes");
+        let piece = (1 << 20) / FRAME * FRAME;
+        let rest = bytes.len() - 32 - piece;
+        assert!(rest > 0 && rest < piece, "a second piece of {rest} bytes");
+        let log = Counted {
+            log: laid(&path, &bytes),
+            reads: std::cell::RefCell::default(),
+        };
+        let walked = later_commit(&log, 32..bytes.len() as u64, FRAME, &head, sums[0]);
+        assert!(matches!(walked, Ok(false)), "sound frames alone");
+        let reads = log.reads.into_inner();
+        assert_eq!(reads, [(32, piece), (32 + piece as u64, rest)], "the reads");
         dir.finish();
     }
 
