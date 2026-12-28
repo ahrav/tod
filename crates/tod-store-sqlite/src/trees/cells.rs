@@ -1,42 +1,46 @@
 use std::fs::File;
 
-use super::{INDEX_INTERIOR, INDEX_LEAF, Judged, Laid, NotJudged, TABLE_INTERIOR, TABLE_LEAF};
-use super::{Value, fields, four, lay, packed, pointers, varint};
+use super::Value::{self, Integer, Text};
+use super::{DEPTH, INDEX_INTERIOR, INDEX_LEAF, TABLE_INTERIOR, TABLE_LEAF};
+use super::{Judged, Laid, NotJudged, fields, four, lay, packed, pointers, varint};
 
 const SCHEMA: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TreeKind {
+    Rowid,
+    WithoutRowid,
+    Index,
+}
 
 pub fn read_cells(
     main: &File,
     log: Option<&File>,
     application_id_and_layout: (i64, i64),
-    trees: &[&str],
+    trees: &[(&str, TreeKind)],
     each_cell: &mut dyn FnMut(usize, &[Value<'_>]) -> bool,
 ) -> Result<(), NotJudged> {
     let takes = |size: usize| size.is_power_of_two() && size >= 512;
     let (mut laid, first) = lay(main, log, application_id_and_layout, takes)?;
-    let mut roots = vec![(0, false); trees.len()];
-    let mut schema_row = |row: &[Value<'_>]| {
-        let [
-            Value::Text(kind),
-            Value::Text(name),
-            _,
-            Value::Integer(root),
-            sql,
-        ] = row
-        else {
+    let (mut roots, mut other) = (Vec::from_iter(trees.iter().map(|tree| (0, tree.1))), 0);
+    let mut each = |row: &[Value<'_>]| {
+        let [Text(kind), Text(name), _, Integer(root), _] = row else {
             return false;
         };
-        let keyed = matches!(sql, Value::Text(sql) if sql.ends_with(b"WITHOUT ROWID"));
-        if let Some(tree) = trees.iter().position(|tree| tree.as_bytes() == *name) {
-            let root = u32::try_from(*root).unwrap_or(0);
-            roots[tree] = (root, *kind == b"table" && !keyed);
+        if let Some(tree) = trees.iter().position(|tree| tree.0.as_bytes() == *name) {
+            let index = roots[tree].1 == TreeKind::Index;
+            let own = *kind == if index { &b"index"[..] } else { b"table" };
+            match u32::try_from(*root) {
+                Ok(root @ 1..) if own && roots[tree].0 == 0 => roots[tree].0 = root,
+                _ => other += 1,
+            }
         }
         true
     };
-    read_tree(&mut laid, (SCHEMA, true), Some(first), &mut schema_row)?;
+    read_tree(&mut laid, (SCHEMA, TreeKind::Rowid), Some(first), &mut each)?;
     let known = roots.iter().filter(|(root, _)| *root > 0).count();
-    if known < trees.len() {
-        return Err(NotJudged::Schema { known, other: 0 });
+    if (known, other) != (trees.len(), 0) {
+        return Err(NotJudged::Schema { known, other });
     }
     for (tree, root) in roots.into_iter().enumerate() {
         read_tree(&mut laid, root, None, &mut |cell| each_cell(tree, cell))?;
@@ -46,18 +50,20 @@ pub fn read_cells(
 
 fn read_tree(
     laid: &mut Laid<'_>,
-    (root, rows): (u32, bool),
+    (root, kind): (u32, TreeKind),
     mut first: Option<Vec<u8>>,
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
 ) -> Judged<()> {
-    let mut left = vec![root];
-    while let Some(page) = left.pop() {
+    let mut left = vec![(root, 1)];
+    while let Some((page, depth)) = left.pop() {
         let unread = NotJudged::Page(page);
         let image = match first.take() {
             Some(first) => first,
+            None if depth > DEPTH => return Err(unread),
             None => laid.image(page)?.map_err(|_| unread)?,
         };
-        left.extend(read_page(&image, page, (root, rows), each).ok_or(unread)?);
+        let children = read_page(&image, page, (root, kind), each).ok_or(unread)?;
+        left.extend(children.into_iter().map(|child| (child, depth + 1)));
     }
     Ok(())
 }
@@ -65,11 +71,11 @@ fn read_tree(
 fn read_page(
     image: &[u8],
     page: u32,
-    (root, rows): (u32, bool),
+    (root, kind): (u32, TreeKind),
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
 ) -> Option<Vec<u32>> {
     let at = if page == SCHEMA { 100 } else { 0 };
-    let (interior, most) = match (image[at], rows) {
+    let (interior, most) = match (image[at], kind == TreeKind::Rowid) {
         (TABLE_LEAF, true) => (false, image.len() - 35),
         (TABLE_INTERIOR, true) => (true, 0),
         (INDEX_LEAF, false) => (false, (image.len() - 12) * 64 / 255 - 23),
@@ -88,11 +94,11 @@ fn read_page(
         if interior {
             children.push(four(image, cell)?);
         }
-        if interior && rows {
+        if interior && kind == TreeKind::Rowid {
             continue;
         }
         let (size, mut from) = packed(image, cell + ahead)?;
-        if rows {
+        if kind == TreeKind::Rowid {
             from = varint(image, from)?.1;
         }
         let size = usize::try_from(size).ok().filter(|size| *size <= most)?;

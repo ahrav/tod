@@ -3,16 +3,21 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use rusqlite::types::Value as Cell;
+use rusqlite::{Connection, ErrorCode};
 
 use super::{fresh, remove};
 use crate::trees::seam::{READS, Read};
-use crate::{NotJudged, Value, checksum, frame_sum, read_cells};
+use crate::{NotJudged, TreeKind, Value, checksum, frame_sum, read_cells};
 
 const NUMBERS: (i64, i64) = (0x546F_6454, 7);
-const TREES: [&str; 4] = ["plain", "keyed", "sqlite_autoindex_hashed_1", "bare"];
+const TREES: [(&str, TreeKind); 4] = [
+    ("plain", TreeKind::Rowid),
+    ("keyed", TreeKind::WithoutRowid),
+    ("sqlite_autoindex_hashed_1", TreeKind::Index),
+    ("bare", TreeKind::Rowid),
+];
 const ENGINE: [&str; 4] = [
     "SELECT n, name FROM plain",
     "SELECT name, last, acked FROM keyed",
@@ -20,7 +25,7 @@ const ENGINE: [&str; 4] = [
     "SELECT n FROM bare",
 ];
 const TABLES: &str = "CREATE TABLE plain (n INTEGER, name TEXT) STRICT;
-    CREATE TABLE keyed (name BLOB NOT NULL PRIMARY KEY, last INTEGER, acked INTEGER) STRICT, WITHOUT ROWID;
+    CREATE TABLE keyed (name BLOB NOT NULL PRIMARY KEY, last INTEGER, acked INTEGER) without  rowid, STRICT;
     CREATE TABLE hashed (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE) STRICT;
     CREATE TABLE bare (n INTEGER) STRICT;";
 
@@ -31,7 +36,7 @@ fn filled(from: usize, to: usize) -> String {
          WITH RECURSIVE n (id) AS (SELECT {from} UNION ALL SELECT id + 1 FROM n WHERE id < {to})
          INSERT INTO keyed SELECT CAST(printf('%030d', id) AS BLOB), id * 70000, NULL FROM n;
          WITH RECURSIVE n (id) AS (SELECT {from} UNION ALL SELECT id + 1 FROM n WHERE id < {to})
-         INSERT INTO hashed SELECT id, randomblob(32) FROM n;"
+         INSERT INTO hashed SELECT id, CAST(printf('%016d%016d', id * 2654435761 % 4294967296, id) AS BLOB) FROM n;"
     )
 }
 
@@ -106,7 +111,31 @@ impl Made {
         rows.expect("a row")
     }
 
-    fn read(&self, trees: &[&str]) -> Result<Vec<Vec<Vec<Cell>>>, NotJudged> {
+    fn counted(&self, tree: &str) -> Option<usize> {
+        let copy = self.dir.join("copy.db");
+        fs::copy(&self.main, &copy).expect("a copy of the main file");
+        let engine = Connection::open(copy).expect("a connection to the copy");
+        let sql = format!("SELECT count(*) FROM {tree}");
+        match engine.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
+            Ok(count) => Some(usize::try_from(count).expect("a count")),
+            Err(error) => {
+                let code = error.sqlite_error_code();
+                assert_eq!(code, Some(ErrorCode::DatabaseCorrupt), "{tree}: {error}");
+                None
+            }
+        }
+    }
+
+    fn schema(&self, sql: &str) {
+        let engine = self.engine();
+        let open = engine.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false);
+        open.expect("a schema that can be written");
+        let sql = format!("PRAGMA writable_schema = ON; {sql}");
+        engine.execute_batch(&sql).expect("a schema row");
+        engine.close().expect("a clean close");
+    }
+
+    fn read(&self, trees: &[(&str, TreeKind)]) -> Result<Vec<Vec<Vec<Cell>>>, NotJudged> {
         let main = File::open(&self.main).expect("the main file");
         let log = File::open(self.log()).ok();
         let mut cells = vec![Vec::new(); trees.len()];
@@ -161,13 +190,13 @@ fn the_cells_of_each_tree_are_the_engine_s_rows_at_each_page_size_at_rest_and_be
         let made = Made::new(size, rows);
         let agree = |what: &str| {
             let read = made.read(&TREES).expect("a known file");
-            for ((tree, sql), cells) in TREES.iter().zip(ENGINE).zip(read) {
+            for (((tree, _), sql), cells) in TREES.iter().zip(ENGINE).zip(read) {
                 assert_eq!(cells.is_empty(), *tree == "bare", "{tree} holds rows");
                 let engine = sorted(made.rows(sql));
                 assert_eq!(sorted(cells), engine, "{tree} of {size} bytes {what}");
             }
         };
-        for tree in &TREES[..3] {
+        for (tree, _) in &TREES[..3] {
             let roots = made.pages(tree, "internal");
             assert_eq!(roots.len(), 1, "{tree} of {size} bytes has two levels");
         }
@@ -203,7 +232,7 @@ fn a_page_that_does_not_read_as_its_tree_s_ends_as_not_judged_with_its_number() 
     let one = |tree, kind| made.pages(tree, kind)[0];
     let (keyed, leaf) = (one("keyed", "internal"), one("keyed", "leaf"));
     let (plain, row) = (one("plain", "internal"), one("plain", "leaf"));
-    let (bare, hashes) = (one("bare", "leaf"), one(TREES[2], "leaf"));
+    let (bare, hashes) = (one("bare", "leaf"), one(TREES[2].0, "leaf"));
     let past = u32::try_from(sound.len() / made.size).expect("a count") + 1;
     let lead = |to: u32| move |image: &mut [u8]| image[8..12].copy_from_slice(&to.to_be_bytes());
     let cell = |image: &[u8]| two(image, 8);
@@ -213,7 +242,19 @@ fn a_page_that_does_not_read_as_its_tree_s_ends_as_not_judged_with_its_number() 
             (image[at], image[at + 1]) = (0x80 | by, 0);
         }
     };
-    let rows: [(&str, u32, Edit<'_>, u32); 14] = [
+    let rows: [(&str, u32, Edit<'_>, u32); 16] = [
+        (
+            "a table's interior page as an index's",
+            plain,
+            &|image| image[0] = 2,
+            plain,
+        ),
+        (
+            "an index's interior page as a table's",
+            keyed,
+            &|image| image[0] = 5,
+            keyed,
+        ),
         ("a type byte of no tree", leaf, &|image| image[0] = 0, leaf),
         (
             "a table's leaf in an index",
@@ -324,7 +365,7 @@ fn a_file_of_other_numbers_and_one_that_does_not_read_end_as_not_judged_with_the
     fs::write(&made.main, &sound).expect("the sound file");
     let absent = NotJudged::Schema { known: 1, other: 0 };
     assert_eq!(
-        made.read(&["plain", "absent"]),
+        made.read(&[TREES[0], ("absent", TreeKind::Rowid)]),
         Err(absent),
         "an absent tree"
     );
@@ -367,9 +408,10 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
                 "{tree}: {length} bytes on an overflow page"
             );
             let leaves = made.pages(tree, "leaf");
-            let read = made.read(&[tree]);
+            let at = TREES.iter().position(|(name, _)| *name == tree);
+            let at = at.expect("a tree");
+            let read = made.read(&TREES[at..=at]);
             if whole {
-                let at = TREES.iter().position(|name| *name == tree).expect("a tree");
                 let rows = made.rows(ENGINE[at]);
                 let read = read.expect("a known file").remove(0);
                 assert_eq!(sorted(read), sorted(rows), "{tree}: {length} bytes");
@@ -412,7 +454,7 @@ fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
         let (kind, cells) = (file[100], two(&file, 103));
         met += usize::from((kind, cells) == (5, 0));
         let row = vec![vec![Cell::Integer(7)]];
-        assert_eq!(made.read(&["bare"]), Ok(vec![row]), "{length} spaces");
+        assert_eq!(made.read(&TREES[3..]), Ok(vec![row]), "{length} spaces");
         made.finish();
     }
     assert!(met > 0, "no length left page 1 with no cell");
@@ -446,11 +488,10 @@ fn a_laid_page_1_of_another_page_size_ends_as_not_judged_with_its_size() {
 }
 
 #[test]
-fn a_size_in_a_needless_byte_and_a_cell_past_the_engine_s_most_do_not_read() {
+fn a_size_in_a_needless_byte_does_not_read() {
     let made = Made::new(1_024, 1);
     let sound = fs::read(&made.main).expect("the main file");
     let root = made.pages("keyed", "leaf")[0];
-    let most = (1_024 - 8) / 6;
     let moved = |ahead: &'static [u8]| {
         move |image: &mut [u8]| {
             let at = two(image, 8);
@@ -459,29 +500,131 @@ fn a_size_in_a_needless_byte_and_a_cell_past_the_engine_s_most_do_not_read() {
             image[8..10].copy_from_slice(&500_u16.to_be_bytes());
         }
     };
-    let repeated = |count: usize| {
-        move |image: &mut [u8]| {
-            let pointer = [image[8], image[9]].repeat(count);
-            let stated = u16::try_from(count).expect("a small count");
-            image[3..5].copy_from_slice(&stated.to_be_bytes());
-            image[8..8 + pointer.len()].copy_from_slice(&pointer);
-        }
-    };
-    let rows: [(&str, Edit<'_>, Option<usize>); 4] = [
+    let rows: [(&str, Edit<'_>, Option<usize>); 2] = [
         ("a cell in another place", &moved(&[]), Some(1)),
         ("its size in a needless byte", &moved(&[0x80]), None),
-        (
-            "as many cells as the engine admits",
-            &repeated(most),
-            Some(most),
-        ),
-        ("one cell more", &repeated(most + 1), None),
     ];
     for (what, edit, cells) in rows {
         fs::write(&made.main, &sound).expect("the sound file");
         made.page(root, edit);
-        let read = made.read(&["keyed"]).map(|read| read[0].len());
+        let read = made.read(&TREES[1..2]).map(|read| read[0].len());
         assert_eq!(read, cells.ok_or(NotJudged::Page(root)), "{what}");
     }
+    made.finish();
+}
+
+#[test]
+fn a_page_holds_as_many_cells_as_the_engine_admits_and_no_more() {
+    for (size, most) in [(512, 84), (1_024, 169), (4_096, 681)] {
+        let made = Made::new(size, 1);
+        let sound = fs::read(&made.main).expect("the main file");
+        let root = made.pages("keyed", "leaf")[0];
+        for count in [most, most + 1] {
+            fs::write(&made.main, &sound).expect("the sound file");
+            made.page(root, |image| {
+                let pointer = [image[8], image[9]].repeat(count);
+                assert!(8 + pointer.len() <= two(image, 8), "room for the pointers");
+                let stated = u16::try_from(count).expect("a small count");
+                image[3..5].copy_from_slice(&stated.to_be_bytes());
+                image[8..8 + pointer.len()].copy_from_slice(&pointer);
+            });
+            let read = made.read(&TREES[1..2]).map(|read| read[0].len());
+            let (told, engine) = match count > most {
+                true => (Err(NotJudged::Page(root)), None),
+                false => (Ok(count), Some(count)),
+            };
+            assert_eq!(read, told, "{count} cells of {size} bytes");
+            assert_eq!(made.counted("keyed"), engine, "the engine's {count} cells");
+        }
+        made.finish();
+    }
+}
+
+#[test]
+fn a_tree_of_twenty_levels_reads_and_a_page_below_them_is_refused() {
+    let made = Made::new(512, 4);
+    let sound = fs::read(&made.main).expect("the main file");
+    let root = made.pages("plain", "leaf")[0];
+    let leaf = sound[(root as usize - 1) * 512..root as usize * 512].to_vec();
+    let first = u32::try_from(sound.len() / 512).expect("a count") + 1;
+    for levels in [20, 21] {
+        let mut main = sound.clone();
+        let mut lay = |page: u32, image: &[u8]| {
+            let end = page as usize * 512;
+            main.resize(main.len().max(end), 0);
+            main[end - 512..end].copy_from_slice(image);
+        };
+        let (mut page, mut left) = (root, root);
+        for level in 0..levels - 1 {
+            left = first + 2 * level;
+            let mut image = vec![0; 512];
+            image[..8].copy_from_slice(&[5, 0, 0, 0, 1, 1, 0, 0]);
+            image[8..12].copy_from_slice(&(left + 1).to_be_bytes());
+            image[12..14].copy_from_slice(&[1, 0]);
+            image[256..260].copy_from_slice(&left.to_be_bytes());
+            image[260] = 1;
+            lay(page, &image);
+            lay(left, &leaf);
+            page = left + 1;
+        }
+        lay(page, &leaf);
+        let pages = u32::try_from(main.len() / 512).expect("a count");
+        main[28..32].copy_from_slice(&pages.to_be_bytes());
+        fs::write(&made.main, &main).expect("a deep tree");
+        let read = made.read(&TREES[..1]).map(|read| read[0].len());
+        let (told, engine) = match levels {
+            20 => (Ok(80), Some(80)),
+            _ => (Err(NotJudged::Page(left)), None),
+        };
+        assert_eq!(read, told, "four rows on each leaf of {levels} levels");
+        assert_eq!(
+            made.counted("plain"),
+            engine,
+            "the engine's {levels} levels"
+        );
+    }
+    made.finish();
+}
+
+#[test]
+fn a_named_tree_has_one_schema_row_of_its_kind_and_a_row_of_another_name_is_passed_over() {
+    let made = Made::new(1_024, 4);
+    let sound = fs::read(&made.main).expect("the main file");
+    let root = made.pages("bare", "leaf")[0];
+    let twice = Err(NotJudged::Schema { known: 1, other: 1 });
+    let unread = Err(NotJudged::Page(1));
+    let rows = [
+        (format!("'table', 'plain', {root}"), twice),
+        ("'table', 'plain', 0".to_owned(), twice),
+        (format!("'index', 'plain', {root}"), twice),
+        ("'trigger', 'plain', 0".to_owned(), twice),
+        (format!("'table', 'other', {root}"), Ok(())),
+        ("'view', 'other', 0".to_owned(), Ok(())),
+        ("'table', 'other', NULL".to_owned(), unread),
+    ];
+    let read = |what: &str, answer: Result<(), NotJudged>| {
+        let main = File::open(&made.main).expect("the main file");
+        let mut handed = 0;
+        let read = read_cells(&main, None, NUMBERS, &TREES[..1], &mut |_, _| {
+            handed += 1;
+            true
+        });
+        assert_eq!(read, answer, "{what}");
+        assert_eq!(handed, if read.is_ok() { 4 } else { 0 }, "{what}: rows");
+    };
+    for (row, answer) in rows {
+        for rowid in [-1, 100] {
+            fs::write(&made.main, &sound).expect("the sound file");
+            read("the control", Ok(()));
+            made.schema(&format!(
+                "INSERT INTO sqlite_schema (rowid, type, name, rootpage) VALUES ({rowid}, {row})"
+            ));
+            read(&format!("{row} at {rowid}"), answer);
+        }
+    }
+    fs::write(&made.main, &sound).expect("the sound file");
+    made.schema("UPDATE sqlite_schema SET type = 'index' WHERE name = 'plain'");
+    let other = NotJudged::Schema { known: 0, other: 1 };
+    read("a table stated as an index", Err(other));
     made.finish();
 }

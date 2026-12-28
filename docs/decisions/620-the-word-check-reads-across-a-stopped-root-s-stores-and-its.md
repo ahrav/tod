@@ -12,7 +12,8 @@ measurements on one host show it. At `1336a6f62aa1`, 8 of 68 copies by `rsync -a
 holds, with 30 or 244 events left pending for good, and 0 of 184 by `cp` and `tar` did. At `c68eefe9b67e`, 35 of 96 copies
 held an acknowledged position above a stored cursor. At the same commit, 46 of 388 copies that `tod status` passes held a
 confirmed operation whose line the sink lacks, and the next publish takes the same receipt. `tod status` passes the first
-and the third state and a start serves them. It refuses the second.
+and the third state and a start serves them. It refuses the second. Both commits are older than `tod check`, so these counts
+show the states that a copy can hold and nothing of what the three reads find.
 
 ## The order
 
@@ -30,26 +31,37 @@ not decode ends the word as not judged. Rows of other kinds are passed over.
 ## The reader of another store's file
 
 `read_cells` stands beside `read_trees` in the record store's adapter. It takes the open main file, the open log where one
-stands, the application id and the layout number that page 1 has to state, and the names of trees. It hands its caller the
-values of each cell of those trees, and the caller answers whether they are its table's.
+stands, the application id and the layout number that page 1 has to state, and the trees, each by its name and its kind
+(`TreeKind`: a table of rowids, a table without them, an index). It hands its caller the values of each cell of those trees,
+and the caller answers whether they are its table's.
 
 - The page size is the file's own, by its header, since a compartment's file of 512-byte and one of 1,024-byte pages both
   stand (`227-a-new-compartment-s-file-takes-512-byte-pages.md`).
 - `walk` gives the log's valid frames, which are laid over the main file. Each page image is fetched at most once.
-- It judges no bound and no order.
-- It reads the schema as a tree from page 1. A table is read as one of rowids unless its text ends with `WITHOUT ROWID`.
+- It judges no bound and no order. It follows a tree, the schema's too, to the 20 levels that the engine and the walk take
+  (`DEPTH`).
+- It reads the schema as a tree from page 1. A named tree has one row there, of its kind's type and with a root above 0. The
+  caller states the kind, and the reader takes nothing from the row's SQL text. A row of another name is passed over.
   Page 1 can be an interior page with no cell, where its one child does not fit beside the file's header.
 
 The caller's `false` is a refusal of the cell and ends the read, and cells can have been handed over ahead of any end. A
 rowid column reads as null. A row holds at most 19 values, the bound of the walk. The order of the cells is no key order.
 
-It ends as not judged, with the reasons of `NotJudged`: `Layout` with the number at another layout; `Header` at another
-application id, or where another word that the walk of the record store holds page 1 to differs (the versions of the file
-format, the schema format, the encoding, the count of pages); `PageSize` at a size that the engine does not take, or where
-the laid-over page 1 states another size than the main file; `Log` where `walk` answers nothing; `Schema` where a named tree
-is absent; `Read` for a failed read; and the new reason `Page` with the page's number. A page ends so where it does not read
-as its tree's, states more cells than the engine admits, is reached twice, or holds a cell that passes into another page or
-that the caller refuses. A size that the engine would write in fewer bytes does not read, as in the walk.
+It ends as not judged, with the reasons of `NotJudged`:
+
+- `Layout` with the number at another layout.
+- `Header` at another application id, or where another word that the walk of the record store holds page 1 to differs: the
+  engine's magic, the versions of the file format, the kept bytes and the payload fractions, the schema format, the encoding.
+  A count of pages in page 1 is taken where it is above 0 and the page's two change counters agree. It then ends as `Header`
+  where it is above the laid-over file's count, and is the count of pages where it is not.
+- `PageSize` at a size that the engine does not take, or where the laid-over page 1 states another size than the main file.
+- `Log` where `walk` answers nothing, and `Read` for a failed read.
+- `Schema` where the whole schema has no row of a named tree as above, or has a further row of its name, whatever that row's
+  type and root and in whichever order the two stand. `known` counts the trees found and `other` the further rows.
+- `Page`, the new reason, with the page's number. A page ends so where it does not read as its tree's, states more cells than
+  the engine admits, is reached twice, stands below the 20 levels, or holds a cell that passes into another page or that the
+  caller refuses. A row of the schema that is no type, name, table's name, integer root and SQL text ends so too, with the
+  page that holds it, ahead of `Schema`. A size that the engine would write in fewer bytes does not read, as in the walk.
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` says that a third reader of pages brings one shared
 reader. `Laid` is that reader for the walk and for `read_cells`: it opens the laid-over file, checks page 1 and fetches each
@@ -69,14 +81,19 @@ root holds them.
 | `shared` | a receipt of a confirmed operation that an earlier one holds | `shared` |
 
 *Held.* A payload in the log alone, in a whole commit, is held. An event whose compartment has no file is not held, and a
-hash in another compartment's file holds nothing. Every stored event is read, a handled one too.
+hash in another compartment's file holds nothing. Every stored event is read, a handled one too. The file has to be its
+compartment's own: the word reads its table `meta` ahead of the index, and takes a hash only behind one row with the
+compartment's 16 bytes. Another compartment's bytes, a second row, a hash with no such row ahead of it, and an entry of the
+index that is no hash of 32 bytes beside a rowid are `page <n>`.
 
 *Positions.* The word takes each stored cursor by its own source's name, with no fixed list. A source with no row in the
 spool takes the position of the table `base` for its last and its acknowledged position. The word calls `covered` itself, the
 function by which a start compares them, so the exception for a spool that acknowledged nothing holds here too. What the
 source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row, and a source whose two positions are
-not negative and stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`. A negative
-position, and a base that is no multiple of 2^20, are values that the page's table does not take: `page <n>`.
+not negative and stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`. Values that
+the page's table does not take are `page <n>`: a negative position, a base of 0 or one that is no multiple of 2^20, a second
+row of `base`, a second row under one source's name, and a row of another form. The reader hands over no rowid, so the word
+compares the id of the one row of `base` and of `meta` with nothing. A store's own open refuses an id other than 1.
 
 *Receipts.* The word reads the sink once, in pieces. A receipt is the `<n>` of `line-<n>`, the line's ordinal from 1 in
 digits with no leading 0, compared as a number. An operation stored `Confirmed` to `private` with no receipt, or with one of
@@ -93,6 +110,10 @@ The two looks at the record store's three names now cover more (`across::stamps`
 of every store that the word lists, the directories `blobs` and `spool`, and `sink.jsonl`. A file made or removed in one of
 the two directories moves the directory's time of change, so a compartment's file that a read finds absent is covered. A name
 in `blobs` or `spool` that no read opens moves it too, and the word then ends as not judged.
+
+A file made behind the word's list and ahead of the first look has no stamp of its own, and no comparison of a pair read it.
+So ahead of the first read, behind the look at the spool and the sink, the word ends as `a file changed under the walk` where
+a main file that a read would open stands and the list lacks it. One made later moves its directory's time of change.
 
 ## The lines
 
@@ -136,15 +157,17 @@ members that a pass holds at 0 equal the counts that the case takes on the copy 
 | `each_stored_cursor_is_read_against_the_positions_of_its_own_source` | a second source under another name |
 | `a_receipt_above_the_sink_s_whole_lines_or_on_two_operations_is_refused` | the sink cut at a line's end and inside its last line; a lost line behind a later publish |
 | `receipts_are_numbers_a_part_line_alone_passes_and_the_first_class_is_named` | ten receipts over nine lines; a part line of no confirmed operation; three classes on one root |
-| `a_root_that_a_read_across_does_not_judge_ends_with_its_reason` | a stored body, the spool or the sink, a receipt, a failed read of each store and of the sink, another layout, a page that does not read; each beside a control. A reason ahead of a class, a torn walk ahead of the reads, and a root that does not serve |
-| `the_reads_across_have_one_caller_by_the_sources` | the one call of each function, and the reads ahead of the second look |
+| `a_root_that_a_read_across_does_not_judge_ends_with_its_reason` | a stored body, the spool or the sink, a receipt, a failed open of a log of each store and of the sink, another layout of each store, another compartment's file under an event's compartment, a second row of `meta`, of `base` and of a source, a page that does not read; each beside a control. A reason ahead of a class, a torn walk ahead of the reads, and a root that does not serve |
+| `the_reads_across_have_one_caller_by_the_sources` | the one call of each function, and what the two looks read. `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` holds the reads ahead of the second look |
 
 The unit cases of `across.rs` hold the sink's count over a reader that hands out small pieces, the forms of a receipt, a full
-and drained spool, and the comparison of the two looks. Those of `crates/tod-store-sqlite/src/tests/cells.rs` hold
-`read_cells` against the engine's rows at four page sizes, each reason, the most bytes that a cell keeps, and the reads: one
-walk of a log and each page fetched at most once. `each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what
-`read_trees` hands over. The word's own lines for `the first page`, `the schema page`, `the log` and `page size <n>` of a
-compartment or the spool have no case, and neither has a file that changes while the word reads.
+and drained spool, the comparison of the two looks, a store file that the list lacks, and `a read failed: <kind>` for a
+failed look at the spool. Those of `crates/tod-store-sqlite/src/tests/cells.rs` hold `read_cells` against the engine's rows at
+four page sizes, each reason, the most bytes that a cell keeps, the most cells of a page and the most levels of a tree beside
+the engine's answer, the rows of the schema, and the reads: one walk of a log and each page fetched at most once.
+`each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what `read_trees` hands over. The word's own lines for `the
+first page`, `the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and neither has a
+file that changes while the word reads.
 
 ## Limits
 
@@ -159,7 +182,12 @@ compartment or the spool have no case, and neither has a file that changes while
 - A copy of a stopped root gains no refusal by these reads.
 - A start does not make the third read. Whether it does is a ticket of its own, behind the decision panel's ruling.
 - The limits that the file of ticket 610 states on the host's page cache hold for these reads.
-- The word holds in memory one entry for each payload hash of an event, one for each receipt and one for each cursor.
+- The word holds in memory one entry for each distinct pair of a compartment and a payload hash of an event, one for each
+  receipt and one for each cursor. An entry of a payload is a hash of 32 bytes, two counts of 8 and one control byte, so 56 to
+  112 bytes in a large map by the reckoning of entry 609. Each compartment has a map of its own, and a small one costs more
+  for each entry. These entries stand beside the walk's own from the table's walk until the first read takes their
+  compartment. That is no measurement and no bound on the process.
+- The three reads lengthen the time that the word holds the lock. No time and no memory of theirs is measured here.
 
 ## The sentences of landed entries that this change ends
 
@@ -185,9 +213,21 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   members more, and a refusal by one of the three reads is a further end at status 1.
 - "A file that changed under the walk is told ahead of what the walk answered." It is. It is told behind the reasons of the
   three reads.
+- The row of `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources`: "the walk's answer used
+  behind the second look alone". The word looks at the answer ahead of the second look to decide whether the three reads run,
+  and a reason of theirs ends the word there. A torn walk or a failed one makes none of them. Its answer is told behind the
+  second look alone, as is a refusal by the three reads, and a changed file is told ahead of both. The case holds the order
+  of the source and changes no file.
+- "A program that puts a link or another directory at one of them behind the list, and undoes it ahead of the second look or
+  has it stand from the first look on, goes unseen." It holds for `records`. Both looks stamp the names `blobs` and `spool`,
+  so one that moves either between the looks is told.
+- "Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the opens of the four reads and of step 7 follow a link and can
+  wait on a pipe." So do the opens of the three reads.
+- "For each pair of a row and an index that owes the row an entry, the walk holds one entry of a map, 29 to 57 bytes by the
+  reckoning of entry 609." The word holds the entries of the payloads under "Limits" beside them.
 - "It reads no page of the spool or of a compartment beyond the four reads of each pair." It reads the trees `base` and
-  `source` of the spool and the index of the hashes of each compartment that an event names. "It walks the record store alone."
-  stays.
+  `source` of the spool, and the table `meta` and the index of the hashes of each compartment that an event names. "It walks
+  the record store alone." stays.
 - "It reads nothing across the stores and the sink: whether the blob store holds every stored event's payload, whether the
   spool's acknowledged position agrees with the stored cursor, or whether the highest receipt of a confirmed operation stands
   among the whole lines of the private sink. A copy taken under a running service can differ in each and pass. The two pages
@@ -209,6 +249,13 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   `page_at` serves the landed `rows` read alone. `pointers`, `integer`, `varint` and `four` serve `read_cells` too.
 - "A third reader of pages, or a layout step that changes both, brings one shared reader." `read_cells` is the third, and it
   shares `Laid` with the walk. The `rows` read stays apart.
+- "Its message names what to look at: the list of names and columns, the count of columns, the types that a record can hold,
+  their order, and which rows owe an entry." It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of
+  its body in the values that the reader hands over.
+- The row "| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged` |". It holds each reason that
+  `read_trees` answers. `Page` is `read_cells`'s alone, and `tests/cells.rs` holds it.
+- "Three reads call the reader once and are held to their error alone". They are.
+  `each_counted_row_is_handed_over_with_its_kind_and_its_body` calls it once too, and is held to the rows.
 
 `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`:
 

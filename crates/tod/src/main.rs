@@ -409,7 +409,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let mut stored = across::Stored::default();
     let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
     let across = match &walked {
-        Ok(Trees { first: None, .. }) => Some(across::read(&data, stored, &open_file)),
+        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
         _ => None,
     };
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;

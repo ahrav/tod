@@ -11,7 +11,7 @@ use std::os::unix::fs::FileExt;
 
 use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
 
-pub use cells::read_cells;
+pub use cells::{TreeKind, read_cells};
 
 use crate::layout::APPLICATION_ID;
 use crate::rows::{four, integer, leaf, pointers, varint};

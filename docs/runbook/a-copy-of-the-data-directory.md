@@ -184,6 +184,9 @@ nothing shows that this root has its mark.
 
 - **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
   file. Go on with "Which root serves".
+- **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
+  `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
+  reads below were not made. Go on with "Which root serves".
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
   of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
@@ -201,12 +204,16 @@ nothing shows that this root has its mark.
 Step 6 of the first procedure says what the good end of this word tells. The word walks the record store alone. Behind the
 walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor and
 each receipt of an operation confirmed to `private` (not played). With `serves=0` on its line the root holds neither a spool
-nor a sink: take that as any other end.
+nor a sink: take that as any other end. `pending` on the line counts the pending events whose payload is not held, so it is 0
+at every good end. It is not the `pending` of `tod status`, and says nothing of what is left to do.
 
 The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
 Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played): compare
 the root with the deliveries that each sender records as acknowledged ahead of the copy. Where one is missing, take that as
-any other end. Where you cannot make the comparison, write that into the deployment's record and go on.
+any other end. Where you cannot make the comparison, write that into the deployment's record and go on. Make it behind the
+good end of `tod check` and ahead of the start of the new unit, by a record of this root's deliveries that needs no open of
+a store: open none by hand for it. Match the deliveries by their ids and not by a count. One that stands unread in the spool
+is not missing.
 Point 5 holds whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as

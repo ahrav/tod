@@ -353,6 +353,9 @@ again by "Set the names", and run the command again. At every end write the stat
 record.
 
 - **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with `tod status`.
+- **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
+  `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
+  reads below were not made. Go on with `tod status`.
 - **Status 3:** another process held the lease, so a start may have come first, and the root may no longer be as laid. End
   that start and lay the copy again: act as the paragraph above says for a start that came inside a laying, which keeps the
   directory with the keys that the start answered.
@@ -372,13 +375,18 @@ compares the stores and the sink of this root with each other (`read`, `crates/t
   the acknowledged position and the cursor, and `tod status` does.
 - No receipt of an operation confirmed to `private` stands above the whole lines of the sink or on two operations.
 
-With `serves=0` the root holds neither a spool nor a sink. Take that as any other end.
+With `serves=0` the root holds neither a spool nor a sink. Take that as any other end. `pending` on the line counts the
+pending events whose payload is not held, so it is 0 at every good end. It is not the `pending` of `tod status`, and says
+nothing of what is left to do.
 
 The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
 so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
 gives a command for it (not played): compare the root with the deliveries that each sender records as acknowledged ahead of
 the copy. Where one is missing, take that as any other end. Where you cannot make the comparison, write that into the
-deployment's record and go on. The arrivals since the copy are the loss that this step states.
+deployment's record and go on. Make it behind the good ends of `tod status` and of check 1 below and ahead of step 7, by a
+record of this root's deliveries that needs no open of a store: open none by hand for it. Match the deliveries by their ids
+and not by a count. One that stands unread in the spool is not missing. The arrivals since the copy are the loss that this
+step states.
 
 Then run `tod status`:
 

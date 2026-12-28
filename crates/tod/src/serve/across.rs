@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
 use tod_core::records::{CompartmentId, EventStatus, OperationState, Position, Receipt, SourceId};
+use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
 use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
 
@@ -138,7 +139,7 @@ impl Found {
     }
 }
 
-pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String> {
+pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Result<Found, String> {
     if stored.undecoded {
         return Err("a stored body".to_owned());
     }
@@ -150,12 +151,16 @@ pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String
         (false, _, false) => false,
         _ => return Err("the spool or the sink".to_owned()),
     };
-    let mut found = Found {
-        serves,
-        cursors: stored.cursors.len(),
-        ..Found::default()
-    };
-    let read = payloads(&data.join(BLOBS), stored.payloads, open, &mut found);
+    let (blobs, listed) = (data.join(BLOBS), HashSet::<_>::from_iter(all));
+    let named = |one: &CompartmentId| blobs.join(format!("{}.db", one.scope()));
+    for path in stored.payloads.keys().map(named).chain([main.clone()]) {
+        if !listed.contains(&path) && stands(&path)? {
+            return Err("a file changed under the walk".to_owned());
+        }
+    }
+    let mut found = Found::default();
+    (found.serves, found.cursors) = (serves, stored.cursors.len());
+    let read = payloads(&named, stored.payloads, open, &mut found);
     read.map_err(|why| format!("blobs: {}", reason(why)))?;
     if serves {
         let read = positions(&main, &stored.cursors, open, &mut found);
@@ -168,21 +173,23 @@ pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String
 }
 
 fn payloads(
-    blobs: &Path,
+    named: &dyn Fn(&CompartmentId) -> PathBuf,
     stored: Payloads,
     open: Open<'_>,
     found: &mut Found,
 ) -> Result<(), NotJudged> {
     for (compartment, mut owed) in stored {
         found.events += owed.values().map(|(events, _)| events).sum::<u64>();
-        let main = blobs.join(format!("{}.db", compartment.scope()));
-        let hashes = ["sqlite_autoindex_blob_1"];
-        cells(&main, COMPARTMENT, &hashes, open, &mut |_, entry| {
-            let [Blob(hash), Integer(_)] = entry else {
-                return false;
-            };
-            owed.remove(*hash);
-            hash.len() == 32
+        let main = named(&compartment);
+        let trees = [("meta", Rowid), ("sqlite_autoindex_blob_1", Index)];
+        let (wanted, mut own) = (compartment.scope().to_bytes(), false);
+        cells(&main, COMPARTMENT, &trees, open, &mut |at, row| match row {
+            [Null, Blob(id)] if at == 0 => *id == wanted && !std::mem::replace(&mut own, true),
+            [Blob(hash), Integer(_)] if at == 1 && own => {
+                owed.remove(*hash);
+                hash.len() == 32
+            }
+            _ => false,
         })?;
         for (events, pending) in owed.into_values() {
             found.unheld += events;
@@ -195,7 +202,7 @@ fn payloads(
 fn cells(
     main: &Path,
     application_id_and_layout: (i64, i64),
-    trees: &[&str],
+    trees: &[(&str, TreeKind)],
     open: Open<'_>,
     each: &mut dyn FnMut(usize, &[Value<'_>]) -> bool,
 ) -> Result<(), NotJudged> {
@@ -214,9 +221,9 @@ fn positions(
 ) -> Result<(), NotJudged> {
     let (mut base, mut sources) = (None, HashMap::new());
     let whole = |value: i64| u64::try_from(value).ok();
-    let trees = ["base", "source"];
+    let trees = [("base", Rowid), ("source", WithoutRowid)];
     cells(main, SPOOLED, &trees, open, &mut |tree, row| match row {
-        [Null, Integer(position)] if tree == 0 => {
+        [Null, Integer(position)] if tree == 0 && base.is_none() => {
             base = whole(*position);
             base.is_some_and(|base| base > 0 && base.is_multiple_of(POSITIONS))
         }
@@ -237,8 +244,7 @@ fn positions(
         let row = sources.get(source.as_str().as_bytes());
         let (last, acked) = row.copied().unwrap_or((base, base));
         let cursor = position.get();
-        let left = end - last;
-        if cursor > last || !wire::covered(cursor, acked, last, left) {
+        if cursor > last || !wire::covered(cursor, acked, last, end - last) {
             if found.apart == 0 {
                 found.first_apart = format!(" cursor={cursor} acked={acked} last={last}");
             }
@@ -249,8 +255,7 @@ fn positions(
 }
 
 fn lined(sink: &Path, receipts: &[u64], open: Open<'_>, found: &mut Found) -> io::Result<()> {
-    let file = open(sink)?.ok_or(ErrorKind::NotFound)?;
-    (found.lines, found.part) = counted(file)?;
+    (found.lines, found.part) = counted(open(sink)?.ok_or(ErrorKind::NotFound)?)?;
     let mut earlier = HashSet::new();
     for receipt in receipts {
         found.receipt = found.receipt.max(*receipt);
@@ -277,7 +282,8 @@ mod tests {
     use std::fs::{self, DirBuilder};
     use std::os::unix::fs::DirBuilderExt;
 
-    use tod_core::records::Timestamp;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{ScopeId, Timestamp};
     use tod_intake_spool::IntakeSpool;
 
     use super::*;
@@ -346,6 +352,51 @@ mod tests {
         }
     }
 
+    fn opened(path: &Path) -> io::Result<Option<File>> {
+        match File::open(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            file => file.map(Some),
+        }
+    }
+
+    #[test]
+    fn a_store_file_that_the_list_lacks_ends_the_reads_as_a_changed_file() {
+        let case = scratch("across-listed");
+        let data = case.path().join("data");
+        let stores = stores::create(&data).expect("the stores");
+        let at = Timestamp::from_millis(1 << 40);
+        let compartment = CompartmentId::of(ScopeId::mint(at, 1).expect("an id"));
+        let hash = stores.blobs.put(compartment, b"one").expect("a payload");
+        drop(stores);
+        drop(IntakeSpool::create(&data.join(SPOOL), at).expect("a spool"));
+        fs::write(data.join(SINK), "").expect("a sink");
+        let held = data.join(BLOBS).join(format!("{}.db", compartment.scope()));
+        let spool = data.join(SPOOL).join(tod_intake_spool::FILE_NAME);
+        let answer = |mains: &[&PathBuf]| {
+            let payloads = HashMap::from([(*hash.as_bytes(), (1, 0))]);
+            let stored = Stored {
+                payloads: BTreeMap::from([(compartment, payloads)]),
+                ..Stored::default()
+            };
+            let mains = Vec::from_iter(mains.iter().map(|main| (*main).clone()));
+            let found = read(&data, &mains, stored, &opened);
+            found.map(|found| (found.serves, found.unheld))
+        };
+        let changed = Err("a file changed under the walk".to_owned());
+        assert_eq!(answer(&[&held, &spool]), Ok((true, 0)), "both are listed");
+        assert_eq!(answer(&[&spool]), changed, "an unlisted compartment's file");
+        assert_eq!(answer(&[&held]), changed, "an unlisted spool");
+        fs::remove_file(&held).expect("the compartment's file goes");
+        assert_eq!(answer(&[&spool]), Ok((true, 1)), "an absent file");
+        fs::remove_dir_all(data.join(SPOOL)).expect("the spool goes");
+        fs::write(data.join(SPOOL), "").expect("a file at its name");
+        let failed = Err("a read failed: not a directory".to_owned());
+        assert_eq!(answer(&[&spool]), failed, "a failed look at the spool");
+        fs::remove_dir_all(&data).expect("the root goes");
+        let made = [case.path().to_path_buf()];
+        case.remove(&[], &made).expect("the case's directory goes");
+    }
+
     #[test]
     fn a_full_and_drained_spool_covers_the_cursor_at_its_last_position_alone() {
         let case = scratch("across-full");
@@ -367,17 +418,13 @@ mod tests {
                 .execute(row, rusqlite::params![name, last])
                 .expect("the source's row");
             drop(engine);
-            let open = |path: &Path| match File::open(path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-                file => file.map(Some),
-            };
             let at = |position| (source.clone(), Position::new(position).expect("a position"));
             let mut found = Found::default();
             let cursors = [at(base), at(full)];
-            let read = positions(&main, &cursors[..1], &open, &mut found);
+            let read = positions(&main, &cursors[..1], &opened, &mut found);
             assert_eq!((read, found.apart), (Ok(()), 1), "a cursor at the base");
             let mut found = Found::default();
-            let read = positions(&main, &cursors[1..], &open, &mut found);
+            let read = positions(&main, &cursors[1..], &opened, &mut found);
             assert_eq!(
                 (read, found.apart),
                 (Ok(()), 1 - apart),

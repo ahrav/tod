@@ -12468,7 +12468,7 @@ mod the_status_judges_a_root_as_a_start_does {
             ".read_pairs(&mains)",
             "let file = open(&main)?",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
-            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, stored, &open_file)),\n        _ => None,\n    };\n    let across = across.transpose().map_err(|reason| unjudged(&reason))?;\n    if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),\n        _ => None,\n    };\n    let across = across.transpose().map_err(|reason| unjudged(&reason))?;\n    if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
         fn misplaced(main: &str) -> Option<&'static str> {
@@ -13131,6 +13131,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let base = page(&root.spooled(), "base");
                 let source = page(&root.spooled(), "source");
                 let hashes = page(&root.blobs(), "sqlite_autoindex_blob_1");
+                let meta = page(&root.blobs(), "meta");
                 let unchecked = |main: &Path, sql: &str| {
                     change(
                         main,
@@ -13155,7 +13156,53 @@ mod the_status_judges_a_root_as_a_start_does {
                 };
                 let to_base = "UPDATE source SET last = (SELECT position FROM base), \
                                acked = (SELECT position FROM base)";
-                let rows: [(&str, &dyn Fn()); 29] = [
+                let linked = |log: PathBuf| {
+                    let aside = root.case.root().join("aside");
+                    fs::rename(&log, &aside).unwrap();
+                    symlink(aside, log).unwrap();
+                };
+                let second = |lead: u32| {
+                    let row = format!(
+                        "DELETE FROM source; INSERT INTO base SELECT 2, position + {lead} FROM base"
+                    );
+                    unchecked(&root.spooled(), &row);
+                };
+                let rows: [(&str, &dyn Fn()); 38] = [
+                    (&format!("spool: page {base}"), &|| second(1 << 20)),
+                    (&format!("spool: page {base}"), &|| second(0)),
+                    (&format!("spool: page {base}"), &|| {
+                        unchecked(&root.spooled(), "UPDATE base SET position = 0");
+                    }),
+                    (&format!("spool: page {source}"), &|| {
+                        let twin = "INSERT INTO source SELECT CAST('intakf' AS BLOB), last, acked FROM source";
+                        change(&root.spooled(), twin);
+                        change(&root.spooled(), "PRAGMA wal_checkpoint(TRUNCATE)");
+                        let main = fs::read(root.spooled()).unwrap();
+                        let at = main.windows(6).position(|bytes| bytes == b"intakf");
+                        lay(&root.spooled(), at.expect("the twin") as u64, b"intake");
+                    }),
+                    ("spool: layout 2", &|| {
+                        change(&root.spooled(), "PRAGMA user_version = 2");
+                    }),
+                    (&format!("spool: {unread}: {LOOP}"), &|| {
+                        linked(log_of(&root.spooled()));
+                    }),
+                    (&format!("blobs: page {meta}"), &|| {
+                        let other = ScopeId::mint(Timestamp::from_millis(START), 97);
+                        let other = CompartmentId::of(other.expect("an id"));
+                        root.event(9, other, support::arrival("a").payload());
+                        let named = format!("blobs/{}.db", other.scope());
+                        let named = root.data.join(named);
+                        fs::copy(root.blobs(), &named).unwrap();
+                        let _ = fs::copy(log_of(&root.blobs()), log_of(&named));
+                    }),
+                    (&format!("blobs: page {meta}"), &|| {
+                        let row = "INSERT INTO meta SELECT 2, compartment FROM meta";
+                        unchecked(&root.blobs(), row);
+                    }),
+                    (&format!("blobs: page {hashes}"), &|| {
+                        change(&root.blobs(), "DELETE FROM meta");
+                    }),
                     (&format!("spool: page {base}"), &|| {
                         change(&root.spooled(), "UPDATE base SET position = position - 1");
                     }),
@@ -13201,9 +13248,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         change(&root.blobs(), "PRAGMA user_version = 2")
                     }),
                     (&format!("blobs: {unread}: {LOOP}"), &|| {
-                        let aside = root.case.root().join("aside");
-                        fs::rename(log_of(&root.blobs()), &aside).unwrap();
-                        symlink(aside, log_of(&root.blobs())).unwrap();
+                        linked(log_of(&root.blobs()))
                     }),
                     (&format!("blobs: page {hashes}"), &|| {
                         let short = "INSERT INTO blob (hash, data) VALUES (x'00', x'')";
@@ -13305,9 +13350,6 @@ mod the_status_judges_a_root_as_a_start_does {
                 let word = main.split_once("fn check(").expect("the word's function").1;
                 let word = word.split_once("\n}").expect("the function's end").0;
                 let at = |text: &str| word.find(text).unwrap_or_else(|| panic!("no {text}"));
-                assert!(
-                    at("across::read(&data, stored, &open_file)") < at("if stamps()? != ahead")
-                );
                 assert!(at("across::stamps(own, &data, &mains)") < at("let ahead = stamps()?;"));
                 at("stores::stamps(&main).and_then(others)");
                 let counted = ("serve/across.rs".to_owned(), 2);
