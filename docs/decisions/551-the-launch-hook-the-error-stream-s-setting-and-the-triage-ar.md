@@ -64,18 +64,21 @@ usage text. The word turns the triage arm on. A line without it runs the plain c
 
 The service's launch writes the unit's settings, `--inputs`, and the policy's output limit as the two words
 `--output-limit` and the number. The spelling as one word would read as a pair of the program's environment and would
-turn the link's shaping off with no message, so a case reads the limit back from the link's own parser. No word names a
-model, since the link removes that member. The one pair of the peer's environment is `XDG_RUNTIME_DIR=/run/user/<id>`,
-where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's client. The peer does not read it:
-`SessionUnit` makes the same pair for the client by itself. The form is that of section 2.13 of the companion of issue
-533. The grace is the runner's default of 2 seconds.
+turn the link's shaping off with no message.
+`a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_working_place` compares each word of the
+launch with a list of its own, and reads the limit and the pairs back from that list by the parsers of the peer and of
+the link. No word names a model, since the link removes that member. The one pair of the peer's environment is
+`XDG_RUNTIME_DIR=/run/user/<id>`, where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's
+client. The peer does not read it: `SessionUnit` makes the same pair for the client by itself. The form is that of
+section 2.13 of the companion of issue 533. The grace is the runner's default of 2 seconds.
 
 ## The triage arm and the inputs file
 
 The three host reads are made in the service, and the course runs in the peer, which holds no store handle. The launch
 writes the reads as `var/tod/agent/inputs/<task>`, mode 0600, by an exclusive create behind the removal of an earlier
-one. The form is JSON of three parts: the typed delivery, the stored judgment and the replay's outcome. It is private to
-one build and holds no version, since the peer starts from the service's own image.
+one. The file on the agent's directories states the condition on that directory's writers. The form is JSON of three
+parts: the typed delivery, the stored judgment and the replay's outcome. It is private to one build and holds no
+version, since the peer starts from the service's own image.
 
 `Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes. The companion of issue
 533 gives the number as a sum of bounds on raw bytes, those of a typed bundle and of the two later reads. The file is
@@ -185,8 +188,9 @@ it gives its two callers, the set-up's registration and the check of the registr
 leaves while the data directory's lease is held.
 `the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order for a `Wired`
 that is dropped whole. A running service takes the runner out of it: `served` hands the runner to the worker, whose loop
-drops it at its end, and what is left of `Wired`, the lease with it, leaves behind that. No case reads that second order
-on a configured service.
+drops it at its end, and what is left of `Wired`, the lease with it, leaves behind that.
+`a_configured_service_that_ends_closes_its_stores_ahead_of_the_data_directory_s_lease` reads that second order from the
+closes that the system reports for the data directory, `records` and `blobs` at a configured service's end.
 
 `the_word_peer_takes_the_words_of_link_and_keeps_them_as_given` keeps its lines: the triage arm is a line of its own,
 and a line without the word reads as before.

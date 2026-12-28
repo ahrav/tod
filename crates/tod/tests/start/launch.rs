@@ -6,10 +6,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use tod::cli::{self, Line};
 use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
+use tod::serve::run::Woke;
 use tod::stores::{self, Unlocked};
 use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
 use tod::triage::judgment::{Delivery, Observed, Replay};
@@ -31,7 +33,7 @@ use tod_core::records::{
 use tod_runner_child::Launch;
 
 use crate::configured::{self, ANSWER, Client, MODEL};
-use crate::support::{self, Case, START, StoreClock};
+use crate::support::{self, Case, START, StandIn, StoreClock};
 
 const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 const AT: Timestamp = Timestamp::from_millis(5);
@@ -337,21 +339,25 @@ fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
     let launcher = launcher_over(configured::names(), &service.0.layout(), stores);
     let stood = || {
         let [session, work, inputs] = service.places();
-        let files = [
-            session.join("prompt.md"),
-            session.join("bundle.json"),
-            inputs,
-        ];
-        let bytes = files.clone().map(|file| fs::read(file).expect("a file"));
+        let [prompt, bundle] = ["prompt.md", "bundle.json"].map(|name| session.join(name));
         assert_eq!(names(&work), Vec::<String>::new());
-        let entries = files.into_iter().chain([session, work]);
-        let entry = |path: PathBuf| fs::symlink_metadata(path).expect("an entry").ino();
-        (bytes, entries.map(entry).collect::<Vec<_>>())
+        let bytes = [&prompt, &bundle, &inputs].map(|file| fs::read(file).expect("a file"));
+        let entries = [prompt, bundle, inputs, session, work];
+        let entry = |path: &PathBuf| fs::symlink_metadata(path).expect("an entry");
+        let entry = entries.each_ref().map(entry);
+        (
+            bytes,
+            entry.map(|found| (found.dev(), found.ino())),
+            entries,
+        )
     };
     launcher.launch(task()).expect("the first task's launch");
     let before = stood();
+    let keeps_its_inode = |path: &PathBuf| fs::File::open(path).expect("an entry");
+    let held = before.2.each_ref().map(keeps_its_inode);
     launcher.launch(other()).expect("the other task's launch");
     assert_eq!(stood(), before);
+    drop(held);
     let [session, _, _] = service.places_of(other());
     let typed = fs::read_to_string(session.join("bundle.json")).expect("the typed bundle");
     assert_eq!(typed, r#"{"build":"b 8","seed":"4","invariant":"i 3"}"#);
@@ -494,6 +500,19 @@ fn a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_w
         let whole = delivered(STORED, Some(bundle.clone()));
         assert_eq!(read, whole, "{start}");
     }
+    let as_launched = words(&service, "/opt/agent", "/opt/agent");
+    let line = cli::line(as_launched);
+    let Ok(Line::PeerForTriage(own, ..)) = line else {
+        panic!("the words of the triage arm: {line:?}");
+    };
+    let line = cli::line(["link".into()].into_iter().chain(own));
+    let Ok(Line::Link(link)) = line else {
+        panic!("the words of the link: {line:?}");
+    };
+    assert_eq!(link.limit.map(u32::from), Some(agent::MAX_OUTPUT));
+    let pairs = [("LANG", "C"), ("PORT", "{port}")];
+    let pairs = pairs.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(link.pairs, pairs);
     service.finish();
 }
 
@@ -550,9 +569,46 @@ fn an_entry_that_no_launch_wrote_fails_the_launch_and_stays_with_what_it_leads_t
     service.finish();
 }
 
+fn assert_uncovered(service: &Service) {
+    let root = fs::canonicalize(service.0.root()).expect("the case's root");
+    let covers = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
+    assert!(
+        !covers.iter().any(|cover| root.starts_with(cover)),
+        "this case needs a target directory below none of {covers:?}: {}",
+        root.display()
+    );
+}
+
+#[test]
+fn a_start_judges_the_program_by_the_path_that_its_name_leads_to() {
+    let service = Service::new("start-launch-judged");
+    assert_uncovered(&service);
+    let root = service.0.root();
+    let [refused, admitted] = ["a:b", "installed"].map(|name| root.join(name));
+    for program in [&refused, &admitted] {
+        fs::write(program, "").expect("an installed program");
+    }
+    let plain = root.join("plain");
+    symlink(&refused, &plain).expect("a plain link to a name with a colon");
+    fs::create_dir(root.join("dir")).expect("a directory beside the program");
+    let made = |program: &Path| {
+        let mut names = configured::names();
+        names[0] = Some(program.into());
+        let (records, blobs) = stored(&["private"], EMPTY);
+        let ports: Ports = (Arc::new(records), Arc::new(blobs));
+        let made = launcher_on(names, &service.0.layout(), ports);
+        made.err().map(|error| error.to_string())
+    };
+    let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+    assert_eq!(made(&plain), Some(found.to_owned()));
+    assert_eq!(made(&root.join("dir/../installed")), None);
+    service.finish();
+}
+
 #[test]
 fn a_root_and_a_program_behind_a_link_are_handed_to_the_unit_by_the_paths_they_lead_to() {
     let service = Service::new("start-launch-linked");
+    assert_uncovered(&service);
     let link = service.0.root().join("link");
     symlink(service.0.root(), &link).expect("a link to the root");
     let layout = Layout::new(&link).expect("the root behind the link");
@@ -751,6 +807,40 @@ fn the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_i
     drop(wired);
     let read = read.lock().expect("the case's reading").take();
     assert_eq!(read, Some(Err(Unlocked::Held)));
+    case.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_configured_service_that_ends_closes_its_stores_ahead_of_the_data_directory_s_lease() {
+    use support::watch::{CLOSE_NOWRITE, CLOSE_WRITE, Queue};
+    let case = Case::new("start-launch-end");
+    let data = case.layout().data().to_path_buf();
+    let [records, blobs] = ["records", "blobs"].map(|part| data.join(part));
+    let watched = vec![data.clone(), records.clone(), blobs.clone()];
+    let queue = Arc::new(Mutex::new(None));
+    let armed = Arc::clone(&queue);
+    let wait = Box::new(move |_| {
+        let closes = Queue::new(watched.clone(), CLOSE_WRITE | CLOSE_NOWRITE);
+        *armed.lock().expect("the case's queue") = Some(closes);
+        Woke::Done
+    });
+    let stand_in = StandIn::serving(&support::keys());
+    let host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    let names = configured::names();
+    let status = configured::entry(case.root(), host, stand_in.program(), names);
+    assert_eq!(status, 0);
+    let queue = queue.lock().expect("the case's queue").take();
+    let events = queue.expect("the first wait arms the queue").drain();
+    let last = |dir: &Path, own: bool| {
+        let at = |(path, _, name): &(PathBuf, u32, String)| path == dir && name.is_empty() == own;
+        let found = events.iter().rposition(at);
+        found.unwrap_or_else(|| panic!("no close for {} in {events:?}", dir.display()))
+    };
+    let lease = last(&data, true);
+    for part in [&records, &blobs] {
+        assert!(last(part, false) < lease, "{}: {events:?}", part.display());
+    }
     case.finish();
 }
 

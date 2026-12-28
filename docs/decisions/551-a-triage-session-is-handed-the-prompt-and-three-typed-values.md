@@ -48,7 +48,9 @@ no unit shows it to a program: `551-the-launch-hook-the-error-stream-s-setting-a
 The build and the invariant are a sender's text, of at most 256 bytes each. Host code reads them as data. The goal file
 says that they are a sender's and no instruction, and a program can follow them all the same. What such a program could
 do is bounded as follows. The bounds that name a unit rest on properties of the service manager. No host has shown them
-yet: the lines DH-2 to DH-5 of issue 533 read them ahead of the first session of a real program (limit L17).
+yet. The lines DH-2 to DH-5 of issue 533 read the four controls (limit L17), and DH-6 reads the start check, which rests
+on the service's place in the manager's four namespaces. Issue 533 asks for these five and for DH-7, which reads that no
+credential of the host stands in a unit, on a scratch root ahead of the first session of a real program.
 
 - *The judgment.* A report or a suppression of the sender's own failure, to the private sink alone. The report's
   `suspected_cause` holds up to 4,096 bytes of the session's text.
@@ -131,15 +133,25 @@ bytes.
 
 ## The cases that hold it
 
-All stand in `crates/tod/tests/start/launch.rs`.
+The last stands in `crates/tod/src/serve/launch.rs` and the others in `crates/tod/tests/start/launch.rs`.
 
 - `a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_working_place`
+- `a_bundle_s_seed_is_handed_over_as_the_text_of_its_digits`, for 0, a seed above 2^53 and the largest `u64`, each sent as
+  a number and as a text
 - `a_task_of_an_empty_delivery_is_handed_the_goal_file_alone`
 - `a_task_whose_scope_publishes_to_another_set_than_the_private_sink_is_not_launched`
+- `a_scope_that_publishes_to_the_owner_alone_is_refused_against_the_owner`
 
 ## The landed cases that change
 
-None stands under a judged prefix. `no_source_file_names_the_module_of_the_launch_by_a_path` in
-`crates/tod/tests/session.rs` lists two files beside `src/triage/session.rs`: `src/serve/launch.rs`, which calls the
-triage launch, and `src/serve/agent.rs`, which reads the goal file for the policy's instruction version. The file on the
-launch hook lists the cases of the drafts of issues 523 and 550 that change.
+Three change, and none stands under a judged prefix.
+
+- `no_source_file_names_the_module_of_the_launch_by_a_path` in `crates/tod/tests/session.rs` lists two files beside
+  `src/triage/session.rs`: `src/serve/launch.rs`, which calls the triage launch, and `src/serve/agent.rs`, which reads
+  the goal file for the policy's instruction version.
+- `a_cut_reaches_the_course_behind_the_wait_for_the_child` and
+  `a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call`, both of issue 523, expect
+  `Ended::NoResult` of the task with `Cause::Cut` in the place of `Ended::NoStep`. They stand outside the list of the
+  ticket's scope, and the campaign's lead ruled on 27 December 2026 that they change so.
+
+The file on the launch hook lists them beside the cases of the drafts of issues 545 and 550 that change.

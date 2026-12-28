@@ -40,21 +40,28 @@ a service none of them reaches a launch.
 
 ## The paths the start resolves, and the roots it does not refuse
 
-The unit compares paths by their text and starts nothing for a path with a link in it. So the start resolves
-`<root>/var/tod` once and derives from the result every path that it hands on: the hidden data directory, the covered
-agent's directory, the session directory, the working place and the inputs file. A root that is reached through a link
-starts sessions. The start also resolves the program's path, the first word of `TOD_AGENT`, and hands the result as the
-one shown path. The program's own words stay as configured. Where that path does not resolve at the start, it is handed
-on as it stands.
+The unit compares paths by their text. The peer refuses a session directory, a working place, a hidden or covered
+directory or a shown path that differs from the path it resolves to. So the start resolves `<root>/var/tod` once and
+derives from the result every path that it hands on: the hidden data directory, the covered agent's directory, the
+session directory, the working place and the inputs file. A root that is reached through a link starts sessions. The
+start also resolves the program's path, the first word of `TOD_AGENT`, and hands the result as the one shown path. The
+program's own words stay as configured. Where that path does not resolve at the start, it is handed on as it stands.
 
 The start asks the unit's own rule, `Unit::words`, whether it takes that path under the configured wrapper. `hosted` in
 `crates/tod/src/serve/launch.rs` gives it stand-in paths in the place of the root's, so the answer does not depend on
 where the root stands. Where the unit takes none, the start ends `unhealthy` with `stores`, ahead of the agent's
 directories, and its line names `TOD_AGENT` and `TOD_UNIT_WRAP` and no value. The set-up has built a fresh root by then,
 and that root keeps its mode and its cap. The refusal covers a program's path below a fixed cover or out of the unit's
-spelling, and a wrapper below a home that the program's path does not hold. The rule compares text, so a value that
-passes can still start no unit: a missing file, a link in the wrapper's path and the manager each refuse later.
-`a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse` reads both refusals.
+spelling, and a wrapper below a home that the program's path does not hold.
+`a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse` reads both refusals, and
+`a_start_judges_the_program_by_the_path_that_its_name_leads_to` reads that the resolved path is the one judged.
+
+The rule compares text and reads no file, so a value that passes can still end each session with no result:
+
+- The peer refuses a program's path that does not resolve at the session.
+- The peer hands the wrapper's words on as configured, and a link in the wrapper's path is no refusal. A wrapper that is
+  missing, or that leads to a place which the unit covers or hides, fails the unit's command.
+- The manager can refuse the unit.
 
 **Limit: a start does not refuse a root for its place.** A root below a home, or under one of the unit's fixed covers
 (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue`), or with a byte in its path that the unit's spelling does not
@@ -73,8 +80,13 @@ one more seam of the entry.
 - The start does not judge the path of the service's own image, nor whether a program or a wrapper stands below the
   root's own `data` or `agent`. Where the unit refuses one of those paths, each session leaves the line with the word
   `unit`.
-- Where the path does not stand at the start, or an upgrade removes the file it led to, each session leaves the line
-  with the word `unit` until a file stands again at the path that the start handed on.
+- Where the path does not stand at the start, the start hands on its configured text, and each session leaves the line
+  with the word `unit`. A file that later stands at that exact path ends this with no restart. A link that later stands
+  in the path does not: the peer refuses the path, which differs from the one it resolves to, until the service starts
+  again and resolves it anew.
+- Where an upgrade removes the file that the path led to, each session leaves the same line until a file stands again at
+  the path that the start handed on, or until the service starts again.
+- A start again judges the new path by the same rule, and the limits above hold for it.
 
 ## The launch walks no tree
 
@@ -93,9 +105,9 @@ The launch holds the rule without resting on them. `cleared` in `crates/tod/src/
 directories by the call that removes an empty one. Any other entry fails the launch with that entry, and what a link
 among them leads to, unharmed. A link in the place of one of the two directories fails it too. So `session::launch`
 finds both paths absent, and its `remove_dir_all` removes nothing on a service. That holds while no other process writes
-at the two paths between `cleared` and the create, which is the condition on the sessions root below. The two
-directories leave ahead of the host reads, so a launch that fails at a read leaves the task with neither. The next
-launch makes both anew.
+at the two paths between `cleared` and the create, which is the condition on the sessions root and on the working root
+below. The two directories leave ahead of the host reads, so a launch that fails at a read leaves the task with neither.
+The next launch makes both anew.
 
 - *What this bounds.* A launch makes the same few calls whatever stands in the two directories. `ChildRunner::submit`
   calls it under the lock of its starts and in the worker's pass, so the time of a removal would stand there. No tree is
@@ -126,6 +138,12 @@ is safe against a swapped directory only where no other writer holds the session
 The launch opens `prompt.md` once more by its path and appends the line that names `bundle.json`. That open rests on the
 same condition.
 
+**The working root and the inputs root stand under the same condition.** The start makes and judges `var/tod/agent/work`
+and `var/tod/agent/inputs` as it does the sessions root, and the launch reaches `work/<task>` and `inputs/<task>` by
+their paths. A program in an admitted unit writes at `work/<task>` on the unit's own file system alone, and no unit
+shows it the inputs root. A session under the test variable has no unit, and its program writes in `work/<task>` on the
+host. Another process of the service's user outside every unit, and root, can write under all three.
+
 ## The sentences this ends or narrows
 
 The landed files keep their bytes. The first five are of
@@ -141,7 +159,8 @@ The landed files keep their bytes. The first five are of
   work." The roots are fixed names. The removal is not built (limit L12 of issue 533): the files of ended tasks stay, at
   most about 240 KiB a task, and `var/tod/agent` grows with the count of tasks. A task's next launch replaces its own.
 - "What stands at the task's two paths is removed by `std::fs::remove_dir_all`, which removes a symbolic link as a
-  link." It stands for `session::launch`. On a service nothing stands there by then.
+  link." It stands for `session::launch`. On a service nothing stands there by then, under the condition on the sessions
+  root and on the working root above.
 - `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`: "A path with a link in it, a hidden directory
   under a cover or a wrapper program under one ends the session with no step and no line of its own." On a service such
   a session leaves the line with the word `unit`, a link ahead of `var/tod` is resolved at the start, and a wrapper

@@ -48,7 +48,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer`, the wired cases of a session, the
   cases of a service configured for the agent, the cases of the session's unit and those of the launch of a triage
   session, which pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone and
-  stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`
+  stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. The cases of the session's unit show or
+  hide `/usr`, `/etc` and `/srv/tod/data` as their fixtures, so the resolved path of that directory stands below none of
+  the three, and the launch's cases name `/opt/agent`, which is no link on the host
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
   the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
