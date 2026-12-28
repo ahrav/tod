@@ -32,10 +32,10 @@ case `invariant::i1::cursor_after_durable_intake` red, which counts one applied 
 
 ## What `checked_at` means now
 
-`checked_at` stays the store's time of a stored good check. A seeking pass stores a good check only where the stored one
-is absent or older than the bound, so the stored time can be up to the bound older than the source's last good read by a
-seeking pass. No record's stored shape, stored enum or record kind changes. The core's comment of `SourceCursor` keeps
-its bytes.
+`checked_at` is the store's time of the last stored good check. When a seeking chunk spares its commit, that time can
+be up to the bound older than the chunk's good read. A successful chunk that advances the position or clears a stored
+failure records its own check time even inside the bound. A stored check ahead of the chunk's clock reading is not
+fresh, so a successful chunk records its own time in that case too. No stored shape, enum or record kind changes.
 
 The stale-intake alert and `intake_health` read the stored `checked_at` as before. Behind seeking passes with nothing
 unread the stored check is at most the bound older than the last pass, so both read as before for as long as the loop
