@@ -233,10 +233,34 @@ impl Kill {
                 (Ok(at(BASE + last)), Ok(at(BASE + acked))),
                 "the last and the acknowledged position: {what}"
             );
-            let other = handle.last(&source("second"));
-            assert_eq!(other, Ok(at(BASE + second)), "the second source: {what}");
+            let other = source("second");
+            assert_eq!(handle.last(&other), Ok(at(BASE + second)), "{what}");
+            assert_eq!(handle.acked(&other), Ok(at(BASE)), "{what}");
+            let producer = std::iter::repeat_n('e', self.drained as usize)
+                .chain(
+                    self.acts[..kept]
+                        .chars()
+                        .filter(|act| !matches!(act, 'b' | 'k')),
+                )
+                .skip(acked as usize)
+                .map(|act| match act {
+                    'e' => arrival("earlier"),
+                    'a' => arrival("small"),
+                    'A' => payload(12_000),
+                    'M' => payload(MAX_BODY_LEN),
+                    _ => unreachable!(),
+                });
             let batch = handle.read(&name, Position::START, 1_000).expect("read");
-            assert_eq!(batch.arrivals().len() as u64, last - acked, "{what}");
+            assert!(
+                producer.eq(batch.arrivals().iter().cloned()),
+                "producer: {what}"
+            );
+            let batch = handle.read(&other, Position::START, 1_000).expect("read");
+            let expected = std::iter::repeat_with(|| arrival("small")).take(second as usize);
+            assert!(
+                expected.eq(batch.arrivals().iter().cloned()),
+                "second: {what}"
+            );
         }
     }
 }
@@ -748,6 +772,11 @@ fn a_page_that_does_not_read_tells_nothing() {
         assert_eq!(told(&short, 0), answer, "a page of {length} bytes");
     }
     for (cell, answer, what) in [
+        (
+            &[5, 1, 12, 1, 9, 8][..],
+            None,
+            "types outside the record header",
+        ),
         (&[0x87, 0x6a, 4, 12, 1, 9, 8][..], Some(7), "1,002 bytes"),
         (&[0x87, 0x6b, 4, 12, 1, 9, 8], None, "1,003 bytes"),
         (&[0x80, 0x80, 5, 4, 12, 1, 9, 8], Some(7), "three bytes"),

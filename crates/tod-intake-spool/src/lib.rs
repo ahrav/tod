@@ -1772,8 +1772,9 @@ fn told(page: &[u8], base: i64) -> Option<i64> {
         let payload = varint(&mut cell).filter(|payload| *payload <= most)?;
         let record = cell.get(..payload)?;
         let mut header = record;
-        let mut next = || varint(&mut header);
-        let (length, name_type, last_type) = (next()?, next()?, next()?);
+        let length = varint(&mut header)?;
+        let mut types = record.get(record.len() - header.len()..length)?;
+        let (name_type, last_type) = (varint(&mut types)?, varint(&mut types)?);
         let width = *[1, 2, 3, 4, 6, 8].get(last_type.checked_sub(1)?)?;
         let name = name_type.checked_sub(12)? / 2;
         let last = record.get(length + name..)?.get(..width)?;

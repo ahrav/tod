@@ -36,7 +36,8 @@ connection.
    read as a closure. At each chained frame of that root page from the count on, the walk takes the frame's told count and
    keeps *told more*: the greatest told count less the admitted one, never under 0.
 6. **What tells nothing:** a failing frame; a page whose first byte is not 10; a page in which a first column's serial
-   type is under 12, a second column's is not 1 to 6, a cell's stated payload passes what the page holds of it, a length
+   type is under 12, a second column's is not 1 to 6, or either serial type extends past the declared record header;
+   a page in which a cell's stated payload passes what the page holds of it, a length
    takes more than 3 bytes, or a pointer, a header or a field ends past the page; and a page whose sum passes 64 bits. No
    such page fails the step.
 7. **The refusal's condition.** The walk refuses the open at a mark behind a failing frame, the failing frame's own mark
@@ -63,7 +64,9 @@ three such frames every sum that the walk holds is 0, so the answer is that of t
 
 > `whole commits stand in the spool's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
 
-The step has then written and synced nothing and runs no checkpoint. `open` and `open_sole` answer alike. The refusal
+The step has then written and synced nothing and runs no checkpoint. `open` and `open_sole` answer alike. Both can return
+this error before the next commit ends: two appends beyond the admitted count show that the first append's sync completed
+even when only part of the second append is present. The refusal
 holds no path: C7 of issue 19 and rule 5 of `67-the-spool-takes-six-file-rules.md` stand for it. `tod status` and a start
 print the spool's directory ahead of the text, as they do for each refusal of the spool's open, at status 1 with the
 reason `spool`. `tod pause`, `tod resume` and `tod cancel` open no spool and end as landed.
