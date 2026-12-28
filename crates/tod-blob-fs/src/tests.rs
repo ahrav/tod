@@ -15496,6 +15496,13 @@ mod a_first_block_not_as_written {
         frames.filter(|frame| frame[4..8] != [0; 4]).count()
     }
 
+    mod salts {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sqlite/fillings.rs"
+        ));
+    }
+
     impl Fillings {
         fn of(first: usize) -> Self {
             let at = compartment(598);
@@ -15520,6 +15527,7 @@ mod a_first_block_not_as_written {
                 stored.clone()
             };
             put(1, &[700]);
+            salts::before_three_fillings(&store.lock().open[&at].connection, &files[1]);
             let mut each: Vec<Filling> = Vec::new();
             for (filling, more) in [6, 4, 2].into_iter().enumerate() {
                 put(u64::MAX, &[first]);
@@ -15998,7 +16006,7 @@ mod a_first_block_not_as_written {
                 300 * 536 + 100,
                 vec![300 * 536 + 50],
                 false,
-                vec![heads(536, 0..256), piece(256 * 536, 44 * 536 + 100)],
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
             ),
             (
                 536,
@@ -16035,7 +16043,9 @@ mod a_first_block_not_as_written {
             log: vec![0; 32 + 300 * 536],
             reads: RefCell::default(),
         };
-        let past = log.log.len() as u64 + 1;
+        let end = log.log.len() as u64;
+        assert!(!not_as_written(&log, 32..end + 1, 536, &[0; 32]).expect("whole frames read"));
+        let past = end + 536;
         let short =
             not_as_written(&log, 32..past, 536, &[0; 32]).map_err(|error| error.raw_os_error());
         assert_eq!(short, Err(Some(5)), "a refused read of a piece");

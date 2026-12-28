@@ -11237,11 +11237,12 @@ mod the_status_judges_a_root_as_a_start_does {
         for (store, (reason, judged)) in rows.iter().enumerate() {
             lay();
             let [main, log, _] = &files[store];
-            let older = under_an_older_header(&image[store][1]);
+            let older = under_an_older_header(main);
+            let stands = fs::read(main).expect("the file before the refused calls");
             fs::write(log, &older).expect("the older header");
             let kept = |behind: &str| {
                 let found = [main, log].map(|file| fs::read(file).expect("a file"));
-                assert!(found[0] == image[store][0], "{behind} changed {main:?}");
+                assert!(found[0] == stands, "{behind} changed {main:?}");
                 assert!(found[1] == older, "{behind} changed {log:?}");
             };
             let refusing = Some(judged.as_str());
@@ -11286,6 +11287,20 @@ mod the_status_judges_a_root_as_a_start_does {
         let data = case.layout().data().to_path_buf();
         let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
         let log = log_of(&main);
+        let mut seed = [0; 33];
+        for (at, word) in [
+            (0, 0x377f_0682_u32),
+            (4, 3_007_000),
+            (8, 4_096),
+            (12, 1),
+            (16, u32::MAX),
+        ] {
+            seed[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let sum = header_sum(&seed);
+        seed[24..32].copy_from_slice(&sum);
+        fs::write(&log, seed).expect("a WAL header with one partial frame");
+        mode(&log, 0o600);
         let writer = rusqlite::Connection::open(&main).expect("a connection of the case");
         let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
         writer.set_db_config(held, true).expect("a held close");
@@ -11294,7 +11309,13 @@ mod the_status_judges_a_root_as_a_start_does {
             ran.expect("a commit of one page");
             fs::read(&log).expect("the log")
         };
+        salts::before_three_fillings(&writer, &log);
         let earlier = commit();
+        assert_eq!(
+            earlier[16..20],
+            1_u32.to_be_bytes(),
+            "the first filling after zero"
+        );
         let pass = "PRAGMA main.wal_checkpoint(FULL)";
         let busy = writer.query_row(pass, [], |row| row.get::<_, i64>(0));
         assert_eq!(busy, Ok(0), "a whole pass");
@@ -11365,7 +11386,7 @@ mod the_status_judges_a_root_as_a_start_does {
             "INSERT INTO blob (hash, data) VALUES (randomblob(32), zeroblob(40))",
         );
         let log = log_of(&main);
-        let older = under_an_older_header(&fs::read(&log).expect("the log"));
+        let older = under_an_older_header(&main);
         fs::write(&log, &older).expect("the older header");
         let stands = fs::read(&main).expect("the compartment's file");
         let task = "0123456789abcdef0123456789abcdef";
@@ -11415,8 +11436,31 @@ mod the_status_judges_a_root_as_a_start_does {
         )
     }
 
-    fn under_an_older_header(log: &[u8]) -> Vec<u8> {
-        let mut older = log.to_vec();
+    mod salts {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sqlite/fillings.rs"
+        ));
+    }
+
+    fn under_an_older_header(main: &Path) -> Vec<u8> {
+        let log = log_of(main);
+        let mut older = fs::read(&log).expect("the log");
+        if older[16..20] == [0; 4] {
+            let writer = rusqlite::Connection::open(main).expect("the fixture writer");
+            writer
+                .set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )
+                .unwrap();
+            salts::before_three_fillings(&writer, &log);
+            let version: i32 = writer
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            writer.pragma_update(None, "user_version", version).unwrap();
+            older = fs::read(&log).unwrap();
+        }
         let salt = u32::from_be_bytes(*older[16..].first_chunk().expect("a salt"));
         assert_eq!(older[40..44], older[16..20], "the first frame's first salt");
         older[16..20].copy_from_slice(&salt.wrapping_sub(1).to_be_bytes());

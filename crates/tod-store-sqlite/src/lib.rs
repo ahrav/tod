@@ -1420,7 +1420,11 @@ fn not_as_written(
         at += frame;
         zeros = if first == [0; 12] { zeros + 1 } else { 0 };
         if zeros == ZERO_RUN {
-            let byte = past_zeros(log, at..behind.end).map_err(OpenError::io(SYNC_LOG))?;
+            let end = behind.end - (behind.end - at) % frame;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end).map_err(OpenError::io(SYNC_LOG))?;
             at = byte - (byte - behind.start) % frame;
             zeros = 0;
         }

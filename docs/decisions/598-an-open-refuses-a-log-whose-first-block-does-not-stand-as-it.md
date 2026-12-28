@@ -32,7 +32,8 @@ its header to the next, and the log starts anew at each.
    - (b) at each count, the frame's first salt is not 0, and that salt less the header's, wrapping at 32 bits, is 1 to
      65,536.
 3. Behind 256 frames in a row whose first 12 bytes are all zero, the test reads on in pieces of 1 MiB up to the first byte
-   above 0 or the log's end. It takes the reads of 12 bytes up again at the frame that holds that byte. A frame whose first
+   above 0 or the end of the last whole frame. An unreadable partial frame cannot fail this read. The test resumes its
+   12-byte reads at the frame that holds the first nonzero byte. A frame whose first
    12 bytes are zero is not numbered, so the pieces change no answer.
 4. A log shorter than 32 bytes at a count of 0 passes, as landed. A failed read of the 12 bytes or of a piece answers as
    the step's failed read of the log does. In the record store `not_as_written` gives that answer itself, and a case of
@@ -243,6 +244,11 @@ and 11 frames in a compartment). "With the test off" is the same build without t
   commit alone stands behind a commit frame of zeros: that log opens without both commits. Read, not laid here.
 
 ### Refused with no loss proved
+
+An old frame can fall inside the window without a second random draw. For example, a long filling with first salt
+65,537 leaves a numbered frame beyond the end of every later, shorter filling. After `2^32 - 65,536` restarts the
+header's first salt is 1. The old frame is then 65,536 above the header in unsigned arithmetic. The test refuses it
+just as it refuses a frame 65,536 fillings newer. This is a consequence of the 32-bit counter, not a measured run.
 
 | The log | The rig | This build |
 |---|---|---|

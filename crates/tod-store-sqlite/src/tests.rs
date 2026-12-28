@@ -12611,10 +12611,21 @@ mod directory_sync {
                     version: u64,
                 }
 
+                mod salts {
+                    include!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../fixtures/sqlite/fillings.rs"
+                    ));
+                }
+
                 fn fillings() -> (PathBuf, Vec<Filling>) {
                     let dir = closed_store("first-block");
                     let store = SqliteStore::open(&dir, Arc::new(|| Timestamp::from_millis(1)));
                     let store = store.expect("the handle");
+                    salts::before_three_fillings(
+                        store.raw().connection.as_ref().unwrap(),
+                        &log(&dir),
+                    );
                     let image = || {
                         let (main, log) = bytes(&dir);
                         let frames = log[32..].as_chunks::<FRAME>().0.iter();
@@ -13028,7 +13039,7 @@ mod directory_sync {
                             300 * 536 + 100,
                             vec![300 * 536 + 50],
                             false,
-                            vec![heads(536, 0..256), piece(256 * 536, 44 * 536 + 100)],
+                            vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
                         ),
                         (
                             536,
@@ -13065,7 +13076,12 @@ mod directory_sync {
                         log: vec![0; 32 + 300 * 536],
                         reads: RefCell::default(),
                     };
-                    let past = log.log.len() as u64 + 1;
+                    let end = log.log.len() as u64;
+                    assert_eq!(
+                        crate::not_as_written(&log, 32..end + 1, 536, &[0; 32]),
+                        Ok(false)
+                    );
+                    let past = end + 536;
                     let short = crate::not_as_written(&log, 32..past, 536, &[0; 32]);
                     assert_eq!(
                         short,

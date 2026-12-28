@@ -542,7 +542,11 @@ pub(crate) fn not_as_written(
         at += frame as u64;
         zeros = if first == [0; 12] { zeros + 1 } else { 0 };
         if zeros == ZERO_RUN {
-            let byte = past_zeros(log, at..behind.end)?;
+            let end = behind.end - (behind.end - at) % frame as u64;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end)?;
             at = byte - (byte - behind.start) % frame as u64;
             zeros = 0;
         }

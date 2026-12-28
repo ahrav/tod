@@ -14077,10 +14077,18 @@ mod a_first_block_not_as_written {
             .count()
     }
 
+    mod salts {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sqlite/fillings.rs"
+        ));
+    }
+
     fn fillings(case: &mut Scratch, acks: bool) -> (PathBuf, Vec<Filling>) {
         let dir = case.spool("spool");
         let handle = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW));
         let mut handle = handle.expect("create");
+        salts::before_three_fillings(handle.lock().as_ref().unwrap(), &log_of(&dir));
         let name = source("producer");
         let append = |handle: &IntakeSpool, count: &mut u64| {
             *count += 1;
@@ -14547,7 +14555,7 @@ mod a_first_block_not_as_written {
                 300 * 536 + 100,
                 vec![300 * 536 + 50],
                 false,
-                vec![heads(536, 0..256), piece(256 * 536, 44 * 536 + 100)],
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
             ),
             (
                 536,
