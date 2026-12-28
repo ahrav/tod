@@ -7,8 +7,22 @@ environment holds `TOD_SESSION_TEST_NO_UNIT` at `1`. Before this ticket the peer
 for a line with unit settings as for one with none, and wrote nothing about it. The variable now sets no unit aside: a
 line with unit settings is served by a unit or refused.
 
-**The ruling.** None is recorded yet. The decision panel reads the form as built. Until its ruling stands here with its
-date the pull request stays a draft and no line of it lands.
+**The ruling.** The decision panel read the form twice on 28 December 2026 and passed it both times, two of two seats.
+As built at `c51a06e0f305` it passed with the default on each of three named points:
+
+- *The line form that moves.* Outside a test the one line form that moves is `--inputs` with no unit settings, from the
+  usage text and the status 2 to the landed line and the status 1, and the service's launch never writes that form.
+- *The hosting.* Behind the two refusals each line form that parsed at the base reaches the hosting it reached there.
+- *The one-word spelling.* An option spelled as one word, such as `--wrap=/w`, ends the option loop and is read as a
+  pair, as landed, which is a stated limit.
+
+Behind the fix of round 1 of the review panel the form passed again, at `68488e1a9783`: one token of the usage text
+names the existing requirement of an absolute program path, one doc line joined, and six sentences joined the list of
+narrowed sentences below, each standing once in its source.
+
+Both rulings leave the rest to its own gates: the cases' results and the planted wrong builds were the builder's and the
+probe's, and the review rounds, the probe's cases and the bench host's measures answer to their own steps. A production
+line changed behind `68488e1a9783` returns to the panel.
 
 **What the peer does with a line that parsed.**
 
