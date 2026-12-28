@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::projects::label;
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, SubjectId};
+use tod_core::records::{ContentHash, DeliveryKey, EventKind, Position, SourceId, SubjectId};
 use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, Door, Phase};
@@ -141,4 +142,96 @@ fn a_configured_door_refuses_what_the_other_refuses_and_appends_each_body_under_
     );
     let all = rows.iter().map(|row| arrival(row, false)).collect();
     assert_eq!(read(false), [("triage", vec![]), ("intake", all)]);
+}
+
+const PROJECTS: [(&str, &str); 3] = [
+    ("acme/beta", "/v1/intake"),
+    ("acme/alpha", "/v1/intake/a"),
+    ("acme/delta", "/v1/intake/d"),
+];
+
+/// Bodies whose members name the project of another path, each a bundle of the feed `dst` under its own id.
+fn naming(other: &str) -> Vec<Row> {
+    let label = label(other);
+    let found = |build: &str| vec![finding(build, 300, "i2").expect("a finding")];
+    let mut rows = vec![(
+        "build",
+        envelope("dst", "build", &BUNDLE.replacen("build-7", other, 1)),
+        "triage",
+        found(other),
+    )];
+    let members = [
+        ("project", format!(r#""project":"{other}","#)),
+        (
+            "source",
+            format!(r#""source":"{label}","scope":"{label}","#),
+        ),
+        (
+            "task",
+            format!(r#""task":"{other}","correlation_id":"{other}","#),
+        ),
+        ("unknown", format!(r#""{other}":{{"path":"{other}"}},"#)),
+    ];
+    for (id, member) in members {
+        let body = envelope("dst", id, BUNDLE).replacen('{', &format!("{{{member}"), 1);
+        rows.push((id, body, "triage", found("build-7")));
+    }
+    rows
+}
+
+#[test]
+fn each_project_s_path_refuses_the_landed_set_and_appends_each_body_under_its_own_project() {
+    let order = PROJECTS.map(|(name, _)| name);
+    let sorted = |key: fn(&str) -> String| {
+        let mut names = order;
+        names.sort_unstable_by_key(|name| key(name));
+        names
+    };
+    let (labels, names) = (sorted(label), sorted(str::to_owned));
+    assert!(order != labels && order != names && labels != names);
+    let case = Case::new("start-door-projects");
+    let (clock, layout) = (StoreClock::at(START), case.layout());
+    let rows = move |at: usize| [accepted(), naming(order[(at + 1) % 3])].concat();
+    let posts: Phase<'static> = Box::new(move |door: &Door| {
+        door.post("/v1/operator", br#"{"v":1,"command":"pause"}"#);
+        for (at, (_, path)) in PROJECTS.into_iter().enumerate() {
+            for body in refused() {
+                let answer = door.post(path, body.as_bytes());
+                assert_eq!(status(&answer), REFUSED, "{path}: {body}");
+            }
+            let over = door.declare(path, BOUND + 1);
+            assert!(support::refused(&over), "a body over the listener's bound");
+            for (row, body, ..) in rows(at) {
+                let answer = door.post(path, body.as_bytes());
+                assert_eq!(status(&answer), ACCEPTED, "{path}: {row}");
+            }
+        }
+        let mut held = Vec::new();
+        for (at, (name, _)) in PROJECTS.into_iter().enumerate() {
+            let rows = rows(at);
+            let own = rows.iter().filter(|(_, _, own, _)| *own == "triage");
+            let own: Vec<_> = own.map(|row| arrival(row, true)).collect();
+            assert_eq!(appended(&layout, &label(name)), own, "{name}");
+            let own = rows.iter().filter(|(_, _, own, _)| *own == "intake");
+            held.extend(own.map(|row| keyed(name, &arrival(row, false))));
+        }
+        assert_eq!(appended(&layout, "intake"), held);
+        assert_eq!(appended(&layout, "triage"), []);
+    });
+    let mut names = configured::names();
+    names[9] = Some("acme/beta:3 acme/alpha:2:a acme/delta:1:d".into());
+    configured::served(&case, &clock, "fixed", names, vec![posts]).finish();
+    case.finish();
+}
+
+fn keyed(name: &str, arrival: &Arrival) -> Arrival {
+    let hash = ContentHash::of(arrival.key().as_str().as_bytes());
+    let digits: String = hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let key = DeliveryKey::new(&format!("{}/{digits}", label(name))).expect("a key");
+    Arrival::new(
+        key,
+        arrival.kind().clone(),
+        Vec::new(),
+        arrival.payload().to_vec(),
+    )
 }

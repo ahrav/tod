@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
+use tod_core::records::SourceId;
 use tod_listener_https::{Admission, Answer, Code};
 
 use super::{Endpoints, read, refused};
@@ -55,12 +56,17 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         let (failed, since) = endpoints.shown.failure();
         status::read(&endpoints.spool, failed, since)
     });
+    let projects = spooled.is_some().then(|| {
+        let failure = |source: &SourceId| endpoints.shown.failure_of(source);
+        status::projects(&*ports.record_store, &endpoints.spool, failure)
+    });
     let beside = operator::Beside {
         host: Some(Box::new(move || clock.now())),
         service: None,
         spooled,
     };
-    let exit = operator::run_with(&command, ports, &beside, &mut out, &mut err);
+    let projects = projects.flatten();
+    let exit = operator::run_over(&command, ports, &beside, &projects, &mut out, &mut err);
     let lines = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         text.lines().map(str::to_owned).collect()

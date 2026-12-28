@@ -270,7 +270,8 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
         None => Gate::unwired(),
         Some(anchor) => {
             let bundle = read(anchor, Kind::Plain, Reason::Gate, "the anchor reference")?;
-            Gate::anchored(&bundle).map_err(|error| {
+            let words: Vec<_> = args.projects.iter().map(projects::Project::word).collect();
+            Gate::for_projects(&bundle, &words).map_err(|error| {
                 Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"))
             })?
         }

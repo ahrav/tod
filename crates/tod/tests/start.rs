@@ -28,6 +28,8 @@ mod deliveries;
 mod door;
 #[path = "start/held_run.rs"]
 mod held_run;
+#[path = "start/intake_paths.rs"]
+mod intake_paths;
 #[path = "start/launch.rs"]
 mod launch;
 #[path = "start/names.rs"]

@@ -1,10 +1,12 @@
 use tod_core::port_error::PortErrorKind;
-use tod_core::records::{FORM_LEVEL, Position};
+use tod_core::ports::record_store::RecordStore;
+use tod_core::records::{FORM_LEVEL, Position, SourceId};
 use tod_intake_spool::IntakeSpool;
 
+use super::health::Failure;
 use super::run::POSITIONS;
-use super::setup::{SOURCE, source};
-use crate::operator::Spooled;
+use super::setup::source;
+use crate::operator::{Projects, Spooled};
 
 pub const LOW: u64 = POSITIONS / 2;
 
@@ -15,11 +17,14 @@ pub const LOW: u64 = POSITIONS / 2;
 /// sets the field from `SqliteStore::form_level`.
 #[must_use]
 pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u64>) -> Spooled {
-    let source = source();
-    let (left, last) = extent(|| spool.left(&source).ok(), || spool.last(&source).ok());
-    let acked = spool.acked(&source).ok().map(Position::get);
+    read_of(spool, &source(), (failed, since))
+}
+
+pub(super) fn read_of(spool: &IntakeSpool, source: &SourceId, (failed, since): Failure) -> Spooled {
+    let (left, last) = extent(|| spool.left(source).ok(), || spool.last(source).ok());
+    let acked = spool.acked(source).ok().map(Position::get);
     Spooled {
-        source: SOURCE.to_owned(),
+        source: source.as_str().to_owned(),
         layout: tod_intake_spool::LAYOUT,
         left,
         range: ranged(last, acked, left),
@@ -30,6 +35,23 @@ pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u6
         form_level: FORM_LEVEL.get(),
         records_layout: tod_store_sqlite::LAYOUT,
     }
+}
+
+pub fn projects(
+    records: &dyn RecordStore,
+    spool: &IntakeSpool,
+    failure: impl Fn(&SourceId) -> Failure,
+) -> Projects {
+    let read = |(name, source): (String, SourceId)| {
+        let spooled = read_of(spool, &source, failure(&source));
+        (name, spooled)
+    };
+    Some(
+        super::projects::stored(records)?
+            .into_iter()
+            .map(read)
+            .collect(),
+    )
 }
 
 /// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.

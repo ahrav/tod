@@ -17,6 +17,7 @@ use tod_listener_https::{Action, Admission, Answer, Code, Handler};
 
 use super::Stops;
 use super::health::Shown;
+use super::projects::Project;
 use super::run::Wake;
 
 pub struct Endpoints {
@@ -34,12 +35,21 @@ pub struct Endpoints {
 }
 
 pub fn handler(endpoints: Endpoints) -> Handler {
+    handler_for(endpoints, Vec::new())
+}
+
+pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
     Box::new(move |admission, body| match admission.action() {
-        Action::Intake | Action::Operator if !endpoints.settled.load(Ordering::Acquire) => {
+        Action::Intake | Action::ProjectIntake(_) | Action::Operator
+            if !endpoints.settled.load(Ordering::Acquire) =>
+        {
             let _ = read(admission, body);
             unavailable()
         }
-        Action::Intake => intake::answer(&endpoints, admission, body),
+        Action::Intake => intake::answer(&endpoints, None, admission, body),
+        Action::ProjectIntake(place) => {
+            intake::answer(&endpoints, Some(&projects[place]), admission, body)
+        }
         Action::Operator => {
             let answer = operator::answer(&endpoints, admission, body);
             (endpoints.wake)();

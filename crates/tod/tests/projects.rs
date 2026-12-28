@@ -12,8 +12,8 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DestinationId, GoalVersion, Hold,
-    Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
+    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryKey, DestinationId,
+    GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
 };
 use tod_core::verbs::Lease;
 use tod_sim::ports::{Call, Engine, Grant, Keys, Method, Outcome, Probe, SlotId, Verb, slot_ports};
@@ -41,8 +41,9 @@ fn cost(billionths: u64) -> Cost {
 }
 
 fn projects(entries: &[(&str, u64)]) -> Vec<Project> {
-    let entry = |(name, share): &(&str, u64)| format!("{name}:{share}");
-    let text = entries.iter().map(entry).collect::<Vec<_>>().join(" ");
+    let entries = entries.iter().enumerate();
+    let entries = entries.map(|(at, (name, share))| format!("{name}:{share}:w{at}"));
+    let text = entries.collect::<Vec<_>>().join(" ");
     let text = (!text.is_empty()).then_some(OsStr::new(&text));
     judged(text, cost(u64::MAX)).expect("a text in its form")
 }
@@ -51,44 +52,60 @@ fn projects(entries: &[(&str, u64)]) -> Vec<Project> {
 fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
     let part = "p".repeat(100);
     let longest = format!("{part}/{part}:7");
-    let eight = (0..8).map(|at| format!("acme/p{at}:1"));
+    let eight = (0..8).map(|at| format!("acme/p{at}:1:w{at}"));
     let eight = eight.collect::<Vec<_>>().join(" ");
     let numbered: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
-    type Entries<'a> = Vec<(&'a str, u64)>;
-    let admitted: [(&str, u64, Entries<'_>); 6] = [
-        ("acme/alpha:5", 5, vec![("acme/alpha", 5)]),
+    let words: Vec<String> = (0..8).map(|at| format!("w{at}")).collect();
+    let word = "a-9".repeat(21) + "z";
+    let worded = format!("acme/alpha:1:{word} acme/beta:1:-");
+    type Entries<'a> = Vec<(&'a str, u64, Option<&'a str>)>;
+    let admitted: [(&str, u64, Entries<'_>); 7] = [
+        ("acme/alpha:5", 5, vec![("acme/alpha", 5, None)]),
         (
-            "Acme-1/al.pha_2:60 acme/beta:40",
+            "Acme-1/al.pha_2:60 acme/beta:40:beta",
             CAP,
-            vec![("Acme-1/al.pha_2", 60), ("acme/beta", 40)],
+            vec![
+                ("Acme-1/al.pha_2", 60, None),
+                ("acme/beta", 40, Some("beta")),
+            ],
         ),
         (
-            "acme/alpha:1 acme/Alpha:1",
+            "acme/alpha:1:a acme/Alpha:1:a-",
             CAP,
-            vec![("acme/alpha", 1), ("acme/Alpha", 1)],
+            vec![("acme/alpha", 1, Some("a")), ("acme/Alpha", 1, Some("a-"))],
         ),
-        (&longest, CAP, vec![(&longest[..201], 7)]),
+        (
+            &worded,
+            CAP,
+            vec![("acme/alpha", 1, Some(&word)), ("acme/beta", 1, Some("-"))],
+        ),
+        (&longest, CAP, vec![(&longest[..201], 7, None)]),
         (
             &eight,
             8,
-            numbered.iter().map(|name| (name.as_str(), 1)).collect(),
+            numbered
+                .iter()
+                .zip(&words)
+                .map(|(name, word)| (name.as_str(), 1, Some(word.as_str())))
+                .collect(),
         ),
         (
             "acme/alpha:18446744073709551615",
             u64::MAX,
-            vec![("acme/alpha", u64::MAX)],
+            vec![("acme/alpha", u64::MAX, None)],
         ),
     ];
     for (text, cap, entries) in admitted {
         let read = judged(Some(OsStr::new(text)), cost(cap)).expect(text);
         let read = read
             .iter()
-            .map(|project| (project.name(), project.share().billionths()));
+            .map(|project| (project.name(), project.share().billionths(), project.word()));
         assert_eq!(read.collect::<Vec<_>>(), entries, "{text}");
     }
     assert_eq!(judged(None, cost(CAP)), Ok(Vec::new()), "the name unset");
     let long = format!("{part}q/b:1");
     let behind = format!("a/{part}q:1");
+    let past = format!("a/b:1:{word}z");
     let formless = [
         "",
         " ",
@@ -111,11 +128,19 @@ fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
         "a/b%:1",
         "a/b\u{e9}:1",
         "a b/c:1",
-        "a/b:1:word",
         "a/b:1:",
+        "a/b:1:Word",
+        "a/b:1:w.d",
+        "a/b:1:w/d",
+        "a/b:1:w_d",
+        "a/b:1:w%64",
+        "a/b:1:w\u{e9}",
+        "a/b:1:w:d",
+        "a/b::w",
         ":1",
         &long,
         &behind,
+        &past,
     ];
     for text in formless {
         refused(text, CAP, "outside its form");
@@ -125,6 +150,36 @@ fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
     let over = "the shares sum to more than TOD_SPEND_CAP";
     refused("a/b:60 a/c:41", CAP, over);
     refused("a/b:18446744073709551615 a/c:1", u64::MAX, over);
+    let bare = "two entries with no path word";
+    refused("a/b:1 a/c:1", CAP, bare);
+    refused("a/b:1:w a/c:1 a/d:1:v a/e:1", CAP, bare);
+    let twice = "one path word twice";
+    refused("a/b:1:w a/c:1:w", CAP, twice);
+    refused("a/b:1:w a/c:1 a/d:1:v a/e:1:w", CAP, twice);
+}
+
+#[test]
+fn a_held_key_is_the_label_and_the_digits_of_the_id_s_hash_in_91_bytes() {
+    let read = projects(&[("acme/alpha", 1), ("acme/beta", 1)]);
+    let [alpha, beta] = &read[..] else {
+        panic!("two projects: {read:?}");
+    };
+    let id = |text: &str| DeliveryKey::new(text).expect("a delivery id");
+    let digits = "84a59a741c8e3ad2f08ef2b7b42dd62d97b80915b0ffb7aab6b3037fb6c2ba27";
+    let key = alpha.held_key(&id("t-1"));
+    assert_eq!(key.as_str(), format!("p-e34aecf15fe84f1e11c304b7/{digits}"));
+    let longest = "i".repeat(DeliveryKey::MAX_LEN);
+    let keys = [
+        alpha.held_key(&id("t-1")),
+        beta.held_key(&id("t-1")),
+        alpha.held_key(&id("t-2")),
+        alpha.held_key(&id(&longest)),
+        alpha.held_key(&id(&longest[1..])),
+        alpha.held_key(&beta.held_key(&id("t-1"))),
+    ];
+    assert!(keys.iter().all(|key| key.as_str().len() == 91), "{keys:?}");
+    let apart: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(apart.len(), keys.len(), "{keys:?}");
 }
 
 fn refused(text: &str, cap: u64, found: &str) {
@@ -614,4 +669,78 @@ fn the_name_on_a_service_with_no_agent_reads_the_landed_refusal() {
     names[9] = Some("acme/alpha:1".into());
     let found = "agent: the feature agent: absent from this build";
     assert_eq!(agent::judged(names), Err(found.to_owned()));
+}
+
+#[test]
+fn a_stepper_takes_triage_and_each_project_in_by_label_in_a_default_build_and_binds_none_of_intake()
+{
+    use tod::serve::run::Stepper;
+    use tod_core::ports::intake::Arrival;
+    use tod_core::records::EventKind;
+    let root = Root::new();
+    assert_eq!(root.gain(&[A, B]).0, Ok(()));
+    let at = Timestamp::from_millis(1);
+    let id = ScopeId::mint(at, 8).expect("an id");
+    let compartment = CompartmentId::of(id);
+    let own = Authority::empty().with_read(compartment);
+    let held = Scope::new(id, own, Budget::capped_at(cost(0)), compartment, at);
+    let intake = SourceId::new("intake").expect("a source");
+    let cursor = SourceCursor::new(intake.clone(), 60_000, id, compartment, at);
+    let pair = Transaction::new()
+        .put(Record::Scope(held), Expect::Absent)
+        .put(Record::SourceCursor(cursor), Expect::Absent);
+    let records = root.family.record_store();
+    records.commit(pair).expect("the pair of intake");
+    let own = projects(&[A, B]).iter().map(Project::source).collect();
+    let runner = Arc::new(tod::serve::peer::runner());
+    let rig = Arc::new(Rig {
+        family: Arc::clone(&root.family),
+        fault: (Method::Commit, 1, Grant::Proceed),
+        calls: AtomicUsize::new(0),
+        act: Mutex::default(),
+        commits: Mutex::default(),
+    });
+    let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+    let stepper = Stepper::listing(ports, runner, None, own);
+    let mut stepper = stepper.expect("a stepper");
+    let triage = SourceId::new("triage").expect("a source");
+    let [alpha, beta] = [A, B].map(|(name, _)| SourceId::new(&label(name)).expect("a source"));
+    let sources = [alpha, beta, triage, intake];
+    for source in &sources {
+        let key = DeliveryKey::new("one").expect("a key");
+        let kind = EventKind::new("feed.dst").expect("a kind");
+        let arrival = Arrival::new(key, kind, Vec::new(), b"one".to_vec());
+        root.family.intake().push(source, arrival);
+    }
+    for _ in 0..32 {
+        stepper.step();
+    }
+    let commits = rig.commits.lock().expect("the commits");
+    let mut taken = Vec::new();
+    for commit in commits.iter() {
+        let Keys::Puts(keys) = &commit.keys else {
+            panic!("a commit's puts");
+        };
+        for key in keys {
+            if let Key::SourceCursor(source) = key
+                && !taken.contains(source)
+            {
+                taken.push(source.clone());
+            }
+        }
+    }
+    let [alpha, beta, triage, intake] = &sources;
+    let order = [intake, triage, beta, alpha].map(SourceId::clone);
+    assert_eq!(taken, order, "the label of {} stands first", B.0);
+    let events = records.scan(RecordKind::Event).expect("a scan");
+    let bound = |source: &SourceId| {
+        let mut own = events.iter().filter_map(|row| match row.record() {
+            Record::Event(event) if event.delivery_id.source() == source => Some(event),
+            _ => None,
+        });
+        let event = own.next().expect("one event of the source");
+        assert_eq!(own.next(), None, "{source:?}");
+        event.task.is_some()
+    };
+    assert_eq!(sources.each_ref().map(bound), [true, true, true, false]);
 }

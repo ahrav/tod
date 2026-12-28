@@ -3,20 +3,22 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tod_core::records::Timestamp;
+use tod_core::records::{SourceId, Timestamp};
 use tod_intake_spool::{FILE_NAME, LOCK_FILE};
 
 use super::layout::SPOOL;
+use super::projects;
 use super::run::POSITIONS;
-use super::setup::{Opened, SOURCE};
-use super::status::{range, read};
+use super::setup::Opened;
+use super::status::{range, read, read_of};
+use crate::operator::Spooled;
 use crate::render::escape;
 use crate::stores::{Lock, Unlocked, lock, stands};
 use crate::triage::route::Source;
 
 const MOVED: &str = "the root does not read as the directory under the lease";
 
-/// `replace` puts a new spool in place of the drained, partly used one under `root` and returns the report line.
+/// `replace` replaces the drained, partly used spool under `root` and returns the report line followed by `further`.
 ///
 /// `root` must remain the directory that `opened` was opened on and `opened.lease` locks. `opened` must exclusively own
 /// all four handles. Close every other handle on `<root>/spool` in every process before calling `replace` and keep
@@ -47,7 +49,7 @@ pub fn replace(
     let found = joined(&found);
     let ended = |text: String| format!("{text} found={found}");
     replaced(root, opened, now, exchange)
-        .map(ended)
+        .map(|(line, further)| ended(line) + &further)
         .map_err(ended)
 }
 
@@ -56,7 +58,7 @@ fn replaced(
     opened: Opened,
     now: Timestamp,
     exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     // Locals drop in reverse order of declaration, so `lease` outlives each handle that `Arc::into_inner` returns.
     // If `Arc::into_inner` returns `None`, the remaining owners control the handle's lifetime.
     let lease = opened.lease;
@@ -80,17 +82,24 @@ fn replaced(
              word again"
         ));
     }
-    let triage = Source::Triage.id();
-    let unread = |error| format!("the positions of triage did not read: {error}");
-    let end = spool.last(&triage).map_err(unread)?.get();
-    let taken = spool.acked(&triage).map_err(unread)?.get();
-    if taken != end {
-        return Err(format!(
-            "deliveries of the spool's source triage are not acknowledged (acknowledged={taken} \
-             last={end}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
-        ));
+    let projects = projects::stored(&records).ok_or("the stored projects did not read")?;
+    let mut others = vec![(Source::Triage.name().to_owned(), Source::Triage.id())];
+    let own = projects.iter();
+    others.extend(own.map(|(name, own)| (format!("{} of {name}", own.as_str()), own.clone())));
+    let mut whole = left == POSITIONS;
+    for (named, source) in &others {
+        let unread = |error| format!("the positions of {named} did not read: {error}");
+        let end = spool.last(source).map_err(unread)?.get();
+        let taken = spool.acked(source).map_err(unread)?.get();
+        if taken != end {
+            return Err(format!(
+                "deliveries of the spool's source {named} are not acknowledged (acknowledged={taken} \
+                 last={end}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
+            ));
+        }
+        whole &= spool.left(source).map_err(unread)? == POSITIONS;
     }
-    if left == POSITIONS && spool.left(&triage).map_err(unread)? == POSITIONS {
+    if whole {
         return Err(format!(
             "the spool's whole range is left (left={left}); nothing is to replace"
         ));
@@ -105,21 +114,32 @@ fn replaced(
     let made = spool
         .replacement(&root.join(&next), now)
         .map_err(|error| format!("the library made no replacement at {next}: {error}"))?;
-    let behind = read(&made, None, None);
-    let (Some(left_behind), Some(last_behind)) = (behind.left, behind.last) else {
-        return Err(format!(
-            "the replacement stands unused at {next}: its positions did not read"
-        ));
+    let of_project = |(name, source): &(String, SourceId)| {
+        let [ahead, behind] = [&spool, &made].map(|at| read_of(at, source, (None, None)));
+        Some(format!("\n{} project={name}", figures(&ahead, &behind)?))
     };
+    let further: Option<String> = projects.iter().map(of_project).collect();
+    let line = figures(&ahead, &read(&made, None, None));
+    let (line, further) = line.zip(further).ok_or_else(|| {
+        format!("the replacement stands unused at {next}: its positions did not read")
+    })?;
     // `exchanged` moves the paths of `spool` and `made`, so the five handles that `replaced` owns drop first, and
     // `spool` drops last of them; `lease` stays held.
     drop((made, records, blobs, sink, spool));
     exchanged(root, &lease, [&next, &retired], exchange)?;
-    Ok(format!(
-        "spool source={SOURCE} left_ahead={left} left_behind={left_behind} range_ahead={} range_behind={} \
-         last_ahead={last} last_behind={last_behind} retired={retired}",
-        range(left),
+    Ok((format!("{line} retired={retired}"), further))
+}
+
+fn figures(ahead: &Spooled, behind: &Spooled) -> Option<String> {
+    let [left_ahead, left_behind] = [ahead.left?, behind.left?];
+    Some(format!(
+        "spool source={} left_ahead={left_ahead} left_behind={left_behind} range_ahead={} range_behind={} \
+         last_ahead={} last_behind={}",
+        ahead.source,
+        range(left_ahead),
         range(left_behind),
+        ahead.last?,
+        behind.last?,
     ))
 }
 

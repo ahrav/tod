@@ -7,8 +7,8 @@ use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    Alias, AliasSet, Budget, ContentHash, Cost, Key, Scope, ScopeId, ScopeName, SourceCursor,
-    SourceId, Timestamp,
+    Alias, AliasSet, Budget, ContentHash, Cost, DeliveryKey, Key, Scope, ScopeId, ScopeName,
+    SourceCursor, SourceId, Timestamp,
 };
 
 use super::setup::{STALE_AFTER_MS, root_of};
@@ -17,6 +17,7 @@ use crate::triage::route::Source;
 pub(super) const MOST: usize = 8;
 const CURSORS: PageLimit = PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
 const PART: usize = 100;
+const WORD: usize = 64;
 const _: () = assert!(2 * PART < Alias::MAX_LEN);
 
 const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read";
@@ -40,6 +41,7 @@ pub(super) const CROWDED: &str =
 pub struct Project {
     name: String,
     share: Cost,
+    word: Option<String>,
 }
 
 impl Project {
@@ -51,6 +53,23 @@ impl Project {
     #[must_use]
     pub const fn share(&self) -> Cost {
         self.share
+    }
+
+    #[must_use]
+    pub fn word(&self) -> Option<&str> {
+        self.word.as_deref()
+    }
+
+    #[must_use]
+    pub fn source(&self) -> SourceId {
+        source(&self.name)
+    }
+
+    #[must_use]
+    pub fn held_key(&self, id: &DeliveryKey) -> DeliveryKey {
+        let hash = ContentHash::of(id.as_str().as_bytes());
+        let key = format!("{}/{}", label(&self.name), hex(hash.as_bytes()));
+        DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
     }
 }
 
@@ -80,17 +99,35 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
     if summed(&projects, Cost::from_billionths(0)).is_none_or(|sum| sum > cap) {
         return refused("the shares sum to more than TOD_SPEND_CAP");
     }
+    let words = projects.iter().filter_map(Project::word);
+    let words: Vec<_> = words.collect();
+    if projects.len() - words.len() > 1 {
+        return refused("two entries with no path word");
+    }
+    if words.iter().collect::<BTreeSet<_>>().len() < words.len() {
+        return refused("one path word twice");
+    }
     Ok(projects)
 }
 
 fn project(entry: &str) -> Option<Project> {
-    let (name, digits) = entry.split_once(':')?;
+    let (name, rest) = entry.split_once(':')?;
+    let (digits, word) = match rest.split_once(':') {
+        Some((digits, word)) => (digits, Some(word)),
+        None => (rest, None),
+    };
     let share: u64 = digits.parse().ok()?;
     let formed = named(name) && share > 0 && share.to_string() == digits;
-    formed.then(|| Project {
+    (formed && word.is_none_or(worded)).then(|| Project {
         name: name.to_owned(),
         share: Cost::from_billionths(share),
+        word: word.map(str::to_owned),
     })
+}
+
+fn worded(text: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
 }
 
 fn named(text: &str) -> bool {
@@ -108,8 +145,11 @@ fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
 #[must_use]
 pub fn label(name: &str) -> String {
     let hash = ContentHash::of(name.as_bytes());
-    let digits = hash.as_bytes()[..12].iter().map(|b| format!("{b:02x}"));
-    format!("p-{}", digits.collect::<String>())
+    format!("p-{}", hex(&hash.as_bytes()[..12]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn source(name: &str) -> SourceId {
@@ -185,11 +225,21 @@ fn pair(
     (cursor, scope)
 }
 
+fn known(records: &dyn RecordStore) -> Option<Vec<(SourceCursor, Scope)>> {
+    let (listed, landed) = (listed(records)?, landed());
+    let known = listed.others.iter().all(|other| landed.contains(other));
+    known.then_some(listed.stored)
+}
+
+pub fn stored(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
+    let named =
+        |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
+    known(records)?.into_iter().map(named).collect()
+}
+
 pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Result<(), String> {
-    let landed = landed();
-    let known = |listed: &Listed| listed.others.iter().all(|other| landed.contains(other));
     let mut passed_over = Vec::new();
-    for (cursor, scope) in listed(records).filter(known).ok_or(UNREAD)?.stored {
+    for (cursor, scope) in known(records).ok_or(UNREAD)? {
         let name = alias(&scope).ok_or(UNSOUND)?;
         let cap = scope.budget.cap();
         let Some(project) = projects.iter().find(|project| project.name == name) else {

@@ -38,8 +38,18 @@ const B: &str = "acme/beta:4000000000";
 
 fn names(projects: &str) -> Names {
     let mut names = configured::names();
-    names[9] = Some(projects.into());
+    names[9] = Some(worded(projects).into());
     names
+}
+
+/// Each entry behind the first gains a path word of its own, since a start admits one entry with none.
+fn worded(projects: &str) -> String {
+    let entries = projects.split(' ').enumerate();
+    let entries = entries.map(|(at, entry)| match at {
+        0 => entry.to_owned(),
+        _ => format!("{entry}:w{at}"),
+    });
+    entries.collect::<Vec<_>>().join(" ")
 }
 
 fn both() -> String {
@@ -120,7 +130,7 @@ fn child() {
     let layout = Layout::new(&dir).expect("the case root resolves");
     let (mut references, client) = support::given();
     let mut names = configured::names();
-    names[9] = (!projects.is_empty()).then(|| projects.into());
+    names[9] = (!projects.is_empty()).then(|| worded(projects).into());
     let null = std::fs::File::open("/dev/null").expect("the null device");
     let mut stops = support::no_stops();
     let mut behind: Option<fn(&Layout) -> Option<rusqlite::Connection>> = None;
@@ -395,8 +405,13 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
     let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
     let mut alone = Names::default();
     alone[9] = Some(A.into());
+    let bare = |projects: &str| {
+        let mut names = configured::names();
+        names[9] = Some(projects.into());
+        names
+    };
     let rows = [
-        (names("acme/alpha:1:word"), "TOD_PROJECTS: outside its form"),
+        (names("acme/alpha:1:Word"), "TOD_PROJECTS: outside its form"),
         (names(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
         (
             names("acme/alpha:1 acme/alpha:2"),
@@ -406,32 +421,40 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
             names("acme/alpha:5000000000 acme/beta:4000000001"),
             "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
         ),
+        (
+            bare("acme/alpha:1:a acme/beta:1:b acme/gamma:1:a"),
+            "TOD_PROJECTS: one path word twice",
+        ),
+        (
+            bare("acme/alpha:1 acme/beta:1:b acme/gamma:1"),
+            "TOD_PROJECTS: two entries with no path word",
+        ),
         (alone, "TOD_AGENT: absent"),
     ];
+    let standing = standing("projects-form-standing", A);
+    let health = || std::fs::read(standing.layout().health()).expect("the health file");
+    let before = (stood(&standing), health());
     for (names, found) in rows {
         let case = Case::new("projects-form");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("serve").args(LINE).current_dir(case.root());
-        for (key, value) in KEYS.into_iter().zip(names) {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
+        for root in [case.root(), standing.root()] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("serve").args(LINE).current_dir(root);
+            for (key, value) in KEYS.into_iter().zip(names.clone()) {
+                match value {
+                    Some(value) => command.env(key, value),
+                    None => command.env_remove(key),
+                };
+            }
+            let ran = support::ran_with(command, "tod", "");
+            let line = format!("tod serve: agent: {found}\n");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         }
-        let ran = support::ran_with(command, "tod", "");
-        let line = format!("tod serve: agent: {found}\n");
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert_eq!(support::listing(case.root()), [], "{found}");
         case.finish();
+        assert_eq!((stood(&standing), health()), before, "{found}");
     }
-    let case = standing("projects-form-standing", A);
-    let health = || std::fs::read(case.layout().health()).expect("the health file");
-    let before = (stood(&case), health());
-    let line = refused(&case, &format!("none|{A} {A}"), &LINE);
-    assert_eq!(line, "tod serve: agent: TOD_PROJECTS: one name twice");
-    assert_eq!((stood(&case), health()), before, "a standing root");
-    case.finish();
+    standing.finish();
 }
 
 fn put(records: &SqliteStore, record: Record) {
@@ -687,21 +710,33 @@ fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
 }
 
 #[test]
-fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_it() {
+fn the_word_status_shows_each_project_of_a_stopped_root_and_raises_its_stale_alert() {
     let case = standing("projects-status", &both());
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command.arg("status").arg(case.layout().data());
     let ran = support::ran_with(command, "status", "");
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     let out = String::from_utf8(ran.stdout).expect("UTF-8");
-    for name in [ALPHA, BETA] {
-        let label = label(name);
-        let lines: Vec<_> = out.lines().filter(|line| line.contains(&label)).collect();
-        let opens = format!("source={label} state=stale ");
-        assert!(lines.len() == 1 && lines[0].starts_with(&opens), "{out}");
+    let opens = |source: &str| {
+        let mut lines = vec![
+            format!("source={source} state=stale "),
+            format!("alert kind=stale subject={source} "),
+        ];
+        if source != "triage" {
+            lines.push(format!("spool source={source} layout="));
+        }
+        lines
+    };
+    for source in [&label(ALPHA), &label(BETA), "triage"] {
+        let mut lines: Vec<_> = out.lines().filter(|line| line.contains(source)).collect();
+        lines.retain(|line| !opens(source).iter().any(|opens| line.starts_with(opens)));
+        assert_eq!(lines, Vec::<&str>::new(), "{out}");
+        for opens in opens(source) {
+            let found = out.lines().filter(|line| line.starts_with(&opens));
+            assert_eq!(found.count(), 1, "{opens}: {out}");
+        }
     }
-    let control = "alert kind=stale subject=triage ";
-    assert!(out.lines().any(|line| line.starts_with(control)), "{out}");
+    assert!(!out.contains("subject=intake"), "{out}");
     case.finish();
 }
 
