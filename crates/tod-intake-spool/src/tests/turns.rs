@@ -473,3 +473,179 @@ fn an_append_whose_time_passed_at_the_gate_tries_the_engine_s_lock_once() {
     drop((lock, share, handle, owner));
     case.remove();
 }
+
+fn closing(handle: &IntakeSpool) -> (Receiver<()>, Sender<()>) {
+    let (inside, held) = channel();
+    let (release, go) = channel::<()>();
+    let go = Mutex::new(go);
+    let parked = super::AtClose(move || {
+        if inside.send(()).is_ok() {
+            let _ = go.lock().map(|go| go.recv());
+        }
+    });
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+    handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .create_scalar_function("spool_test_parked_close", 0, flags, move |_| {
+            let _ = &parked;
+            Ok(0_i64)
+        })
+        .expect("make the function that the close frees");
+    (held, release)
+}
+
+#[test]
+fn a_question_inside_the_close_of_a_handle_s_connection_reads_false_and_true_behind_the_call() {
+    let mut case = case("gate-dead-inside-close");
+    let (dir, owner) = owned(&mut case);
+    let handle = patient(&dir);
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .commit_hook(Some(|| true))
+        .expect("install the commit hook that refuses");
+    let (held, release) = closing(&handle);
+    let refused = append(&handle, "refused");
+    held.recv_timeout(GUARD)
+        .expect("the call is inside the close of its connection");
+    let during = handle.is_dead();
+    release.send(()).expect("the close goes on");
+    let answer = refused.within().map_err(|error| error.kind());
+    assert_eq!(
+        (during, answer, handle.is_dead()),
+        (false, Err(PortErrorKind::OutcomeUnknown), true),
+        "the handle's flag is stored behind the close: false inside the call and true behind its return"
+    );
+    drop((handle, owner));
+    case.remove();
+}
+
+#[test]
+fn a_question_inside_the_call_whose_fault_marks_the_file_reads_true_on_each_handle() {
+    let mut case = case("gate-dead-from-the-mark");
+    let (dir, owner) = owned(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        owner.append(&name, &arrival(key)).expect("append");
+    }
+    owner
+        .ack(&name, at(BASE + 1))
+        .expect("the lowered acknowledgement");
+    let mut marking = IntakeSpool::open(&dir).expect("a handle joins");
+    let fault = || rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+    marking
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .create_scalar_function("spool_test_fail", 0, flags, move |_| {
+            Err::<i64, _>(rusqlite::Error::SqliteFailure(fault(), None))
+        })
+        .expect("register the failing function");
+    marking.commit_sql = "SELECT spool_test_fail()";
+    let (held, release) = closing(&marking);
+    let (marking, peer) = (Arc::new(marking), patient(&dir));
+    let failed = append(&marking, "c");
+    held.recv_timeout(GUARD)
+        .expect("the call is inside the close of its connection");
+    let during = (marking.is_dead(), peer.is_dead());
+    release.send(()).expect("the close goes on");
+    let answer = failed.within().map_err(|error| error.kind());
+    assert_eq!(
+        (during, answer, marking.is_dead(), peer.is_dead()),
+        ((true, true), Err(PortErrorKind::OutcomeUnknown), true, true),
+        "the file's flag stands from the mark: each handle reads true inside the call that marked the file"
+    );
+    drop((marking, peer, owner));
+    case.remove();
+}
+
+#[test]
+fn a_waiting_ack_goes_on_where_the_gate_s_holder_unwinds_beside_a_waiting_append_and_alone() {
+    const CUT: &str = "planted inside the holder's write";
+    for row in ["beside-an-append", "alone"] {
+        let mut case = case(&format!("gate-unwound-{row}"));
+        let (dir, owner) = owned(&mut case);
+        owner
+            .append(&source("producer"), &arrival("a"))
+            .expect("append");
+        let (holder, asker, acking) = (patient(&dir), patient(&dir), patient(&dir));
+        let share = share(&dir);
+        let (inside, held) = channel();
+        let (release, go) = channel::<()>();
+        let log = sidecar(&holder.path, "-wal");
+        let holding = call(move || {
+            AFTER_METADATA.set(Some((
+                log,
+                Box::new(move || {
+                    inside.send(()).expect("the case waits for the write");
+                    go.recv().expect("the case releases the write");
+                    resume_unwind(Box::new(CUT))
+                }),
+            )));
+            let write = || holder.append(&source("producer"), &arrival("cut"));
+            let unwound = catch_unwind(AssertUnwindSafe(write));
+            unwound.map_err(|fault| fault.downcast_ref::<&str>().copied())
+        });
+        held.recv_timeout(GUARD)
+            .expect("the holder is inside its write");
+        let waiting = (row != "alone").then(|| {
+            let waiting = append(&asker, "b");
+            seen(&share, |entry| entry.queue.len() == 1);
+            waiting
+        });
+        let acked = ack(&acking, 1);
+        seen(&share, |entry| entry.acks == 1);
+        release.send(()).expect("the holder goes on");
+        assert_eq!(
+            (
+                holding.within(),
+                acked.within(),
+                waiting.map(Call::within),
+                state(&share)
+            ),
+            (
+                Err(Some(CUT)),
+                Ok(()),
+                (row != "alone").then_some(Ok(2)),
+                IDLE
+            ),
+            "{row}: the holder unwinds, and its release wakes the acknowledgement and each append that stood back"
+        );
+        drop((share, asker, acking, owner));
+        case.remove();
+    }
+}
+
+#[test]
+fn a_read_at_a_gate_that_no_thread_gives_back_answers_and_queues_nothing() {
+    let mut case = case("gate-read");
+    let (dir, owner) = owned(&mut case);
+    owner
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    let handle = joined(&dir, Duration::ZERO);
+    let (share, holder) = (share(&dir), elsewhere());
+    share.with(|entry| entry.gate = Some(holder));
+    let reading = Arc::clone(&handle);
+    let read = call(move || {
+        let name = source("producer");
+        let batch = reading.read(&name, tod_core::records::Position::START, 8);
+        let count = batch.map(|batch| batch.arrivals().len());
+        (count, reading.last(&name), reading.acked(&name))
+    });
+    assert_eq!(
+        (read.within(), handle.is_dead(), state(&share)),
+        (
+            (Ok(1), Ok(at(BASE + 1)), Ok(at(BASE))),
+            false,
+            (Some(holder), Vec::new(), 0)
+        ),
+        "each read answers at the held gate, with the handle kept, the gate as planted and the queue empty"
+    );
+    drop((share, handle, owner));
+    case.remove();
+}
