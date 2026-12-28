@@ -396,7 +396,7 @@ impl Root {
             let log = log.map(|log| log.expect("the log"));
             let [one, two] = [(); 2].map(|()| {
                 READS.take();
-                let answer = read_trees(&main, log.as_ref());
+                let answer = read_trees(&main, log.as_ref(), &mut |_| {});
                 (answer, READS.take())
             });
             assert_eq!(one, two, "two runs give one answer by the same reads");
@@ -1448,7 +1448,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         File::open(&dir).expect("the directory"),
     );
     let store = File::open(store).expect("the main file");
-    let read = read_trees(&held, None);
+    let read = read_trees(&held, None, &mut |_| {});
     assert_eq!(
         read,
         Err(NotJudged::Read(ErrorKind::IsADirectory)),
@@ -1463,7 +1463,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     let long = long.expect("make a log");
     long.set_len(bound).expect("a log of holes");
     long.write_all_at(&log(1, &[]), 0).expect("a sound header");
-    let read = read_trees(&store, Some(&long));
+    let read = read_trees(&store, Some(&long), &mut |_| {});
     assert_eq!(
         read,
         Err(NotJudged::Log(bound)),

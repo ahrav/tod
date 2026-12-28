@@ -1,0 +1,432 @@
+//! `docs/decisions/620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md` defines the scope of `check`
+//! across a stopped root.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+use tod_core::ports::record_store::{Record, RecordKind as Kind};
+use tod_core::records::{CompartmentId, EventStatus, OperationState, Position, Receipt, SourceId};
+use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, Value, read_cells};
+
+use super::layout::{SINK, SPOOL};
+use super::run::POSITIONS;
+use super::{setup, wire};
+use crate::stores::{self, BLOBS, Stamp};
+
+const COMPARTMENT: (i64, i64) = (0x546F_6442, 1);
+const SPOOLED: (i64, i64) = (0x546F_6449, 1);
+const _: () = assert!(
+    tod_intake_spool::LAYOUT == SPOOLED.1,
+    "`positions` reads the tables `base` and `source` as layout 1 forms them: a new layout step needs a look at it"
+);
+
+type Stamps = [Option<Stamp>; 3];
+type Open<'a> = &'a dyn Fn(&Path) -> io::Result<Option<File>>;
+/// `Payloads` maps each compartment and payload hash to `(stored events, pending events among them)`.
+type Payloads = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
+
+/// `stamps` returns stamps in order: `own`, each file in `mains`, the `blobs` and `spool` directories, then the sink.
+/// Making or removing a file in `blobs` changes that directory's stamp.
+pub fn stamps(own: Stamps, data: &Path, mains: &[PathBuf]) -> io::Result<Vec<Stamps>> {
+    let beside = [BLOBS, SPOOL, SINK].map(|name| data.join(name));
+    let others = mains.iter().chain(&beside).map(|path| stores::stamps(path));
+    std::iter::once(Ok(own)).chain(others).collect()
+}
+
+#[must_use]
+pub fn reason(found: NotJudged) -> String {
+    match found {
+        NotJudged::PageSize(size) => format!("page size {size}"),
+        NotJudged::Layout(layout) => format!("layout {layout}"),
+        NotJudged::Header { .. } => "the first page".to_owned(),
+        NotJudged::Schema { .. } => "the schema page".to_owned(),
+        NotJudged::Log(_) => "the log".to_owned(),
+        NotJudged::Page(page) => format!("page {page}"),
+        NotJudged::Read(kind) => format!("a read failed: {kind}"),
+    }
+}
+
+#[derive(Default)]
+pub struct Stored {
+    undecoded: bool,
+    payloads: Payloads,
+    cursors: Vec<(SourceId, Position)>,
+    receipts: Vec<Option<u64>>,
+}
+
+impl Stored {
+    pub fn row(&mut self, values: &[Value<'_>]) {
+        let named =
+            |kind: &Kind| values.get(KIND_COLUMN) == Some(&Value::Integer(kind.code().into()));
+        let read = [Kind::Event, Kind::SourceCursor, Kind::Operation];
+        let Some(kind) = read.into_iter().find(named) else {
+            return;
+        };
+        let body = match values.get(BODY_COLUMN) {
+            Some(Value::Blob(body)) => *body,
+            _ => &[],
+        };
+        match tod_core::records::decode(kind, body) {
+            Ok(Record::Event(event)) => {
+                let hashes = self.payloads.entry(event.compartment).or_default();
+                let owed = hashes.entry(*event.payload_hash.as_bytes()).or_default();
+                owed.0 += 1;
+                owed.1 += u64::from(event.status == EventStatus::Pending);
+            }
+            Ok(Record::SourceCursor(cursor)) => self.cursors.push((cursor.source, cursor.position)),
+            Ok(Record::Operation(operation)) => {
+                let confirmed = operation.state == OperationState::Confirmed;
+                if confirmed && operation.destination == setup::sink() {
+                    let receipt = operation.receipt.as_ref();
+                    self.receipts.push(receipt.and_then(ordinal));
+                }
+            }
+            _ => self.undecoded = true,
+        }
+    }
+}
+
+fn ordinal(receipt: &Receipt) -> Option<u64> {
+    let digits = receipt.as_str().strip_prefix("line-")?;
+    let plain = !digits.starts_with('0') && digits.bytes().all(|digit| digit.is_ascii_digit());
+    digits.parse().ok().filter(|_| plain)
+}
+
+#[derive(Default)]
+pub struct Found {
+    events: u64,
+    unheld: u64,
+    pending: u64,
+    serves: bool,
+    cursors: usize,
+    apart: u64,
+    lines: u64,
+    part: u64,
+    receipt: u64,
+    lineless: u64,
+    shared: u64,
+    first_apart: String,
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (events, unheld, pending) = (self.events, self.unheld, self.pending);
+        let (serves, cursors, apart) = (u8::from(self.serves), self.cursors, self.apart);
+        let (lines, part, receipt) = (self.lines, self.part, self.receipt);
+        let (lineless, shared) = (self.lineless, self.shared);
+        write!(
+            f,
+            "events={events} unheld={unheld} pending={pending} serves={serves} cursors={cursors} apart={apart} \
+             lines={lines} part={part} receipt={receipt} lineless={lineless} shared={shared}"
+        )
+    }
+}
+
+impl Found {
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        let class = match self {
+            Self { unheld: 1.., .. } => "payload",
+            Self { apart: 1.., .. } => "position",
+            Self { lineless: 1.., .. } => "receipt",
+            Self { shared: 1.., .. } => "shared",
+            _ => return None,
+        };
+        Some(format!("{self} class={class}{}", self.first_apart))
+    }
+}
+
+pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String> {
+    if stored.undecoded {
+        return Err("a stored body".to_owned());
+    }
+    let (spool, sink) = (data.join(SPOOL), data.join(SINK));
+    let main = spool.join(tod_intake_spool::FILE_NAME);
+    let stands = |path: &Path| fs::symlink_metadata(path).is_ok();
+    let serves = match (stands(&spool), stands(&main), stands(&sink)) {
+        (true, true, true) => true,
+        (false, _, false) => false,
+        _ => return Err("the spool or the sink".to_owned()),
+    };
+    let mut found = Found {
+        serves,
+        cursors: stored.cursors.len(),
+        ..Found::default()
+    };
+    let read = payloads(&data.join(BLOBS), stored.payloads, open, &mut found);
+    read.map_err(|why| format!("blobs: {}", reason(why)))?;
+    if serves {
+        let read = positions(&main, &stored.cursors, open, &mut found);
+        read.map_err(|why| format!("spool: {}", reason(why)))?;
+        let receipts: Option<Vec<_>> = stored.receipts.into_iter().collect();
+        let receipts = receipts.ok_or("a receipt")?;
+        let read = lines(&sink, &receipts, open, &mut found);
+        read.map_err(|why| format!("sink: {}", reason(why.into())))?;
+    }
+    Ok(found)
+}
+
+fn payloads(
+    blobs: &Path,
+    stored: Payloads,
+    open: Open<'_>,
+    found: &mut Found,
+) -> Result<(), NotJudged> {
+    for (compartment, mut owed) in stored {
+        found.events += owed.values().map(|(events, _)| events).sum::<u64>();
+        let main = blobs.join(format!("{}.db", compartment.scope()));
+        let hashes = ["sqlite_autoindex_blob_1"];
+        cells(&main, COMPARTMENT, &hashes, open, &mut |_, entry| {
+            let [Value::Blob(hash), Value::Integer(_)] = entry else {
+                return false;
+            };
+            owed.remove(*hash);
+            hash.len() == 32
+        })?;
+        for (events, pending) in owed.into_values() {
+            found.unheld += events;
+            found.pending += pending;
+        }
+    }
+    Ok(())
+}
+
+fn cells(
+    main: &Path,
+    application_id_and_layout: (i64, i64),
+    trees: &[&str],
+    open: Open<'_>,
+    each: &mut dyn FnMut(usize, &[Value<'_>]) -> bool,
+) -> Result<(), NotJudged> {
+    let Some(file) = open(main)? else {
+        return Ok(());
+    };
+    let log = open(&stores::beside(main, "-wal"))?;
+    read_cells(&file, log.as_ref(), application_id_and_layout, trees, each)
+}
+
+fn positions(
+    main: &Path,
+    cursors: &[(SourceId, Position)],
+    open: Open<'_>,
+    found: &mut Found,
+) -> Result<(), NotJudged> {
+    let (mut base, mut sources) = (None, HashMap::new());
+    let whole = |value: i64| u64::try_from(value).ok();
+    let trees = ["base", "source"];
+    cells(main, SPOOLED, &trees, open, &mut |tree, row| match row {
+        [Value::Null, Value::Integer(position)] if tree == 0 => {
+            base = whole(*position);
+            base.is_some()
+        }
+        [
+            Value::Blob(name),
+            Value::Integer(last),
+            Value::Integer(acked),
+        ] if tree == 1 => {
+            let row = whole(*last).zip(whole(*acked));
+            row.is_some_and(|row| sources.insert(name.to_vec(), row).is_none())
+        }
+        _ => false,
+    })?;
+    let base = base.ok_or(NotJudged::Read(ErrorKind::InvalidData))?;
+    for (source, position) in cursors {
+        let row = sources.get(source.as_str().as_bytes());
+        let (last, acked) = row.copied().unwrap_or((base, base));
+        let (cursor, left) = (
+            position.get(),
+            base.saturating_add(POSITIONS).abs_diff(last),
+        );
+        if cursor > last || !wire::covered(cursor, acked, last, left) {
+            if found.apart == 0 {
+                found.first_apart = format!(" cursor={cursor} acked={acked} last={last}");
+            }
+            found.apart += 1;
+        }
+    }
+    Ok(())
+}
+
+fn lines(sink: &Path, receipts: &[u64], open: Open<'_>, found: &mut Found) -> io::Result<()> {
+    let file = open(sink)?.ok_or(ErrorKind::NotFound)?;
+    (found.lines, found.part) = counted(file)?;
+    let mut earlier = HashSet::new();
+    for receipt in receipts {
+        found.receipt = found.receipt.max(*receipt);
+        found.lineless += u64::from(*receipt > found.lines);
+        found.shared += u64::from(!earlier.insert(receipt));
+    }
+    Ok(())
+}
+
+/// `counted` returns `(line ends, bytes behind the last line end)`.
+fn counted(sink: impl Read) -> io::Result<(u64, u64)> {
+    let (mut lines, mut part) = (0, 0);
+    for byte in BufReader::new(sink).bytes() {
+        (lines, part) = match byte? {
+            b'\n' => (lines + 1, 0),
+            _ => (lines, part + 1),
+        };
+    }
+    Ok((lines, part))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use tod_core::records::Timestamp;
+    use tod_intake_spool::IntakeSpool;
+
+    use super::*;
+    use crate::stores::Scratch;
+
+    fn scratch(name: &str) -> Scratch {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        Scratch::new(&root, name).expect("a directory of the case")
+    }
+
+    struct Pieces<'a> {
+        left: &'a [u8],
+        reads: usize,
+        handed: usize,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads.is_multiple_of(3) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let count = self.left.len().min(into.len()).min(7);
+            let (head, left) = self.left.split_at(count);
+            into[..count].copy_from_slice(head);
+            (self.left, self.handed) = (left, self.handed + count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn each_byte_of_the_sink_is_taken_once_and_a_part_line_is_no_line() {
+        for (text, counts) in [
+            ("", (0, 0)),
+            ("a part line", (0, 11)),
+            ("one line\n", (1, 0)),
+            ("one line\n\na third line\nand a part", (3, 10)),
+        ] {
+            let mut sink = Pieces {
+                left: text.as_bytes(),
+                reads: 0,
+                handed: 0,
+            };
+            assert_eq!(counted(&mut sink).expect("each piece"), counts, "{text:?}");
+            assert_eq!(sink.handed, text.len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_is_the_ordinal_of_a_line_in_plain_digits() {
+        for (text, answer) in [
+            ("line-1", Some(1)),
+            ("line-10", Some(10)),
+            ("line-18446744073709551615", Some(u64::MAX)),
+            ("line-18446744073709551616", None),
+            ("line-0", None),
+            ("line-01", None),
+            ("line-+1", None),
+            ("line-1 ", None),
+            ("line-", None),
+            ("1", None),
+        ] {
+            let receipt = Receipt::new(text).expect("a receipt's text");
+            assert_eq!(ordinal(&receipt), answer, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_and_drained_spool_covers_the_cursor_at_its_last_position_alone() {
+        let case = scratch("across-full");
+        let dir = case.path().join("spool");
+        let source = SourceId::new("intake").expect("a source");
+        let spool = IntakeSpool::create(&dir, Timestamp::from_millis(1 << 40));
+        let base = spool
+            .expect("a spool")
+            .last(&source)
+            .expect("the base")
+            .get();
+        let main = dir.join(tod_intake_spool::FILE_NAME);
+        let full = base + POSITIONS;
+        for (last, apart) in [(full - 1, 0), (full, 1)] {
+            let engine = rusqlite::Connection::open(&main).expect("a connection of the case");
+            let row = "INSERT OR REPLACE INTO source (name, last, acked) VALUES (?1, ?2, ?2)";
+            let last = i64::try_from(last).expect("a position");
+            let name = source.as_str().as_bytes();
+            engine
+                .execute(row, rusqlite::params![name, last])
+                .expect("the source's row");
+            drop(engine);
+            let open = |path: &Path| match File::open(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                file => file.map(Some),
+            };
+            let at = |position| (source.clone(), Position::new(position).expect("a position"));
+            let mut found = Found::default();
+            let cursors = [at(base), at(full)];
+            let read = positions(&main, &cursors[..1], &open, &mut found);
+            assert_eq!((read, found.apart), (Ok(()), 1), "a cursor at the base");
+            let mut found = Found::default();
+            let read = positions(&main, &cursors[1..], &open, &mut found);
+            assert_eq!(
+                (read, found.apart),
+                (Ok(()), 1 - apart),
+                "a cursor at the last position"
+            );
+        }
+        fs::remove_dir_all(&dir).expect("the spool goes");
+        case.remove(&[], &[]).expect("the case's directory goes");
+    }
+
+    #[test]
+    fn a_change_of_each_file_that_a_read_opens_or_finds_absent_is_told() {
+        let case = scratch("across-stamps");
+        let data = case.path().join("data");
+        let mut dir = DirBuilder::new();
+        dir.recursive(true).mode(0o700);
+        for part in [BLOBS, SPOOL] {
+            dir.create(data.join(part)).expect("a part of the root");
+        }
+        let held = data.join(BLOBS).join(format!("{}.db", "0a".repeat(16)));
+        let absent = data.join(BLOBS).join(format!("{}.db", "0b".repeat(16)));
+        let spool = data.join(SPOOL).join(tod_intake_spool::FILE_NAME);
+        let mains = [held.clone(), spool.clone()];
+        fs::write(&held, "a compartment").expect("a file");
+        let look = || stamps([None; 3], &data, &mains).expect("each stamp");
+        let log = |main: &Path| stores::beside(main, "-wal");
+        for file in [&absent, &log(&held), &spool, &log(&spool), &data.join(SINK)] {
+            let ahead = look();
+            assert_eq!(look(), ahead, "no change");
+            fs::write(file, "made").expect("a made file");
+            let made = look();
+            assert_ne!(made, ahead, "{} is made", file.display());
+            fs::write(file, "longer").expect("a longer file");
+            let longer = look();
+            if *file != absent {
+                assert_ne!(longer, made, "{} is longer", file.display());
+            }
+            fs::remove_file(file).expect("the file goes");
+            assert_ne!(look(), longer, "{} is gone", file.display());
+        }
+        let own = [Some((1, 2, 3, 4)), None, None];
+        assert_ne!(
+            stamps(own, &data, &mains).expect("each stamp"),
+            look(),
+            "the record store's"
+        );
+        fs::remove_dir_all(&data).expect("the root goes");
+        case.remove(&[], &[]).expect("the case's directory goes");
+    }
+}

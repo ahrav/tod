@@ -1,0 +1,387 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
+use rusqlite::Connection;
+use rusqlite::config::DbConfig;
+use rusqlite::types::Value as Cell;
+
+use super::{fresh, remove};
+use crate::trees::seam::{READS, Read};
+use crate::{NotJudged, Value, read_cells};
+
+const NUMBERS: (i64, i64) = (0x546F_6454, 7);
+const TREES: [&str; 4] = ["plain", "keyed", "sqlite_autoindex_hashed_1", "bare"];
+const ENGINE: [&str; 4] = [
+    "SELECT n, name FROM plain",
+    "SELECT name, last, acked FROM keyed",
+    "SELECT hash, id FROM hashed",
+    "SELECT n FROM bare",
+];
+const TABLES: &str = "CREATE TABLE plain (n INTEGER, name TEXT) STRICT;
+    CREATE TABLE keyed (name BLOB NOT NULL PRIMARY KEY, last INTEGER, acked INTEGER) STRICT, WITHOUT ROWID;
+    CREATE TABLE hashed (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE) STRICT;
+    CREATE TABLE bare (n INTEGER) STRICT;";
+
+fn filled(from: usize, to: usize) -> String {
+    format!(
+        "WITH RECURSIVE n (id) AS (SELECT {from} UNION ALL SELECT id + 1 FROM n WHERE id < {to})
+         INSERT INTO plain SELECT id, printf('%030d', id) FROM n;
+         WITH RECURSIVE n (id) AS (SELECT {from} UNION ALL SELECT id + 1 FROM n WHERE id < {to})
+         INSERT INTO keyed SELECT CAST(printf('%030d', id) AS BLOB), id * 70000, NULL FROM n;
+         WITH RECURSIVE n (id) AS (SELECT {from} UNION ALL SELECT id + 1 FROM n WHERE id < {to})
+         INSERT INTO hashed SELECT id, randomblob(32) FROM n;"
+    )
+}
+
+struct Made {
+    dir: PathBuf,
+    main: PathBuf,
+    size: usize,
+}
+
+impl Made {
+    fn new(size: usize, rows: usize) -> Self {
+        let dir = fresh(&format!("cells-{size}"));
+        fs::create_dir(&dir).expect("the case's directory");
+        let main = dir.join("made.db");
+        let made = Self { dir, main, size };
+        let engine = made.engine();
+        let (id, layout) = NUMBERS;
+        let head = format!(
+            "PRAGMA page_size = {size}; PRAGMA journal_mode = WAL; PRAGMA application_id = {id};
+             PRAGMA user_version = {layout};"
+        );
+        let whole = [head, TABLES.to_owned(), filled(1, rows)].concat();
+        engine.execute_batch(&whole).expect("the made file");
+        engine.close().expect("a clean close");
+        assert!(!made.log().exists(), "the close folds the log");
+        made
+    }
+
+    fn finish(self) {
+        for name in ["made.db", "made.db-wal", "made.db-shm", "copy.db"] {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+        remove(&self.dir);
+    }
+
+    fn engine(&self) -> Connection {
+        Connection::open(&self.main).expect("a connection of the case")
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.join("made.db-wal")
+    }
+
+    fn write_and_keep_the_log(&self, sql: &str) {
+        let engine = self.engine();
+        let held = engine.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        held.expect("a held close");
+        engine.execute_batch(sql).expect("the later rows");
+        engine.close().expect("the held close");
+    }
+
+    fn pages(&self, tree: &str, kind: &str) -> Vec<u32> {
+        let engine = self.engine();
+        let sql = "SELECT pageno FROM dbstat WHERE name = ?1 AND pagetype = ?2 ORDER BY pageno";
+        let mut read = engine.prepare(sql).expect("the engine's pages");
+        let pages = read.query_map([tree, kind], |row| row.get(0));
+        let pages: Result<_, _> = pages.expect("the tree's pages").collect();
+        pages.expect("a page")
+    }
+
+    fn rows(&self, sql: &str) -> Vec<Vec<Cell>> {
+        let copy = self.dir.join("copy.db");
+        fs::copy(&self.main, &copy).expect("a copy of the main file");
+        if self.log().exists() {
+            fs::copy(self.log(), self.dir.join("copy.db-wal")).expect("a copy of the log");
+        }
+        let engine = Connection::open(copy).expect("a connection to the copy");
+        let mut read = engine.prepare(sql).expect("the engine's rows");
+        let count = read.column_count();
+        let rows = read.query_map([], |row| (0..count).map(|at| row.get(at)).collect());
+        let rows: Result<_, _> = rows.expect("the engine's rows").collect();
+        rows.expect("a row")
+    }
+
+    fn read(&self, trees: &[&str]) -> Result<Vec<Vec<Vec<Cell>>>, NotJudged> {
+        let main = File::open(&self.main).expect("the main file");
+        let log = File::open(self.log()).ok();
+        let mut cells = vec![Vec::new(); trees.len()];
+        READS.take();
+        let read = read_cells(&main, log.as_ref(), NUMBERS, trees, &mut |tree, values| {
+            cells[tree].push(values.iter().map(owned).collect());
+            true
+        });
+        let logged = log.is_some_and(|log| log.metadata().expect("the log").len() > 32);
+        self.bounded(logged, &READS.take());
+        read.map(|()| cells)
+    }
+
+    fn bounded(&self, logged: bool, reads: &[Read]) {
+        let walks = reads.iter().filter(|read| **read == Read::Walk).count();
+        assert_eq!(walks, usize::from(logged), "one walk of each log");
+        let fetched = reads.iter().filter_map(|read| match read {
+            Read::Walk => None,
+            Read::Main(page) | Read::Frame(page) => Some(*page),
+        });
+        let mut seen = BTreeSet::new();
+        let twice = fetched.filter(|page| !seen.insert(*page)).count();
+        assert_eq!(twice, 0, "a page fetched twice at {} bytes", self.size);
+    }
+
+    fn page(&self, page: u32, edit: impl FnOnce(&mut [u8])) {
+        let mut main = fs::read(&self.main).expect("the main file");
+        let end = page as usize * self.size;
+        edit(&mut main[end - self.size..end]);
+        fs::write(&self.main, main).expect("the edited page");
+    }
+}
+
+fn owned(value: &Value<'_>) -> Cell {
+    match value {
+        Value::Null => Cell::Null,
+        Value::Integer(value) => Cell::Integer(*value),
+        Value::Text(text) => Cell::Text(String::from_utf8_lossy(text).into_owned()),
+        Value::Blob(bytes) => Cell::Blob(bytes.to_vec()),
+    }
+}
+
+fn sorted(rows: Vec<Vec<Cell>>) -> Vec<String> {
+    let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+    rows.sort_unstable();
+    rows
+}
+
+#[test]
+fn the_cells_of_each_tree_are_the_engine_s_rows_at_each_page_size_at_rest_and_beside_a_log() {
+    for (size, rows) in [(512, 90), (1_024, 200), (4_096, 700), (65_536, 9_000)] {
+        let made = Made::new(size, rows);
+        let agree = |what: &str| {
+            let read = made.read(&TREES).expect("a known file");
+            for ((tree, sql), cells) in TREES.iter().zip(ENGINE).zip(read) {
+                let engine = sorted(made.rows(sql));
+                assert_eq!(sorted(cells), engine, "{tree} of {size} bytes {what}");
+            }
+        };
+        for tree in &TREES[..3] {
+            let roots = made.pages(tree, "internal");
+            assert_eq!(roots.len(), 1, "{tree} of {size} bytes has two levels");
+        }
+        agree("at rest");
+        assert_eq!(made.read(&TREES[3..]), Ok(vec![Vec::new()]), "no row");
+        let later = [
+            filled(rows + 1, rows + 60),
+            "UPDATE plain SET name = 'later' WHERE n % 9 = 0; DELETE FROM keyed WHERE last % 7 = 0;"
+                .to_owned(),
+        ];
+        made.write_and_keep_the_log(&later.concat());
+        let copy = fs::read(made.log()).expect("the log");
+        agree("beside a log");
+        assert_eq!(
+            fs::read(made.log()).expect("the log"),
+            copy,
+            "the log stands"
+        );
+        made.finish();
+    }
+}
+
+fn two(image: &[u8], at: usize) -> usize {
+    usize::from(u16::from_be_bytes([image[at], image[at + 1]]))
+}
+
+type Edit<'a> = &'a dyn Fn(&mut [u8]);
+
+#[test]
+fn a_page_that_does_not_read_as_its_tree_s_ends_as_not_judged_with_its_number() {
+    let made = Made::new(1_024, 200);
+    let sound = fs::read(&made.main).expect("the main file");
+    let one = |tree, kind| made.pages(tree, kind)[0];
+    let (keyed, leaf) = (one("keyed", "internal"), one("keyed", "leaf"));
+    let (plain, row) = (one("plain", "internal"), one("plain", "leaf"));
+    let (bare, hashes) = (one("bare", "leaf"), one(TREES[2], "leaf"));
+    let past = u32::try_from(sound.len() / made.size).expect("a count") + 1;
+    let lead = |to: u32| move |image: &mut [u8]| image[8..12].copy_from_slice(&to.to_be_bytes());
+    let cell = |image: &[u8]| two(image, 8);
+    let grow = |by: u8| {
+        move |image: &mut [u8]| {
+            let at = cell(image);
+            (image[at], image[at + 1]) = (0x80 | by, 0);
+        }
+    };
+    let rows: [(&str, u32, Edit<'_>, u32); 14] = [
+        ("a type byte of no tree", leaf, &|image| image[0] = 0, leaf),
+        (
+            "a table's leaf in an index",
+            leaf,
+            &|image| image[0] = 13,
+            leaf,
+        ),
+        (
+            "an index's leaf in a table",
+            row,
+            &|image| image[0] = 10,
+            row,
+        ),
+        ("a root of another kind", bare, &|image| image[0] = 10, bare),
+        ("a page past the file's end", keyed, &lead(past), past),
+        ("page 0", keyed, &lead(0), 0),
+        ("the root again", keyed, &lead(keyed), keyed),
+        ("the schema page again", keyed, &lead(1), 1),
+        ("another tree's leaf", keyed, &lead(row), row),
+        (
+            "a leaf with no cell",
+            leaf,
+            &|image| image[3..5].fill(0),
+            leaf,
+        ),
+        (
+            "an interior root with no cell",
+            plain,
+            &|image| image[3..5].fill(0),
+            plain,
+        ),
+        (
+            "a cell that passes into another page",
+            hashes,
+            &grow(2),
+            hashes,
+        ),
+        ("a row that passes into another page", row, &grow(8), row),
+        (
+            "a cell past the page's end",
+            leaf,
+            &|image| image[8..10].copy_from_slice(&[3, 252]),
+            leaf,
+        ),
+    ];
+    for (what, page, edit, told) in rows {
+        fs::write(&made.main, &sound).expect("the sound file");
+        assert!(made.read(&TREES).is_ok(), "{what}: the control");
+        made.page(page, edit);
+        let read = made.read(&TREES).map(|_| ());
+        assert_eq!(read, Err(NotJudged::Page(told)), "{what}");
+    }
+    fs::write(&made.main, &sound).expect("the sound file");
+    let main = File::open(&made.main).expect("the main file");
+    let read = read_cells(&main, None, NUMBERS, &TREES[1..2], &mut |_, _| false);
+    let refused = Err(NotJudged::Page(keyed));
+    assert_eq!(read, refused, "a cell that its caller refuses");
+    made.finish();
+}
+
+#[test]
+fn a_file_of_other_numbers_and_one_that_does_not_read_end_as_not_judged_with_the_reason() {
+    let made = Made::new(512, 60);
+    let sound = fs::read(&made.main).expect("the main file");
+    let head = |at: usize, bytes: &[u8]| {
+        let mut main = sound.clone();
+        main[at..at + bytes.len()].copy_from_slice(bytes);
+        main
+    };
+    let other = NotJudged::Header { at: 68, found: 9 };
+    let rows = [
+        (
+            "another layout",
+            head(60, &[0, 0, 0, 8]),
+            NotJudged::Layout(8),
+        ),
+        ("another application id", head(68, &[0, 0, 0, 9]), other),
+        (
+            "a page size of 256",
+            head(16, &[1, 0]),
+            NotJudged::PageSize(256),
+        ),
+        (
+            "a page size of 768",
+            head(16, &[3, 0]),
+            NotJudged::PageSize(768),
+        ),
+        (
+            "a page size of 0",
+            head(16, &[0, 0]),
+            NotJudged::PageSize(0),
+        ),
+        (
+            "ten bytes",
+            sound[..10].to_vec(),
+            NotJudged::Read(ErrorKind::UnexpectedEof),
+        ),
+        (
+            "less than a page",
+            sound[..200].to_vec(),
+            NotJudged::Read(ErrorKind::UnexpectedEof),
+        ),
+    ];
+    for (what, main, reason) in rows {
+        fs::write(&made.main, main).expect("the main file");
+        assert_eq!(made.read(&TREES), Err(reason), "{what}");
+    }
+    fs::write(&made.main, &sound).expect("the sound file");
+    let absent = NotJudged::Schema { known: 1, other: 0 };
+    assert_eq!(
+        made.read(&["plain", "absent"]),
+        Err(absent),
+        "an absent tree"
+    );
+    fs::write(made.log(), [0; 600]).expect("a log of zeros");
+    assert_eq!(
+        made.read(&TREES),
+        Err(NotJudged::Log(600)),
+        "an unknown log"
+    );
+    fs::write(made.log(), [0; 32]).expect("a log of a header alone");
+    assert!(
+        made.read(&TREES).is_ok(),
+        "a log of at most 32 bytes is no log"
+    );
+    fs::remove_file(made.log()).expect("the log goes");
+    let dir = File::open(&made.dir).expect("the directory");
+    let read = read_cells(&dir, None, NUMBERS, &TREES, &mut |_, _| true);
+    assert_eq!(
+        read,
+        Err(NotJudged::Read(ErrorKind::IsADirectory)),
+        "a failed read"
+    );
+    made.finish();
+}
+
+#[test]
+fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
+    let text = "INSERT INTO plain VALUES (1, printf('%.*c', LENGTH, 'n'))";
+    let blob = "INSERT INTO keyed VALUES (CAST(printf('%.*c', LENGTH, 'n') AS BLOB), 1, NULL)";
+    for (tree, insert, longest) in [("plain", text, 985), ("keyed", blob, 225)] {
+        for (length, whole) in [(longest, true), (longest + 1, false)] {
+            let made = Made::new(1_024, 8);
+            let engine = made.engine();
+            let sql = insert.replace("LENGTH", &length.to_string());
+            engine.execute_batch(&sql).expect("the long row");
+            engine.close().expect("a clean close");
+            let chained = !made.pages(tree, "overflow").is_empty();
+            assert_eq!(
+                chained, !whole,
+                "{tree}: {length} bytes on an overflow page"
+            );
+            let leaves = made.pages(tree, "leaf");
+            let read = made.read(&[tree]);
+            if whole {
+                let at = TREES.iter().position(|name| *name == tree).expect("a tree");
+                let rows = made.rows(ENGINE[at]);
+                let read = read.expect("a known file").remove(0);
+                assert_eq!(sorted(read), sorted(rows), "{tree}: {length} bytes");
+            } else {
+                assert_eq!(
+                    leaves.len(),
+                    1,
+                    "the long row stands beside eight short ones"
+                );
+                let chain = Err(NotJudged::Page(leaves[0]));
+                assert_eq!(read, chain, "{tree}: {length} bytes");
+            }
+            made.finish();
+        }
+    }
+}

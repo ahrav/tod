@@ -17,11 +17,11 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{replace, status, wire};
+use tod::serve::{across, replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_store_sqlite::{NotJudged, TreeFault};
+use tod_store_sqlite::{TreeFault, Trees};
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -349,7 +349,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         failed(format!("the stores did not open{clause}"))
     };
     let unjudged = |reason: &str| failed(format!("not judged: {reason}"));
-    let read_failed = |kind: ErrorKind| unjudged(&format!("a read failed: {kind}"));
+    let unread = |error: io::Error| unjudged(&across::reason(error.into()));
     let marked = |root: &Path| tod::serve::setup::restoring(root).is_some();
 
     if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {
@@ -376,7 +376,8 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         return Err(unopened(None));
     };
     let main = data.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
-    let stamps = || stores::stamps(&main).map_err(|error| read_failed(error.kind()));
+    let others = |own| across::stamps(own, &data, &mains);
+    let stamps = || stores::stamps(&main).and_then(others).map_err(unread);
     let ahead = stamps()?;
     if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
         let store = told_main.iter().nth_back(1).unwrap_or_default().display();
@@ -395,29 +396,32 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         });
         match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            file => file.map(Some).map_err(|error| read_failed(error.kind())),
+            file => file.map(Some),
         }
     };
-    let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
-    let log = open(&stores::beside(&main, "-wal"))?;
-    let walked = tod_store_sqlite::read_trees(&file, log.as_ref());
+    let file = open(&main).map_err(unread)?;
+    let file = file.ok_or_else(|| unjudged("no record store"))?;
+    let log = open(&stores::beside(&main, "-wal")).map_err(unread)?;
+    let mut stored = across::Stored::default();
+    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
+    let across = match &walked {
+        Ok(Trees { first: None, .. }) => across::read(&data, stored, &open),
+        _ => Ok(across::Found::default()),
+    };
+    let across = across.map_err(|reason| unjudged(&reason))?;
     if stamps()? != ahead {
         return Err(unjudged("a file changed under the walk"));
     }
 
-    let trees = walked.map_err(|reason| match reason {
-        NotJudged::PageSize(size) => unjudged(&format!("page size {size}")),
-        NotJudged::Layout(layout) => unjudged(&format!("layout {layout}")),
-        NotJudged::Header { .. } => unjudged("the first page"),
-        NotJudged::Schema { .. } => unjudged("the schema page"),
-        NotJudged::Log(_) => unjudged("the log"),
-        NotJudged::Read(kind) => read_failed(kind),
-    })?;
+    let trees = walked.map_err(|found| unjudged(&across::reason(found)))?;
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
-        return Ok(format!(
-            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14"
-        ));
+        return match across.refusal() {
+            None => Ok(format!(
+                "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
+            )),
+            Some(refusal) => Err(failed(refusal)),
+        };
     };
     let tree = match first.tree() {
         "record" => "table",

@@ -51,6 +51,7 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
     [layout::STEPS, later].concat()
 }
 
+mod cells;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
