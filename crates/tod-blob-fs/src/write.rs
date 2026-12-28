@@ -11,6 +11,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::{log_entry, sidecar};
+use crate::root::SyncDir;
 use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
@@ -209,23 +210,30 @@ impl FsBlobStore {
             Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
         };
         let path = self.path(compartment);
+        let back = (!self.held.load(Ordering::Relaxed)).then_some(sync);
         let log = log_entry(&sidecar(&path, "-wal"), |path| {
-            File::options().read(true).write(true).open(path)
+            let mut options = File::options();
+            options.read(true).write(back.is_some()).open(path)
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
         let step = if held {
             let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
-            rewrite(&entry.connection, &log, index, sync, failed)
-                .and_then(|()| empty(&mut entry.connection, entry.wait))
+            rewrite(&entry.connection, &log, index, back, failed).and_then(|()| match back {
+                Some(_) => empty(&mut entry.connection, entry.wait),
+                None => Ok(()),
+            })
         } else {
             Ok(())
         };
-        let step = step.and_then(|()| sync(&log).map_err(failed));
+        let step = step.and_then(|()| back.map_or(Ok(()), |sync| sync(&log).map_err(failed)));
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
         step?;
+        if back.is_none() {
+            return Ok(());
+        }
         if let Some(close) = entry.close {
             let restored = entry
                 .connection
@@ -419,7 +427,7 @@ fn rewrite(
     connection: &Connection,
     log: &File,
     index: impl FnOnce() -> Option<[u8; 100]>,
-    sync: &dyn Fn(&File) -> std::io::Result<()>,
+    back: Option<SyncDir<'_>>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
     let engine = |error: rusqlite::Error| {
@@ -437,7 +445,10 @@ fn rewrite(
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
-    let written = compare(log, index(), page, sync, &failed);
+    let written = match back {
+        Some(sync) => compare(log, index(), page, sync, &failed),
+        None => prefix(log, index(), page, |_, _| Ok(()), &failed).map(drop),
+    };
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
     written.and(rolled)
 }
@@ -456,6 +467,20 @@ pub(crate) fn compare(
     sync: &dyn Fn(&File) -> std::io::Result<()>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
+    let back = |bytes: &[u8], at| log.write_all_at(bytes, at);
+    if prefix(log, index, page, back, &failed)? {
+        sync(log).map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn prefix(
+    log: &File,
+    index: Option<[u8; 100]>,
+    page: u32,
+    back: impl Fn(&[u8], u64) -> std::io::Result<()>,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<bool, Failure> {
     let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
     let index = index.ok_or_else(refused)?;
     let word =
@@ -470,11 +495,11 @@ pub(crate) fn compare(
     }
     if admitted == 0 {
         if log.metadata().map_err(&failed)?.len() < 32 {
-            return Ok(());
+            return Ok(false);
         }
         let mut head = [0; 32];
         log.read_exact_at(&mut head, 0).map_err(&failed)?;
-        return whole_header(&head).then_some(()).ok_or_else(refused);
+        return whole_header(&head).then_some(false).ok_or_else(refused);
     }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
@@ -486,7 +511,7 @@ pub(crate) fn compare(
     if head[16..24] != *salts || !whole_header(&head) {
         return Err(refused());
     }
-    log.write_all_at(&head, 0).map_err(&failed)?;
+    back(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
@@ -498,12 +523,12 @@ pub(crate) fn compare(
         for frame in read.chunks_exact(frame) {
             sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
         }
-        log.write_all_at(read, at).map_err(&failed)?;
+        back(read, at).map_err(&failed)?;
     }
     if sum != frame_cksum {
         return Err(refused());
     }
-    sync(log).map_err(failed)
+    Ok(true)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

@@ -227,6 +227,8 @@ struct Indexed {
     #[cfg(test)]
     waits: usize,
     sole: Option<File>,
+    /// While `held` is set, `compare` checks the log read-only, and dropping the last sole handle preserves the log.
+    held: bool,
     /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
     /// `Share::drop` releases them.
     closing: usize,
@@ -264,6 +266,10 @@ impl Share {
     fn with<T>(&self, read: impl FnOnce(&mut Indexed) -> T) -> T {
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
         read(list.entry(self.0).or_default())
+    }
+
+    fn held(&self) -> bool {
+        self.with(|entry| entry.held)
     }
 
     fn clear(self) -> Result<Self, OpenError> {
@@ -391,6 +397,7 @@ enum Lock {
     Kept,
     Shared,
     Sole,
+    Held,
 }
 
 impl std::fmt::Debug for IntakeSpool {
@@ -414,8 +421,11 @@ impl Drop for IntakeSpool {
         let (sole, last) = share.with(|entry| {
             let sole = entry.owned();
             entry.closing += usize::from(sole);
-            let last =
-                sole && entry.closing == entry.shares && !entry.faulted && entry.gate.is_none();
+            let last = sole
+                && entry.closing == entry.shares
+                && !entry.faulted
+                && !entry.held
+                && entry.gate.is_none();
             if last {
                 entry.gate = Some(std::thread::current().id());
             }
@@ -721,9 +731,31 @@ impl IntakeSpool {
     }
 
     pub fn open_sole(dir: &Path) -> Result<Self, OpenError> {
+        Self::enter_sole(dir, Lock::Sole)
+    }
+
+    pub fn open_sole_held(dir: &Path) -> Result<Self, OpenError> {
+        Self::enter_sole(dir, Lock::Held)
+    }
+
+    fn enter_sole(dir: &Path, lock: Lock) -> Result<Self, OpenError> {
         let (hold, now) = (|dir: &Path| File::open(dir), std::time::Instant::now);
         let sync = &File::sync_all;
-        Self::enter_as(true, dir, connect, hold, sync, now, sleep_to_retry)
+        Self::enter_by(Some(lock), dir, connect, hold, sync, now, sleep_to_retry)
+    }
+
+    /// If `empty_log` fails, `fold` restores `entry.held` to `true`, so dropping the last sole handle preserves the log.
+    pub fn fold(&self) -> Result<(), OpenError> {
+        let mut slot = self.lock();
+        let (step, code) = (CLOSED, 0);
+        let connection = slot.as_mut().ok_or(OpenError::Failed { step, code })?;
+        if connection.file(|entry| std::mem::take(&mut entry.held)) != Some(true) {
+            return Ok(());
+        }
+        let (share, owed) = (connection.indexed.as_ref(), Owed::Bytes);
+        let folded = empty_log(&mut connection.db, share, &self.path, owed, &self.log_sync);
+        connection.file(|entry| entry.held = folded.is_err());
+        folded
     }
 
     /// Dropping `create`'s handle releases `dir`'s advisory lock before `open_sole` tries to acquire it. Where
@@ -771,6 +803,19 @@ impl IntakeSpool {
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         now: impl Fn() -> std::time::Instant,
+        retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
+    ) -> Result<Self, OpenError> {
+        let sole = sole.then_some(Lock::Sole);
+        Self::enter_by(sole, dir, connect, hold, sync, now, retry)
+    }
+
+    fn enter_by(
+        sole: Option<Lock>,
+        dir: &Path,
+        connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+        hold: impl FnOnce(&Path) -> std::io::Result<File>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        now: impl Fn() -> std::time::Instant,
         mut retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
@@ -802,7 +847,7 @@ impl IntakeSpool {
             // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
-                Err(TryLockError::WouldBlock) if sole || !gated => None,
+                Err(TryLockError::WouldBlock) if sole.is_some() || !gated => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -827,9 +872,9 @@ impl IntakeSpool {
                         };
                         let mut live = Some(live);
                         let lock = match (sole, gated) {
-                            (true, _) => Lock::Sole,
-                            (false, true) => Lock::Shared,
-                            (false, false) => Lock::Kept,
+                            (Some(lock), _) => lock,
+                            (None, true) => Lock::Shared,
+                            (None, false) => Lock::Kept,
                         };
                         let opened = kept(&connect, &path, user).and_then(|kept| {
                             Self::admit_as(kept, &path, &mut live, Some(base), sync, lock, owed)
@@ -979,6 +1024,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
+            connection.file(|entry| entry.held = lock == Lock::Held);
             empty_log(
                 &mut connection.db,
                 connection.indexed.as_ref(),
@@ -1001,7 +1047,7 @@ impl IntakeSpool {
         connection
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
             .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
-        if lock == Lock::Sole {
+        if matches!(lock, Lock::Sole | Lock::Held) {
             connection.file(|entry| entry.sole = entry.sole.take().or(held.take()));
         }
         if !connection.sole() {
@@ -1664,6 +1710,9 @@ fn empty_log(
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
         rewrite(connection, share, path, &log, sync)?;
+        if share.is_some_and(Share::held) {
+            return Ok(());
+        }
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1720,6 +1769,11 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
+    let held = share.is_some_and(Share::held);
+    let back = |bytes: &[u8], at| match held {
+        true => Ok(()),
+        false => log.write_all_at(bytes, at).map_err(&io),
+    };
     let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
@@ -1746,7 +1800,7 @@ fn compare(
     if header[16..24] != index[32..40] || !whole_header(&header) {
         return Err(MISMATCH);
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
+    back(&header, 0)?;
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
     let most = ((1 << 20) / frame).max(1) * frame;
@@ -1759,11 +1813,14 @@ fn compare(
         for one in bytes.chunks(each) {
             sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
-        log.write_all_at(bytes, at).map_err(&io)?;
+        back(bytes, at)?;
         at += bytes.len() as u64;
     }
     if sum != (word(24), word(28)) {
         return Err(MISMATCH);
+    }
+    if held {
+        return Ok(());
     }
     sync(log).map_err(&io)
 }

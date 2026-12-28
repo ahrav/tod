@@ -254,7 +254,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -294,6 +294,7 @@ pub struct FsBlobStore {
     /// its failed open.
     root_handle: Result<File, Fault>,
     puts: AtomicU64,
+    held: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -347,6 +348,7 @@ impl FsBlobStore {
             remove: |path| fs::remove_file(path),
             root_handle,
             puts: AtomicU64::new(0),
+            held: AtomicBool::new(false),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,

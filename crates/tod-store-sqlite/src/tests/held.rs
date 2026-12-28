@@ -1,0 +1,191 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use rusqlite::config::DbConfig;
+use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+
+use super::{clock, connect, fresh, remove, subject};
+use crate::{ErrorClass, FILE_NAME, OpenError, Phase, SqliteStore, layout, sidecar};
+
+const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
+
+fn file(dir: &Path, suffix: &str) -> PathBuf {
+    sidecar(&dir.join(FILE_NAME), suffix)
+}
+
+fn main_and_log(dir: &Path) -> [Option<Vec<u8>>; 2] {
+    ["", "-wal"].map(|suffix| fs::read(file(dir, suffix)).ok())
+}
+
+fn log_length(dir: &Path) -> Option<u64> {
+    fs::metadata(file(dir, "-wal")).ok().map(|log| log.len())
+}
+
+fn put(draw: u128) -> Transaction {
+    Transaction::new().put(subject(draw), Expect::Absent)
+}
+
+/// A store whose record of draw 1 stands in the log alone, as a process that ended by a signal leaves it.
+fn killed(name: &str) -> PathBuf {
+    let dir = fresh(name);
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let store = SqliteStore::open(&dir, clock()).expect("open");
+    store.commit(put(1)).expect("a commit");
+    let read = |suffix| fs::read(file(&dir, suffix)).expect("a file of the live store");
+    let stood = SUFFIXES.map(read);
+    drop(store);
+    for (suffix, bytes) in SUFFIXES.into_iter().zip(stood) {
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let laid = options.open(file(&dir, suffix));
+        let laid = laid.and_then(|mut file| file.write_all(&bytes));
+        laid.expect("the file is laid");
+    }
+    assert!(log_length(&dir).is_some_and(|length| length > 32));
+    dir
+}
+
+/// Runs `sql` with the close checkpoint off, so its frames join those of the log.
+fn run_keeping(dir: &Path, sql: &str) {
+    let store = connect(dir);
+    let kept = store.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    kept.expect("the close checkpoint is off");
+    store.execute_batch(sql).expect("the statements run");
+}
+
+fn holds_the_record(store: &SqliteStore) -> bool {
+    let read = store.get(&subject(1).key()).expect("a read");
+    read.is_some()
+}
+
+#[test]
+fn k6_a_first_step_whose_directory_sync_fails_leaves_the_main_file_and_the_log_at_its_drop() {
+    let dir = killed("held-failed-sync");
+    let before = main_and_log(&dir);
+    let open = |path: &Path| File::open(path);
+    let sync = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+    let older = crate::Older::Held { raises: true };
+    let store = SqliteStore::enter_by(&dir, clock(), older, &open, &sync).expect("a handle");
+    let fault = store.fault().expect("the failed sync's fault");
+    let found = (fault.phase(), fault.class(), fault.code());
+    assert_eq!(found, (Phase::DirectorySync, ErrorClass::Io, 5));
+    drop(store);
+    assert!(main_and_log(&dir) == before, "the store file and the log");
+    remove(&dir);
+}
+
+#[test]
+fn a_held_handle_reads_the_log_s_rows_and_its_drop_leaves_the_main_file_and_the_log() {
+    let dir = killed("held-reads");
+    let before = main_and_log(&dir);
+    for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+        let store = held(&dir, clock()).expect("a held handle");
+        assert!(holds_the_record(&store));
+        assert!(!store.layout_pending());
+        assert_eq!(store.fault(), None);
+        assert!(main_and_log(&dir) == before, "beside the held handle");
+        drop(store);
+        assert!(main_and_log(&dir) == before, "behind its drop");
+    }
+    remove(&dir);
+}
+
+#[test]
+fn a_fold_empties_the_log_and_the_handle_commits_and_closes_as_an_open_one() {
+    let dir = killed("held-folds");
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    store.fold().expect("the second step");
+    assert_eq!(log_length(&dir), Some(0), "the log is empty");
+    assert!(holds_the_record(&store));
+    store.commit(put(2)).expect("a commit");
+    let main = fs::read(file(&dir, "")).expect("the store file");
+    store.fold().expect("a second call");
+    assert!(log_length(&dir) > Some(32), "a second call copies nothing");
+    assert!(fs::read(file(&dir, "")).expect("the store file") == main);
+    drop(store);
+    assert_eq!(log_length(&dir), None, "the last close removes the log");
+    remove(&dir);
+}
+
+#[test]
+fn a_fold_raises_the_form_level_behind_a_held_open_and_keeps_it_behind_one_as_found() {
+    let dir = killed("held-level");
+    run_keeping(&dir, "UPDATE meta SET form_level = 2");
+    let before = main_and_log(&dir);
+    let store = SqliteStore::open_held_as_found(&dir, clock()).expect("a handle as found");
+    store.fold().expect("the second step");
+    assert_eq!((store.form_level(), log_length(&dir)), (2, Some(0)));
+    drop(store);
+    assert!(
+        main_and_log(&dir) != before,
+        "the second step copied the log"
+    );
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    assert_eq!(store.form_level(), 2, "the first step raises no level");
+    store.fold().expect("the second step");
+    let raised = store.form_level();
+    assert_eq!(raised, layout::FORM_LEVEL.unsigned_abs());
+    store.commit(put(2)).expect("a commit at the raised level");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn a_pending_layout_step_is_named_by_a_held_handle_run_by_its_fold_and_refused_as_found() {
+    let dir = killed("held-layout");
+    let back = "DROP INDEX record_at_restart_bound; ALTER TABLE record DROP COLUMN at_restart_bound; \
+                PRAGMA user_version = 3; UPDATE meta SET layout = 3;";
+    run_keeping(&dir, back);
+    let before = main_and_log(&dir);
+    let refused = SqliteStore::open_held_as_found(&dir, clock()).map(drop);
+    let (step, class, code) = ("run the pending layout steps", ErrorClass::Other, 0);
+    assert_eq!(refused, Err(OpenError::Failed { step, class, code }));
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    assert!(store.layout_pending());
+    assert!(main_and_log(&dir) == before, "the first steps");
+    store.fold().expect("the second step");
+    assert!(!store.layout_pending() && holds_the_record(&store));
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn a_held_open_over_no_log_leaves_neither_a_log_nor_an_index_at_its_drop() {
+    let dir = fresh("held-no-log");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = fs::read(file(&dir, "")).expect("the store file");
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    assert_eq!(log_length(&dir), Some(0), "the first read makes the log");
+    drop(store);
+    let left = SUFFIXES.map(|suffix| file(&dir, suffix).exists());
+    assert_eq!(left, [true, false, false]);
+    assert!(fs::read(file(&dir, "")).expect("the store file") == main);
+    remove(&dir);
+}
+
+#[test]
+fn a_changed_log_is_refused_by_a_held_open_and_by_a_fold_and_keeps_its_bytes() {
+    let refusal = OpenError::Failed {
+        step: "compare the log with the engine's index",
+        class: ErrorClass::Other,
+        code: 0,
+    };
+    let dir = killed("held-changed");
+    let change = || {
+        let log = File::options().write(true).open(file(&dir, "-wal"));
+        let changed = log.and_then(|log| log.write_all_at(&[0xff; 8], 16));
+        changed.expect("another salt in the log's header");
+    };
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    change();
+    let before = main_and_log(&dir);
+    assert_eq!(store.fold(), Err(refusal.clone()), "the second step");
+    assert!(store.get(&subject(1).key()).is_err(), "a closed handle");
+    drop(store);
+    let refused = SqliteStore::open_held(&dir, clock()).map(drop);
+    assert_eq!(refused, Err(refusal), "the first step");
+    assert!(main_and_log(&dir) == before, "the store file and the log");
+    remove(&dir);
+}

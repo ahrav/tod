@@ -192,8 +192,20 @@ struct Inner {
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
     stamp: Option<i64>,
+    /// `held` holds the store file's path until `fold` takes it, and `true` where `fold` raises the form level.
+    held: Option<(PathBuf, bool)>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let (Some((main, _)), Some(connection)) = (self.held.take(), self.connection.take())
+            && connection.close().is_ok()
+        {
+            clean_empty_log(&main, &File::sync_all);
+        }
+    }
 }
 
 /// `times` counts one source's pending events by timestamp; `total` is their sum.
@@ -251,6 +263,9 @@ enum Older {
     Migrate,
     /// `validate` preserves the form level and rejects the store if any layout step is pending.
     AsFound,
+    /// `validate` compares the log with the engine's index read-only. `raises: false` rejects the store if any layout
+    /// step is pending.
+    Held { raises: bool },
 }
 
 /// `check` and every commit read the `meta` row with this statement.
@@ -482,6 +497,56 @@ impl SqliteStore {
         Self::enter_by(dir, clock, Older::AsFound, &open, &File::sync_all)
     }
 
+    pub fn open_held(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        let (open, older) = (|path: &Path| File::open(path), Older::Held { raises: true });
+        Self::enter_by(dir, clock, older, &open, &File::sync_all)
+    }
+
+    /// `open_held_as_found` is `open_held` with `fold` keeping the store's form level.
+    ///
+    /// # Errors
+    ///
+    /// When a layout step is pending, `open_held_as_found` returns the error of `open_as_found`.
+    pub fn open_held_as_found(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        let (open, older) = (
+            |path: &Path| File::open(path),
+            Older::Held { raises: false },
+        );
+        Self::enter_by(dir, clock, older, &open, &File::sync_all)
+    }
+
+    pub fn fold(&self) -> Result<(), OpenError> {
+        let sync = &File::sync_all;
+        let mut inner = self.raw();
+        let Some((main, raises)) = inner.held.take() else {
+            return Ok(());
+        };
+        let connection = inner.connection.take();
+        let mut connection = connection.ok_or(OpenError::setting(OPEN_FILE))?;
+        let older = if raises {
+            Older::Migrate
+        } else {
+            Older::AsFound
+        };
+        let checked = gate(&main, sync).and_then(|filled| {
+            let (steps, wait) = (layout::STEPS, Some(BUSY_TIMEOUT));
+            validate(&mut connection, steps, older, &main, filled, sync, wait)
+        });
+        let clock = Arc::clone(&self.clock);
+        let folded = Self::settle(connection, clock, false, true, Some(&main), checked, sync)?;
+        let mut folded = folded.raw();
+        inner.connection = folded.connection.take();
+        (inner.meta, inner.log) = (folded.meta, folded.log.take());
+        inner.schema.clone_from(&folded.schema);
+        Ok(())
+    }
+
+    /// `layout_pending` returns `true` on a held handle whose `fold` has a layout step to run.
+    #[must_use]
+    pub fn layout_pending(&self) -> bool {
+        self.raw().meta.layout < LAYOUT
+    }
+
     /// `enter` runs `open` with the functions that open the store directory's handle and sync it as arguments,
     /// so the unit tests reach the open and the sync.
     fn enter(
@@ -583,8 +648,17 @@ impl SqliteStore {
                     Some(BUSY_TIMEOUT),
                 )
             });
-        Self::settle(connection, clock, false, true, Some(&path), checked, sync)
-            .map(|store| store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT))
+        let store = Self::settle(connection, clock, false, true, Some(&path), checked, sync)?;
+        let store = store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT);
+        if let Older::Held { raises } = older {
+            let mut inner = store.raw();
+            inner.held = Some((path, raises));
+            let connection = inner.connection.as_ref();
+            connection
+                .map_or(Ok(false), |open| open.set_db_config(NO_CHECKPOINT, true))
+                .map_err(OpenError::engine(HOLD_LOG))?;
+        }
+        Ok(store)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -821,6 +895,7 @@ impl SqliteStore {
                 log,
                 counted: BTreeMap::new(),
                 stamp: None,
+                held: None,
                 _share: None,
             }),
             clock,
@@ -923,12 +998,19 @@ fn validate(
             }
             (meta, schema) = migrate(connection, steps, main)?;
         }
-        Older::AsFound if current < steps.len() => {
+        Older::AsFound | Older::Held { raises: false } if current < steps.len() => {
             return Err(OpenError::setting(PENDING_STEPS));
         }
-        Older::Migrate | Older::AsFound => {}
+        Older::Migrate | Older::AsFound | Older::Held { .. } => {}
     }
-    if filled {
+    if filled && matches!(older, Older::Held { .. }) {
+        let (log, _) =
+            first_byte(&sidecar(main, "-wal"), false).map_err(OpenError::io(SYNC_LOG))?;
+        let kept = Unwritten(&log);
+        locked(connection, |frame| {
+            prefix(main, &log, frame, &kept).map(drop)
+        })?;
+    } else if filled {
         empty_log(connection, main, sync, wait)?;
     }
     Ok((meta, schema))
@@ -1335,14 +1417,34 @@ fn locked(
 /// `compare` performs a read-only check: it accepts logs shorter than 32 bytes; for logs of at least 32 bytes,
 /// it reads the first 32 bytes and returns `REFUSED` where `whole_header` refuses them.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    if prefix(main, log, frame, log)? {
+        sync(log).map_err(OpenError::io(SYNC_LOG))?;
+    }
+    Ok(())
+}
+
+fn prefix(main: &Path, log: &File, frame: u64, back: &impl FileExt) -> Result<bool, OpenError> {
     let Some((end, salts, sum)) = inspect(main, log, frame)? else {
-        return Ok(());
+        return Ok(false);
     };
-    let written = rewrite_prefix(log, end, frame, &salts).map_err(OpenError::io(SYNC_LOG))?;
-    if written != Some(sum) {
+    let read = rewrite_prefix(back, end, frame, &salts).map_err(OpenError::io(SYNC_LOG))?;
+    if read != Some(sum) {
         return Err(OpenError::setting(COMPARE));
     }
-    sync(log).map_err(OpenError::io(SYNC_LOG))
+    Ok(true)
+}
+
+/// `Unwritten` reads the log and answers each write with its length, so the log keeps its bytes.
+struct Unwritten<'a>(&'a File);
+
+impl FileExt for Unwritten<'_> {
+    fn read_at(&self, piece: &mut [u8], at: u64) -> std::io::Result<usize> {
+        self.0.read_at(piece, at)
+    }
+
+    fn write_at(&self, piece: &[u8], _: u64) -> std::io::Result<usize> {
+        Ok(piece.len())
+    }
 }
 
 type Prefix = (u64, [u8; 8], [u32; 2]);
