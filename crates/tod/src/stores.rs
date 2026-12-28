@@ -31,6 +31,7 @@ pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
 pub(crate) const PIECE: usize = 1 << 20;
 const LOG_HEADER: usize = 32;
+/// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
 const PAGE: u64 = 512;
 const FRAME: usize = 24 + PAGE as usize;
 const BLOCK: u64 = 4_096;
@@ -383,6 +384,10 @@ fn read_blocks_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> 
     Ok(())
 }
 
+/// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
+/// whose salts differ from the header's. A log of another page size than `PAGE` yields an empty list. See item 3 of
+/// "The read back" in
+/// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
 fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
     let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let mut header = [0; LOG_HEADER];
@@ -392,9 +397,10 @@ fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
     }
     let mut blocks = BTreeSet::new();
     let end = log.metadata()?.len();
-    let mut piece = vec![0; PIECE / FRAME * FRAME];
-    'walk: for at in (LOG_HEADER as u64..end).step_by(piece.len()) {
-        piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
+    let span = PIECE / FRAME * FRAME;
+    let mut piece = vec![0; span];
+    'walk: for at in (LOG_HEADER as u64..end).step_by(span) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)?;
         for frame in piece.as_chunks::<FRAME>().0 {
             if frame[8..16] != header[16..24] {
@@ -2211,24 +2217,36 @@ mod tests {
         let other_salt = ended(laid(512, &[last(3)]), [7, 7, 7, 7, 7, 7, 7, 8]);
         let falling: Vec<u32> = (0..101).rev().map(last).collect();
         let mut long = vec![0; 1_999];
+        long[0] = first(3);
         long.push(first(90));
+        let mut stopped: Vec<u8> = laid(512, &long);
+        stopped[32 + 536 + 8] = 8;
         let apart = [first(3), first(21)];
         let mut cut: Vec<u8> = laid(512, &apart);
         cut.pop();
         for (leg, bytes, runs) in [
             ("a gap of 17", laid(512, &apart), &[(3, 3), (21, 21)][..]),
             ("every block", laid(512, &falling), &[(0, 100)]),
-            ("2,000 frames", laid(512, &long), &[(90, 90)]),
+            ("2,000 frames", laid(512, &long), &[(3, 3), (90, 90)]),
+            ("other salts ahead of a second piece", stopped, &[(3, 3)]),
             ("a cut frame", cut, &[(3, 3)]),
             ("a page of 4,096 bytes", laid(4_096, &apart), &[]),
             ("31 bytes", header(512)[..31].to_vec(), &[]),
             ("another second salt", other_salt, &[(3, 3)]),
-            ("a mixed log", mixed, &[(3, 21), (40, 58), (100, 100)]),
         ] {
             fs::write(&log, bytes).expect("a log");
             let mains = [absent.clone(), main.clone()];
             assert_eq!(read(&mains, ranged), runs, "{leg}");
         }
+        fs::write(&log, mixed).expect("a mixed log");
+        let runs = [(3, 21), (40, 58), (100, 100)];
+        assert_eq!(read(&[absent, main.clone()], ranged), runs, "a mixed log");
+        let second = case.path().join("b.db");
+        let second_log = super::beside(&second, "-wal");
+        fs::write(&second, [0; 4_096]).expect("a second main file");
+        fs::write(&second_log, laid(512, &[first(0)])).expect("a second log");
+        let both = read(&[main.clone(), second.clone()], ranged);
+        assert_eq!(both, [&runs[..], &[(0, 0)]].concat(), "two stores");
         let failing: Member = |file, offset, length| {
             ranged(file, offset, length)?;
             Err(ErrorKind::Other.into())
@@ -2240,13 +2258,25 @@ mod tests {
         let runs = [(3, 21), (40, 58)];
         assert_eq!(read(one, ranged), runs, "a block at the end is left");
         let aside = case.path().join("aside");
-        fs::rename(&log, &aside).expect("the log leaves its name");
-        assert_eq!(read(one, ranged), [], "no log");
-        symlink(&aside, &log).expect("a link at the log's name");
-        if super::READ_FLAGS != 0 {
-            assert_eq!(read(one, ranged), [], "a linked log");
+        for name in [&log, &main] {
+            fs::rename(name, &aside).expect("the file leaves its name");
+            assert_eq!(read(one, ranged), [], "no file at {name:?}");
+            symlink(&aside, name).expect("a link at the file's name");
+            if super::READ_FLAGS != 0 {
+                assert_eq!(read(one, ranged), [], "a link at {name:?}");
+            }
+            fs::remove_file(name).expect("the link is removed");
+            let made = std::process::Command::new("mkfifo").arg(name).status();
+            assert!(made.expect("mkfifo runs").success(), "a named pipe");
+            if super::READ_FLAGS != 0 {
+                assert_eq!(read(one, ranged), [], "a pipe at {name:?}");
+            }
+            fs::remove_file(name).expect("the pipe is removed");
+            fs::rename(&aside, name).expect("the file is put back");
         }
-        case.remove(&[log, aside, main], &[case.path().to_path_buf()])
+        assert_eq!(read(one, ranged), runs, "both files at their names");
+        let files = [log, main, second_log, second];
+        case.remove(&files, &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
@@ -2272,6 +2302,11 @@ mod tests {
             false => File::open(path).map(Some),
         });
         assert_eq!(unproven, Ok(Vec::new()), "the last log proves nothing");
+        for held in [1, 0] {
+            fs::write(&logs[held], "").expect("a log of no byte");
+            let found = listed(|path| File::open(path).map(Some));
+            assert_eq!(found, Ok(mains[..held].to_vec()), "{held} held stores");
+        }
         case.remove(&[mains, logs].concat(), &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }

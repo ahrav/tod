@@ -4385,8 +4385,13 @@ mod the_host_reads {
         };
         let length = (1 << 20) + 5_000;
         assert_eq!(read(0, length), Ok(length), "the whole range");
+        assert_eq!(read(4_096, length), Ok(length - 4_096), "a second piece");
         assert_eq!(read(4_096, u64::MAX), Ok(length - 4_096), "past the end");
         assert_eq!(read(4_096, 8_192), Ok(8_192), "inside the file");
+        let written = fs::OpenOptions::new().write(true).open(&path);
+        let written = written.expect("a descriptor that no read passes");
+        let none = (HostFns::system().read_range)(&written, 0, 0);
+        assert_eq!(none.ok(), Some(0), "a range of no bytes makes no read");
         case.finish(&[path], &[]);
     }
 
@@ -5658,7 +5663,17 @@ mod the_set_ups_syncs {
         }
         let case = held_root("read-back", CASE);
         let [main, log, ..] = files(&case);
+        let second = main.with_file_name(format!("{}.db", "f".repeat(32)));
+        let parts = |main: &Path| {
+            ["", "-wal", "-shm"].map(|end| PathBuf::from(format!("{}{end}", main.display())))
+        };
+        for (file, copy) in parts(&main).iter().zip(parts(&second)) {
+            fs::copy(file, copy).expect("a second compartment's file");
+        }
         let (end, log) = (length(&main), fs::read(log).expect("the log"));
+        assert_eq!(log[8..12], 512_u32.to_be_bytes(), "the log's page size");
+        // The test log has a 32-byte header followed by 536-byte frames. Each frame contains a 24-byte header and a
+        // 512-byte page.
         let named: Vec<u64> = log[32..]
             .as_chunks::<536>()
             .0
@@ -5675,15 +5690,20 @@ mod the_set_ups_syncs {
         let first = calls.iter().position(|(call, ..)| *call == "read_range");
         let (judging, reads) = calls.split_at(first.expect("a read back"));
         let pairs = judging.iter().filter(|(call, ..)| *call == "read_pair");
-        assert_eq!(pairs.count(), 3, "every pair is read ahead of it");
-        for (call, file, _) in reads {
-            assert_eq!((*call, file), ("read_range", &main), "{calls:?}");
+        assert_eq!(pairs.count(), 4, "every pair is read ahead of it");
+        let mut read: Vec<_> = reads.iter().map(|(call, file, _)| (*call, file)).collect();
+        read.dedup();
+        let expected = [("read_range", &main), ("read_range", &second)];
+        assert_eq!(read, expected, "{calls:?}");
+        for main in [&main, &second] {
+            for start in &named {
+                let holds = |(_, file, range): &Call| {
+                    file == main && range.start <= *start && start + 4_096 <= range.end
+                };
+                assert!(reads.iter().any(holds), "the block at {start}: {reads:?}");
+            }
         }
-        for start in named {
-            let holds = |(_, _, range): &Call| range.start <= start && start + 4_096 <= range.end;
-            assert!(reads.iter().any(holds), "the block at {start}: {reads:?}");
-        }
-        case.finish(&[], &[]);
+        case.finish(&parts(&second), &[]);
     }
 
     #[test]
@@ -5740,8 +5760,11 @@ mod the_set_ups_syncs {
             let calls = CALLS.take();
             let found = calls.iter().filter(|(call, ..)| *call == "read_range");
             assert_eq!(found.count(), reads, "{start}: {calls:?}");
+            let aside = records.with_extension("aside");
+            if aside.exists() {
+                fs::rename(aside, &records).expect("the store is put back");
+            }
         }
-        fs::rename(records.with_extension("aside"), &records).expect("the store is put back");
         case.finish(&[], &[]);
     }
 

@@ -91,13 +91,14 @@ impl HostFns {
 fn read_range(file: &File, offset: u64, length: u64) -> io::Result<u64> {
     let mut piece = vec![0; usize::try_from(length).map_or(PIECE, |length| length.min(PIECE))];
     let mut read = 0;
-    loop {
+    while read < length {
         piece.truncate(usize::try_from(length - read).unwrap_or(PIECE));
         match file.read_at(&mut piece, offset + read)? {
-            0 => return Ok(read),
+            0 => break,
             some => read += some as u64,
         }
     }
+    Ok(read)
 }
 
 /// `file_system` answers the file system type that `mount_type` finds for the directory's device in

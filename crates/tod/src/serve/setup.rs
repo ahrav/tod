@@ -543,6 +543,8 @@ fn judge_with(
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
     }
+    // Closing a descriptor drops the process's record locks on that file, so `read_named_blocks` runs before
+    // `open_stores`.
     stores::read_named_blocks(&advised, fns.read_range);
     let opened =
         open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
