@@ -844,11 +844,21 @@ fn posts_of_both() -> Phase<'static> {
     posts(&[(FIRST, empty.clone()), (SECOND, empty)])
 }
 
+struct Taken<'a>(&'a mut dyn std::io::Read, u64);
+
+impl std::io::Read for Taken<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.0.read(buffer)?;
+        self.1 += u64::try_from(count).expect("a count of bytes");
+        Ok(count)
+    }
+}
+
 #[test]
 fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
     use tod::serve::endpoints::{Endpoints, Sink, handler_for};
     use tod::serve::{projects::judged, run::Stepper, wire::service_ports};
-    use tod_listener_https::{Gate, Listener};
+    use tod_listener_https::{Gate, Handler, Listener};
     configured::close_inherited();
     let (service, keys) = (Service::new("paths-short-list"), support::keys());
     let launch = configured::child("fixed");
@@ -857,6 +867,7 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
     let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let stepper = Stepper::new(ports.clone(), wired.fixed.runner.clone()).expect("a stepper");
+    let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let endpoints = Endpoints {
         producer: wired.producer.clone(),
         spool: wired.opened.spool.clone(),
@@ -866,13 +877,22 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
         ports,
         root: service.case.root().to_path_buf(),
         sink: Sink::new(&wired.layout, &wired.opened),
-        settled: Arc::new(true.into()),
+        settled: settled.clone(),
     };
     let one = judged(
         Some("acme/alpha:5:first".as_ref()),
         Cost::from_billionths(CAP),
     );
-    let handler = handler_for(endpoints, one.expect("one project"));
+    let inner = handler_for(endpoints, one.expect("one project"));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let handled = Arc::clone(&reads);
+    let handler: Handler = Box::new(move |admission, body| {
+        let mut taken = Taken(body, 0);
+        let answer = inner(admission, &mut taken);
+        let read = (admission.length(), taken.1);
+        handled.lock().expect("the reads").push(read);
+        answer
+    });
     let words = [Some("first"), Some("second")];
     let gate = Gate::for_projects(&keys.front_pem, &words).expect("the front's anchor");
     let listener = Listener::new(&keys.key_pem, &keys.chain_pem, gate).expect("a listener");
@@ -891,10 +911,20 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
         )
     };
     let before = ends();
-    for feed in ["dst", "mail"] {
-        assert_eq!(post(SECOND, feed), support::UNAVAILABLE, "{feed}");
-    }
-    assert_eq!(ends(), before);
+    let unavailable = |path: &str| {
+        for feed in ["dst", "mail"] {
+            assert_eq!(post(path, feed), support::UNAVAILABLE, "{path} {feed}");
+            let read = std::mem::take(&mut *reads.lock().expect("the reads"));
+            let whole =
+                matches!(read[..], [(declared, taken)] if declared > 0 && taken == declared);
+            assert!(whole, "{path} {feed}: the body is read whole: {read:?}");
+        }
+        assert_eq!(ends(), before, "{path}");
+    };
+    unavailable(FIRST);
+    unavailable(SECOND);
+    settled.store(true, Ordering::Release);
+    unavailable(SECOND);
     assert_eq!(
         support::parts(&post(FIRST, "dst")).0,
         ACCEPTED,

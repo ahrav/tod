@@ -61,6 +61,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     sources: Vec<Source>,
+    /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
     worker_sources: Vec<SourceId>,
     more: bool,
     seeking: bool,
@@ -86,6 +87,8 @@ impl Stepper {
         Self::for_projects(ports, runner, policy, Vec::new())
     }
 
+    /// The worker lists `Source::Held` when `policy` is `None` and `projects` is empty. Otherwise it lists
+    /// `Source::Triage` and then `projects` in ascending order.
     pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
@@ -270,6 +273,7 @@ impl Board {
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
         let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
+        // For a failing project with no `since_ms`, `sample` stores the first row's `at_ms`, and `Shown::failure` returns it.
         for project in stepper.projects() {
             self.shown.sample(project, listed[0].1.at_ms);
         }

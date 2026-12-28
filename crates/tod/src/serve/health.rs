@@ -513,6 +513,7 @@ struct Route {
     since_ms: Option<u64>,
 }
 
+/// `Failure` pairs one source's `kind` with its `since_ms` timestamp, in that order.
 pub type Failure = (Option<PortErrorKind>, Option<u64>);
 
 impl Shown {

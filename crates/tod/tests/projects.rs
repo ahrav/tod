@@ -109,6 +109,10 @@ fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
         refused(text, CAP, "outside its form");
     }
     refused(&format!("{eight} acme/p8:1"), CAP, "more than 8 entries");
+    let nine = numbered.iter().map(|name| format!("{name}:1 "));
+    let nine = nine.collect::<String>() + "acme/p8:1";
+    refused(&nine, CAP, "more than 8 entries");
+    refused(&format!("{eight} acme/p8:1:w0"), CAP, "more than 8 entries");
     refused("a/b:1 a/c:1 a/b:2", CAP, "one name twice");
     let over = "the shares sum to more than TOD_SPEND_CAP";
     refused("a/b:60 a/c:41", CAP, over);

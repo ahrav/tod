@@ -34,6 +34,7 @@ pub struct Endpoints {
     pub settled: Arc<AtomicBool>,
 }
 
+/// The returned `Handler` answers every `Action::ProjectIntake(place)` with `unavailable()`.
 pub fn handler(endpoints: Endpoints) -> Handler {
     handler_for(endpoints, Vec::new())
 }
@@ -46,16 +47,12 @@ pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
         Action::Intake | Action::ProjectIntake(_) | Action::Operator
             if !endpoints.settled.load(Ordering::Acquire) =>
         {
-            let _ = read(admission, body);
-            unavailable()
+            read_unavailable(admission, body)
         }
         Action::Intake => intake::answer(&endpoints, None, admission, body),
         Action::ProjectIntake(place) => match projects.get(place) {
             Some(project) => intake::answer(&endpoints, Some(project), admission, body),
-            None => {
-                let _ = read(admission, body);
-                unavailable()
-            }
+            None => read_unavailable(admission, body),
         },
         Action::Operator => {
             let answer = operator::answer(&endpoints, admission, body);
@@ -73,6 +70,11 @@ fn read(admission: &Admission, body: &mut dyn Read) -> Result<Vec<u8>, Answer> {
     let mut bytes = vec![0; length];
     body.read_exact(&mut bytes).map_err(|_| unavailable())?;
     Ok(bytes)
+}
+
+fn read_unavailable(admission: &Admission, body: &mut dyn Read) -> Answer {
+    let _ = read(admission, body);
+    unavailable()
 }
 
 fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {

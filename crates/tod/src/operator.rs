@@ -148,6 +148,8 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
 
 /// For `status`, `run_with` prints the fleet lines first, followed by the `spool` line and the `store` line where
 /// `beside.spooled` is set, then the `service` line where `beside.service` is set.
+///
+/// When `beside.spooled` is set and the fleet lists `triage`, `status` calls `raise_alerts` for `triage` only.
 pub fn run_with(
     command: &Command,
     ports: &Ports,
@@ -158,6 +160,7 @@ pub fn run_with(
     run_over(command, ports, beside, &Some(Vec::new()), out, err)
 }
 
+/// When `projects` is `None`, `status` fails with `the status read failed` before calling `kernel.status()`.
 pub fn run_over(
     command: &Command,
     ports: &Ports,

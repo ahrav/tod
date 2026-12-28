@@ -423,13 +423,13 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
     let bare = crate::intake_paths::names;
     let rows = [
         (names("acme/alpha:1:Word"), "TOD_PROJECTS: outside its form"),
-        (names(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
+        (bare(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
         (
-            names("acme/alpha:1 acme/alpha:2"),
+            bare("acme/alpha:1 acme/alpha:2"),
             "TOD_PROJECTS: one name twice",
         ),
         (
-            names("acme/alpha:5000000000 acme/beta:4000000001"),
+            bare("acme/alpha:5000000000 acme/beta:4000000001"),
             "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
         ),
         (
@@ -650,11 +650,15 @@ fn replace_refuses_projects_that_it_cannot_read_whole_and_makes_nothing() {
     let ninth = format!("{CROWDED} found=-");
     let rows: [(&str, Plant, &str); 5] = [
         (
-            "a cursor of no project",
+            "a project with two aliases",
             |case| {
-                let (mut cursor, _) = configured::registered(&opened(case), "triage");
-                cursor.source = SourceId::new("zeta").expect("a source");
-                put(&opened(case), Record::SourceCursor(cursor));
+                let (cursor, mut scope) = pair(case, ALPHA);
+                scope.aliases = aliases(&[ALPHA, BETA]);
+                put(&opened(case), Record::Scope(scope));
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let appended = spool.append(&cursor.source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
             },
             "the stored projects did not read found=-",
         ),
@@ -725,6 +729,20 @@ fn replace_reports_one_line_a_project_where_a_stored_source_holds_a_line_end() {
     let expected = ["source=intake", &labels[0], &labels[1], r"source=p-\x0aodd"];
     assert_eq!(sources, expected.into(), "{said}");
     assert_eq!(said.lines().count(), 4, "{said}");
+    case.finish();
+}
+
+#[test]
+fn replace_exchanges_the_spool_of_a_root_with_eight_projects() {
+    let case = standing("projects-replace-eight", A);
+    crowded(&case, 0..7);
+    let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+    let inode = support::inode(&layout.data().join(SPOOL));
+    let now = Timestamp::from_millis(START + 2);
+    let said = replace(layout.data(), opened, now, tod_host_os::exchange::names);
+    let said = said.expect("a replacement");
+    assert_eq!(said.lines().count(), 9, "{said}");
+    assert_ne!(support::inode(&layout.data().join(SPOOL)), inode);
     case.finish();
 }
 

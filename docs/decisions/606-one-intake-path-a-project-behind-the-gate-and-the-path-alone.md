@@ -65,7 +65,10 @@ since both stand in one compartment. Bind and spend change no line: a task takes
 scope's own cap.
 
 The loop itself takes in `intake` ahead of the worker's pass where a policy or a project stands. With neither, the worker
-lists `intake` alone and the loop takes in nothing itself.
+lists `intake` alone and the loop takes in nothing itself. The loop's call is the verb `intake`, which commits the cursor
+of `intake` at each step, also with nothing unread. The commit that
+`589-a-seeking-pass-spares-the-commit-of-a-fresh-good-check.md` spares is one of the worker's seeking pass, so where a
+policy or a project stands it is spared for `triage` and the projects' sources alone.
 
 ## The readers of a source
 
@@ -73,7 +76,7 @@ lists `intake` alone and the loop takes in nothing itself.
 |---|---|
 | the loop's alerts | raises stale-intake and old-work alerts for `triage` and for each project's source |
 | the loop's rule for stepping again | an idle step that moved the cursor of a listed source, with deliveries left, takes no idle wait |
-| the record of a failed append | holds a slot for each source by its id, and `status` shows it in that project's line |
+| the record of a failed append | holds a slot for each source by its id, and the operator's `status` shows it in that project's `spool` line; `tod status` over a stopped root has no such record and prints `-` there |
 | `tod status` and the operator's `status` | raise and show each project's alerts, and print one further `spool` line for each project, which ends with `project=<name>` |
 | `tod replace-spool` | refuses while a project's delivery is unacknowledged, counts a project's used range as used, and prints one further line for each project |
 
@@ -98,7 +101,8 @@ each line and refusal as `status` escapes it.
 `operator::run_over` takes the projects with the readings of their sources. `None` says that the stored projects did not
 read, and an empty list says that the root holds none. `status` alone reads that argument, and it prints a project's line
 only where `Beside::spooled` is set. `run_with` passes the empty list, so on a root with projects it prints no project's
-line and leaves out the projects' alerts.
+`spool` line. Where `Beside::spooled` is set and the fleet lists `triage`, it also leaves out the stale-intake and old-work
+alerts of the projects' sources. Otherwise `status` raises and prints those alerts for each source that the fleet lists.
 
 The landed lines that name `intake` or `triage` keep their bytes. The health document's `sources` still lists `triage` and
 `intake` alone; a member for the projects is the next milestone's.
@@ -151,15 +155,25 @@ issue #533.
   design, and its figures are no alarm. Where a sent bundle went is read from the two `accepted` figures; the figure of
   `triage` counts each appended job result as well." The loop raises alerts for each project's source too, and still none
   for `intake`. On a root with projects the `accepted` of `triage` counts what `triage` took ahead of the first gain and
-  each job's result since, and a bundle's place is read from its project's line of `tod status`.
+  each job's result since. A bundle's place is read from two lines of `status`, which the label joins: `position` and
+  `pending` in the line `source=<label>`, and `left` and `unread` in the line `spool source=<label> ... project=<name>`.
 - The companion, section 2.11, two rows of the table of the two sources: "What the door appends under it", "a `dst`
   envelope that types as a bundle (with its finding as the one subject) or as an empty delivery; a job's result (section
   2.5)", "every other body the door accepts"; and "Who lists it", "the service's one worker", "no worker". On a root with
   projects a bundle or an empty delivery stands under its project's source, `triage` keeps the job's result, and that one
   worker lists each project's source as well.
 - The companion, section 2.12: "The sum, 55,000 ms, stands 5,000 ms under the source's stale bound of 60,000 ms, which is
-  left for the pass's own commits and appends." It holds, and the take-ins of the projects' sources stand inside those
-  5,000 ms. The room is claimed for two projects. A third to an eighth has no measurement.
+  left for the pass's own commits and appends." The 5,000 ms hold for a call behind a take-in of its own running pass, which
+  commits each source's cursor. Behind a claiming pass that spared its commit by file 589, the stored check of `triage` or
+  of a project's source can be 937 ms older than that pass, which leaves 4,063 ms. The running pass takes in again only
+  1,000 ms behind the claiming one, so a call that is relayed ahead of that take-in can start 999 ms later, which leaves
+  3,064 ms. The take-ins of the projects' sources stand inside this room. The figures are arithmetic and no reading. The
+  room is claimed for two projects. A third to an eighth has no measurement. The assertion beside `END_BOUND_MS` in
+  `crates/tod/src/serve/agent.rs` compares the 55,000 ms with the 60,000 ms and holds neither the 937 ms nor the 999 ms.
+- `589-a-seeking-pass-spares-the-commit-of-a-fresh-good-check.md`: "The service keeps the rule: at 5,000 ms between two
+  passes the sum is 16,000 ms plus its longest pass, and 60,000 ms less the bound of 937 ms leaves that pass up to 43,063
+  ms." That covers a service with no agent configuration. The longest pass of a configured one is the 55,000 ms above, so
+  it does not keep that rule, and its room is the one of the entry above.
 - The companion, section 2.16: "| Tod's listener, its four endpoints and the managed front | `listener-private`,
   `gate-fail-closed`, `anonymous-refused`: unchanged by this increment | the deployment's exposure check, as #223 reads
   it; DH-1 |". The three rules stay. The endpoints are the three landed pairs of operator, health and reports and one
@@ -181,12 +195,24 @@ issue #533.
 - `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "- `POST /v1/intake` takes one event in the
   sender's form `{"v":1,"feed","port","source","id","at","body"}`." Each project's path takes the same form, and the same
   three members are read.
+- The same file: "The handler builds the arrival under the source `intake`, keyed by the decoded `id`, kinded
+  `feed.<feed>`, with the body byte for byte as its payload and no subject, task or correlation id, calls the spool's
+  `append` once on the producer handle, signals the loop's wake after the append returned, and answers 202 with `{"v":1}`."
+  On a project's path the source and the key are those of the table under "The door", and a bundle's subject is the one that
+  the route gives. The kind, the payload, the one append, the wake and the answer stand.
 - The same file: "The key is one namespace across every feed of the source, and no fingerprint is kept, so the sender's
   `id` must cover every byte that matters to it." The key is one namespace across every feed of one project's source, and
   a held body's key is one across every feed of one project under `intake`.
 - The same file: "Every other outcome (503, 403, an answer of the front's own, a timeout, a closed connection) leaves the
   event with the sender, which sends it again under the same `id` to the same deployment." The sender sends it again to
   the same path of the same deployment.
+- `521-the-route-sends-each-accepted-body-to-the-triage-or-the-held.md`: "Equal bytes reach one source while `decode` is
+  unchanged." On a root with projects this holds for one path. The same bundle on two paths reaches two sources.
+- `552-the-runner-s-word-ends-the-loop-s-wait-and-the-loop-hands-ov.md`: "**L8.** A `dst` delivery under the 32 digits of a
+  job's id, posted ahead of that job's result, makes the intake drop the result." On a root with projects it holds for the
+  ids that `triage` took ahead of the first gain alone.
+- `548-the-repository-builds-the-front-s-function.md`: "The form has one limit: a party that may call the function directly,
+  or change it, can name any caller to the host." Such a party can name any project's path as well (SL4).
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "A key is unique inside its source, and a held
   event gets no task." It holds as it stands, and the labelled key rests on it: one `id` on two paths is two deliveries.
 - The same file: "On a judged service root whose store holds `triage`, `tod status` and the operator endpoint raise and
@@ -199,18 +225,30 @@ issue #533.
   under `intake`"; "The worker lists", "`triage`"; and "The loop raises alerts for", "`triage` alone". On a root with
   projects a bundle or an empty delivery goes under the source of the path's project, and the worker's list and the loop's
   alerts hold each project's source beside `triage`.
+- The same file: "A failed append shows on the row of its own source.", and "The document shows each on its row, and the
+  `spool` line prints those of `intake`." Both hold for `triage` and `intake`. The document has no row for a project's
+  source, so a failed append under one shows in that project's `spool` line of the operator's `status`. A held body of a
+  project's path is appended under `intake`, and its failure shows on the row of `intake`.
+- The same file: "A configured service reads the cursor of `triage` for this, and a full page of `intake` skips the wait
+  too." On a root with projects the loop reads the cursor of each project's source as well: an idle step that moved one,
+  with deliveries left under it, takes no idle wait. The rule for a full page of `intake` stands.
+- The same file: "The `spool` line of `tod status` is of `intake` alone." Each stored project has a `spool` line too.
 - `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`: "It goes on only where that scope publishes to the
   private sink's id alone and that id is not the owner's destination." It also asks that the scope read the task's own
   compartment alone.
 - `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`: "Narrowed: the word names the service's one source,
   `intake`, and reads no other." The word reads and names each stored project's source as well.
+- The same file: "It asks the spool's library for a replacement of a drained, partly used spool, brings the replacement
+  under the name `spool` by one exchange of two names, keeps the old spool beside it as `spool-retired-<ms>` and prints one
+  line." It prints one further line for each stored project.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "`status` on a service's data directory, and the
   answer of the operator's endpoint to `status`, print two lines behind the fleet's lines and ahead of the `service` line:"
   One further `spool` line for each stored project stands between those two.
 
 Four statements of file 605 end with this build: that the door and the worker send and receive bundles under `triage`; that
 a third part of an entry is outside the form; that no worker reads
-a project's source, so that `tod status` shows it stale 60 seconds behind the gain; and that no start clears the refusal of
+a project's source, so that `tod status` shows it stale 60 seconds behind the gain and "raises no alert for them", where
+this build's word raises one for each stale source of a project; and that no start clears the refusal of
 `tod replace-spool` over a project's delivery. A start of this build takes the delivery in, so that refusal's text now ends
 as the one of `triage` does.
 
@@ -268,9 +306,10 @@ acknowledge the deliveries, stop it, and retry replace-spool`.
 - **The door's list and the gate.** The service builds both from one configured list inside the package's `serve`, and no
   type pairs the two. Two cases are red where their order differs:
   `door::each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_project` and
-  `intake_paths::the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word`. A handler of a gate
-  with no project answers 503 on a project's path and appends nothing. A type that pairs the two comes with the ticket
-  that builds the readers of a project's source.
+  `intake_paths::the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word`. A gate with no project
+  refuses a project's path itself. A handler that was built with no project, behind a gate that was built with words, answers
+  503 on each project's path and appends nothing. A type that pairs the two is left to a later ticket, and no ticket names
+  it yet.
 - **Two equal words.** `Gate::for_projects` takes the first of two equal words. A start refuses both forms of a repeated
   path ahead of it, with `two entries with no path word` and with `one path word twice`.
 
