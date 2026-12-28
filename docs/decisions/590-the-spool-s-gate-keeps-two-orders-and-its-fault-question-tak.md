@@ -61,7 +61,7 @@ queue of the threads of waiting appends and the count of waiting acknowledgement
   front of the queue stands back for it. So under appends without pause a waiting acknowledgement takes the gate at
   each release. Of two waiting acknowledgements either takes a free gate, and the other takes the next.
 - **The wake.** `Gate` gives the gate back where the call ends, on a return and on an unwind, and then wakes every
-  waiter. No thread that waits for the gate sleeps on a timer or polls.
+  waiter. A thread that waits for the gate sleeps until a wake or its own timeout, and polls nothing.
 - **A nested call.** A thread that already holds the gate passes with no queue entry.
 - **The timeout.** One clock from the write's begin bounds the wait at the gate and the tries on the engine's lock
   together. An append whose time has passed, and which stands behind an earlier append or at a held gate, leaves the
