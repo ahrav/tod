@@ -345,14 +345,16 @@ is then no longer as laid (the lines on `tod check` are not played):
     tod check "$data"
 
 It takes the lease, compares each main file with its log as a start does, walks the table and the 14 indexes of the record
-store, and changes no file (`check`, `crates/tod/src/main.rs`).
+store, and changes no file (`check`, `crates/tod/src/main.rs`). It prints nothing until it ends. Let it end: no time counts
+as hung.
 
 - **Good end:** status 0 with one line that opens with `check records=whole`. Go on with `tod status`.
 - **Status 3:** a start came first, and the root is no longer as laid. End that start and lay the copy again: act as the
   paragraph above says for a start that came inside a laying.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
   opens with `usage: tod status`: this read is no gate for the root. Go on with `tod status`.
-- **Any other end:** lay the mark again by the command of act 1, and stop, with every directory kept.
+- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
+  Then lay the mark again by the command of act 1, and stop, with every directory kept.
 
 The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
 that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its
@@ -370,7 +372,7 @@ by the host's `sqlite3` can write the log into the main file ahead of that look 
 run check 1 of step 5, to its good end.
 
 Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
-ahead of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes
+ahead of any start. `tod status` has compared the files with their logs ahead of that line (`judge_with`), and a start writes
 the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
 service once and read it as started healthy (step 7), stop it by step 1, run `tod status` again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on

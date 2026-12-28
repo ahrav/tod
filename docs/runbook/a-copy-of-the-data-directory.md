@@ -164,24 +164,32 @@ other end: stop.
 
     : "${new:?}" && rmdir "$new/var/tod/restoring"
 
-Where `<new>` is to serve, say `tod check` on the new data directory between the mark's removal and the start, and ahead
-of every word that opens the stores (these lines are not played):
+Where `<new>` is to serve (below), say `tod check` on the new data directory between the mark's removal and the start, and
+ahead of every word that opens the stores. Use the `tod` that the new unit starts, by the path that its own unit
+configuration names (these lines are not played):
 
     tod check "${new:?}/var/tod/data"
 
-- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file.
-- **Status 3:** a start came first, and the root is no longer as laid. End that start by step 1 on the new unit, record
-  the path as discarded, lay its mark again, and take this point again with another `<new>`.
-- **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
-  opens with `usage: tod status`: this read is no gate for the root. Go on.
-- **Any other end:** lay the mark again, record the path as discarded, and stop.
+It prints nothing until it ends. Let it end: no time counts as hung. This command lays the mark again where an end below
+asks for it, with status 0 as its good end:
+
+    : "${new:?}" && mkdir "$new/var/tod/restoring"
+
+- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Go on with "Which
+  root serves".
+- **Status 3:** a start came first, and the root is no longer as laid. Stop the new unit by step 1, lay the mark again,
+  record the path as discarded, and take this point again with another `<new>`.
+- **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
+  with a line that opens with `usage: tod status`: this read is no gate for the root. Go on with "Which root serves".
+- **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
+  Then lay the mark again, record the path as discarded, and stop.
 
 Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
 nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
 whatever this word reads.
 
-This name holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as discarded, leave its
-mark standing or lay it again where it is gone, and take this point again with another `<new>`.
+The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as
+discarded, leave its mark standing or lay it again where it is gone, and take this point again with another `<new>`.
 
 **Which root serves.** The two roots hold one state at the copy. Where both serve, an unfinished task can run in both, and
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start

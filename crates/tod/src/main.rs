@@ -317,14 +317,25 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
     Ok(Leased::Stores(Box::new(stores), lease))
 }
 
-const CLASSES: [(&str, TreeFault); 6] = [
-    ("bounds", TreeFault::Bounds),
-    ("order", TreeFault::Order),
-    ("rowless", TreeFault::Rowless),
-    ("unreached", TreeFault::Unreached),
-    ("twice", TreeFault::Twice),
-    ("unread", TreeFault::Unread),
+const CLASSES: [TreeFault; 6] = [
+    TreeFault::Bounds,
+    TreeFault::Order,
+    TreeFault::Rowless,
+    TreeFault::Unreached,
+    TreeFault::Twice,
+    TreeFault::Unread,
 ];
+
+const fn class_name(class: TreeFault) -> &'static str {
+    match class {
+        TreeFault::Bounds => "bounds",
+        TreeFault::Order => "order",
+        TreeFault::Rowless => "rowless",
+        TreeFault::Unreached => "unreached",
+        TreeFault::Twice => "twice",
+        TreeFault::Unread => "unread",
+    }
+}
 
 fn check(root: &Path) -> Result<String, (Exit, String)> {
     let failed = |text: String| (Exit::Failed, text);
@@ -334,7 +345,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         failed(format!("the stores did not open{clause}"))
     };
     let unjudged = |reason: &str| failed(format!("not judged: {reason}"));
-    let unread = |kind: ErrorKind| unjudged(&format!("a read failed: {kind}"));
+    let read_failed = |kind: ErrorKind| unjudged(&format!("a read failed: {kind}"));
     let marked = |root: &Path| tod::serve::setup::restoring(root).is_some();
 
     if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {
@@ -352,22 +363,19 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     }
 
     let data = lock.path();
-    let listed = std::fs::read_link(&data).and_then(|named| {
-        let mains = tod::serve::setup::every_main_file(&named)?;
-        let beneath = |main: &PathBuf| main.strip_prefix(&named).map(|name| data.join(name));
-        let mains: Result<Vec<_>, _> = mains.iter().map(beneath).collect();
-        mains.map_err(io::Error::other)
-    });
-    let mains = listed.map_err(|error| unopened(Some(error.kind())))?;
+    let unlisted = |error: io::Error| unopened(Some(error.kind()));
+    let named = std::fs::read_link(&data).map_err(unlisted)?;
+    let listed = tod::serve::setup::every_main_file(&named).map_err(unlisted)?;
+    let beneath = |main: &PathBuf| Some(data.join(main.strip_prefix(&named).ok()?));
+    let mains: Option<Vec<_>> = listed.iter().map(beneath).collect();
+    let Some(mains) = mains.filter(|_| lock.stands(&named)) else {
+        return Err(unopened(None));
+    };
     let main = data.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
-    let stamps = || stores::stamps(&main).map_err(|error| unread(error.kind()));
+    let stamps = || stores::stamps(&main).map_err(|error| read_failed(error.kind()));
     let ahead = stamps()?;
-    if let Some((main, told)) = HostFns::system().read_pairs(&mains) {
-        let name = main
-            .strip_prefix(&data)
-            .ok()
-            .and_then(|main| main.iter().next());
-        let store = name.unwrap_or_default().display();
+    if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
+        let store = told_main.iter().nth_back(1).unwrap_or_default().display();
         return Err(failed(format!("{store}: {told}")));
     }
     let open = |path: &Path| {
@@ -375,13 +383,19 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         let options = options
             .read(true)
             .custom_flags(tod_store_sqlite::READ_FLAGS);
-        match options.open(path) {
+        let opened = options.open(path).and_then(|file| {
+            let regular = file.metadata()?.is_file();
+            regular
+                .then_some(file)
+                .ok_or(ErrorKind::InvalidInput.into())
+        });
+        match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            file => file.map(Some).map_err(|error| unread(error.kind())),
+            file => file.map(Some).map_err(|error| read_failed(error.kind())),
         }
     };
     let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
-    let log = open(&main.with_extension("db-wal"))?;
+    let log = open(&stores::beside(&main, "-wal"))?;
     let walked = tod_store_sqlite::read_trees(&file, log.as_ref());
     if stamps()? != ahead {
         return Err(unjudged("a file changed under the walk"));
@@ -393,7 +407,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         NotJudged::Header { .. } => unjudged("the first page"),
         NotJudged::Schema { .. } => unjudged("the schema page"),
         NotJudged::Log(_) => unjudged("the log"),
-        NotJudged::Read(kind) => unread(kind),
+        NotJudged::Read(kind) => read_failed(kind),
     })?;
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
@@ -405,13 +419,11 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         "record" => "table",
         index => index,
     };
-    let class = CLASSES.iter().find(|(_, class)| *class == first.class);
-    let class = class.map_or("", |(name, _)| name);
-    let counts = CLASSES.map(|(name, class)| format!(" {name}={}", trees.count(class)));
+    let (page, class) = (first.page, class_name(first.class));
+    let count = |class| format!(" {}={}", class_name(class), trees.count(class));
+    let counts = CLASSES.map(count).concat();
     Err(failed(format!(
-        "records=torn tree={tree} page={} class={class}{}",
-        first.page,
-        counts.concat()
+        "records=torn tree={tree} page={page} class={class}{counts}"
     )))
 }
 

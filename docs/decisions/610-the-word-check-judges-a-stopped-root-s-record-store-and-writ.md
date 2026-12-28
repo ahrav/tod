@@ -35,7 +35,7 @@ any other count prints `usage: tod check <root>` at status 2, with nothing on st
 6. *The four reads.* It runs `cover`, `index`, `tail` and `rows` over each pair of the list, through
    `HostFns::read_pairs`. Where one tells, the word ends there, ahead of the walk.
 7. *The walk.* It opens the record store's main file and its log for reading, with `READ_FLAGS`, which follow no link, and
-   hands both to `read_trees`. With no log it hands over the main file alone.
+   hands both to `read_trees`. Each has to be a regular file. With no log it hands over the main file alone.
 8. *The second look.* It reads the three names of step 5 again. Where one moved, the root is not judged.
 
 Steps 1 to 3 are the five steps of `leased`, in a function of the word's own. `leased` drops the logs' cached pages, opens
@@ -44,9 +44,9 @@ the stores and folds their logs, and this word does none of these. `leased` keep
 From the lock on the word opens nothing by the root's name. `Lock::path` names the locked directory by this process's
 descriptor, `/proc/self/fd/<n>`, and each file is opened beneath that path. The list is the one exception in form.
 `main_files` refuses a root that is a link, as that path is one, so the word takes the list at the path that the system
-gives for the descriptor and then opens each name of the list beneath the descriptor. A directory that another program
-puts at that path in between can so change which compartments are read. It cannot change which record store is walked.
-Off Linux no such path stands, and the word ends with `the stores did not open`.
+gives for the descriptor. It then compares that path with the locked directory, and opens each name of the list beneath the
+descriptor. A directory that another program puts at that path for the time of the list alone goes unseen. Off Linux no such
+path stands, and the word ends with `the stores did not open`.
 
 A root given through a link is judged at the directory that the link names, since the lock holds that directory and every
 open goes beneath it. `tod status` refuses such a root.
@@ -87,8 +87,9 @@ add a member behind the last one. It changes none that stands.
   `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`.
 
 A root whose walk is not judged never reads as whole. An absent main file is `no record store`, and an absent log is no
-fault. Any other failed open, a link at one of the two names among them, is `a read failed: <kind>`. A file that changed
-under the walk is told ahead of what the walk answered.
+fault. Any other failed open, a link at one of the two names among them, is `a read failed: <kind>`. So is a directory, a
+pipe or a device at one of them, as `invalid input parameter`: the four reads are silent on such a log, and the reader takes
+one that states no length for no log. A file that changed under the walk is told ahead of what the walk answered.
 
 ## No other caller
 
@@ -108,13 +109,12 @@ times of write and of change, and its bytes.
 
 | Case | What it holds |
 |---|---|
-| `a_whole_root_ends_at_status_0_with_the_engine_s_count_of_rows_and_moves_no_entry` | a root at rest; one with a row that stands in the log alone; the same through a link; the rows and the 14 indexes by the engine's count on a copy; a full device as standard output |
+| `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` | a root at rest; one with a row that stands in the log alone, beside an index file; the rows and the indexes by the engine's count on a copy; a full device as standard output; no root and two roots |
 | `a_torn_root_ends_at_status_1_with_its_lowest_faulted_page_and_the_six_counts` | beside a log with frames: the later image of the one leaf of `record_delivery` under the earlier main file, and six edited pages, so that each class and the table lead a line once |
 | `a_told_pair_of_each_store_ends_with_the_landed_text_ahead_of_the_walk` | a later main file beside an earlier log that `rows` tells and in which the reader finds a fault; a compartment and the spool told by `cover` |
-| `a_held_a_marked_an_absent_and_a_linked_root_end_each_with_its_line` | the lock held; the mark beside the root, beside a link and beside a link's target; an absent root; a root that a group can write; a link at `records` |
-| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, each beside a control that ends at status 0 |
-| `a_wrong_line_of_the_word_ends_at_status_2_with_its_own_usage_line` | no root and two roots |
-| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order of the steps with five wrong forms refused, and the one caller |
+| `a_held_a_marked_an_absent_and_a_linked_root_end_each_with_its_line` | the lock held; the mark beside the root, beside a link and beside a link's target; a whole root through a link; an absent root; a link at `records` |
+| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, a link at each of the two names and a directory at the log's among them, each beside a control that ends at status 0 |
+| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps, no use of the root's name behind the lock, and the one caller; two wrong forms refused |
 
 `a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told` of `crates/tod/src/stores.rs` holds the
 comparison of steps 5 and 8 over made values, and `the_word_check_takes_one_root_and_is_no_command` of
@@ -138,6 +138,7 @@ comparison of steps 5 and 8 over made values, and `the_word_check_takes_one_root
   for that lock by `LEASE_TRIES` pauses alone, so a start beside a long walk can be refused.
 - The page on a first start that raises the record store keeps its step 6 with no gate. Its row is another ticket's.
 - The runbook's lines on the word are not played.
+- On a mount that records access times, the word's reads can move those of the files and directories that it reads.
 
 ## The sentences of landed entries that the word narrows
 
@@ -152,6 +153,8 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   one line on standard error that names the command and a fixed reason, with the id's text where `cancel` fails at its task
   (an absent or `Done` task, a failed walk, the read after it); the line holds no path, payload byte or engine text." For the
   word status 1 is also a torn root, a told pair and a root that is not judged.
+- "Output is one record a line, in field order:". The list behind it, to which
+  `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md` added three records, gains `check`.
 
 `220-the-command-load-its-words-its-statuses-and-its-line.md`:
 
@@ -195,6 +198,8 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`:
 
+- "A word that meets a record store at a newer form level or layout names both numbers, and `tod version` prints the binary's
+  numbers." The word names the layout that it finds, newer or older, and no second number. It reads no form level.
 - "`cli::line` answers the first word `version` itself and routes a line to one of five arms." It answers `check` itself too.
 - "`version` is a route of `cli::line`, not an operator command, and the operator's endpoint refuses it." The same holds for
   `check`.
@@ -287,6 +292,11 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`:
 
+- "Played: the first word at status 0 changed files of the data directory." And: "Played: behind the first word the same
+  command ended at status 1 on a copy that had read status 0." Both hold for the first word that opens the stores. The word
+  opens none and changes no file.
+- "**A copy taken under a running service is discarded, whatever `tod status` reads on it (point 5).**" It is, whatever the
+  word reads on it too.
 - "The stop ahead of the copy is the one guard of the copy, its flush and its read back." It stands for the taking. On a laid
   copy the word is a guard of the record store beside it, and of no other part.
 

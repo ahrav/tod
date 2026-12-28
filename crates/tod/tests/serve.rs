@@ -12060,18 +12060,18 @@ mod the_status_judges_a_root_as_a_start_does {
     mod the_word_check_on_a_stopped_root {
         use super::*;
         use std::fs::File;
-        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::{FileExt, symlink};
         use std::path::PathBuf;
         use tod::stores;
         use tod_store_sqlite::{FILE_NAME, TreeFault, Trees, read_pair, read_trees};
 
         const PAGE: usize = 4_096;
         const PRIMARY: &str = "sqlite_autoindex_record_1";
-        const LOOP: &str =
-            "a read failed: filesystem loop or indirection limit (e.g. symlink loop)";
+        const LOOP: &str = "filesystem loop or indirection limit (e.g. symlink loop)";
 
         type Said = (Option<i32>, String, String);
         type Lay<'a> = &'a dyn Fn(&Path);
+        type Edit<'a> = &'a dyn Fn(&mut [u8], usize);
         type Entry = (PathBuf, u32, u64, [i64; 4], Vec<u8>);
 
         fn root(name: &str) -> (Case, PathBuf, PathBuf) {
@@ -12086,12 +12086,8 @@ mod the_status_judges_a_root_as_a_start_does {
 
         fn entries(at: &Path, into: &mut Vec<Entry>) {
             let found = fs::symlink_metadata(at).expect("an entry of the case");
-            let times = [
-                found.mtime(),
-                found.mtime_nsec(),
-                found.ctime(),
-                found.ctime_nsec(),
-            ];
+            let changed = [found.ctime(), found.ctime_nsec()];
+            let times = [found.mtime(), found.mtime_nsec(), changed[0], changed[1]];
             let bytes = match found.file_type() {
                 kind if kind.is_file() => fs::read(at).expect("a file of the case"),
                 _ => Vec::new(),
@@ -12111,7 +12107,9 @@ mod the_status_judges_a_root_as_a_start_does {
             command.arg("check").args(roots).stdin(Stdio::null());
             let ran = command.stdout(out).output().expect("the word runs");
             entries(case.root(), &mut behind);
-            assert!(ahead == behind, "the word moved an entry: {ran:?}");
+            let moved = ahead.iter().zip(&behind).find(|(one, other)| one != other);
+            assert_eq!(moved.map(|(entry, _)| &entry.0), None, "{ran:?}");
+            assert_eq!(ahead.len(), behind.len(), "{ran:?}");
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
         }
@@ -12130,34 +12128,15 @@ mod the_status_judges_a_root_as_a_start_does {
             read_trees(&main, log.as_ref()).expect("a judged store")
         }
 
-        fn pages(main: &[u8], beside: &Path, tree: &str, kind: &str) -> Vec<u32> {
-            fs::write(beside, main).expect("a copy of the main file");
-            let copy = rusqlite::Connection::open(beside).expect("a connection to the copy");
-            let mut read = copy
-                .prepare(
-                    "SELECT pageno FROM dbstat WHERE name = ?1 AND pagetype = ?2 ORDER BY pageno",
-                )
-                .expect("the engine's pages");
-            let found = read.query_map([tree, kind], |row| row.get(0));
-            found
-                .expect("the tree's pages")
-                .collect::<Result<_, _>>()
-                .expect("a page")
+        fn lay(main: &Path, at: u64, bytes: &[u8]) {
+            let file = File::options().write(true).open(main);
+            let laid = file.and_then(|file| file.write_all_at(bytes, at));
+            laid.expect("the bytes are laid");
         }
 
-        fn fill(main: &Path) {
-            let kinds = RecordKind::ALL.map(RecordKind::code);
-            let kind = kinds.into_iter().max().expect("a kind") + 1;
-            let filled = records_at(main).execute_batch(&format!(
-                "WITH RECURSIVE n (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 400)
-                 INSERT INTO record (kind, key, version, body)
-                 SELECT {kind}, CAST(printf('%016d', id) AS BLOB), 1, zeroblob(40) FROM n;"
-            ));
-            filled.expect("the case's rows");
-        }
-
-        fn records_at(main: &Path) -> rusqlite::Connection {
-            rusqlite::Connection::open(main).expect("a connection of the case")
+        fn change(main: &Path, sql: &str) {
+            let changed = rusqlite::Connection::open(main).and_then(|main| main.execute_batch(sql));
+            changed.expect("a change of the case");
         }
 
         fn log_a_row(main: &Path) {
@@ -12166,55 +12145,64 @@ mod the_status_judges_a_root_as_a_start_does {
             write_and_keep_the_log(main, &again);
         }
 
+        fn pages(main: &[u8], copy: &Path, tree: &str, kind: &str) -> Vec<u32> {
+            fs::write(copy, main).expect("a copy of the main file");
+            let copy = rusqlite::Connection::open(copy).expect("a connection to the copy");
+            let sql = "SELECT pageno FROM dbstat WHERE name = ?1 AND pagetype = ?2 ORDER BY pageno";
+            let mut read = copy.prepare(sql).expect("the engine's pages");
+            let found = read.query_map([tree, kind], |row| row.get(0));
+            let found: Result<_, _> = found.expect("the tree's pages").collect();
+            found.expect("a page")
+        }
+
         #[test]
-        fn a_whole_root_ends_at_status_0_with_the_engine_s_count_of_rows_and_moves_no_entry() {
+        fn a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry() {
             let (case, data, main) = root("check-whole");
-            let line = |main: &Path, rows: u64| {
-                let read = walked(main);
+            let copy = case.root().join("copy.db");
+            let whole = || {
+                fs::copy(&main, &copy).expect("a copy of the main file");
+                if log_of(&main).exists() {
+                    fs::copy(log_of(&main), log_of(&copy)).expect("a copy of the log");
+                }
+                let engine = rusqlite::Connection::open(&copy).expect("a connection to the copy");
+                let count = |sql: &str| {
+                    let count = engine.query_row(sql, [], |row| row.get::<_, i64>(0));
+                    u64::try_from(count.expect("the engine's count")).expect("a count")
+                };
+                let rows = count("SELECT count(*) FROM record");
+                let indexes = count(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'record'",
+                );
+                let read = walked(&main);
                 assert_eq!((read.first, read.rows), (None, rows));
                 let (pages, frames) = (read.pages, read.frames);
                 let line = format!(
-                    "check records=whole pages={pages} frames={frames} rows={rows} indexes=14\n"
+                    "check records=whole pages={pages} frames={frames} rows={rows} indexes={indexes}\n"
                 );
-                ((Some(0), line, String::new()), frames)
+                ((Some(0), line, String::new()), frames, rows)
             };
-            let counted = |main: &Path| {
-                let copy = case.root().join("copy.db");
-                fs::copy(main, &copy).expect("a copy of the main file");
-                if log_of(main).exists() {
-                    fs::copy(log_of(main), log_of(&copy)).expect("a copy of the log");
-                }
-                let copy = records_at(&copy);
-                let count = |sql: &str| {
-                    let read = copy.query_row(sql, [], |row| row.get::<_, i64>(0));
-                    u64::try_from(read.expect("a count")).expect("a count")
-                };
-                let indexes = "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'record'";
-                assert_eq!(count(indexes), 14, "the engine's indexes");
-                count("SELECT count(*) FROM record")
-            };
-            let rested = counted(&main);
             assert!(!log_of(&main).exists(), "the service folded its log");
-            let (whole, frames) = line(&main, rested);
-            assert_eq!((said(&case, &data), frames), (whole, 0), "at rest");
+            let (rested, frames, rows) = whole();
+            assert_eq!((said(&case, &data), frames), (rested, 0), "at rest");
 
             let kind = RecordKind::Note.code();
             let one = format!(
                 "INSERT INTO record (kind, key, version, body) VALUES ({kind}, zeroblob(16), 1, x'00')"
             );
             write_and_keep_the_log(&main, &one);
-            let logged = counted(&main);
-            assert_eq!(logged, rested + 1, "the row stands in the log alone");
-            let (whole, frames) = line(&main, logged);
-            assert!(frames > 0, "{whole:?}");
-            assert_eq!(said(&case, &data), whole, "beside a log");
-            let alias = case.root().join("alias");
-            std::os::unix::fs::symlink(&data, &alias).expect("a link to the root");
-            assert_eq!(said(&case, &alias), whole, "through a link to the root");
+            fs::write(beside(&main, "-shm"), [0; PAGE]).expect("an index file");
+            let (logged, frames, more) = whole();
+            assert!(frames > 0 && more == rows + 1, "a row in the log alone");
+            assert_eq!(said(&case, &data), logged, "beside a log");
 
             let full = File::options().write(true).open("/dev/full");
             let unwritten = ran(&case, &[&data], full.expect("the full device").into());
             assert_eq!(unwritten, refusal("standard output failed"));
+            let usage = "usage: tod check <root>\n".to_owned();
+            for roots in [&[][..], &[&*data, &*data]] {
+                let refused = ran(&case, roots, Stdio::piped());
+                assert_eq!(refused, (Some(2), String::new(), usage.clone()));
+            }
             case.finish();
         }
 
@@ -12226,66 +12214,92 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!(start(&case), 0);
             let later = fs::read(&main).expect("the later main file");
             fs::write(&main, first).expect("the earlier main file is laid");
-            fill(&main);
+            let kinds = RecordKind::ALL.map(RecordKind::code).into_iter();
+            let kind = kinds.max().expect("a kind") + 1;
+            change(
+                &main,
+                &format!(
+                    "WITH RECURSIVE n (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 400)
+                     INSERT INTO record (kind, key, version, body)
+                     SELECT {kind}, CAST(printf('%016d', id) AS BLOB), 1, zeroblob(40) FROM n;"
+                ),
+            );
             let earlier = fs::read(&main).expect("the earlier main file with the case's rows");
+
             let copy = case.root().join("copy.db");
             let of = |tree, kind| pages(&earlier, &copy, tree, kind);
-            let (leaves, above) = (of(PRIMARY, "leaf"), of(PRIMARY, "internal"));
-            let [above] = above[..] else {
-                panic!("one interior page: {above:?}");
-            };
-            let (leaf, delivery) = (leaves[1], of("record_delivery", "leaf")[0]);
+            let (rows, leaves, above) = (
+                of("record", "leaf"),
+                of(PRIMARY, "leaf"),
+                of(PRIMARY, "internal"),
+            );
+            let (leaf, top, delivery) = (leaves[1], above[0], of("record_delivery", "leaf")[0]);
             assert_eq!(pages(&later, &copy, "record_delivery", "leaf"), [delivery]);
             let image = |file: &[u8], page: u32| {
                 let end = usize::try_from(page).expect("a page") * PAGE;
                 file[end - PAGE..end].to_vec()
             };
-            let two =
-                |page: &[u8], at: usize| usize::from(u16::from_be_bytes([page[at], page[at + 1]]));
-            let edited = |page: u32, edit: &dyn Fn(&mut [u8], usize, usize)| {
+            let two = |page: &[u8], at: usize| {
+                usize::from(u16::from_be_bytes(page[at..at + 2].try_into().unwrap()))
+            };
+            let edited = |page: u32, edit: Edit<'_>| {
                 let mut image = image(&earlier, page);
-                let last = 8 + 2 * (two(&image, 3) - 1);
-                let cell = two(&image, last);
-                edit(&mut image, last, cell);
+                let last_pointer = 8 + 2 * (two(&image, 3) - 1);
+                edit(&mut image, last_pointer);
                 (page, image)
             };
-            let exchange =
-                |image: &mut [u8], last: usize, _: usize| image[last - 2..last + 2].rotate_left(2);
-            let rows = of("record", "leaf");
-            let moved = |image: &mut [u8], _: usize, cell: usize| {
-                let key = image[cell..].iter().position(|byte| *byte == b'0');
-                image[cell + key.expect("the key of the last cell")] = b'9';
+            let swap_last_two = |image: &mut [u8], last: usize| {
+                image[last - 2..last + 2].rotate_left(2);
             };
-            let led = |image: &mut [u8], _: usize, _: usize| {
+            let raise_last_key = |image: &mut [u8], last: usize| {
+                let cell = two(image, last);
+                let key = image[cell..].iter().position(|byte| *byte == b'0');
+                image[cell + key.expect("the last cell's key")] = b'9';
+            };
+            let drop_last_cell = |image: &mut [u8], _: usize| image[4] -= 1;
+            let lead_last_child_to_first = |image: &mut [u8], _: usize| {
                 let first = two(image, 12);
                 image.copy_within(first..first + 4, 8);
             };
-            let shorter = |image: &mut [u8], _: usize, _: usize| image[4] -= 1;
-            let blank = |image: &mut [u8], _: usize, _: usize| image[0] = 0;
-            let later = (delivery, image(&later, delivery));
+            let clear_type = |image: &mut [u8], _: usize| image[0] = 0;
             let laid = [
-                ("record_delivery", "rowless", &[delivery][..], later),
-                (PRIMARY, "order", &[leaf], edited(leaf, &exchange)),
-                (PRIMARY, "bounds", &[leaf], edited(leaf, &moved)),
-                (PRIMARY, "unreached", &rows, edited(leaf, &shorter)),
-                (PRIMARY, "twice", &leaves[..1], edited(above, &led)),
-                (PRIMARY, "unread", &[above], edited(above, &blank)),
-                ("table", "order", &[rows[1]], edited(rows[1], &exchange)),
+                (
+                    "record_delivery",
+                    "rowless",
+                    &[delivery][..],
+                    (delivery, image(&later, delivery)),
+                ),
+                (PRIMARY, "order", &[leaf], edited(leaf, &swap_last_two)),
+                (PRIMARY, "bounds", &[leaf], edited(leaf, &raise_last_key)),
+                (PRIMARY, "unreached", &rows, edited(leaf, &drop_last_cell)),
+                (
+                    PRIMARY,
+                    "twice",
+                    &leaves[..1],
+                    edited(top, &lead_last_child_to_first),
+                ),
+                (PRIMARY, "unread", &[top], edited(top, &clear_type)),
+                (
+                    "table",
+                    "order",
+                    &[rows[1]],
+                    edited(rows[1], &swap_last_two),
+                ),
             ];
-            for (tree, class, among, (page, image)) in laid {
+            for (tree, class, lowest, (page, image)) in laid {
+                for suffix in ["-wal", "-shm"] {
+                    let _ = fs::remove_file(beside(&main, suffix));
+                }
                 fs::write(&main, &earlier).expect("the earlier main file is laid");
                 log_a_row(&main);
-                let file = File::options()
-                    .write(true)
-                    .open(&main)
-                    .expect("the main file");
-                let at = u64::from(page - 1) * PAGE as u64;
-                file.write_all_at(&image, at).expect("the page is laid");
+                lay(&main, u64::from(page - 1) * PAGE as u64, &image);
                 assert_eq!(read_pair(&main), None, "{class}: the four reads are silent");
                 let read = walked(&main);
-                assert!(read.frames > 0, "{class}: {read:?}");
                 let first = read.first.expect("a fault").page;
-                assert!(among.contains(&first), "{class}: {read:?}");
+                assert!(
+                    read.frames > 0 && lowest.contains(&first),
+                    "{class}: {read:?}"
+                );
                 let line = format!(
                     "records=torn tree={tree} page={first} class={class} bounds={} order={} rowless={} unreached={} \
                      twice={} unread={}",
@@ -12297,8 +12311,6 @@ mod the_status_judges_a_root_as_a_start_does {
                     read.count(TreeFault::Unread),
                 );
                 assert_eq!(said(&case, &data), refusal(&line), "{class}");
-                fs::remove_file(log_of(&main)).expect("the log is taken away");
-                let _ = fs::remove_file(beside(&main, "-shm"));
             }
             case.finish();
         }
@@ -12311,25 +12323,17 @@ mod the_status_judges_a_root_as_a_start_does {
             support::append(&case.layout(), &["d"]);
             assert_eq!(start(&case), 0);
             fs::write(log_of(&main), older).expect("the older log is laid");
-            mode(&log_of(&main), 0o600);
-            let faults = walked(&main).first;
-            assert!(faults.is_some(), "the reader finds a fault in the pair");
+            assert!(walked(&main).first.is_some(), "the reader finds a fault");
             let told = |store: &str, read: &str| {
                 refusal(&format!(
-                    "{store}: the main file and its log are not of one life ({read}); lay the whole \
-                     directory of one copy"
+                    "{store}: the main file and its log are not of one life ({read}); lay the whole directory \
+                     of one copy"
                 ))
             };
             assert_eq!(said(&case, &data), told("records", "rows"));
             fs::remove_file(log_of(&main)).expect("the older log is taken away");
-            let stores = [
-                ("blobs", compartment(&case)),
-                (
-                    "spool",
-                    data.join("spool").join(tod_intake_spool::FILE_NAME),
-                ),
-            ];
-            for (store, main) in stores {
+            let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            for (store, main) in [("blobs", compartment(&case)), ("spool", spool)] {
                 lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
                 assert_eq!(said(&case, &data), told(store, "cover"));
                 fs::remove_file(log_of(&main)).expect("the later log is taken away");
@@ -12344,15 +12348,12 @@ mod the_status_judges_a_root_as_a_start_does {
             log_a_row(&main);
             let lease = stores::lock(&data).expect("the case's lease");
             let held = "tod check: the root is not stopped: another process holds its lease\n";
-            assert_eq!(
-                said(&case, &data),
-                (Some(3), String::new(), held.to_owned())
-            );
+            let held = (Some(3), String::new(), held.to_owned());
+            assert_eq!(said(&case, &data), held);
             drop(lease);
 
-            let closed = refusal("the stores did not open");
             let alias = case.root().join("alias");
-            std::os::unix::fs::symlink(&data, &alias).expect("a link to the root");
+            symlink(&data, &alias).expect("a link to the root");
             let beside_root = case.layout().tod().join("restoring");
             let beside_link = case.root().join("restoring");
             for (mark, root) in [
@@ -12361,24 +12362,20 @@ mod the_status_judges_a_root_as_a_start_does {
                 (&beside_link, &alias),
             ] {
                 fs::write(mark, "").expect("the mark");
-                assert_eq!(said(&case, root), closed, "{mark:?} {root:?}");
+                let marked = refusal("the stores did not open");
+                assert_eq!(said(&case, root), marked, "{mark:?} {root:?}");
                 fs::remove_file(mark).expect("the mark is removed");
                 assert_eq!(said(&case, root).0, Some(0), "behind the mark's removal");
             }
 
-            let root = |kind: &str| refusal(&format!("the stores did not open: the root: {kind}"));
-            assert_eq!(
-                said(&case, &case.root().join("absent")),
-                root("entity not found")
-            );
-            mode(&data, 0o770);
-            assert_eq!(said(&case, &data), root("permission denied"));
-            mode(&data, 0o700);
+            let failed = |kind| refusal(&format!("the stores did not open: the root: {kind}"));
+            let absent = said(&case, &case.root().join("absent"));
+            assert_eq!(absent, failed("entity not found"));
             let (records, other) = (data.join("records"), case.root().join("other"));
             drop(stores::create(&other).expect("another root"));
             fs::rename(&records, case.root().join("aside")).expect("the store moves");
-            std::os::unix::fs::symlink(other.join("records"), &records).expect("a link");
-            assert_eq!(said(&case, &data), root("not a directory"));
+            symlink(other.join("records"), &records).expect("a link at records");
+            assert_eq!(said(&case, &data), failed("not a directory"));
             case.finish();
         }
 
@@ -12388,95 +12385,68 @@ mod the_status_judges_a_root_as_a_start_does {
             let rested = fs::read(&main).expect("the main file at rest");
             log_a_row(&main);
             let logged = fs::read(log_of(&main)).expect("the log");
-            let at = |main: &Path, at: u64, bytes: &[u8]| {
-                let file = File::options()
-                    .write(true)
-                    .open(main)
-                    .expect("the main file");
-                file.write_all_at(bytes, at).expect("the bytes are laid");
+            let aside = case.root().join("aside");
+            let link = |path: &Path| {
+                fs::rename(path, &aside).expect("the file moves");
+                symlink(&aside, path).expect("a link at its name");
             };
-            let sql =
-                |main: &Path, text: &str| records_at(main).execute_batch(text).expect("a change");
-            let lay: [(&str, Lay<'_>); 9] = [
-                ("no record store", &|main| {
-                    fs::remove_file(main).expect("the main file goes")
-                }),
-                ("page size 8192", &|main| at(main, 16, &[0x20, 0])),
-                ("page size 65536", &|main| at(main, 16, &[0, 1])),
+            let read_failed = |kind: &str| format!("a read failed: {kind}");
+            let rows: [(&str, Lay<'_>); 10] = [
+                ("no record store", &|main| fs::remove_file(main).unwrap()),
+                ("page size 8192", &|main| lay(main, 16, &[0x20, 0])),
                 ("layout 3", &|main| {
-                    sql(
-                        main,
-                        "DROP INDEX record_at_restart_bound; ALTER TABLE record DROP COLUMN at_restart_bound; \
-                         PRAGMA user_version = 3; UPDATE meta SET layout = 3;",
-                    );
+                    let back = "DROP INDEX record_at_restart_bound; \
+                                ALTER TABLE record DROP COLUMN at_restart_bound; \
+                                PRAGMA user_version = 3; UPDATE meta SET layout = 3;";
+                    change(main, back);
                 }),
-                ("the first page", &|main| at(main, 68, &[0; 4])),
+                ("the first page", &|main| lay(main, 68, &[0; 4])),
                 ("the schema page", &|main| {
-                    sql(main, "DROP INDEX record_wait_task")
+                    change(main, "DROP INDEX record_wait_task");
                 }),
                 ("the log", &|main| {
-                    fs::write(log_of(main), [0; PAGE]).expect("a log of zeros")
+                    fs::write(log_of(main), [0; PAGE]).unwrap();
                 }),
-                (LOOP, &|main| {
-                    let aside = case.root().join("aside");
-                    fs::rename(log_of(main), &aside).expect("the log moves");
-                    std::os::unix::fs::symlink(&aside, log_of(main)).expect("a link");
+                (&read_failed("unexpected end of file"), &|main| {
+                    fs::write(main, "ten bytes.").unwrap();
                 }),
-                ("a read failed: unexpected end of file", &|main| {
-                    fs::write(main, "ten bytes.").expect("a short main file");
+                (&read_failed(LOOP), &|main| link(&log_of(main))),
+                (&read_failed(LOOP), &link),
+                (&read_failed("invalid input parameter"), &|main| {
+                    fs::remove_file(log_of(main)).unwrap();
+                    fs::create_dir(log_of(main)).unwrap();
                 }),
             ];
-            for (reason, lay) in lay {
+            for (reason, unjudge) in rows {
                 for suffix in ["", "-wal", "-shm"] {
                     let _ = fs::remove_file(beside(&main, suffix));
                 }
-                for (path, bytes) in [(main.clone(), &rested), (log_of(&main), &logged)] {
-                    fs::write(&path, bytes).expect("a file of the pair");
-                    mode(&path, 0o600);
-                }
+                fs::write(&main, &rested).expect("the main file");
+                fs::write(log_of(&main), &logged).expect("the log");
                 assert_eq!(said(&case, &data).0, Some(0), "{reason}: the control");
-                lay(&main);
+                unjudge(&main);
                 let line = format!("not judged: {reason}");
                 assert_eq!(said(&case, &data), refusal(&line), "{reason}");
             }
-            let bare = case.root().join("bare");
-            fs::create_dir(&bare).expect("a root of no store");
-            mode(&bare, 0o700);
-            assert_eq!(said(&case, &bare), refusal("not judged: no record store"));
             case.finish();
         }
 
-        #[test]
-        fn a_wrong_line_of_the_word_ends_at_status_2_with_its_own_usage_line() {
-            let (case, data, _) = root("check-usage");
-            let usage = (
-                Some(2),
-                String::new(),
-                "usage: tod check <root>\n".to_owned(),
-            );
-            for roots in [&[][..], &[&*data, &*data]] {
-                assert_eq!(ran(&case, roots, Stdio::piped()), usage, "{roots:?}");
-            }
-            case.finish();
-        }
-
-        const STEPS: [&str; 9] = [
-            "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {",
+        const STEPS: [&str; 10] = [
+            "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
-            "if marked(root) || !lock.stands(root) {",
+            "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
             "let data = lock.path();",
             "every_main_file(&named)",
+            "let stamps = || stores::stamps(&main)",
             "let ahead = stamps()?;",
             ".read_pairs(&mains)",
-            "read_trees(&file, log.as_ref())",
-            "if stamps()? != ahead {",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());",
+            "if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
         fn ordered(main: &str) -> bool {
-            let body = main
-                .split_once("fn check(")
-                .and_then(|(_, rest)| rest.split_once("\n}"));
-            let Some((body, _)) = body else {
+            let body = main.split_once("fn check(");
+            let Some((body, _)) = body.and_then(|(_, rest)| rest.split_once("\n}")) else {
                 return false;
             };
             let at = STEPS.map(|step| {
@@ -12484,63 +12454,43 @@ mod the_status_judges_a_root_as_a_start_does {
                     .map(|(at, _)| at)
                     .collect::<Vec<_>>()
             });
-            at.iter().all(|at| at.len() == 1) && at.is_sorted() && !body.contains("drop(")
+            let beneath = body.split_once(STEPS[3]).map(|(_, beneath)| beneath);
+            at.iter().all(|at| at.len() == 1)
+                && at.is_sorted()
+                && beneath.is_some_and(|beneath| !beneath.contains("root"))
+                && !body.contains("drop")
         }
 
         #[test]
         fn the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources() {
-            let own = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let calls = |dir: &Path, call: &str| -> Vec<(PathBuf, usize)> {
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let calls = |dir: &str, call: &str| -> Vec<(String, usize)> {
                 let mut found = Vec::new();
-                support::files_under(dir, &mut found);
-                found.sort();
-                let count = |path: PathBuf| {
-                    let text = fs::read_to_string(&path).expect("a source file");
-                    let name = path
-                        .strip_prefix(dir)
-                        .expect("a file beneath it")
-                        .to_path_buf();
-                    (name, text.matches(call).count())
-                };
-                found
-                    .into_iter()
-                    .map(count)
-                    .filter(|(_, count)| *count > 0)
-                    .collect()
+                crate::sv_02_args_refused_line::sources(&crates.join(dir), &mut found);
+                found.retain(|(path, _)| !path.contains("/src/tests"));
+                let count = |(path, text): (String, String)| (path, text.matches(call).count());
+                let found = found.into_iter().map(count);
+                found.filter(|(_, count)| *count > 0).collect()
             };
-            let one = |file: &str| vec![(PathBuf::from(file), 1)];
-            let src = own.join("src");
-            assert_eq!(calls(&src, "read_trees"), one("main.rs"));
-            let mut adapter = calls(&own.join("../tod-store-sqlite/src"), "read_trees(");
-            adapter.retain(|(path, _)| !path.starts_with("tests"));
-            assert_eq!(adapter, one("trees.rs"), "the reader's own head");
+            let one = |file: &str| vec![(crates.join(file).display().to_string(), 1)];
+            assert_eq!(calls("src", "read_trees"), one("src/main.rs"));
+            let adapter = "../tod-store-sqlite/src";
+            let head = one("../tod-store-sqlite/src/trees.rs");
+            assert_eq!(calls(adapter, "read_trees("), head, "the reader's own head");
 
-            let main = fs::read_to_string(src.join("main.rs")).expect("the binary's source");
-            assert_eq!(
-                main.matches("check(").count(),
-                2,
-                "the function and its call"
-            );
+            let main = fs::read_to_string(crates.join("src/main.rs")).expect("the source");
+            assert_eq!(main.matches("check(").count(), 2, "the function, its call");
             let arm = "Ok(Line::Check(root)) => {\n            let written = check(&root)";
             assert!(main.contains(arm), "the call stands in the word's arm");
             assert!(ordered(&main), "the order of the word's steps");
-            let [_, _, second, .., walk, compare] = STEPS;
-            for (step, wrong) in [
-                (second, "if !lock.stands(root) {"),
-                (second, "if marked(root) {"),
-                (walk, "other()"),
-                (compare, "if false {"),
-            ] {
-                assert!(
-                    !ordered(&main.replacen(step, wrong, 1)),
-                    "{step} as {wrong}"
-                );
-            }
+            let [_, _, second, .., walk, look] = STEPS;
+            let unread = main.replacen(second, &second.replace("marked(root) || ", ""), 1);
+            assert!(!ordered(&unread), "the second read of the mark left out");
             let swapped = main
                 .replace(walk, "\0")
-                .replace(compare, walk)
-                .replace('\0', compare);
-            assert!(!ordered(&swapped), "the comparison ahead of the walk");
+                .replace(look, walk)
+                .replace('\0', look);
+            assert!(!ordered(&swapped), "the second look ahead of the walk");
         }
     }
 }

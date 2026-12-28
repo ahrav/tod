@@ -390,7 +390,7 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     file.set_len(CUT)
 }
 
-fn beside(main: &Path, suffix: &str) -> PathBuf {
+pub fn beside(main: &Path, suffix: &str) -> PathBuf {
     let mut path = main.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)
@@ -550,25 +550,15 @@ impl Lock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stamp {
-    inode: u64,
-    length: u64,
-    changed: (i64, i64),
-}
+/// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
+pub type Stamp = (u64, u64, i64, i64);
 
 /// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
 pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
     let stamp = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(|found| {
-            Some(Stamp {
-                inode: found.ino(),
-                length: found.len(),
-                changed: (found.ctime(), found.ctime_nsec()),
-            })
-        }),
+        found => found.map(|at| Some((at.ino(), at.len(), at.ctime(), at.ctime_nsec()))),
     };
     Ok([stamp("")?, stamp("-wal")?, stamp("-shm")?])
 }
@@ -825,8 +815,8 @@ mod tests {
     use tod_store_sqlite::system_clock;
 
     use super::{
-        BLOBS, Error, Place, RECORDS, Scratch, Stamp, Unremoved, closed, create_with,
-        restore_private, stamps,
+        BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+        stamps,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -2540,35 +2530,19 @@ mod tests {
         }
         let made = names.each_ref().map(|name| {
             let found = fs::symlink_metadata(name).expect("the file's metadata");
-            Some(Stamp {
-                inode: found.ino(),
-                length: found.size(),
-                changed: (found.ctime(), found.ctime_nsec()),
-            })
+            let [seconds, nanos] = [found.ctime(), found.ctime_nsec()];
+            Some((found.ino(), found.size(), seconds, nanos))
         });
         let read = stamps(&main).expect("three files");
         assert_eq!(read, made);
         for at in 0..names.len() {
-            let stamp = made[at].expect("a made stamp");
-            let (inode, length, (seconds, nanos)) = (stamp.inode, stamp.length, stamp.changed);
+            let (inode, length, seconds, nanos) = made[at].expect("a made stamp");
             for moved in [
                 None,
-                Some(Stamp {
-                    inode: inode + 1,
-                    ..stamp
-                }),
-                Some(Stamp {
-                    length: length + 1,
-                    ..stamp
-                }),
-                Some(Stamp {
-                    changed: (seconds + 1, nanos),
-                    ..stamp
-                }),
-                Some(Stamp {
-                    changed: (seconds, nanos ^ 1),
-                    ..stamp
-                }),
+                Some((inode + 1, length, seconds, nanos)),
+                Some((inode, length + 1, seconds, nanos)),
+                Some((inode, length, seconds + 1, nanos)),
+                Some((inode, length, seconds, nanos ^ 1)),
             ] {
                 let mut behind = made;
                 behind[at] = moved;
