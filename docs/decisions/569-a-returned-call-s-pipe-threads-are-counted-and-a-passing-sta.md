@@ -160,9 +160,13 @@ number, since no case makes the host run short. It stands behind the admission a
   thread fail either.
 - No case observes a reader in the middle of an append at its attempt's return. A case holds the buffer in such a
   reader's place and reads it empty behind the attempt's release.
-- No case can read a thread's own memory. A build whose reader keeps a private copy of its bytes beside the buffer turns
-  no case red.
-- No case refuses memory to a reader. The reader reserves room ahead of an append, so a refusal is a failed read there. A
-  build that aborts instead turns no case red.
+- No case can read a thread's own memory. A build whose reader keeps a private copy of all its bytes beside the buffer
+  turns `a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go` red, by the resident size of the
+  whole process. A private copy that stays well under that case's 32 MiB, or that goes at the first read behind the
+  attempt's return, turns no case red.
+- One case refuses memory to a reader, by an address-space limit on its own process. The reader reserves room ahead of an
+  append, so a refusal is a failed read there. A build that aborts instead turns
+  `a_reader_that_the_host_refuses_memory_ends_with_the_error` red. That case runs a reader with no attempt around it, so
+  none observes how an attempt ends when its reader is refused memory.
 - Tod's trace stores the class alone, so it does not tell a start held for a shortage from a call at the bound. The
   fault's detail is the same for both.
