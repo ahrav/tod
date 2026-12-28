@@ -5,7 +5,7 @@ Ticket 606, milestone SU2 of issue #603. On a root that holds projects, the admi
 project a bundle is stored, bound and paid for. The worker and every reader of a source cover each project's source. The
 launch refuses a task whose scope reads beyond the task's own compartment. This file stands beside
 `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` and ends three of its statements, named below.
-`TOD_PROJECTS` unset leaves every answer, row and line as it was.
+A root with no project keeps every answer, row and line. The launch's check alone runs for every task.
 
 ## The path word
 
@@ -50,11 +50,12 @@ their form. The order of the gate's judgments and its one refusal stand, so the 
 **The key space of a feed and of a job's result.** On a root with projects a feed's delivery stands under its project's
 source and a job's result under `triage`, so the two share no key space. On a root with no project they share `triage`, and
 so they do on a gained root under the build of ticket 605 alone. There limit L8 of ticket 552 stands, a delivery under the
-digits of a job's id.
+digits of a job's id. A `dst` delivery that `triage` took ahead of the first gain keeps its key there, so L8 stands for
+those ids behind the gain too.
 
 ## The worker's list
 
-`Stepper::listing` gives the worker `triage` and then each project's source in ascending order of the labels, each with
+`Stepper::for_projects` gives the worker `triage` and then each project's source in ascending order of the labels, each with
 its own budget of deliveries a pass. The list is built ahead of the gain from the configured projects. `Stepper::under`
 keeps its signature and lists no project. A job's result still arrives under `triage` and settles a project task's wait,
 since both stand in one compartment. Bind and spend change no line: a task takes its event's scope, and a call reads that
@@ -71,9 +72,16 @@ scope's own cap.
 | `tod replace-spool` | refuses while a project's delivery is unacknowledged, counts a project's used range as used, and prints one further line for each project |
 
 A word knows the projects from the stored rows, so it needs no name in its environment. Where those rows do not read,
-`status` ends with `the status read failed`, and `replace-spool` makes nothing and says that the stored projects did not
-read. The landed lines that name `intake` or `triage` keep their bytes. The health document's `sources` still lists
-`triage` and `intake` alone; a member for the projects is the next milestone's.
+`status` ends with `the status read failed`, and `replace-spool` makes nothing. That word gains three texts, each ahead of
+` found=<list>`:
+
+- `the stored projects did not read`
+- `the positions of <label> of <name> did not read: <error>`
+- `deliveries of the spool's source <label> of <name> are not acknowledged (acknowledged=<acked> last=<last>); run the
+  configured service to acknowledge the deliveries, stop it, and retry replace-spool`
+
+The landed lines that name `intake` or `triage` keep their bytes. The health document's `sources` still lists `triage` and
+`intake` alone; a member for the projects is the next milestone's.
 
 ## The launch's check
 
@@ -89,6 +97,12 @@ that does not know the form reads it as an opaque key. Reader and writer land to
 stores and serves the landed bytes. The way back from a gain is the copy of the stores of file 605 (SL10). No served root
 sets `TOD_PROJECTS` under this build (SA3): a report line gains its project in the next milestone.
 
+**Beside the build of ticket 605.** It is the one other build that serves a gained root. It refuses an entry with a word
+as `outside its form`. With the words taken out it starts, takes in no project's source, and its `replace-spool` retires a
+spool over a project's unread deliveries, which were answered 202. So it is no way back from this build. This build in turn
+refuses a text of that build with two or more entries and no word, as `two entries with no path word`; the refusal
+`TOD_PROJECTS lacks <entries>` prints entries with no word, since no word is stored.
+
 ## The reading that was weighed and left
 
 The door could compare the admitted principal with a configured value for each project. It is not built. That would be a
@@ -99,7 +113,8 @@ mapping from a principal to an action on the host, which two landed files rule o
   no mapping from a principal to an action and no default caller."
 - `218-the-principal-is-one-header-read-on-a-verified-connection-al.md`: "The host judges no form of the value."
 
-Both keep their bytes and their force. A project word in the envelope is left out too: a body would then pick its own
+Both keep their bytes and their force, as does the project's security policy, under which authorization is checked for each
+action beside the caller's identity. A project word in the envelope is left out too: a body would then pick its own
 project.
 
 ## The sentences this widens
@@ -146,6 +161,14 @@ issue #533.
   the same path of the same deployment.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "A key is unique inside its source, and a held
   event gets no task." It holds as it stands, and the labelled key rests on it: one `id` on two paths is two deliveries.
+- The same file: "On a judged service root whose store holds `triage`, `tod status` and the operator endpoint raise and
+  print the stale and old-work alerts of `triage` alone." They raise and print those of each project's source as well.
+- The same file: "`tod replace-spool` refuses while a `triage` delivery stands unacknowledged, and it finds nothing to
+  replace only where both sources have their whole range left." It refuses over a project's delivery too, and a range that
+  a project alone used is replaced.
+- `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "`status` on a service's data directory, and the
+  answer of the operator's endpoint to `status`, print two lines behind the fleet's lines and ahead of the `service` line:"
+  One further `spool` line for each stored project stands between those two.
 
 Three statements of file 605 end with this build: that a third part of an entry is outside the form, that no worker reads
 a project's source, so `tod status` shows it stale 60 seconds behind the gain, and that `tod replace-spool` reads no
@@ -163,6 +186,8 @@ project's source.
   project's path binds tasks under that project's share and can take that project's delivery ids first.
 - **SL5.** A path word stands in no stored row. A changed word, or a change of which project has none, moves that path's
   later deliveries under another project's source and cap, and no start sees it.
+  A delivery taken ahead of such a change and sent again to the same path is then a second event, under the other project.
+  Sent to its own project's new path it is a repeat, since its key rests on the project's name.
 - **SL7.** A delivery that the root took ahead of the first gain and that its sender sends again behind it is a second
   event. A bundle gets a task under the project, which ends as a `repeat` with no session where the first one's report
   stands confirmed, and is judged in a session otherwise. A held body then stands twice, once under its bare key and once
@@ -171,7 +196,9 @@ project's source.
 - **SL8.** The projects share one worker, which runs one session at a time, one spool with one size budget and one held
   source. A backlog of one project delays the other's sessions by the passes of its runs. A task whose calls are denied
   rests at the restart bound. A burst on one path can bring the other's posts to 503. The held source grows by one event
-  for each held body of either project.
+  for each held body of either project. The projects also share the units of each region's window (`TOD_REGION_UNITS`) and
+  the listener's eight workers, so one project's sessions can make the other's calls read `Overloaded`, and a burst can
+  hold the other's posts until the front's deadline.
 - What waited under `triage` at the first gain ends under the triage root, with a report line of the landed bytes, and
   spends under that root's own cap (SL6 of file 605).
 

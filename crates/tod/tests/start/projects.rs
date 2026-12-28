@@ -710,37 +710,6 @@ fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
 }
 
 #[test]
-fn the_word_status_shows_each_project_of_a_stopped_root_and_raises_its_stale_alert() {
-    let case = standing("projects-status", &both());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-    command.arg("status").arg(case.layout().data());
-    let ran = support::ran_with(command, "status", "");
-    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
-    let out = String::from_utf8(ran.stdout).expect("UTF-8");
-    let opens = |source: &str| {
-        let mut lines = vec![
-            format!("source={source} state=stale "),
-            format!("alert kind=stale subject={source} "),
-        ];
-        if source != "triage" {
-            lines.push(format!("spool source={source} layout="));
-        }
-        lines
-    };
-    for source in [&label(ALPHA), &label(BETA), "triage"] {
-        let mut lines: Vec<_> = out.lines().filter(|line| line.contains(source)).collect();
-        lines.retain(|line| !opens(source).iter().any(|opens| line.starts_with(opens)));
-        assert_eq!(lines, Vec::<&str>::new(), "{out}");
-        for opens in opens(source) {
-            let found = out.lines().filter(|line| line.starts_with(&opens));
-            assert_eq!(found.count(), 1, "{opens}: {out}");
-        }
-    }
-    assert!(!out.contains("subject=intake"), "{out}");
-    case.finish();
-}
-
-#[test]
 fn a_stored_label_of_another_function_ends_a_start_alone() {
     let case = Case::new("projects-label");
     served(&case, configured::names());

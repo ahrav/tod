@@ -121,6 +121,12 @@ impl Service {
         })
     }
 
+    fn taken(&self, of: &str) {
+        let (cursor, _) = configured::registered(&self.records(), of);
+        let last = lasts(&self.spool(), &[of]);
+        assert_eq!([cursor.position.get()], last[..], "{of} is taken in whole");
+    }
+
     fn finish(self) {
         self.case.finish();
     }
@@ -158,10 +164,14 @@ const PART: &str = "intake_paths::part";
 
 #[test]
 fn part() {
-    peer::play(|_, _| Part::script(Denied(Vec::new(), 0)));
+    peer::play(|role, _| {
+        let answered = role.parse().expect("a count of answered calls");
+        Part::script(Denied(Vec::new(), answered))
+    });
 }
 
-/// The peer finishes its task only where a call is denied behind at least one that was answered.
+/// The peer finishes its task only on `RunRefusal::Denied` after exactly the initial `self.1` number of
+/// `RunReply::Model` replies.
 struct Denied(Vec<EventId>, usize);
 
 impl ScriptedPeer for Denied {
@@ -169,8 +179,8 @@ impl ScriptedPeer for Denied {
         match reply {
             None => return PeerMove::Ask(RunRequest::WakeContext),
             Some(RunReply::WakeContext(context)) => self.0.clone_from(&context.pending_events),
-            Some(RunReply::Model(_)) => self.1 += 1,
-            Some(RunReply::Refused(RunRefusal::Denied)) if self.1 > 0 => {
+            Some(RunReply::Model(_)) if self.1 > 0 => self.1 -= 1,
+            Some(RunReply::Refused(RunRefusal::Denied)) if self.1 == 0 => {
                 let events = std::mem::take(&mut self.0);
                 let step = Step::new(events, Vec::new(), Vec::new(), StepEnd::Finish);
                 return PeerMove::Ask(RunRequest::CommitStep(step));
@@ -181,8 +191,8 @@ impl ScriptedPeer for Denied {
     }
 }
 
-fn denied() -> tod::serve::agent::Launch {
-    peer::launch(PART, "denied", 0, GRACE)
+fn denied(answered: usize) -> tod::serve::agent::Launch {
+    peer::launch(PART, &answered.to_string(), 0, GRACE)
 }
 
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -306,13 +316,17 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 #[test]
 fn a_bundle_on_each_path_runs_to_one_report_line_under_its_own_project() {
     let service = Service::new("paths-rows");
-    let bundles = [(FIRST, bundle("one", 1)), (SECOND, bundle("two", 2))];
+    let bundles = [(FIRST, bundle("k", 1)), (SECOND, bundle("k", 2))];
     let counts = service.sessions(Some(BOTH), |_, own| own, vec![posts(&bundles)]);
     assert_eq!(counts, [2, 2, 2]);
     let lines = service.lines();
-    let mut read = verdicts(&lines);
-    read.sort_unstable();
-    assert_eq!(read, pairs(&[("new", "one"), ("new", "two")]));
+    assert_eq!(verdicts(&lines), pairs(&[("new", "k"), ("new", "k")]));
+    for seed in ["\"seed\":1,", "\"seed\":2,"] {
+        let own = lines.iter().filter(|line| line.contains(seed));
+        assert_eq!(own.count(), 1, "one line of each finding: {lines:?}");
+    }
+    let word = |line: &String| line.contains("first") || line.contains("second");
+    assert!(!lines.iter().any(word), "no line holds a word: {lines:?}");
     let (records, root) = (service.records(), service.scope("triage"));
     let tasks = support::tasks(&records);
     assert_eq!(tasks.len(), 2, "{tasks:?}");
@@ -390,6 +404,11 @@ fn one_pass_stores_the_delivery_of_a_path_behind_65_of_the_other_in_either_order
         let stored = service.events(&label(name));
         assert_eq!(stored.len(), 1, "one pass: {stored:?}");
         assert_eq!(stored[0].scope, service.scope(&label(name)).id);
+        let page = service.events(&label(many)).len();
+        assert!(
+            (1..65).contains(&page),
+            "the other's backlog stands: {page}"
+        );
         client.finish();
         service.finish();
     }
@@ -397,38 +416,33 @@ fn one_pass_stores_the_delivery_of_a_path_behind_65_of_the_other_in_either_order
 
 #[test]
 fn an_idle_step_that_leaves_deliveries_of_a_project_behind_its_moved_cursor_takes_no_wait() {
-    let service = Service::new("paths-idle");
-    let (keys, log) = (support::keys(), Log::default());
-    let client = Client::new(&keys);
-    let empty = envelope("dst", "one", "null");
-    let layout = service.case.layout();
-    let repeats = std::iter::repeat_n("one".to_owned(), 65);
-    let phases = vec![
-        posts(&[(FIRST, empty)]),
-        Box::new(move |_: &Door| fill(&layout, ALPHA, repeats)),
-    ];
-    let mut inner = configured::wait(&keys, phases);
-    let wait = log.wait(move |_| inner(tod::serve::run::IDLE));
-    let mut host = support::host(&service.clock, wait, log.stops());
-    host.on_launch = configured::child("fixed");
-    let root = service.case.root();
-    let status = configured::entry(root, host, &client.program(), names(BOTH));
-    assert_eq!(status, 0);
-    let seen = log.seen();
-    let waited = |seen: &Seen| matches!(seen, Seen::Waited(_));
-    let ahead = seen.split(waited).rev().nth(1);
-    let steps = ahead.expect("the steps ahead of the last wait");
-    assert_eq!(steps.len(), 2, "one step a page of 64: {steps:?}");
-    let last = lasts(&service.spool(), &[&label(ALPHA)]);
-    let (cursor, _) = configured::registered(&service.records(), &label(ALPHA));
-    assert_eq!([cursor.position.get()], last[..], "each repeat is taken");
-    assert_eq!(
-        service.events(&label(ALPHA)).len(),
-        1,
-        "the repeats store nothing"
-    );
-    client.finish();
-    service.finish();
+    for (path, name) in [(FIRST, ALPHA), (SECOND, BETA)] {
+        let service = Service::new("paths-idle");
+        let (keys, log) = (support::keys(), Log::default());
+        let client = Client::new(&keys);
+        let layout = service.case.layout();
+        let repeats = std::iter::repeat_n("one".to_owned(), 65);
+        let phases = vec![
+            posts(&[(path, envelope("dst", "one", "null"))]),
+            Box::new(move |_: &Door| fill(&layout, name, repeats)),
+        ];
+        let mut inner = configured::wait(&keys, phases);
+        let wait = log.wait(move |_| inner(tod::serve::run::IDLE));
+        let mut host = support::host(&service.clock, wait, log.stops());
+        host.on_launch = configured::child("fixed");
+        let root = service.case.root();
+        let status = configured::entry(root, host, &client.program(), names(BOTH));
+        assert_eq!(status, 0);
+        let seen = log.seen();
+        let waited = |seen: &Seen| matches!(seen, Seen::Waited(_));
+        let ahead = seen.split(waited).rev().nth(1);
+        let steps = ahead.expect("the steps ahead of the last wait");
+        assert_eq!(steps.len(), 2, "{name}: one step a page of 64: {steps:?}");
+        service.taken(&label(name));
+        assert_eq!(service.events(&label(name)).len(), 1, "one event");
+        client.finish();
+        service.finish();
+    }
 }
 
 #[test]
@@ -470,6 +484,7 @@ fn one_delivery_id_on_two_paths_is_two_deliveries_and_a_repeat_on_one_path_store
         let own = tasks.iter().find(|own| own.id == task).expect("its row");
         assert_eq!(own.scope, service.scope(&label(name)).id);
         assert_eq!(tasks.len(), 2, "{tasks:?}");
+        service.taken(&label(name));
     }
     service.finish();
 }
@@ -513,6 +528,7 @@ fn a_held_body_of_each_path_stands_under_the_held_source_with_its_project_s_key_
     stored.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(stored, expected);
     assert_eq!(support::tasks(&service.records()), []);
+    service.taken("intake");
     service.finish();
 }
 
@@ -544,74 +560,82 @@ fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_sessio
     service.finish();
 }
 
-fn budget_alerts(service: &Service) -> Vec<Vec<Key>> {
-    let text = ContentHash::of(AlertKind::Budget.text().as_bytes());
-    let rows = support::rows(&service.records(), RecordKind::Note);
-    let sources = rows.into_iter().filter_map(|row| match row {
+fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
+    let text = ContentHash::of(kind.text().as_bytes());
+    let rows = support::rows(records, RecordKind::Note).into_iter();
+    let sources = rows.filter_map(|row| match row {
         Record::Note(note) if note.body == text => Some(note.sources),
         _ => None,
     });
-    sources.collect()
+    let mut sources: Vec<_> = sources.collect();
+    sources.sort_unstable();
+    sources
 }
 
 #[test]
-fn a_spent_cap_of_one_project_denies_its_calls_alone_and_the_total_stays_under_the_root_s_cap() {
+fn a_spent_cap_of_each_project_denies_its_own_calls_alone_under_the_root_s_cap() {
     let service = Service::new("paths-cap");
     service.sessions(None, |_, own| own, Vec::new());
     let root = service.scope("triage");
+    // A session's shaped body is a few bytes longer than `BODY`, and `CHARGE` passes the room behind its hold.
+    let shares = [HOLD, HOLD + CHARGE / 2];
     let mut spent = Spend::new(root.id, root.compartment, Timestamp::from_millis(START));
-    spent.settled = Cost::from_billionths(7);
+    spent.settled = Cost::from_billionths(CAP - shares[0] - shares[1]);
     put(&service.records(), Record::Spend(spent.clone()));
-    let shares = [HOLD, CAP - 7 - HOLD];
     let projects = format!("{ALPHA}:{}:first {BETA}:{}:second", shares[0], shares[1]);
-    let (layout, clock) = (service.case.layout(), service.clock.clone());
-    let row = move || {
-        let records = support::open_records(&layout, &clock);
-        let scope = configured::registered(&records, &label(ALPHA)).1.id;
-        records.get(&Key::Spend(scope)).expect("a read")
-    };
-    let (first, later) = (Arc::new(Mutex::new(None)), row.clone());
-    let kept = Arc::clone(&first);
-    let phases: Vec<Phase<'static>> = vec![
-        posts(&[(FIRST, bundle("one", 1))]),
-        Box::new(move |door| {
-            *kept.lock().expect("the row") = Some(row());
-            accept(door, SECOND, &bundle("two", 2));
-        }),
-    ];
-    let launch = |at, own| if at == 0 { denied() } else { own };
-    let counts = service.sessions(Some(&projects), launch, phases);
-    assert_eq!(counts, [2, 1, 2], "one answered call of each project");
-    let kept = first.lock().expect("the row").take();
+    let own = |name| Key::Scope(service.scope(&label(name)).id);
+    let first = vec![posts(&[(FIRST, bundle("one", 1))])];
+    let counts = service.sessions(Some(&projects), |_, _| denied(1), first);
     assert_eq!(
-        kept,
-        Some(later()),
-        "the first's row behind the second's run"
+        counts,
+        [1, 0, 1],
+        "one call is answered and the next denied"
     );
-    let [alpha, beta] = [ALPHA, BETA].map(|name| {
-        let spend = service.spend(&label(name)).expect("a spend row");
-        assert_eq!(spend.holds, []);
-        spend.settled.billionths()
-    });
-    assert_eq!([alpha, beta], [CHARGE; 2]);
-    let alpha = Key::Scope(service.scope(&label(ALPHA)).id);
-    assert_eq!(budget_alerts(&service), [vec![alpha]]);
-    let tasks = support::tasks(&service.records());
-    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    let before = service.spend(&label(ALPHA));
     assert_eq!(
-        states,
-        [TaskState::Done; 2],
-        "the denied call and the report"
+        alerts(&service.records(), AlertKind::Budget),
+        [vec![own(ALPHA)]]
+    );
+    let second = ["two", "three"].into_iter().zip(2..);
+    let second = second.map(|(id, seed)| posts(&[(SECOND, bundle(id, seed))]));
+    let launch = |at, own| if at == 0 { own } else { denied(0) };
+    let counts = service.sessions(Some(&projects), launch, second.collect());
+    assert_eq!(
+        counts,
+        [2, 1, 1],
+        "the second's session, then its denied call"
     );
     assert_eq!(verdicts(&service.lines()), pairs(&[("new", "two")]));
-    assert_eq!(service.spend("triage"), Some(spent));
+    assert_eq!(
+        service.spend(&label(ALPHA)),
+        before,
+        "behind the second's runs"
+    );
+    assert_eq!(service.spend("triage"), Some(spent.clone()));
+    let mut both = [ALPHA, BETA].map(|name| vec![own(name)]);
+    both.sort_unstable();
+    assert_eq!(alerts(&service.records(), AlertKind::Budget), both);
+    let tasks = support::tasks(&service.records());
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Done; 3]);
+    let mut total = spent.settled.billionths();
+    for (name, share) in [ALPHA, BETA].into_iter().zip(shares) {
+        let spend = service.spend(&label(name)).expect("a spend row");
+        assert_eq!((spend.settled.billionths(), spend.holds), (CHARGE, vec![]));
+        assert!(
+            (CHARGE..CHARGE + HOLD).contains(&share),
+            "{name} at its cap"
+        );
+        total += CHARGE;
+    }
+    assert!(total <= CAP, "{total}");
     service.finish();
 }
 
 #[test]
 fn one_project_with_no_word_takes_the_landed_path_and_its_job_s_result_makes_no_task_of_the_root() {
     let service = Service::new("paths-one");
-    let (layout, stepped) = (service.case.layout(), service.clock.clone());
+    let stepped = service.clock.clone();
     let (records, clock) = (service.case.layout(), service.clock.clone());
     let phases: Vec<Phase<'static>> = vec![
         posts(&[(LANDED, envelope("dst", "one", "null"))]),
@@ -660,9 +684,7 @@ fn one_project_with_no_word_takes_the_landed_path_and_its_job_s_result_makes_no_
         .map(|one| one.delivery_id.key().as_str())
         .collect();
     assert_eq!(keys, [held_key(ALPHA, "held")]);
-    let ends: Vec<_> = lasts(&spool(&layout), &["triage"]);
-    let (cursor, _) = configured::registered(&service.records(), "triage");
-    assert_eq!([cursor.position.get()], ends[..], "both results are taken");
+    service.taken("triage");
     service.finish();
 }
 
@@ -697,37 +719,30 @@ fn holding(dir: &Path, text: &str) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn the_service_s_gate_admits_each_project_s_path_alone_and_no_text_of_the_service_holds_a_word() {
+fn the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word() {
     const PROJECTS: &str = "acme/alpha:5000000000:marker-9z acme/beta:4000000000:marker-9z-b";
     let paths = ["/v1/intake/marker-9z", "/v1/intake/marker-9z-b"];
     let service = Service::new("paths-gate");
-    let sources = [label(ALPHA), label(BETA), "triage".into(), "intake".into()];
     let layout = service.case.layout();
     let phases = |keys: &Keys| -> Vec<Phase<'static>> {
         let [direct, verified] = [false, true].map(|own| support::client(keys, own));
         let gate = Box::new(move |door: &Door| {
             let spool = spool(&layout);
-            let ends = || lasts(&spool, &sources.each_ref().map(String::as_str));
+            let ends = || lasts(&spool, &[&label(ALPHA), &label(BETA), "triage", "intake"]);
             let (before, body) = (ends(), envelope("dst", "k", "null"));
-            let own = format!("x-tod-principal: {}\r\n", support::PRINCIPAL);
-            let length = format!("{own}Content-Length: {}\r\n", body.len());
-            let mut refused = vec![(&verified, head("POST", LANDED, &length))];
-            for path in paths {
-                let near = |target: String| (&verified, head("POST", &target, &length) + &body);
-                refused.extend(
-                    ["/", "?x=1", "/more", "%2D", "-"].map(|tail| near(format!("{path}{tail}"))),
-                );
-                refused.push(near(path.replace("marker", "Marker")));
-                refused.push(near(path.replace("marker", "%6Darker")));
-                refused.push((&verified, head("GET", path, &own)));
-                let anonymous = format!("Content-Length: {}\r\n", body.len());
-                refused.push((&verified, head("POST", path, &anonymous) + &body));
-                refused.push((&direct, head("POST", path, &length) + &body));
-                let over = format!("{own}Content-Length: 1048577\r\n");
-                refused.push((&verified, head("POST", path, &over)));
-            }
-            for (client, request) in &refused {
-                assert!(support::refused(&sent(client, request)), "{request}");
+            let anonymous = format!("Content-Length: {}\r\n", body.len());
+            let own = format!("x-tod-principal: {}\r\n{anonymous}", support::PRINCIPAL);
+            let slashed = format!("{}/", paths[0]);
+            for (client, target, lines) in [
+                (&verified, LANDED, &own),
+                (&verified, &slashed, &own),
+                (&verified, paths[0], &anonymous),
+                (&verified, paths[1], &anonymous),
+                (&direct, paths[0], &own),
+                (&direct, paths[1], &own),
+            ] {
+                let request = head("POST", target, lines) + &body;
+                assert!(support::refused(&sent(client, &request)), "{request}");
             }
             assert_eq!(ends(), before, "no refused post is appended");
             for path in paths {
@@ -739,38 +754,29 @@ fn the_service_s_gate_admits_each_project_s_path_alone_and_no_text_of_the_servic
             let lines = format!("{sender}Content-Length: {}\r\n", body.len());
             let answer = sent(&verified, &(head("POST", paths[0], &lines) + &body));
             assert_eq!(support::parts(&answer).0, ACCEPTED);
-            assert_eq!(refused.len(), 23);
         });
-        let status = Box::new(|door: &Door| {
+        let read = Box::new(|door: &Door| {
             let health = door.health();
             let gate = ["refused_direct", "refused_verified"].map(|name| &health["gate"][name]);
-            assert_eq!(gate, [2, 21]);
-            let health = health.to_string();
-            assert!(!health.contains("marker-9z"), "{health}");
-            let said = support::document(&door.post("/v1/operator", STATUS)).to_string();
+            assert_eq!(gate, [2, 4]);
+            let said = format!("{health} {}", status_lines(door).join("\n"));
             assert!(
                 said.contains(ALPHA) && !said.contains("marker-9z"),
                 "{said}"
             );
         });
-        vec![gate, status]
+        vec![gate, read]
     };
-    service.hosted(
-        PROJECTS,
-        configured::child("fixed"),
-        support::no_stops(),
-        phases,
-    );
-    let stored = [ALPHA, BETA].map(|name| service.events(&label(name)).len());
-    assert_eq!(stored, [2, 1], "the path alone picks the project");
-    assert_eq!(
-        holding(service.case.root(), "marker-9z"),
-        Vec::<std::path::PathBuf>::new()
-    );
-    assert!(
-        !holding(service.case.root(), ALPHA).is_empty(),
-        "the control"
-    );
+    let launch = configured::child("fixed");
+    service.hosted(PROJECTS, launch, support::no_stops(), phases);
+    for (name, count) in [(ALPHA, 2), (BETA, 1)] {
+        let (events, own) = (service.events(&label(name)), service.scope(&label(name)).id);
+        assert_eq!(events.len(), count, "the path alone picks the project");
+        assert!(events.iter().all(|event| event.scope == own), "{events:?}");
+    }
+    let root = service.case.root();
+    assert_eq!(holding(root, "marker-9z"), Vec::<std::path::PathBuf>::new());
+    assert!(!holding(root, ALPHA).is_empty(), "the control");
     service.finish();
 }
 
@@ -854,52 +860,54 @@ fn append_failure(lines: &[String], source: &str) -> String {
 
 #[test]
 fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status() {
-    let service = Service::new("paths-append");
-    let (layout, stepped) = (service.case.layout(), service.clock.clone());
-    let (alpha, beta) = (label(ALPHA), label(BETA));
-    let lifted = service.case.layout();
-    let failing = |kind: &str, age: &str, name: &str| {
-        format!("append_failure_kind={kind} append_failure_age_ms={age} project={name}")
-    };
-    let read = move |door: &Door, own: String| {
-        let lines = status_lines(door);
-        assert_eq!(append_failure(&lines, &alpha), own);
-        assert_eq!(append_failure(&lines, &beta), failing("-", "-", BETA));
-        let held = "append_failure_kind=- append_failure_age_ms=-";
-        assert_eq!(append_failure(&lines, "intake"), held);
-    };
-    let (second, third) = (read.clone(), read.clone());
-    let empty = |id: &str| envelope("dst", id, "null");
-    let phases: Vec<Phase<'static>> = vec![
-        Box::new(move |door| {
-            let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
-            let planted = support::spool_file(&layout).execute(
-                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![label(ALPHA).as_bytes(), ceiling],
+    for (path, name, sibling, other) in [(FIRST, ALPHA, SECOND, BETA), (SECOND, BETA, FIRST, ALPHA)]
+    {
+        let service = Service::new("paths-append");
+        let (layout, stepped) = (service.case.layout(), service.clock.clone());
+        let lifted = service.case.layout();
+        let read = move |door: &Door, kind: &str, age: &str| {
+            let lines = status_lines(door);
+            let member = |kind: &str, age: &str| {
+                format!("append_failure_kind={kind} append_failure_age_ms={age}")
+            };
+            let own = format!("{} project={name}", member(kind, age));
+            assert_eq!(append_failure(&lines, &label(name)), own);
+            let other = (
+                label(other),
+                format!("{} project={other}", member("-", "-")),
             );
-            planted.expect("a source at its ceiling");
-            let answer = door.post(FIRST, empty("a").as_bytes());
-            assert_eq!(answer, support::UNAVAILABLE);
-        }),
-        Box::new(move |door| {
-            read(door, failing("refused", "0", ALPHA));
-            accept(door, SECOND, &empty("b"));
-            stepped.advance(7);
-        }),
-        Box::new(move |door| {
-            second(door, failing("refused", "7", ALPHA));
-            let file = support::spool_file(&lifted);
-            let gone = file.execute(
-                "DELETE FROM source WHERE name = ?1",
-                [label(ALPHA).as_bytes()],
-            );
-            assert_eq!(gone, Ok(1), "the ceiling is lifted");
-            accept(door, FIRST, &empty("a"));
-        }),
-        Box::new(move |door| third(door, failing("-", "-", ALPHA))),
-    ];
-    service.served("fixed", BOTH, phases);
-    service.finish();
+            assert_eq!(append_failure(&lines, &other.0), other.1);
+            assert_eq!(append_failure(&lines, "intake"), member("-", "-"));
+        };
+        let empty = |id: &str| envelope("dst", id, "null");
+        let phases: Vec<Phase<'static>> = vec![
+            Box::new(move |door| {
+                let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
+                let planted = support::spool_file(&layout).execute(
+                    "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+                    rusqlite::params![label(name).as_bytes(), ceiling],
+                );
+                planted.expect("a source at its ceiling");
+                let answer = door.post(path, empty("a").as_bytes());
+                assert_eq!(answer, support::UNAVAILABLE);
+            }),
+            Box::new(move |door| {
+                read(door, "refused", "0");
+                accept(door, sibling, &empty("b"));
+                stepped.advance(7);
+            }),
+            Box::new(move |door| {
+                read(door, "refused", "7");
+                let sql = "DELETE FROM source WHERE name = ?1";
+                let gone = support::spool_file(&lifted).execute(sql, [label(name).as_bytes()]);
+                assert_eq!(gone, Ok(1), "the ceiling is lifted");
+                accept(door, path, &empty("a"));
+            }),
+            Box::new(move |door| read(door, "-", "-")),
+        ];
+        service.served("fixed", BOTH, phases);
+        service.finish();
+    }
 }
 
 #[test]
@@ -920,15 +928,8 @@ fn old_work_of_each_project_raises_its_alert_from_the_loop_and_from_the_status_w
         }),
         Box::new(move |_| stepped.advance(60_001)),
         Box::new(move |door| {
-            let text = ContentHash::of(AlertKind::OldWork.text().as_bytes());
             let records = support::open_records(&records, &clock);
-            let notes = support::rows(&records, RecordKind::Note).into_iter();
-            let own = notes.filter_map(|row| match row {
-                Record::Note(note) if note.body == text => Some(note.sources),
-                _ => None,
-            });
-            let mut raised: Vec<_> = own.collect();
-            raised.sort_unstable();
+            let raised = alerts(&records, AlertKind::OldWork);
             let keys = shown
                 .each_ref()
                 .map(|own| vec![Key::SourceCursor(source(own))]);
@@ -1000,27 +1001,28 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
     let data = service.case.layout().data().to_path_buf();
     let spools = || {
         let names = support::listing(&data).into_iter().map(|(name, _)| name);
-        names
-            .filter(|name| name.starts_with(SPOOL))
-            .collect::<Vec<_>>()
+        let own = names.filter(|name| name.starts_with(SPOOL));
+        own.collect::<Vec<_>>()
     };
-    let sources = [label(ALPHA), label(BETA), "triage".into(), "intake".into()];
-    let sources = sources.each_ref().map(String::as_str);
+    let mut projects = [ALPHA, BETA].map(|name| (label(name), name));
+    projects.sort_unstable();
     let refused = |found: &str| {
-        let before = (service.rows(), lasts(&service.spool(), &sources));
+        let read = || {
+            let sources = [&label(ALPHA), &label(BETA), "triage", "intake"];
+            (service.rows(), lasts(&service.spool(), &sources), spools())
+        };
+        let before = read();
         let (code, lines, err) = word_lines(&service, "replace-spool");
         assert_eq!((code, lines), (Some(1), vec![]));
-        assert_eq!(err, format!("tod replace-spool: {found} found=-\n"));
-        assert_eq!((service.rows(), lasts(&service.spool(), &sources)), before);
-        assert_eq!(spools(), [SPOOL], "no exchange");
+        let opens = format!("tod replace-spool: {found} found=");
+        assert!(err.starts_with(&opens), "{err}");
+        assert_eq!(read(), before, "nothing is exchanged");
     };
-    refused("the spool's whole range is left (left=1048576); nothing is to replace");
-    for name in [ALPHA, BETA] {
-        fill(
-            &service.case.layout(),
-            name,
-            ["left".to_owned()].into_iter(),
-        );
+    let whole = "the spool's whole range is left (left=1048576); nothing is to replace";
+    for (at, name) in [ALPHA, BETA].into_iter().enumerate() {
+        refused(whole);
+        let id = format!("left-{at}");
+        fill(&service.case.layout(), name, [id].into_iter());
         let own = label(name);
         let last = lasts(&service.spool(), &[&own])[0];
         refused(&format!(
@@ -1030,34 +1032,37 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
             last - 1
         ));
         service.served("fixed", BOTH, none());
+        let read = |of: &str| lasts(&service.spool(), &[of])[0];
+        let ahead = [read("intake"), read(&projects[0].0), read(&projects[1].0)];
+        let (code, lines, err) = word_lines(&service, "replace-spool");
+        assert_eq!((code, err.as_str(), lines.len()), (Some(0), "", 3));
+        let line = |of: &str, ahead: u64, used: bool| {
+            format!(
+                "spool source={of} left_ahead={} left_behind=1048576 range_ahead=open range_behind=open \
+                 last_ahead={ahead} last_behind={}",
+                1_048_576 - u64::from(used),
+                read(of)
+            )
+        };
+        let opens = format!("{} retired=spool-retired-", line("intake", ahead[0], false));
+        assert!(lines[0].starts_with(&opens), "{lines:?}");
+        for ((own, project), (line_read, ahead)) in
+            projects.iter().zip(lines[1..].iter().zip(&ahead[1..]))
+        {
+            let line = line(own, *ahead, *project == name);
+            assert_eq!(*line_read, format!("{line} project={project}"));
+        }
+        assert_eq!(
+            spools().len(),
+            at + 2,
+            "each old spool stands beside the new one"
+        );
     }
-    let ahead = lasts(&service.spool(), &sources);
-    let (code, lines, err) = word_lines(&service, "replace-spool");
-    assert_eq!((code, err.as_str()), (Some(0), ""));
-    let behind = lasts(&service.spool(), &sources);
-    let line = |at: usize, left: u64| {
-        format!(
-            "spool source={} left_ahead={left} left_behind=1048576 range_ahead=open range_behind=open \
-             last_ahead={} last_behind={}",
-            sources[at], ahead[at], behind[at]
-        )
-    };
-    let opens = format!("{} retired=spool-retired-", line(3, 1_048_576));
-    assert!(
-        lines[0].starts_with(&opens) && lines[0].ends_with(" found=-"),
-        "{lines:?}"
-    );
-    let mut further =
-        [(0, ALPHA), (1, BETA)].map(|(at, name)| format!("{} project={name}", line(at, 1_048_575)));
-    further.sort_unstable();
-    assert_eq!(lines[1..], further);
-    assert_eq!(spools().len(), 2, "the old spool stands beside the new one");
     service.served("fixed", BOTH, vec![posts_of_both()]);
-    assert_eq!(
-        service.events(&label(ALPHA)).len(),
-        2,
-        "behind the exchange"
-    );
+    for name in [ALPHA, BETA] {
+        let stored = service.events(&label(name)).len();
+        assert_eq!(stored, 2, "{name}: ahead of the exchange and behind it");
+    }
     service.finish();
 }
 

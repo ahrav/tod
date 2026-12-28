@@ -42,16 +42,9 @@ pub fn projects(
     spool: &IntakeSpool,
     failure: impl Fn(&SourceId) -> Failure,
 ) -> Projects {
-    let read = |(name, source): (String, SourceId)| {
-        let spooled = read_of(spool, &source, failure(&source));
-        (name, spooled)
-    };
-    Some(
-        super::projects::stored(records)?
-            .into_iter()
-            .map(read)
-            .collect(),
-    )
+    let stored = super::projects::project_sources(records)?.into_iter();
+    let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
+    Some(stored.map(read).collect())
 }
 
 /// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.

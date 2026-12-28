@@ -4,8 +4,10 @@
 
 `tod status <data>` on a stopped root prints a line that opens with `spool source=intake` and holds `range=low` or
 `range=ended` (`range`, `crates/tod/src/serve/status.rs`): the spool's positions run out, and at `ended` every post is
-refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). `tod replace-spool <data>` puts a new spool in place. This
-file is for the word's ends at status 1 or 3, each with one line `tod replace-spool: <text>` on standard error, and for a
+refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). Each source has a range of its own. On a root that holds
+projects a line `spool source=<label> ... project=<name>` can read `range=low` or `range=ended` while the line of `intake`
+reads `range=open`, and at `ended` every bundle on that project's path is refused. `tod replace-spool <data>` puts a new
+spool in place. This file is for the word's ends at status 1 or 3, each with one line `tod replace-spool: <text>` on standard error, and for a
 name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of a word in milliseconds.
 
 **An empty 503 does not identify the cause.** `unappended` returns the same empty 503 for every append error
@@ -80,7 +82,8 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
 stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds
-each text of the word.
+each text of the word, or in `docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md` where the
+line names a project.
 
 ## 3. A name `spool-next-<ms>`
 

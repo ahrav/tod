@@ -61,7 +61,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     sources: Vec<Source>,
-    watched: Vec<SourceId>,
+    worker_sources: Vec<SourceId>,
     more: bool,
     seeking: bool,
     passes: u64,
@@ -83,10 +83,10 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
-        Self::listing(ports, runner, policy, Vec::new())
+        Self::for_projects(ports, runner, policy, Vec::new())
     }
 
-    pub fn listing(
+    pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
@@ -96,8 +96,8 @@ impl Stepper {
         let triage = policy.is_some() || !projects.is_empty();
         let triage = triage.then_some(Source::Triage);
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
-        let watched: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
-        let mut worker = Worker::new(ports.clone(), runner, watched.clone(), LIMITS)?;
+        let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
+        let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
         if let Some(policy) = policy {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
@@ -106,7 +106,7 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             sources,
-            watched,
+            worker_sources,
             more: false,
             seeking: true,
             passes: 0,
@@ -266,7 +266,7 @@ impl Board {
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
         let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
-        for project in &stepper.watched[1..] {
+        for project in &stepper.worker_sources[1..] {
             self.shown.sample(project, listed[0].1.at_ms);
         }
         self.shown.show(health.listing(&listed));
@@ -430,7 +430,7 @@ pub fn run(
         if let Ok(now) = store.now()
             && due(called, now)
         {
-            for source in &stepper.watched {
+            for source in &stepper.worker_sources {
                 let _ = stepper.reader.raise_alerts(source);
             }
             called = Some(now);
@@ -492,12 +492,15 @@ fn positions(stepper: &Stepper) -> Vec<Option<Position>> {
             _ => None,
         }
     };
-    stepper.watched.iter().map(read).collect()
+    stepper.worker_sources.iter().map(read).collect()
 }
 
-/// An idle step that advances the cursor of a source in `watched` with spool entries remaining skips the `IDLE` wait.
+/// An idle step that advances the cursor of a source in `worker_sources` with spool entries remaining skips the `IDLE` wait.
 fn behind(before: &[Option<Position>], stepper: &Stepper, spool: &IntakeSpool) -> bool {
-    let read = before.iter().zip(positions(stepper)).zip(&stepper.watched);
+    let read = before
+        .iter()
+        .zip(positions(stepper))
+        .zip(&stepper.worker_sources);
     read.into_iter().any(|((before, now), source)| {
         let read = (*before, now, spool.last(source).ok());
         matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)

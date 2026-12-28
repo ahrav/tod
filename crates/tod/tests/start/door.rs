@@ -4,7 +4,9 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::projects::label;
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{ContentHash, DeliveryKey, EventKind, Position, SourceId, SubjectId};
+use tod_core::records::{
+    ContentHash, DeliveryKey, Event, EventKind, Position, SourceId, SubjectId,
+};
 use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, Door, Phase};
@@ -180,7 +182,7 @@ fn naming(other: &str) -> Vec<Row> {
 }
 
 #[test]
-fn each_project_s_path_refuses_the_landed_set_and_appends_each_body_under_its_own_project() {
+fn each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_project() {
     let order = PROJECTS.map(|(name, _)| name);
     let sorted = |key: fn(&str) -> String| {
         let mut names = order;
@@ -190,11 +192,11 @@ fn each_project_s_path_refuses_the_landed_set_and_appends_each_body_under_its_ow
     let (labels, names) = (sorted(label), sorted(str::to_owned));
     assert!(order != labels && order != names && labels != names);
     let case = Case::new("start-door-projects");
-    let (clock, layout) = (StoreClock::at(START), case.layout());
+    let clock = StoreClock::at(START);
     let rows = move |at: usize| [accepted(), naming(order[(at + 1) % 3])].concat();
-    let posts: Phase<'static> = Box::new(move |door: &Door| {
-        door.post("/v1/operator", br#"{"v":1,"command":"pause"}"#);
-        for (at, (_, path)) in PROJECTS.into_iter().enumerate() {
+    let phase = |at: usize| -> Phase<'static> {
+        let ((name, path), layout) = (PROJECTS[at], case.layout());
+        Box::new(move |door: &Door| {
             for body in refused() {
                 let answer = door.post(path, body.as_bytes());
                 assert_eq!(status(&answer), REFUSED, "{path}: {body}");
@@ -205,22 +207,43 @@ fn each_project_s_path_refuses_the_landed_set_and_appends_each_body_under_its_ow
                 let answer = door.post(path, body.as_bytes());
                 assert_eq!(status(&answer), ACCEPTED, "{path}: {row}");
             }
-        }
-        let mut held = Vec::new();
-        for (at, (name, _)) in PROJECTS.into_iter().enumerate() {
-            let rows = rows(at);
-            let own = rows.iter().filter(|(_, _, own, _)| *own == "triage");
-            let own: Vec<_> = own.map(|row| arrival(row, true)).collect();
+            let of = |source: &str| {
+                let own = rows(at).into_iter().filter(|(_, _, own, _)| *own == source);
+                own.collect::<Vec<_>>()
+            };
+            let own: Vec<_> = of("triage").iter().map(|row| arrival(row, true)).collect();
             assert_eq!(appended(&layout, &label(name)), own, "{name}");
-            let own = rows.iter().filter(|(_, _, own, _)| *own == "intake");
-            held.extend(own.map(|row| keyed(name, &arrival(row, false))));
-        }
-        assert_eq!(appended(&layout, "intake"), held);
-        assert_eq!(appended(&layout, "triage"), []);
-    });
+            let held = of("intake");
+            let held = held.iter().map(|row| keyed(name, &arrival(row, false)));
+            assert_eq!(appended(&layout, "intake"), held.collect::<Vec<_>>());
+            assert_eq!(appended(&layout, "triage"), []);
+        })
+    };
     let mut names = configured::names();
     names[9] = Some("acme/beta:3 acme/alpha:2:a acme/delta:1:d".into());
-    configured::served(&case, &clock, "fixed", names, vec![posts]).finish();
+    let phases = (0..3).map(phase).collect();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
+    let records = support::open_records(&case.layout(), &clock);
+    let (tasks, events) = (support::tasks(&records), support::events(&records));
+    let mut bound = 0;
+    for (at, name) in order.into_iter().enumerate() {
+        let own = configured::registered(&records, &label(name)).1.id;
+        let of = |event: &&Event| event.delivery_id.source().as_str() == label(name);
+        let events: Vec<_> = events.iter().filter(of).collect();
+        let sent = rows(at)
+            .iter()
+            .filter(|(_, _, own, _)| *own == "triage")
+            .count();
+        assert_eq!(events.len(), sent, "{name}");
+        for event in events {
+            let task = tasks.iter().find(|task| Some(task.id) == event.task);
+            let scopes = (event.scope, task.expect("the event's task").scope);
+            assert_eq!(scopes, (own, own), "{name}: {event:?}");
+            bound += 1;
+        }
+    }
+    assert_eq!(tasks.len(), bound, "no task stands elsewhere");
+    drop(records);
     case.finish();
 }
 

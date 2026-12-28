@@ -225,21 +225,21 @@ fn pair(
     (cursor, scope)
 }
 
-fn known(records: &dyn RecordStore) -> Option<Vec<(SourceCursor, Scope)>> {
+fn project_rows(records: &dyn RecordStore) -> Option<Vec<(SourceCursor, Scope)>> {
     let (listed, landed) = (listed(records)?, landed());
     let known = listed.others.iter().all(|other| landed.contains(other));
     known.then_some(listed.stored)
 }
 
-pub fn stored(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
+pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
     let named =
         |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
-    known(records)?.into_iter().map(named).collect()
+    project_rows(records)?.into_iter().map(named).collect()
 }
 
 pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Result<(), String> {
     let mut passed_over = Vec::new();
-    for (cursor, scope) in known(records).ok_or(UNREAD)? {
+    for (cursor, scope) in project_rows(records).ok_or(UNREAD)? {
         let name = alias(&scope).ok_or(UNSOUND)?;
         let cap = scope.budget.cap();
         let Some(project) = projects.iter().find(|project| project.name == name) else {

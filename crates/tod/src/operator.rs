@@ -228,8 +228,8 @@ fn status(
     let (sources, triage) = (read()?.sources, Source::Triage.id());
     let configured = beside.spooled.is_some() && sources.iter().any(|one| one.source == triage);
     let of_project = |source: &SourceId| {
-        let mut own = projects.iter().map(|(_, own)| &own.source);
-        own.any(|own| own == source.as_str())
+        let mut named = projects.iter();
+        named.any(|(_, spooled)| spooled.source == source.as_str())
     };
     let watched = |source: &SourceId| !configured || *source == triage || of_project(source);
     for source in sources.iter().filter(|one| watched(&one.source)) {
@@ -250,8 +250,9 @@ fn status(
             render::spool(spooled, position, fleet.at)
         };
         lines.push(line(spooled));
-        let own = projects.iter();
-        lines.extend(own.map(|(name, own)| format!("{} project={name}", line(own))));
+        for (name, spooled) in projects {
+            lines.push(format!("{} project={name}", line(spooled)));
+        }
         lines.push(render::store(spooled.form_level, spooled.records_layout));
     }
     if let Some(word) = &beside.service {

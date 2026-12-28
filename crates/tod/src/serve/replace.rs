@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tod_core::records::{SourceId, Timestamp};
-use tod_intake_spool::{FILE_NAME, LOCK_FILE};
+use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
 
 use super::layout::SPOOL;
 use super::projects;
@@ -82,10 +82,12 @@ fn replaced(
              word again"
         ));
     }
-    let projects = projects::stored(&records).ok_or("the stored projects did not read")?;
+    let projects = projects::project_sources(&records);
+    let projects = projects.ok_or("the stored projects did not read")?;
     let mut others = vec![(Source::Triage.name().to_owned(), Source::Triage.id())];
-    let own = projects.iter();
-    others.extend(own.map(|(name, own)| (format!("{} of {name}", own.as_str()), own.clone())));
+    for (name, source) in &projects {
+        others.push((format!("{} of {name}", source.as_str()), source.clone()));
+    }
     let mut whole = left == POSITIONS;
     for (named, source) in &others {
         let unread = |error| format!("the positions of {named} did not read: {error}");
@@ -105,6 +107,11 @@ fn replaced(
         ));
     }
     let ms = now.as_millis();
+    let read_at = |at: &IntakeSpool| {
+        let read = |(_, source): &(String, SourceId)| read_of(at, source, (None, None));
+        projects.iter().map(read).collect::<Vec<_>>()
+    };
+    let projects_ahead = read_at(&spool);
     let [next, retired] = ["next", "retired"].map(|role| format!("{SPOOL}-{role}-{ms}"));
     let taken = stands(&root.join(&retired))
         .map_err(|error| format!("the name {retired} did not read: {error}; nothing was made"))?;
@@ -114,11 +121,12 @@ fn replaced(
     let made = spool
         .replacement(&root.join(&next), now)
         .map_err(|error| format!("the library made no replacement at {next}: {error}"))?;
-    let of_project = |(name, source): &(String, SourceId)| {
-        let [ahead, behind] = [&spool, &made].map(|at| read_of(at, source, (None, None)));
-        Some(format!("\n{} project={name}", figures(&ahead, &behind)?))
-    };
-    let further: Option<String> = projects.iter().map(of_project).collect();
+    let pairs = projects_ahead.iter().zip(read_at(&made)).zip(&projects);
+    let further = pairs.map(|((ahead, behind), (name, _))| {
+        let line = figures(ahead, &behind)?;
+        Some(format!("\n{line} project={name}"))
+    });
+    let further: Option<String> = further.collect();
     let line = figures(&ahead, &read(&made, None, None));
     let (line, further) = line.zip(further).ok_or_else(|| {
         format!("the replacement stands unused at {next}: its positions did not read")

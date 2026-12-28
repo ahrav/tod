@@ -528,11 +528,7 @@ impl Shown {
 
     /// Both return values reflect the same route snapshot.
     #[must_use]
-    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
-        self.failure_of(&route::Source::Held.id())
-    }
-
-    pub(super) fn failure_of(&self, source: &SourceId) -> Failure {
+    pub(super) fn failure(&self, source: &SourceId) -> Failure {
         let route = held(&self.route).get(source).copied().unwrap_or_default();
         (route.kind, route.since_ms)
     }

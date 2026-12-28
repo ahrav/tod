@@ -38,6 +38,7 @@ pub fn handler(endpoints: Endpoints) -> Handler {
     handler_for(endpoints, Vec::new())
 }
 
+/// Callers must place each project at the index carried by its `Action::ProjectIntake`.
 pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
     Box::new(move |admission, body| match admission.action() {
         Action::Intake | Action::ProjectIntake(_) | Action::Operator
