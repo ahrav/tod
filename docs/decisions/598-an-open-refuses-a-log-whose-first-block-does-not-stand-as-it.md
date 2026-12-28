@@ -117,8 +117,10 @@ served with a loss at `tod status` 0, 36 refused, 32 of these by another store's
 earlier frames admitted under their header read 220 opened with earlier pages copied into the main file, 12 opened
 unreadable and 216 refused, 44 of these behind such a copy.
 
-**Why a sound log is not refused.** The engine adds one to the header's first salt each time the log starts anew
-(`walRestartHdr`), so earlier fillings stand below the header. It writes a filling's header and syncs the log ahead of
+**Why a sound log is not refused.** The engine adds one to the header's first salt each time the log starts anew behind
+a checkpoint (`walRestartHdr`), so earlier fillings stand below the header. A connection that has read no log header and
+run no such restart draws random salts for the header it writes; "The limits" holds the one draw in 65,536 that this
+rule then refuses. It writes a filling's header and syncs the log ahead of
 that filling's first frame (`walFrames`) at `synchronous` NORMAL and FULL, and no store runs lower. So neither a kill nor
 a power cut on a device that keeps its syncs leaves a frame of a later filling behind an earlier header. Inside a
 transaction that rewrites a page it had spilled, the engine writes frames with zeros in bytes 8 to 23
@@ -182,9 +184,15 @@ and 11 frames in a compartment). "With the test off" is the same build without t
 - In the first row the frame proves no answered commit. It proves a header that is older than a frame behind it, and
   under such a header the landed step copied earlier pages into the store's file in the rows above. A rule that asks a
   commit mark of the frame opens 70 of the rig's 2,006 tails with such a copy, and this rule opens 6.
-- The second row needs a draw of one in 65,536 for each write of a header with fresh salts over older frames. Read, not
-  run: `migrate` of an unpopulated older layout of the record store commits ahead of the emptying, and writes such a
-  header over a first filling that was killed in its first commit. No other open does.
+- The second row needs a header with fresh salts over older frames, and then a draw of one in 65,536. Two roads lead
+  there on a sound device. Read, not run: `migrate` of an unpopulated older layout of the record store commits ahead of
+  the emptying, and writes such a header over a first filling that was killed in its first commit. No other open does.
+  Laid: a record store opened beside an empty log, whose first transaction outgrew the engine's page cache, spilled its
+  frames and was then refused for a conflict. The handle stays usable, and its next commit writes a header of fresh salts
+  over those frames: 6 of 6, with 509 numbered frames of the first header behind. As the draws fell, each opened with its
+  commit behind a kill. With the second first salt made to stand 40,000 below the first, each was refused, 6 of 6, with
+  no commit lost. I found no such road through one handle of the spool or of the blob store, which
+  close or quarantine the handle where a write fails behind a spill; read, not laid.
 - A device that hands back zeros for the first block, cut inside the header's write of a start anew, leaves a header of
   zeros ahead of the earlier filling's frames on a store that lost no commit. The open refuses that root. Read, not laid;
   entry 577 names the state.
@@ -214,7 +222,8 @@ Each sentence is quoted whole from its entry with its lines: those of entry 455 
   refusal, and a whole header passes." "A failed read of the length or of the header, an early end among them, answers the
   system's error." Now: the length is read at each count, ahead of the two arms. A whole header passes where the test
   refuses nothing, and the test reads the first 12 bytes of each whole frame by a `read_exact_at` of its own, whose
-  failure answers the same system's error. The sentence between them, "A log of fewer than 32 bytes passes with no
+  failure answers the same system's error. Where the length's read itself fails above a count of 0 beside a copied count
+  above it, the spool and the blob store now answer that error in the place of the refusal by the copied count. The sentence between them, "A log of fewer than 32 bytes passes with no
   read.", stands.
 - Lines 39 to 41: "The healthy start that entries 347 to 349 pin at a count of 0, an index under other salts beside a log
   that keeps its old header, still opens: that header is whole." It stands, for a second reason beside the first: no

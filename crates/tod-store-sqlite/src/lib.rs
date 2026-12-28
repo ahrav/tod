@@ -1370,18 +1370,15 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0)
         .map_err(OpenError::io(SYNC_LOG))?;
-    if !whole_header(&head) {
-        return Err(REFUSED);
-    }
     let salts = header.as_chunks::<8>().0[4];
-    let other = head[16..24] != salts;
-    if frames > 0 && other {
+    let other_salts = head[16..24] != salts;
+    if !whole_header(&head) || (frames > 0 && other_salts) {
         return Err(REFUSED);
     }
     if not_as_written(log, end..length, frame, &head)? {
         return Err(OpenError::FirstBlockNotAsWritten);
     }
-    if other {
+    if other_salts {
         return Ok(None);
     }
     let sum = match frames {
@@ -1396,7 +1393,7 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
 
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
-/// 65,536 above the header's. When the engine admits zero frames, `behind` starts at byte offset 32.
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
 fn not_as_written(
     log: &impl FileExt,
     behind: Range<u64>,
@@ -1404,17 +1401,18 @@ fn not_as_written(
     header: &[u8; 32],
 ) -> Result<bool, OpenError> {
     let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
-    let [magic, page, salt] = [0, 8, 16].map(|at| word(header, at));
-    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
-    let ignored = behind.start == 32 && (magic & !1 != 0x377f_0682 || !sized);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
     let step = usize::try_from(frame).unwrap_or(PIECE);
     let mut first = [0; 12];
     for at in (behind.start..=behind.end.saturating_sub(frame)).step_by(step) {
         log.read_exact_at(&mut first, at)
             .map_err(OpenError::io(SYNC_LOG))?;
-        let (page, later) = (word(&first, 0), word(&first, 8));
-        let newer = later > 0 && (1..=65_536).contains(&later.wrapping_sub(salt));
-        if page > 0 && (ignored || newer) {
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
             return Ok(true);
         }
     }

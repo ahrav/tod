@@ -15435,7 +15435,7 @@ mod a_first_block_not_as_written {
     use std::cell::RefCell;
     use std::fs::{self, File};
     use std::ops::Range;
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15444,15 +15444,15 @@ mod a_first_block_not_as_written {
     use tod_core::records::{CompartmentId, ContentHash};
 
     use super::scratch::Scratch;
-    use super::{compartment, created, fresh, made_store, numbered, open};
+    use super::{SYNCED, compartment, created, entry_at, fresh, made_store, numbered, open};
     use crate::file::sidecar;
     use crate::write::not_as_written;
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
     const STEP: &str = "find the log's first block as it was written";
+    const COMPARE: &str = "compare the log with the engine's index";
     const LINE: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
-    const QUARANTINED: &str = "the handle is quarantined by its first fault: find the log's first block as it was written failed: other error, code 0";
 
     type Image = [Vec<u8>; 2];
 
@@ -15472,6 +15472,12 @@ mod a_first_block_not_as_written {
 
     fn past() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    fn noted(file: &File) -> std::io::Result<()> {
+        let held = file.metadata()?;
+        SYNCED.with_borrow_mut(|synced| synced.push((held.dev(), held.ino())));
+        file.sync_all()
     }
 
     fn place(frame: usize) -> usize {
@@ -15557,22 +15563,38 @@ mod a_first_block_not_as_written {
 
         #[track_caller]
         fn refuses(&self, log: &[u8], what: &str) {
-            let unavailable = |detail| Err(PortError::new(PortErrorKind::Unavailable, detail));
+            self.answers(log, STEP, LINE, what);
+        }
+
+        #[track_caller]
+        fn answers(&self, log: &[u8], step: &'static str, line: &str, what: &str) {
+            let unavailable =
+                |detail: &str| Err(PortError::new(PortErrorKind::Unavailable, detail));
+            let quarantined = format!(
+                "the handle is quarantined by its first fault: {step} failed: other error, code 0"
+            );
             let (main, hash) = (&self.each[2].last[0], ContentHash::of(&numbered(0, 700)));
             for by_put in [false, true] {
                 self.lay(main, log);
-                let store = open(&self.root);
+                let mut store = open(&self.root);
+                store.sync = noted;
+                SYNCED.take();
                 let used = || match by_put {
                     true => store.put(self.at, b"a first put").map(drop),
                     false => store.get(self.at, &hash).map(drop),
                 };
-                assert_eq!(used(), unavailable(LINE), "by a put {by_put}: {what}");
-                let (step, class, code) = (STEP, ErrorClass::Other, 0);
+                assert_eq!(used(), unavailable(line), "by a put {by_put}: {what}");
+                let (class, code) = (ErrorClass::Other, 0);
                 let fault = Fault { step, class, code };
                 assert_eq!(store.fault(), Some(fault), "{what}");
                 let later = store.put(self.at, b"a later put").map(drop);
-                assert_eq!(later, unavailable(QUARANTINED), "the next put: {what}");
-                assert_eq!(used(), unavailable(QUARANTINED), "the next call: {what}");
+                assert_eq!(later, unavailable(&quarantined), "the next put: {what}");
+                assert_eq!(used(), unavailable(&quarantined), "the next call: {what}");
+                let log_entry = entry_at(&self.files[1]).expect("the log stands");
+                assert!(
+                    !SYNCED.take().contains(&log_entry),
+                    "no sync of the log: {what}"
+                );
                 drop(store);
                 self.keeps(log, what);
             }
@@ -15626,6 +15648,9 @@ mod a_first_block_not_as_written {
             log[..4_096].copy_from_slice(block);
             let what = format!("{age} old, {length} of {left} bytes");
             fillings.refuses(&log, &what);
+            log[24] ^= 1;
+            let line = format!("{COMPARE} failed: other error, code 0");
+            fillings.answers(&log, COMPARE, &line, &format!("a torn header, {what}"));
         }
         fillings.dir.finish();
     }
@@ -15650,6 +15675,9 @@ mod a_first_block_not_as_written {
                         fillings.damages(&log, &what);
                     } else {
                         fillings.refuses(&log, &what);
+                        let index = fs::read(sidecar(&fillings.files[0], "-shm"));
+                        let index = index.expect("the refused store's index");
+                        assert_ne!(index[16..20], [0; 4], "frames admitted: {what}");
                     }
                 }
             }

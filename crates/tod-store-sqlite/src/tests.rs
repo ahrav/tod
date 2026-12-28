@@ -12681,6 +12681,9 @@ mod directory_sync {
                         log[..4_096].copy_from_slice(&fillings[2 - age].last.log[..4_096]);
                         let what = format!("{age} old, {length} of {left} bytes");
                         present.answers(REFUSED, &log, &what);
+                        log[24] ^= 1;
+                        let what = format!("a torn header, {what}");
+                        present.answers(OpenError::setting(COMPARE), &log, &what);
                     }
                     remove(&dir);
                 }

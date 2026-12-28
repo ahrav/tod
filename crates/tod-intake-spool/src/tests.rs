@@ -14130,22 +14130,38 @@ mod a_first_block_not_as_written {
         }
     }
 
+    type Read = (&'static str, u64, usize);
+
     #[track_caller]
-    fn refuses(dir: &Path, main: &[u8], log: &[u8], what: &str) {
-        for open in [IntakeSpool::open, IntakeSpool::open_sole] {
+    fn refuses(dir: &Path, main: &[u8], log: &[u8], what: &str) -> Vec<Read> {
+        let syncs = Calls::default();
+        let sync = recording(&syncs, dir);
+        let recorded = |dir: &Path| IntakeSpool::enter(dir, connect, |at| File::open(at), &sync);
+        let opens: [&dyn Fn(&Path) -> Result<IntakeSpool, OpenError>; 3] =
+            [&IntakeSpool::open, &IntakeSpool::open_sole, &recorded];
+        let calls = opens.map(|open| {
             lay(dir, main, log);
             drop(positioned());
             assert_eq!(open(dir).map(drop), Err(REFUSED), "{what}");
-            let calls = positioned();
-            assert!(calls.len() > 1, "the step read the log: {what}");
-            assert!(
-                calls.iter().all(|(call, ..)| *call == "read"),
-                "the step wrote nothing: {what}"
-            );
             let kept = files(dir);
             assert!(kept.0 == main, "the spool file keeps its bytes: {what}");
             assert!(kept.1 == log, "the log keeps its bytes: {what}");
-        }
+            positioned()
+        });
+        let synced = [("directory", log.len() as u64)];
+        assert_eq!(syncs.take(), synced, "no sync of the log: {what}");
+        let [open, sole, recorded] = calls;
+        assert!(
+            open == sole && open == recorded,
+            "each open's calls: {what}"
+        );
+        assert_eq!(open[0], ("read", 0, 32), "the header: {what}");
+        let frame = |call: &Read| (call.0, call.2) == ("read", 12);
+        assert!(
+            open.len() > 1 && open[1..].iter().all(frame),
+            "{open:?}: {what}"
+        );
+        open
     }
 
     #[test]
@@ -14191,9 +14207,9 @@ mod a_first_block_not_as_written {
             let mut log = present[..place(live(present))].to_vec();
             assert!(own < log.len(), "frames of the present filling behind");
             log[..own].copy_from_slice(&earlier[..own]);
-            refuses(&dir, main, &log, &format!("{age} old"));
-            let calls = positioned();
-            assert_eq!(calls, [], "no call behind the refusal, {age} old");
+            let calls = refuses(&dir, main, &log, &format!("{age} old"));
+            let first = ("read", own as u64, 12);
+            assert_eq!(calls[1..], [first], "the frame behind the count, {age} old");
         }
         case.remove();
     }
@@ -14217,12 +14233,7 @@ mod a_first_block_not_as_written {
                     let (last, acked) = (handle.last(&name), handle.acked(&name));
                     let (last, acked) = (last.expect("last"), acked.expect("acked"));
                     assert!(last >= at(BASE + ahead.appended), "{last:?}: {what}");
-                    let least = if ahead.acked == 0 {
-                        BASE
-                    } else {
-                        BASE + ahead.acked
-                    };
-                    assert!(acked >= at(least), "{acked:?}: {what}");
+                    assert!(acked >= at(BASE + ahead.acked), "{acked:?}: {what}");
                     let batch = handle.read(&name, Position::START, 64).expect("read");
                     let left = last.get() - acked.get();
                     assert_eq!(

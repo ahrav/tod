@@ -11272,6 +11272,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 let status = i32::from(!line.is_empty());
                 let found = (ran.status.code(), stderr(&ran));
                 assert_eq!(found, (Some(status), line), "{name}: {}", log.display());
+                assert!(
+                    refusal.is_none() || ran.stdout.is_empty(),
+                    "{name}: {ran:?}"
+                );
                 kept(name);
             }
             assert_eq!(refused(&case, reason), *judged);

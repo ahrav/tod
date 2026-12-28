@@ -1650,8 +1650,7 @@ fn compare(
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    let other = frames > 0 && header[16..24] != index[32..40];
-    if other || !whole_header(&header) {
+    if !whole_header(&header) || (frames > 0 && header[16..24] != index[32..40]) {
         return Err(MISMATCH);
     }
     if not_as_written(log, end..length, frame, &header).map_err(&io)? {
@@ -1684,7 +1683,7 @@ fn compare(
 
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
-/// 65,536 above the header's. When the engine admits zero frames, `behind` starts at byte offset 32.
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
 fn not_as_written(
     log: &File,
     behind: std::ops::Range<u64>,
@@ -1696,16 +1695,17 @@ fn not_as_written(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
-    let [magic, page, salt] = [0, 8, 16].map(|at| word(header, at));
-    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
-    let ignored = behind.start == 32 && (magic & !1 != 0x377f_0682 || !sized);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
     let step = usize::try_from(frame).unwrap_or(usize::MAX);
     let mut first = [0; 12];
     for at in (behind.start..=behind.end.saturating_sub(frame)).step_by(step) {
         log.read_exact_at(&mut first, at)?;
-        let (page, later) = (word(&first, 0), word(&first, 8));
-        let newer = later > 0 && (1..=65_536).contains(&later.wrapping_sub(salt));
-        if page > 0 && (ignored || newer) {
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
             return Ok(true);
         }
     }
