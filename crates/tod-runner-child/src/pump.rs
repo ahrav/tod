@@ -435,6 +435,8 @@ impl Run {
             let cause = match read {
                 Ok(Some(request)) => {
                     state.parked = Some(request);
+                    #[cfg(test)]
+                    self.changed.notify_all();
                     if state.ready() {
                         self.call_ready(state);
                         state = self.lock();
@@ -565,14 +567,14 @@ mod tests {
     }
 
     #[track_caller]
-    fn paced(what: &str, stands: impl Fn() -> bool) {
-        for _ in 0..BOUND {
-            if stands() {
-                return;
+    fn observed(run: &Arc<Run>, stands: impl Fn(&super::State) -> bool + Send + 'static) {
+        let run = Arc::clone(run);
+        roles::guarded("the reader's transition", move || {
+            let mut state = run.lock();
+            while !stands(&state) {
+                state = run.wait(state);
             }
-            thread::sleep(PACE);
-        }
-        panic!("{what} in {BOUND} paces");
+        });
     }
 
     struct HeldClock(u32);
@@ -603,10 +605,7 @@ mod tests {
         let (_witness, writer) = pipe().expect("a witness pipe");
         for launch in [roles::asking(&writer, GRACE), Launch::new("/bin/true")] {
             let run = Run::start(&launch, reaper()).expect("the child starts");
-            paced("the child asks or ends", || {
-                let state = run.lock();
-                state.ready() || state.end.is_some()
-            });
+            observed(&run, |state| state.ready() || state.end.is_some());
             let (ready, word) = mpsc::channel();
             run.on_ready(Arc::new(move || {
                 let _ = ready.send(());
@@ -626,10 +625,15 @@ mod tests {
         let output = format!("/proc/{}/fd/{}", std::process::id(), output.as_raw_fd());
         let copies = Launch::new("/bin/cat").arg(output);
         let run = Run::start(&copies, reaper()).expect("the child starts");
-        asked(&run);
-        paced("the reader parks the second request", || {
-            run.lock().parked.is_some()
-        });
+        observed(&run, super::State::ready);
+        assert_eq!(
+            run.poll(),
+            Ok(RunPoll::Asked {
+                seq: 1,
+                request: roles::request()
+            })
+        );
+        observed(&run, |state| state.parked.is_some());
         let (ready, word) = mpsc::channel();
         run.on_ready(Arc::new(move || {
             let _ = ready.send(());

@@ -122,7 +122,8 @@ impl ChildRunner {
     /// its own thread if a request is ready or the run has ended. `call_ready` drops the run's lock before it calls
     /// `ready`. Blocking in `ready` stalls the caller; a panic propagates to the caller.
     pub fn on_ready(&self, ready: impl Fn() + Send + Sync + 'static) {
-        lock(&self.starts).ready = Arc::new(ready);
+        let replaced = std::mem::replace(&mut lock(&self.starts).ready, Arc::new(ready));
+        drop(replaced);
     }
 
     fn keep_ended(&self, ended: &mut VecDeque<CorrelationId>) {
@@ -1603,6 +1604,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.1.send(starts_are_free(&self.0));
         }
+    }
+
+    #[test]
+    fn a_replaced_ready_function_is_dropped_with_the_lock_of_the_starts_free() {
+        let runner = Arc::new(ChildRunner::new(Launch::new("/nonexistent/program")));
+        let (dropped, drops) = mpsc::channel();
+        let held = AtDrop(Arc::downgrade(&runner), dropped);
+        runner.on_ready(move || {
+            let _ = &held;
+        });
+        runner.on_ready(|| {});
+        assert_eq!(drops.try_recv(), Ok(true));
     }
 
     #[test]
