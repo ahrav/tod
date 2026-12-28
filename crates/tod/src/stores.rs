@@ -28,7 +28,13 @@ use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_cloc
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
-const PIECE: usize = 1 << 20;
+pub(crate) const PIECE: usize = 1 << 20;
+const LOG_HEADER: usize = 32;
+const PAGE: u64 = 512;
+const FRAME: usize = 24 + PAGE as usize;
+const BLOCK: u64 = 4_096;
+/// `read_named_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
+const GAP: u64 = 16;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
 
@@ -287,6 +293,18 @@ pub fn drop_logs(
     read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
+    drop_logs_listed(mains, sole, advise, leased, read, lock).map(drop)
+}
+
+/// `drop_logs_listed` returns the main paths collected in `held`, in input order.
+pub fn drop_logs_listed(
+    mains: &[PathBuf],
+    sole: fn(&Path) -> io::Result<Option<File>>,
+    advise: fn(&File) -> io::Result<bool>,
+    leased: fn(&File) -> io::Result<bool>,
+    read: fn(&File, &File, &Path) -> Option<HeldRead>,
+    lock: fn(&File) -> io::Result<()>,
+) -> Result<Vec<PathBuf>, Error> {
     let mut held = Vec::new();
     for main in mains {
         let log = beside(main, "-wal");
@@ -296,10 +314,10 @@ pub fn drop_logs(
             _ => {}
         }
         let Some(main_lease) = sole(main).map_err(|_| Error::Held(main.clone()))? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let Some(log_lease) = sole(&log).map_err(|_| Error::Held(main.clone()))? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         held.push((main, main_lease, log_lease));
     }
@@ -344,7 +362,51 @@ pub fn drop_logs(
     for (main, main_lease, log_lease) in &held {
         read_back(main, main_lease, log_lease)?;
     }
+    Ok(held.iter().map(|(main, ..)| (*main).clone()).collect())
+}
+
+pub fn read_named(mains: &[PathBuf], read: fn(&File, u64, u64) -> io::Result<u64>) {
+    for main in mains {
+        let _ = read_named_of(main, read);
+    }
+}
+
+fn read_named_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
+    let mut options = File::options();
+    let options = options.read(true).custom_flags(READ_FLAGS);
+    let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
+    let blocks = named_blocks(&log, file.metadata()?.len())?;
+    for run in blocks.chunk_by(|one, next| next - one <= GAP + 1) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
+    }
     Ok(())
+}
+
+fn named_blocks(log: &File, length: u64) -> io::Result<Vec<u64>> {
+    let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut header = [0; LOG_HEADER];
+    log.read_exact_at(&mut header, 0)?;
+    let mut blocks = Vec::new();
+    if u64::from(word(&header[8..])) != PAGE {
+        return Ok(blocks);
+    }
+    let end = log.metadata()?.len();
+    let mut piece = vec![0; PIECE / FRAME * FRAME];
+    'walk: for at in (LOG_HEADER as u64..end).step_by(piece.len()) {
+        piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
+        log.read_exact_at(&mut piece, at)?;
+        for frame in piece.as_chunks::<FRAME>().0 {
+            if frame[8..16] != header[16..24] {
+                break 'walk;
+            }
+            let page = word(frame).checked_sub(1);
+            let block = page.map(|page| u64::from(page) * PAGE / BLOCK);
+            blocks.extend(block.filter(|block| block * BLOCK < length));
+        }
+    }
+    blocks.sort_unstable();
+    Ok(blocks)
 }
 
 fn digest(log: &File) -> io::Result<u64> {
@@ -2083,6 +2145,98 @@ mod tests {
             bytes[at] = 7;
         }
         case.remove(&[log], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    type Member = fn(&File, u64, u64) -> std::io::Result<u64>;
+
+    thread_local! {
+        static RANGES: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn ranged(_: &File, offset: u64, length: u64) -> std::io::Result<u64> {
+        assert_eq!((offset % 4_096, length % 4_096), (0, 0), "whole blocks");
+        let blocks = (offset / 4_096, (offset + length) / 4_096 - 1);
+        RANGES.with_borrow_mut(|ranges| ranges.push(blocks));
+        Ok(length)
+    }
+
+    fn header(page_size: u32) -> Vec<u8> {
+        let mut header = vec![9; 32];
+        header[8..12].copy_from_slice(&page_size.to_be_bytes());
+        header[16..24].copy_from_slice(&[7; 8]);
+        header
+    }
+
+    fn frame(page: u32, last_salt: u8) -> Vec<u8> {
+        let mut frame = vec![5; 536];
+        frame[..4].copy_from_slice(&page.to_be_bytes());
+        frame[8..16].copy_from_slice(&[7, 7, 7, 7, 7, 7, 7, last_salt]);
+        frame
+    }
+
+    #[test]
+    fn the_read_back_takes_the_runs_of_the_blocks_that_the_frames_of_the_header_s_salts_name() {
+        let case = scratch("named-blocks");
+        let [absent, main] = ["absent.db", "a.db"].map(|name| case.path().join(name));
+        let log = super::beside(&main, "-wal");
+        let file = File::create(&main).expect("a main file");
+        let blocks = |count: u64, bytes| file.set_len(count * 4_096 + bytes);
+        blocks(100, 1).expect("100 blocks and one byte");
+        let (first, last) = (|block: u32| block * 8 + 1, |block: u32| block * 8 + 8);
+        let laid = |page_size, pages: &[u32]| {
+            let frames = pages.iter().flat_map(|page| frame(*page, 7));
+            header(page_size).into_iter().chain(frames).collect()
+        };
+        let read = |mains: &[&PathBuf], member: Member| {
+            let mains: Vec<PathBuf> = mains.iter().map(|main| (*main).clone()).collect();
+            super::read_named(&mains, member);
+            RANGES.take()
+        };
+        let named = [
+            last(40),
+            last(3),
+            first(4),
+            last(21),
+            first(57),
+            0,
+            first(101),
+            first(58),
+            first(100),
+            last(3),
+        ];
+        let mut mixed: Vec<u8> = laid(512, &named);
+        mixed.extend([frame(first(30), 8), frame(first(90), 7)].concat());
+        let falling: Vec<u32> = (0..101).rev().map(last).collect();
+        let mut long = vec![0; 1_999];
+        long.push(first(90));
+        let apart = [first(3), first(21)];
+        let mut cut: Vec<u8> = laid(512, &apart);
+        cut.pop();
+        for (leg, bytes, runs) in [
+            ("a gap of 17", laid(512, &apart), &[(3, 3), (21, 21)][..]),
+            ("every block", laid(512, &falling), &[(0, 100)]),
+            ("2,000 frames", laid(512, &long), &[(90, 90)]),
+            ("a cut frame", cut, &[(3, 3)]),
+            ("a page of 4,096 bytes", laid(4_096, &apart), &[]),
+            ("31 bytes", header(512)[..31].to_vec(), &[]),
+            ("a mixed log", mixed, &[(3, 21), (40, 58), (100, 100)]),
+        ] {
+            fs::write(&log, bytes).expect("a log");
+            assert_eq!(read(&[&absent, &main], ranged), runs, "{leg}");
+        }
+        let failing: Member = |file, offset, length| {
+            ranged(file, offset, length)?;
+            Err(ErrorKind::Other.into())
+        };
+        let once_each = read(&[&main, &main], failing);
+        assert_eq!(once_each, [(3, 21), (3, 21)], "one call a store");
+        blocks(100, 0).expect("100 blocks");
+        let runs = read(&[&main], ranged);
+        assert_eq!(runs, [(3, 21), (40, 58)], "a block at the end is left");
+        fs::remove_file(&log).expect("the log is removed");
+        assert_eq!(read(&[&main], ranged), [], "no log");
+        case.remove(&[main], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 

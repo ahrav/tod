@@ -161,6 +161,7 @@ fn fns() -> HostFns {
         pause: |_| {},
         sole: |_| Ok(None),
         advise: |_| Ok(false),
+        read_range: |_, _, _| Ok(0),
         leased: |_| Ok(false),
         read_pair: |_| None,
     }
@@ -4372,6 +4373,24 @@ mod the_host_reads {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_own_range_read_counts_its_bytes_to_the_ranges_end_or_the_files() {
+        let case = Case::new("host-range");
+        let path = case.dir().join("range");
+        fs::write(&path, vec![7; (1 << 20) + 5_000]).expect("a file of the case");
+        let file = fs::File::open(&path).expect("the file opens");
+        let read = |offset, length| {
+            let read = (HostFns::system().read_range)(&file, offset, length);
+            read.map_err(|error| error.kind())
+        };
+        let length = (1 << 20) + 5_000;
+        assert_eq!(read(0, length), Ok(length), "the whole range");
+        assert_eq!(read(4_096, 2 * length), Ok(length - 4_096), "past the end");
+        assert_eq!(read(4_096, 8_192), Ok(8_192), "inside the file");
+        case.finish(&[path], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
     const MASKED: &str = "serve-parts-host-mask-child";
 
     #[cfg(target_os = "linux")]
@@ -5587,6 +5606,140 @@ mod the_set_ups_syncs {
         assert_eq!(answer.err(), Some(Reason::Stores), "a linked compartment");
         fs::remove_file(&compartment).expect("the link is removed");
         fs::rename(&aside, &compartment).expect("the main file moves back");
+        case.finish(&[], &[]);
+    }
+
+    type Call = (&'static str, PathBuf, std::ops::Range<u64>);
+
+    thread_local! {
+        static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn target(file: &fs::File) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).expect("the file's name")
+    }
+
+    fn noted(call: &'static str, file: PathBuf, range: std::ops::Range<u64>) {
+        CALLS.with_borrow_mut(|calls| calls.push((call, file, range)));
+    }
+
+    fn noted_range(file: &fs::File, offset: u64, length: u64) -> std::io::Result<u64> {
+        noted("read_range", target(file), offset..offset + length);
+        (HostFns::system().read_range)(file, offset, length)
+    }
+
+    fn noted_fns() -> HostFns {
+        HostFns {
+            sole: |path| fs::File::open(path).map(Some),
+            advise: |file| {
+                noted("advise", target(file), 0..0);
+                Ok(true)
+            },
+            leased: |file| {
+                noted("leased", target(file), 0..0);
+                Ok(true)
+            },
+            read_range: noted_range,
+            read_pair: |main| {
+                noted("read_pair", main.to_path_buf(), 0..0);
+                None
+            },
+            ..fns()
+        }
+    }
+
+    #[test]
+    fn a_start_reads_back_the_blocks_that_a_compartments_log_names_behind_every_judging_read() {
+        const CASE: &str = "the_set_ups_syncs::a_start_reads_back_the_blocks_that_a_compartments_log_names_behind_every_judging_read";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let case = held_root("read-back", CASE);
+        let [main, log, ..] = files(&case);
+        let (end, log) = (length(&main), fs::read(log).expect("the log"));
+        let named: Vec<u64> = log[32..]
+            .as_chunks::<536>()
+            .0
+            .iter()
+            .take_while(|frame| frame[8..16] == log[16..24])
+            .map(|frame| u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]))
+            .map(|page| u64::from(page - 1) / 8 * 4_096)
+            .filter(|start| *start < end)
+            .collect();
+        assert!(!named.is_empty(), "the log names blocks of the main file");
+        let opened = set_up_with(&case, START, noted_fns(), &no_stops());
+        drop(opened.expect("the set-up comes up"));
+        let calls = CALLS.take();
+        let first = calls.iter().position(|(call, ..)| *call == "read_range");
+        let (judging, reads) = calls.split_at(first.expect("a read back"));
+        let pairs = judging.iter().filter(|(call, ..)| *call == "read_pair");
+        assert_eq!(pairs.count(), 3, "every pair is read ahead of it");
+        for (call, file, _) in reads {
+            assert_eq!((*call, file), ("read_range", &main), "{calls:?}");
+        }
+        for start in named {
+            let whole = |range: &std::ops::Range<u64>| {
+                range.contains(&start) && range.contains(&(start + 4_095))
+            };
+            let read = reads.iter().any(|(_, _, range)| whole(range));
+            assert!(read, "the block at {start}: {reads:?}");
+        }
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_start_that_advised_no_store_reads_nothing_back_and_a_failed_read_back_ends_no_start() {
+        const CASE: &str = "the_set_ups_syncs::a_start_that_advised_no_store_reads_nothing_back_and_a_failed_read_back_ends_no_start";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let case = held_root("read-back-ends", CASE);
+        let records = files(&case)[2].clone();
+        let unproven = HostFns {
+            sole: |path| match path.ends_with("spool/spool.db") {
+                true => Ok(None),
+                false => fs::File::open(path).map(Some),
+            },
+            ..noted_fns()
+        };
+        let lost = HostFns {
+            leased: |_| Ok(false),
+            ..noted_fns()
+        };
+        let failing = HostFns {
+            read_range: |file, offset, length| {
+                noted_range(file, offset, length)?;
+                Err(std::io::ErrorKind::Other.into())
+            },
+            ..noted_fns()
+        };
+        let taking = HostFns {
+            read_range: |file, offset, length| {
+                let main = target(file);
+                let data = main.ancestors().nth(2).expect("the data directory");
+                let records = data.join("records").join("store.db");
+                fs::rename(&records, records.with_extension("aside"))?;
+                noted_range(file, offset, length)
+            },
+            ..noted_fns()
+        };
+        for (start, fns, refusal, reads) in [
+            ("the last store unproven", unproven, None, 0),
+            ("a lost lease", lost, Some(Reason::Stores), 0),
+            ("a failed read", failing, None, 1),
+            ("no record store", taking, Some(Reason::Stores), 1),
+        ] {
+            let answer = set_up_with(&case, START, fns, &no_stops());
+            assert_eq!(answer.as_ref().err().copied(), refusal, "{start}");
+            drop(answer);
+            let calls = CALLS.take();
+            let found = calls.iter().filter(|(call, ..)| *call == "read_range");
+            assert_eq!(found.count(), reads, "{start}: {calls:?}");
+        }
+        fs::rename(records.with_extension("aside"), &records).expect("the store is put back");
         case.finish(&[], &[]);
     }
 
