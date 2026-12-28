@@ -48,11 +48,15 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    that line too.
 3. The landed refusals of the two admitted connections, of the client's home, of the listener's three reads, of the bind,
    of the launcher, of the descriptor check and of the stored cap.
-4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`: stored rows that do not read
-   or a triage scope that no longer reads as a root, an invalid project scope or cursor (including a zero cap), a cursor
-   beside the two whose scope is no child of the triage root, another share, another label, and stored
-   projects that the name lacks. One line names every project that the name lacks as `name:cap`, the form of an entry. It
-   reads the cursors again, so a configured start with the name absent also ends there where that read fails.
+4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`, in this order:
+   - One line for rows that do not read as a triage root and its projects: a read that fails, a triage scope that no
+     longer reads as a root, or a cursor beside the two whose scope is no child of the triage root.
+   - The line of row 2 for a project whose scope or cursor is not one that a gain writes, a zero cap included.
+   - Project by project, in the order of the labels, another share and then another label. The first one ends the start.
+   - The stored projects that the name lacks. One line names every one of them as `name:cap`, the form of an entry.
+
+   The comparison reads the cursors again, so a configured start with the name absent also ends there where that read
+   fails.
 5. The landed refusals of the agent's directories, of the worker, of the listener's workers and of the start line's
    writer.
 6. For a nonempty list, the gain checks the eight-entry bound and rejects duplicate names, then repeats the comparison
@@ -69,7 +73,8 @@ entries, such as `spool: <data>/spool: <found>` for a project's cursor that the 
 
 ## The gain
 
-`serve::projects::gain` takes a stopped data directory and acquires its lease. A configured start already holds that
+`serve::projects::gain` takes a stopped data directory and acquires its lease. It refuses a link at the directory's own
+name, as a start and both words do. A configured start already holds that
 lease. Both paths compare the stored projects with the whole list before deciding whether a commit is needed. An
 omitted project, a different share or a mismatched label is an error even when no new row is needed. An exact match
 writes nothing. The lease keeps another gain from adding a project between comparison and commit. To add a missing
@@ -122,8 +127,9 @@ acknowledges project deliveries, so restarting it cannot clear that refusal. No 
 - **SL9.** Names are compared byte for byte, so two spellings that differ in case are two projects with two labels.
 - Two names whose labels collide in 96 bits have no line of their own. Where a start gains both, its commit puts one key
   twice and the store refuses it. Where one of them is stored, the gain puts the other's cursor at a key that stands, and
-  the store refuses it. No case holds two such names, since none is known: a case plants a cursor at the label of a name
-  over the scope of another.
+  the store refuses it. No case holds two such names, since none is known, and no case reaches the store's refusal of a
+  collision. A planted cursor at the label of one name over the scope of another ends the gain at its comparison. A pair
+  that another writer commits behind the gain's reads shows the store's refusal of a cursor key that stands.
 - No worker of this build reads a project's source, so 60 seconds behind the gain `tod status` prints `state=stale` for
   each project's source of a sound root. It ends at status 0 and raises no alert for them.
 - A build from before this ticket runs the registration's check at `serve`, at `tod status` and at `tod replace-spool`

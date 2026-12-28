@@ -98,10 +98,9 @@ fn replaced(
                  last={end}); {remedy}"
             ));
         }
-        Ok(end)
+        Ok(spool.left(source).map_err(unread)? == POSITIONS)
     };
-    let triage_last = check(triage)?;
-    let mut whole = left == POSITIONS && triage_last == last;
+    let mut whole = check(triage)? && left == POSITIONS;
     let limit = super::projects::CURSORS;
     let cursors = records
         .records_with(&IndexEntry::Source, None, limit)
@@ -114,7 +113,7 @@ fn replaced(
             return Err("the source index held another kind of record".to_owned());
         };
         if !landed.contains(&cursor.source) {
-            whole &= check(&cursor.source)? == last;
+            whole &= check(&cursor.source)?;
         }
     }
     if whole {

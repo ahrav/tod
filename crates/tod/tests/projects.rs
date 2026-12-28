@@ -191,7 +191,7 @@ fn disjoint_public_gains_share_the_data_directory_lease() {
     for _ in 0..2 {
         assert_eq!(
             gain(layout.data(), ids, &duplicate),
-            Err("agent: TOD_PROJECTS: one name twice".into())
+            Err("TOD_PROJECTS: one name twice".into())
         );
         duplicate.reverse();
     }

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,15 +7,16 @@ use std::sync::{Arc, Mutex};
 use tod::serve::agent::Names;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SINK, SPOOL};
-use tod::serve::projects::label;
+use tod::serve::projects::{gain, judged, label};
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
 use tod_core::ports::record_store::{
     Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
+use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Alias, AliasSet, Authority, Budget, CompartmentId, CorrelationId, Cost, DestinationId,
-    GoalVersion, Hold, Position, Scope, ScopeId, ScopeName, SourceCursor, SourceId, Spend,
+    GoalVersion, Hold, Key, Position, Scope, ScopeId, ScopeName, SourceCursor, SourceId, Spend,
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
@@ -25,7 +27,9 @@ use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
 const UNSOUND: &str =
-    "a project of TOD_PROJECTS holds a scope or a cursor that differs from the triage root's";
+    "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
+const UNREAD: &str =
+    "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
 const CROWDED: &str = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 const UNKNOWN: &str =
     "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
@@ -176,12 +180,10 @@ fn killed(stop: Stop<'_>) {
 }
 
 fn unsettled(layout: &Layout) -> Stops {
-    let (cleared, new) = (AtomicUsize::new(0), layout.health_new().to_path_buf());
+    let new = layout.health_new().to_path_buf();
     support::stops(move |stop| {
-        if let Stop::Cleared = stop
-            && cleared.fetch_add(1, Ordering::SeqCst) == 1
-        {
-            std::fs::write(&new, "x").expect("a file at the temporary name");
+        if let Stop::Written(Status::Healthy) = stop {
+            std::fs::remove_file(&new).expect("the settled file ahead of its rename");
         }
     })
 }
@@ -667,8 +669,7 @@ fn a_stored_project_that_the_configuration_lacks_or_gives_another_share_ends_a_s
 fn a_stored_project_that_stops_reading_behind_the_check_ends_the_start_ahead_of_the_gain() {
     let case = standing("projects-orphaned", A);
     let line = refused(&case, "scope moved|acme/alpha:1 acme/beta:1", &LINE);
-    let found = "the rows that TOD_PROJECTS is compared with did not read";
-    assert_eq!(line, format!("tod serve: {}", at_records(&case, found)));
+    assert_eq!(line, format!("tod serve: {}", at_records(&case, UNREAD)));
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
     assert_eq!(counts(&stood(&case).rows), (3, 3), "no row of the gain");
@@ -685,8 +686,7 @@ fn counted(case: &Case, sql: &str) -> i64 {
 fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
     let case = standing("projects-unlisted", A);
     let line = refused(&case, &format!("intake damaged|{}", both()), &LINE);
-    let found = "the rows that TOD_PROJECTS is compared with did not read";
-    assert_eq!(line, format!("tod serve: {}", at_records(&case, found)));
+    assert_eq!(line, format!("tod serve: {}", at_records(&case, UNREAD)));
     let status = support::status(&case.layout());
     assert_eq!(status, support::unhealthy("stores"));
     assert_eq!(counted(&case, "kind = 10"), 3, "no cursor of the gain");
@@ -704,6 +704,8 @@ fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
 #[test]
 fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_it() {
     let case = standing("projects-status", &both());
+    let notes = || support::rows(&opened(&case), RecordKind::Note);
+    assert_eq!(notes(), [], "no alert stands ahead of the word");
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command.arg("status").arg(case.layout().data());
     let ran = support::ran_with(command, "status", "");
@@ -717,6 +719,12 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_
     }
     let control = "alert kind=stale subject=triage ";
     assert!(out.lines().any(|line| line.starts_with(control)), "{out}");
+    let sources = notes().into_iter().map(|row| match row {
+        Record::Note(note) => note.sources,
+        other => panic!("{other:?} under a note's key"),
+    });
+    let triage = Key::SourceCursor(SourceId::new("triage").expect("a source"));
+    assert_eq!(sources.collect::<Vec<_>>(), [[triage]], "one alert note");
     case.finish();
 }
 
@@ -755,6 +763,10 @@ fn unspooled(case: &Case, name: &str, position: u64, found: &str) {
     let (mut cursor, _) = pair(case, name);
     cursor.position = Position::new(position).expect("a position");
     put(&opened(case), Record::SourceCursor(cursor));
+    refused_at_spool(case, found);
+}
+
+fn refused_at_spool(case: &Case, found: &str) {
     let before = stood(case);
     let spool = case.layout().data().join(SPOOL);
     let line = format!("spool: {}: {found}", spool.display());
@@ -955,9 +967,12 @@ fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project(
     }
     #[cfg(target_pointer_width = "64")]
     for (stacks, error) in [
-        (5, "Spawn(WouldBlock)".to_owned()),
         (
-            10,
+            tod_listener_https::WORKERS - 3,
+            "Spawn(WouldBlock)".to_owned(),
+        ),
+        (
+            tod_listener_https::WORKERS + 2,
             std::io::Error::from_raw_os_error(libc::EAGAIN).to_string(),
         ),
     ] {
@@ -1041,6 +1056,7 @@ fn project_replacement(pending: bool) {
             .expect("an unacknowledged delivery");
     }
     drop(spool);
+    let pairs = [ALPHA, BETA].map(|name| pair(&case, name));
     let [_, (code, err)] = words(&case);
     if pending {
         let source = beta.source.as_str();
@@ -1053,7 +1069,94 @@ fn project_replacement(pending: bool) {
     } else {
         assert_eq!(code, Some(0), "{err}");
         assert_ne!(support::inode(&path), inode);
+        admitted(&case);
     }
+    assert_eq!([ALPHA, BETA].map(|name| pair(&case, name)), pairs);
+    case.finish();
+}
+
+#[test]
+fn replace_spool_keeps_a_gained_root_s_spool_that_no_source_used() {
+    let case = standing("projects-unused", &both());
+    let path = case.layout().data().join(SPOOL);
+    let inode = support::inode(&path);
+    let [_, (code, err)] = words(&case);
+    assert_eq!(code, Some(1), "{err}");
+    let whole = "the spool's whole range is left (left=1048576); nothing is to replace";
+    assert!(err.contains(whole), "{err}");
+    assert_eq!(support::inode(&path), inode);
+    case.finish();
+}
+
+#[test]
+fn a_stored_project_that_the_name_lacks_ends_a_start_ahead_of_the_agent_s_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = standing("projects-compared-first", A);
+    let work = case.layout().tod().join("agent").join("work");
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&work, mode).expect("the directory's mode");
+    };
+    mode(0o770);
+    let line = refused(&case, &format!("none|{A}"), &LINE);
+    let opens = format!("tod serve: stores: {}: ", work.display());
+    assert!(line.starts_with(&opens), "the control: {line}");
+    let lacks = format!("TOD_PROJECTS lacks {A}, which the root holds");
+    refuses(&case, &format!("none|{B}"), &lacks);
+    mode(0o700);
+    case.finish();
+}
+
+#[test]
+fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() {
+    let case = standing("projects-gain", A);
+    let (layout, link) = (case.layout(), case.root().join("link"));
+    let data = layout.data();
+    std::os::unix::fs::symlink(data, &link).expect("a link to data");
+    let ports = InMemoryPorts::new(605).worker().ports();
+    let list = judged(Some(both().as_ref()), Cost::from_billionths(CAP)).expect("both projects");
+    let gain = |data: &Path| gain(data, (&*ports.clock, &*ports.entropy), &list);
+    let refuses = |data: &Path, found: String| {
+        let before = stood(&case);
+        assert_eq!(gain(data), Err(found), "{}", data.display());
+        assert_eq!(stood(&case), before, "{}", data.display());
+    };
+    for spelled in ["", "/", "/."] {
+        let path = format!("{}{spelled}", link.display());
+        let found = format!("stores: {}: a link", link.display());
+        refuses(Path::new(&path), found);
+    }
+    for (above, path) in [(layout.tod(), data), (case.root(), &link)] {
+        let mark = above.join("restoring");
+        std::fs::write(&mark, "").expect("the mark of a restore");
+        let found = format!(
+            "stores: {}: the mark of a root under restore",
+            mark.display()
+        );
+        refuses(path, found.clone());
+        if path == data {
+            let lease = tod::stores::lock(data).expect("the root's lease");
+            assert_eq!(gain(&link), Err(found), "a mark beside the link's target");
+            drop(lease);
+        }
+        std::fs::remove_file(&mark).expect("the mark is removed");
+    }
+    let (triage, _) = configured::registered(&opened(&case), "triage");
+    let last = stood(&case).positions[1].0.get();
+    let mut past = triage.clone();
+    past.position = Position::new(last + 1).expect("a position");
+    put(&opened(&case), Record::SourceCursor(past));
+    let (spool, above) = (data.join(SPOOL), last + 1);
+    refuses(
+        data,
+        format!(
+            "spool: {}: the stored cursor {above} stands past the last position {last}",
+            spool.display()
+        ),
+    );
+    put(&opened(&case), Record::SourceCursor(triage));
+    assert_eq!(gain(data), Ok(()), "the directory itself");
+    assert_eq!(counts(&stood(&case).rows), (4, 4));
     case.finish();
 }
 
@@ -1088,14 +1191,7 @@ fn a_ninth_project_ends_a_start_and_both_words_ahead_of_a_project_that_differs()
 #[test]
 fn a_project_that_differs_ends_a_start_and_both_words_ahead_of_its_cursor_past_the_spool() {
     let case = standing("projects-differs-first", &both());
-    let (mut cursor, mut scope) = pair(&case, ALPHA);
-    let last = stood(&case).positions[2].0.get();
-    cursor.position = Position::new(last + 1).expect("a position");
-    scope.goal_version = GoalVersion::INITIAL.successor().expect("a version");
-    let records = opened(&case);
-    put(&records, Record::Scope(scope));
-    put(&records, Record::SourceCursor(cursor));
-    drop(records);
+    past_the_spool(&case, &label(ALPHA), 2);
     refused_everywhere(&case, &both(), UNSOUND);
     case.finish();
 }
@@ -1117,17 +1213,7 @@ fn past_the_spool(case: &Case, source: &str, at: usize) -> String {
 fn a_triage_cursor_past_the_spool_ends_a_start_and_both_words_ahead_of_a_project_that_differs() {
     let case = standing("projects-triage-first", &both());
     let found = past_the_spool(&case, "triage", 1);
-    let before = stood(&case);
-    let spool = case.layout().data().join(SPOOL);
-    let line = format!("spool: {}: {found}", spool.display());
-    for (code, said) in words(&case) {
-        assert_eq!(code, Some(1), "{said}");
-        assert!(said.ends_with(&format!("{line}\n")), "{said}");
-    }
-    let refused = refused(&case, &format!("none|{}", both()), &LINE);
-    assert_eq!(refused, format!("tod serve: {line}"));
-    assert_eq!(support::status(&case.layout()), support::unhealthy("spool"));
-    assert_eq!(stood(&case), before);
+    refused_at_spool(&case, &found);
     case.finish();
 }
 
