@@ -1305,6 +1305,26 @@ fn a_told_mark_at_a_pieces_edge_refuses_at_the_next_pieces_first_frame_that_chai
 }
 
 #[test]
+fn a_piece_of_zeros_clears_a_told_mark_that_did_not_chain() {
+    const PIECE: usize = (1 << 20) / 536;
+    let ahead = made(false, &format!("{}1p!", "f".repeat(PIECE - 2)));
+    let mut behind = made(false, "f!f!").split_off(32);
+    let mut sum = (0, 0);
+    for one in behind.chunks_mut(536) {
+        sum = summed(false, summed(false, sum, &one[..8]), &one[24..]);
+        one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    let zeros = vec![0; PIECE * 536];
+    let answers = [0, 536, 1_072].map(|kept| {
+        let log = [ahead.as_slice(), &zeros, &behind[..kept]].concat();
+        walked(&log, log.len(), 0).ok()
+    });
+    let expected = [Some(false), Some(false), Some(true)];
+    assert_eq!(answers, expected, "no mark, one and two behind the zeros");
+}
+
+#[test]
 fn a_decided_refusal_reads_no_further_piece_and_stands_ahead_of_its_failed_read() {
     use recorded::unnoted::WALKED;
     const PIECE: usize = (1 << 20) / 536;
