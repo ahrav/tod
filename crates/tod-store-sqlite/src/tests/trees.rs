@@ -486,12 +486,15 @@ impl Root {
             let rows = "SELECT count(*) FROM record NOT INDEXED";
             let rows = engine.query_row(rows, [], |row| row.get::<_, i64>(0))?;
             let mut missed = 0;
+            if among == ALL || among == PRIMARY {
+                primary_oracle(&engine)?;
+            }
             for (index, columns) in chosen(among) {
                 let mut seek = engine.prepare(&seek(index, columns))?;
                 let owed = format!(
-                    "SELECT {}, rowid FROM record NOT INDEXED WHERE {} IS NOT NULL",
+                    "SELECT {}, rowid FROM record NOT INDEXED WHERE {}",
                     columns.join(", "),
-                    columns[0]
+                    owed(index, columns)
                 );
                 let mut owed = engine.prepare(&owed)?;
                 let width = columns.len() + 1;
@@ -516,10 +519,9 @@ impl Root {
             let engine = Connection::open(dir.join(FILE_NAME))?;
             let mut uneven = Vec::new();
             for (index, columns) in chosen(among) {
+                let owed = owed(index, columns);
                 let count = |from: &str| {
-                    let owed = columns[0];
-                    let ask =
-                        format!("SELECT count(*) FROM record {from} WHERE {owed} IS NOT NULL");
+                    let ask = format!("SELECT count(*) FROM record {from} WHERE {owed}");
                     engine.query_row(&ask, [], |row| row.get::<_, i64>(0))
                 };
                 if count(&format!("INDEXED BY {index}"))? != count("NOT INDEXED")? {
@@ -561,10 +563,28 @@ fn first(read: &Trees) -> (u32, &'static str, TreeFault) {
     (first.page, first.tree(), first.class)
 }
 
+fn primary_oracle(engine: &Connection) -> rusqlite::Result<()> {
+    // The schema edit preserves the autoindex root page while changing the declared constraint to UNIQUE.
+    engine.execute_batch(
+        "BEGIN; PRAGMA writable_schema = ON;
+        UPDATE sqlite_schema SET sql = replace(sql, 'PRIMARY KEY', 'UNIQUE') WHERE name = 'record';
+        PRAGMA writable_schema = RESET;",
+    )
+}
+
+fn owed(index: &str, columns: &[&str]) -> String {
+    if index == PRIMARY {
+        "1".into()
+    } else {
+        format!("{} IS NOT NULL", columns[0])
+    }
+}
+
 fn seek(index: &str, columns: &[&str]) -> String {
-    let bound = columns.iter().map(|column| format!("{column} = ?"));
+    let bound = columns.iter().map(|column| format!("{column} IS ?"));
     let bound = bound.collect::<Vec<_>>().join(" AND ");
-    format!("SELECT rowid FROM record INDEXED BY {index} WHERE {bound} AND rowid = ?")
+    let owed = owed(index, columns);
+    format!("SELECT rowid FROM record INDEXED BY {index} WHERE {owed} AND {bound} AND rowid = ?")
 }
 
 fn chosen(among: &str) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
@@ -577,23 +597,25 @@ fn chosen(among: &str) -> impl Iterator<Item = (&'static str, &'static [&'static
 fn the_seek_of_the_cases_is_the_engine_s_search_by_a_whole_entry() {
     let dir = fresh("trees-plan");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let roots = roots(&dir);
     let engine = connect(&dir);
+    primary_oracle(&engine).expect("the primary oracle");
     for (index, columns) in INDEXES {
         let plan = format!("EXPLAIN {}", seek(index, columns));
         let mut plan = engine.prepare(&plan).expect("a plan");
         let bound = params_from_iter((0..=columns.len()).map(|_| 0));
-        let rows = plan.query_map(bound, |row| Ok((row.get(1)?, row.get(5)?)));
+        let rows = plan.query_map(bound, |row| Ok((row.get(1)?, row.get(5)?, row.get(3)?)));
         let rows = rows
             .expect("a plan")
-            .collect::<Result<Vec<(String, Cell)>, _>>()
+            .collect::<Result<Vec<(String, Cell, i64)>, _>>()
             .expect("a plan");
         let seeks = rows
             .iter()
             .filter(|row| row.0.starts_with("Seek"))
             .collect::<Vec<_>>();
-        let width = columns.len() + usize::from(index != PRIMARY);
+        let width = columns.len() + 1;
         let width = i64::try_from(width).expect("a count of columns");
-        let [(name, fields)] = seeks[..] else {
+        let [(name, fields, _)] = seeks[..] else {
             panic!("{index}: {rows:?}")
         };
         let fields = match fields {
@@ -602,6 +624,9 @@ fn the_seek_of_the_cases_is_the_engine_s_search_by_a_whole_entry() {
             _ => None,
         };
         assert_eq!((name.as_str(), fields), ("SeekGE", Some(width)), "{index}");
+        let opened = rows.iter().filter(|row| row.0 == "OpenRead");
+        let original = i64::from(roots[index]);
+        assert!(opened.map(|row| row.2).eq([original]), "{index}: root");
         let own = rows.iter().any(|row| row.0 == "IdxRowid");
         assert!(own, "{index}: the rowid is the entry's own");
     }
@@ -1279,24 +1304,27 @@ fn a_store_raised_from_layout_3_passes_with_its_rows_of_18_values() {
 
 #[test]
 fn a_row_whose_kind_is_null_owes_the_primary_key_s_index_an_entry() {
-    let moments = moments("trees-null-kind");
-    let (roots, main) = (roots(&moments.dir), &moments.later);
-    let table = tree(main, roots[TABLE]);
-    let mut leaves = table.values().filter(|node| node.leaf);
-    let found = leaves.find_map(|node| {
-        let image = of(main, node.page);
-        let mut rows = (0..node.keys.len()).map(|n| cell(image, n).1);
-        let at = rows.find(|at| image[*at] < 0x80 && image[at + 1] == 9)?;
-        Some((node.page, at))
-    });
-    let (page, at) = found.expect("a scope's row");
-    let mut image = of(main, page).to_vec();
-    image[at + 1] = 0;
-    let read = Root::laid(main, &[(page, &image)]).read();
-    let read = read.expect("a known root");
+    let dir = fresh("trees-null-kind");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = write(&dir, [made(RecordKind::Scope, 4, 4)]);
+    let roots = roots(&dir);
+    let (table, primary) = (roots[TABLE], roots[PRIMARY]);
+    let row_kind = cell(of(&main, table), 0).1 + 1;
+    let index_kind = two(of(&main, primary), 8) + 2;
+    assert_eq!(
+        [of(&main, table)[row_kind], of(&main, primary)[index_kind]],
+        [9; 2]
+    );
+    let row = edited(&main, table, row_kind, &[0]);
+    let root = Root::laid(&main, &[(table, &row)]);
+    let read = root.judged(PRIMARY, "a null kind");
+    assert_eq!(root.uneven(PRIMARY), Ok(vec![]));
     assert_eq!(counts(&read), [0, 0, 1, 1, 0, 0], "{read:?}");
     assert_eq!(first(&read).1, PRIMARY, "{read:?}");
-    remove(&moments.dir);
+    let index = edited(&main, primary, index_kind, &[0]);
+    let root = Root::laid(&main, &[(table, &row), (primary, &index)]);
+    assert_eq!(counts(&root.judged(PRIMARY, "matching null kinds")), [0; 6]);
+    remove(&dir);
 }
 
 fn leaf_of(table: &BTreeMap<u32, Node>, entry: &Key) -> u32 {
@@ -1546,6 +1574,10 @@ fn a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf() {
     });
     let (leaf, one) = long.expect("a row with three pages in its chain");
     let two = four(of(main, one), 0);
+    let mut terminal = two;
+    while four(of(main, terminal), 0) != 0 {
+        terminal = four(of(main, terminal), 0);
+    }
     let last = u32::try_from(main.len() / PAGE).expect("a count of pages");
     let next = |page: u32, next: u32| edited(main, page, 0, &next.to_be_bytes());
     let owed = [0, 0, 5, 0];
@@ -1553,6 +1585,14 @@ fn a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf() {
     for (what, page, to, faults, at) in [
         ("a loop of two pages", two, one, [1, 1], own(one)),
         ("a page led to itself", one, one, [1, 1], own(one)),
+        ("a loop at the chain's end", terminal, one, [1, 1], own(one)),
+        (
+            "a nonzero link after the last payload byte",
+            terminal,
+            last + 1,
+            [0, 1],
+            (leaf, TABLE, TreeFault::Unread),
+        ),
         (
             "a chain past the last page",
             one,
@@ -1822,11 +1862,18 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
             assert_eq!(root.engine(ALL).is_ok(), loads, "{edit}: the engine");
         }
     }
+    let zero = behind(&main, &led_to(0));
     let page = of(&main, 1);
     let mut places = (0..two(page, 103)).map(|n| (n, two(page, 108 + 2 * n)));
     let named = |at: usize| page[at..].starts_with(b"tablemetameta");
     let meta = places.find(|(_, at)| (at + 3..at + 20).any(named));
     let (nth, at) = meta.expect("the row of another table");
+    let unreadable = with(108 + 2 * nth, &(PAGE as u16).to_be_bytes());
+    assert_eq!(
+        [zero, Root::new(&unreadable, None)].map(|root| root.read().err()),
+        [Some(rows(15, 1)); 2],
+        "a zero root and an unreadable pointer each fault only the meta row"
+    );
     let mut behind_size = at;
     let size = varint(page, &mut behind_size);
     let sizes = [

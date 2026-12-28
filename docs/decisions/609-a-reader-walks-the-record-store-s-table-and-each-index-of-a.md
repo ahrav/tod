@@ -55,7 +55,8 @@ auto-vacuum word.
 The second number of `Schema` counts each row that does not read, each row that repeats a known name or gives it another
 type or no root that a page number can hold, each table of another name with a root outside the laid-over file, and each
 other object of the schema. A table of another name with a root inside it, such as `meta`, counts in neither number. Both
-numbers are 0 where page 1 does not read as a leaf of at most 681 rows.
+numbers are 0 where page 1 does not read as a leaf of at most 681 rows. Within such a leaf, one unreadable cell
+counts as one other row; the remaining cells keep their counts. Page zero is outside the file.
 
 A constant assertion ties the reader to layout 4, so a new layout step fails the build. Its message names what to look at:
 the list of names and columns, the place of the primary key's index in it, the count of columns, the two assertions on
@@ -160,7 +161,9 @@ reads right, and the reader refuses them all the same. A rowid stands outside th
 from 2^56 to 2^57 - 1 with a first byte of 0x80.
 
 One cell can count under *bounds* and under *order*. A row whose chain meets a page a second time counts as *unread* at
-its leaf, and the page counts as *twice*. A torn table under sound indexes is refused by the faults of the table's own
+its leaf, and the page counts as *twice*. The last overflow page must name zero. A nonzero link there makes the row
+unread; the reader does not fetch its target and counts it as *twice* if it has already visited it.
+A torn table under sound indexes is refused by the faults of the table's own
 walk.
 
 The first faulted page is the lowest page number. On one page the table stands ahead of the indexes, the indexes stand in
@@ -198,6 +201,11 @@ They stand in `crates/tod-store-sqlite/src/tests/trees.rs`. A case makes a store
 of every kind, keep the main file of an earlier moment, write on, and lay single pages of one moment over the other. The
 engine's count is a seek for each row through each index that it owes an entry, or through the one index that the case
 names, on a copy of the same two files.
+
+On the private test copy, an uncommitted schema edit declares the primary key as `UNIQUE`. With the `PRIMARY KEY`
+declaration SQLite seeks by kind and key alone. The edit lets it include the rowid without rebuilding the index. The
+plan test checks the original index root and the number of fields in `SeekGE` for every index. The oracle compares
+columns with `IS` so that two nulls match; only partial indexes exclude rows whose first indexed column is null.
 
 | Case | What it holds |
 |---|---|

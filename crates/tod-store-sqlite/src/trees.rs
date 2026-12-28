@@ -242,11 +242,16 @@ fn check_page_size(word: [u8; 2]) -> Judged<()> {
 
 fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
     let (mut roots, mut other) = ([0; TREES.len()], 0);
-    let places = pointers(first, 100, TABLE_LEAF, 8).unwrap_or_default();
-    let rows = leaf(first, 100).filter(|rows| rows.len() <= CELLS_MOST);
-    for (place, (_, at, size)) in places.into_iter().zip(rows.unwrap_or_default()) {
-        let end = usize::try_from(size).unwrap_or(PAGE).saturating_add(at);
-        let row = packed(first, place).and(first.get(at..end));
+    let places = pointers(first, 100, TABLE_LEAF, 8).filter(|places| places.len() <= CELLS_MOST);
+    let rows = leaf(first, 100);
+    for (n, place) in places.unwrap_or_default().into_iter().enumerate() {
+        let row = packed(first, place).and_then(|(size, behind)| {
+            let at = match &rows {
+                Some(rows) => rows[n].1,
+                None => varint(first, behind)?.1,
+            };
+            first.get(at..)?.get(..usize::try_from(size).ok()?)
+        });
         let row = row.and_then(fields).unwrap_or_default();
         let [
             Value::Text(kind),
@@ -264,7 +269,7 @@ fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
         let own = kind == if table { &b"table"[..] } else { b"index" };
         match (tree, u32::try_from(root)) {
             (Some(tree), Ok(root)) if own && root > 0 && roots[tree] == 0 => roots[tree] = root,
-            (None, Ok(root)) if own && u64::from(root) <= pages => {}
+            (None, Ok(root)) if own && (1..=pages).contains(&u64::from(root)) => {}
             _ => other += 1,
         }
     }
@@ -575,6 +580,14 @@ impl Reader<'_> {
             let more = (size - payload.len()).min(OVERFLOW_BYTES);
             payload.extend_from_slice(&image[4..4 + more]);
             next = four(&image, 0);
+        }
+        if size != kept
+            && let Some(page) = next.filter(|page| *page != 0)
+        {
+            if self.seen.contains(&page) {
+                self.fault(TABLE, page, TreeFault::Twice, 1);
+            }
+            return Ok(None);
         }
         Ok(Some(payload))
     }
