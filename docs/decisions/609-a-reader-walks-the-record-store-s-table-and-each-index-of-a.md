@@ -40,7 +40,7 @@ the store.
 | `PageSize` | the page size of the main file, or of the laid-over page 1, is another than 4,096 | the page size |
 | `Header` | page 1 is not this store's: the engine's magic, the versions of the file format, the kept bytes and payload fractions, the schema format, the auto-vacuum word, the encoding or the application id differs, or the count of pages that the reader takes from page 1 is above the laid-over file's | the place of the first such word, and the word |
 | `Layout` | the layout number is another than 4 | the number |
-| `Log` | the log is no regular file, which the reader tells from the open handle and reads no byte of; or `walk` answers nothing: a header it does not know, more than 1,048,576 frames, or a failed read of the log | the log's length in bytes, which tells the count of frames from the other causes |
+| `Log` | the log is no regular file, which the reader tells from the open handle and reads no byte of; or `walk` answers nothing: a header it does not know, more than 1,048,576 frames, or a failed read of the log; or the log's header states another format version than 3,007,000 under a checksum that holds | the log's length in bytes, which tells the count of frames from the other causes |
 | `Read` | a read of a file fails, or the main file ends inside page 1 and no valid frame names page 1 | the error's kind |
 | `Schema` | page 1 does not hold the table and exactly the 14 indexes, or it gives a table of another name a root outside the laid-over file | the count of known names that have a root, and the count of rows beside them |
 
@@ -70,6 +70,11 @@ build of a match that lists them all and has no arm for the rest.
 A log whose 32-byte header holds another magic, or a page size that is no power of two from 512 to 65,536, ends as `Log`,
 though the engine passes such a log by and opens the main file. A header of zeros is one. By reading and not run, a power
 loss ahead of the log's first sync could leave it.
+
+The format version stands at bytes 4 to 7 of the log's header. The engine checks it behind the header's checksum and
+ahead of any frame. Where it is another than 3,007,000, each statement that reads the store fails, also where the log
+holds no whole frame. A header that fails its checksum reads as a log with no valid frame on both sides, whatever version
+it states.
 
 ## The table's walk
 
@@ -165,7 +170,8 @@ file, those read from the log, and the table's rows that read.
 ## Reads and memory
 
 - `walk` reads the log at most once, in pieces, and stops behind the piece with the frame that ends the walk. It runs only
-  where the log is a regular file longer than its 32-byte header. The reader then fetches at most one image for each page:
+  where the log is a regular file longer than its 32-byte header. Behind its answer the reader reads those 32 bytes once
+  more, since `walk` does not judge the format version. The reader then fetches at most one image for each page:
   the last valid frame's where the log names the page, the main file's elsewhere. It fetches no page of the main file that
   a valid frame names. Beside them it reads the two bytes of the main file's page size, which `walk` needs.
 - A valid frame can so be read twice, once by each walk. Holding every image in memory, so that each frame is read once,
@@ -219,13 +225,14 @@ names, on a copy of the same two files.
 | `on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_order`, `on_one_page_the_indexes_stand_in_the_order_of_their_list` | the order of the first faulted page |
 | `the_seek_of_the_cases_is_the_engine_s_search_by_a_whole_entry` | the engine's plan of the seek that the cases count by |
 | `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged`; beside the header's words and the schema's rows, whether the engine reads the same file; and one damaged text of the schema, which passes |
+| `a_log_of_another_format_version_is_not_judged` | three other versions under sums made for them, with one whole frame and with none, where the engine cannot open the same two files; and what passes on both sides: the engine's version, another version in a header alone, and one under a broken sum |
 | `an_edited_page_passes_only_where_the_engine_reaches_every_row` | 600 edits of one page: where the reader finds no fault, the engine reads every row and reaches each one, and each index holds as many entries as rows owe it |
 
 `Root::read` runs each read twice. It holds one answer, at most one walk of a log, each image fetched at most once and no
 page of the main file fetched under a valid frame. Where the answer is judged, it holds one walk beside a log longer than
-32 bytes, and none beside a shorter log or no log. Three reads call the reader once and are held to their error: a
-directory in the place of the main file, a device in the place of the log, which is not walked, and a log past the bound
-on frames.
+32 bytes, with one read of the log's header behind it, and none of the two beside a shorter log or no log. Three reads
+call the reader once and are held to their error: a directory in the place of the main file, a device in the place of the
+log, which is not walked, and a log past the bound on frames.
 
 ## Limits
 
@@ -255,9 +262,6 @@ on frames.
 - The reader does not judge the free space inside a page: the first free block, the start of the cells' content and the
   count of loose bytes in the page's header. A read of the engine passes over them, and a write to a page where one is
   damaged can fail.
-- `walk` does not read the format version in a log's header. Where the version is another than 3,007,000 and the header's
-  checksum holds, the reader lays the log's frames over the main file and the engine refuses the pair. A flipped bit in
-  that word alone breaks the checksum, and both then read a log with no valid frame.
 
 ## What waits
 
