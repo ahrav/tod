@@ -395,7 +395,9 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
-    if let Err(found) = projects::gain(records, (&*clock, &*entropy), &args.projects) {
+    if !args.projects.is_empty()
+        && let Err(found) = projects::gain_locked(records, (&*clock, &*entropy), &args.projects)
+    {
         return down(&mut health, wire::at_records(wired.layout.data(), found));
     }
     if let Err(error) = health.write(settled) {

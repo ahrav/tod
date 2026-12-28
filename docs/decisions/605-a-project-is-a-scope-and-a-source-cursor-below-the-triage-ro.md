@@ -3,8 +3,9 @@ Area: Service
 
 Ticket 605, milestone SU1 of issue #603. A project is one repository, named `owner/name`. `TOD_PROJECTS` names up to
 eight of them with their shares of the cap. A configured start gains each one that its root lacks, in one commit. The
-triage root is the root scope of the source `triage`. The door, the worker's list, the readers of a source, the health
-document and every report line stay as they were, so under this build a bundle still arrives under `triage`.
+triage root is the root scope of the source `triage`. The door and worker still send and receive bundles under `triage`.
+The health document and report lines keep their existing forms. `replace-spool` checks the project's source before
+retiring a spool.
 
 ## The name
 
@@ -53,9 +54,9 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    reads the cursors again, so a configured start with the name absent also ends there where that read fails.
 5. The landed refusals of the agent's directories, of the worker, of the listener's workers and of the start line's
    writer.
-6. The gain, where a project is lacking: more than 8 projects in its list, the comparison of row 4 again, rows that do
-   not read or a triage scope that changed behind its judgment, the sum above the cap, a store time that does not read, a
-   scope id that is not minted, then its commit.
+6. For a nonempty list, the gain repeats the comparison in step 4. If every project matches, it returns without a
+   commit. Otherwise it checks the triage scope and spend, the sum against the cap, the store time and the minted scope
+   ids before committing.
 7. The settled write of the health file, which no refusal of this ticket follows.
 
 This ticket's own lines of rows 2, 4 and 6 have the form `stores: <data>/records: <found>`. `<found>` is a fixed text
@@ -66,17 +67,19 @@ entries, such as `spool: <data>/spool: <found>` for a project's cursor that the 
 
 ## The gain
 
-`serve::projects::gain` reads the cursor of each configured project and the scope that the cursor names. A project stands
-where that scope's one alias is its name. Where each stands it makes no commit. Otherwise it compares the stored projects
-with its whole list, so its sum covers every stored share for a caller that ran no comparison. The root's lock keeps
-another process from adding a project between that comparison and the commit. It then reads the Scope row and the Spend
+`serve::projects::gain` takes a stopped data directory and acquires its lease. A configured start already holds that
+lease. Both paths compare the stored projects with the whole list before deciding whether a commit is needed. An
+omitted project, a different share or a mismatched label is an error even when no new row is needed. An exact match
+writes nothing. The lease keeps another gain from adding a project between comparison and commit. To add a missing
+project, the gain reads the Scope row and the Spend
 row of the triage root, asks that the Scope row equal the one judged as a root, and sums every configured share with what
 the Spend row has settled and holds. A sum above the triage root's cap ends the start. One commit then puts both rows of every project that
 the root lacks, each `Expect::Absent`, and checks the two rows of the triage root at the versions read, an absent Spend
 row as absent. It holds at most 16 puts and 2 checks. A fresh root is made as before and gains its projects by the same
 commit.
 
-Every error of the commit ends the start `unhealthy` with `stores`, and the process makes no second commit. For
+Every error of the gain's commit ends the start `unhealthy` with `stores`. The start attempts the gain's commit once;
+on a fresh root the separate `intake` and `triage` registration commits precede that attempt. For
 `CommitError::Unavailable` the line says that the outcome is unknown and that the root may hold the projects. A settled
 write that fails leaves the gain committed and whole.
 
@@ -104,7 +107,8 @@ No word of the binary takes a project out, changes a share or changes the cap of
 
 The way back is the copy of the data directory that is taken with the service stopped, ahead of the first start with the
 name set (SL10). A root restored from it holds nothing that was accepted, reported or spent since. An earlier build is no
-way back, and neither is this build's `tod replace-spool`, which reads no project's source. No deployed root sets
+way back. `tod replace-spool` replaces a drained spool; it keeps the project registration. It refuses to replace a
+spool with an unacknowledged delivery under any registered source, including a project. No deployed root sets
 `TOD_PROJECTS` under this build.
 
 ## Limits

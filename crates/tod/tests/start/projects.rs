@@ -125,7 +125,7 @@ fn child() {
     let mut stops = support::no_stops();
     let mut behind: Option<fn(&Layout) -> Option<rusqlite::Connection>> = None;
     match fault {
-        "none" => {}
+        "none" | "connection" => {}
         "store held" => behind = Some(write_lock),
         "scope moved" => behind = Some(orphaned),
         "intake damaged" => behind = Some(damaged),
@@ -136,6 +136,8 @@ fn child() {
         "killed" => stops = support::stops(killed),
         "unsettled" => stops = unsettled(&layout),
         "key" => references.key = None,
+        "chain" => references.chain = None,
+        "launcher" => names[0] = Some("/run/none/agent".into()),
         "descriptor" => {
             configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
         }
@@ -145,6 +147,16 @@ fn child() {
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, stops);
     host.on_launch = configured::child("fixed");
+    if fault == "connection" {
+        let layout = layout.clone();
+        let held = Mutex::new(None);
+        host.store_clock = Arc::new(move || {
+            held.lock()
+                .expect("the connection lock")
+                .get_or_insert_with(|| write_lock(&layout).expect("a write lock"));
+            Timestamp::from_millis(START)
+        });
+    }
     if let Some(act) = behind {
         let (read, held) = (support::guarded_read(), Mutex::new(None));
         host.read_wait = Box::new(move |ended, within| {
@@ -483,7 +495,10 @@ type Change = fn(&mut SourceCursor, &mut Scope);
 
 #[test]
 fn a_project_whose_scope_or_cursor_differs_from_the_triage_root_s_ends_a_start_and_both_words() {
-    let rows: [(&str, Change); 12] = [
+    let rows: [(&str, Change); 13] = [
+        ("a zero cap", |_, scope| {
+            scope.budget = Budget::capped_at(Cost::from_billionths(0));
+        }),
         ("the scope's own id field", |_, scope| {
             scope.scope = scope.parent.expect("the triage root");
         }),
@@ -783,7 +798,7 @@ fn a_gain_that_the_triage_root_s_spend_leaves_no_room_for_ends_the_start() {
     case.finish();
 }
 
-/// Under this limit of the address space the listener's workers start and the writer of the start line does not.
+/// The address-space limit bounds how many listener threads fit their stacks.
 #[cfg(target_pointer_width = "64")]
 fn unwritten(case: &Case, stacks: usize) -> support::Ran {
     const STACK: usize = 1 << 30;
@@ -803,6 +818,67 @@ fn unwritten(case: &Case, stacks: usize) -> support::Ran {
 }
 
 #[test]
+fn refused_listener_reads_and_credentials_leave_the_pending_project_out_of_the_store() {
+    use support::{ANCHOR, CHAIN, KEY, answer};
+
+    let case = standing("projects-listener", A);
+    let before = stood(&case);
+    let role = format!("none|{}", both());
+    let keys = support::keys();
+    let replies = [
+        answer("SecureString", &keys.key_pem),
+        answer("String", &keys.chain_pem),
+        answer("String", &keys.front_pem),
+    ];
+    let issuer = keys
+        .chain_pem
+        .split_once("-----END CERTIFICATE-----\n")
+        .expect("the issuer behind the leaf")
+        .1;
+    let clear = answer("String", &keys.key_pem);
+    let mismatched = answer("SecureString", &keys.front_key_pem);
+    let junk = answer("String", "no certificate");
+    for (at, replacement, reason, found) in [
+        (0, &*clear, "listener", "the key reference: clear"),
+        (1, "\"text\"", "listener", "the chain reference: answer"),
+        (2, "\"text\"", "gate", "the anchor reference: answer"),
+        (2, &junk, "gate", "the trust anchor: Anchor"),
+        (
+            2,
+            &answer("String", issuer),
+            "gate",
+            "the trust anchor: Anchor",
+        ),
+        (
+            0,
+            &mismatched,
+            "listener",
+            "the key and the chain's leaf: Key",
+        ),
+        (1, &junk, "listener", "the certificate chain: Chain"),
+    ] {
+        let mut stand_in = StandIn::new();
+        let mut answers = replies.each_ref().map(String::as_str);
+        answers[at] = replacement;
+        for (reference, value) in [KEY, CHAIN, ANCHOR].into_iter().zip(answers) {
+            stand_in.answer(reference, value);
+        }
+        let mut cmd = support::rerun("projects::child", &role, case.root(), &LINE);
+        support::give(&mut cmd, &stand_in, &support::references());
+        let ran = support::ran_with(cmd, found, "");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stderr),
+            format!("tod serve: {reason}: {found}\n")
+        );
+        assert_eq!(support::status(&case.layout()), support::unhealthy(reason));
+        assert_eq!(stood(&case), before, "{found}");
+    }
+    assert_eq!(counts(&served(&case, names(&both()))), (4, 4));
+    case.finish();
+}
+
+#[test]
 fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project() {
     let case = standing("projects-refused", A);
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a bound port");
@@ -817,7 +893,27 @@ fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project(
             "listener: the key reference: absent",
             "listener",
         ),
-        ("none", bound, "listener: 127.0.0.1:", "listener"),
+        (
+            "none",
+            bound,
+            &format!("listener: 127.0.0.1:{port}: Bind(AddrInUse)"),
+            "listener",
+        ),
+        (
+            "chain",
+            LINE,
+            "listener: the chain reference: absent",
+            "listener",
+        ),
+        (
+            "launcher",
+            LINE,
+            &format!(
+                "stores: {}: TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program",
+                case.layout().tod().display()
+            ),
+            "stores",
+        ),
         (
             "descriptor",
             LINE,
@@ -835,17 +931,128 @@ fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project(
         assert_eq!(status, support::unhealthy(reason), "{fault}");
         assert_eq!(stood(&case), before, "{fault}");
     }
+    let layout = case.layout();
+    let role = format!("none|{both}");
+    let agent = layout.tod().join("agent");
+    for (dir, reason) in [
+        (layout.client().to_owned(), "listener"),
+        (agent.clone(), "stores"),
+        (agent.join("sessions"), "stores"),
+        (agent.join("work"), "stores"),
+        (agent.join("inputs"), "stores"),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(&dir, mode(0o770)).expect("a group-writable directory");
+        let line = refused(&case, &role, &LINE);
+        assert!(
+            line.starts_with(&format!("tod serve: {reason}: {}: ", dir.display())),
+            "{line}"
+        );
+        assert_eq!(support::status(&layout), support::unhealthy(reason));
+        assert_eq!(stood(&case), before, "{}", dir.display());
+        std::fs::set_permissions(&dir, mode(0o700)).expect("the private directory");
+    }
     #[cfg(target_pointer_width = "64")]
-    {
-        let ran = unwritten(&case, 10);
+    for (stacks, error) in [
+        (5, "Spawn(WouldBlock)".to_owned()),
+        (
+            10,
+            std::io::Error::from_raw_os_error(libc::EAGAIN).to_string(),
+        ),
+    ] {
+        let ran = unwritten(&case, stacks);
         let line = String::from_utf8_lossy(&ran.stderr);
-        let writer = line.starts_with("tod serve: listener: 127.0.0.1:")
-            && line.ends_with("(os error 11)\n");
-        assert!(ran.status.code() == Some(1) && writer, "{ran:?}");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let (port, found) = line
+            .strip_prefix("tod serve: listener: 127.0.0.1:")
+            .and_then(|line| line.split_once(": "))
+            .expect(&line);
+        assert!(port.parse::<u16>().is_ok_and(|port| port != 0), "{line}");
+        assert_eq!(found, format!("{error}\n"));
         let status = support::status(&case.layout());
-        assert_eq!(status, support::unhealthy("listener"), "the writer");
-        assert_eq!(stood(&case), before, "the writer's thread");
+        assert_eq!(status, support::unhealthy("listener"), "{error}");
+        assert_eq!(stood(&case), before, "{error}");
     }
     assert_eq!(counts(&served(&case, names(&both))), (4, 4), "the control");
+    case.finish();
+}
+
+#[test]
+fn a_refused_connection_commit_leaves_the_pending_project_out_of_the_store() {
+    let case = standing("projects-connection", A);
+    let layout = case.layout();
+    let both = both();
+    let removed = store(&layout).execute(
+        "DELETE FROM record WHERE kind = ?1 AND key = ?2",
+        rusqlite::params![
+            RecordKind::Connection.code(),
+            tod::connections::TRACKER.id.as_bytes()
+        ],
+    );
+    assert_eq!(removed, Ok(1), "the tracker connection");
+    let before = stood(&case);
+    let line = refused(&case, &format!("connection|{both}"), &LINE);
+    let found = "the record store's commit of the connections returned an error";
+    assert!(
+        line.starts_with(&format!(
+            "tod serve: connections: {}: {found}",
+            layout.data().display()
+        )),
+        "{line}"
+    );
+    assert_eq!(support::status(&layout), support::unhealthy("connections"));
+    assert_eq!(stood(&case), before, "connection admission");
+    assert_eq!(counts(&served(&case, names(&both))), (4, 4), "the control");
+    case.finish();
+}
+
+#[test]
+fn replace_spool_retires_a_drained_project_only_spool() {
+    project_replacement(false);
+}
+
+#[test]
+fn replace_spool_keeps_a_spool_with_an_unacknowledged_project_delivery() {
+    project_replacement(true);
+}
+
+fn project_replacement(pending: bool) {
+    use tod_core::ports::intake::Intake;
+
+    let case = standing("projects-replace", &both());
+    let path = case.layout().data().join(SPOOL);
+    let inode = support::inode(&path);
+    let spool = IntakeSpool::open(&path).expect("the case's handle");
+    let (mut cursor, _) = if pending {
+        configured::registered(&opened(&case), "intake")
+    } else {
+        pair(&case, ALPHA)
+    };
+    cursor.position = spool
+        .append(&cursor.source, &support::arrival("a"))
+        .expect("a delivery");
+    spool.ack(&cursor.source, cursor.position).expect("the ack");
+    put(&opened(&case), Record::SourceCursor(cursor));
+    let (beta, _) = pair(&case, BETA);
+    if pending {
+        spool
+            .append(&beta.source, &support::arrival("b"))
+            .expect("an unacknowledged delivery");
+    }
+    drop(spool);
+    let [_, (code, err)] = words(&case);
+    if pending {
+        let source = beta.source.as_str();
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains(&format!("source {source} are not acknowledged")),
+            "{err}"
+        );
+        assert_eq!(support::inode(&path), inode);
+    } else {
+        assert_eq!(code, Some(0), "{err}");
+        assert_ne!(support::inode(&path), inode);
+    }
     case.finish();
 }
