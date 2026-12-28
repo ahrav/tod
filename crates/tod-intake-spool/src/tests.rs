@@ -14287,6 +14287,37 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn a_log_of_31_bytes_passes_at_a_count_of_0_and_is_refused_above_it() {
+        let mut case = case("first-block-short");
+        let file = case.database(case.path().join("made.db"));
+        std::fs::write(&file, b"made").expect("write the made file");
+        let beside = |suffix| super::super::sidecar(&file, suffix);
+        let log = made_log()[..31].to_vec();
+        std::fs::write(beside("-wal"), &log).expect("write the made log");
+        let share = super::super::Share::take(&file).expect("a share of the made file");
+        let descriptor = File::options().read(true).write(true).open(beside("-wal"));
+        let descriptor = descriptor.expect("open the log");
+        let sync = |_: &File| panic!("a sync of the log");
+        for (count, answer) in [(0, Ok(())), (1, Err(REFUSAL)), (2, Err(REFUSAL))] {
+            let copy = made(count);
+            let index = [&copy[..], &copy, &[0; 40]].concat();
+            std::fs::write(beside("-shm"), index).expect("write the index");
+            drop(positioned());
+            let compared = super::super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+            let what = format!("a count of {count}");
+            assert_eq!(compared, answer, "{what}");
+            assert!(positioned().is_empty(), "a positioned call: {what}");
+            let kept = std::fs::read(beside("-wal"));
+            assert!(
+                kept.is_ok_and(|kept| kept == log),
+                "the log's bytes: {what}"
+            );
+        }
+        drop((descriptor, share));
+        case.remove();
+    }
+
+    #[test]
     fn no_tail_of_a_log_that_starts_anew_is_refused() {
         for acks in [false, true] {
             let mut case = case("first-block-tails");

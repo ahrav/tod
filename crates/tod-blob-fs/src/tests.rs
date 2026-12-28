@@ -15731,6 +15731,43 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn a_log_of_31_bytes_passes_at_a_count_of_0_and_is_refused_above_it() {
+        let host = cfg!(target_endian = "big");
+        let dir = fresh("a_first_block_not_as_written_short");
+        let path = dir.made_file(dir.join("log"));
+        let log = vec![7; 31];
+        fs::write(&path, &log).expect("write the made log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| panic!("the log's I/O fails: {error}");
+        for (count, answer) in [
+            (0_u32, Ok(())),
+            (1, Err(Some(COMPARE))),
+            (2, Err(Some(COMPARE))),
+        ] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(7);
+            let own = checksum(host, (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            let compared = compare(&file, Some(index), 512, &sync, failed);
+            let found = compared.map_err(|failure| failure.fault.map(|fault| fault.step));
+            let what = format!("a count of {count}");
+            assert_eq!(found, answer, "{what}");
+            assert!(fs::read(&path).is_ok_and(|kept| kept == log), "{what}");
+            let time = file.metadata().and_then(|log| log.modified());
+            assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+        }
+        drop(file);
+        dir.finish();
+    }
+
+    #[test]
     fn no_tail_of_a_log_that_starts_anew_is_refused() {
         let fillings = Fillings::of(700);
         for start in [1, 2] {
