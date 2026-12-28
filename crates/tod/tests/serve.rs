@@ -12770,7 +12770,57 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
-        const STEPS: [&str; 17] = [
+        #[test]
+        fn an_entry_that_is_no_file_at_a_name_of_a_listed_store_is_a_failed_read() {
+            let (case, data, main) = root("check-silenced");
+            let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            let compartment = compartment(&case);
+            log_a_row(&main);
+            assert_eq!(said(&case, &data).0, Some(0), "the control");
+            let no_file = refusal("not judged: a read failed: invalid input parameter");
+            let linked = refusal(&format!("not judged: a read failed: {LOOP}"));
+            let own = beside(&main, "-shm");
+            fs::remove_file(&own).expect("the index file goes");
+            assert_eq!(said(&case, &data).0, Some(0), "no index file");
+            symlink("absent", &own).expect("a link at the index's name");
+            assert_eq!(said(&case, &data), linked, "records: a link");
+            fs::remove_file(&own).expect("the link goes");
+            fs::create_dir(&own).expect("a directory at the index's name");
+            assert_eq!(read_pair(&main), None, "the four reads are silent");
+            assert_eq!(said(&case, &data), no_file, "records: a directory");
+
+            for (store, main) in [("blobs", &compartment), ("spool", &spool)] {
+                lay_an_older_main_file_beside_the_log_of_a_later_life(main);
+                let told = said(&case, &data);
+                assert!(told.2.contains("(cover)"), "{store}: {told:?}");
+                fs::remove_dir(&own).expect("the record store's directory goes");
+                assert_eq!(said(&case, &data), told, "{store}: told alone");
+                let index = beside(main, "-shm");
+                let _ = fs::remove_file(&index);
+                fs::create_dir(&index).expect("a directory at the index's name");
+                assert_eq!(read_pair(main), None, "{store}: the four reads");
+                assert_eq!(said(&case, &data), no_file, "{store}: the index");
+                fs::remove_dir(&index).expect("the directory goes");
+                fs::remove_file(log_of(main)).expect("the later log is taken away");
+                fs::create_dir(log_of(main)).expect("a directory at the log's name");
+                assert_eq!(said(&case, &data), no_file, "{store}: the log");
+                fs::remove_dir(log_of(main)).expect("the directory goes");
+                let aside = case.root().join("aside");
+                fs::rename(main, &aside).expect("the main file moves");
+                fs::create_dir(main).expect("a directory at the main file's name");
+                assert_eq!(said(&case, &data), no_file, "{store}: the main file");
+                fs::remove_dir(main).expect("the directory goes");
+                fs::rename(&aside, main).expect("the main file is back");
+                assert_eq!(said(&case, &data).0, Some(0), "{store}: the control");
+                fs::create_dir(&own).expect("a directory at the record store's index");
+            }
+            fs::remove_file(&main).expect("the main file goes");
+            let none = refusal("not judged: no record store");
+            assert_eq!(said(&case, &data), none, "a directory beside no main file");
+            case.finish();
+        }
+
+        const STEPS: [&str; 19] = [
             "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
             "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
@@ -12784,8 +12834,10 @@ mod the_status_judges_a_root_as_a_start_does {
             "let main = store.join(tod_store_sqlite::FILE_NAME);",
             "let stamps = || stores::stamps(&main)",
             "let ahead = stamps()?;",
+            "for pair in &mains {\n        for suffix in [\"\", \"-wal\", \"-shm\"] {\n            opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));\n        }\n    }",
             ".read_pairs(&mains)",
             "let file = open(&main)?",
+            "opened?;",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
             "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
