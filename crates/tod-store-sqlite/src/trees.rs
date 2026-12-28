@@ -11,7 +11,7 @@ use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
 
 use crate::layout::APPLICATION_ID;
 use crate::rows::{four, integer, leaf, page_at, pointers, varint};
-use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk};
+use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk, whole_header};
 
 const PAGE: usize = 4_096;
 /// SQLite's `BTCURSOR_MAX_DEPTH`.
@@ -187,6 +187,13 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
             #[cfg(test)]
             seam::note(seam::Read::Walk);
             let walked = walk(log, PAGE as u64, PAIR_FRAMES).ok_or(NotJudged::Log(held.len()))?;
+            #[cfg(test)]
+            seam::note(seam::Read::Header);
+            let mut header = [0; 32];
+            log.read_exact_at(&mut header, 0)?;
+            if whole_header(&header) && header[4..8] != 3_007_000_u32.to_be_bytes() {
+                return Err(NotJudged::Log(held.len()));
+            }
             if walked.valid.last > 0 {
                 reader.page_count = walked.valid.last.into();
             }
@@ -580,6 +587,7 @@ pub(crate) mod seam {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum Read {
         Walk,
+        Header,
         Main(u32),
         Frame(u32),
     }

@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rusqlite::types::Value as Cell;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, ErrorCode, params_from_iter};
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, Connection as Connected,
@@ -359,8 +359,12 @@ fn tree(file: &[u8], root: u32) -> BTreeMap<u32, Node> {
 }
 
 fn log(pages: usize, commits: &[&[(u32, &[u8])]]) -> Vec<u8> {
+    log_of(3_007_000, pages, commits)
+}
+
+fn log_of(version: u32, pages: usize, commits: &[&[(u32, &[u8])]]) -> Vec<u8> {
     let salts = [7_u32.to_be_bytes(), 9_u32.to_be_bytes()].concat();
-    let words = [0x377f_0682_u32, 3_007_000, 4_096, 0].map(u32::to_be_bytes);
+    let words = [0x377f_0682_u32, version, 4_096, 0].map(u32::to_be_bytes);
     let mut log = [words.concat(), salts.clone()].concat();
     let mut sum = checksum([0, 0], &log, false);
     log.extend(sum.map(u32::to_be_bytes).concat());
@@ -428,10 +432,14 @@ impl Root {
         let Some(log) = self.log.as_deref().filter(|log| log.len() > 32) else {
             return BTreeSet::new();
         };
+        let big = log[3] & 1 == 1;
         let mut sum = [four(log, 24), four(log, 28)];
+        if checksum([0, 0], &log[..24], big) != sum {
+            return BTreeSet::new();
+        }
         let (mut named, mut committed) = (Vec::new(), 0);
         for frame in log[32..].as_chunks::<{ PAGE + 24 }>().0 {
-            sum = frame_sum(sum, frame, log[3] & 1 == 1);
+            sum = frame_sum(sum, frame, big);
             let stored = [four(frame, 16), four(frame, 20)];
             if frame[8..16] != log[16..24] || stored != sum {
                 break;
@@ -447,11 +455,16 @@ impl Root {
     fn bounded(&self, answer: Option<&Trees>, reads: &[Read]) {
         let logged = self.logged();
         let (mut walks, mut main, mut frames) = (0, BTreeSet::new(), BTreeSet::new());
+        let mut headers = 0;
         for read in reads {
             let once = match read {
                 Read::Walk => {
                     walks += 1;
                     walks == 1
+                }
+                Read::Header => {
+                    headers += 1;
+                    headers == walks
                 }
                 Read::Main(page) => !logged.contains(page) && main.insert(*page),
                 Read::Frame(page) => logged.contains(page) && frames.insert(*page),
@@ -461,6 +474,7 @@ impl Root {
         if let Some(answer) = answer {
             let log = self.log.as_ref().is_some_and(|log| log.len() > 32);
             assert_eq!(walks, usize::from(log), "one walk of a log");
+            assert_eq!(headers, walks, "one read of its header behind it");
             let counted = [answer.pages, answer.frames].map(usize::try_from);
             assert_eq!(counted, [Ok(main.len()), Ok(frames.len())]);
         }
@@ -1699,6 +1713,39 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         Err(NotJudged::Log(bound)),
         "a frame more than the bound"
     );
+    remove(&dir);
+}
+
+#[test]
+fn a_log_of_another_format_version_is_not_judged() {
+    let dir = fresh("trees-log-version");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = write(&dir, RecordKind::ALL.map(|kind| made(kind, 4, 4)));
+    let made_for = |version: u32| log_of(version, main.len() / PAGE, &[&[(1, of(&main, 1))]]);
+    let beside = |log: &[u8]| Root::new(&main, Some(log.to_vec()));
+    let sound = made_for(3_007_000);
+    for (length, frames) in [(sound.len(), 1), (33, 0), (32, 0)] {
+        let what = format!("the engine's version in a log of {length} bytes");
+        let read = whole(&beside(&sound[..length]), &what);
+        assert_eq!(read.frames, frames, "{what}");
+    }
+    for version in [3_007_001, 3_006_999, 0] {
+        let other = made_for(version);
+        for length in [other.len(), 33] {
+            let what = format!("version {version} in a log of {length} bytes");
+            let root = beside(&other[..length]);
+            assert_eq!(root.read(), Err(NotJudged::Log(length as u64)), "{what}");
+            let engine = root.engine(ALL).map_err(|error| error.sqlite_error_code());
+            let refused = Err(Some(ErrorCode::CannotOpen));
+            assert_eq!(engine, refused, "{what}: the engine");
+        }
+        let mut unsealed = sound.clone();
+        unsealed[4..8].copy_from_slice(&other[4..8]);
+        for (log, name) in [(&other[..32], "alone"), (&unsealed, "under a broken sum")] {
+            let what = format!("version {version} in a header {name}");
+            assert_eq!(whole(&beside(log), &what).frames, 0, "{what}");
+        }
+    }
     remove(&dir);
 }
 
