@@ -589,6 +589,22 @@ mod seeking_take_in {
     }
 
     #[test]
+    fn a_check_ahead_of_the_clock_inside_the_bound_or_at_the_greatest_instant_is_stored_anew() {
+        let greatest = u64::MAX - START - 1;
+        for (stale, ahead) in [(STALE_MS, 1), (STALE_MS, BOUND_MS), (u64::MAX, greatest)] {
+            let rig = rig(stale);
+            let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+            set(&rig, 1);
+            let (mut cursor, _) = stored(&rig);
+            cursor.checked_at = Some(Timestamp::from_millis(START + 1 + ahead));
+            rig.put(Record::SourceCursor(cursor));
+            let (version, _) = check(&rig);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{ahead} ms ahead");
+            assert_eq!(check(&rig), (version + 1, Some(1)), "{ahead} ms ahead");
+        }
+    }
+
+    #[test]
     fn an_empty_chunk_behind_a_repeat_in_one_pass_spares_its_commit() {
         let rig = rig(STALE_MS);
         rig.leased_task("held");
