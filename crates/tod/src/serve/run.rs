@@ -394,6 +394,8 @@ pub fn run(
 ) -> u8 {
     let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
+    #[cfg(feature = "agent")]
+    let streak = &mut (health.layout.data().join(SANDBOX), false);
     loop {
         if stop_asked() {
             return 0;
@@ -401,7 +403,7 @@ pub fn run(
         #[cfg(feature = "agent")]
         if let Some(jobs) = &stepper.jobs
             && let Ok(now) = store.now()
-            && let Err(error) = hand_over(jobs, now, &faults.producer, &board.shown, stops)
+            && let Err(error) = hand_over(jobs, now, &faults.producer, &board.shown, stops, streak)
         {
             let _ = faults.unsent.set(error);
             return ended(&stepper, health, board);
@@ -442,8 +444,15 @@ pub fn hand_over(
     producer: &IntakeSpool,
     shown: &Shown,
     stops: &Stops,
+    streak: &mut (std::path::PathBuf, bool),
 ) -> Result<(), PortError> {
-    for arrival in jobs.sweep(now).unwrap_or_default() {
+    let swept = jobs.sweep(now);
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    if let (Err(error), (sandbox, false)) = (&swept, &*streak) {
+        super::said(Refusal::new(FAULTED, sandbox.display(), error));
+    }
+    streak.1 = swept.is_err();
+    for arrival in swept.unwrap_or_default() {
         let order = shown.appending();
         let appended = producer.append(&Source::Triage.id(), &arrival);
         shown.fail(Source::Triage, appended.as_ref().err().map(PortError::kind));

@@ -115,7 +115,7 @@ impl Status {
 }
 
 pub struct HealthFile {
-    layout: Layout,
+    pub(super) layout: Layout,
     clock: Arc<dyn Clock>,
     started_at_ms: u64,
     region: Region,

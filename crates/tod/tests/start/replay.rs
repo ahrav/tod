@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tod::serve::Stops;
 use tod::serve::agent::OnLaunch;
+use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Board, GateCounts, Stepped, Stepper, hand_over};
 use tod::serve::stop::Stop;
@@ -219,6 +220,60 @@ fn a_tool_call_s_result_settles_its_wait_at_the_next_pass_that_reaches_the_direc
     }
 }
 
+const STREAKS: &str =
+    "replay::each_streak_of_failed_passes_leaves_one_line_from_the_first_pass_of_the_start_on";
+const BACK: &str = "the directory is back\n";
+
+fn unswept() -> ! {
+    let root = std::env::current_dir().expect("the case's root");
+    let dir = sandbox(&Layout::new(&root).expect("the case's layout"));
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let (gone, stepped) = (dir.clone(), Arc::clone(&passes));
+    let leaves = |dir: &Path| {
+        fs::rename(dir, dir.with_file_name("aside")).expect("the directory leaves");
+    };
+    let stops = support::stops(move |stop| match stop {
+        Stop::Written(Status::Healthy) => leaves(&gone),
+        Stop::Stepped(_) => stepped.lock().expect("the passes").push(gone.exists()),
+        _ => {}
+    });
+    let phase = |pass| -> Phase<'static> {
+        let dir = dir.clone();
+        Box::new(move |_| match pass {
+            3 => {
+                fs::rename(dir.with_file_name("aside"), &dir).expect("the directory is back");
+                eprint!("{BACK}");
+            }
+            4 => leaves(&dir),
+            _ => {}
+        })
+    };
+    let (clock, phases) = (StoreClock::at(START), (1..7).map(phase).collect());
+    let slot = Slot::default();
+    let status = served(&root, &clock, on_launch(), phases, stops, &slot);
+    let passes = passes.lock().expect("the passes").clone();
+    assert_eq!(passes, [false, false, false, true, false, false, false]);
+    std::process::exit(status)
+}
+
+#[test]
+fn each_streak_of_failed_passes_leaves_one_line_from_the_first_pass_of_the_start_on() {
+    if support::role().is_some() {
+        unswept();
+    }
+    let case = Case::new("start-unswept");
+    let command = support::rerun(STREAKS, "unswept", case.root(), &[]);
+    let ran = support::ran_with(command, "the service", "");
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    let dir = sandbox(&case.layout());
+    let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+    let found = format!("unavailable: list instances: {error}");
+    let line = format!("tod serve: stores: {}: {found}\n", dir.display());
+    let errors = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(errors, [&line, BACK, &line].concat());
+    case.finish();
+}
+
 const STOPPED: &str =
     "replay::a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alone";
 
@@ -344,7 +399,8 @@ fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next
         }
     });
     let passed = |landed: usize, kind: Value| {
-        let handed = hand_over(jobs, now, &wired.producer, &board.shown, &stops);
+        let streak = &mut (PathBuf::new(), false);
+        let handed = hand_over(jobs, now, &wired.producer, &board.shown, &stops, streak);
         assert_eq!(handed, Ok(()));
         assert_eq!(appends.load(Ordering::SeqCst), landed);
         board.post(&stepper, &wired.health);
