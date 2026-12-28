@@ -374,18 +374,7 @@ fn an_ack_waits_at_no_gate_that_it_finds_free() {
     let mut case = case("gate-ack-free");
     let (dir, owner) = owned(&mut case);
     let (producer, kernel) = (patient(&dir), patient(&dir));
-    let ended = Arc::new(AtomicBool::new(false));
-    let (entry, stop) = (share(&dir), Arc::clone(&ended));
-    let (began, first) = channel();
-    let reading = call(move || {
-        let mut waited = entry.with(|entry| entry.acks > 0);
-        began.send(()).expect("the case waits for the first read");
-        while !stop.load(Ordering::Relaxed) {
-            waited |= entry.with(|entry| entry.acks > 0);
-        }
-        waited
-    });
-    first.recv_timeout(GUARD).expect("a first read");
+    let share = share(&dir);
     let writing = call(move || {
         let name = source("producer");
         (1..=20).try_for_each(|count| {
@@ -393,14 +382,12 @@ fn an_ack_waits_at_no_gate_that_it_finds_free() {
             kernel.ack(&name, at(BASE + count))
         })
     });
-    let written = writing.within();
-    ended.store(true, Ordering::Relaxed);
     assert_eq!(
-        (written, reading.within()),
-        (Ok(()), false),
-        "twenty appends and acknowledgements of one thread, and no read of the entry shows a waiter"
+        (writing.within(), share.with(|entry| entry.waits)),
+        (Ok(()), 0),
+        "twenty uncontended appends and acknowledgements enter no gate wait"
     );
-    drop(owner);
+    drop((share, owner));
     case.remove();
 }
 
@@ -410,19 +397,24 @@ fn an_append_that_finds_the_gate_free_stands_back_for_a_waiting_ack() {
     let (dir, owner) = owned(&mut case);
     let name = source("producer");
     owner.append(&name, &arrival("a")).expect("append");
-    let (order, share) = (Order::default(), share(&dir));
-    let (acking, producer) = (noted(&dir, "ack", &order), noted(&dir, "append", &order));
-    let holder = elsewhere();
-    share.with(|entry| entry.gate = Some(holder));
-    let acked = ack(&acking, 1);
-    free_with_no_wake_behind_a_waiting_ack(&share);
+    let (order, share) = (Order::default(), Arc::new(share(&dir)));
+    let (acking, producer) = (patient(&dir), noted(&dir, "append", &order));
+    let pending = Arc::clone(&share);
+    let commits = Arc::clone(&order);
+    on_commit(&acking, move || {
+        commits.lock().expect("the order's lock").push("ack");
+        pending.with(|entry| entry.acks -= 1);
+    });
+    share.with(|entry| entry.acks = 1);
     let appended = append(&producer, "b");
     seen(&share, |entry| {
         entry.gate.is_none() && entry.queue.len() == 1 && entry.acks == 1
     });
+    let waits = share.with(|entry| entry.waits);
     RELEASED.notify_all();
+    seen(&share, |entry| entry.waits > waits);
     assert_eq!(
-        (acked.within(), appended.within()),
+        (ack(&acking, 1).within(), appended.within()),
         (Ok(()), Ok(2)),
         "the acknowledgement and the append that stood back for it"
     );
@@ -569,7 +561,8 @@ fn a_question_inside_the_close_of_a_handle_s_connection_reads_false_and_true_beh
     let refused = append(&handle, "refused");
     held.recv_timeout(GUARD)
         .expect("the call is inside the close of its connection");
-    let during = handle.is_dead();
+    let reader = Arc::clone(&handle);
+    let during = call(move || reader.is_dead()).within();
     release.send(()).expect("the close goes on");
     let answer = refused.within().map_err(|error| error.kind());
     assert_eq!(
@@ -609,7 +602,8 @@ fn a_question_inside_the_call_whose_fault_marks_the_file_reads_true_on_each_hand
     let failed = append(&marking, "c");
     held.recv_timeout(GUARD)
         .expect("the call is inside the close of its connection");
-    let during = (marking.is_dead(), peer.is_dead());
+    let (reader, other) = (Arc::clone(&marking), Arc::clone(&peer));
+    let during = call(move || (reader.is_dead(), other.is_dead())).within();
     release.send(()).expect("the close goes on");
     let answer = failed.within().map_err(|error| error.kind());
     assert_eq!(

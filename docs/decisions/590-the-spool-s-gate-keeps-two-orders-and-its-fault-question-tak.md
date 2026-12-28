@@ -167,14 +167,15 @@ row `poll-first`. B1 has one append that asks ahead of the acknowledgement and t
 it, an acknowledgement in the order of asking takes the first release too, and a wake that reaches one waiter reaches
 it first.
 
-Seven cases need a process in which no other case releases a gate, since every spool file of a process shares
-`RELEASED`. B5, the third scene of B3 and the case of the append that stands back until its timeout free the gate by
+Six cases need a process in which no other case releases a gate, since every spool file of a process shares
+`RELEASED`. The third scene of B3 and the case of the append that stands back until its timeout free the gate by
 hand with no wake. The red runs of G7, B1, B2 and
 `a_waiting_ack_goes_on_where_the_gate_s_holder_unwinds_beside_a_waiting_append_and_alone` need a waiter that no other
-release wakes. Nextest gives each case a process of its own, and the seven are judged there. Under plain `cargo test` a
-sibling case's release can wake such a waiter early. B5 can then fail on correct code, and each of the others can pass
-without the step that it holds. So a run of that form is no verdict on them. The system can also wake a waiter with no
-notification, and no case rules that out.
+release wakes. Nextest gives each case a process of its own, and the six are judged there. Under plain `cargo test` a
+sibling case's release can wake such a waiter early, so a case can pass without the step it checks. The system can also
+wake a waiter without a notification. B5 plants a pending acknowledgement at a free gate. It wakes the waiting append,
+observes that the append waits again, and consumes the planted registration inside the acknowledgement's commit hook.
+The acknowledgement's gate release then lets the append proceed.
 
 Two landed cases change:
 
@@ -360,9 +361,8 @@ wake. The other counts stand.
   one hold over 156,400 posts reached 50 ms. In its slow seconds the loop's syncs of the blob compartment's main file
   shared the volume with the appends' syncs of the spool's log, and the posts waited at `appending`.
 - No case plants a holder that ends without a return or an unwind. Such a gate answers each asker busy at its timeout.
-- B4 samples. Its second thread reads the entry again and again beside twenty acknowledgements. A build that waits a
-  moment at a free gate and counts itself turns the case red only where a read falls inside a wait. A build that counts
-  itself nowhere passes it.
+- B4 counts entries into the condition-variable wait for its file over twenty uncontended append and acknowledgement
+  pairs. The counter exists only in unit-test builds. It detects even a wait that ends before another thread runs.
 - No case tells the wake that an append gives where it leaves the queue at its timeout. From the code, no waiter rests
   on it: an append leaves only a held gate, whose release wakes every waiter, or a place behind an earlier append.
 - Untested, each a later row: a second process at the spool; `appending` handed on in the order of arrival; fewer than

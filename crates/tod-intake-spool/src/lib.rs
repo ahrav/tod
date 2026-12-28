@@ -207,6 +207,8 @@ struct Indexed {
     queue: Vec<std::thread::ThreadId>,
     /// `acks` counts the acknowledgements that wait for `gate`.
     acks: usize,
+    #[cfg(test)]
+    waits: usize,
     sole: Option<File>,
     /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
     /// `Share::drop` releases them.
@@ -294,6 +296,10 @@ impl Share {
                 return None;
             }
             // `RELEASED` serves every file, so releasing another file's `gate` can wake this waiter.
+            #[cfg(test)]
+            {
+                entry.waits += 1;
+            }
             let woken = RELEASED.wait_timeout(list, left);
             list = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
