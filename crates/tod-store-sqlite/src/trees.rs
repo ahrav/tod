@@ -25,6 +25,8 @@ const ROW_MOST: usize = PAGE - 35;
 const ROW_LEAST: usize = (PAGE - 12) * 32 / 255 - 23;
 const OVERFLOW_BYTES: usize = PAGE - 4;
 const ENTRY_MOST: usize = (PAGE - 12) * 64 / 255 - 23;
+/// `CELLS_MOST` is `MX_CELL` of `sqlite3.c`, the most cells that `btreeInitPage` admits on one page.
+const CELLS_MOST: usize = (PAGE - 8) / 6;
 /// `COLUMNS` bounds per-record decoding memory; `fields` treats records with more values as unread.
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
@@ -49,7 +51,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `COLUMNS`, `Value`, `fields` and `Reader::row`"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;
@@ -64,12 +66,14 @@ const _: () = assert!(
     "`trees` reads a row up to the largest body and one page: longer columns need a look at this read"
 );
 
-const HEADER: [(u8, u32); 7] = [
+const HEADER: [(u8, u32); 9] = [
     (0, u32::from_be_bytes(*b"SQLi")),
     (4, u32::from_be_bytes(*b"te f")),
     (8, u32::from_be_bytes(*b"orma")),
     (12, u32::from_be_bytes(*b"t 3\0")),
+    (16, 0x1000_0202),
     (20, 0x0040_2020),
+    (44, 4),
     (56, 1),
     (68, APPLICATION_ID as u32),
 ];
@@ -80,7 +84,7 @@ pub enum TreeFault {
     Bounds,
     /// The cell's key is less than or equal to the preceding cell's key.
     Order,
-    /// The index contains an extra entry: the corresponding row is missing, or the reader already read that row's entry.
+    /// The entry fails to match an expected pair of rowid and column digest for its index, or repeats an earlier match.
     Rowless,
     Unreached,
     Twice,
@@ -103,7 +107,8 @@ impl FirstFault {
 
 /// `first` holds the minimum recorded `FirstFault`, or `None` before the first fault. `pages` counts the images read
 /// from the main file; `frames` counts the images read from the log.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Trees {
     counts: [u64; 6],
     pub first: Option<FirstFault>,
@@ -151,25 +156,30 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     let mut word = [0; 2];
     main.read_exact_at(&mut word, 16)?;
     check_page_size(word)?;
-    let main_count = main.metadata()?.len() / PAGE as u64;
+    let length = main.metadata()?.len();
     let mut reader = Reader {
         main,
-        main_count,
-        log: None,
+        main_count: length / PAGE as u64,
+        log,
         frame_at: HashMap::new(),
-        page_count: main_count,
+        page_count: length.div_ceil(PAGE as u64),
         seen: HashSet::new(),
         owed: TREES.map(|_| HashMap::new()),
-        found: Trees::default(),
+        found: Trees {
+            counts: [0; 6],
+            first: None,
+            pages: 0,
+            frames: 0,
+            rows: 0,
+        },
     };
     if let Some(log) = log {
-        let length = log.metadata()?.len();
-        if length > LOG_HEADER {
-            let walked = framed(log).ok_or(NotJudged::Log(length))?;
+        let held = log.metadata()?;
+        if !held.is_file() || held.len() > LOG_HEADER {
+            let walked = framed(log).ok_or(NotJudged::Log(held.len()))?;
             if walked.valid.last > 0 {
                 reader.page_count = walked.valid.last.into();
             }
-            reader.log = Some(log);
             reader.frame_at.extend(walked.valid.frames);
         }
     }
@@ -186,9 +196,13 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     if i64::from(number(60)) != LAYOUT {
         return Err(NotJudged::Layout(number(60)));
     }
-    let count = u64::from(number(28));
+    let (at, found) = (28, number(28));
+    let count = u64::from(found);
     if count > 0 && number(24) == number(92) {
-        reader.page_count = reader.page_count.min(count);
+        if count > reader.page_count {
+            return Err(NotJudged::Header { at, found });
+        }
+        reader.page_count = count;
     }
     for (tree, root) in roots(&first)?.into_iter().enumerate() {
         reader.visit(tree, root, None)?;
@@ -217,9 +231,12 @@ fn check_page_size(word: [u8; 2]) -> Judged<()> {
 
 fn roots(first: &[u8]) -> Judged<[u32; TREES.len()]> {
     let (mut roots, mut other) = ([0; TREES.len()], 0);
-    for (_, at, size) in leaf(first, 100).unwrap_or_default() {
+    let places = pointers(first, 100, TABLE_LEAF, 8).unwrap_or_default();
+    let rows = leaf(first, 100).filter(|rows| rows.len() <= CELLS_MOST);
+    for (place, (_, at, size)) in places.into_iter().zip(rows.unwrap_or_default()) {
         let end = usize::try_from(size).unwrap_or(PAGE).saturating_add(at);
-        let row = first.get(at..end).and_then(fields).unwrap_or_default();
+        let row = first.get(at..end).filter(|_| first[place] != 0x80);
+        let row = row.and_then(fields).unwrap_or_default();
         let [
             Value::Text(kind),
             Value::Text(name),
@@ -231,10 +248,12 @@ fn roots(first: &[u8]) -> Judged<[u32; TREES.len()]> {
             other += 1;
             continue;
         };
-        let (table, root) = (kind == b"table", u32::try_from(root).unwrap_or(0));
-        match TREES.iter().position(|tree| tree.0.as_bytes() == name) {
-            Some(tree) if table == (tree == TABLE) && roots[tree] == 0 => roots[tree] = root,
-            None if table => {}
+        let root = u32::try_from(root).unwrap_or(0);
+        let tree = TREES.iter().position(|tree| tree.0.as_bytes() == name);
+        let own = kind == [&b"table"[..], b"index"][tree.unwrap_or(TABLE).min(PRIMARY)];
+        match tree {
+            Some(tree) if own && root > 0 && roots[tree] == 0 => roots[tree] = root,
+            None if own => {}
             _ => other += 1,
         }
     }
@@ -254,16 +273,20 @@ enum Value<'p> {
     Blob(&'p [u8]),
 }
 
+fn packed(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+    varint(bytes, at).filter(|_| bytes[at] != 0x80)
+}
+
 fn fields(record: &[u8]) -> Option<Vec<Value<'_>>> {
-    let (header, mut next) = varint(record, 0)?;
+    let (header, mut next) = packed(record, 0)?;
     let mut from = usize::try_from(header).ok()?;
     let types = record.get(..from)?;
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(types.len().saturating_sub(next).min(COLUMNS));
     while next < types.len() {
         if values.len() == COLUMNS {
             return None;
         }
-        let (kind, behind) = varint(types, next)?;
+        let (kind, behind) = packed(types, next)?;
         let length = match kind {
             0 | 8 | 9 => 0,
             1..=4 => kind,
@@ -310,14 +333,15 @@ fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
         None => (leaves, 8, 0),
     };
     let cells = pointers(page, 0, kind, array)?.into_iter().map(|cell| {
-        let (size, at) = varint(page, cell + ahead)?;
+        let (first, at) = varint(page, cell + ahead)?;
         let (key, row) = match (tree, right) {
-            (TABLE, Some(_)) => (vec![Value::Integer(size.cast_signed())], (0, 0)),
+            (TABLE, Some(_)) => (vec![Value::Integer(first.cast_signed())], (0, 0)),
+            _ if page[cell + ahead] == 0x80 => return None,
             (TABLE, None) => {
                 let (rowid, at) = varint(page, at)?;
-                (vec![Value::Integer(rowid.cast_signed())], (at, size))
+                (vec![Value::Integer(rowid.cast_signed())], (at, first))
             }
-            _ => (entry_key(page, at, size, tree)?, (0, 0)),
+            _ => (entry_key(page, at, first, tree)?, (0, 0)),
         };
         let child = right.map_or(Some(0), |_| four(page, cell))?;
         Some(Cell { key, child, row })
@@ -437,10 +461,11 @@ impl Reader<'_> {
         let Some(image) = self.image(tree, page)? else {
             return Ok(false);
         };
-        let may_be_empty = |right: Option<u32>| path.is_none() && right.is_none();
-        let read =
-            cells(&image, tree).filter(|(cells, right)| !cells.is_empty() || may_be_empty(*right));
-        let Some((cells, right)) = read else {
+        let holds = |(cells, right): &Cells<'_>| match cells.len() {
+            0 => path.is_none() && right.is_none(),
+            count => count <= CELLS_MOST,
+        };
+        let Some((cells, right)) = cells(&image, tree).filter(holds) else {
             self.fault(tree, page, TreeFault::Unread, 1);
             return Ok(false);
         };
@@ -526,7 +551,8 @@ impl Reader<'_> {
         let Some(held) = image.get(at..at + kept) else {
             return Ok(None);
         };
-        let (mut payload, mut next) = (held.to_vec(), four(image, at + kept));
+        let (mut payload, mut next) = (Vec::with_capacity(size), four(image, at + kept));
+        payload.extend_from_slice(held);
         while payload.len() < size {
             let Some(page) = next else {
                 return Ok(None);
@@ -546,7 +572,7 @@ impl Reader<'_> {
 pub(crate) mod seam {
     use std::cell::RefCell;
 
-    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum Read {
         Walk,
         Main(u32),
