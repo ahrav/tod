@@ -11136,6 +11136,34 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn a_last_position_that_does_not_read_refuses_the_status_and_a_start_and_keeps_the_spool() {
+        use rusqlite::config::DbConfig;
+        let (case, _) = fed("status-judged-unread-last");
+        let spool = case.layout().data().join("spool");
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let edit = rusqlite::Connection::open(&main).expect("the spool's file");
+        edit.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at the close");
+        let sql = "PRAGMA ignore_check_constraints = ON; UPDATE source SET last = 0, acked = 0";
+        edit.execute_batch(sql).expect("a last position under 1");
+        drop(edit);
+        let files = || [main.clone(), log_of(&main)].map(|file| fs::read(file).ok());
+        let laid = files();
+        assert!(laid[1].as_ref().is_some_and(|log| log.len() > 32), "a log");
+        let line = format!(
+            "spool: {}: read the application id, the layout number and the base failed with code 0",
+            spool.display()
+        );
+        let ran = status(&case);
+        let answer = (Some(1), format!("{FAILED}{line}\n"));
+        assert_eq!((ran.status.code(), stderr(&ran)), answer);
+        assert!(files() == laid, "the spool's files behind the status");
+        assert_eq!(refused(&case, "spool"), line);
+        assert!(files() == laid, "the spool's files behind a start");
+        case.finish();
+    }
+
+    #[test]
     fn the_pair_list_requires_a_directory_at_the_spools_name_when_present() {
         let case = Case::new("pair-list-spool-directory");
         let data = case.root();

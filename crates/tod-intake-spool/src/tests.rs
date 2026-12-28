@@ -1341,6 +1341,63 @@ fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes(
 }
 
 #[test]
+fn the_last_position_as_found_refuses_a_log_past_the_frame_bound_and_keeps_its_bytes() {
+    let mut case = case("last-as-found-frame-bound");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frames = std::fs::read(&log).expect("read the log");
+    let frame = 1_024 + 24;
+    let admitted = 32 + super::MAX_FRAMES * frame + frame - 1;
+    let found = || IntakeSpool::last_as_found(&dir, &source("producer"));
+    set_len(&log, admitted + 1);
+    let before = entries(&dir);
+    let past = OpenError::Failed {
+        step: super::CHECK,
+        code: 0,
+    };
+    assert_eq!(found(), Err(past), "a frame past the bound");
+    assert_eq!(entries(&dir), before, "every name and length");
+    assert_eq!(prefix(&log, frames.len()), frames, "the log's bytes");
+    set_len(&log, admitted);
+    let read = found();
+    assert_eq!(prefix(&log, frames.len()), frames, "the log at the bound");
+    let handle = IntakeSpool::open(&dir).expect("a log at the bound opens");
+    let last = handle.last(&source("producer")).expect("the last position");
+    assert_eq!(read, Ok(last), "the read at the bound");
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_last_position_as_found_refuses_a_stored_position_under_1_and_keeps_the_files() {
+    let mut case = case("last-as-found-under-1");
+    let (dir, handle) = spool(&mut case);
+    let (fed, unfed) = (source("producer"), source("unfed"));
+    assert_eq!(handle.append(&fed, &arrival("a")), Ok(at(BASE + 1)));
+    drop(handle);
+    let found = |source| IntakeSpool::last_as_found(&dir, source);
+    assert_eq!(found(&fed), Ok(at(BASE + 1)), "the row as appended");
+    let paths = [dir.join(FILE_NAME), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let damage = OpenError::Failed {
+        step: super::CHECK,
+        code: 0,
+    };
+    for last in [0_i64, -1] {
+        let edit = other(&dir, Duration::from_secs(5));
+        edit.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .expect("lay any value");
+        edit.execute("UPDATE source SET last = ?1, acked = ?1", [last])
+            .expect("a position under 1");
+        drop(edit);
+        let laid = bytes();
+        assert_eq!(found(&fed), Err(damage.clone()), "a row at {last}");
+        assert_eq!(found(&unfed), Ok(at(BASE)), "no row, beside {last}");
+        assert_eq!(bytes(), laid, "the three files beside {last}");
+    }
+    case.remove();
+}
+
+#[test]
 fn a_busy_lock_in_a_read_is_unavailable_and_the_handle_goes_on() {
     let mut case = case("busy-read");
     let (dir, created) = spool(&mut case);

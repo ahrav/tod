@@ -15972,4 +15972,61 @@ mod commits_behind_a_failing_frame {
         );
         dir.finish();
     }
+
+    fn failing_ahead(kill: &Kill) -> (Vec<u8>, usize) {
+        let (ahead, last) = (kill.span(1), kill.span(2));
+        assert!(last.len() > 2, "{last:?} frames of the last put");
+        let failing = ahead.end - 1;
+        (kill.changed(place(failing) + PAGE_BYTE), failing)
+    }
+
+    fn continued(log: &[u8], sum: (u32, u32), frame: usize) -> (u32, u32) {
+        let (big, frame) = (log[3] & 1 == 1, &log[place(frame)..place(frame + 1)]);
+        checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+    }
+
+    fn stored_at(log: &[u8], frame: usize) -> (u32, u32) {
+        let word = |at: usize| u32::from_be_bytes(log[at..at + 4].try_into().expect("a word"));
+        (word(place(frame) + 16), word(place(frame) + 20))
+    }
+
+    #[test]
+    fn a_mark_in_a_frame_that_the_logs_end_cuts_is_no_later_commit() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (mut log, _) = failing_ahead(&kill);
+            let (last, end) = (kill.span(2).end - 1, place(kill.span(2).end));
+            log[end - 100..end].fill(0);
+            let sum = continued(&log, stored_at(&log, last - 1), last);
+            log[place(last) + 16..place(last) + 24].copy_from_slice(&stored(sum));
+            kill.refuses(&log, &format!("the last frame whole; anew: {anew}"));
+            let cut = &log[..end - 100];
+            kill.opens(cut, 1, &format!("the last frame cut; anew: {anew}"));
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_frame_that_continues_a_sum_held_ahead_of_a_chained_frame_starts_anew() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (mut log, failing) = failing_ahead(&kill);
+            kill.refuses(&log, &format!("the last put as written; anew: {anew}"));
+            let last = kill.span(2);
+            let mut sum = stored_at(&log, failing - 1);
+            for frame in [failing, last.start] {
+                sum = continued(&log, sum, frame);
+            }
+            for frame in last.start + 1..last.end {
+                sum = continued(&log, sum, frame);
+                log[place(frame) + 16..place(frame) + 24].copy_from_slice(&stored(sum));
+            }
+            kill.opens(
+                &log,
+                1,
+                &format!("the computed sum continued; anew: {anew}"),
+            );
+            kill.dir.finish();
+        }
+    }
 }
