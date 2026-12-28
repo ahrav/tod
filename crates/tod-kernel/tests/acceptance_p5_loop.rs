@@ -216,6 +216,15 @@ impl Fixture {
         granted
     }
 
+    fn clear_check(&self) {
+        let key = Key::SourceCursor(self.rig.source.clone());
+        let Record::SourceCursor(mut row) = self.rig.row(&key).into_record() else {
+            panic!("a cursor row under the cursor key");
+        };
+        row.checked_at = None;
+        self.rig.put(Record::SourceCursor(row));
+    }
+
     fn expiry(&self, task: TaskId) -> u64 {
         let expiry = self.rig.task(task).0.lease_expires_at;
         expiry.expect("a leased task").as_millis()
@@ -2260,6 +2269,7 @@ mod acceptance {
             let taken = fx.store.commit_attempts().len();
             fx.worker.take_in();
             let taken = fx.store.commit_attempts().len() - taken;
+            fx.clear_check();
             records.kill_after(records.commits());
             let attempts = fx.store.commit_attempts().len();
             assert_eq!(fx.did(), PassKind::Idle);
@@ -2318,6 +2328,7 @@ mod acceptance {
                 let taken = fx.store.commit_attempts().len();
                 fx.worker.take_in();
                 let taken = fx.store.commit_attempts().len() - taken;
+                fx.clear_check();
                 *locked(&fx.clocked.show_claimable) = Some((at, parked.clone()));
                 let attempts = fx.store.commit_attempts().len();
                 assert_eq!(
@@ -11089,6 +11100,7 @@ mod acceptance {
                     let mut fx = Fixture::new(limits(u32::MAX, LONG, page), 0, &[]);
                     stale_after(&fx, stale);
                     let task = fx.task("held");
+                    fx.clear_check();
                     let (role, held) = holder(asking, task);
                     fx.play(seed, move |_| role.clone());
                     fresh(&fx);
@@ -11157,6 +11169,7 @@ mod acceptance {
                 let renew = LEASE_TERM_MS / 3;
                 let mut fx = Fixture::new(limits(200, renew + late, page), 0, &[]);
                 let task = fx.task("edges");
+                fx.clear_check();
                 fx.play(seed, move |_| reader(Key::Task(task)));
                 let version = cursor(&fx).version();
                 assert_eq!(fx.did(), PassKind::Claimed);

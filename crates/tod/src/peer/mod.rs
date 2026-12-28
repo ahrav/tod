@@ -44,6 +44,7 @@ pub enum Ended {
     NoStep,
     NoResult(TaskId, Cause),
     OutsideTest,
+    UnitInTest,
     NoRunner,
 }
 
@@ -57,6 +58,9 @@ impl Ended {
                 cause.word()
             )),
             Self::OutsideTest => Some("tod peer: no session runs outside a test".to_owned()),
+            Self::UnitInTest => {
+                Some("tod peer: no session with unit settings runs inside a test".to_owned())
+            }
             Self::NoRunner => Some("tod peer: this build holds no child-process runner".to_owned()),
         }
     }

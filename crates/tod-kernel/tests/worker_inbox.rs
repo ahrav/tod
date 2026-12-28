@@ -440,6 +440,485 @@ fn lost_ack_counts_the_durable_event_once() {
     );
 }
 
+mod seeking_take_in {
+    use super::*;
+    use tod_core::verbs::HealthState;
+    use tod_kernel::{EndCause, PassKind, SourceState};
+
+    const STALE_MS: u64 = 60_000;
+    const BOUND_MS: u64 = 937;
+    const DEADLINE_MS: u64 = 1_500;
+
+    fn rig(stale_after_ms: u64) -> Rig {
+        let rig = Rig::new();
+        let (mut cursor, _) = stored(&rig);
+        cursor.stale_after_ms = stale_after_ms;
+        rig.put(Record::SourceCursor(cursor));
+        rig
+    }
+
+    fn seeker(rig: &Rig, ports: Ports, page: usize) -> Worker {
+        let limits = RunLimits::new(200, DEADLINE_MS, PageLimit::new(page).unwrap());
+        let sources = vec![rig.source.clone()];
+        Worker::new(ports, Arc::new(InMemoryRunner::default()), sources, limits).unwrap()
+    }
+
+    fn hooked(rig: &Rig) -> (Ports, Arc<Hooked>) {
+        let store = Hooked::over(rig.worker_store());
+        let mut ports = rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        (ports, store)
+    }
+
+    fn stored(rig: &Rig) -> (SourceCursor, u64) {
+        let row = rig.row(&Key::SourceCursor(rig.source.clone()));
+        let version = row.version();
+        match row.into_record() {
+            Record::SourceCursor(cursor) => (cursor, version),
+            other => panic!("{other:?} under a cursor key"),
+        }
+    }
+
+    fn check(rig: &Rig) -> (u64, Option<u64>) {
+        let (cursor, version) = stored(rig);
+        let past = |at: Timestamp| at.as_millis() - START;
+        (version, cursor.checked_at.map(past))
+    }
+
+    fn set(rig: &Rig, millis: u64) {
+        let at = Timestamp::from_millis(START + millis);
+        rig.observer().set(at);
+    }
+
+    #[track_caller]
+    fn reads(rig: &Rig, health: HealthState, state: SourceState) {
+        let read = rig.kernel.intake_health(&rig.source).unwrap();
+        let status = rig.kernel.status().unwrap();
+        let states: Vec<_> = status.sources.iter().map(|row| row.state).collect();
+        assert_eq!((read.state, states), (health, vec![state]));
+        assert_eq!(status.alerts.is_empty(), health != HealthState::Stale);
+    }
+
+    #[test]
+    fn a_seeking_pass_spares_the_commit_of_a_fresh_check_alone_and_each_other_take_in_commits() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        let (version, before) = check(&rig);
+        assert_eq!(before, None, "the source has no stored check");
+        let past = BOUND_MS + 1;
+        for (at, commits, kept) in [(0, 1, 0), (0, 1, 0), (BOUND_MS, 1, 0), (past, 2, past)] {
+            set(&rig, at);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{at}");
+            assert_eq!(check(&rig), (version + commits, Some(kept)), "{at}");
+        }
+
+        let event = rig.take_in(arrival("held"));
+        rig.kernel.bind(event).unwrap().expect("a new task");
+        assert_eq!(worker.pass().did, PassKind::Claimed);
+        assert_eq!(worker.pass().did, PassKind::Started);
+        let now = past + 1_000;
+        set(&rig, now);
+        rig.kernel.intake(&rig.source, 1).unwrap();
+        let (version, fresh) = check(&rig);
+        assert_eq!(fresh, Some(now), "a check of the held pass's own instant");
+        assert_eq!(worker.pass().did, PassKind::Quiet);
+        let held = (version + 1, Some(now));
+        assert_eq!(check(&rig), held, "a take-in beside a run");
+
+        let now = past + DEADLINE_MS;
+        set(&rig, now);
+        assert_eq!(worker.pass().did, PassKind::Ended(EndCause::Deadline));
+        assert_eq!(check(&rig), held, "the pass that ends the run");
+        rig.kernel.intake(&rig.source, 1).unwrap();
+        let called = (version + 2, Some(now));
+        assert_eq!(check(&rig), called, "a call of the verb");
+
+        let last = rig.ports.intake().push(&rig.source, arrival("next"));
+        assert_eq!(worker.pass().did, PassKind::Claimed);
+        assert_eq!(stored(&rig).0.position, last);
+        let taken = (version + 3, Some(now));
+        assert_eq!(check(&rig), taken, "a pass behind an arrival");
+    }
+
+    #[test]
+    fn the_bound_is_a_64th_of_the_cursor_s_own_staleness_in_whole_milliseconds() {
+        let bounds = [(63, 0), (64, 1), (640, 10), (u64::MAX, (1 << 58) - 1)];
+        for (stale, bound) in bounds {
+            let rig = rig(stale);
+            let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+            let (version, _) = check(&rig);
+            let past = bound + 1;
+            for (at, commits, kept) in [(0, 1, 0), (bound, 1, 0), (past, 2, past)] {
+                set(&rig, at);
+                assert_eq!(worker.pass().did, PassKind::Idle, "{stale}: {at}");
+                let expected = (version + commits, Some(kept));
+                assert_eq!(check(&rig), expected, "{stale}: {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_that_passes_the_bound_ahead_of_its_chunk_s_reading_is_stored_anew() {
+        let rig = rig(STALE_MS);
+        let (ports, store) = hooked(&rig);
+        let mut worker = seeker(&rig, ports, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+        set(&rig, BOUND_MS);
+        let clock = rig.worker_store();
+        store.before_get(Key::SourceCursor(rig.source.clone()), move || {
+            clock.set(Timestamp::from_millis(START + BOUND_MS + 1));
+        });
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(store.ran().before_get, 1, "the clock moved inside the pass");
+        assert_eq!(check(&rig), (version + 1, Some(BOUND_MS + 1)));
+    }
+
+    #[test]
+    fn a_check_dated_ahead_of_the_store_s_clock_is_stored_anew() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        let (mut cursor, _) = stored(&rig);
+        cursor.checked_at = Some(Timestamp::from_millis(START + STALE_MS));
+        rig.put(Record::SourceCursor(cursor));
+        let (version, _) = check(&rig);
+        set(&rig, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 1, Some(1)));
+        assert_eq!(stored(&rig).0.position, Position::START);
+    }
+
+    #[test]
+    fn a_check_ahead_of_the_clock_inside_the_bound_or_at_the_greatest_instant_is_stored_anew() {
+        let greatest = u64::MAX - START - 1;
+        for (stale, ahead) in [(STALE_MS, 1), (STALE_MS, BOUND_MS), (u64::MAX, greatest)] {
+            let rig = rig(stale);
+            let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+            set(&rig, 1);
+            let (mut cursor, _) = stored(&rig);
+            cursor.checked_at = Some(Timestamp::from_millis(START + 1 + ahead));
+            rig.put(Record::SourceCursor(cursor));
+            let (version, _) = check(&rig);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{ahead} ms ahead");
+            assert_eq!(check(&rig), (version + 1, Some(1)), "{ahead} ms ahead");
+        }
+    }
+
+    #[test]
+    fn an_empty_chunk_behind_a_repeat_in_one_pass_spares_its_commit() {
+        let rig = rig(STALE_MS);
+        rig.leased_task("held");
+        let (ports, store) = hooked(&rig);
+        let mut worker = seeker(&rig, ports, 2);
+        let (version, _) = check(&rig);
+        let last = rig.ports.intake().push(&rig.source, arrival("held"));
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let chunks = store.reads(&Key::SourceCursor(rig.source.clone()));
+        assert_eq!(chunks, 2, "the repeat's chunk and an empty one");
+        assert_eq!(stored(&rig).0.position, last);
+        assert_eq!(check(&rig), (version + 1, Some(0)));
+        assert_eq!(store.commit_attempts(), [Ok(())]);
+    }
+
+    #[test]
+    fn a_good_read_inside_the_bound_commits_and_clears_a_stored_failure() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+        set(&rig, 1);
+        rig.ports.intake().fail_next_reads(&rig.source, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let failed = stored(&rig).0.last_failure.expect("a stored failure");
+        assert_eq!(failed.at().as_millis(), START + 1);
+        assert_eq!(check(&rig), (version + 1, Some(0)), "the failure's commit");
+        reads(&rig, HealthState::Unreadable, SourceState::Unreadable);
+        set(&rig, 2);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(
+            check(&rig),
+            (version + 2, Some(2)),
+            "the good check's commit"
+        );
+        assert_eq!(stored(&rig).0.last_failure, None);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+    }
+
+    #[test]
+    fn a_pass_that_spares_its_commit_acknowledges_through_the_stored_position() {
+        let rig = rig(STALE_MS);
+        rig.leased_task("held");
+        let mut ports = rig.worker_ports().0;
+        let intake = Arc::new(FailedAck {
+            inner: ports.intake.clone(),
+            acks: Mutex::default(),
+        });
+        ports.intake = intake.clone();
+        let mut worker = seeker(&rig, ports, 1);
+        let (version, _) = check(&rig);
+        let position = stored(&rig).0.position;
+        assert!(position > Position::START, "a stored delivery");
+        set(&rig, BOUND_MS + 1);
+        let acked = (rig.source.clone(), position);
+        for passes in 1..=2 {
+            assert_eq!(worker.pass().did, PassKind::Idle, "pass {passes}");
+            let one_commit = (version + 1, Some(BOUND_MS + 1));
+            assert_eq!(check(&rig), one_commit, "pass {passes}");
+            assert_eq!(*locked(&intake.acks), vec![acked.clone(); passes]);
+        }
+    }
+
+    #[test]
+    fn an_hour_of_seeking_passes_with_nothing_unread_reads_quiet_and_then_stale_as_before() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        let (mut version, _) = check(&rig);
+        let mut now = 0;
+        for (passes, step, commits, oldest) in [(60_000, 10, 639, 940), (600, 5_000, 600, 5_270)] {
+            let mut most = 0;
+            for _ in 0..passes {
+                now += step;
+                set(&rig, now);
+                reads(&rig, HealthState::Quiet, SourceState::Quiet);
+                let kept = check(&rig).1;
+                most = most.max(kept.map_or(0, |kept| now - kept));
+                assert_eq!(worker.pass().did, PassKind::Idle, "{now}");
+                let kept = check(&rig).1.expect("a stored check");
+                assert!(now - kept <= BOUND_MS, "a check of {kept} at {now}");
+                reads(&rig, HealthState::Quiet, SourceState::Quiet);
+            }
+            let counted = check(&rig).0 - version;
+            version += counted;
+            assert_eq!((counted, most), (commits, oldest), "passes {step} ms apart");
+        }
+        set(&rig, now + STALE_MS);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+        set(&rig, now + STALE_MS + 1);
+        reads(&rig, HealthState::Stale, SourceState::Stale);
+    }
+
+    #[test]
+    fn a_position_that_another_reader_acknowledged_is_committed_inside_the_bound() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+        assert_eq!(stored(&rig).0.position, Position::START);
+        let last = rig.ports.intake().push(&rig.source, arrival("gone"));
+        rig.ports.intake().ack(&rig.source, last).unwrap();
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 1, Some(0)));
+        assert_eq!(stored(&rig).0.position, last);
+        assert_eq!(rig.observer().scan(RecordKind::Event).unwrap(), []);
+    }
+
+    #[test]
+    fn a_failed_read_beside_a_peer_s_spared_commit_is_stored_until_the_peer_s_next_pass() {
+        let rig = rig(STALE_MS);
+        let (ports, store) = hooked(&rig);
+        let mut worker = seeker(&rig, ports, 1);
+        let peer = Arc::new(Mutex::new(seeker(&rig, rig.worker_ports().0, 1)));
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+
+        set(&rig, 1);
+        rig.ports.intake().fail_next_reads(&rig.source, 1);
+        let beside = Arc::clone(&peer);
+        store.before_commit(move || {
+            assert_eq!(locked(&beside).pass().did, PassKind::Idle);
+        });
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(store.ran().before_commit, 1, "the peer's pass ran");
+        assert_eq!(check(&rig), (version + 1, Some(0)), "the failure's commit");
+        let failed = stored(&rig).0.last_failure.expect("a stored failure");
+        assert_eq!(failed.at().as_millis(), START + 1);
+        reads(&rig, HealthState::Unreadable, SourceState::Unreadable);
+
+        assert_eq!(locked(&peer).pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 2, Some(1)), "the peer's commit");
+        assert_eq!(stored(&rig).0.last_failure, None);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+    }
+
+    #[test]
+    fn a_failure_stored_behind_a_peer_s_cursor_read_stands_until_the_peer_s_next_pass() {
+        let rig = rig(STALE_MS);
+        let (ports, store) = hooked(&rig);
+        let mut peer = seeker(&rig, ports, 1);
+        let failing = Arc::new(Mutex::new(seeker(&rig, rig.worker_ports().0, 1)));
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+
+        set(&rig, 1);
+        rig.ports.intake().fail_next_reads(&rig.source, 1);
+        let (seen, beside) = (rig.worker_store(), Arc::clone(&failing));
+        let cursor = Key::SourceCursor(rig.source.clone());
+        let key = cursor.clone();
+        store.after_get(cursor, move || {
+            assert_eq!(locked(&beside).pass().did, PassKind::Idle);
+            let row = seen.get(&key).unwrap().expect("the cursor's row");
+            assert_eq!(row.version(), version + 1, "the failure's commit");
+        });
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        assert_eq!(store.ran().after_get, 1, "the failing pass ran");
+        assert_eq!(check(&rig), (version + 1, Some(0)), "no commit of the peer");
+        let failed = stored(&rig).0.last_failure.expect("a stored failure");
+        assert_eq!(failed.at().as_millis(), START + 1);
+        reads(&rig, HealthState::Unreadable, SourceState::Unreadable);
+
+        assert_eq!(peer.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 2, Some(1)), "the peer's commit");
+        assert_eq!(stored(&rig).0.last_failure, None);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+    }
+
+    #[test]
+    fn each_source_of_one_seeking_pass_is_judged_by_its_own_cursor() {
+        let rig = rig(STALE_MS);
+        let side = source(&rig, "z-side");
+        let limits = RunLimits::new(200, DEADLINE_MS, PageLimit::new(1).unwrap());
+        let sources = vec![rig.source.clone(), side.clone()];
+        let runner = Arc::new(InMemoryRunner::default());
+        let mut worker = Worker::new(rig.worker_ports().0, runner, sources, limits).unwrap();
+        let row = |of: &SourceId| rig.row(&Key::SourceCursor(of.clone()));
+        let versions = || [&rig.source, &side].map(|of| row(of).version());
+        let failed = || match row(&side).into_record() {
+            Record::SourceCursor(cursor) => cursor.last_failure.is_some(),
+            other => panic!("{other:?} under a cursor key"),
+        };
+        rig.kernel.intake(&side, 1).unwrap();
+        let [first, second] = versions();
+        let past = STALE_AFTER_MS / 64 + 1;
+        for (at, failures, commits, scene) in [
+            (0, 0, [1, 0], "the first source has no check"),
+            (past, 0, [1, 1], "the second check is past its bound"),
+            (past + 1, 1, [1, 2], "the second source's read fails"),
+            (past + 2, 0, [1, 3], "the second source reads well again"),
+        ] {
+            set(&rig, at);
+            rig.ports.intake().fail_next_reads(&side, failures);
+            assert_eq!(worker.pass().did, PassKind::Idle, "{scene}");
+            let expected = [first + commits[0], second + commits[1]];
+            assert_eq!(versions(), expected, "{scene}");
+            assert_eq!(failed(), failures == 1, "{scene}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_stops_behind_a_spared_commit_reads_stale_from_the_stored_check() {
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        set(&rig, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let kept = check(&rig);
+        assert_eq!(kept.1, Some(1));
+        set(&rig, 1 + BOUND_MS);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), kept, "the last pass spares its commit");
+        let status = rig.kernel.status().unwrap();
+        let shown = status.sources[0].health.checked_at.expect("a good check");
+        let age = status.at.as_millis() - shown.as_millis();
+        assert_eq!(age, BOUND_MS, "the status word's age of the check");
+        set(&rig, 1 + STALE_MS);
+        reads(&rig, HealthState::Quiet, SourceState::Quiet);
+        set(&rig, 1 + STALE_MS + 1);
+        reads(&rig, HealthState::Stale, SourceState::Stale);
+    }
+
+    #[test]
+    fn a_run_claimed_behind_a_spared_commit_counts_its_source_s_staleness_from_the_older_check() {
+        let fits = (1_280, 20, HealthState::Busy, SourceState::Busy);
+        let short = (1_010, 15, HealthState::Stale, SourceState::Stale);
+        for (stale, bound, health, state) in [fits, short] {
+            let rig = rig(stale);
+            let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+            let event = rig.take_in(arrival("held"));
+            rig.kernel.bind(event).unwrap().expect("a new task");
+            let kept = check(&rig);
+            set(&rig, bound);
+            assert_eq!(worker.pass().did, PassKind::Claimed);
+            assert_eq!(check(&rig), kept, "{stale}: the claiming pass");
+            assert_eq!(worker.pass().did, PassKind::Started);
+            let due = bound + 1_000;
+            set(&rig, due);
+            reads(&rig, health, state);
+            assert_eq!(worker.pass().did, PassKind::Quiet);
+            let taken = (kept.0 + 1, Some(due));
+            assert_eq!(check(&rig), taken, "{stale}: the take-in beside the run");
+            reads(&rig, HealthState::Busy, SourceState::Busy);
+        }
+    }
+
+    #[test]
+    fn a_stored_refusal_with_nothing_unread_is_committed_and_cleared_inside_the_bound() {
+        use tod_core::records::IntakeFailure;
+        let rig = rig(STALE_MS);
+        let mut worker = seeker(&rig, rig.worker_ports().0, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (mut cursor, _) = stored(&rig);
+        let detail = "the arrival is too large to store or to bind";
+        let refused = PortError::new(PortErrorKind::Refused, detail);
+        cursor.last_failure = Some(IntakeFailure::new(rig.at(), refused));
+        rig.put(Record::SourceCursor(cursor));
+        rig.kernel.intake(&rig.source, 0).unwrap();
+        let (kept, version) = stored(&rig);
+        let refusal = kept.last_failure.is_some();
+        assert!(
+            refusal,
+            "the verb with a `max` of 0 keeps the kernel's refusal"
+        );
+        assert_eq!(kept.checked_at, Some(rig.at()), "a check of this instant");
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert_eq!(check(&rig), (version + 1, Some(0)));
+        assert_eq!(stored(&rig).0.last_failure, None);
+    }
+
+    #[test]
+    fn a_check_that_passes_the_bound_inside_its_chunk_s_read_is_stored_at_the_reading_behind_it() {
+        struct Moved {
+            inner: Arc<dyn Intake>,
+            clock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl Intake for Moved {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                if let Some(moved) = locked(&self.clock).take() {
+                    moved();
+                }
+                self.inner.read(source, after, max)
+            }
+            fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                self.inner.ack(source, through)
+            }
+            fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+                self.inner.last(source)
+            }
+        }
+        let rig = rig(STALE_MS);
+        let mut ports = rig.worker_ports().0;
+        let intake = Arc::new(Moved {
+            inner: ports.intake.clone(),
+            clock: Mutex::default(),
+        });
+        ports.intake = intake.clone();
+        let mut worker = seeker(&rig, ports, 1);
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let (version, _) = check(&rig);
+        set(&rig, BOUND_MS);
+        let clock = rig.worker_store();
+        let past = Timestamp::from_millis(START + BOUND_MS + 1);
+        *locked(&intake.clock) = Some(Box::new(move || clock.set(past)));
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        let moved = locked(&intake.clock).is_none();
+        assert!(moved, "the clock moved inside the read");
+        assert_eq!(check(&rig), (version + 1, Some(BOUND_MS + 1)));
+    }
+}
+
 #[test]
 fn peer_binding_after_page_read_counts_only_for_peer() {
     let rig = Rig::new();
