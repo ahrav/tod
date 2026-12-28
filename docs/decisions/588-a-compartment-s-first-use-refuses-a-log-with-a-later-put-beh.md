@@ -97,6 +97,19 @@ read 144 GB. The block passes that log as landed, and a first use still empties 
 table below. The refusal of a first block that is not the present filling's is a ticket of its own across the three
 stores. The condition reads the header alone. Behind the engine's own header the walk reads each frame, a hole's too.
 
+## Two changes of the set-up that the lead granted
+
+The order of the set-up's check stands in
+`588-the-cursor-is-judged-against-the-spool-s-last-position-ahead.md`. The lead granted two changes there.
+
+- **A failed lookup refuses the start.** Where the read of the cursor of `intake` or of its scope fails, `judge_with`
+  refuses the word with the reason `stores` ahead of the spool's open, and the spool's log keeps its bytes. A registration
+  that is missing or malformed keeps its landed check behind the opens. The lead granted this pull request 165 changed
+  production lines for this fix on 28 December 2026, in place of the stop of 150.
+- **The comparison of the cursor has one text.** The helper `check_cursor` of `crates/tod/src/serve/setup.rs` holds the
+  comparison, the line and the refusal, and `judge_with` and `registered_in` both call it. The lead granted the line of
+  `crates/tod/src/serve/wire.rs` that this takes.
+
 ## The limits
 
 The counts are of logs laid outside the repository over a store's own puts and batches, on a fresh log and on one that
@@ -150,6 +163,10 @@ refused, and no answered put is lost in them:
   ticket's on the log's first block.
 - An earlier filling's first block on a log that keeps that filling behind its live end is refused, 10 of 10, since the
   earlier filling's marks chain.
+- **A header with the magic and an invalid page size.** Where such a header stands above numbered frames and its checksum
+  matches, this change passes the log: the engine's recovery admits none of the frames, the first lookup answers that no
+  blob stands, and the first use empties the log. Read on a log of two committed blobs with a page size of 256. Issue 598
+  takes the log's first block.
 - A refusal is no proof of a lost put. Frames that someone forged to the log's salts are refused. A connection that a
   caller opened with `psow=0` pads a commit with marked frames. Both are read, not laid.
 - A wrong read by the engine's recovery alone, the block's read right, passes: read, not laid.
