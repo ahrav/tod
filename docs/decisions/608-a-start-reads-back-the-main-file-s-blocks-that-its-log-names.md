@@ -142,7 +142,8 @@ where the read back begins, so nothing needs the file out of the cache from ther
   copy then waits for no read, and the read back can still read the blocks between two named ones, up to 16 in a gap,
   from the volume. Such a start gains nothing and can be slower. Near 1 MB, where a whole copy runs, a kill can leave
   that state.
-- **One walk more.** The read back reads a compartment's log whole once more.
+- **One walk more.** The read back reads each piece through the first one containing a frame with different salts. If
+  every whole frame has the header's salts, the walk reads to the end of the log.
 - **Dense logs.** The read back waits for its own reads ahead of the open, where a read ahead by the kernel runs beside
   other work. It can lose that wait.
 - **Another page size.** A store whose page is not 512 bytes is not read back. On a file system of blocks longer than

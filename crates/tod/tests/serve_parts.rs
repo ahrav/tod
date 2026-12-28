@@ -4379,18 +4379,8 @@ mod the_host_reads {
         let path = case.dir().join("range");
         fs::write(&path, vec![7; (1 << 20) + 5_000]).expect("a file of the case");
         let file = fs::File::open(&path).expect("the file opens");
-        let read = |offset, length| {
-            let file = file.try_clone().expect("the thread's descriptor");
-            let (answer, answers) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                answer.send((HostFns::system().read_range)(&file, offset, length))
-            });
-            let read = answers.recv_timeout(std::time::Duration::from_secs(60));
-            let read = read.unwrap_or_else(|error| {
-                panic!("the range read of {length} bytes at {offset} did not end: {error}")
-            });
-            read.map_err(|error| error.kind())
-        };
+        let range = HostFns::system().read_range;
+        let read = |offset, length| range(&file, offset, length).map_err(|error| error.kind());
         let length = (1 << 20) + 5_000;
         assert_eq!(read(0, length), Ok(length), "the whole range");
         assert_eq!(read(4_096, length), Ok(length - 4_096), "a second piece");
@@ -4398,8 +4388,9 @@ mod the_host_reads {
         assert_eq!(read(4_096, 8_192), Ok(8_192), "inside the file");
         let written = fs::OpenOptions::new().write(true).open(&path);
         let written = written.expect("a descriptor that no read passes");
-        let none = (HostFns::system().read_range)(&written, 0, 0);
+        let none = range(&written, 0, 0);
         assert_eq!(none.ok(), Some(0), "a range of no bytes makes no read");
+        assert!(range(&written, 0, 1).is_err());
         case.finish(&[path], &[]);
     }
 

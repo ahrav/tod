@@ -11,7 +11,6 @@
 //!
 //! Callers run `HostFns::read_pairs` before `open`, `open_on`, `open_as_found` or `open_as_found_on`.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
@@ -30,13 +29,6 @@ use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_cloc
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
 pub(crate) const PIECE: usize = 1 << 20;
-const LOG_HEADER: usize = 32;
-/// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
-const PAGE: u64 = 512;
-const FRAME: usize = 24 + PAGE as usize;
-const BLOCK: u64 = 4_096;
-/// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
-const GAP: u64 = 16;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
 
@@ -366,52 +358,72 @@ pub fn drop_logs_advised(
     Ok(held.iter().map(|(main, ..)| (*main).clone()).collect())
 }
 
-pub fn read_named_blocks(mains: &[PathBuf], read: fn(&File, u64, u64) -> io::Result<u64>) {
-    for main in mains {
-        let _ = read_blocks_of(main, read);
-    }
-}
+#[cfg(any(test, all(feature = "intake-spool", feature = "destination-file")))]
+pub(crate) use readback::read_named_blocks;
 
-fn read_blocks_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
-    let mut options = File::options();
-    let options = options.read(true).custom_flags(READ_FLAGS);
-    let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
-    let blocks = named_blocks(&log, file.metadata()?.len())?;
-    for run in blocks.chunk_by(|one, next| next - one <= GAP + 1) {
-        let (first, last) = (run[0], run[run.len() - 1]);
-        read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
-    }
-    Ok(())
-}
+#[cfg(any(test, all(feature = "intake-spool", feature = "destination-file")))]
+mod readback {
+    use super::{File, FileExt, OpenOptionsExt, PIECE, Path, PathBuf, READ_FLAGS, beside, io};
+    use std::collections::BTreeSet;
 
-/// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
-/// whose salts differ from the header's. A log of another page size than `PAGE` yields an empty list. See item 3 of
-/// "The read back" in
-/// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
-fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
-    let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let mut header = [0; LOG_HEADER];
-    log.read_exact_at(&mut header, 0)?;
-    if u64::from(word(&header[8..])) != PAGE {
-        return Ok(Vec::new());
-    }
-    let mut blocks = BTreeSet::new();
-    let end = log.metadata()?.len();
-    let span = PIECE / FRAME * FRAME;
-    let mut piece = vec![0; span];
-    'walk: for at in (LOG_HEADER as u64..end).step_by(span) {
-        piece.truncate(usize::try_from(end - at).unwrap_or(span));
-        log.read_exact_at(&mut piece, at)?;
-        for frame in piece.as_chunks::<FRAME>().0 {
-            if frame[8..16] != header[16..24] {
-                break 'walk;
-            }
-            let index = word(frame).checked_sub(1);
-            let block = index.map(|index| u64::from(index) * PAGE / BLOCK);
-            blocks.extend(block.filter(|block| block * BLOCK < main_length));
+    const LOG_HEADER: usize = 32;
+    /// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
+    const PAGE: u64 = 512;
+    const FRAME: usize = 24 + PAGE as usize;
+    const BLOCK: u64 = 4_096;
+    /// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
+    const GAP: u64 = 16;
+
+    pub(crate) fn read_named_blocks(
+        mains: &[PathBuf],
+        read: fn(&File, u64, u64) -> io::Result<u64>,
+    ) {
+        for main in mains {
+            let _ = read_blocks_of(main, read);
         }
     }
-    Ok(blocks.into_iter().collect())
+
+    fn read_blocks_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
+        let mut options = File::options();
+        let options = options.read(true).custom_flags(READ_FLAGS);
+        let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
+        let blocks = named_blocks(&log, file.metadata()?.len())?;
+        for run in blocks.chunk_by(|one, next| next - one <= GAP + 1) {
+            let (first, last) = (run[0], run[run.len() - 1]);
+            read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
+        }
+        Ok(())
+    }
+
+    /// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
+    /// whose salts differ from the header's. A log of another page size than `PAGE` yields an empty list. See item 3 of
+    /// "The read back" in
+    /// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
+    fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
+        let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut header = [0; LOG_HEADER];
+        log.read_exact_at(&mut header, 0)?;
+        if u64::from(word(&header[8..])) != PAGE {
+            return Ok(Vec::new());
+        }
+        let mut blocks = BTreeSet::new();
+        let end = log.metadata()?.len();
+        let span = PIECE / FRAME * FRAME;
+        let mut piece = vec![0; span];
+        'walk: for at in (LOG_HEADER as u64..end).step_by(span) {
+            piece.truncate(usize::try_from(end - at).unwrap_or(span));
+            log.read_exact_at(&mut piece, at)?;
+            for frame in piece.as_chunks::<FRAME>().0 {
+                if frame[8..16] != header[16..24] {
+                    break 'walk;
+                }
+                let index = word(frame).checked_sub(1);
+                let block = index.map(|index| u64::from(index) * PAGE / BLOCK);
+                blocks.extend(block.filter(|block| block * BLOCK < main_length));
+            }
+        }
+        Ok(blocks.into_iter().collect())
+    }
 }
 
 fn digest(log: &File) -> io::Result<u64> {
