@@ -42,6 +42,11 @@ mod wire {
         inputs: Option<Inputs>,
         test: bool,
     ) -> Ended {
+        match (test, &unit, &inputs) {
+            (true, Some(_), _) => return Ended::UnitInTest,
+            (false, None, Some(_)) => return Ended::OutsideTest,
+            _ => {}
+        }
         let task = inputs.as_ref().map(|inputs| inputs.task);
         let mut course: Box<dyn Course> = match inputs {
             None => Box::new(Plain::default()),

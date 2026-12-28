@@ -435,49 +435,77 @@ fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
     scripted.finish();
 }
 
+const UNSTARTED: [&str; 6] = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
+const INPUTS: [&str; 2] = ["--inputs", "/nonexistent/0123456789abcdef0123456789abcdef"];
+const REFUSED: &str = "tod peer: no session with unit settings runs inside a test\n";
+
+/// `built` writes a wake context and the reply to a step into the peer's input and closes it. It returns the peer's
+/// status, standard output and standard error.
+fn built(options: &[&str], value: Option<&'static str>) -> (Option<i32>, Vec<u8>, String) {
+    let options = words(options);
+    guarded("the built peer", move || {
+        let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+        let sessions = Sessions::new("peer-unit", &acts);
+        let mut line = sessions.words(task());
+        let place = PathBuf::from(&line[2]);
+        line.splice(3..3, options);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+            .args(line)
+            .env_clear()
+            .envs(value.map(|value| (VARIABLE, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the built peer starts");
+        let replies = [context(), RunReply::Stepped];
+        let replies = replies.map(|reply| wire::reply_frame(&reply).expect("the reply encodes"));
+        let mut input = child.stdin.take().expect("a piped input");
+        let _ = input.write_all(&replies.concat());
+        drop(input);
+        let ran = child.wait_with_output().expect("the peer's exit");
+        for file in [agent::REPORT, "result.json"] {
+            assert!(!place.join(file).exists(), "{file} of a program");
+        }
+        sessions.finish();
+        let errors = String::from_utf8(ran.stderr).expect("a text");
+        (ran.status.code(), ran.stdout, errors)
+    })
+}
+
 #[test]
-fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_unit_starts() {
-    for (value, status) in [(Some("1"), 0), (None, 1)] {
-        guarded("the built peer", move || {
-            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
-            let sessions = Sessions::new("peer-unit", &acts);
-            let mut line = sessions.words(task());
-            let place = PathBuf::from(&line[2]);
-            let refused = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
-            line.splice(3..3, words(&refused));
-            let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
-                .args(line)
-                .env_clear()
-                .envs(value.map(|value| (VARIABLE, value)))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("the built peer starts");
-            let mut input = child.stdin.take().expect("a piped input");
-            let mut output = child.stdout.take().expect("a piped output");
-            let first = wire::read_request(&mut output);
-            assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{value:?}");
-            let reply = wire::reply_frame(&context()).expect("the context encodes");
-            input.write_all(&reply).expect("the peer reads its context");
-            let step = wire::read_request(&mut output).expect("a whole frame");
-            assert_eq!(
-                matches!(step, Some(RunRequest::CommitStep(_))),
-                status == 0,
-                "{value:?}: {step:?}"
-            );
-            let reply = wire::reply_frame(&RunReply::Stepped).expect("the reply encodes");
-            let _ = input.write_all(&reply);
-            let ran = child.wait_with_output().expect("the peer's exit");
-            let line = format!("tod peer: task {} ended with no result: unit\n", task());
-            let line = if status == 0 { "" } else { &line };
-            assert_eq!(String::from_utf8_lossy(&ran.stderr), line, "{value:?}");
-            assert_eq!(ran.status.code(), Some(status), "{value:?}");
-            let report = place.join(agent::REPORT).exists();
-            assert_eq!(report, status == 0, "the program's report");
-            sessions.finish();
-        });
+fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no_unit_starts() {
+    let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
+    let unit = format!("tod peer: task {} ended with no result: unit\n", task());
+    for (value, output, line) in [
+        (Some("1"), &[][..], REFUSED),
+        (None, &asked, &unit),
+        (Some("0"), &asked, &unit),
+    ] {
+        let expected = (Some(1), output.to_vec(), line.to_owned());
+        assert_eq!(built(&UNSTARTED, value), expected, "{value:?}");
     }
+}
+
+#[test]
+fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_inputs_file() {
+    let behind = ["--show", "program", "--output-limit", "2000"];
+    let launched = [&INPUTS[..], &UNSTARTED, &behind].concat();
+    let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+    assert_eq!(built(&launched, Some("1")), refused);
+}
+
+#[test]
+fn the_built_peer_reads_a_part_of_a_unit_as_its_usage_ahead_of_the_refusal_inside_a_test() {
+    let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
+    assert_eq!(built(&UNSTARTED[2..], Some("1")), usage);
+}
+
+#[test]
+fn the_built_peer_refuses_an_inputs_file_with_no_unit_outside_a_test_ahead_of_its_read() {
+    let line = "tod peer: no session runs outside a test\n";
+    let refused = (Some(1), Vec::new(), line.to_owned());
+    assert_eq!(built(&INPUTS, None), refused);
 }
 
 #[test]
