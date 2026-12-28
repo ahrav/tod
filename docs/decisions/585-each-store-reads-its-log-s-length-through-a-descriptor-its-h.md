@@ -66,10 +66,11 @@ seek as 0, as they took a failed metadata read. The spool's read refuses at its 
 handle closes, as behind a failed metadata read before this entry.
 
 **The reads that keep the name.** The record store's two reads at its open (`check_length` and the third and fourth
-step's budget), the blob store's read in `install`, the first-use steps, and the spool's reads in `sound`,
-`empty_log` and `header_page` keep their form. So does the open of the spool's last close as a sole owner, which syncs
-the log behind a truncating checkpoint that reports complete (entry 470). `header_page` under `room` and that last
-close are the two uses of the name on a live spool handle.
+step's budget), the blob store's read in `install`, the first-use steps, and the spool's reads in `sound` and
+`empty_log` keep their form. `header_page` still opens the log by its name, now with the spool's `READ_FLAGS`. The open
+of the spool's last close as a sole owner, which syncs the log behind a truncating checkpoint that reports complete
+(entry 470), keeps its form too. `header_page` under `room` and that last close are the two uses of the name on a live
+spool handle.
 
 **The flags.** The record store uses its own table, `READ_FLAGS`. The blob store and the spool each hold a private copy
 with the values of the sandbox unit's store and of the service's set-up. Where those two tables hold no value and their
@@ -110,7 +111,7 @@ table for the three, `crates/tod-store-sqlite/tests/support/log_entry.rs`. It bi
 |---|---|---|
 | H1 | `an_open_takes_a_regular_log_or_none_and_refuses_each_other_kind_at_the_log_s_name` | The open comes up beside no log and beside a regular file and reads that log's length. A link to a file, a link to nothing, a directory, a named pipe and a socket are each refused by the line above. The store's open meets the pipe with no writer, and the landed check of the name answers there. The held open called alone meets it while the case holds it open for reading and writing. That shows how the kind is judged and leaves a wait unread; the no-wait flag is read in H2. The blob store's `adopt` and the spool's `adopt` meet it behind the engine's own open of it. A regular log with no mode bit answers the line's third column with code 13 where the runner's plain open of it is refused |
 | H2 | `a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes` | `create`, `open` and `from_connection` of the record store, the lazy open and `adopt` of the blob store, and `create`, `open` and `open_sole` of the spool each hold one read-only descriptor on the log. Its flags in the process's descriptor table read no-follow, no-wait and close-on-exec, and each read answers the length read by the name. None stands behind the handle's drop, or behind the spool's emptied slot |
-| H3 | `a_live_handle_reads_its_own_log_behind_each_entry_laid_at_the_name_and_the_next_open_judges_it` | With the log moved aside and another entry at its name, each read answers the held log's length and the call goes on; the next open judges the name anew |
+| H3 | `a_live_handle_reads_its_own_log_behind_each_entry_laid_at_the_name_and_the_next_open_judges_it` | With the log moved aside and another entry at its name, each read answers the held log's length and the call goes on; the next open judges the name anew. On the spool's header branch the call does not wait and the handle closes, as `a_pipe_at_the_log_s_name_holds_no_append_and_no_acknowledgement` holds for a named pipe with no writer |
 | H4 | `a_retired_compartment_leaves_no_descriptor_of_its_log_and_the_next_read_opens_one`, the blob store's | Behind a put that leaves its transaction open no read-only descriptor stands on the log; behind the next read one does |
 
 The record store holds two cases more:
@@ -137,10 +138,13 @@ store's index and one of the spool's.
   frames leaves no room for the write and the reservation alone fits, `header_page` compares the length of the file at
   the name with the held log's length: a file of another length reads as no room, and an absent name fails at "read the
   log's header" and closes the handle. The sole owner's last close syncs the file that stands at the name.
-- *The spool's header read.* `header_page` still opens the log by its name, with no no-wait flag, where the log's length
-  counted in the smallest frames leaves no room for the write. Before this entry a named pipe at the name read as a
-  length of 0 and never reached that open. Now the held log's length can reach it, and the open would wait for a writer
-  under the write lock. With the frame bound a handle starts with, an append reaches it beside a log of about 144 GB.
+- *The spool's header read.* Where the log's length counted in the smallest frames leaves no room for the write and the
+  reservation alone fits, `header_page` opens the log by its name with the spool's `READ_FLAGS`. With a named pipe that
+  has no writer, a link, a directory or a socket at the name, that open returns at once and the call answers at the step
+  "read the log's header" with the write lock released, and the handle closes. So the call does not wait, and the write
+  is not made. Where `READ_FLAGS` is 0 the open waits on such a pipe under the write lock. Before this entry a named
+  pipe at the name read as a length of 0 and never reached that open; now the held log's length can reach it. With the
+  frame bound a handle starts with, an append reaches it beside a log of about 144 GB.
 - *Another journal mode.* A spool file that opens in another journal mode holds no descriptor for the handle's life, so
   its reads answer 0 also where a foreign client turns the file to a write-ahead log beside the live handle.
 - *One descriptor more.* Each record store handle, open compartment and spool handle holds one descriptor more.

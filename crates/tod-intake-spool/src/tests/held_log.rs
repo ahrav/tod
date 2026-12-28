@@ -10,8 +10,8 @@ use rusqlite::hooks::{AuthContext, Authorization};
 use tod_core::ports::intake::Intake;
 use tod_core::records::Timestamp;
 
-use super::{FAIL_METADATA, NOW, arrival, case, other, source, spool};
-use crate::{FILE_NAME, IntakeSpool, LOG, OpenError, THRESHOLD, held_log, sidecar, whole};
+use super::{FAIL_METADATA, NOW, arrival, case, other, pragma, source, spool};
+use crate::{FILE_NAME, GROWTH, IntakeSpool, LOG, OpenError, THRESHOLD, held_log, sidecar, whole};
 use log_entry::{
     FILE, HELD, OTHERS, PIPE, end_of_a_pipe, held_by_a_writer, lay, passes, read_only, unlay,
     with_no_mode_bit,
@@ -168,6 +168,43 @@ fn a_live_handle_reads_its_own_log_behind_each_entry_laid_at_the_name_and_the_ne
             let mut next = IntakeSpool::open(&dir).expect("the next open");
             reads(&mut next, &log, "next", "the next open's own log");
         }
+    }
+    case.remove();
+}
+
+#[test]
+fn a_pipe_at_the_log_s_name_holds_no_append_and_no_acknowledgement() {
+    let mut case = case("held-header");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (log, aside) = (log_in(&dir), case.path().join("aside"));
+    let aside = case.file(aside);
+    let name = source("producer");
+    for (call, reserve) in [("append", 2 * GROWTH), ("ack", GROWTH)] {
+        let mut handle = IntakeSpool::open(&dir).expect(call);
+        let end = handle.append(&name, &arrival(call)).expect(call);
+        let second = other(&dir, Duration::ZERO);
+        let rows = "SELECT count(*) FROM delivery";
+        let rows = second.query_row(rows, [], |row| row.get::<_, i64>(0));
+        rows.expect("the second connection opens the log");
+        let length = fs::metadata(&log).expect("the log").len();
+        let (frames, smallest) = (whole(4_096, length), whole(512, length));
+        assert!(0 < frames && frames < smallest, "{call}: the log's frames");
+        handle.frames = pragma(&handle, "page_count") + reserve + frames;
+        fs::rename(&log, &aside).expect("move the log aside");
+        lay(PIPE, &log);
+        let answer = match call {
+            "append" => handle.append(&name, &arrival("next")).map(drop),
+            _ => handle.ack(&name, end),
+        };
+        let failed = answer.expect_err(call);
+        let detail = "read the log's header failed with code 0";
+        assert_eq!(failed.detail(), detail, "{call}");
+        assert!(handle.is_dead(), "{call}: the slot is empty");
+        let lock = second.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        lock.expect("the second connection takes the write lock");
+        unlay(PIPE, &log);
+        fs::rename(&aside, &log).expect("move the log back");
     }
     case.remove();
 }

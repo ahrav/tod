@@ -2245,7 +2245,9 @@ fn whole(page: u64, log: u64) -> u64 {
 /// failed open or read answers `Failed` at its own step with the system's code, 0 for a short header.
 /// `room` passes the held descriptor's length as `log`, and `header_page` opens the `-wal` name again.
 fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
-    let mut file = File::open(sidecar(path, "-wal")).map_err(OpenError::io(HEADER))?;
+    let (name, mut options) = (sidecar(path, "-wal"), File::options());
+    let opened = options.read(true).custom_flags(READ_FLAGS).open(name);
+    let mut file = opened.map_err(OpenError::io(HEADER))?;
     let found = file.metadata().map_err(OpenError::io(HEADER))?;
     let mut header = [0; 32];
     std::io::Read::read_exact(&mut file, &mut header).map_err(OpenError::io(HEADER))?;
