@@ -172,6 +172,36 @@ fn an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_and_leaves_the_
 }
 
 #[test]
+fn an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_through_every_wake() {
+    let mut case = case("gate-behind-asker-woken");
+    let (dir, owner) = owned(&mut case);
+    let handle = Arc::new(short(&dir));
+    let (share, planted) = (share(&dir), elsewhere());
+    share.with(|entry| entry.queue.push(planted));
+    let ended = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&ended);
+    let waking = call(move || {
+        while !stop.load(Ordering::Relaxed) {
+            RELEASED.notify_all();
+            std::thread::yield_now();
+        }
+    });
+    let asked = append(&handle, "a");
+    let answer = asked.answer.recv_timeout(GUARD);
+    ended.store(true, Ordering::Relaxed);
+    waking.within();
+    assert_eq!(
+        (answer, state(&share)),
+        (Ok(busy()), (None, vec![planted], 0)),
+        "wakes that arrive without pause restart no clock: the append answers busy at its own timeout and \
+         leaves the queue"
+    );
+    asked.thread.join().expect("the call's thread ends");
+    drop((share, handle, owner));
+    case.remove();
+}
+
+#[test]
 fn an_append_that_waits_goes_on_where_the_gate_s_holder_unwinds() {
     const CUT: &str = "planted inside the holder's write";
     let mut case = case("gate-unwound");
@@ -453,6 +483,34 @@ fn two_waiting_acks_each_take_a_release() {
 }
 
 #[test]
+fn an_ack_that_answers_busy_at_a_held_gate_leaves_the_other_waiting_ack_counted() {
+    let mut case = case("gate-two-acks-one-late");
+    let (dir, owner) = owned(&mut case);
+    owner
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    let (waiting, late) = (patient(&dir), joined(&dir, Duration::ZERO));
+    let (share, holder) = (share(&dir), elsewhere());
+    share.with(|entry| entry.gate = Some(holder));
+    let acked = ack(&waiting, 1);
+    seen(&share, |entry| entry.acks == 1);
+    assert_eq!(
+        (ack(&late, 1).within(), state(&share)),
+        (busy(), (Some(holder), Vec::new(), 1)),
+        "the acknowledgement whose time has passed answers busy and takes itself alone off the count"
+    );
+    share.with(|entry| entry.gate = None);
+    RELEASED.notify_all();
+    assert_eq!(
+        (acked.within(), state(&share)),
+        (Ok(()), IDLE),
+        "woken at the freed gate, the acknowledgement that waited takes it and leaves no waiter"
+    );
+    drop((share, waiting, late, owner));
+    case.remove();
+}
+
+#[test]
 fn an_append_whose_time_passed_at_the_gate_tries_the_engine_s_lock_once() {
     let mut case = case("gate-one-clock");
     let (dir, owner) = owned(&mut case);
@@ -560,6 +618,69 @@ fn a_question_inside_the_call_whose_fault_marks_the_file_reads_true_on_each_hand
         "the file's flag stands from the mark: each handle reads true inside the call that marked the file"
     );
     drop((marking, peer, owner));
+    case.remove();
+}
+
+#[test]
+fn a_last_close_whose_sync_fails_and_whose_restore_is_refused_leaves_the_file_s_flag_standing() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    fn refused(_: &std::fs::File) -> std::io::Result<()> {
+        Err(std::io::Error::other("a refused sync"))
+    }
+    let mut case = case("gate-flag-behind-a-second-mark");
+    let (dir, mut owner) = owned(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        owner.append(&name, &arrival(key)).expect("append");
+    }
+    owner
+        .ack(&name, at(BASE + 1))
+        .expect("the lowered acknowledgement");
+    let seen = Arc::new(Mutex::new(None));
+    let (inside, spool_dir, truncate) = (Arc::clone(&seen), dir.clone(), owner.truncate_sql);
+    let trace = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event
+            && statement.sql() == truncate
+        {
+            *inside.lock().expect("the record's lock") = Some(IntakeSpool::open(&spool_dir));
+        }
+    };
+    owner
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace))
+        .expect("install the trace");
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&reads);
+    owner
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma { pragma_name, .. }
+                if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                    && counter.fetch_add(1, Ordering::Relaxed) == 1 =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))
+        .expect("install the authorizer");
+    owner.log_sync = refused;
+    drop(owner);
+    let found = seen.lock().expect("the record's lock").take();
+    let joined = found.expect("the last close ran its checkpoint");
+    let joined = joined.expect("a plain open joins inside the close");
+    let marked = share(&dir).with(|entry| entry.faulted);
+    assert_eq!(
+        (reads.load(Ordering::Relaxed), marked, joined.is_dead()),
+        (2, true, true),
+        "the close's failed sync marks the lowered file, the refused restore of the busy timeout is no I/O \
+         error, and the file's flag stands behind both for the handle that joined inside the close"
+    );
+    drop(joined);
     case.remove();
 }
 
