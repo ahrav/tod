@@ -428,6 +428,28 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
 }
 
 #[test]
+fn a_size_one_past_the_most_over_a_record_of_the_most_bytes_does_not_read() {
+    let made = Made::new(1_024, 8);
+    let engine = made.engine();
+    let long = "INSERT INTO keyed VALUES (CAST(printf('%.*c', 225, 'n') AS BLOB), 1, NULL)";
+    engine.execute_batch(long).expect("the long row");
+    engine.close().expect("a clean close");
+    let leaf = made.pages("keyed", "leaf")[0];
+    let whole = made.read(&TREES[1..2]).map(|read| read[0].len());
+    assert_eq!(whole, Ok(9), "a record of the most bytes reads");
+    made.page(leaf, |image| {
+        let places = (0..two(image, 3)).map(|cell| two(image, 8 + 2 * cell));
+        let most = places.filter(|at| image[*at..*at + 2] == [0x81, 0x66]);
+        let most: Vec<_> = most.collect();
+        assert_eq!(most.len(), 1, "one cell states 230 bytes");
+        image[most[0] + 1] = 0x67;
+    });
+    let read = made.read(&TREES[1..2]).map(|read| read[0].len());
+    assert_eq!(read, Err(NotJudged::Page(leaf)), "231 bytes stated");
+    made.finish();
+}
+
+#[test]
 fn an_index_s_interior_page_keeps_a_cell_of_the_most_bytes_and_none_longer() {
     let made = Made::new(1_024, 200);
     let sound = fs::read(&made.main).expect("the main file");

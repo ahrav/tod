@@ -13345,6 +13345,111 @@ mod the_status_judges_a_root_as_a_start_does {
             }
 
             #[test]
+            fn the_first_reason_is_told_where_two_reads_do_not_judge_a_root() {
+                let root = Root::new("across-reasons");
+                root.publish(1..=2);
+                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=2 part=0 \
+                               receipt=2 lineless=0 shared=0";
+                root.logged().passes(members);
+                let sound = bytes_under(&root.data);
+                let unjudged = |reason: &str| refusal(&format!("not judged: {reason}"));
+                let told = || said(&root.case, &root.data);
+
+                change(&root.blobs(), "PRAGMA user_version = 2");
+                assert_eq!(told(), unjudged("blobs: layout 2"), "the first read alone");
+                fs::remove_file(root.sink()).expect("the sink goes");
+                let neither = unjudged("the spool or the sink");
+                assert_eq!(told(), neither, "the look at the two comes first");
+
+                root.lay("", &sound);
+                root.operation(2, OperationState::Confirmed, None);
+                assert_eq!(told(), unjudged("a receipt"), "the third read alone");
+                change(&root.spooled(), "DELETE FROM base");
+                let spool = unjudged("spool: a read failed: invalid data");
+                assert_eq!(told(), spool, "the second read ends first");
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_reason_of_the_third_read_is_told_ahead_of_the_class_of_the_second() {
+                let root = Root::new("across-apart");
+                root.publish(1..=2);
+                let own = support::source();
+                let last = root.spool().last(&own).expect("the last position").get();
+                root.cursor(&own, last + 1);
+                let members = format!(
+                    "events=3 {HELD} cursors=1 apart=1 lines=2 part=0 receipt=2 lineless=0 shared=0"
+                );
+                let class = format!("position cursor={} acked={last} last={last}", last + 1);
+                root.logged().refused(&members, &class);
+                let sound = bytes_under(&root.data);
+                let unjudged = |reason: &str| refusal(&format!("not judged: {reason}"));
+                let told = || said(&root.case, &root.data);
+
+                root.operation(2, OperationState::Confirmed, None);
+                assert_eq!(told(), unjudged("a receipt"), "a receipt of no form");
+                root.lay("", &sound);
+                fs::remove_file(root.sink()).expect("the sink goes");
+                fs::create_dir(root.sink()).expect("a directory in the sink's place");
+                let unread = unjudged("sink: a read failed: invalid input parameter");
+                assert_eq!(told(), unread, "a sink that does not read");
+                fs::remove_dir(root.sink()).expect("the directory goes");
+                root.lay("", &sound);
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_file_of_another_application_id_and_a_spool_of_another_layout_are_not_judged() {
+                let root = Root::new("across-numbers");
+                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
+                               receipt=0 lineless=0 shared=0";
+                root.logged().passes(members);
+                let sound = bytes_under(&root.data);
+                let rows = [
+                    ("blobs: the first page", root.blobs(), "application_id = 9"),
+                    (
+                        "spool: the first page",
+                        root.spooled(),
+                        "application_id = 9",
+                    ),
+                    ("spool: layout 2", root.spooled(), "user_version = 2"),
+                ];
+                for (reason, main, number) in rows {
+                    root.lay("", &sound);
+                    let control = said(&root.case, &root.data).0;
+                    assert_eq!(control, Some(0), "{reason}: the control");
+                    change(&main, &format!("PRAGMA {number}"));
+                    let line = refusal(&format!("not judged: {reason}"));
+                    assert_eq!(said(&root.case, &root.data), line);
+                }
+                root.lay("", &sound);
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_name_made_in_the_spool_s_directory_moves_the_look_at_the_files() {
+                let root = Root::new("across-names");
+                let members = "events=3 unheld=0 pending=0 serves=1 cursors=1 apart=0 lines=0 part=0 \
+                               receipt=0 lineless=0 shared=0";
+                root.logged().passes(members);
+                let mains = tod::serve::setup::every_main_file(&root.data).expect("the main files");
+                let look = || {
+                    let stamps = tod::serve::across::stamps([None; 3], &root.data, &mains);
+                    stamps.expect("each stamp")
+                };
+                let name = root.data.join("spool").join("a-name-of-no-store");
+                let ahead = look();
+                assert_eq!(look(), ahead, "no change");
+                fs::write(&name, "made").expect("a made file");
+                let made = look();
+                assert_ne!(made, ahead, "a name is made");
+                fs::remove_file(&name).expect("the name goes");
+                assert_ne!(look(), made, "the name is gone");
+                root.passes(members);
+                root.case.finish();
+            }
+
+            #[test]
             fn the_reads_across_have_one_caller_by_the_sources() {
                 let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
                 let calls = |call: &str| {
