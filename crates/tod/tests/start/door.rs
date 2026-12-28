@@ -4,7 +4,7 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::projects::label;
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{DeliveryKey, Event, EventKind, Position, SourceId, SubjectId};
+use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, SubjectId};
 use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, Door, Phase};
@@ -228,7 +228,8 @@ fn each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_
     let mut bound = 0;
     for (at, name) in order.into_iter().enumerate() {
         let own = configured::registered(&records, &label(name)).1.id;
-        let of = |event: &&Event| event.delivery_id.source().as_str() == label(name);
+        let of =
+            |event: &&tod_core::records::Event| event.delivery_id.source().as_str() == label(name);
         let events: Vec<_> = events.iter().filter(of).collect();
         let sent = rows(at)
             .iter()
