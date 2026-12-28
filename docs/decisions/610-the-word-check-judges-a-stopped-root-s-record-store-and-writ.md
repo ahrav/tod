@@ -24,7 +24,9 @@ any other count prints `usage: tod check <root>` at status 2, with nothing on st
 
 ## What the word does, in its order
 
-`check` in `crates/tod/src/main.rs` runs these steps:
+`check` in `crates/tod/src/main.rs` runs these steps. Ahead of step 1, and so ahead of the lock and of every open, it reads
+`tod_store_sqlite::READ_FLAGS`. The word's opens refuse a link and do not wait on a pipe by those flags alone. Where they are
+0, the word judges no root and ends with `the stores did not open: the root: unsupported`.
 
 1. *The mark.* It reads the entry `restoring` beside the root as given, and beside the root's resolved target.
 2. *The lock.* It takes the data directory's lock through `stores::lock` and holds it until step 8 has ended.
@@ -59,7 +61,7 @@ descriptor, `/proc/self/fd/<n>`, and each file is opened beneath that path. The 
 `main_files` refuses a root that is a link, as that path is one, so the word takes the list at the path that the system
 gives for the descriptor. It then compares that path with the locked directory, and opens each name of the list beneath the
 descriptor. A directory that another program puts at that path for the time of the list alone goes unseen. Where the system
-gives no path for the descriptor, as off Linux or with no procfs, the word ends with
+gives no path for the descriptor, as with no procfs, the word ends with
 `the stores did not open: the root: <kind>`, with the kind of the failed lookup.
 
 Behind the list two names are left. The descriptor of the lock names `records` itself and the files of `blobs` and `spool`:
@@ -97,6 +99,7 @@ nothing on standard output. No line holds a key or a path.
 | not judged | 1 | `tod check: not judged: ` and one of `no record store`, `a rollback journal`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |
 | the mark stands, or the root no longer names the locked directory | 1 | `tod check: the stores did not open` |
 | the lock or the list fails | 1 | `tod check: the stores did not open: the root: <kind>` |
+| a build whose `READ_FLAGS` is 0 | 1 | `tod check: the stores did not open: the root: unsupported` |
 | a held root | 3 | `tod check: the root is not stopped: another process holds its lease` |
 | standard output fails | 1 | `tod check: standard output failed` |
 | a wrong line of words | 2 | `usage: tod check <root>` |
@@ -118,8 +121,10 @@ A root whose walk is not judged never reads as whole. An absent main file is `no
 file is no fault. Any other failed open, a link at one of the three names of a listed pair among them, is
 `a read failed: <kind>`. So is a directory, a pipe or a device at one of them, as `invalid input parameter`: the four reads
 are silent on such a pair, and the word's own open answers ahead of the reader. The reader sees the record store's log
-alone. It takes a regular file of at most 32 bytes for no log, and walks the frames of any other handle, which ends as `Log`
-where that walk fails.
+alone. It takes a regular file of at most 32 bytes for no log, and passes over no other log on its length alone. Every other
+log, one that is no regular file too, goes to `walk`. Where that walk fails, the reader ends as `Log` with the length that
+the log states: `Log(0)` for a pipe, which states none. The word refuses a log that is no regular file at its own open, so
+none reaches the reader from here.
 
 The order of these ends: a failed open of `records` in step 4 and a failed first look at the record store's four names end
 the word at once, ahead of the four reads, where an absent name is no failure of either. What step 5 keeps is answered behind
@@ -169,7 +174,7 @@ change whose call never comes fails the case, and a guard ends a word that stand
 | `the_word_reads_the_directory_it_opened_at_records_and_tells_what_took_its_place` | under the tracer: another store at `records` for the time of the two opens, which the word does not read; one that stays; a link behind the list; a log that stands for the time of its open alone; a log, and an index file, that appear ahead of the second look; a main file that stands for the time of its last open alone; a directory laid at `records` behind its open; another store for the time of the four reads, which still tell the first; no `records`, with and without a told spool |
 | `an_entry_that_is_no_file_at_a_name_of_a_listed_store_is_a_failed_read` | a link and a directory at the name of the record store's index file; a directory at each of the three names of a compartment and of the spool, at the index file's beside a pair that `cover` tells without it; a told pair and an absent main file, each ahead of a directory at the record store's index; a link at the record store's main file, whose kind is told ahead of a compartment's earlier failure; no index file, as the control |
 | `a_rollback_journal_beside_a_listed_main_file_is_not_judged` | an empty file and a link to nothing at the journal's name of the record store, of a compartment and of the spool; a journal that appears ahead of the second look, under the tracer; a told pair, an absent main file and a failed open, each ahead of a journal |
-| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps; no use of the root as given behind the comparison of step 3, and none of the locked directory's own path behind the list, with each earlier use counted, so that a second name for either is told; the walk's answer used behind the second look alone; the reader's bare name in every crate's sources, which stand for the word's call and the adapter's export alone, and in the code of `trees.rs` for its definition alone, where an alias and a function value are told; the word's name in `main.rs`; seventeen wrong forms refused, each by the step or the name that it breaks |
+| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps; no use of the root as given behind the comparison of step 3, and none of the locked directory's own path behind the list, with each earlier use counted, so that a second name for either is told; the walk's answer used behind the second look alone; the refusal of a build whose `READ_FLAGS` is 0, by its text once and ahead of step 1; the reader's bare name in every crate's sources, which stand for the word's call and the adapter's export alone, and in the code of `trees.rs` for its definition alone, where an alias and a function value are told; the word's name in `main.rs`; eighteen wrong forms refused, each by the step or the name that it breaks |
 
 In `crates/tod/src/stores.rs`, `a_look_reads_the_inode_length_and_time_of_change_of_each_of_the_four_names` holds what a look
 reads at each name, on files whose time of write is an old one, and that a longer and a replaced file read otherwise.
@@ -213,10 +218,10 @@ file while the walk reads it, and none holds that a write of equal length in pla
   judges no frame behind the log's valid end. Where a later commit stands behind the changed frame, `tod status` refuses the
   root. Where the changed frame is the last and no index file stands, `tod status` passes it too.
 - It passes a record log whose whole commits stand behind a frame that fails, for the same reason. The open of `tod status`
-  refuses it by `577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`. So the first procedure reads
-  `tod status` behind this word. The page of a copy orders no such read on the new root: the start is the next one.
-- Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the opens of the four reads and of step 7 follow a link and can
-  wait on a pipe. No target that the repository checks is one. The opens of steps 4 and 5 do the same there.
+  refuses it by `577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`. So the first procedure and the page of
+  a copy each read `tod status` behind this word.
+- Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the word refuses every root ahead of the lock. No target that the
+  repository checks is one, so no case runs that end. The source case pins that the refusal stands in the text of `check`.
 - The word prints nothing until it ends, and nothing bounds its time. It holds the lock for all of it, and a start waits
   for that lock by `LEASE_TRIES` pauses alone, so a start beside a long walk can be refused.
 - Its memory grows with the rows. For each pair of a row and an index that owes the row an entry, the walk holds one entry of
@@ -307,7 +312,8 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - "The four words are the one place that needs the call: `tod load concurrent` and the drills reach the stores through the
   set-up alone; `tod load burst`, `growth` and `recovery` create their stores in a scratch directory of their own making; and
   the drill's holder opens a directory from its command line only where the drill's marker file stands in it." The word calls
-  the function too, at the places where `leased` does, and once more behind the lock, beside the locked directory's own path.
+  the function too, at one place more than `leased` does: `marked(&named)`, behind the lock, beside the locked directory's own
+  path.
 
 `429-a-word-finds-its-service-by-its-resolved-root-and-prints-the.md`:
 

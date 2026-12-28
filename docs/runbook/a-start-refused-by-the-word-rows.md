@@ -368,9 +368,11 @@ stands already.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
   opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the record store. Go
   on with `tod status`.
-- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
-  Then lay the mark again, and stop, with every directory kept. Record that the unit may have run, unless the deployment's
-  record shows that whatever starts it was held off since act 5: arrivals that it answered stand in this directory alone.
+- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word, and
+  write down the first reading of that step (not played behind this word). It shows the unit at one instant, and does not
+  show that no start ran. Then lay the mark again, and stop, with every directory kept. The mark was away, so record this
+  directory as one that a start may have run on, with that reading and the time of this end: arrivals that such a start
+  answered stand in this directory alone.
 
 The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
 that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its
@@ -397,8 +399,9 @@ store was not paused at the refusal and no `tod cancel` was said since the copy,
 of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
 you cannot tell, that line counts as any other end.
 
-At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. Record that the unit may have run by the rule of any other end of `tod check` above. A copy
+At any other end of `tod status` or of check 1, stop the unit by step 1, write down the first reading of that step, lay the
+mark again by the command of act 1, and stop, with every directory kept. That reading shows one instant and is no proof that
+no start ran, so record this directory as one that a start may have run on, as at any other end of `tod check` above. A copy
 that lacks keys passes all three reads.
 
 The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
