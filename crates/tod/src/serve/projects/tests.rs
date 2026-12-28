@@ -14,10 +14,15 @@ use tod_core::records::{
     GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
 };
 use tod_core::verbs::Lease;
-use tod_sim::ports::{Call, Engine, Grant, Keys, Method, Outcome, Probe, SlotId, Verb, slot_ports};
+use tod_sim::ports::{
+    Call, Engine, Grant, Keys, Method, Outcome, Probe, Reading, SlotId, Verb, slot_ports,
+};
 
 const CAP: u64 = 100;
-const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read";
+const UNREAD: &str =
+    "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
+const UNSOUND: &str =
+    "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
 const UNTIMED: &str = "the store gave no time for the projects of TOD_PROJECTS";
 const UNMINTED: &str = "no scope id was minted for a project of TOD_PROJECTS";
 const UNKNOWN: &str =
@@ -118,15 +123,10 @@ impl Root {
         (scope(self.row(&Key::Scope(cursor.scope))), cursor)
     }
     fn gain(&self, entries: &[(&str, u64)]) -> (Result<(), String>, Vec<Call>) {
-        self.gain_under(entries, (Method::Commit, 1, Grant::Proceed), None)
+        self.gain_under(entries, (Method::Commit, 1, Grant::Proceed))
     }
-    fn gain_under(
-        &self,
-        entries: &[(&str, u64)],
-        fault: Fault,
-        act: Option<Act>,
-    ) -> (Result<(), String>, Vec<Call>) {
-        let (answer, commits, _) = self.counted(&projects(entries), fault, act, None);
+    fn gain_under(&self, entries: &[(&str, u64)], fault: Fault) -> (Result<(), String>, Vec<Call>) {
+        let (answer, commits, _) = self.counted(&projects(entries), fault, None, None);
         (answer, commits)
     }
     fn counted(
@@ -226,7 +226,7 @@ fn a_failed_commit_leaves_all_rows_of_the_gain_or_none_and_is_called_once() {
     for (grant, added) in rows {
         let root = Root::new();
         let before = root.rows();
-        let (answer, commits) = root.gain_under(&[A, B], (Method::Commit, 1, grant), None);
+        let (answer, commits) = root.gain_under(&[A, B], (Method::Commit, 1, grant));
         assert_eq!((answer, commits.len()), (no(UNKNOWN), 1), "{grant:?}");
         assert_eq!(root.rows().len(), before.len() + added, "{grant:?}");
         let (answer, commits) = root.gain(&[A, B]);
@@ -262,40 +262,96 @@ impl Root {
     }
 }
 
+struct Behind {
+    family: Arc<InMemoryPorts>,
+    key: Key,
+    act: Mutex<Option<Act>>,
+    commits: AtomicUsize,
+}
+
+impl Engine for Behind {
+    fn before(&self, _: SlotId, call: &Call) -> Grant {
+        if call.method == Method::Commit {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+        }
+        Grant::Proceed
+    }
+    fn after(&self, _: SlotId, _: &Call, _: &Outcome) {}
+    fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+    fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+    fn local(&self, _: SlotId) -> bool {
+        true
+    }
+    fn reading(&self, _: SlotId, read: &dyn Fn() -> Reading) {
+        if read().rows.iter().any(|(key, _)| *key == self.key)
+            && let Some(act) = self.act.lock().expect("the act").take()
+        {
+            act(self.family.record_store());
+        }
+    }
+}
+
+/// Each act changes the store after `gain` first reads the triage root's `Spend` key and before `gain` attempts its
+/// commit.
 #[test]
 fn a_row_that_moves_between_the_gain_s_read_and_its_commit_refuses_the_gain() {
+    let entries = [("acme/alpha", 10), ("acme/beta", 10)];
     let root = Root::new();
-    let (scope, spend) = (Key::Scope(root.id), Key::Spend(root.id));
-    let first = root.spent(1, 1);
+    let [scope, spend] = [Key::Scope(root.id), Key::Spend(root.id)];
+    let (last, first) = (spend.clone(), root.spent(1, 1));
     let absent = move |records: &InMemoryRecordStore| {
         let put = Transaction::new().put(first, Expect::Absent);
         records.commit(put).expect("a first spend");
     };
-    let rows: [(&str, bool, Act); 3] = [
+    let pair = move |records: &InMemoryRecordStore| {
+        let ports = InMemoryPorts::new(606).worker().ports();
+        let ids = (&*ports.clock, &*ports.entropy);
+        assert_eq!(gain(records, ids, &projects(&entries[1..])), Ok(()));
+    };
+    let rows: [(&str, bool, usize, Act); 4] = [
         (
             "the scope",
             false,
+            2,
             Box::new(move |records| moved(records, &scope)),
         ),
-        ("the absent spend", false, Box::new(absent)),
+        ("the absent spend", false, 2, Box::new(absent)),
         (
             "the spend",
             true,
+            2,
             Box::new(move |records| moved(records, &spend)),
         ),
+        ("another writer's pair", false, 1, Box::new(pair)),
     ];
-    for (moves, spent, act) in rows {
+    for (moves, spent, lacking, act) in rows {
         let root = Root::new();
         if spent {
             root.spend(0, 1);
         }
-        let entries = [("acme/alpha", 10), ("acme/beta", 10)];
-        let proceed = (Method::Commit, 1, Grant::Proceed);
-        let (answer, commits) = root.gain_under(&entries, proceed, Some(act));
-        assert_eq!((answer, commits.len()), (no(REFUSED), 1), "{moves}");
+        let behind = Arc::new(Behind {
+            family: Arc::clone(&root.family),
+            key: last.clone(),
+            act: Mutex::new(Some(act)),
+            commits: AtomicUsize::new(0),
+        });
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), behind.clone());
+        let ids = (&*ports.clock, &*ports.entropy);
+        let answer = gain(&*ports.record_store, ids, &projects(&entries));
+        let ran = behind.act.lock().expect("the act").is_none();
+        assert!(ran, "{moves}: the gain reads the root's spend");
+        let commits = behind.commits.load(Ordering::SeqCst);
+        assert_eq!((answer, commits), (no(REFUSED), 1), "{moves}");
         let scopes = root.family.record_store().scan(RecordKind::Scope);
-        assert_eq!(scopes.expect("a scan").len(), 1, "{moves}: no project");
-        assert_eq!(root.gain(&entries).0, Ok(()), "{moves}: the next call");
+        let stored = scopes.expect("a scan").len();
+        assert_eq!(stored, 3 - lacking, "{moves}: no row of the gain");
+        let before = root.rows();
+        let (answer, commits) = root.gain(&entries);
+        assert_eq!((answer, commits.len()), (Ok(()), 1), "{moves}: the next");
+        assert_eq!(put_scopes(&commits[0]), lacking, "{moves}");
+        let gained = root.rows();
+        assert!(before.iter().all(|row| gained.contains(row)), "{moves}");
+        assert_eq!(root.gain(&entries), (Ok(()), Vec::new()), "{moves}");
     }
 }
 
@@ -403,10 +459,20 @@ fn a_gain_ends_on_a_stored_project_that_its_list_passes_over_or_gives_another_sh
         assert_eq!(root.gain(&entries), (no(found), Vec::new()));
         assert_eq!(root.rows(), before, "{found}");
     }
+    let mut twice = projects(&[A]);
+    twice.extend(projects(&[(A.0, 1)]));
+    for _ in 0..2 {
+        let proceed = (Method::Commit, 1, Grant::Proceed);
+        let (answer, commits, _) = root.counted(&twice, proceed, None, None);
+        let found = no("TOD_PROJECTS: one name twice");
+        assert_eq!((answer, commits), (found, Vec::new()), "{twice:?}");
+        assert_eq!(root.rows(), before, "{twice:?}");
+        twice.reverse();
+    }
 }
 
 #[test]
-fn a_label_that_another_project_holds_is_no_project_of_the_name() {
+fn a_cursor_at_another_name_s_label_over_a_stored_scope_ends_the_gain_ahead_of_its_commit() {
     let root = Root::new();
     assert_eq!(root.gain(&[A]).0, Ok(()));
     let (_, mut cursor) = root.project(A.0);
@@ -415,9 +481,8 @@ fn a_label_that_another_project_holds_is_no_project_of_the_name() {
     let put = root.family.record_store().commit(put);
     put.expect("a cursor at the label of the other name");
     let before = root.rows();
-    let (answer, commits) = root.gain(&[A, B]);
-    assert!(answer.is_err(), "the start would serve without {}", B.0);
-    assert_eq!((commits, root.rows()), (Vec::new(), before));
+    assert_eq!(root.gain(&[A, B]), (no(UNSOUND), Vec::new()));
+    assert_eq!(root.rows(), before);
 }
 
 #[test]
@@ -438,7 +503,8 @@ fn eight_projects_are_gained_in_one_commit_and_no_ninth_joins_them() {
     for list in [ninth, nine] {
         let proceed = (Method::Commit, 1, Grant::Proceed);
         let (answer, commits, _) = root.counted(&list, proceed, None, None);
-        assert!(answer.is_err(), "{list:?}");
+        let named = answer.is_err_and(|found| found.starts_with("TOD_PROJECTS"));
+        assert!(named, "{list:?}");
         assert_eq!((commits, root.rows()), (Vec::new(), gained.clone()));
     }
 }
@@ -466,72 +532,6 @@ fn a_second_project_with_no_scope_id_of_its_own_ends_the_gain_ahead_of_its_commi
         assert_eq!((answer, commits), (no(UNMINTED), Vec::new()), "{second}");
         assert!(draws.0.lock().expect("the draws").is_empty(), "two draws");
         assert_eq!(root.rows(), before, "{second}");
-    }
-}
-
-struct Behind {
-    family: Arc<InMemoryPorts>,
-    at: usize,
-    reads: AtomicUsize,
-    act: Mutex<Option<Act>>,
-    commits: AtomicUsize,
-}
-
-impl Engine for Behind {
-    fn before(&self, _: SlotId, call: &Call) -> Grant {
-        if call.method == Method::Commit {
-            self.commits.fetch_add(1, Ordering::SeqCst);
-        }
-        Grant::Proceed
-    }
-
-    fn after(&self, _: SlotId, call: &Call, _: &Outcome) {
-        let read = call.method == Method::Get;
-        if read && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
-            let act = self.act.lock().expect("the act").take();
-            act.expect("one act")(self.family.record_store());
-        }
-    }
-
-    fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
-
-    fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
-
-    fn local(&self, _: SlotId) -> bool {
-        true
-    }
-}
-
-#[test]
-fn a_row_that_moves_behind_the_gain_s_fourth_read_refuses_the_gain() {
-    let root = Root::new();
-    let (scope, first) = (Key::Scope(root.id), root.spent(1, 1));
-    let absent = move |records: &InMemoryRecordStore| {
-        let put = Transaction::new().put(first, Expect::Absent);
-        records.commit(put).expect("a first spend");
-    };
-    let rows: [(&str, Act); 2] = [
-        ("the scope", Box::new(move |records| moved(records, &scope))),
-        ("the absent spend", Box::new(absent)),
-    ];
-    for (moves, act) in rows {
-        let root = Root::new();
-        let behind = Arc::new(Behind {
-            family: Arc::clone(&root.family),
-            at: 4,
-            reads: AtomicUsize::new(0),
-            act: Mutex::new(Some(act)),
-            commits: AtomicUsize::new(0),
-        });
-        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), behind.clone());
-        let ids = (&*ports.clock, &*ports.entropy);
-        let answer = gain(&*ports.record_store, ids, &projects(&[A]));
-        let moved = behind.act.lock().expect("the act").is_none();
-        assert!(moved, "{moves}: the gain makes four reads");
-        let commits = behind.commits.load(Ordering::SeqCst);
-        assert_eq!((answer, commits), (no(REFUSED), 1), "{moves}");
-        let scopes = root.family.record_store().scan(RecordKind::Scope);
-        assert_eq!(scopes.expect("a scan").len(), 1, "{moves}: no project");
     }
 }
 

@@ -35,7 +35,9 @@ use tod_reference_reader::{Fault, Kind, Reader};
 use tod_store_sqlite::HostClock;
 
 use super::peer;
+use super::projects;
 use super::run::POSITIONS;
+use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
@@ -48,7 +50,6 @@ use super::{
 };
 #[cfg(all(feature = "listener-https", feature = "agent"))]
 use super::{agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
-use super::{projects, setup::Opened};
 #[cfg(feature = "listener-https")]
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]

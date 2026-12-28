@@ -29,15 +29,24 @@ const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
 /// The test binary runs the built `tod` only when the test variable is set and the first and fourth arguments are
-/// `peer` and `--inputs`, respectively.
+/// `peer` and `--inputs`, respectively. `become_tod` removes the unit options and their values that stand directly
+/// behind the inputs file.
 extern "C" fn become_tod() {
-    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut words: Vec<OsString> = std::env::args_os().skip(1).collect();
     let arm = [words.first(), words.get(3)];
     if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
+            strip_unit(&mut words);
             let _ = Command::new(TOD).args(words).exec();
         }
         exit(1);
+    }
+}
+
+fn strip_unit(words: &mut Vec<OsString>) {
+    let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
+    while words.len() > 6 && unit.contains(&words[5]) {
+        words.drain(5..7);
     }
 }
 
@@ -46,6 +55,21 @@ extern "C" fn become_tod() {
 // loader's arguments.
 #[unsafe(link_section = ".init_array")]
 static BECOME_TOD: extern "C" fn() = become_tod;
+
+#[test]
+fn the_stand_in_hands_the_built_peer_a_units_option_that_no_value_follows() {
+    let prefix = [
+        "peer",
+        "s",
+        "w",
+        "--inputs",
+        "/i/0123456789abcdef0123456789abcdef",
+    ];
+    let mut words = prefix.map(OsString::from).to_vec();
+    words.extend(["--hide", "/h", "--wrap"].map(OsString::from));
+    strip_unit(&mut words);
+    assert_eq!(words, [&prefix[..], &["--wrap"]].concat());
+}
 
 fn line(task: impl std::fmt::Display, word: &str) -> String {
     format!("tod peer: task {task} ended with no result: {word}\n")
@@ -62,9 +86,14 @@ fn arm(sessions: &Sessions) -> Child {
 
 fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
-    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c", "--inputs"];
-    let own = unit.map(OsString::from).into_iter();
-    words.splice(3..3, own.chain([file(sessions).into()]));
+    let unit: &[&str] = if variable == Some("1") {
+        &[]
+    } else {
+        &["--wrap", "/w", "--hide", "/h", "--cover", "/c"]
+    };
+    let own = unit.iter().map(OsString::from);
+    let own = own.chain(["--inputs".into(), file(sessions).into()]);
+    words.splice(3..3, own);
     let mut peer = Command::new(TOD);
     peer.args(words).env_clear();
     peer.envs(variable.map(|value| (VARIABLE, value)));

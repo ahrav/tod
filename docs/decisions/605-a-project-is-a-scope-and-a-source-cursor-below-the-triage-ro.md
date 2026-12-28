@@ -48,13 +48,18 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    that line too.
 3. The landed refusals of the two admitted connections, of the client's home, of the listener's three reads, of the bind,
    of the launcher, of the descriptor check and of the stored cap.
-4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`: stored rows that do not read
-   or a triage scope that no longer reads as a root, an invalid project scope or cursor (including a zero cap), a cursor
-   beside the two whose scope is no child of the triage root, another share, another label, and stored
-   projects that the name lacks. One line names every project that the name lacks as `name:cap`, the form of an entry. It
-   reads the cursors again, so a configured start with the name absent also ends there where that read fails.
+4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`, in this order:
+   - One line for rows that do not read as a triage root and its projects: a read that fails, a triage scope that no
+     longer reads as a root, or a cursor beside the two whose scope is no child of the triage root.
+   - The line of row 2 for a project whose scope or cursor is not one that a gain writes, a zero cap included.
+   - Project by project, in the order of the labels, another share and then another label. The first one ends the start.
+   - The stored projects that the name lacks. One line names every one of them as `name:cap`, the form of an entry.
+
+   The comparison reads the cursors again, so a configured start with the name absent also ends there where that read
+   fails.
 5. The landed refusals of the agent's directories, of the worker, of the listener's workers and of the start line's
-   writer.
+   writer. Since the join with the default branch, a configured start also makes and opens the sandbox adapter's directory
+   at that place, behind the agent's directories, with its own refusal under `stores`.
 6. For a nonempty list, the gain checks the eight-entry bound and rejects duplicate names, then repeats the comparison
    in step 4. If every project matches, it returns without a
    commit. Otherwise it checks the triage scope and spend, the sum against the cap, the store time and the minted scope
@@ -69,7 +74,8 @@ entries, such as `spool: <data>/spool: <found>` for a project's cursor that the 
 
 ## The gain
 
-`serve::projects::gain` takes a stopped data directory and acquires its lease. A configured start already holds that
+`serve::projects::gain` takes a stopped data directory and acquires its lease. It refuses a link at the directory's own
+name, as a start and both words do. A configured start already holds that
 lease. Both paths compare the stored projects with the whole list before deciding whether a commit is needed. An
 omitted project, a different share or a mismatched label is an error even when no new row is needed. An exact match
 writes nothing. The lease keeps another gain from adding a project between comparison and commit. To add a missing
@@ -122,8 +128,9 @@ acknowledges project deliveries, so restarting it cannot clear that refusal. No 
 - **SL9.** Names are compared byte for byte, so two spellings that differ in case are two projects with two labels.
 - Two names whose labels collide in 96 bits have no line of their own. Where a start gains both, its commit puts one key
   twice and the store refuses it. Where one of them is stored, the gain puts the other's cursor at a key that stands, and
-  the store refuses it. No case holds two such names, since none is known: a case plants a cursor at the label of a name
-  over the scope of another.
+  the store refuses it. No case holds two such names, since none is known, and no case reaches the store's refusal of a
+  collision. A planted cursor at the label of one name over the scope of another ends the gain at its comparison. A pair
+  that another writer commits behind the gain's reads shows the store's refusal of a cursor key that stands.
 - No worker of this build reads a project's source, so 60 seconds behind the gain `tod status` prints `state=stale` for
   each project's source of a sound root. It ends at status 0 and raises no alert for them.
 - A build from before this ticket runs the registration's check at `serve`, at `tod status` and at `tod replace-spool`
@@ -145,6 +152,18 @@ The landed file and the published texts keep their bytes.
   two rows. It writes no row of `intake` or of `triage`.
 - The same file: "`registered_in` admits two sets of source cursors: `intake` alone, and `intake` with `triage`." It also
   admits `intake`, `triage` and one cursor for each of up to 8 stored projects.
+- `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "`tod replace-spool` refuses while a `triage`
+  delivery stands unacknowledged, and it finds nothing to replace only where both sources have their whole range left."
+  The word also lists the source cursors of the record store and refuses while a delivery of any project's source stands
+  unacknowledged. It finds nothing to replace only where `intake`, `triage` and every project's source have their whole
+  range left. The table of `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md` gains these texts, each
+  ended by ` found=<list>`: `the positions of <label> did not read: <error>`; `deliveries of the spool's source <label>
+  are not acknowledged (acknowledged=<acked> last=<last>); keep this spool until the project's deliveries are
+  acknowledged`; `the source cursors did not read: <error>`; `the store holds more than 8 projects, the most that
+  TOD_PROJECTS names`; `the source index held another kind of record`.
+- Ticket 605: "This build's `replace-spool` reads no project's source". The built word reads each one, by the lead's
+  ruling of 28 December 2026, since an exchange would retire a project's unread delivery. The readers of a project's
+  source and the worker that acknowledges one stay with milestone SU2.
 
 ## The landed test lines that change
 
@@ -155,6 +174,9 @@ The landed file and the published texts keep their bytes.
 
 ## The rulings
 
-- As specified: the question whether a configured start may write a project's two rows on a root that already holds the
-  `triage` pair was put to the decision panel on 28 December 2026, and its ruling is open.
-- As built: the form in this pull request goes to the decision panel at the draft, and its ruling is open.
+- As specified: the decision panel ruled on 28 December 2026, by two of its three seats, that a configured start may
+  write a project's two rows on a root that already holds the `triage` pair.
+- As built: the decision panel ruled on 28 December 2026 that the form is admitted as built, with the six measures read
+  on the bench host ahead of the ready mark.
+- The replacement word: the lead ruled on 28 December 2026 that its widened check stands as built. The word reads each
+  registered source's unacknowledged range ahead of the exchange and exchanges nothing while one holds a delivery.

@@ -11224,7 +11224,9 @@ mod the_status_judges_a_root_as_a_start_does {
         let again = format!("UPDATE record SET version = version + 1 WHERE kind = {kind}");
         write_and_keep_the_log(&main, &again);
         let older = fs::read(&log).expect("the older log");
-        assert_eq!(start(&case), 0);
+        let later = StoreClock::at(START + 60_000);
+        let host = support::host(&later, support::done_at_first_wait(), support::no_stops());
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
         assert_eq!(version(), before + 2, "the later start wrote the row again");
         assert_eq!(
             fs::read_dir(data.join("records"))
@@ -12055,6 +12057,38 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");
             case.finish();
         }
+    }
+}
+
+mod a_seeking_pass_over_the_file_store {
+    use super::*;
+    use tod_core::ports::record_store::RecordStore;
+    use tod_core::records::Key;
+
+    #[test]
+    fn a_start_with_nothing_unread_commits_the_source_s_row_only_past_the_bound_of_its_check() {
+        let case = Case::new("serve-seek-fresh-check");
+        let row = || {
+            let records = support::open_records(&case.layout(), &StoreClock::at(START));
+            let row = records.get(&Key::SourceCursor(support::source()));
+            row.expect("a read").expect("the source's row")
+        };
+        assert_eq!(start(&case), 0);
+        let first = row();
+        for (age, commits) in [(0, 0), (937, 0), (938, 1)] {
+            let log = Log::default();
+            let later = StoreClock::at(START + age);
+            let host = support::host(&later, log.wait(|_| Woke::Done), log.stops());
+            assert_eq!(support::entry(support::line(), case.root(), host), 0);
+            let seen = log.seen();
+            assert!(
+                matches!(&seen[..], [Seen::Stepped(only), Seen::Waited(_)] if support::idle(only)),
+                "one pass with nothing unread at {age}: {seen:?}"
+            );
+            assert_eq!(row().version(), first.version() + commits, "{age}");
+            assert_eq!(row() == first, commits == 0, "{age}");
+        }
+        case.finish();
     }
 }
 

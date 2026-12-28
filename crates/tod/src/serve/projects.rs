@@ -20,14 +20,22 @@ const PART: usize = 100;
 const WORD: usize = 64;
 const _: () = assert!(2 * PART < Alias::MAX_LEN);
 
-const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read";
+const UNREAD: &str =
+    "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
 const UNTIMED: &str = "the store gave no time for the projects of TOD_PROJECTS";
 pub(super) const UNSOUND: &str =
-    "a project of TOD_PROJECTS holds a scope or a cursor that differs from the triage root's";
+    "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
 pub(super) const CROWDED: &str =
     "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 
 /// `share` is the project's cap in billionths of a dollar.
+///
+/// ```
+/// # use tod_core::records::Cost;
+/// let cap = Cost::from_billionths(5);
+/// let mut projects = tod::serve::projects::judged(Some("acme/alpha:5".as_ref()), cap).unwrap();
+/// assert_eq!(projects[0].share(), cap);
+/// ```
 ///
 /// Rust reports E0616 when code outside the defining module writes to `Project::share`:
 ///
@@ -90,7 +98,7 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
     let Some(projects) = value.to_str().and_then(parsed) else {
         return refused("outside its form");
     };
-    check_names(&projects)?;
+    check_names(&projects).map_err(|found| format!("agent: {found}"))?;
     if summed(&projects, Cost::from_billionths(0)).is_none_or(|sum| sum > cap) {
         return refused("the shares sum to more than TOD_SPEND_CAP");
     }
@@ -105,16 +113,16 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
     Ok(projects)
 }
 
-fn check_names(projects: &[Project]) -> Result<(), String> {
+fn check_names(projects: &[Project]) -> Result<(), &'static str> {
     if projects.len() > MOST {
-        return Err("agent: TOD_PROJECTS: more than 8 entries".into());
+        return Err("TOD_PROJECTS: more than 8 entries");
     }
     for (index, project) in projects.iter().enumerate() {
         if projects[..index]
             .iter()
             .any(|prior| prior.name == project.name)
         {
-            return Err("agent: TOD_PROJECTS: one name twice".into());
+            return Err("TOD_PROJECTS: one name twice");
         }
     }
     Ok(())
@@ -290,10 +298,19 @@ pub(super) fn compared<'a>(
 /// Registers projects in a stopped data directory that holds a triage registration. The list must include every
 /// stored project with its existing share. The directory lease covers comparison and commit.
 ///
+/// `gain` requires a path to the data directory:
+///
+/// ```
+/// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
+/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(data, ids, &[]);
+/// # }
+/// ```
+///
 /// ```compile_fail,E0308
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
-/// # fn attempt(store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
-/// tod::serve::projects::gain(store, ids, &[]);
+/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(store, ids, &[]);
 /// # }
 /// ```
 pub fn gain(
@@ -306,14 +323,13 @@ pub fn gain(
         super::setup::restoring(data).map_or(Ok(()), |refusal| Err(refusal.to_string()))
     };
     ready(data)?;
-    let data = data.canonicalize().map_err(|_| UNLOCKED)?;
-    ready(&data)?;
-    let lease = crate::stores::lock(&data).map_err(|_| UNLOCKED)?;
-    ready(&data)?;
-    if !lease.stands(&data) {
+    ready(&data.canonicalize().map_err(|_| UNLOCKED)?)?;
+    let lease = crate::stores::lock(data).map_err(|_| UNLOCKED)?;
+    ready(data)?;
+    if !lease.stands(data) {
         return Err(UNLOCKED.to_owned());
     }
-    let opened = super::wire::judged(&data, lease).map_err(|refusal| refusal.to_string())?;
+    let opened = super::wire::judged(data, lease).map_err(|refusal| refusal.to_string())?;
     gain_locked(&*opened.records, ids, projects)
 }
 
