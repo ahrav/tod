@@ -12708,6 +12708,81 @@ mod directory_sync {
                 }
 
                 #[test]
+                fn an_admitted_commit_of_fewer_pages_than_the_file_keeps_the_engines_refusal() {
+                    let dir = closed_store("first-block-fewer-pages");
+                    let store = SqliteStore::open(&dir, Arc::new(|| Timestamp::from_millis(1)));
+                    let store = store.expect("the handle");
+                    let commit = |threshold, record, expected| {
+                        store.raw().threshold = threshold;
+                        let put = Transaction::new().put(record, expected);
+                        store.commit(put).expect("a commit of the case");
+                    };
+                    commit(i64::MAX, large(1_001), Expect::Absent);
+                    commit(1, subject(1), Expect::Version(1));
+                    commit(1, subject(1), Expect::Version(2));
+                    let earlier = bytes(&dir).1;
+                    commit(1, large(1_002), Expect::Absent);
+                    for version in 3..9 {
+                        commit(i64::MAX, subject(1), Expect::Version(version));
+                    }
+                    let (main, mut log) = bytes(&dir);
+                    let index = read_live(&shm(&dir));
+                    drop(store);
+                    let frames = earlier[32..].as_chunks::<FRAME>().0;
+                    let first = frames.iter().position(|frame| marked(frame));
+                    let first = first.expect("the earlier filling's first commit");
+                    let pages =
+                        u32::from_be_bytes(*frames[first][4..].first_chunk().expect("a mark"));
+                    assert!(
+                        main.len() > pages as usize * 4_096,
+                        "{pages} pages of {}",
+                        main.len()
+                    );
+                    let own = at(first + 1);
+                    assert_eq!(
+                        log[own + 8..own + 16],
+                        log[16..24],
+                        "a present frame behind"
+                    );
+                    log.truncate(own + FRAME);
+                    log[..own].copy_from_slice(&earlier[..own]);
+                    let kill = Kill {
+                        dir,
+                        main,
+                        index,
+                        ahead: Vec::new(),
+                        log,
+                        ends: Vec::new(),
+                        commits: Vec::new(),
+                    };
+                    let refusal = OpenError::Damaged { code: 11 };
+                    kill.answers(refusal, &kill.log, "an earlier commit of fewer pages");
+                    remove(&kill.dir);
+                }
+
+                #[test]
+                fn a_newer_frame_is_refused_behind_the_copied_count_and_the_salts() {
+                    let (dir, share) = made_store("first-block-order");
+                    let (mut log, sums) = made(false, 536, "Ff");
+                    let salt = u32::from_be_bytes(*SALTS.first_chunk().expect("a salt"));
+                    log[32 + 536 + 8..][..4].copy_from_slice(&(salt + 1).to_be_bytes());
+                    let unlike = OpenError::setting(COMPARE);
+                    for (count, copied, salts, answer) in [
+                        (1, 1, SALTS, REFUSED),
+                        (1, 2, SALTS, unlike.clone()),
+                        (1, 1, [9; 8], unlike),
+                        (0, 1, [9; 8], REFUSED),
+                    ] {
+                        let mut index = admitting(count, salts, sums[count as usize]);
+                        index[96..].copy_from_slice(&u32::to_ne_bytes(copied));
+                        let what = format!("a count of {count}, {copied} copied, {salts:?}");
+                        assert_eq!(compared(&dir, &log, index), (Err(answer), 0), "{what}");
+                    }
+                    drop(share);
+                    remove(&dir);
+                }
+
+                #[test]
                 fn the_refusal_skips_the_cleanup_of_an_empty_log() {
                     let dir = closed_store("settled-first-block");
                     let connection = connect(&dir);
@@ -12740,6 +12815,8 @@ mod directory_sync {
                             let read = |record: &Record| store.get(&record.key());
                             let updated = Versioned::new(subject(1), ahead.version);
                             assert_eq!(read(&subject(1)), Ok(Some(updated)), "{what}");
+                            let spilled = Versioned::new(large(1_001), 1);
+                            assert_eq!(read(&large(1_001)), Ok(Some(spilled)), "{what}");
                             for filling in 1..=start + 1 {
                                 let record = note(filling, 500);
                                 let written = log.get(..at(count)) == Some(&anew.log[..at(count)]);
@@ -12966,6 +13043,13 @@ mod directory_sync {
                             (0..300).map(|n| n * 536 + 11).collect(),
                             false,
                             vec![heads(536, 0..300)],
+                        ),
+                        (
+                            536,
+                            500 * 536,
+                            [vec![200 * 536 + 11], newer(401 * 536)].concat(),
+                            true,
+                            vec![heads(536, 0..402)],
                         ),
                     ];
                     for (frame, length, bytes, refused, reads) in rows {

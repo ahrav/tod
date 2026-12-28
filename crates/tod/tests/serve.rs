@@ -11209,12 +11209,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 mode(file, 0o600);
             }
         };
-        let text = |log: &str| {
-            format!(
-                "the first block of {log} does not stand as it was written; copy the data directory aside with the \
-                 service stopped and run no word on this root"
-            )
-        };
+        let text = not_as_written;
         let records = format!(
             "the record store's adapter refused the store: {}",
             text("the store's log")
@@ -11242,12 +11237,7 @@ mod the_status_judges_a_root_as_a_start_does {
         for (store, (reason, judged)) in rows.iter().enumerate() {
             lay();
             let [main, log, _] = &files[store];
-            let mut older = image[store][1].clone();
-            let salt = u32::from_be_bytes(*older[16..].first_chunk().expect("a salt"));
-            assert_eq!(older[40..44], older[16..20], "the first frame's first salt");
-            older[16..20].copy_from_slice(&salt.wrapping_sub(1).to_be_bytes());
-            let sum = header_sum(&older);
-            older[24..32].copy_from_slice(&sum);
+            let older = under_an_older_header(&image[store][1]);
             fs::write(log, &older).expect("the older header");
             let kept = |behind: &str| {
                 let found = [main, log].map(|file| fs::read(file).expect("a file"));
@@ -11286,6 +11276,153 @@ mod the_status_judges_a_root_as_a_start_does {
         assert_eq!(start(&case), 0, "a start behind the sound image");
         support::delivered(&case.layout(), &clock, &IDS);
         case.finish();
+    }
+
+    #[test]
+    fn s12_each_word_and_a_start_refuse_newer_frames_behind_an_earlier_filling_s_admitted_commit() {
+        const FRAME: usize = 4_120;
+        let case = Case::new("status-judged-first-block-admitted");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let log = log_of(&main);
+        let writer = rusqlite::Connection::open(&main).expect("a connection of the case");
+        let held = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        writer.set_db_config(held, true).expect("a held close");
+        let commit = || {
+            let ran = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
+            ran.expect("a commit of one page");
+            fs::read(&log).expect("the log")
+        };
+        let earlier = commit();
+        let pass = "PRAGMA main.wal_checkpoint(FULL)";
+        let busy = writer.query_row(pass, [], |row| row.get::<_, i64>(0));
+        assert_eq!(busy, Ok(0), "a whole pass");
+        commit();
+        let mut laid = commit();
+        writer.close().expect("the held close");
+        let salt = |log: &[u8]| u32::from_be_bytes(*log[16..].first_chunk().expect("a salt"));
+        let next = salt(&earlier).wrapping_add(1);
+        assert_eq!(salt(&laid), next, "the log started anew");
+        let lengths = [earlier.len(), laid.len()];
+        assert_eq!(lengths, [32 + FRAME, 32 + 2 * FRAME], "one page a commit");
+        laid[..earlier.len()].copy_from_slice(&earlier);
+        fs::write(&log, &laid).expect("the earlier filling's first commit");
+        let stands = fs::read(&main).expect("the main file");
+        let kept = |behind: &str| {
+            let found = [&main, &log].map(|file| fs::read(file).expect("a file"));
+            assert!(found[0] == stands, "{behind} changed the main file");
+            assert!(found[1] == laid, "{behind} changed the log");
+        };
+        let alone = format!(
+            "the record store's adapter refused the store: {}",
+            not_as_written("the store's log")
+        );
+        let judged = format!("stores: {}: {alone}", data.display());
+        for (name, id, text) in [
+            ("status", None, &judged),
+            ("replace-spool", None, &judged),
+            ("pause", None, &alone),
+            ("resume", None, &alone),
+            ("cancel", Some("0123456789abcdef0123456789abcdef"), &alone),
+        ] {
+            let ran = word(name, &data, id);
+            let line = format!("tod {name}: the stores did not open: {text}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}");
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            kept(name);
+            let index = fs::read(beside(&main, "-shm")).expect("the index made anew");
+            assert_eq!(
+                index[16..20],
+                1_u32.to_ne_bytes(),
+                "{name}: one frame admitted"
+            );
+        }
+        assert_eq!(refused(&case, "stores"), judged);
+        kept("a start");
+        let clock = StoreClock::at(START);
+        let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        host.fns.read_pair = tod_store_sqlite::read_pair;
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        let unhealthy = support::unhealthy("stores");
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        kept("a start that reads each pair");
+        case.finish();
+    }
+
+    #[test]
+    fn s12_a_new_pause_alone_is_refused_over_the_log_of_the_store_scope_s_compartment() {
+        let case = Case::new("status-judged-first-block-pause");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let paused = word("pause", &data, None);
+        assert_eq!(paused.status.code(), Some(0), "{paused:?}");
+        let hex = support::hex(&CompartmentId::of(ScopeId::STORE).scope().to_bytes());
+        let main = data.join("blobs").join(format!("{hex}.db"));
+        write_and_keep_the_log(
+            &main,
+            "INSERT INTO blob (hash, data) VALUES (randomblob(32), zeroblob(40))",
+        );
+        let log = log_of(&main);
+        let older = under_an_older_header(&fs::read(&log).expect("the log"));
+        fs::write(&log, &older).expect("the older header");
+        let stands = fs::read(&main).expect("the compartment's file");
+        let task = "0123456789abcdef0123456789abcdef";
+        let absent = format!("tod cancel: {task}: no task stands at the id\n");
+        let refusal = format!(
+            "tod pause: a store is unavailable: unavailable: {}\n",
+            not_as_written("this compartment's log")
+        );
+        let kept = |behind: &str| {
+            let found = [&main, &log].map(|file| fs::read(file).expect("a file"));
+            assert!(
+                found[0] == stands,
+                "{behind} changed the compartment's file"
+            );
+            assert!(found[1] == older, "{behind} changed the log");
+        };
+        for (name, id, status, line) in [
+            ("pause", None, 0, ""),
+            ("resume", None, 0, ""),
+            ("pause", None, 1, refusal.as_str()),
+            ("status", None, 0, ""),
+            ("cancel", Some(task), 1, absent.as_str()),
+        ] {
+            let ran = word(name, &data, id);
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(status), line.to_owned()), "{name}");
+            assert_eq!(ran.stdout.is_empty(), status == 1, "{name}: {ran:?}");
+            kept(name);
+        }
+        assert_eq!(start(&case), 0);
+        kept("a start");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scope = records.get(&Key::Scope(ScopeId::STORE)).expect("a read");
+        let scope = scope.expect("the store's scope").into_record();
+        let Record::Scope(scope) = scope else {
+            panic!("{scope:?} under the store scope's key");
+        };
+        assert_eq!(scope.paused_at, None, "behind the refused pause");
+        drop(records);
+        case.finish();
+    }
+
+    fn not_as_written(log: &str) -> String {
+        format!(
+            "the first block of {log} does not stand as it was written; copy the data directory aside with the \
+             service stopped and run no word on this root"
+        )
+    }
+
+    fn under_an_older_header(log: &[u8]) -> Vec<u8> {
+        let mut older = log.to_vec();
+        let salt = u32::from_be_bytes(*older[16..].first_chunk().expect("a salt"));
+        assert_eq!(older[40..44], older[16..20], "the first frame's first salt");
+        older[16..20].copy_from_slice(&salt.wrapping_sub(1).to_be_bytes());
+        let sum = header_sum(&older);
+        older[24..32].copy_from_slice(&sum);
+        older
     }
 
     fn header_sum(log: &[u8]) -> [u8; 8] {

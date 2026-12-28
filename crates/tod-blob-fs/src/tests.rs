@@ -15446,7 +15446,7 @@ mod a_first_block_not_as_written {
     use super::scratch::Scratch;
     use super::{SYNCED, compartment, created, entry_at, fresh, made_store, numbered, open};
     use crate::file::sidecar;
-    use crate::write::not_as_written;
+    use crate::write::{checksum, compare, not_as_written};
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
@@ -15686,12 +15686,58 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn a_newer_frame_is_refused_behind_the_copied_count_and_the_salts() {
+        let host = cfg!(target_endian = "big");
+        let dir = fresh("a_first_block_not_as_written_order");
+        let path = dir.made_file(dir.join("log"));
+        let mut log = vec![7; place(2)];
+        for (at, word) in [(0, 0x377f_0682_u32), (8, 512), (place(1) + 8, 0x0707_0708)] {
+            log[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let sum = checksum(false, (0, 0), &log[..24]);
+        log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+        log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+        fs::write(&path, &log).expect("write the made log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| panic!("the log's I/O fails: {error}");
+        for (count, copied, salt, step) in [
+            (1_u32, 1_u32, 7, STEP),
+            (1, 2, 7, COMPARE),
+            (1, 1, 9, COMPARE),
+            (0, 1, 9, STEP),
+        ] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(salt);
+            let own = checksum(host, (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            index[96..].copy_from_slice(&copied.to_ne_bytes());
+            let answer = compare(&file, Some(index), 512, &sync, failed);
+            let found = answer.err().and_then(|failure| failure.fault);
+            let what = format!("a count of {count}, {copied} copied, salts of {salt}");
+            assert_eq!(found.map(|fault| fault.step), Some(step), "{what}");
+            assert!(fs::read(&path).is_ok_and(|kept| kept == log), "{what}");
+            let time = file.metadata().and_then(|log| log.modified());
+            assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+        }
+        drop(file);
+        dir.finish();
+    }
+
+    #[test]
     fn no_tail_of_a_log_that_starts_anew_is_refused() {
         let fillings = Fillings::of(700);
         for start in [1, 2] {
             let (ahead, anew) = (&fillings.each[start - 1], &fillings.each[start].first[1]);
             let count = live(anew);
             assert!(count > 2, "{count} frames in the first commit");
+            let first = &fillings.each[start].stored[ahead.stored.len()];
             let opens = |log: &[u8], what: &str| {
                 fillings.lay(&ahead.last[0], log);
                 let store = open(&fillings.root);
@@ -15702,6 +15748,10 @@ mod a_first_block_not_as_written {
                         .is_ok_and(|read| read.as_ref() == Some(payload));
                     assert!(held, "a payload ahead: {what}; start {start}: {read:?}");
                 }
+                let whole = log.get(..place(count)) == Some(&anew[..place(count)]);
+                let read = store.get(fillings.at, &ContentHash::of(first));
+                let stored = Ok(whole.then(|| first.clone()));
+                assert!(read == stored, "the first put: {what}; start {start}");
                 assert_eq!(store.fault(), None, "{what}; start {start}");
             };
             let over = |writes: &[Range<usize>]| {
@@ -15926,6 +15976,13 @@ mod a_first_block_not_as_written {
                 (0..300).map(|n| n * 536 + 11).collect(),
                 false,
                 vec![heads(536, 0..300)],
+            ),
+            (
+                536,
+                500 * 536,
+                [vec![200 * 536 + 11], newer(401 * 536)].concat(),
+                true,
+                vec![heads(536, 0..402)],
             ),
         ];
         for (frame, length, bytes, refused, reads) in rows {

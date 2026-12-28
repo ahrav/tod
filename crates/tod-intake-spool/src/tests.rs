@@ -14215,6 +14215,78 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn a_failed_read_of_a_frames_first_bytes_answers_at_the_logs_sync_step() {
+        let mut case = case("first-block-failed-read");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, log) = &fillings[2].last;
+        let behind = place(live(log));
+        assert!(
+            behind + FRAME <= log.len(),
+            "a whole frame behind the count"
+        );
+        let mut zeroed = log.clone();
+        zeroed[..32].fill(0);
+        for (log, frame) in [(&zeroed, 32), (log, behind)] {
+            lay(&dir, main, log);
+            drop(positioned());
+            recorded::FAULT.set(Some(("read", frame as u64, 5)));
+            let opened = IntakeSpool::open(&dir).map(drop);
+            recorded::FAULT.set(None);
+            let (step, code) = ("sync the spool's log", 5);
+            let failed = Err(OpenError::Failed { step, code });
+            assert_eq!(opened, failed, "a refused read at {frame}");
+            assert_eq!(positioned(), [("read", 0, 32)], "the header's read alone");
+            let kept = files(&dir);
+            assert!(kept.0 == *main && kept.1 == *log, "both files' bytes");
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn a_newer_frame_is_refused_behind_the_salts() {
+        let mut case = case("first-block-order");
+        let file = case.database(case.path().join("made.db"));
+        std::fs::write(&file, b"made").expect("write the made file");
+        let beside = |suffix| super::super::sidecar(&file, suffix);
+        let mut log = made_log();
+        log.extend([5; FRAME]);
+        log[place(1) + 11] += 1;
+        std::fs::write(beside("-wal"), &log).expect("write the made log");
+        let share = super::super::Share::take(&file).expect("a share of the made file");
+        let descriptor = File::options().read(true).write(true).open(beside("-wal"));
+        let descriptor = descriptor.expect("open the log");
+        let sync = |_: &File| panic!("a sync of the log");
+        let first = |frame| ("read", place(frame) as u64, 12);
+        for (count, salt, answer, behind) in [
+            (1, 5, REFUSED, vec![first(1)]),
+            (1, 9, REFUSAL, vec![]),
+            (0, 9, REFUSED, vec![first(0), first(1)]),
+        ] {
+            let mut copy = made(count);
+            copy[32..40].fill(salt);
+            let copy = versioned(copy, 3_007_000);
+            let index = [&copy[..], &copy, &[0; 40]].concat();
+            std::fs::write(beside("-shm"), index).expect("write the index");
+            drop(positioned());
+            let compared = super::super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+            let what = format!("a count of {count}, salts of {salt}");
+            assert_eq!(compared, Err(answer), "{what}");
+            assert_eq!(
+                positioned(),
+                [vec![("read", 0, 32)], behind].concat(),
+                "{what}"
+            );
+            let kept = std::fs::read(beside("-wal"));
+            assert!(
+                kept.is_ok_and(|kept| kept == log),
+                "the log's bytes: {what}"
+            );
+        }
+        drop((descriptor, share));
+        case.remove();
+    }
+
+    #[test]
     fn no_tail_of_a_log_that_starts_anew_is_refused() {
         for acks in [false, true] {
             let mut case = case("first-block-tails");
@@ -14232,8 +14304,15 @@ mod a_first_block_not_as_written {
                     let name = source("producer");
                     let (last, acked) = (handle.last(&name), handle.acked(&name));
                     let (last, acked) = (last.expect("last"), acked.expect("acked"));
-                    assert!(last >= at(BASE + ahead.appended), "{last:?}: {what}");
-                    assert!(acked >= at(BASE + ahead.acked), "{acked:?}: {what}");
+                    let held =
+                        |frames: &usize| log.get(..place(*frames)) == Some(&anew[..place(*frames)]);
+                    let whole = (1..=count).take_while(held);
+                    let marked = |frames: &usize| anew[place(*frames - 1) + 4..][..4] != [0; 4];
+                    let commits = whole.filter(marked).count() as u64;
+                    let (appends, acknowledged) = if acks { (0, commits) } else { (commits, 0) };
+                    let stands = (ahead.appended + appends, ahead.acked + acknowledged);
+                    let stands = (at(BASE + stands.0), at(BASE + stands.1));
+                    assert_eq!((last, acked), stands, "{commits} commits whole: {what}");
                     let batch = handle.read(&name, Position::START, 64).expect("read");
                     let left = last.get() - acked.get();
                     assert_eq!(
@@ -14452,6 +14531,13 @@ mod a_first_block_not_as_written {
                 (0..300).map(|n| n * 536 + 11).collect(),
                 false,
                 vec![heads(536, 0..300)],
+            ),
+            (
+                536,
+                500 * 536,
+                [vec![200 * 536 + 11], newer(401 * 536)].concat(),
+                true,
+                vec![heads(536, 0..402)],
             ),
         ];
         for (frame, length, bytes, refused, reads) in rows {
