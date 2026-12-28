@@ -182,8 +182,8 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   place. The open is then refused where two marks stand behind that frame with no failing frame between them, the first
   failing frame's own mark among them, whatever commits they end: two acknowledgements, one acknowledgement and the next
   append whole inside its sync, or the rest of the torn acknowledgement and that append. The spool holds every answered
-  append in each of these logs. So a tail of acknowledgements with the next append in flight opens only where the log
-  holds no such old frame. The logs are laid from the engine's own frames, and no device laid one. The walk has no sign of
+  append in each of these logs. So a tail of acknowledgements with the next append in flight can be refused where the log
+  holds such an old frame. The logs are laid from the engine's own frames, and no device laid one. The walk has no sign of
   whose append such a frame tells. The lead ruled on 28 December 2026, on the form with three acknowledgements, that
   this refusal of a spool that holds every answered append stays a stated limit on the closed side, since no answered
   append is lost and the refusal leaves the log and the spool's file as it found them, and it is a named point of the
@@ -212,9 +212,9 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   empties no log that holds an answered append whole behind a frame that fails.
 - **A failing frame in each commit behind an answered append.** Each further failing frame starts its commit anew, so its
   mark ends no later commit. Where the chained frames tell at most one append beyond the admitted ones, the open comes up
-  without every append behind the first failing frame, though each was answered: where each acknowledgement behind the
-  append holds any failing frame, its frame of the positions' page or another, and each further append holds one in its
-  frame of the positions' page. The append can be the damaged commit itself, or stand whole behind a damaged
+  without every append from the first failing frame's commit on, the answered ones among them: where each acknowledgement
+  behind the append holds any failing frame, its frame of the positions' page or another, and each further append holds
+  one in its frame of the positions' page. The append can be the damaged commit itself, or stand whole behind a damaged
   acknowledgement. One lost block between the last two commits is enough. The rows with one append and its
   acknowledgements are laid; the general form is read from the walk. The step's checkpoint then empties the log where the
   comparison and the rollback pass.
