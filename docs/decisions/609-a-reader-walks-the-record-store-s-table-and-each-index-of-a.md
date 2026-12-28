@@ -1,0 +1,191 @@
+# A reader walks the record store's table and each index of a stopped root
+Area: SQLite record store
+
+`read_trees` of `crates/tod-store-sqlite/src/trees.rs` walks the table `record` and each of its 14 indexes in a stopped
+store's two files, the main file and its log. It calls no engine and writes no byte. It answers six classes of fault with
+a count for each and the first faulted page, or the reason why it judged nothing.
+
+The laying that the open does not tell is the later main file beside the earlier log, and the walk is for that laying.
+Such a pair can hold an index leaf whose keys lie outside the bounds that its parent gives it. A start, `tod status` and
+the open read the page images that the log names, the rows of the log's table leaves and the pages that a statement
+touches, and no index. A store with such a leaf serves, and each later write can move further rows out of the reach of a
+read by an index.
+
+No production code calls the reader yet. The word of the binary that runs it on a stopped root is a ticket of its own.
+
+## What the reader takes and reads
+
+1. *The files.* The function takes the open main file and, where one stands, the open log. It opens no connection, takes
+   no lock, makes no copy and reads no index file. The caller holds the store stopped: a file that a process writes during
+   the walk can read as faulted.
+2. *The laid-over file.* `walk`, the landed walk of a log, gives the valid frames: those with the header's salts and the
+   running checksum, up to the last commit frame. For a page that a valid frame names, the laid-over file holds the image
+   of the last such frame. For every other page it holds the main file's. It has as many pages as the last commit frame
+   states, or as many whole pages as the main file holds where no commit frame stands. A log of at most its 32-byte header
+   is no log.
+3. *The shared arithmetic.* Six functions of `rows.rs` serve both readers: `page_at`, `pointers`, `leaf`, `integer`,
+   `varint` and `four`. They change their visibility alone.
+
+## What it does not judge
+
+The answer is then `NotJudged`, which holds a named reason with numbers or the kind of a failed read. It holds no text of
+the store.
+
+| Reason | When | What it holds |
+|---|---|---|
+| `PageSize` | the page size of the main file, or of the laid-over page 1, is another than 4,096 | the page size |
+| `Header` | page 1 is not this store's: the engine's magic, the kept bytes and payload fractions, the encoding or the application id differs | the place of the first differing word, and the word |
+| `Layout` | the layout number is another than 4 | the number |
+| `Log` | `walk` answers nothing: a header it does not know, more than 1,048,576 frames, or a failed read of the log | the log's length in bytes, which tells the second cause from the two others |
+| `Read` | a read of a file fails, or the main file ends inside page 1 | the error's kind |
+| `Schema` | page 1 does not hold the table and exactly the 14 indexes | the count of known names, and the count of other rows that are no table |
+
+A constant assertion ties the list of names and columns to layout 4, so a new layout step fails the build until someone
+has looked at the list. The store's own open compares the catalog's texts; this reader compares names and roots.
+
+## The table's walk
+
+The walk starts at the root that page 1 gives. Each rowid stands above the one before it on its page, above the bound at
+its left and at or below the bound at its right, which is the engine's rule for a table. A row holds at most 19 values.
+A value that it lacks reads as null, as the engine reads a row written before the last column was added.
+
+Each row's payload is read with its chain of overflow pages, up to the largest body and one page. A constant assertion
+holds that page above a row's other columns. The landed `rows` read follows no chain. This walk does, since an indexed
+column can lie past the 489 bytes that a cell is sure to keep: an event's delivery bytes and its source's name do, and
+`at_restart_bound` stands behind the body. Without the chain the reader refuses a sound root or passes a torn one.
+
+## The 14 indexes and the reads that reach them
+
+A row owes an index one entry where the index's first column is not null in it. Every row owes the primary key's.
+
+| Index | Columns, then the rowid | The port's read that reaches it |
+|---|---|---|
+| `sqlite_autoindex_record_1` | kind, key | `get`, `scan`, each expectation of `commit`, and `records_with` for `Source` |
+| `record_delivery` | delivery, kind, key | `event_by_delivery` |
+| `record_pending_source` | pending_source, kind, key, pending_since | `pending_of` and `pending_event_summary` |
+| `record_pending_correlation` | pending_correlation, kind, key | `pending_events_by_correlation` |
+| `record_open_wait_task` | open_wait_task, kind, key | `open_waits_of_task` |
+| `record_operation_task` | operation_task, kind, key | `records_with` for `OperationTask` |
+| `record_owner_link_to` | owner_link_to, kind, key | `records_with` for `OwnerLinkTo` |
+| `record_result_of` | result_of, kind, key | `records_with` for `ResultOf` |
+| `record_child_of` | child_of, kind, key | `records_with` for `ChildOf` |
+| `record_pending_event_task` | pending_event_task, kind, key | `records_with` for `PendingEventTask` |
+| `record_wait_task` | wait_task, kind, key | `records_with` for `WaitTask` |
+| `record_claimable_from` | claimable_from, key, kind | `records_due` for `ClaimableFrom` |
+| `record_open_wait_deadline` | open_wait_deadline, key, kind | `records_due` for `OpenWaitDeadline` |
+| `record_at_restart_bound` | at_restart_bound, key, kind | `records_due` for `AtRestartBound` |
+
+A constant assertion holds the longest entry under the 1,002 bytes that an index page keeps of a cell, so the reader
+follows no chain of an index. A longer entry is a fault of the class *unread*.
+
+## The comparison and the seek
+
+The indexes are compared one by one behind the table's walk, by unique key and never by counts. Each cell of an index is
+an entry, on a leaf and on an interior page. An entry is judged against the row of its rowid: the index's columns as the
+row holds them, by a 64-bit digest.
+
+A row is reached where the engine's search for its entry's whole key ends on that entry. The reader plays the search of
+`OP_SeekGE` over `sqlite3BtreeIndexMoveto`, as the bundled engine's source (3.54.1) states it. On each page it compares
+the middle cell of the open range, `(low + high) / 2` with both ends inside. A cell below the key sends it right, and any
+other sends it left. An equal cell of an interior page so sends it into that cell's left child, and the entry is reached
+where the search then leaves the child's subtree at its right end.
+
+The search is not only a count. On a torn root the engine's own statement can answer another row than the one asked for:
+an equal cell that the search met on its way lets the statement skip the comparison behind it, and the row of the entry
+where the search ended comes back. The cases therefore compare the rowid that the engine answers, and count a row as
+reached where it is the row's own.
+
+## The six classes
+
+Each fault names its tree, which is the table or an index, and its page.
+
+| Class | What it counts | Its page |
+|---|---|---|
+| *bounds* | a key outside the bounds that its parent gives it | the page of the key |
+| *order* | a cell not above the one before it on its page | the page of the cell |
+| *rowless* | an entry that no row owes: no row has its rowid and columns, or it is a second entry of one row | the page of the entry |
+| *unreached* | a row that no seek reaches through an index that it owes an entry, once for each such index | the table leaf that holds the row |
+| *twice* | a page that the walk reaches a second time, which it does not walk again | that page |
+| *unread* | a page that does not read as a page of its tree, or a row whose record or chain does not read | the page, or the row's leaf |
+
+A page does not read where its type is another tree's, where its number lies outside the laid-over file or neither file
+holds it, where a cell or an entry on it does not read, where it holds no cell and is no empty root leaf, and where it
+stands below level 20, the engine's own bound. The engine refuses a page with no cell below a root in the same way.
+
+One cell can count under *bounds* and under *order*. A row whose chain meets a page a second time counts as *unread* at
+its leaf, and the page counts as *twice*. A torn table under sound indexes is refused by the faults of the table's own
+walk.
+
+The first faulted page is the lowest page number. On one page the table stands ahead of the indexes, the indexes stand in
+the order of the list, and then the order of the classes decides. The answer also counts the images read from the main
+file, those read from the log, and the table's rows that read.
+
+## Reads and memory
+
+- `walk` reads the log once from end to end. The reader then fetches at most one image for each page: the last valid
+  frame's where the log names the page, the main file's elsewhere. It fetches no page of the main file that a valid frame
+  names. Beside them it reads the two bytes of the main file's page size, which `walk` needs.
+- A valid frame can so be read twice, once by each walk. Holding every image in memory, so that each frame is read once,
+  was weighed and left: the memory would grow with the log.
+- For each pair of a row and an index that it owes, the reader holds one entry of a hash map: the rowid, the digest, the
+  row's page, a count of equal rows and two marks. That is 24 bytes and one control byte, in a table kept from 7/16 to 7/8
+  full, so 29 to 57 bytes a pair. Every pair stands when the table's walk ends. An index's pairs go when its walk ends.
+- A set of the pages read, a map of the pages that the log names, the interior pages of one path and one row's payload
+  stand beside it, and `walk` holds its list of frames while it runs.
+
+## Why the walk stands beside the landed `rows` read
+
+`rows` compares the rows of the log's table leaves with the main file's, under a budget, at each start. It takes a row's
+first 489 bytes and it is silent on what it cannot read. This walk reads the two files as one, follows each chain and
+counts what it cannot read, and no start waits for it. The two share the arithmetic of a page and a cell, and their
+answers to the same torn page differ by intent. A third reader of pages, or a layout step that changes both, brings one
+shared reader.
+
+## The cases
+
+They stand in `crates/tod-store-sqlite/src/tests/trees.rs`. A case makes a store through the adapter with records of
+every kind, keeps the main file of an earlier moment, writes on, and lays single pages of one moment over the other. The
+engine's count is a seek for each row through each index that it owes an entry, on a copy of the same two files.
+
+| Case | What it holds |
+|---|---|
+| `a_key_outside_its_bounds_is_told_on_each_index_for_each_kind` | on each index a leaf of one moment under its parent of the other, with a key below, above and equal to a bound; the count is the count of those keys; for each of the 13 kinds on the primary key |
+| `one_entry_with_no_row_and_one_row_that_no_seek_reaches_are_told_on_each_index_for_each_kind` | one leaf of one index laid, so exactly one entry has no row, or exactly one row is out of reach |
+| `a_row_whose_indexed_column_changed_since_leaves_an_entry_with_no_row` | an earlier table leaf under later indexes |
+| `a_cell_out_of_order_is_told_on_a_leaf_and_on_an_interior_page` | two entries exchanged, one copied over its neighbour, and exchanged dividers, where every entry still has its row and rows are out of reach |
+| `a_divider_that_its_left_child_hides_is_a_row_out_of_reach_and_two_indexes_count_each` | an earlier leaf as the left child of a later row's divider; two indexes laid on one root count each |
+| `a_rowid_out_of_order_or_outside_its_bounds_is_told_on_the_table` | the table's own faults |
+| `a_sound_store_passes_at_rest_and_beside_a_log_of_one_filling_or_two` | no log, a log of 0 and of 32 bytes, three commits, and frames of an earlier filling behind the header's |
+| `a_store_raised_from_layout_3_passes_with_its_rows_of_18_values` | rows of 18 values pass |
+| `a_child_pointer_that_leads_astray_ends_as_a_counted_fault` | its own page, another parent's leaf, a page past the last commit's count, page 0, a page of another type, a page that neither file holds |
+| `a_tree_of_20_levels_passes_and_each_page_at_level_21_is_unread` | the bound on the depth is the engine's |
+| `a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf`, `a_page_of_another_tree_or_with_no_cell_or_a_cell_past_its_end_is_unread` | torn rows, chains and pages |
+| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged` |
+| `an_edited_page_passes_only_where_the_engine_reaches_every_row` | 600 edits of one page: where the reader finds no fault, the engine reads every row and reaches each one |
+
+Each read of a case runs twice and holds one answer, one walk of a log, each image fetched at most once and no page of
+the main file fetched under a valid frame.
+
+## Limits
+
+- The walk compares indexed columns. A table leaf of an earlier moment whose rows hold the same indexed columns passes
+  it, as it passes the engine's own check.
+- It does not tell a log taken as empty, and it does not see a store that answers whole older pages behind an unreported
+  failed sync.
+- It passes a whole copy of an earlier moment and a root that lacks whole files.
+- A picture of a whole volume at one moment stays outside until a row on a device stands for it.
+- The table `meta`, the free pages, the spool and the blob compartments are not walked.
+- The seek is played by an entry's whole key, as a read's. A read that seeks by fewer columns and steps forward is not
+  played, nor is an insert's search for an equal key, which stops at an equal cell. A store that already holds one key
+  under two rowids can count differently from such a read.
+- A child pointer led to a leaf of another parent counts one row more than the engine's seeks do, since a page reached
+  twice is not walked again. The class *twice* refuses the root.
+- An entry whose columns differ from its row's under an equal 64-bit digest passes. The digest's keys are fixed, so two
+  runs give one answer.
+- An interior page with one cell that does not read hides the pages below it: their rows count as *unreached*, and their
+  own faults are not counted.
+
+## What waits
+
+- The word of the binary that runs the reader on a stopped root and prints its answer.
+- A repair, a progress line, and a reader of another layout.
