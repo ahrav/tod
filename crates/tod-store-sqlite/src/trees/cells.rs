@@ -24,7 +24,7 @@ pub fn read_cells(
     let (mut laid, first) = lay(main, log, application_id_and_layout, takes)?;
     let (mut roots, mut other) = (Vec::from_iter(trees.iter().map(|tree| (0, tree.1))), 0);
     let mut each = |row: &[Value<'_>]| {
-        let [Text(kind), Text(name), _, Integer(root), _] = row else {
+        let [Text(kind), Text(name), _, Integer(root), _, _] = row else {
             return false;
         };
         if let Some(tree) = trees.iter().position(|tree| tree.0.as_bytes() == *name) {
@@ -74,8 +74,9 @@ fn read_page(
     (root, kind): (u32, TreeKind),
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
 ) -> Option<Vec<u32>> {
+    let rows = kind == TreeKind::Rowid;
     let at = if page == SCHEMA { 100 } else { 0 };
-    let (interior, most) = match (image[at], kind == TreeKind::Rowid) {
+    let (interior, most) = match (image[at], rows) {
         (TABLE_LEAF, true) => (false, image.len() - 35),
         (TABLE_INTERIOR, true) => (true, 0),
         (INDEX_LEAF, false) => (false, (image.len() - 12) * 64 / 255 - 23),
@@ -94,15 +95,14 @@ fn read_page(
         if interior {
             children.push(four(image, cell)?);
         }
-        if interior && kind == TreeKind::Rowid {
+        if interior && rows {
             continue;
         }
-        let (size, mut from) = packed(image, cell + ahead)?;
-        if kind == TreeKind::Rowid {
-            from = varint(image, from)?.1;
-        }
+        let (size, at) = packed(image, cell + ahead)?;
+        let (id, from) = if rows { varint(image, at)? } else { (0, at) };
         let size = usize::try_from(size).ok().filter(|size| *size <= most)?;
-        let values = fields(image.get(from..from + size)?)?;
+        let mut values = fields(image.get(from..from + size)?)?;
+        values.extend(rows.then_some(Integer(id.cast_signed())));
         each(&values).then_some(())?;
     }
     Some(children)

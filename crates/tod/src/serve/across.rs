@@ -182,10 +182,10 @@ fn payloads(
         found.events += owed.values().map(|(events, _)| events).sum::<u64>();
         let main = named(&compartment);
         let trees = [("meta", Rowid), ("sqlite_autoindex_blob_1", Index)];
-        let (wanted, mut own) = (compartment.scope().to_bytes(), false);
+        let (wanted, mut own) = (compartment.scope().to_bytes(), None);
         cells(&main, COMPARTMENT, &trees, open, &mut |at, row| match row {
-            [Null, Blob(id)] if at == 0 => *id == wanted && !std::mem::replace(&mut own, true),
-            [Blob(hash), Integer(_)] if at == 1 && own => {
+            [Null, Blob(id), Integer(1)] if at == 0 && *id == wanted => own.replace(()).is_none(),
+            [Blob(hash), Integer(_)] if at == 1 && own.is_some() => {
                 owed.remove(*hash);
                 hash.len() == 32
             }
@@ -223,7 +223,7 @@ fn positions(
     let whole = |value: i64| u64::try_from(value).ok();
     let trees = [("base", Rowid), ("source", WithoutRowid)];
     cells(main, SPOOLED, &trees, open, &mut |tree, row| match row {
-        [Null, Integer(position)] if tree == 0 && base.is_none() => {
+        [Null, Integer(position), Integer(1)] if tree == 0 && base.is_none() => {
             base = whole(*position);
             base.is_some_and(|base| base > 0 && base.is_multiple_of(POSITIONS))
         }

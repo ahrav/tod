@@ -45,7 +45,8 @@ and the caller answers whether they are its table's.
   Page 1 can be an interior page with no cell, where its one child does not fit beside the file's header.
 
 The caller's `false` is a refusal of the cell and ends the read, and cells can have been handed over ahead of any end. A
-rowid column reads as null. A row holds at most 19 values, the bound of the walk. The order of the cells is no key order.
+rowid column reads as null, and the values of a table of rowids have the row's id behind them. A row holds at most 19 values,
+the bound of the walk. The order of the cells is no key order.
 
 It ends as not judged, with the reasons of `NotJudged`:
 
@@ -92,8 +93,8 @@ function by which a start compares them, so the exception for a spool that ackno
 source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row, and a source whose two positions are
 not negative and stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`. Values that
 the page's table does not take are `page <n>`: a negative position, a base of 0 or one that is no multiple of 2^20, a second
-row of `base`, a second row under one source's name, and a row of another form. The reader hands over no rowid, so the word
-compares the id of the one row of `base` and of `meta` with nothing. A store's own open refuses an id other than 1.
+row of `base`, a second row under one source's name, and a row of another form. The one row of `base` and of `meta` has the
+id 1, as the two stores' own opens have it, and another id is a value that the table does not take.
 
 *Receipts.* The word reads the sink once, in pieces. A receipt is the `<n>` of `line-<n>`, the line's ordinal from 1 in
 digits with no leading 0, compared as a number. An operation stored `Confirmed` to `private` with no receipt, or with one of

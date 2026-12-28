@@ -13167,7 +13167,31 @@ mod the_status_judges_a_root_as_a_start_does {
                     );
                     unchecked(&root.spooled(), &row);
                 };
-                let rows: [(&str, &dyn Fn()); 38] = [
+                let same_id = |main: &Path, page: u32| {
+                    change(main, "PRAGMA wal_checkpoint(TRUNCATE)");
+                    let file = fs::read(main).unwrap();
+                    let two = |at: usize| usize::from(u16::from_be_bytes([file[at], file[at + 1]]));
+                    let start = (page as usize - 1) * two(16);
+                    let id = start + two(start + 10) + 1;
+                    assert_eq!(file[id], 2, "the id of the second row");
+                    lay(main, id as u64, &[1]);
+                };
+                let rows: [(&str, &dyn Fn()); 42] = [
+                    (&format!("spool: page {base}"), &|| {
+                        second(1 << 20);
+                        same_id(&root.spooled(), base);
+                    }),
+                    (&format!("blobs: page {meta}"), &|| {
+                        let row = "INSERT INTO meta SELECT 2, compartment FROM meta";
+                        unchecked(&root.blobs(), row);
+                        same_id(&root.blobs(), meta);
+                    }),
+                    (&format!("spool: page {base}"), &|| {
+                        unchecked(&root.spooled(), "UPDATE base SET id = 2");
+                    }),
+                    (&format!("blobs: page {meta}"), &|| {
+                        unchecked(&root.blobs(), "UPDATE meta SET id = 2");
+                    }),
                     (&format!("spool: page {base}"), &|| second(1 << 20)),
                     (&format!("spool: page {base}"), &|| second(0)),
                     (&format!("spool: page {base}"), &|| {

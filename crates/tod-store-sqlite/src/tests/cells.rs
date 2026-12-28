@@ -19,10 +19,10 @@ const TREES: [(&str, TreeKind); 4] = [
     ("bare", TreeKind::Rowid),
 ];
 const ENGINE: [&str; 4] = [
-    "SELECT n, name FROM plain",
+    "SELECT n, name, rowid FROM plain",
     "SELECT name, last, acked FROM keyed",
     "SELECT hash, id FROM hashed",
-    "SELECT n FROM bare",
+    "SELECT n, rowid FROM bare",
 ];
 const TABLES: &str = "CREATE TABLE plain (n INTEGER, name TEXT) STRICT;
     CREATE TABLE keyed (name BLOB NOT NULL PRIMARY KEY, last INTEGER, acked INTEGER) without  rowid, STRICT;
@@ -453,7 +453,7 @@ fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
         let file = fs::read(&made.main).expect("the main file");
         let (kind, cells) = (file[100], two(&file, 103));
         met += usize::from((kind, cells) == (5, 0));
-        let row = vec![vec![Cell::Integer(7)]];
+        let row = vec![vec![Cell::Integer(7), Cell::Integer(1)]];
         assert_eq!(made.read(&TREES[3..]), Ok(vec![row]), "{length} spaces");
         made.finish();
     }
