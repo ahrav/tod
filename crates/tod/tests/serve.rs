@@ -12313,6 +12313,37 @@ mod the_status_judges_a_root_as_a_start_does {
                 );
                 assert_eq!(said(&case, &data), refusal(&line), "{class}");
             }
+
+            let other = case.root().join("other");
+            drop(stores::create(&other).expect("a root with no row"));
+            assert_eq!(said(&case, &other).0, Some(0), "no row: the control");
+            let empty = other.join("records").join(FILE_NAME);
+            assert!(!log_of(&empty).exists(), "the main file holds each page");
+            let bytes = fs::read(&empty).expect("the main file with no row");
+            let table = pages(&bytes, &copy, "record", "leaf")[0];
+            let mut full = vec![0; PAGE];
+            let mut end = PAGE;
+            for rowid in 1..=682_u16 {
+                let [high, low] = (rowid << 1).to_be_bytes();
+                let cell = match high {
+                    0 => vec![1, low >> 1, 1],
+                    _ => vec![1, high | 0x80, low >> 1, 1],
+                };
+                end -= cell.len();
+                full[end..end + cell.len()].copy_from_slice(&cell);
+                let pointer = 6 + 2 * usize::from(rowid);
+                full[pointer..pointer + 2].copy_from_slice(&(end as u16).to_be_bytes());
+            }
+            full[0] = 13;
+            full[3..5].copy_from_slice(&682_u16.to_be_bytes());
+            full[5..7].copy_from_slice(&(end as u16).to_be_bytes());
+            lay(&empty, u64::from(table - 1) * PAGE as u64, &full);
+            assert_eq!(read_pair(&empty), None, "682 cells: the four reads");
+            let line = format!(
+                "records=torn tree=table page={table} class=unread bounds=0 order=0 rowless=0 unreached=0 twice=0 \
+                 unread=1"
+            );
+            assert_eq!(said(&case, &other), refusal(&line), "682 cells");
             case.finish();
         }
 
@@ -12479,7 +12510,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(made.expect("mkfifo runs").success(), "a pipe at its name");
             };
             let read_failed = |kind: &str| format!("a read failed: {kind}");
-            let rows: [(&str, Lay<'_>); 12] = [
+            let rows: [(&str, Lay<'_>); 13] = [
                 ("no record store", &|main| fs::remove_file(main).unwrap()),
                 ("page size 8192", &|main| lay(main, 16, &[0x20, 0])),
                 ("layout 3", &|main| {
@@ -12489,6 +12520,12 @@ mod the_status_judges_a_root_as_a_start_does {
                     change(main, back);
                 }),
                 ("the first page", &|main| lay(main, 68, &[0; 4])),
+                ("the first page", &|main| {
+                    fs::remove_file(log_of(main)).unwrap();
+                    assert_eq!(rested[24..28], rested[92..96], "the change counters");
+                    let more = u32::try_from(rested.len() / PAGE + 1).unwrap();
+                    lay(main, 28, &more.to_be_bytes());
+                }),
                 ("the schema page", &|main| {
                     change(main, "DROP INDEX record_wait_task");
                 }),
@@ -12606,6 +12643,18 @@ mod the_status_judges_a_root_as_a_start_does {
             let adapter = "../tod-store-sqlite/src";
             let head = one("../tod-store-sqlite/src/trees.rs");
             assert_eq!(calls(adapter, "read_trees("), head, "the reader's own head");
+            let mut named = Vec::new();
+            for (name, _) in support::listing(&crates.join("..")) {
+                named.extend(calls(&format!("../{name}/src"), "read_trees"));
+            }
+            named.retain(|(path, _)| *path != head[0].0);
+            let (word, library) = ("../tod/src/main.rs", "../tod-store-sqlite/src/lib.rs");
+            let once = [one(word), one(library)].concat();
+            assert_eq!(named, once, "the word's call, and the adapter's export");
+            let library = fs::read_to_string(crates.join(library)).expect("the source");
+            let export = library.split(';').find(|item| item.contains("read_trees"));
+            let export = export.expect("the export").trim_start();
+            assert!(export.starts_with("pub use trees::{"), "{export}");
 
             let main = fs::read_to_string(crates.join("src/main.rs")).expect("the source");
             assert_eq!(main.matches("check(").count(), 2, "the function, its call");
