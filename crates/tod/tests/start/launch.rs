@@ -777,7 +777,7 @@ fn a_value_that_holds_a_nul_byte_or_the_test_variables_name_is_outside_its_form(
 
 #[test]
 fn a_body_that_the_link_shapes_passes_the_adapter_s_check_and_is_refused_unshaped() {
-    const POSTED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
+    use crate::agent::STREAM_REQUEST as POSTED;
     let case = Case::new("start-forms");
     let client = Client::new(&support::keys());
     let mut names = configured::names();

@@ -233,6 +233,78 @@ fn each_row_s_bound_and_old_work_are_read_from_its_own_cursor() {
 }
 
 #[test]
+fn each_row_s_old_work_is_judged_by_the_age_of_its_own_oldest_pending_event() {
+    let (case, clock) = (Case::new("start-ages"), StoreClock::at(START));
+    let (later, stepped) = (clock.clone(), clock.clone());
+    let phases: Vec<Phase<'static>> = vec![
+        Box::new(|door| {
+            word(door, "pause");
+            posted(door, &HELD[..1]);
+        }),
+        Box::new(move |door| {
+            later.advance(1);
+            posted(door, &TRIAGE[1..]);
+        }),
+        Box::new(move |_| stepped.advance(ALERT_PERIOD - 1)),
+        Box::new(|door| {
+            let health = door.health();
+            let ages = members(&health, "oldest_pending_age_ms");
+            assert_eq!(ages, [ALERT_PERIOD - 1, ALERT_PERIOD].map(Value::from));
+            let bounds = members(&health, "pending_after_ms");
+            assert_eq!(bounds, [ALERT_PERIOD - 1; 2].map(Value::from));
+            assert_eq!(members(&health, "old_work"), [false, true].map(Value::from));
+        }),
+    ];
+    let names = configured::names();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
+    case.finish();
+}
+
+#[test]
+fn each_row_s_state_reads_the_store_s_pause_and_the_pause_of_its_own_scope() {
+    let (case, clock) = (Case::new("start-paused"), StoreClock::at(START));
+    let pause = |layout: &Layout, clock: &StoreClock, source: &str, at: Option<Timestamp>| {
+        let records = support::open_records(layout, clock);
+        let (_, mut scope) = configured::registered(&records, source);
+        let row = records.get(&Key::Scope(scope.id));
+        let version = row.expect("a read").expect("the scope").version();
+        scope.paused_at = at;
+        let paused = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        records.commit(paused).expect("the scope's change");
+    };
+    let states = |door: &Door, store: bool| {
+        let health = door.health();
+        assert_eq!(health["paused"], store, "the store's own pause");
+        members(&health, "state")
+    };
+    let own = || (case.layout(), clock.clone());
+    let (first, second, third) = (own(), own(), own());
+    let at = Some(Timestamp::from_millis(START));
+    let phases: Vec<Phase<'static>> = vec![
+        Box::new(move |_| pause(&first.0, &first.1, "triage", at)),
+        Box::new(move |door| {
+            let read = states(door, false);
+            assert_eq!(read, [Value::from("paused"), "quiet".into()]);
+            pause(&second.0, &second.1, "triage", None);
+            pause(&second.0, &second.1, "intake", at);
+        }),
+        Box::new(move |door| {
+            let read = states(door, false);
+            assert_eq!(read, [Value::from("quiet"), "paused".into()]);
+            pause(&third.0, &third.1, "intake", None);
+            word(door, "pause");
+        }),
+        Box::new(move |door| {
+            let read = states(door, true);
+            assert_eq!(read, [Value::from("paused"), "paused".into()]);
+        }),
+    ];
+    let names = configured::names();
+    configured::served(&case, &clock, "fixed", names, phases).finish();
+    case.finish();
+}
+
+#[test]
 fn the_figures_of_a_configured_stepper_are_those_of_the_row_that_the_document_names() {
     configured::close_inherited();
     let case = Case::new("start-figures");

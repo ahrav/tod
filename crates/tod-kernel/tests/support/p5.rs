@@ -12,9 +12,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     AlertKind, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId,
-    FencingToken, Key, NoteId, Scope, ScopeId, Serves, SourceId, Spend, Task, TaskId, Timestamp,
-    WorkerId,
+    FencingToken, Hold, Key, NoteId, Scope, ScopeId, Serves, Settle, SourceId, Spend, Task, TaskId,
+    Timestamp, TraceEntry, WorkerId,
 };
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
@@ -24,6 +25,8 @@ pub struct Logged<S> {
     inner: Arc<S>,
     gets: Mutex<Vec<(Key, Option<u64>)>>,
     lose: Mutex<bool>,
+    refuse: Mutex<bool>,
+    refused: Mutex<Vec<Transaction>>,
 }
 
 impl<S: RecordStore> Logged<S> {
@@ -32,6 +35,8 @@ impl<S: RecordStore> Logged<S> {
             inner,
             gets: Mutex::new(Vec::new()),
             lose: Mutex::new(false),
+            refuse: Mutex::new(false),
+            refused: Mutex::new(Vec::new()),
         })
     }
 
@@ -49,6 +54,16 @@ impl<S: RecordStore> Logged<S> {
 
     pub fn lose_next_reply(&self) {
         *locked(&self.lose) = true;
+    }
+
+    #[allow(dead_code, reason = "acceptance_p5_model.rs plants the refusal")]
+    pub fn refuse_next_commit(&self) {
+        *locked(&self.refuse) = true;
+    }
+
+    #[allow(dead_code, reason = "acceptance_p5_model.rs reads the refusal")]
+    pub fn refused(&self) -> Vec<Transaction> {
+        locked(&self.refused).clone()
     }
 
     pub fn clear(&self) {
@@ -126,6 +141,25 @@ impl<S: RecordStore> RecordStore for Logged<S> {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        if end_entry(&transaction).is_some()
+            && transaction
+                .puts()
+                .iter()
+                .any(|put| matches!(put.record(), Record::Spend(_)))
+        {
+            let rule = "an end commit puts its entry under Absent and the Spend row at a version";
+            assert!(
+                transaction.puts().iter().all(|put| match put.record() {
+                    Record::Spend(_) => matches!(put.expect(), Expect::Version(_)),
+                    _ => put.expect() == Expect::Absent,
+                }),
+                "{rule}: {transaction:?}"
+            );
+        }
+        if std::mem::take(&mut *locked(&self.refuse)) {
+            locked(&self.refused).push(transaction);
+            return Err(CommitError::Unavailable);
+        }
         let answer = self.inner.commit(transaction);
         let lost = std::mem::take(&mut *locked(&self.lose));
         match answer {
@@ -140,6 +174,7 @@ type Fence = (TaskId, FencingToken);
 #[derive(Default)]
 struct Seen {
     caps: BTreeMap<(ScopeId, u64), Cost>,
+    placed: BTreeMap<(ScopeId, CorrelationId), TaskId>,
     last: BTreeMap<ScopeId, (Spend, Expect, Option<Fence>)>,
     notes: usize,
     runs: usize,
@@ -211,13 +246,22 @@ fn judge(seen: &mut Seen, transaction: &Transaction) {
         let Record::Spend(row) = put.record() else {
             continue;
         };
-        let rule = "a transaction that puts a Spend row puts nothing else";
-        assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
+        let end = end_entry(transaction);
+        if end.is_none() {
+            let rule = "a transaction that puts a Spend row puts nothing else";
+            assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
+        }
         let empty = Spend::new(row.scope, row.compartment, row.created_at);
         let last = seen.last.get(&row.scope).map(|(spend, _, _)| spend.clone());
         let before = last.unwrap_or(empty);
-        let fence = if row.holds.len() == before.holds.len() + 1 {
-            Some(judge_reserve(seen, transaction, &before, row))
+        let fence = if let Some((label, entry)) = end {
+            judge_end(seen, transaction, (label, entry), &before, row);
+            None
+        } else if row.holds.len() == before.holds.len() + 1 {
+            let fence = judge_reserve(seen, transaction, &before, row);
+            let hold = row.holds.last().expect("the hold it appends");
+            seen.placed.insert((row.scope, hold.correlation), fence.0);
+            Some(fence)
         } else {
             let rule = "a settle carries no guard";
             assert!(transaction.guards().is_empty(), "{rule}: {transaction:?}");
@@ -247,7 +291,7 @@ fn judge_reserve(
     (task, token)
 }
 
-fn judge_settle(before: &Spend, row: &Spend) {
+fn judge_settle<'a>(before: &'a Spend, row: &Spend) -> &'a Hold {
     let rule = "a put adds or removes one hold";
     assert_eq!(row.holds.len() + 1, before.holds.len(), "{rule}");
     let mut pairs = before.holds.iter().zip(&row.holds);
@@ -266,6 +310,72 @@ fn judge_settle(before: &Spend, row: &Spend) {
     let total = "a stored sum inside the range of Cost";
     let (sum, was) = (row.sum().expect(total), before.sum().expect(total));
     assert!(sum <= was, "a settle leaves the sum no higher");
+    &before.holds[at]
+}
+
+const ENDS: [TraceLabel; 3] = [
+    TraceLabel::Output,
+    TraceLabel::Fault,
+    TraceLabel::LateOutput,
+];
+
+const MOST_POSITIONS: u64 = 1 << 16;
+
+fn end_entry(transaction: &Transaction) -> Option<(TraceLabel, &TraceEntry)> {
+    let puts = transaction.puts();
+    let entry = puts.iter().find_map(|put| match put.record() {
+        Record::TraceEntry(entry) => Some(entry),
+        _ => None,
+    })?;
+    let label = ENDS.into_iter().find(|label| label.kind() == entry.kind)?;
+    (puts.len() == 2).then_some((label, entry))
+}
+
+fn judge_end(
+    seen: &Seen,
+    transaction: &Transaction,
+    (label, entry): (TraceLabel, &TraceEntry),
+    before: &Spend,
+    row: &Spend,
+) {
+    let hold = judge_settle(before, row);
+    assert_eq!(
+        before.settle(hold.correlation, entry.cost),
+        Settle::Settled(row.clone()),
+        "an end commit settles one hold at its entry's cost and changes nothing else of the row"
+    );
+    assert_eq!(
+        seen.placed.get(&(row.scope, hold.correlation)),
+        Some(&entry.task),
+        "an end commit settles a hold placed under its entry's task"
+    );
+    let id = |label, position| run_entry_id(entry.run, label, position);
+    let position = if let Some((run, position)) = hold.call {
+        let rule = "a hold that names its call names its end entry's run and position";
+        assert_eq!((run, id(label, position)), (entry.run, entry.id), "{rule}");
+        position
+    } else {
+        (0..MOST_POSITIONS)
+            .find(|&position| id(label, position) == entry.id)
+            .expect("an end entry stands at a position of its run")
+    };
+    let siblings = ENDS.into_iter().filter(|end| *end != label);
+    let mut absent: Vec<_> = siblings.map(|end| id(end, position)).collect();
+    if label == TraceLabel::Output
+        && let Some(next) = position.checked_add(1)
+    {
+        absent.push(id(TraceLabel::Input, next));
+    }
+    let guards = transaction.guards();
+    let checked = absent.iter().all(|&id| {
+        let check = Guard::Check(Key::TraceEntry(id), Expect::Absent);
+        guards.contains(&check)
+    });
+    let rule = "an end commit checks its entry's sibling ends absent, an output the next input too, and holds no other guard";
+    assert!(
+        checked && guards.len() == absent.len(),
+        "{rule}: {transaction:?}"
+    );
 }
 
 pub struct Worker {

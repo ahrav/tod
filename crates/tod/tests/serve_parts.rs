@@ -5408,7 +5408,7 @@ mod the_set_ups_syncs {
             let (opened, seen) = step_set_up(&case);
             let opened = opened.expect("the set-up behind the holder's kill");
             let advised = seen.iter().filter(|seen| matches!(seen, Seen::Advised(..)));
-            assert_eq!(advised.count(), 3, "{role} {at}: behind the holder's kill");
+            assert_eq!(advised.count(), 6, "{role} {at}: behind the holder's kill");
             drop(opened);
             case.finish(&[], &[]);
         }
@@ -5427,7 +5427,7 @@ mod the_set_ups_syncs {
         let case = held_root("step-alone", CASE);
         let files = files(&case);
         let ids = files.clone().map(|file| identity(&file));
-        let logs = [1, 3, 5].map(|at| (ids[at], length(&files[at])));
+        let leased_files: [_; 6] = std::array::from_fn(|at| (ids[at], length(&files[at])));
         let sorted = |files: &[PathBuf]| {
             let mut files = files.to_vec();
             files.sort();
@@ -5443,15 +5443,23 @@ mod the_set_ups_syncs {
         };
         let (opened, seen) = step_set_up(&case);
         let opened = opened.expect("the set-up comes up");
-        let leased = files.iter().map(|file| Seen::Sole(file.clone(), Ok(true)));
+        let sole = |at: usize| Seen::Sole(files[at].clone(), Ok(true));
         let six = (sorted(&files), leases(&ids));
-        let advised = logs.map(|log| Seen::Advised(log, six.0.clone(), six.1.clone()));
-        let read = ids.map(|id| Seen::ReadBack(id, Ok(true)));
+        let advised = |at: usize, held: &(Vec<PathBuf>, Vec<String>)| {
+            Seen::Advised(leased_files[at], held.0.clone(), held.1.clone())
+        };
+        let read = |at: usize| Seen::ReadBack(ids[at], Ok(true));
+        let turn = |main: usize, held| {
+            let backs = [main, main + 1].map(read);
+            backs
+                .into_iter()
+                .chain([main, main + 1].map(|at| advised(at, held)))
+        };
         let expected: Vec<Seen> = opening(&case)
             .into_iter()
-            .chain(leased)
-            .chain(advised)
-            .chain(read)
+            .chain((0..6).map(sole))
+            .chain([0, 2, 4].into_iter().flat_map(|main| turn(main, &six)))
+            .chain((0..6).map(read))
             .collect();
         assert_eq!(seen, expected);
         let held = own_files(&files);
@@ -5475,14 +5483,12 @@ mod the_set_ups_syncs {
         let (opened, seen) = step_set_up(&case);
         let opened = opened.expect("a later start");
         let two = (sorted(&files[..2]), leases(&ids[..2]));
-        let compartment = [
-            Seen::Sole(files[0].clone(), Ok(true)),
-            Seen::Sole(files[1].clone(), Ok(true)),
-            Seen::Advised(logs[0], two.0, two.1),
-            Seen::ReadBack(ids[0], Ok(true)),
-            Seen::ReadBack(ids[1], Ok(true)),
-        ];
-        let expected: Vec<Seen> = opening(&case).into_iter().chain(compartment).collect();
+        let expected: Vec<Seen> = opening(&case)
+            .into_iter()
+            .chain((0..2).map(sole))
+            .chain(turn(0, &two))
+            .chain((0..2).map(read))
+            .collect();
         assert_eq!(seen, expected, "a later start: the compartment's log alone");
         drop(opened);
         case.finish(&[], &[]);
@@ -5541,12 +5547,12 @@ mod the_set_ups_syncs {
             (unproven, taken, standing, None, 0),
             (spool_unproven, taken, standing, None, 0),
             (plain, refused, standing, Some(Reason::Stores), 1),
-            (plain, spool_refused, standing, Some(Reason::Spool), 3),
-            (plain, unasked, standing, None, 3),
-            (plain, taken, lost, Some(Reason::Stores), 3),
-            (plain, taken, failed, Some(Reason::Stores), 3),
-            (plain, taken, spool_lost, Some(Reason::Spool), 3),
-            (plain, taken, spool_log_lost, Some(Reason::Spool), 3),
+            (plain, spool_refused, standing, Some(Reason::Spool), 6),
+            (plain, unasked, standing, None, 6),
+            (plain, taken, lost, Some(Reason::Stores), 0),
+            (plain, taken, failed, Some(Reason::Stores), 0),
+            (plain, taken, spool_lost, Some(Reason::Spool), 4),
+            (plain, taken, spool_log_lost, Some(Reason::Spool), 4),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
@@ -5580,6 +5586,65 @@ mod the_set_ups_syncs {
         fs::remove_file(&compartment).expect("the link is removed");
         fs::rename(&aside, &compartment).expect("the main file moves back");
         case.finish(&[], &[]);
+    }
+
+    thread_local! {
+        static VOLUME: RefCell<(PathBuf, Vec<u8>)> = const { RefCell::new((PathBuf::new(), Vec::new())) };
+    }
+
+    #[test]
+    fn the_step_cuts_an_index_under_the_host_s_lock_and_a_build_without_the_host_cuts_none() {
+        let case = Case::new("step-lock");
+        let main = case.dir().join("a.db");
+        let beside = |end: &str| PathBuf::from(format!("{}{end}", main.display()));
+        let [log, index] = ["-wal", "-shm"].map(beside);
+        let connection = rusqlite::Connection::open(&main).expect("a connection");
+        let no_pass = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        let set = connection.set_db_config(no_pass, true);
+        assert_eq!(set, Ok(true), "a close that runs no pass");
+        let word = |text: &str| connection.query_row(text, [], |row| row.get::<_, String>(0));
+        let pass = |text: &str| connection.query_row(text, [], |row| row.get::<_, i64>(0));
+        assert_eq!(word("PRAGMA journal_mode = WAL").as_deref(), Ok("wal"));
+        let made = connection.execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1);");
+        made.expect("a table of one row");
+        assert_eq!(
+            pass("PRAGMA wal_checkpoint(TRUNCATE)"),
+            Ok(0),
+            "a log of no byte"
+        );
+        let lost = fs::read(&main).expect("the main file ahead of the pass");
+        let changed = connection.execute("UPDATE t SET v = 2", []);
+        assert_eq!(changed, Ok(1), "a commit in the log");
+        assert_eq!(pass("PRAGMA wal_checkpoint(PASSIVE)"), Ok(0), "a pass");
+        drop(connection);
+        let whole = fs::read(&index).expect("the index behind the close");
+        assert!(whole.len() > 3 && length(&log) > 0, "an index and a log");
+        let held = [&main, &log].map(|path| fs::File::open(path).expect("a held file"));
+        let cached = tod_store_sqlite::read_held(&held[0], &held[1], &main);
+        assert_eq!(cached, Some(tod_store_sqlite::HeldRead::Silent));
+        drop(held);
+        VOLUME.set((main.clone(), lost));
+        let fns = HostFns {
+            sole: |path| fs::File::open(path).map(Some),
+            advise: |_| {
+                VOLUME.with_borrow(|(main, lost)| fs::write(main, lost))?;
+                Ok(true)
+            },
+            leased: |_| Ok(true),
+            ..fns()
+        };
+        let answer = fns.drop_logs(std::slice::from_ref(&main));
+        let stands = fs::read(&index).expect("the index behind the step");
+        #[cfg(all(feature = "host-os", target_os = "linux"))]
+        let expected = (Ok(()), &whole[..3]);
+        #[cfg(not(all(feature = "host-os", target_os = "linux")))]
+        let expected = {
+            let unlocked = std::io::ErrorKind::Unsupported;
+            let uncut = tod::stores::Error::Uncut(main.clone(), unlocked);
+            (Err(uncut), &whole[..])
+        };
+        assert_eq!((answer, &stands[..]), expected);
+        case.finish(&[main, log, index], &[]);
     }
 }
 

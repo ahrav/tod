@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 pub const ROLE: &str = "TOD_LINK_ROLE";
 pub const ADDRESS: &str = "TOD_LINK_ADDRESS";
 pub const REPORT: &str = "report";
+pub const STREAM_REQUEST: &str =
+    r#"{"model":"other","max_tokens":2001,"stream":true,"messages":[]}"#;
 // The glob can include the descriptor used to list the directory. Test each link after expansion.
 const LINE: &str = r#"fds=
 for fd in /proc/$$/fd/*; do

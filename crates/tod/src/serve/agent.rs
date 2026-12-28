@@ -74,7 +74,7 @@ mod configured {
     use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
     use tod_core::records::TaskId;
-    use tod_model_cli::{ChildClient, ModelCli, fits_model, fits_region};
+    use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
     use super::super::launch::hosted;
     use super::*;
@@ -168,6 +168,7 @@ mod configured {
                 home: home.to_path_buf(),
                 deadline_ms: DEADLINE_MS,
                 clock: clock.clone(),
+                attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
             Ok(Made {
