@@ -16,18 +16,42 @@ use crate::triage::route::Source;
 
 pub(super) const MOST: usize = 8;
 const CURSORS: PageLimit = PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
+const PART: usize = 100;
+const _: () = assert!(2 * PART < Alias::MAX_LEN);
 
 const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read";
+const UNTIMED: &str = "the store gave no time for the projects of TOD_PROJECTS";
 pub(super) const UNSOUND: &str =
     "a project of TOD_PROJECTS holds a scope or a cursor that differs from the triage root's";
 pub(super) const CROWDED: &str =
     "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 
+/// `share` is the project's cap in billionths of a dollar.
+///
+/// Rust reports E0616 when code outside the defining module writes to `Project::share`:
+///
+/// ```compile_fail,E0616
+/// # use tod_core::records::Cost;
+/// let cap = Cost::from_billionths(5);
+/// let mut projects = tod::serve::projects::judged(Some("acme/alpha:5".as_ref()), cap).unwrap();
+/// projects[0].share = Cost::from_billionths(0);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Project {
-    pub name: String,
-    pub share: Cost,
+    name: String,
+    share: Cost,
+}
+
+impl Project {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn share(&self) -> Cost {
+        self.share
+    }
 }
 
 #[derive(Default)]
@@ -71,7 +95,7 @@ fn project(entry: &str) -> Option<Project> {
 
 fn named(text: &str) -> bool {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-    let part = |part: &str| matches!(part.len(), 1..=100) && part.bytes().all(allowed);
+    let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
     text.split_once('/')
         .is_some_and(|(owner, name)| part(owner) && part(name))
 }
@@ -92,9 +116,13 @@ fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
 }
 
+pub(super) fn landed() -> [SourceId; 2] {
+    [Source::Held, Source::Triage].map(Source::id)
+}
+
 pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     let page = records.records_with(&IndexEntry::Source, None, CURSORS);
-    let landed = [Source::Held, Source::Triage].map(Source::id);
+    let landed = landed();
     let triage = root_of(records, &landed[1]).map(|(_, root)| root);
     let child = |scope: &Scope| {
         triage
@@ -106,11 +134,13 @@ pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
         let Record::SourceCursor(cursor) = row.into_record() else {
             return None;
         };
+        if landed.contains(&cursor.source) {
+            others.push(cursor.source);
+            continue;
+        }
         let scope = records.get(&Key::Scope(cursor.scope)).ok().flatten();
         match scope.map(Versioned::into_record) {
-            Some(Record::Scope(scope)) if child(&scope) && !landed.contains(&cursor.source) => {
-                stored.push((cursor, scope));
-            }
+            Some(Record::Scope(scope)) if child(&scope) => stored.push((cursor, scope)),
             _ => others.push(cursor.source),
         }
     }
@@ -156,13 +186,16 @@ fn pair(
 }
 
 pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Result<(), String> {
-    let listed = listed(records).filter(|listed| listed.others.len() < 3);
-    for (cursor, scope) in &listed.ok_or(UNREAD)?.stored {
-        let name = alias(scope).ok_or(UNSOUND)?;
-        let Some(project) = projects.iter().find(|project| project.name == name) else {
-            return Err(format!("TOD_PROJECTS lacks {name}, which the root holds"));
-        };
+    let landed = landed();
+    let known = |listed: &Listed| listed.others.iter().all(|other| landed.contains(other));
+    let mut passed_over = Vec::new();
+    for (cursor, scope) in listed(records).filter(known).ok_or(UNREAD)?.stored {
+        let name = alias(&scope).ok_or(UNSOUND)?;
         let cap = scope.budget.cap();
+        let Some(project) = projects.iter().find(|project| project.name == name) else {
+            passed_over.push(format!("{name}:{}", cap.billionths()));
+            continue;
+        };
         if project.share != cap {
             let cap = cap.billionths();
             return Err(format!(
@@ -175,47 +208,67 @@ pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Resul
             ));
         }
     }
-    Ok(())
+    if passed_over.is_empty() {
+        return Ok(());
+    }
+    let entries = passed_over.join(" ");
+    Err(format!(
+        "TOD_PROJECTS lacks {entries}, which the root holds"
+    ))
 }
 
 pub fn gain(
     records: &dyn RecordStore,
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     projects: &[Project],
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
     let mut lacking = Vec::new();
     for project in projects {
         let source = source(&project.name);
-        if read(&Key::SourceCursor(source.clone()))?.is_none() {
+        let mut holder = None;
+        let cursor = read(&Key::SourceCursor(source.clone()))?;
+        if let Some(Record::SourceCursor(cursor)) = cursor.map(Versioned::into_record) {
+            holder = read(&Key::Scope(cursor.scope))?.map(Versioned::into_record);
+        }
+        if !matches!(&holder, Some(Record::Scope(scope)) if alias(scope) == Some(project.name())) {
             lacking.push((project, source));
         }
     }
     if lacking.is_empty() {
         return Ok(());
     }
-    let (_, triage) = root_of(records, &Source::Triage.id()).ok_or(UNREAD)?;
-    let (root_key, spend_key) = (Key::Scope(triage.id), Key::Spend(triage.id));
-    let (root_row, spend_row) = (read(&root_key)?.ok_or(UNREAD)?, read(&spend_key)?);
+    if projects.len() > MOST {
+        return Err("TOD_PROJECTS names more than 8 projects".to_owned());
+    }
+    compared(records, projects)?;
+    let (_, root) = root_of(records, &Source::Triage.id()).ok_or(UNREAD)?;
+    let (root_key, spend_key) = (Key::Scope(root.id), Key::Spend(root.id));
+    let judged = |row: &Versioned| *row.record() == Record::Scope(root.clone());
+    let root_row = read(&root_key)?.filter(judged).ok_or(UNREAD)?;
+    let spend_row = read(&spend_key)?;
     let at = |row: &Versioned| Expect::Version(row.version());
     let mut gained = Transaction::new()
         .check(root_key, at(&root_row))
         .check(spend_key, spend_row.as_ref().map_or(Expect::Absent, at));
-    let Record::Scope(root) = root_row.into_record() else {
-        return Err(UNREAD);
-    };
     let spent = match spend_row.map(Versioned::into_record) {
         None => Some(Cost::from_billionths(0)),
         Some(Record::Spend(spend)) => spend.sum(),
-        Some(_) => return Err(UNREAD),
+        Some(_) => return Err(UNREAD.to_owned()),
     };
-    let sum = spent.and_then(|spent| summed(projects, spent));
-    if sum.is_none_or(|sum| sum > root.budget.cap()) {
-        return Err(
-            "the shares of TOD_PROJECTS and the triage root's spend sum to more than its cap",
-        );
+    let (sum, cap) = (
+        spent.and_then(|spent| summed(projects, spent)),
+        root.budget.cap(),
+    );
+    if sum.is_none_or(|sum| sum > cap) {
+        let spent = spent.map(|spent| spent.billionths().to_string());
+        let spent = spent.unwrap_or_else(|| "out of range".to_owned());
+        return Err(format!(
+            "the shares of TOD_PROJECTS and the triage root's spend, {spent}, sum to more than its cap, {}",
+            cap.billionths()
+        ));
     }
-    let now = records.now().map_err(|_| UNREAD)?;
+    let now = records.now().map_err(|_| UNTIMED)?;
     for (project, source) in lacking {
         let id = ScopeId::mint(clock.now(), entropy.next_u128())
             .filter(|id| *id != ScopeId::STORE)
@@ -225,10 +278,13 @@ pub fn gain(
             .put(Record::Scope(scope), Expect::Absent)
             .put(Record::SourceCursor(cursor), Expect::Absent);
     }
-    records.commit(gained).map_err(|error| match error {
-        CommitError::Unavailable => {
+    let answer = records.commit(gained).map_err(|error| match error {
+        CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => {
+            "the store refused the commit of the projects of TOD_PROJECTS"
+        }
+        _ => {
             "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them"
         }
-        _ => "the store refused the commit of the projects of TOD_PROJECTS",
-    })
+    });
+    Ok(answer?)
 }

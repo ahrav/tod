@@ -15,11 +15,13 @@ use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
+#[cfg(feature = "listener-https")]
+use tod_core::records::Key;
 use tod_core::records::{Authority, DeliveryId, Position, SourceCursor, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::RecordStore,
-    records::{CompartmentId, ContentHash, Key},
+    records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
@@ -357,7 +359,7 @@ fn registered_in(
 ) -> Result<CompartmentId, super::health::Refusal> {
     let refused = |found| Err(at_records(data, found));
     let listed = projects::listed(&*opened.records).unwrap_or_default();
-    let paired = listed.others == [Source::Held, Source::Triage].map(Source::id);
+    let paired = listed.others == projects::landed();
     if listed.stored.len() > projects::MOST {
         return refused(projects::CROWDED);
     }
@@ -386,12 +388,10 @@ fn placed(
 ) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
     use super::setup;
-    use crate::stores::{BLOBS, RECORDS};
-    let at = |part| data.join(part);
     let (cursor, scope) = setup::root_of(&*opened.records, source).ok_or_else(|| {
         let name = source.as_str();
         let found = format!("the cursor of {name} or its scope does not read as a root scope");
-        Refusal::new(Reason::Stores, at(RECORDS).display(), found)
+        at_records(data, found)
     })?;
     let compartment = CompartmentId::of(scope.id);
     let own = Authority::empty().with_read(compartment);
@@ -403,7 +403,7 @@ fn placed(
         && (!paired || scope.authority == own);
     if !placed {
         let found = "the registration names another compartment, grant or publish set";
-        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
+        return Err(at_records(data, found));
     }
     let found = match opened.blobs.get(compartment, &ContentHash::of(&[])) {
         Ok(Some(bytes)) if bytes.is_empty() => None,
@@ -413,7 +413,8 @@ fn placed(
     };
     if let Some(found) = found {
         let found = format!("the blob of no bytes does not read back: {found}");
-        return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
+        let blobs = data.join(crate::stores::BLOBS);
+        return Err(Refusal::new(Reason::Stores, blobs.display(), found));
     }
     spooled(data, opened, &cursor, health)?;
     Ok(compartment)

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,6 @@ const UNSOUND: &str =
 const CROWDED: &str = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 const UNKNOWN: &str =
     "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
-const OVER: &str =
-    "the shares of TOD_PROJECTS and the triage root's spend sum to more than its cap";
 const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
 
 const ALPHA: &str = "acme/alpha";
@@ -129,6 +128,7 @@ fn child() {
         "none" => {}
         "store held" => behind = Some(write_lock),
         "scope moved" => behind = Some(orphaned),
+        "intake damaged" => behind = Some(damaged),
         "intake unread" => {
             names = Names::default();
             behind = Some(damaged);
@@ -159,8 +159,7 @@ fn child() {
 
 fn killed(stop: Stop<'_>) {
     if let Stop::Written(Status::Healthy) = stop {
-        // SAFETY: both calls take integers and touch no memory of this process.
-        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        support::signal(std::process::id(), libc::SIGKILL);
     }
 }
 
@@ -617,14 +616,24 @@ fn a_third_cursor_whose_scope_is_no_child_of_the_triage_root_reads_the_landed_co
 #[test]
 fn a_stored_project_that_the_configuration_lacks_or_gives_another_share_ends_a_start_alone() {
     let case = standing("projects-compared-both", &both());
-    for (projects, name) in [(B, ALPHA), (A, BETA)] {
-        let found = format!("TOD_PROJECTS lacks {name}, which the root holds");
+    for (projects, entry) in [(B, A), (A, B)] {
+        let found = format!("TOD_PROJECTS lacks {entry}, which the root holds");
         refuses(&case, &format!("none|{projects}"), &found);
     }
+    let line = refused(&case, "none|", &LINE);
+    let entries = line.strip_prefix(&format!(
+        "tod serve: {}",
+        at_records(&case, "TOD_PROJECTS lacks ")
+    ));
+    let entries = entries.and_then(|line| line.strip_suffix(", which the root holds"));
+    let entries = entries.unwrap_or_else(|| panic!("{line}"));
+    assert_eq!(entries.split(' ').collect::<BTreeSet<_>>(), [A, B].into());
+    let before = stood(&case).rows;
+    assert_eq!(served(&case, names(entries)), before, "the printed entries");
     case.finish();
     let case = standing("projects-compared", A);
     admitted(&case);
-    let lacks = "TOD_PROJECTS lacks acme/alpha, which the root holds";
+    let lacks = "TOD_PROJECTS lacks acme/alpha:5000000000, which the root holds";
     let share = "the share of acme/alpha in TOD_PROJECTS differs from the stored cap, 5000000000";
     let rows = [
         ("", lacks),
@@ -651,13 +660,48 @@ fn a_stored_project_that_stops_reading_behind_the_check_ends_the_start_ahead_of_
     case.finish();
 }
 
+fn counted(case: &Case, sql: &str) -> i64 {
+    let sql = format!("SELECT count(*) FROM record WHERE {sql}");
+    let count = store(&case.layout()).query_row(&sql, [], |row| row.get(0));
+    count.expect("a count of rows")
+}
+
 #[test]
-fn an_unconfigured_start_compares_no_project() {
+fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
+    let case = standing("projects-unlisted", A);
+    let line = refused(&case, &format!("intake damaged|{}", both()), &LINE);
+    let found = "the rows that TOD_PROJECTS is compared with did not read";
+    assert_eq!(line, format!("tod serve: {}", at_records(&case, found)));
+    let status = support::status(&case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    assert_eq!(counted(&case, "kind = 10"), 3, "no cursor of the gain");
+    case.finish();
     let case = Case::new("projects-unconfigured");
     served(&case, Names::default());
     let ran = spawned(&case, "intake unread|", &LINE);
     let out = String::from_utf8_lossy(&ran.stdout);
     assert!(out.contains(tod::serve::STARTED), "{ran:?}");
+    let damaged = counted(&case, "kind = 10 AND body = x'00'");
+    assert_eq!(damaged, 1, "the cursor of intake");
+    case.finish();
+}
+
+#[test]
+fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_it() {
+    let case = standing("projects-status", &both());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("status").arg(case.layout().data());
+    let ran = support::ran_with(command, "status", "");
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    let out = String::from_utf8(ran.stdout).expect("UTF-8");
+    for name in [ALPHA, BETA] {
+        let label = label(name);
+        let lines: Vec<_> = out.lines().filter(|line| line.contains(&label)).collect();
+        let opens = format!("source={label} state=stale ");
+        assert!(lines.len() == 1 && lines[0].starts_with(&opens), "{out}");
+    }
+    let control = "alert kind=stale subject=triage ";
+    assert!(out.lines().any(|line| line.starts_with(control)), "{out}");
     case.finish();
 }
 
@@ -725,10 +769,11 @@ fn spent(case: &Case, settled: u64, held: u64) {
 fn a_gain_that_the_triage_root_s_spend_leaves_no_room_for_ends_the_start() {
     let case = standing("projects-spent", A);
     spent(&case, 20, 10);
+    let over = "the shares of TOD_PROJECTS and the triage root's spend, 30, sum to more than its cap, 9000000000";
     refuses(
         &case,
         "none|acme/alpha:5000000000 acme/beta:3999999971",
-        OVER,
+        over,
     );
     let room = names("acme/alpha:5000000000 acme/beta:3999999970");
     assert_eq!(counts(&served(&case, room.clone())), (4, 4));

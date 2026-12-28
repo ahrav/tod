@@ -47,24 +47,31 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    that line too.
 3. The landed refusals of the two admitted connections, of the client's home, of the listener's three reads, of the bind,
    of the launcher, of the descriptor check and of the stored cap.
-4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`: stored rows that do not read,
-   a stored project that the name lacks, another share, another label. It reads the cursors again, so a configured start
-   with the name absent also ends there where that read fails.
+4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`: stored rows that do not read
+   or a cursor beside the two whose scope is no child of the triage root, another share, another label, and stored
+   projects that the name lacks. One line names every project that the name lacks as `name:cap`, the form of an entry. It
+   reads the cursors again, so a configured start with the name absent also ends there where that read fails.
 5. The landed refusals of the agent's directories, of the worker, of the listener's workers and of the start line's
    writer.
-6. The gain: rows that do not read, the sum above the cap, a scope id that is not minted, then its commit.
+6. The gain, where a project is lacking: more than 8 projects in its list, the comparison of row 4 again, rows that do
+   not read or a triage scope that changed behind its judgment, the sum above the cap, a store time that does not read, a
+   scope id that is not minted, then its commit.
 7. The settled write of the health file, which no refusal of this ticket follows.
 
 This ticket's own lines of rows 2, 4 and 6 have the form `stores: <data>/records: <found>`. `<found>` is a fixed text
-that names `TOD_PROJECTS` and can hold a project's name and its stored cap. It holds no path and no text of the engine.
+that names `TOD_PROJECTS` and can hold a project's name, its stored cap, and the triage root's spend and cap. It holds no
+path and no text of the engine.
 The project's name comes from an alias that the check admitted in the form of a name. The landed checks keep their own
 entries, such as `spool: <data>/spool: <found>` for a project's cursor that the spool does not cover.
 
 ## The gain
 
-`serve::projects::gain` reads the cursor of each configured project. Where each stands it makes no commit. Otherwise it
-reads the Scope row and the Spend row of the triage root and sums every configured share with what the Spend row has
-settled and holds. A sum above the triage root's cap ends the start. One commit then puts both rows of every project that
+`serve::projects::gain` reads the cursor of each configured project and the scope that the cursor names. A project stands
+where that scope's one alias is its name. Where each stands it makes no commit. Otherwise it compares the stored projects
+with its whole list, so its sum covers every stored share for a caller that ran no comparison. The root's lock keeps
+another process from adding a project between that comparison and the commit. It then reads the Scope row and the Spend
+row of the triage root, asks that the Scope row equal the one judged as a root, and sums every configured share with what
+the Spend row has settled and holds. A sum above the triage root's cap ends the start. One commit then puts both rows of every project that
 the root lacks, each `Expect::Absent`, and checks the two rows of the triage root at the versions read, an absent Spend
 row as absent. It holds at most 16 puts and 2 checks. A fresh root is made as before and gains its projects by the same
 commit.
@@ -106,7 +113,9 @@ way back, and neither is this build's `tod replace-spool`, which reads no projec
   apart for writes and spend alone.
 - **SL9.** Names are compared byte for byte, so two spellings that differ in case are two projects with two labels.
 - Two names whose labels collide in 96 bits have no line of their own. Where a start gains both, its commit puts one key
-  twice and the store refuses it. Where one of them is stored, the gain finds that cursor and writes no row for the other.
+  twice and the store refuses it. Where one of them is stored, the gain puts the other's cursor at a key that stands, and
+  the store refuses it. No case holds two such names, since none is known: a case plants a cursor at the label of a name
+  over the scope of another.
 - No worker of this build reads a project's source, so 60 seconds behind the gain `tod status` prints `state=stale` for
   each project's source of a sound root. It ends at status 0 and raises no alert for them.
 - A build from before this ticket runs the registration's check at `serve`, at `tod status` and at `tod replace-spool`

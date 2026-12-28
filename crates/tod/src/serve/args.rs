@@ -43,7 +43,11 @@ pub struct Args {
     region: Region,
     secret: Option<Reference>,
     pub agent: Option<(Agent, OnLaunch)>,
-    pub projects: Vec<Project>,
+    #[cfg_attr(
+        not(all(feature = "host-os", feature = "listener-https")),
+        allow(dead_code, reason = "`wire` and `served` alone read the projects")
+    )]
+    pub(super) projects: Vec<Project>,
 }
 
 impl Args {
