@@ -1839,6 +1839,9 @@ fn walk(
     let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
     for at in (behind.start..end).step_by(size(u64::MAX)) {
+        if failed && more > 1 {
+            return Ok(true);
+        }
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {

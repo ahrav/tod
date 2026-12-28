@@ -1304,6 +1304,51 @@ fn a_told_mark_at_a_pieces_edge_refuses_at_the_next_pieces_first_frame_that_chai
     }
 }
 
+#[test]
+fn a_decided_refusal_reads_no_further_piece_and_stands_ahead_of_its_failed_read() {
+    use recorded::unnoted::WALKED;
+    const PIECE: usize = (1 << 20) / 536;
+    const PIECES: usize = 4;
+    let offset = |piece: usize| (32 + piece * PIECE * 536) as u64;
+    for (letters, sound, refused, read, what) in [
+        ("2p", 1, true, 1, "an unmarked frame decides"),
+        ("2", 1, true, 2, "a piece of zeros decides"),
+        (
+            "2",
+            2,
+            true,
+            3,
+            "a piece with no failing frame ahead of the zeros",
+        ),
+        ("2", PIECES, false, PIECES, "two told and no failing frame"),
+        ("1p", 1, false, PIECES, "one told append"),
+        ("f", 1, false, PIECES, "zeros alone"),
+    ] {
+        let rest = "f".repeat(sound * PIECE - letters.len());
+        let mut log = made(false, &format!("{letters}{rest}"));
+        log.resize(32 + PIECES * PIECE * 536, 0);
+        WALKED.set(Some(Vec::new()));
+        let answer = walked(&log, log.len(), 0);
+        let calls = WALKED.take().expect("the armed list");
+        assert_eq!(answer.ok(), Some(refused), "{what}");
+        let calls: Vec<_> = calls.into_iter().map(|call| call.1).collect();
+        let expected: Vec<_> = (0..read).map(offset).collect();
+        assert_eq!(calls, expected, "the pieces read: {what}");
+        for piece in 0..PIECES {
+            recorded::FAULT.set(Some(("read", offset(piece), 5)));
+            let answer = walked(&log, log.len(), 0);
+            recorded::FAULT.set(None);
+            let answer = answer.map_err(|error| error.raw_os_error());
+            let expected = if piece < read {
+                Err(Some(5))
+            } else {
+                Ok(refused)
+            };
+            assert_eq!(answer, expected, "{what}; a failed read of piece {piece}");
+        }
+    }
+}
+
 struct FailedSum;
 
 impl Aggregate<(), i64> for FailedSum {

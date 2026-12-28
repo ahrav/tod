@@ -21,8 +21,9 @@ connection.
 
 1. **The walk.** Under the step's `BEGIN IMMEDIATE`, behind the landed checks of the index header, the log's length and
    the log's header, and ahead of the step's first write of the log, the step reads the log's whole frames from the count
-   to the file's end, in pieces of whole frames of at most 1 MiB. It reads none where the log header's salts are not the
-   index's: at a count of 0 the step then passes as landed, and above 0 it refuses as landed.
+   to the file's end, in pieces of whole frames of at most 1 MiB. Where a piece decides the refusal of point 7, the walk
+   ends with that piece. It reads none where the log header's salts are not the index's: at a count of 0 the step then
+   passes as landed, and above 0 it refuses as landed.
 2. **A chained frame.** A frame chains where its salts are the index's, its page number is above 0 and its stored sum,
    its bytes 16 to 23, equals the sum continued over its first 8 bytes and its page. The sum starts as the index header's
    sum of the last admitted frame, and at a count of 0 as the log header's own.
@@ -42,9 +43,11 @@ connection.
    takes more than 3 bytes, or a pointer, a header or a field ends past the page; and a page whose sum passes 64 bits. No
    such page fails the step.
 7. **The refusal's condition.** The walk refuses the open at a mark behind a failing frame, the failing frame's own mark
-   field among them, where told more is above 1. It refuses at its end where it met a failing frame and told more is
-   above 1. It also keeps one state of the last mark behind the latest failing frame: whether told more was above 0
-   there, and whether the marked frame chained. A mark is judged by that state first and sets it then. Where told more
+   field among them, where told more is above 1. Where it met a failing frame and told more is above 1, it returns the
+   refusal ahead of each further piece's read, and at its end for the last piece. A piece of zeros counts as a failing
+   frame here. The walk goes on where it met no failing frame, and behind a piece of zeros where told more is at most 1.
+   It also keeps one state of the last mark behind the latest failing frame: whether told more was above 0 there, and
+   whether the marked frame chained. A mark is judged by that state first and sets it then. Where told more
    was above 0, the open is refused at a later commit's chained mark. Where the marked frame chained too, the open is
    refused at the next frame that chains, with a mark or without one. A failing frame's own mark leads to the first of
    these two refusals alone, so a stale mark in a torn header refuses at a later mark and at no frame ahead of it. A
@@ -52,7 +55,9 @@ connection.
    stays behind both. The state is carried across the edges of pieces.
 
 A failed read of a frame answers the system's error at "sync the spool's log", as the step's other failed reads of the
-log do. A failed read of the three values that ends the step's transaction, as an I/O error does, answers the engine's
+log do. That holds for the piece that would decide a refusal and for each piece ahead of it. A piece behind the deciding
+one is not read, so the refusal stands ahead of a failed read there. A failed read of the three values that ends the
+step's transaction, as an I/O error does, answers the engine's
 code at "empty the spool's log": the step no longer holds the write lock, and it writes nothing without it.
 
 A failed read of the three values that leaves the transaction open refuses the open behind the comparison. The step walks
@@ -256,7 +261,8 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   out two appends in 12 of 44 logs, and the open refused the other 32.
 - A log cut short is a shorter log, and frames that someone forged to the log's salts are refused. The second is read,
   not laid.
-- A piece of the log that is a hole of the file is read like any other. An open beside a sparse log at the frame bound
+- A piece of the log that is a hole of the file is read like any other where no refusal is decided ahead of it. An open
+  beside a sparse log at the frame bound
   reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug build, and 1.1 TB at the spool's own
   page of 4,096 bytes, not laid. The read runs under the step's write lock and the directory's locks. Another open that
   waits for them gives up after 5 seconds with an error at "hold the live spool", and the read goes on. The spool's writes
@@ -341,10 +347,11 @@ alone; for the record store and the blob store each sentence stands as their own
   whose salts are the index's passes where the read of the three values passes and the walk of the frames behind it
   refuses nothing.
 - Line 28: "A failed read of the length or of the header, an early end among them, answers the system's error." Now: so
-  does a failed read of a frame behind the count.
+  does a failed read of a frame behind the count, in each piece up to the one that decides a refusal.
 - Lines 41 to 42: "Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the log's
   length and, of a log of 32 bytes or more, a read of its 32 bytes." Now: where the log header's salts are the index's,
-  the cost also holds one statement that reads the three values and a read of the whole frames behind the count. A frame
+  the cost also holds one statement that reads the three values and a read of the whole frames behind the count, up to
+  the piece that decides a refusal. A frame
   costs one checksum behind a chained frame, two behind a first failing frame and three behind further ones. A piece of
   zeros costs one comparison.
 - Lines 51 to 54: "Where the index header passes its checks and holds an `iVersion` of `3_007_000` and an `mxFrame` of 0,
