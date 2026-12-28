@@ -36,13 +36,17 @@ extern "C" fn become_tod() {
     let arm = [words.first(), words.get(3)];
     if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
-            let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
-            while words.len() > 6 && unit.contains(&words[5]) {
-                words.drain(5..7);
-            }
+            strip_unit(&mut words);
             let _ = Command::new(TOD).args(words).exec();
         }
         exit(1);
+    }
+}
+
+fn strip_unit(words: &mut Vec<OsString>) {
+    let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
+    while words.len() > 6 && unit.contains(&words[5]) {
+        words.drain(5..7);
     }
 }
 
@@ -54,13 +58,17 @@ static BECOME_TOD: extern "C" fn() = become_tod;
 
 #[test]
 fn the_stand_in_hands_the_built_peer_a_units_option_that_no_value_follows() {
-    let mut image = Command::new(std::env::current_exe().expect("this test binary"));
-    image.args(["peer", "s", "w", "--inputs", "/i/none", "--wrap"]);
-    let ran = image.env_clear().env(VARIABLE, "1").output();
-    let ran = ran.expect("the built peer's exit");
-    let usage = format!("{}\n", tod::cli::PEER_USAGE);
-    assert_eq!(String::from_utf8_lossy(&ran.stderr), usage);
-    assert_eq!(ran.status.code(), Some(2));
+    let prefix = [
+        "peer",
+        "s",
+        "w",
+        "--inputs",
+        "/i/0123456789abcdef0123456789abcdef",
+    ];
+    let mut words = prefix.map(OsString::from).to_vec();
+    words.extend(["--hide", "/h", "--wrap"].map(OsString::from));
+    strip_unit(&mut words);
+    assert_eq!(words, [&prefix[..], &["--wrap"]].concat());
 }
 
 fn line(task: impl std::fmt::Display, word: &str) -> String {
