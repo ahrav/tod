@@ -18,6 +18,7 @@ session is handed, the seed's text form included, the publish set's check, the h
 of the goal file; a review round's fix under the form, with its case, does not. Neither reading started a unit, a placed program or a provider's
 call, so the bounds that name a unit stay a host's readings (the lines DH-2 to DH-6 of issue 533), and no session of a real program starts on a
 deployment ahead of them. The changed goal file's score on the campaign's evaluation stood open at both readings, and no line lands ahead of it.
+Behind the second reading a fix of the second review round, at `67b4c3a1`, made the service's launch create its two directories with no removal.
 
 ## What a session is handed
 
