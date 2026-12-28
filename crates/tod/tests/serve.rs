@@ -12510,7 +12510,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(made.expect("mkfifo runs").success(), "a pipe at its name");
             };
             let read_failed = |kind: &str| format!("a read failed: {kind}");
-            let rows: [(&str, Lay<'_>); 13] = [
+            let rows: [(&str, Lay<'_>); 14] = [
                 ("no record store", &|main| fs::remove_file(main).unwrap()),
                 ("page size 8192", &|main| lay(main, 16, &[0x20, 0])),
                 ("layout 3", &|main| {
@@ -12541,13 +12541,16 @@ mod the_status_judges_a_root_as_a_start_does {
                     pipe(&log_of(main));
                 }),
                 (&read_failed("invalid input parameter"), &pipe),
+                ("a rollback journal", &|main| {
+                    fs::write(beside(main, "-journal"), [0; 512]).unwrap();
+                }),
                 (&read_failed("invalid input parameter"), &|main| {
                     fs::remove_file(log_of(main)).unwrap();
                     fs::create_dir(log_of(main)).unwrap();
                 }),
             ];
             for (reason, unjudge) in rows {
-                for suffix in ["", "-wal", "-shm"] {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
                     let _ = fs::remove_file(beside(&main, suffix));
                 }
                 fs::write(&main, &rested).expect("the main file");
@@ -12820,7 +12823,44 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
-        const STEPS: [&str; 19] = [
+        #[test]
+        fn a_rollback_journal_beside_a_listed_main_file_is_not_judged() {
+            let (case, data, main) = root("check-journal");
+            let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            let compartment = compartment(&case);
+            log_a_row(&main);
+            let (whole, calls) = stepped(&case, &data, &[]);
+            assert_eq!(whole.0, Some(0), "the control");
+            let journal = refusal("not judged: a rollback journal");
+            for main in [&main, &compartment, &spool] {
+                let name = beside(main, "-journal");
+                fs::write(&name, "").expect("an empty file at the journal's name");
+                assert_eq!(said(&case, &data), journal, "{name:?}: an empty file");
+                fs::remove_file(&name).expect("the file goes");
+                symlink("absent", &name).expect("a link at the journal's name");
+                assert_eq!(said(&case, &data), journal, "{name:?}: a link to nothing");
+                fs::remove_file(&name).expect("the link goes");
+            }
+            let name = beside(&main, "-journal");
+            let lay = || fs::write(&name, "").expect("a journal");
+            let clear = || fs::remove_file(&name).expect("the journal goes");
+            let second_look = last(&calls, libc::SYS_statx, FILE_NAME);
+            let acts: [Act<'_>; 2] = [(second_look, &lay), ((libc::SYS_exit_group, "", 1), &clear)];
+            let changed = refusal("not judged: a file changed under the walk");
+            assert_eq!(stepped(&case, &data, &acts).0, changed, "under the walk");
+
+            lay();
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&spool);
+            let told = said(&case, &data).2;
+            assert!(told.starts_with("tod check: spool: the main"), "{told}");
+            fs::remove_file(log_of(&spool)).expect("the later log is taken away");
+            fs::remove_file(&main).expect("the main file goes");
+            let none = refusal("not judged: no record store");
+            assert_eq!(said(&case, &data), none, "a journal beside no main file");
+            case.finish();
+        }
+
+        const STEPS: [&str; 20] = [
             "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
             "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
@@ -12833,11 +12873,12 @@ mod the_status_judges_a_root_as_a_start_does {
             "let mains: Vec<_> = mains.into_iter().map(pin).collect();",
             "let main = store.join(tod_store_sqlite::FILE_NAME);",
             "let stamps = || stores::stamps(&main)",
-            "let ahead = stamps()?;",
-            "for pair in &mains {\n        for suffix in [\"\", \"-wal\", \"-shm\"] {\n            opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));\n        }\n    }",
+            "let ahead = stamps()?;\n    let mut journal = ahead[3].is_some();",
+            "for pair in &mains {\n        for suffix in [\"\", \"-wal\", \"-shm\"] {\n            opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));\n        }\n        let look = stores::stamps(pair).map_err(unread);\n        let look = look.map(|found| journal |= *pair != main && found[3].is_some());\n        opened = opened.and(look);\n    }",
             ".read_pairs(&mains)",
             "let file = open(&main)?",
             "opened?;",
+            "if journal {\n        return Err(unjudged(\"a rollback journal\"));\n    }",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
             "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];

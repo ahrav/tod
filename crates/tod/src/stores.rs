@@ -574,14 +574,14 @@ pub fn stamp(at: &Metadata) -> Stamp {
     (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
 }
 
-/// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
+/// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
-pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
+pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
     let read = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         found => found.map(|at| Some(stamp(&at))),
     };
-    Ok([read("")?, read("-wal")?, read("-shm")?])
+    Ok([read("")?, read("-wal")?, read("-shm")?, read("-journal")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -2562,11 +2562,17 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told() {
+    fn a_moved_inode_length_or_time_of_change_of_each_of_the_four_names_is_told() {
         let case = scratch("stamps");
         let main = case.path().join("store.db");
-        let names = ["store.db", "store.db-wal", "store.db-shm"].map(|name| case.path().join(name));
-        assert_eq!(stamps(&main).expect("three absent names"), [None; 3]);
+        let names = [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+        ];
+        let names = names.map(|name| case.path().join(name));
+        assert_eq!(stamps(&main).expect("four absent names"), [None; 4]);
         for (at, name) in names.iter().enumerate() {
             let file = File::create(name).expect("a file of the store");
             file.set_len(at as u64 + 1).expect("the file's length");
@@ -2579,10 +2585,10 @@ mod tests {
             assert_ne!(found.mtime(), seconds, "the two times differ");
             Some((found.ino(), found.size(), seconds, nanos))
         });
-        assert_eq!(stamps(&main).expect("three files"), made);
+        assert_eq!(stamps(&main).expect("four files"), made);
         let other = case.path().join("other");
         for (at, name) in names.iter().enumerate() {
-            let read = || stamps(&main).expect("three files")[at].expect("a stamp");
+            let read = || stamps(&main).expect("four files")[at].expect("a stamp");
             let first = read();
             let file = File::options().append(true).open(name);
             let longer = file.and_then(|mut file| file.write_all(b"x"));

@@ -404,11 +404,15 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let main = store.join(tod_store_sqlite::FILE_NAME);
     let stamps = || stores::stamps(&main).map_err(unread);
     let ahead = stamps()?;
+    let mut journal = ahead[3].is_some();
     let mut opened = Ok(());
     for pair in &mains {
         for suffix in ["", "-wal", "-shm"] {
             opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));
         }
+        let look = stores::stamps(pair).map_err(unread);
+        let look = look.map(|found| journal |= *pair != main && found[3].is_some());
+        opened = opened.and(look);
     }
     if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
         let store = told_main.iter().nth_back(1).filter(|_| *told_main != main);
@@ -417,6 +421,9 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     }
     let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
     opened?;
+    if journal {
+        return Err(unjudged("a rollback journal"));
+    }
     let log = open(&stores::beside(&main, "-wal"))?;
     let walked = tod_store_sqlite::read_trees(&file, log.as_ref());
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
