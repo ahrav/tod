@@ -489,3 +489,92 @@ fn a_second_project_with_no_scope_id_of_its_own_ends_the_gain_ahead_of_its_commi
         assert_eq!(root.rows(), before, "{second}");
     }
 }
+
+struct Behind {
+    family: Arc<InMemoryPorts>,
+    at: usize,
+    reads: AtomicUsize,
+    act: Mutex<Option<Act>>,
+    commits: AtomicUsize,
+}
+
+impl Engine for Behind {
+    fn before(&self, _: SlotId, call: &Call) -> Grant {
+        if call.method == Method::Commit {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+        }
+        Grant::Proceed
+    }
+
+    fn after(&self, _: SlotId, call: &Call, _: &Outcome) {
+        let read = call.method == Method::Get;
+        if read && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            let act = self.act.lock().expect("the act").take();
+            act.expect("one act")(self.family.record_store());
+        }
+    }
+
+    fn start(&self, _: SlotId, _: &Verb, _: Option<&Lease>) {}
+
+    fn end(&self, _: SlotId, _: &Verb, _: Option<&Probe>) {}
+
+    fn local(&self, _: SlotId) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_row_that_moves_behind_the_gain_s_fourth_read_refuses_the_gain() {
+    let root = Root::new();
+    let (scope, first) = (Key::Scope(root.id), root.spent(1, 1));
+    let absent = move |records: &InMemoryRecordStore| {
+        let put = Transaction::new().put(first, Expect::Absent);
+        records.commit(put).expect("a first spend");
+    };
+    let rows: [(&str, Act); 2] = [
+        ("the scope", Box::new(move |records| moved(records, &scope))),
+        ("the absent spend", Box::new(absent)),
+    ];
+    for (moves, act) in rows {
+        let root = Root::new();
+        let behind = Arc::new(Behind {
+            family: Arc::clone(&root.family),
+            at: 4,
+            reads: AtomicUsize::new(0),
+            act: Mutex::new(Some(act)),
+            commits: AtomicUsize::new(0),
+        });
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), behind.clone());
+        let ids = (&*ports.clock, &*ports.entropy);
+        let answer = gain(&*ports.record_store, ids, &projects(&[A]));
+        let moved = behind.act.lock().expect("the act").is_none();
+        assert!(moved, "{moves}: the gain makes four reads");
+        let commits = behind.commits.load(Ordering::SeqCst);
+        assert_eq!((answer, commits), (no(REFUSED), 1), "{moves}");
+        let scopes = root.family.record_store().scan(RecordKind::Scope);
+        assert_eq!(scopes.expect("a scan").len(), 1, "{moves}: no project");
+    }
+}
+
+#[test]
+fn a_gain_gives_a_project_the_compartment_and_the_authority_that_the_triage_root_s_row_holds() {
+    let root = Root::new();
+    let mut own = root.root();
+    let other = ScopeId::mint(Timestamp::from_millis(2), 7).expect("an id");
+    let elsewhere = CompartmentId::of(other);
+    let further = DestinationId::new("another").expect("a destination");
+    own.compartment = elsewhere;
+    own.authority = own.authority.with_read(elsewhere).with_publish(further);
+    let held = Transaction::new().put(Record::Scope(own.clone()), Expect::Version(1));
+    root.family
+        .record_store()
+        .commit(held)
+        .expect("the root's row");
+    assert_eq!(root.gain(&[A]).0, Ok(()));
+    let (scope, cursor) = root.project(A.0);
+    assert_eq!(
+        (scope.compartment, cursor.compartment),
+        (elsewhere, elsewhere)
+    );
+    assert_eq!(scope.authority, own.authority);
+}

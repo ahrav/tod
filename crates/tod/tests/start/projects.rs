@@ -1056,3 +1056,85 @@ fn project_replacement(pending: bool) {
     }
     case.finish();
 }
+
+#[test]
+fn a_project_whose_alias_holds_a_space_ends_a_start_and_both_words() {
+    let case = standing("projects-spaced", &both());
+    let (_, mut scope) = pair(&case, ALPHA);
+    scope.aliases = aliases(&["acme/al pha"]);
+    put(&opened(&case), Record::Scope(scope));
+    refused_everywhere(&case, &both(), UNSOUND);
+    case.finish();
+}
+
+#[test]
+fn a_stored_cap_that_differs_ends_a_start_ahead_of_the_comparison_with_the_name() {
+    let case = standing("projects-cap-first", A);
+    refuses(&case, &format!("cap|{B}"), OTHER_CAP);
+    case.finish();
+}
+
+#[test]
+fn a_ninth_project_ends_a_start_and_both_words_ahead_of_a_project_that_differs() {
+    let case = standing("projects-crowded-first", A);
+    crowded(&case, 0..8);
+    let (_, mut scope) = pair(&case, ALPHA);
+    scope.goal_version = GoalVersion::INITIAL.successor().expect("a version");
+    put(&opened(&case), Record::Scope(scope));
+    refused_everywhere(&case, A, CROWDED);
+    case.finish();
+}
+
+#[test]
+fn a_project_that_differs_ends_a_start_and_both_words_ahead_of_its_cursor_past_the_spool() {
+    let case = standing("projects-differs-first", &both());
+    let (mut cursor, mut scope) = pair(&case, ALPHA);
+    let last = stood(&case).positions[2].0.get();
+    cursor.position = Position::new(last + 1).expect("a position");
+    scope.goal_version = GoalVersion::INITIAL.successor().expect("a version");
+    let records = opened(&case);
+    put(&records, Record::Scope(scope));
+    put(&records, Record::SourceCursor(cursor));
+    drop(records);
+    refused_everywhere(&case, &both(), UNSOUND);
+    case.finish();
+}
+
+fn past_the_spool(case: &Case, source: &str, at: usize) -> String {
+    let last = stood(case).positions[at].0.get();
+    let records = opened(case);
+    let (_, mut scope) = configured::registered(&records, &label(ALPHA));
+    scope.goal_version = GoalVersion::INITIAL.successor().expect("a version");
+    let (mut cursor, _) = configured::registered(&records, source);
+    cursor.position = Position::new(last + 1).expect("a position");
+    put(&records, Record::Scope(scope));
+    put(&records, Record::SourceCursor(cursor));
+    let above = last + 1;
+    format!("the stored cursor {above} stands past the last position {last}")
+}
+
+#[test]
+fn a_triage_cursor_past_the_spool_ends_a_start_and_both_words_ahead_of_a_project_that_differs() {
+    let case = standing("projects-triage-first", &both());
+    let found = past_the_spool(&case, "triage", 1);
+    let before = stood(&case);
+    let spool = case.layout().data().join(SPOOL);
+    let line = format!("spool: {}: {found}", spool.display());
+    for (code, said) in words(&case) {
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.ends_with(&format!("{line}\n")), "{said}");
+    }
+    let refused = refused(&case, &format!("none|{}", both()), &LINE);
+    assert_eq!(refused, format!("tod serve: {line}"));
+    assert_eq!(support::status(&case.layout()), support::unhealthy("spool"));
+    assert_eq!(stood(&case), before);
+    case.finish();
+}
+
+#[test]
+fn a_project_that_differs_ends_a_start_and_both_words_ahead_of_an_intake_cursor_past_the_spool() {
+    let case = standing("projects-intake-last", &both());
+    past_the_spool(&case, "intake", 0);
+    refused_everywhere(&case, &both(), UNSOUND);
+    case.finish();
+}
