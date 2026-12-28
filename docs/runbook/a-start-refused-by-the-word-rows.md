@@ -351,6 +351,16 @@ verdict on the root: take it as any other end below. Where the shell answers wit
 again by "Set the names", and run the command again. At every end write the status and the whole line into the deployment's
 record.
 
+Wherever an end below, of this word or of a later one of this step, has you lay the mark again, the unit is stopped first.
+Then run the command of act 1. At its status 0, or where it answers `File exists`, make the entry durable (not played):
+
+    : "${data:?}" && xfs_io -r -c fsync "${data%/*}"
+
+Good end: status 0 with no line. Behind it the mark outlasts a restart of the host. At any other end of either command keep
+the unit stopped, and record that the mark is not shown to last. The mark bars no start that was under way ahead of it, so
+whatever starts the unit stays held off beside it. This is for a mark that you lay again: act 1 itself stops where a mark
+stands already.
+
 - **Good end:** status 0 with one line that opens with `check records=whole`. Go on with `tod status`.
 - **Status 3:** another process held the lease, so a start may have come first, and the root may no longer be as laid. End
   that start and lay the copy again: act as the paragraph above says for a start that came inside a laying, which keeps the
@@ -359,8 +369,8 @@ record.
   opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the record store. Go
   on with `tod status`.
 - **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
-  Then lay the mark again by the command of act 1, and stop, with every directory kept. Where the unit may have run, record
-  that too: arrivals that it answered stand in this directory alone.
+  Then lay the mark again, and stop, with every directory kept. Record that the unit may have run, unless the deployment's
+  record shows that whatever starts it was held off since act 5: arrivals that it answered stand in this directory alone.
 
 The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
 that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its
@@ -388,8 +398,8 @@ of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Wher
 you cannot tell, that line counts as any other end.
 
 At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. Where the unit may have run, as at status 3, record that too. A copy that lacks keys passes
-all three reads.
+stop, with every directory kept. Record that the unit may have run by the rule of any other end of `tod check` above. A copy
+that lacks keys passes all three reads.
 
 The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
@@ -645,7 +655,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** the word `tod check` and its ends; the longer texts of `index` and `tail`, a refusal that says that a
+**Not measured:** the word `tod check` and its ends; the command that makes a mark durable; the longer texts of `index` and
+`tail`, a refusal that says that a
 store's log does not stand on the volume, a refusal for a failed cut of an index, the rule on an older build in "The
 state", and a refusal behind the cut
 of a store's index, none of which a play of these lines met

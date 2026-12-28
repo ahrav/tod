@@ -146,9 +146,11 @@ Then, as the user that the service runs as:
 
 Good end: status 0. Any other end: stop. The last directory is the mark of step 6, act 1: while it stands, a start and
 `tod status` on this root are refused. It bars no start that was under way ahead of it, and a restart of the host ahead of
-the good end of the flush can lose it. Where the host restarted ahead of step 7, take step 1 on both units, lay the mark
-again where it is gone, record the path as discarded, and take this point again with another `<new>`. Where the mark was
-taken away ahead of that restart, a start can have run on this root: act as at status 3 of `tod check` below instead.
+the good end of the flush can lose it. Where the host restarted ahead of step 7, take step 1 on both units, and write down
+whether the mark stands and whether you had taken it away. Where it stands, you had not taken it away, and the
+deployment's record shows no start on this root, record the path as discarded, and take this point again with another
+`<new>`. Where it is gone, by the restart or by you, or where it stands again though you had taken it away, a start can have
+run on this root: act as at status 3 of `tod check` below instead.
 
 Then take point 2 on `"$new/var/tod"`. Open the flush session by
 `: "${new:?}" && xfs_io -r "$new/var/tod"`, with `new` set in that terminal first. For the room, compare
@@ -174,16 +176,24 @@ configuration names (these lines are not played):
 It prints nothing until it ends. Let it end: no time counts as hung. Its memory grows with the rows of the record store. An
 end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every end
 write the status and the whole line into the deployment's record. This command lays the mark again where an end below asks
-for it:
+for it, once the new unit is stopped:
 
     : "${new:?}" && mkdir "$new/var/tod/restoring"
 
-Good end: status 0. Where it answers `File exists`, an entry stands at that name already and is the mark: leave it as it is,
-and go on with the act that sent you here. Any other end: stop with the new unit held off, and take no further copy, since
-nothing shows that this root has its mark.
+Good end: status 0. Where it answers `File exists`, an entry stands at that name already and is the mark: leave it as it is.
+At either of the two, make the entry durable, and read the end of this command too (neither of the two was played here):
+
+    : "${new:?}" && xfs_io -r -c fsync "$new/var/tod"
+
+Good end: status 0 with no line. Behind it the mark outlasts a restart of the host; ahead of it a restart can bring this
+root back with no mark. Go on then with the act that sent you here. The mark bars no start that was under way ahead of it,
+so whatever starts the new unit stays held off beside it. Any other end of either command, `No such file or directory` for a
+lost `var/tod` among them: keep both units held off, record the path and the end, and take no further copy until whoever
+owns the deployment has answered, since nothing shows that this root has a mark that lasts.
 
 - **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Status 0 says that
-  the record store's trees are whole and does not say that a start admits the root: `tod status` is read behind this word. Go
+  the record store's trees are whole and does not say that a start admits the root. This page orders no `tod status` on the
+  new root: the start of step 7 is the next read of that, and it can refuse the root ("The lines of this start", step 7). Go
   on with "Which root serves".
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
@@ -194,17 +204,27 @@ nothing shows that this root has its mark.
 - **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
   with a line that opens with `usage: tod status`: this read is no gate for the root. Record the line, and that the word did
   not walk the record store: the read back above stands, and behind the line on the layout the comparison of each main file
-  with its log too. Go on with "Which root serves".
+  with its log too. The start of step 7 is the next read of whether the root is admitted. Go on with "Which root serves".
 - **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
-  Then lay the mark again, and stop. Where the new unit may have run, record the path and hand it over as at status 3.
-  Otherwise record it as discarded.
+  Then read whether a start came, lay the mark again, and stop:
+
+      : "${new:?}" && ls "$new/var/tod/health.json"
+
+  The copy brought `data` alone, and a start writes that file ahead of its first open of the stores (`wire`,
+  `crates/tod/src/serve/wire.rs`; not played). Record the path as discarded only where three things hold: the command
+  answers `No such file or directory`, the host did not restart since the mark was taken away, and the deployment's record
+  shows that whatever starts the new unit was held off for all of that time. At any other reading, or where you cannot tell,
+  the new unit may have run: record the path and hand it over as at status 3. A file that stands shows a start, and not that
+  it answered an arrival.
 
 Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
 nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
 whatever this word reads.
 
-The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as
-discarded, leave its mark standing or lay it again where it is gone, and take this point again with another `<new>`.
+The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, take step 1 on both
+units. Where the mark stood throughout and the deployment's record shows no start on this root, record the path as
+discarded, leave its mark standing, and take this point again with another `<new>`. Where the mark is gone, a start can have
+run on this root: act as at status 3 of `tod check` above.
 
 **Which root serves.** The two roots hold one state at the copy. Where both serve, an unfinished task can run in both, and
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
@@ -317,7 +337,8 @@ ran the service's library entry by a test program of their own.
   healthy with 40 of 960 named blobs absent and no line. The first procedure's row "Five failed layings", at
   `7ca134c7b9d6`.
 
-**Not played:** `tod check` and its ends; the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of
+**Not played:** `tod check` and its ends; the two commands that lay a mark again and make it durable, and the read of
+`health.json` behind them; the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of
 the holders with root's rights; a host restart; a kill; a refusal at the word of point 3, one that holds
 `are not of one life` among them, and the
 acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read

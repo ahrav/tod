@@ -501,7 +501,7 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     }
 }
 
-pub(crate) fn stands(path: &Path) -> io::Result<bool> {
+pub fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         found => found.map(|_| true),
@@ -552,13 +552,17 @@ impl Lock {
     }
 }
 
+/// While `file` stays open and procfs is mounted, the returned path resolves to `file` in this process. Other processes
+/// resolve the same descriptor number in their own descriptor tables. After `file` closes, a later open can reuse the
+/// number for another file.
 #[must_use]
 pub fn path_of(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// When the final component of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A
-/// failed metadata read yields `false`.
+/// `stands_at` returns `true` when the entry at `path` has the device and the inode of `dir`. When the final component
+/// of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A failed metadata read yields
+/// `false`.
 #[must_use]
 pub fn stands_at(dir: &File, path: &Path) -> bool {
     let named = fs::symlink_metadata(path).map(|named| (named.dev(), named.ino()));
@@ -569,6 +573,7 @@ pub fn stands_at(dir: &File, path: &Path) -> bool {
 /// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
 pub type Stamp = (u64, u64, i64, i64);
 
+/// When `at` comes from an open file, `stamp(at)` describes that file even if another file replaces it at its path.
 #[must_use]
 pub fn stamp(at: &Metadata) -> Stamp {
     (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
@@ -576,6 +581,7 @@ pub fn stamp(at: &Metadata) -> Stamp {
 
 /// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
+/// When a metadata read fails with a kind other than `NotFound`, `stamps` returns that error.
 pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
     let read = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -2562,7 +2568,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_inode_length_or_time_of_change_of_each_of_the_four_names_is_told() {
+    fn a_look_reads_the_inode_length_and_time_of_change_of_each_of_the_four_names() {
         let case = scratch("stamps");
         let main = case.path().join("store.db");
         let names = [
@@ -2604,7 +2610,9 @@ mod tests {
         fs::remove_file(&names[1]).expect("the log goes");
         symlink("absent", &names[1]).expect("a link at the log's name");
         let linked = stamps(&main).expect("a link is no absent name");
-        assert!(linked[1].is_some_and(|log| Some(log) != made[1]));
+        let link = fs::symlink_metadata(&names[1]).expect("the link's metadata");
+        let own = (link.ino(), link.size(), link.ctime(), link.ctime_nsec());
+        assert_eq!(linked[1], Some(own), "the link's own stamp");
         let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
         assert_eq!(beneath, Err(ErrorKind::NotADirectory));
         case.remove(&names, &[case.path().to_path_buf()])

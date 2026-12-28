@@ -337,7 +337,8 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
-// A source-based test in `crates/tod/tests/serve.rs` enforces the order of `check`'s steps.
+// `misplaced` in `crates/tod/tests/serve.rs` reads this function's source text: each string of `STEPS` has to stand once,
+// in `STEPS` order.
 fn check(root: &Path) -> Result<String, (Exit, String)> {
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
@@ -410,14 +411,17 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         for suffix in ["", "-wal", "-shm"] {
             opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));
         }
-        let look = stores::stamps(pair).map_err(unread);
-        let look = look.map(|found| journal |= *pair != main && found[3].is_some());
-        opened = opened.and(look);
+        if *pair != main {
+            let stands = stores::stands(&stores::beside(pair, "-journal")).map_err(unread);
+            journal |= matches!(stands, Ok(true));
+            opened = opened.and(stands.map(|_| ()));
+        }
     }
     if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
-        let store = told_main.iter().nth_back(1).filter(|_| *told_main != main);
-        let store = store.unwrap_or(stores::RECORDS.as_ref()).display();
-        return Err(failed(format!("{store}: {told}")));
+        let own = told_main.starts_with(&store);
+        let label = told_main.iter().nth_back(1).filter(|_| !own);
+        let label = label.unwrap_or(stores::RECORDS.as_ref()).display();
+        return Err(failed(format!("{label}: {told}")));
     }
     let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
     opened?;
