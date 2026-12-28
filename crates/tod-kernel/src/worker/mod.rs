@@ -381,7 +381,7 @@ impl Worker {
         let before = std::mem::take(&mut self.midway_passes);
         let page = self.limits.page.get();
         let mut open = Vec::new();
-        open.resize_with(self.sources.len(), || Some(Taking::new(page)));
+        open.resize_with(self.sources.len(), || Some(Taking::seeking(page)));
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);

@@ -20,10 +20,14 @@ mod calls;
 mod configuration;
 #[path = "start/configured.rs"]
 mod configured;
+#[path = "start/crossing.rs"]
+mod crossing;
 #[path = "start/deliveries.rs"]
 mod deliveries;
 #[path = "start/door.rs"]
 mod door;
+#[path = "start/held_run.rs"]
+mod held_run;
 #[path = "start/launch.rs"]
 mod launch;
 #[path = "start/names.rs"]
@@ -32,6 +36,8 @@ mod names;
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
+#[path = "start/replay.rs"]
+mod replay;
 #[path = "start/root.rs"]
 mod root;
 #[path = "start/session_unit.rs"]

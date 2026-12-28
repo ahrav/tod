@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(stage.step(), (Did::Idle, PER_SEEK), "a new worker");
         assert_eq!(stage.step(), (Did::Idle, 0), "at rest");
         stage.tick();
-        let walked = PER_SEEK - 2;
+        let walked = PER_SEEK - 4;
         assert_eq!(stage.step(), (Did::Idle, walked), "behind a clock move");
         assert_eq!(stage.step(), (Did::Idle, 0), "at rest again");
         assert_eq!(stage.count(witness::IDLE), 2);

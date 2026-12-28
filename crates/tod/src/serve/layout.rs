@@ -19,6 +19,7 @@ pub const WORK: &str = "work";
 pub const INPUTS: &str = "inputs";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
+pub const SANDBOX: &str = "sandbox";
 pub const LEFTOVERS: usize = 8;
 pub(crate) const RESTORING: &str = "restoring";
 pub(crate) const STAGING: &str = "setup-";

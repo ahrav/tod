@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
+use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
@@ -16,8 +17,9 @@ use tod_kernel::{
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
+use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
-use super::layout::SPOOL;
+use super::layout::{SANDBOX, SPOOL};
 use super::setup::{Opened, root_of};
 use super::stop::Stop;
 use crate::operator;
@@ -66,6 +68,7 @@ pub struct Stepper {
     took: bool,
     seeking: bool,
     passes: u64,
+    pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
 impl Stepper {
@@ -98,6 +101,7 @@ impl Stepper {
             took: false,
             seeking: true,
             passes: 0,
+            jobs: None,
         })
     }
 
@@ -278,7 +282,7 @@ pub enum Woke {
 
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
-/// The intake's handler calls the host's `Wake` after each append returns.
+/// The intake and operator handlers call the host's `Wake`; the runner receives the callback through `Made::on_ready`.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Each call of the returned `Wait` answers `Woke::Again` at the first of three events: a wake that the channel holds
@@ -307,6 +311,7 @@ pub struct Faults {
     spool: Arc<IntakeSpool>,
     producer: Arc<IntakeSpool>,
     unread: AtomicUsize,
+    unsent: OnceLock<PortError>,
 }
 
 impl Faults {
@@ -318,6 +323,7 @@ impl Faults {
             spool: opened.spool.clone(),
             producer: Arc::clone(producer),
             unread: AtomicUsize::new(0),
+            unsent: OnceLock::new(),
         }
     }
 
@@ -333,6 +339,7 @@ impl Faults {
             Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
             Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
             Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+            Faulted::Unsent(error) => (SANDBOX, error.to_string()),
             Faulted::Unread => {
                 let found = format!("the store's scope did not read at {UNREAD} steps in a row");
                 (RECORDS, found)
@@ -354,6 +361,9 @@ impl Faults {
         if self.producer.is_dead() {
             return Some(Faulted::Producer);
         }
+        if let Some(error) = self.unsent.get() {
+            return Some(Faulted::Unsent(error.clone()));
+        }
         (self.unread.load(Ordering::Relaxed) >= UNREAD).then_some(Faulted::Unread)
     }
 
@@ -371,6 +381,7 @@ enum Faulted {
     Blobs(tod_blob_fs::Fault),
     Spool,
     Producer,
+    Unsent(PortError),
     Unread,
 }
 
@@ -390,10 +401,20 @@ pub fn run(
     let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
     let base = board.spool.base_position();
     let mut called: Option<Timestamp> = None;
+    #[cfg(feature = "agent")]
+    let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen: Option<Position> = None;
     loop {
         if stop_asked() {
             return 0;
+        }
+        #[cfg(feature = "agent")]
+        if let Some(jobs) = &stepper.jobs
+            && let Ok(now) = store.now()
+            && let Err(error) = hand_over(jobs, now, &faults.producer, &board.shown, stops, streak)
+        {
+            let _ = faults.unsent.set(error);
+            return ended(&stepper, health, board);
         }
         let before = position(&stepper);
         if moved(&mut seen, before, base) {
@@ -439,6 +460,34 @@ pub fn run(
             }
         }
     }
+}
+
+#[cfg(feature = "agent")]
+pub fn hand_over(
+    jobs: &UnitDirectory,
+    now: Timestamp,
+    producer: &IntakeSpool,
+    shown: &Shown,
+    stops: &Stops,
+    streak: &mut (std::path::PathBuf, bool),
+) -> Result<(), PortError> {
+    let swept = jobs.sweep(now);
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    if let (Err(error), (sandbox, false)) = (&swept, &*streak) {
+        super::said(Refusal::new(FAULTED, sandbox.display(), error));
+    }
+    streak.1 = swept.is_err();
+    for arrival in swept.unwrap_or_default() {
+        let order = shown.appending();
+        let appended = producer.append(&Source::Triage.id(), &arrival);
+        shown.fail(Source::Triage, appended.as_ref().err().map(PortError::kind));
+        drop(order);
+        if let (Ok(_), Some(job)) = (appended, arrival.correlation_id()) {
+            stops(Stop::Appended);
+            jobs.sent(job)?;
+        }
+    }
+    Ok(())
 }
 
 /// `position` reads the cursor of `sources[0]`, which `Stepper::under` sets to `Source::Triage` when `policy` is `Some`
