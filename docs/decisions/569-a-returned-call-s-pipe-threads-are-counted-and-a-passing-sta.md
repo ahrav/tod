@@ -7,29 +7,25 @@ Ticket 569, the second part of the addition whose first part is ticket 568. It t
 
 **What this ends.** In `544-a-model-call-starts-the-platform-s-client-as-one-child.md`:
 
-1. "Such a process also keeps the thread of the pipe that it holds, the input's thread with its copy of the body among
-   them." The thread still stands, and the input's thread still holds its copy of the body. Behind the attempt's return
-   a thread that reads a pipe keeps its read buffer of 8,192 bytes alone, which can hold bytes of its last reads. An
-   append under way at the return can hold as many again until it ends.
-2. "Nothing counts what such attempts leave, so their processes, threads, descriptors and buffers add up across calls
+1. "Nothing counts what such attempts leave, so their processes, threads, descriptors and buffers add up across calls
    with no bound." The threads now count against the bound of ticket 568, and with them the pipe end and the copy of the
-   body that a thread holds. The buffers go with their attempt. The processes themselves still have no bound: those of
-   one call that hold its pipes share one entry.
-3. "A start that fails for a passing shortage of the host, such as too few processes, descriptors or memory, ends
+   body that a thread holds. The buffers go with their attempt. The processes themselves still have no bound: those that
+   keep a thread of one call from finishing share one entry.
+2. "A start that fails for a passing shortage of the host, such as too few processes, descriptors or memory, ends
    `NotStarted`. It reads `Invalid`, whose recovery is `Stop`, as a start that can never succeed does." Such a start now
    ends `Held` and reads `Overloaded`, whose recovery is `BackOff`.
 
 In `543-an-answer-costs-at-most-its-quote-and-each-ending-has-a-clas.md`:
 
-4. "A failed start is `Invalid` whatever its cause, a passing one of the host among them." It is `Invalid` for each
+3. "A failed start is `Invalid` whatever its cause, a passing one of the host among them." It is `Invalid` for each
    cause outside the four numbers below.
 
 In `568-a-child-that-a-model-call-gives-up-is-kept-counted-and-colle.md`:
 
-5. "The three threads of a child's pipes stay uncounted until the ticket behind this one. A process that the client
+4. "The three threads of a child's pipes stay uncounted until the ticket behind this one. A process that the client
    started can hold a pipe, and with it a thread and its buffer, after the client itself was collected." The threads are
    counted, and the buffer goes at the return.
-6. "A start that fails for a passing shortage of the host still ends `NotStarted`, as each failed start does." It now
+5. "A start that fails for a passing shortage of the host still ends `NotStarted`, as each failed start does." It now
    ends `Held` where its error has one of the four numbers below.
 
 **What this narrows.** In the class table of entry 543, the first row "not started; status 252 (the client refused its
@@ -37,13 +33,21 @@ input)" still holds status 252 and, of the failed starts, now those outside the 
 568 added, "held ahead of the client's start", now holds two causes: a call at the bound and a start that failed with one
 of the four numbers. No row changes a word.
 
-In entry 544: "Of standard output at most 1,048,578 bytes are held" and "Of standard error at most 16,385 are held".
-Each of the two readers also has a read buffer of 8,192 bytes.
+In entry 544:
+
+- "Such a process also keeps the thread of the pipe that it holds, the input's thread with its copy of the body among
+  them." It still does while that thread has not finished. Behind the attempt's return a thread that reads a pipe keeps
+  its read buffer of 8,192 bytes alone, which can hold bytes of its last reads. An append under way at the return can
+  hold as many again until it ends.
+- "Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one byte that shows a
+  longer answer. Of standard error at most 16,385 are held: 16,384, a working figure for one structured error until a
+  host run records the longest, and the one byte that shows a longer text." Each of the two readers also has a read
+  buffer of 8,192 bytes.
 
 In entry 568:
 
 - "`Held` says that the implementation sent nothing, for a cause that passes." A start that fails with one of the four
-  numbers ends `Held` also where its shortage never passes.
+  numbers ends `Held` also where its cause never passes.
 - "The rest of the sentence stands for the threads of a pipe and for a process that the client started." It stands for a
   process that the client started.
 - "It names no cause, since a later ticket ends a second cause `Held`." This is that ticket.
@@ -73,7 +77,7 @@ pipe. The input's thread puts nothing into its buffer.
 |---|---|
 | an exit status or a signal, with the three threads finished, the body written and standard output read to its end | the attempt takes those of standard output, and those of standard error where that read succeeded and stayed under 16,385 bytes |
 | a failed write, or a failed read of standard output | nobody: the threads have finished, and the buffers are dropped |
-| the deadline, a failed wait, a thread that cannot start, a panic of the clock | nobody: the attempt empties each buffer and lets it go |
+| the deadline, a failed wait, a status that is no end of the child, a thread that cannot start, a panic of the clock | nobody: the attempt empties each buffer and lets it go |
 
 The attempt empties a buffer under its lock, because a reader in the middle of an append holds the buffer too. Such a
 reader can still append its last read behind the return. It then holds that read twice, until the append ends.
@@ -98,9 +102,13 @@ value holds at most eight entries, each with at most one child, three threads an
 
 Such a start ends `Held` and leaves the count at once. The call reads `Overloaded`, charges zero, keeps its units in its
 region's window, and its id stays spent. The adapter tries nothing again. Nothing was sent, since a start that fails has
-run no client. Every other failed start ends `NotStarted` and reads `Invalid`: no file at the path (2), no permission to
-run it (13), a file of no known form (8), an error with no number, and each check of form ahead of the start. So a cause
-that nobody foresaw stops the run, and the run does not try again without end.
+run no client. Every other failed start ends `NotStarted` and reads `Invalid`: no file at the path or no directory at
+`home` (2), no permission to run the file or to enter `home` (13), a file of no known form (8), an error with no number,
+and each check of form ahead of the start.
+
+So a cause whose number is outside the four is never reported as passing. Under a model call `Invalid` ends the run, and
+the run does not try again without end. Under a provider call the relay answers `Refused(Invalid)` and the run goes on,
+as `242-a-fault-of-class-invalid-ends-no-run-under-a-provider-call.md` says, up to its turn cap.
 
 The number is read, and not the kind that the standard library gives the error. The library gives 23 and 24 one kind,
 `TooManyOpenFiles`, which is unstable, so the crate cannot name it. The child-process runner reads an error's number the
@@ -108,14 +116,14 @@ same way. Off Unix every failed start ends `NotStarted`.
 
 **Two test seams,** each a switch under `#[cfg(test)]` that a unit case reads or sets for its own thread. One lists a
 weak handle of each buffer that the thread's attempts gave their pipes. The other makes the next start fail with a given
-number, since no case can exhaust a host. It stands behind the admission and ahead of the command's start.
+number, since no case makes the host run short. It stands behind the admission and ahead of the command's start.
 
 **Limits.**
 
 - A kept thread of the input holds its copy of the body. One value holds at most eight such copies.
-- An entry stands while a process holds an output pipe, or the input's pipe with the body unread. A process that holds a
-  pipe this way and never ends keeps its entry for the value's life. Eight such entries refuse every call until the host
-  process ends.
+- An entry stands while a process holds an output pipe, or the input's pipe while a part of the body is still unwritten.
+  A process that holds a pipe this way and never ends keeps its entry for the value's life. Eight such entries refuse
+  every call until the host process ends.
 - An entry can outlast its child until its threads have finished, and each later attempt that comes ahead of that counts
   it. So an attempt killed at its deadline can hold one place of the bound for one further attempt, or for more that
   come at once, although nothing holds its pipes. Attempts in flight and such entries that reach eight together refuse a
@@ -124,19 +132,30 @@ number, since no case can exhaust a host. It stands behind the admission and ahe
   kept thread also keeps its stack.
 - The threads are not ended with the call. For a thread that waits, that needs a read or a write that does not block, or
   a kill of the process group. The standard library has no stable direct call for either on a child's pipe or group. The
-  crate forbids `unsafe` and takes no dependency for it. A second open of the pipe through `/proc` is Linux's alone and
-  is not taken. A reader whose pipe still brings bytes reads on and drops them, so the process that writes is not
-  blocked.
+  crate forbids `unsafe` and takes no dependency for it. On Linux, safe calls of the pinned library can set a pipe
+  nonblocking through a duplicate of its descriptor: `try_clone_to_owned`, `UnixStream::from` and `set_nonblocking`. A
+  case of entry 544 does so to make a read fail, and its `unsafe` block only borrows a descriptor by its number. The flag
+  wakes no thread that already waits, so each thread would have to poll its pipe and a word to end. This ticket chose to
+  keep the threads that block and to count them. A second open of the pipe through `/proc` is Linux's alone and is not
+  taken. A reader whose pipe still brings bytes reads on and drops them, so the process that writes is not blocked.
 - Nothing counts a process that the client started once the three threads of its call have finished. A process that holds
   the input's pipe alone, with the body written whole, is such a process.
 - A client value that is dropped, or whose `attempts` is replaced, lets its kept threads go uncounted. They end with
-  their pipes, and the new value counts from zero.
+  their pipes, and the input's thread also once the rest of its body is written. The new value counts from zero.
 - Error 26, a client's file that is open for writing, is no shortage of the host. It stays `NotStarted`, although it can
   pass.
 - A shortage that never passes, such as a limit set too low for one child, reads `Overloaded` at each call.
+- On Linux two causes that are no shortage and do not pass by themselves also give these numbers. A start gives 12 where
+  the first process of the process-id namespace for new children has ended, and 11 where the caller runs under
+  `SCHED_DEADLINE` with no reset-on-fork flag. Both end `Held` and read `Overloaded` at each call. Other such causes can
+  exist, since the number alone does not tell them from a shortage.
+- A call that ends `Held` keeps its units in its region's window, and they leave by the budget's clock alone. So fresh
+  calls that the budget admits during a shortage, or at the bound, can fill the window with nothing sent. The budget can
+  then refuse a call as `Overloaded` also behind the end of the cause.
 - A shortage that stops the start of a pipe's thread comes behind the child's start. That attempt ends `Killed`, reads
   `Unknown` and charges the hold, as before.
-- The numbers are those of Linux. Another Unix can give one of them another meaning, or a shortage another number.
+- The numbers are those of Linux. Another Unix can give one of them another meaning, or a shortage another number. On
+  macOS and the BSDs `EAGAIN` is 35 and 11 is `EDEADLK`. A start that a process limit stops there ends `NotStarted`.
 - No case makes the host run short, so none observes which number a real shortage gives. No case makes the start of a
   thread fail either.
 - No case observes a reader in the middle of an append at its attempt's return. A case holds the buffer in such a

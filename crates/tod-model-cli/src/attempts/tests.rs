@@ -15,7 +15,8 @@ use tod_core::ports::model_access::{ModelAccess, ModelFault, ProviderRequest};
 use tod_core::records::{CorrelationId, Cost, ModelVersion, Timestamp};
 
 use super::{
-    Attempts, Bytes, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, REAPS, end_of, failed_start, hold,
+    Attempts, Bytes, CLOCKED_FROM, Flight, LIVE_ATTEMPTS, Owned, Pipe, REAPS, end_of, failed_start,
+    hold,
 };
 use crate::{ChildClient, Client, Ending, ModelCli, Values};
 
@@ -53,6 +54,9 @@ pub(super) fn kill_answer() -> Option<io::Result<()>> {
 const DEADLINE: u64 = 60_000;
 
 const POLLS: u32 = 10_000_000;
+
+// `PAST_A_PIPE` exceeds the capacity of a 16-page pipe even with 64 KiB pages.
+const PAST_A_PIPE: usize = 2 << 20;
 
 fn marks(home: &Path) -> Vec<String> {
     let marks = fs::read_to_string(home.join("pids")).unwrap_or_default();
@@ -215,6 +219,20 @@ impl World {
         let state = self.client.attempts.state();
         let threads = state.kept.iter().flat_map(|kept| &kept.threads);
         threads.filter(|thread| !thread.is_finished()).count()
+    }
+
+    fn handles(&self) -> usize {
+        self.client.attempts.state().kept[0].threads.len()
+    }
+
+    fn serve(&self) {
+        drop(self.client.attempts.admit());
+    }
+
+    fn end_one(&self) {
+        (&self.hold)
+            .write_all(b"\n")
+            .expect("the hold takes a line");
     }
 
     fn child(&self) -> Owned {
@@ -572,7 +590,7 @@ echo $$ >> pids
 read -r line <&3"#;
     let output = format!("( {holds} ) &");
     let input = format!("exec 4<&0 0< /dev/null\n( {holds} ) > /dev/null 2>&1 &");
-    let long = vec![b' '; 200_000];
+    let long = vec![b' '; PAST_A_PIPE];
     for (case, script, body, end, threads) in [
         ("holds-output", &output, &[][..], Some(DEADLINE), 2),
         ("holds-input", &input, &long[..], Some(DEADLINE), 1),
@@ -590,15 +608,12 @@ read -r line <&3"#;
         assert!(world.kept().is_empty(), "{case}: the child is collected");
         let blocked = || world.unfinished();
         seen(|| blocked() == threads);
-        drop(world.client.attempts.admit());
+        world.serve();
         assert_eq!(world.shown(), one, "{case}: the pipe is still held");
-        let stand = world.client.attempts.state().kept[0].threads.len();
-        assert_eq!(stand, threads, "{case}: each finished handle is dropped");
-        (&world.hold)
-            .write_all(b"\n")
-            .expect("the hold takes a line");
+        assert_eq!(world.handles(), threads, "{case}: the blocked ones alone");
+        world.end_one();
         seen(|| blocked() == 0);
-        drop(world.client.attempts.admit());
+        world.serve();
         assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
     }
 }
@@ -611,11 +626,55 @@ fn a_child_that_closed_its_pipes_keeps_its_place_with_no_thread_left() {
     assert_eq!(world.attempt(), Ending::Killed);
     let pid = world.marks().remove(0);
     seen(|| world.unfinished() == 0);
-    drop(world.client.attempts.admit());
-    let left = world.client.attempts.state().kept[0].threads.len();
-    assert_eq!(left, 0, "each finished handle is dropped");
+    world.serve();
+    assert_eq!(world.handles(), 0, "the entry holds its child alone");
     assert_eq!(world.kept(), [(pid, false)], "the child keeps its place");
     assert_eq!(world.end_children(), ["0"]);
+}
+
+#[test]
+fn a_later_attempt_drops_the_handles_that_finished_while_their_child_runs_on() {
+    let mut world = World::new("closes-later", Kills::Refused, &[Some(DEADLINE)]);
+    let closes = r#"exec 3< hold
+echo $$ >> pids
+read -r line <&3
+exec < /dev/null > /dev/null 2>&1
+read -r line <&3"#;
+    world.client.path = world.script("closes-later", closes);
+    assert_eq!(world.attempt(), Ending::Killed);
+    let pid = world.marks().remove(0);
+    seen(|| world.unfinished() == 2);
+    world.serve();
+    assert_eq!(world.handles(), 2, "both readers wait on the child");
+    world.end_one();
+    seen(|| world.unfinished() == 0);
+    assert_eq!(world.handles(), 2, "nothing has served the entry since");
+    world.serve();
+    assert_eq!(world.handles(), 0, "each finished handle is dropped");
+    assert_eq!(world.kept(), [(pid, false)], "the child keeps its place");
+    assert_eq!(world.end_children(), ["0"]);
+}
+
+#[test]
+fn eight_kept_children_that_end_free_their_places_to_the_attempts_behind() {
+    let mut world = World::new("frees", Kills::Refused, &[Some(DEADLINE)]);
+    for _ in 0..LIVE_ATTEMPTS {
+        assert_eq!(world.attempt(), Ending::Killed);
+    }
+    assert_eq!(world.attempt(), Ending::Held);
+    for _ in 0..LIVE_ATTEMPTS {
+        world.end_one();
+    }
+    let mut ending = Ending::Held;
+    seen(|| {
+        ending = world.attempt_that_ends();
+        ending != Ending::Held
+    });
+    assert_eq!(ending, Ending::Exited(0));
+    seen(|| {
+        world.serve();
+        world.shown() == "Attempts { in_flight: 0, kept: 0 }"
+    });
 }
 
 #[test]
@@ -628,22 +687,17 @@ exec 3< hold
 echo $$ >> pids
 read -r line <&3"#;
     world.client.path = world.script("outlived", outlived);
-    let end_one = || {
-        (&world.hold)
-            .write_all(b"\n")
-            .expect("the hold takes a line")
-    };
     assert_eq!(world.attempt(), Ending::Killed);
     let pid = world.marks().remove(0);
     assert_eq!(world.kept(), [(pid.clone(), false)]);
-    end_one();
+    world.end_one();
     assert_eq!(exit_code(&pid), "0");
-    drop(world.client.attempts.admit());
+    world.serve();
     assert!(world.kept().is_empty(), "the child is collected");
     assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 1 }");
-    end_one();
+    world.end_one();
     seen(|| world.unfinished() == 0);
-    drop(world.client.attempts.admit());
+    world.serve();
     assert_eq!(world.shown(), "Attempts { in_flight: 0, kept: 0 }");
 }
 
@@ -651,8 +705,42 @@ read -r line <&3"#;
 fn threads_that_finished_ahead_of_the_return_leave_no_entry() {
     let attempts = Attempts::default();
     let mut flight = attempts.admit().expect("a free place");
-    flight.pipes.extend(hold(io::empty(), 1));
-    seen(|| flight.pipes[0].is_finished());
+    let kept = flight.pipes.keep_output(hold(io::empty(), 1));
+    kept.expect("a thread");
+    seen(|| flight.pipes.output.as_ref().is_some_and(Pipe::is_finished));
+    drop(flight);
+    let none = "Attempts { in_flight: 0, kept: 0 }";
+    assert_eq!(format!("{attempts:?}"), none);
+}
+
+#[test]
+fn a_flight_gives_up_its_pipes_by_name_once_all_three_threads_have_finished() {
+    let attempts = Attempts::default();
+    let mut flight = attempts.admit().expect("a free place");
+    let (reader, writer) = io::pipe().expect("a pipe");
+    let pipes = &mut flight.pipes;
+    let started = pipes
+        .keep_error(hold(reader, 16))
+        .and_then(|()| pipes.keep_output(hold(io::Cursor::new(b"output"), 16)));
+    started.expect("two threads");
+    seen(|| pipes.output.as_ref().is_some_and(Pipe::is_finished));
+    assert!(pipes.take_finished().is_none(), "the input has no thread");
+    pipes.keep_input(Pipe::spawn(|_| Ok(()))).expect("a thread");
+    seen(|| pipes.input.as_ref().is_some_and(Pipe::is_finished));
+    assert!(pipes.take_finished().is_none(), "the error's thread waits");
+    (&writer)
+        .write_all(b"error")
+        .expect("the pipe takes the bytes");
+    drop(writer);
+    let mut finished = None;
+    seen(|| {
+        finished = pipes.take_finished();
+        finished.is_some()
+    });
+    let finished = finished.expect("all three");
+    let bytes = [finished.input, finished.output, finished.error]
+        .map(|pipe| pipe.join().expect("no panic").expect("no failed read"));
+    assert_eq!(bytes, [&b""[..], b"output", b"error"]);
     drop(flight);
     let none = "Attempts { in_flight: 0, kept: 0 }";
     assert_eq!(format!("{attempts:?}"), none);
@@ -671,7 +759,7 @@ fn a_thread_that_waits_in_its_read_keeps_no_buffer_that_its_attempt_let_go() {
     assert_eq!(bytes(&appending), b"", "an append's handle keeps no byte");
     drop(appending);
     seen(|| buffer.strong_count() == 0);
-    let further = vec![b'f'; 1_048_576];
+    let further = vec![b'f'; PAST_A_PIPE];
     writer.write_all(&further).expect("the thread reads on");
     assert!(!thread.is_finished(), "the thread waits for the pipe's end");
     drop(writer);

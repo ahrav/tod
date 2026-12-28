@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::{mem, thread};
+use std::thread;
 
 use tod_core::ports::clock::Clock;
 use tod_core::records::ModelVersion;
@@ -99,20 +99,20 @@ impl ChildClient {
         // If the writer thread fails to spawn, `wait` drops all three pipe handles before returning `None`.
         let (mut input, body) = (child.stdin.take()?, body.to_vec());
         let (output, error) = (child.stdout.take()?, child.stderr.take()?);
-        pipes.push(Pipe::spawn(move |_| input.write_all(&body))?);
-        pipes.push(hold(output, OUTPUT_HELD)?);
-        pipes.push(hold(error, ERROR_HELD)?);
+        pipes.keep_input(Pipe::spawn(move |_| input.write_all(&body)))?;
+        pipes.keep_output(hold(output, OUTPUT_HELD))?;
+        pipes.keep_error(hold(error, ERROR_HELD))?;
         let deadline = last.saturating_add(self.deadline_ms);
         loop {
             if let Some(status) = end_of(child.try_wait())?
-                && pipes.iter().all(Pipe::is_finished)
+                && let Some(finished) = pipes.take_finished()
             {
-                let [written, output, error] = <[Pipe; 3]>::try_from(mem::take(pipes)).ok()?;
-                written.join().ok()?.ok()?;
+                finished.input.join().ok()?.ok()?;
                 return Some(Exchange {
                     ending: status.code().map_or(Ending::Killed, Ending::Exited),
-                    output: output.join().ok()?.ok()?,
-                    error: error
+                    output: finished.output.join().ok()?.ok()?,
+                    error: finished
+                        .error
                         .join()
                         .ok()?
                         .ok()

@@ -9,8 +9,9 @@ use std::{fmt, mem};
 
 use crate::Ending;
 
-/// `Attempts::admit` returns `None` while `in_flight` plus the length of `kept` is `LIVE_ATTEMPTS` or more, so one
-/// `Attempts` value owns at most `LIVE_ATTEMPTS` children.
+/// `Attempts::admit` returns `None` while `in_flight` plus the length of `kept` is `LIVE_ATTEMPTS` or more. An entry in
+/// `kept` holds a child, threads that `Kept::stands` finds unfinished, or both. One `Attempts` value owns at most
+/// `LIVE_ATTEMPTS` children.
 pub const LIVE_ATTEMPTS: usize = 8;
 
 /// From poll `CLOCKED_FROM` on, `ChildClient::attempt` ends the reap of a killed child at the first clock reading that
@@ -71,7 +72,11 @@ impl Attempts {
         Some(Flight {
             attempts: self,
             child: None,
-            pipes: Vec::new(),
+            pipes: Pipes {
+                input: None,
+                output: None,
+                error: None,
+            },
             reap_ended: false,
         })
     }
@@ -203,7 +208,7 @@ impl Pipe {
         Some(Self { thread, bytes })
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
+    fn is_finished(&self) -> bool {
         self.thread.is_finished()
     }
 
@@ -243,15 +248,60 @@ pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<
     })
 }
 
+pub(crate) struct Pipes {
+    input: Option<Pipe>,
+    output: Option<Pipe>,
+    error: Option<Pipe>,
+}
+
+pub(crate) struct Finished {
+    pub(crate) input: Pipe,
+    pub(crate) output: Pipe,
+    pub(crate) error: Pipe,
+}
+
+impl Pipes {
+    pub(crate) fn keep_input(&mut self, pipe: Option<Pipe>) -> Option<()> {
+        self.input = Some(pipe?);
+        Some(())
+    }
+
+    pub(crate) fn keep_output(&mut self, pipe: Option<Pipe>) -> Option<()> {
+        self.output = Some(pipe?);
+        Some(())
+    }
+
+    pub(crate) fn keep_error(&mut self, pipe: Option<Pipe>) -> Option<()> {
+        self.error = Some(pipe?);
+        Some(())
+    }
+
+    fn each(&mut self) -> [&mut Option<Pipe>; 3] {
+        [&mut self.input, &mut self.output, &mut self.error]
+    }
+
+    pub(crate) fn take_finished(&mut self) -> Option<Finished> {
+        let finished = |pipe: &mut Option<Pipe>| pipe.as_ref().is_some_and(Pipe::is_finished);
+        if !self.each().into_iter().all(finished) {
+            return None;
+        }
+        Some(Finished {
+            input: self.input.take()?,
+            output: self.output.take()?,
+            error: self.error.take()?,
+        })
+    }
+}
+
 pub(crate) struct Flight<'a> {
     attempts: &'a Attempts,
     child: Option<Owned>,
-    pipes: Vec<Pipe>,
+    pipes: Pipes,
     reap_ended: bool,
 }
 
 impl Flight<'_> {
-    pub(crate) fn parts(&mut self) -> Option<(&mut Child, &mut Vec<Pipe>)> {
+    pub(crate) fn parts(&mut self) -> Option<(&mut Child, &mut Pipes)> {
         let owned = self.child.as_mut()?;
         Some((&mut owned.child, &mut self.pipes))
     }
@@ -268,9 +318,10 @@ impl Drop for Flight<'_> {
             // `drop` can run during unwinding, when a second panic would abort the process.
             self.reap(|| false);
         }
+        let pipes = self.pipes.each().into_iter().filter_map(Option::take);
         let mut left = Kept {
             child: self.child.take(),
-            threads: self.pipes.drain(..).map(Pipe::release).collect(),
+            threads: pipes.map(Pipe::release).collect(),
         };
         // Holding the lock across both updates lets `admit` count `left` in exactly one of `in_flight` and `kept`.
         let mut state = self.attempts.state();
