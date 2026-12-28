@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "id": "p7-q0",
+  "split": "dev",
+  "label": "quiet",
+  "project": "atlas",
+  "inputs": [
+    {
+      "address": "045f93f01f814f596642e34541da78779b4085173babb7cc96b2dca85aa5e49c",
+      "text": "{\"v\":1,\"feed\":\"dst\",\"id\":\"night-53\",\"body\":null}"
+    }
+  ],
+  "did": {}
+}
