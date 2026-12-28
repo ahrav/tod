@@ -38,6 +38,7 @@ pub struct Layout {
     data: PathBuf,
     client: PathBuf,
     user: u32,
+    pub(super) triage_cap: Option<tod_core::records::Cost>,
 }
 
 impl Layout {
@@ -53,6 +54,7 @@ impl Layout {
             tod,
             user: stores::run_user()
                 .map_err(|error| io::Error::new(error.kind(), Unread(error)))?,
+            triage_cap: None,
         })
     }
 
