@@ -11923,7 +11923,8 @@ mod directory_sync {
         use super::open_empties_the_log::{commit_frame, locks, put, write_image};
         use super::{closed_store, log};
         use crate::{
-            FILE_NAME, PIECE, SqliteStore, checksum, read_pair, same_file, uncovered, walk,
+            FILE_NAME, PIECE, SqliteStore, checksum, read_held, read_pair, same_file, uncovered,
+            walk,
         };
 
         const PAGE: usize = 4_096;
@@ -12963,7 +12964,7 @@ mod directory_sync {
                 let header = main.first_chunk().expect("the header");
                 let counts = rows::read(header, &pair, &valid, budget);
                 remove(&dir);
-                counts
+                counts.expect("each page loads")
             }
 
             #[test]
@@ -13866,6 +13867,259 @@ mod directory_sync {
                     within_a_pass > 0 && by_the_edge > 0,
                     "{within_a_pass} states of a pass in which a row reads odd, {by_the_edge} cuts that the edge silences"
                 );
+            }
+
+            #[test]
+            fn a22_the_read_over_held_descriptors_answers_as_the_read_of_the_two_names_does() {
+                let clock = rising();
+                let (dir, seeded, tree) = seed("rows-held", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                life(&dir, &clock, |store| commit(store, [row]));
+                fold(&dir, &clock);
+                let later = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let (older, grown) = older_main();
+                let (first, passed) = lives(3, Second::Passes);
+                let (before, anew) = lives(4, Second::PassesAndCommits);
+                let laid = |main: &[u8], of: &Files| Files {
+                    main: main.to_vec(),
+                    ..of.clone()
+                };
+                let mut short = anew.clone();
+                short.log.truncate(32);
+                let rows = [
+                    (laid(&older, &grown), Some("cover")),
+                    (laid(&first.main, &passed), Some("index")),
+                    (laid(&before.main, &anew), Some("tail")),
+                    (laid(&seeded, &later), ROWS),
+                    (grown, None),
+                    (passed, None),
+                    (anew, None),
+                    (later, None),
+                    (short, None),
+                ];
+                for (at, (files, word)) in rows.into_iter().enumerate() {
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let main = dir.join(FILE_NAME);
+                    let log = super::log(&dir);
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), word, "row {at}: by the names");
+                    for path in [&main, &log] {
+                        fs::remove_file(path).expect("take the name away");
+                    }
+                    for turn in ["first", "second"] {
+                        let read = read_held(&held[0], &held[1], &main).expect("a judged pair");
+                        assert_eq!(read.word(), word, "row {at}: the {turn} read");
+                    }
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a23_a_held_pair_that_the_read_could_not_judge_is_told_from_a_silent_one() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-unjudged", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let records = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let (_, wide) = lives_of(&wide_store(65_536), 3, Second::Passes, write_wide);
+                for (kind, files) in [("a record store", records), ("another store", wide)] {
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let (index, moved) = (dir.join(format!("{FILE_NAME}-shm")), dir.join("moved"));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let unread = [&main, &log].map(|path| {
+                        let file = File::options().write(true).open(path);
+                        file.expect("a descriptor that reads nothing")
+                    });
+                    let read = |stands: &File, logged: &File| read_held(stands, logged, &main);
+                    let silent = Some(crate::HeldRead::Silent);
+                    assert_eq!(read(&held[0], &held[1]), silent, "{kind}: each file reads");
+                    assert_eq!(read(&unread[0], &held[1]), None, "{kind}: the main file");
+                    assert_eq!(read(&held[0], &unread[1]), None, "{kind}: the log");
+                    fs::rename(&index, &moved).expect("move the index");
+                    assert_eq!(read(&held[0], &held[1]), silent, "{kind}: no index");
+                    symlink(&moved, &index).expect("a link at the index's name");
+                    assert_eq!(read(&held[0], &held[1]), None, "{kind}: a linked index");
+                    fs::rename(&moved, &index).expect("move the index back over the link");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a24_a_held_pair_whose_rows_cannot_load_a_page_is_not_judged() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-held-unread-page", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let files = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                for (length, answer) in [
+                    (files.main.len(), Some(crate::HeldRead::Silent)),
+                    (2_048, None),
+                ] {
+                    let dir = image(&files.main[..length], &files.log[..32], &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    assert_eq!(read, answer, "a main file of {length} bytes");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a25_a_held_pair_whose_index_counts_more_frames_than_its_log_holds_is_not_judged() {
+                let (_, passed) = lives(3, Second::Passes);
+                for (copied, answer) in [(3_u32, Some(crate::HeldRead::Silent)), (4, None)] {
+                    let mut index = passed.index.clone();
+                    index[96..100].copy_from_slice(&copied.to_ne_bytes());
+                    let dir = image(&passed.main, &passed.log, &index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    let of_three = format!("{copied} copied of 3 frames");
+                    assert_eq!((read, read_pair(&main)), (answer, None), "{of_three}");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a_partial_checkpoint_needs_the_uncopied_commit_in_the_held_log() {
+                let (mut files, _) = lives(3, Second::Passes);
+                files.count(2);
+                let older = files.main.clone();
+                files.pass(1);
+                let prefix = files.frame(2).0;
+                for (main, length, answer, word) in [
+                    (
+                        &files.main,
+                        files.log.len(),
+                        Some(crate::HeldRead::Silent),
+                        None,
+                    ),
+                    (&files.main, prefix, None, None),
+                    (
+                        &older,
+                        prefix,
+                        Some(crate::HeldRead::ShortIndex),
+                        Some("index"),
+                    ),
+                ] {
+                    let dir = image(main, &files.log[..length], &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), word);
+                    assert_eq!(read_held(&held[0], &held[1], &main), answer);
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn an_index_that_counts_more_frames_copied_than_admitted_is_not_judged() {
+                let (_, passed) = lives(3, Second::Passes);
+                for (admitted, answer) in [(3_u32, Some(crate::HeldRead::Silent)), (2, None)] {
+                    let mut index = passed.index.clone();
+                    for at in [16, 64] {
+                        index[at..at + 4].copy_from_slice(&admitted.to_ne_bytes());
+                    }
+                    let dir = image(&passed.main, &passed.log, &index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    assert_eq!(read, answer, "{admitted} frames admitted beside 3 copied");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a_tail_is_told_over_an_index_that_counts_more_frames_copied_than_admitted() {
+                let write = |connection: &Connection, n: u16| match n {
+                    2 => write_wide(connection, n),
+                    _ => commit_frame(connection),
+                };
+                let (first, second) =
+                    lives_of(&wide_store(8_192), 4, Second::PassesAndCommits, write);
+                let mut files = Files {
+                    main: first.main,
+                    ..second
+                };
+                files.pass(0);
+                for copied in [1, 2] {
+                    files.count(copied);
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), Some("tail"), "{copied} copied");
+                    let read = read_held(&held[0], &held[1], &main);
+                    let tail = Some(crate::HeldRead::Mismatch("tail"));
+                    assert_eq!(read, tail, "{copied} copied");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn rows_tell_over_an_index_that_admits_a_frame_more_than_its_log_holds() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-more-admitted", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let older = life(&dir, &clock, |store| commit(store, [row]));
+                fold(&dir, &clock);
+                life(&dir, &clock, |store| commit(store, [row]));
+                let newer = fold(&dir, &clock);
+                remove(&dir);
+                let mut files = Files {
+                    main: newer,
+                    ..older
+                };
+                files.pass(0);
+                files.count(1);
+                let all = u32::try_from(frames(&files)).expect("a count of frames");
+                for admitted in [all, all + 1] {
+                    for at in [16, 64] {
+                        files.index[at..at + 4].copy_from_slice(&admitted.to_ne_bytes());
+                    }
+                    let dir = image(&files.main, &files.log, &files.index);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    assert_eq!(read_pair(&main), ROWS, "{admitted} admitted of {all}");
+                    let read = read_held(&held[0], &held[1], &main);
+                    let rows = Some(crate::HeldRead::Mismatch("rows"));
+                    assert_eq!(read, rows, "{admitted} admitted of {all}");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a_page_that_the_rows_cannot_load_is_an_error_and_no_silence() {
+                let clock = rising();
+                let (dir, _, tree) = seed("rows-unread-page", &clock);
+                let row = same(tree.leaves[1].1[0]);
+                let files = life(&dir, &clock, |store| commit(store, [row]));
+                remove(&dir);
+                let dir = image(&files.main, &files.log, &files.index);
+                let main = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(dir.join(FILE_NAME));
+                let pair = Pair {
+                    main: main.expect("the main file"),
+                    log: File::open(super::log(&dir)).expect("the log"),
+                    size: 4_096,
+                    pages: u64::try_from(files.main.len() / PAGE).expect("a count of pages"),
+                };
+                let valid = walk(&pair.log, 4_096, 1 << 20).expect("a walk").valid;
+                let header = files.main.first_chunk().expect("the header");
+                let read = || {
+                    let counts = rows::read(header, &pair, &valid, rows::BUDGET);
+                    let counts = counts.map(|counts| counts.is_some_and(|counts| counts.found > 0));
+                    counts.map_err(|error| error.kind())
+                };
+                assert_eq!(read(), Ok(true), "each page loads");
+                for length in [4_096, 0] {
+                    pair.main.set_len(length).expect("a shorter main file");
+                    let failed = Err(std::io::ErrorKind::UnexpectedEof);
+                    assert_eq!(read(), failed, "a main file of {length} bytes");
+                }
+                remove(&dir);
             }
         }
     }

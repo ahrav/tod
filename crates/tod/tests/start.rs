@@ -14,10 +14,24 @@ use tod::descriptors::{self, Refusal};
 mod agent;
 #[path = "start/bodies.rs"]
 mod bodies;
+#[path = "start/calls.rs"]
+mod calls;
+#[path = "start/configuration.rs"]
+mod configuration;
+#[path = "start/configured.rs"]
+mod configured;
+#[path = "start/deliveries.rs"]
+mod deliveries;
+#[path = "start/door.rs"]
+mod door;
 #[path = "../../tod-runner-child/tests/support/peer.rs"]
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
+#[path = "start/root.rs"]
+mod root;
+#[path = "service/support.rs"]
+mod support;
 #[path = "start/wired.rs"]
 mod wired;
 #[path = "../../tod-runner-child/tests/support/world.rs"]

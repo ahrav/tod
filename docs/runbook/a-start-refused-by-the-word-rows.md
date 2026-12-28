@@ -2,8 +2,8 @@
 
 ## The state
 
-A start of the service ended at status 1 with this line on standard error (`HostFns::read_pairs`,
-`crates/tod/src/serve/host.rs`):
+A start of the service ended at status 1 with this line on standard error (`stores::Error::Told`,
+`crates/tod/src/stores.rs`):
 
     tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy
 
@@ -17,6 +17,13 @@ while each line of the plain form opens with the date, the host and the program'
 
 With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
 steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
+
+Behind a refusal by `index` or `tail`, or one that says that a store's log does not stand on the volume, run no word and
+no start of a build older than the one that refused on that root until a whole copy is laid
+(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`, "An earlier build"). One start prints the
+line on the log, and a later start can print `index` in its place. `tod version` can print the same line for two builds.
+Where you cannot say which build refused, or which build a command runs, run no `tod` and start no service on that root
+until the copy is laid.
 
 ## Set the names
 
@@ -244,10 +251,15 @@ and run the same command again. Any other end goes to whoever owns the deploymen
 This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
-since no read of a copy tells one that stopped ahead of its logs. These lines take no such copy and name no place for
-one. A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
+since no read of a copy tells one that stopped ahead of its logs. Take the copy by `a-copy-of-the-data-directory.md` and
+stop here unless its record shows that nothing in it was added, changed or removed since the successful read back at point 3.
+A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
+
+No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
+into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
+of the blob store where single files were laid (`a-copy-of-the-data-directory.md`, point 6).
 
     copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
 
@@ -336,7 +348,7 @@ by the host's `sqlite3` can write the log into the main file ahead of that look 
 run check 1 of step 5, to its good end.
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
-of any start. The word has compared the files with their logs ahead of that line (`judge_by`), and a start writes the
+of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
 pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
 service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
@@ -601,7 +613,11 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** any read of the holders with root's rights, which the host of the play at the head does not grant; in
+**Not measured:** the longer texts of `index` and `tail`, a refusal that says that a store's log does not stand on the
+volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
+of a store's index, none of which a play of these lines met
+(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the
+holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
 the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
 statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the

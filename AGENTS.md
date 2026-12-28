@@ -28,7 +28,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`; in
   `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
-  shutdown.
+  shutdown. The case in `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs
+  `localhost` to give `127.0.0.1` and port 2773 free on each loopback address of `localhost`, where two runs on one host
+  can meet, and it fails on a refused bind unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`, with which it
+  asserts nothing.
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
@@ -37,9 +40,13 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features runner-child --test start`, the cases behind the feature `runner-child`, which
-  no default build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer` and the wired
-  cases of a session
+- `cargo nextest run -p tod --features agent --test start`, the cases behind the feature `agent`, which no default
+  build of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer`, the wired cases of a
+  session and the cases of a service configured for the agent
+- `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
+  --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
+  the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
+  agent configuration behaves as in the default build
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`

@@ -14,6 +14,7 @@ use super::args::Region;
 use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
+use crate::triage::route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -394,6 +395,8 @@ pub struct Figures {
     pub append_failure_kind: Option<&'static str>,
     pub append_failure_age_ms: Option<u64>,
     pub unread: Option<u64>,
+    pub pending_after_ms: Option<u64>,
+    pub old_work: Option<bool>,
     pub refused_direct: u64,
     pub refused_verified: u64,
     pub passes: u64,
@@ -414,7 +417,7 @@ struct Document<'a> {
     paused: Option<bool>,
     leases_held: u8,
     passes: u64,
-    sources: [Source<'a>; 1],
+    sources: Vec<Source<'a>>,
     gate: Gate,
 }
 
@@ -428,6 +431,8 @@ struct Source<'a> {
     append_failure_kind: Option<&'a str>,
     append_failure_age_ms: Option<u64>,
     unread: Option<u64>,
+    pending_after_ms: Option<u64>,
+    old_work: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -449,6 +454,11 @@ impl HealthDocument {
 impl HealthFile {
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
+        self.listing(&[(route::Source::Held, *figures)])
+    }
+
+    pub(super) fn listing(&self, sources: &[(route::Source, Figures)]) -> HealthDocument {
+        let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
         let reason = reason(status, self.written);
         let host_ms = self.clock.now().as_millis();
@@ -466,8 +476,8 @@ impl HealthFile {
             paused: figures.paused,
             leases_held: figures.leases_held,
             passes: figures.passes,
-            sources: [Source {
-                source: super::setup::SOURCE,
+            sources: Vec::from_iter(sources.iter().map(|(source, figures)| Source {
+                source: source.name(),
                 state: figures.state,
                 accepted: figures.accepted,
                 pending: figures.pending,
@@ -475,7 +485,9 @@ impl HealthFile {
                 append_failure_kind: figures.append_failure_kind,
                 append_failure_age_ms: figures.append_failure_age_ms,
                 unread: figures.unread,
-            }],
+                pending_after_ms: figures.pending_after_ms,
+                old_work: figures.old_work,
+            })),
             gate: Gate {
                 refused_direct: figures.refused_direct,
                 refused_verified: figures.refused_verified,
@@ -488,7 +500,8 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    route: Arc<std::sync::Mutex<Route>>,
+    route: Arc<std::sync::Mutex<[Route; 2]>>,
+    pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
 }
 
@@ -498,12 +511,15 @@ struct Route {
     since_ms: Option<u64>,
 }
 
+type Failure = (Option<PortErrorKind>, Option<u64>);
+
 impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
             route: Arc::default(),
+            routed: false,
             appending: Arc::default(),
         }
     }
@@ -511,18 +527,18 @@ impl Shown {
     /// Both return values reflect the same route snapshot.
     #[must_use]
     pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
-        let route = *held(&self.route);
+        let route = held(&self.route)[route::Source::Held as usize];
         (route.kind, route.since_ms)
     }
 
-    pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
-        held(&self.route).kind = kind;
+    pub(super) fn fail(&self, source: route::Source, kind: Option<PortErrorKind>) {
+        held(&self.route)[source as usize].kind = kind;
     }
 
     /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
     /// `route.kind` is `None`, `sample` clears `route.since_ms`.
-    pub(super) fn sample(&self, at_ms: Option<u64>) -> (Option<PortErrorKind>, Option<u64>) {
-        let mut route = held(&self.route);
+    pub(super) fn sample(&self, source: route::Source, at_ms: Option<u64>) -> Failure {
+        let route = &mut held(&self.route)[source as usize];
         route.since_ms = route.kind.and(route.since_ms.or(at_ms));
         (route.kind, route.since_ms)
     }
