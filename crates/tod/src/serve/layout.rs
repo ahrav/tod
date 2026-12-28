@@ -13,6 +13,10 @@ pub const HEALTH_NEW: &str = "health.json.new";
 pub const HEALTH_NEXT: &str = "health.json.next";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
+pub const AGENT: &str = "agent";
+pub const SESSIONS: &str = "sessions";
+pub const WORK: &str = "work";
+pub const INPUTS: &str = "inputs";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
@@ -114,11 +118,25 @@ impl Layout {
         stores::make_owned_dir(&self.client, self.user)
     }
 
+    pub fn make_agent(&self) -> Result<(), (PathBuf, io::Error)> {
+        let agent = self.tod.join(AGENT);
+        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        for dir in [agent].into_iter().chain(parts) {
+            stores::make_owned_dir(&dir, self.user).map_err(|error| (dir, error))?;
+        }
+        Ok(())
+    }
+
+    fn keeps(&self, name: &OsStr) -> bool {
+        let configured = self.triage_cap.is_some() && name == AGENT;
+        configured || KEPT.iter().any(|kept| name == *kept)
+    }
+
     pub fn leftovers(&self) -> io::Result<usize> {
         let mut count = 0;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            count += usize::from(!KEPT.iter().any(|kept| name == *kept));
+            count += usize::from(!self.keeps(&name));
         }
         Ok(count)
     }
@@ -129,7 +147,7 @@ impl Layout {
         let mut first: Option<OsString> = None;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            let own = KEPT.iter().any(|kept| name == *kept) || staging(&name);
+            let own = self.keeps(&name) || staging(&name);
             if !own && first.as_ref().is_none_or(|first| name < *first) {
                 first = Some(name);
             }
@@ -185,8 +203,33 @@ fn staging(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::staging;
+    use super::{AGENT, INPUTS, Layout, SESSIONS, WORK, staging};
+    use crate::stores::Scratch;
     use std::ffi::OsStr;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn a_directory_of_the_agent_of_another_owner_than_the_layout_s_user_is_refused() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let place = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(place, "layout-agent").expect("a new scratch directory");
+        let mut layout = Layout::new(case.path()).expect("the run's user");
+        layout.make().expect("the service's directories");
+        layout.make_agent().expect("the agent's directories");
+        let agent = layout.tod().join(AGENT);
+        layout.user += 1;
+        let refused = layout
+            .make_agent()
+            .map_err(|(dir, error)| (dir, error.kind()));
+        assert_eq!(refused, Err((agent.clone(), ErrorKind::PermissionDenied)));
+        layout.user -= 1;
+        layout.make_agent().expect("the directories of its user");
+        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        let above = [&agent, layout.tod(), &case.path().join("var"), case.path()];
+        let dirs = parts.into_iter().chain(above.map(Into::into));
+        case.remove(&[], &dirs.collect::<Vec<_>>())
+            .expect("the case's names are removed");
+    }
 
     #[test]
     fn a_staging_name_is_the_prefix_and_32_lowercase_hexadecimal_digits() {

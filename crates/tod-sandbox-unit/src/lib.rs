@@ -14,6 +14,7 @@
 
 mod store;
 mod sweep;
+pub mod unit;
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;

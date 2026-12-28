@@ -1,5 +1,7 @@
 pub mod document;
 pub mod host;
+#[cfg(feature = "sandbox-unit")]
+pub mod unit;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
@@ -11,7 +13,7 @@ use tod_core::records::{EventId, TaskId};
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WakeContext};
 
-use crate::link::{FrameFault, LinkFrame, TurnEnd, read_link, write_answer};
+use crate::link::{FrameFault, LinkFrame, TurnEnd, names, read_link, read_names, write_answer};
 use document::{Act, check};
 
 pub trait HostSide {
@@ -24,6 +26,12 @@ pub trait Hosting {
     type Input: Write;
     type Output: Read;
     type Child;
+
+    /// Returns the read of the peer's namespace names when the link opens with a `names` frame. `None` selects direct
+    /// entry into `State::Serving`.
+    fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
+        None
+    }
 
     fn start(self) -> io::Result<(Self::Input, Self::Output, Self::Child)>;
     /// `end` waits for the child's exit. The caller drops `Input` and `Output` first.
@@ -62,6 +70,7 @@ pub enum Cause {
     Call(RunRefusal),
     Unit,
     Host,
+    Cut,
 }
 
 impl Cause {
@@ -85,6 +94,7 @@ impl Cause {
             Self::Call(RunRefusal::Recover(_)) => "call-recover",
             Self::Unit => "unit",
             Self::Host => "host",
+            Self::Cut => "cut",
         }
     }
 }
@@ -123,6 +133,7 @@ pub trait Course {
 
 enum State<H: Hosting> {
     AwaitContext,
+    AwaitNames(Session<H>, io::Result<Vec<u8>>),
     Serving(Session<H>),
     InCall(Session<H>, Asked),
     EndTaken(Session<H>, TurnEnd, Vec<u8>),
@@ -171,6 +182,7 @@ pub fn run_course<H: Hosting>(
     loop {
         state = match state {
             State::AwaitContext => shell.take_context(&mut host),
+            State::AwaitNames(session, own) => session.admit(own),
             State::Serving(session) => session.serve(&mut host),
             State::InCall(session, call) => {
                 session.answer(&mut host, call).unwrap_or_else(|refusal| {
@@ -189,7 +201,7 @@ pub fn run_course<H: Hosting>(
                 let failed = Event::Ended(TurnEnd::Failed, Vec::new());
                 shell.hand(&mut host, failed, State::NoResult(cause))
             }
-            State::Cut => shell.hand(&mut host, Event::Cut, State::Exit(Ended::NoStep)),
+            State::Cut => shell.hand(&mut host, Event::Cut, State::NoResult(Cause::Cut)),
             State::AwaitReply(asked) => shell.settle(&mut host, &asked),
             State::NoResult(cause) => {
                 let task = shell.task.expect("a task behind the context");
@@ -208,6 +220,17 @@ struct Session<H: Hosting> {
 }
 
 impl<H: Hosting> Session<H> {
+    fn admit(mut self, own: io::Result<Vec<u8>>) -> State<H> {
+        let differ = own.is_ok_and(|own| {
+            read_names(&mut self.output).is_ok_and(|link| names::all_differ(&own, &link))
+        });
+        if differ && write_answer(&mut self.input, &[]).is_ok() {
+            State::Serving(self)
+        } else {
+            self.close(Cause::Unit)
+        }
+    }
+
     fn serve(mut self, host: &mut impl HostSide) -> State<H> {
         match read_link(&mut self.output) {
             Ok(LinkFrame::Call(body)) => {
@@ -353,13 +376,20 @@ impl<H: Hosting> Shell<'_, H> {
             Slot::Absent => return State::Exit(Ended::OutsideTest),
             Slot::Taken => return State::Exit(Ended::NoStep),
         };
+        let own = hosting.own_names();
         match hosting.start() {
-            Ok((input, output, child)) => State::Serving(Session {
-                input,
-                output,
-                child,
-                calls_left: self.course.call_cap(),
-            }),
+            Ok((input, output, child)) => {
+                let session = Session {
+                    input,
+                    output,
+                    child,
+                    calls_left: self.course.call_cap(),
+                };
+                match own {
+                    Some(own) => State::AwaitNames(session, own),
+                    None => State::Serving(session),
+                }
+            }
             Err(_) => State::NoResult(Cause::Unit),
         }
     }
@@ -390,23 +420,25 @@ impl Hosting for LinkProcess {
     type Child = Child;
 
     fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {
-        let mut link = Command::new(self.image)
-            .arg("link")
-            .args(self.words)
-            .env_clear()
-            .env("TOD_SESSION_TEST_NO_UNIT", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let input = link.stdin.take().expect("a piped input");
-        let output = link.stdout.take().expect("a piped output");
-        Ok((input, output, link))
+        let mut link = Command::new(self.image);
+        link.arg("link").args(self.words).env_clear();
+        piped(link.env("TOD_SESSION_TEST_NO_UNIT", "1"))
     }
 
     fn end(mut link: Child) -> io::Result<()> {
         link.wait().map(drop)
     }
+}
+
+fn piped(command: &mut Command) -> io::Result<(ChildStdin, ChildStdout, Child)> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let input = child.stdin.take().expect("a piped input");
+    let output = child.stdout.take().expect("a piped output");
+    Ok((input, output, child))
 }
 
 #[cfg(test)]
@@ -679,7 +711,7 @@ mod tests {
                 let run = run_course(Answers(replies), Some(hosting), &mut course);
                 (run, course.0.1)
             });
-            assert_eq!(run, Ended::NoStep);
+            assert_eq!(run, Ended::NoResult(context().task.id, Cause::Cut));
             assert_eq!(events, [Event::Context(context()), Event::Cut]);
         }
     }

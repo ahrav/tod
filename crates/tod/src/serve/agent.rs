@@ -32,6 +32,9 @@ pub use std::convert::{Infallible as Launch, Infallible as Values};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Agent {
+    pub program: Vec<String>,
+    pub pairs: Vec<(String, String)>,
+    pub wrap: Vec<String>,
     pub model: ModelVersion,
     pub cap: Cost,
     pub values: Values,
@@ -64,19 +67,28 @@ mod configured {
     use std::num::NonZeroU64;
     use std::path::{Path, PathBuf};
 
+    use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
+    use tod_core::records::TaskId;
     use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
+    use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
+    use crate::triage::session::GOAL;
+
+    const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
         let [agent, env, wrap, model, cap, regions, units, input, output] = names;
-        needed("TOD_AGENT", agent, program)?;
-        if env.is_some() {
-            needed("TOD_AGENT_ENV", env, pairs)?;
-        }
-        needed("TOD_UNIT_WRAP", wrap, program)?;
+        let words = needed("TOD_AGENT", agent, program)?;
+        let pairs = match env {
+            Some(_) => needed("TOD_AGENT_ENV", env, pairs)?,
+            None => Vec::new(),
+        };
+        let wrap = needed("TOD_UNIT_WRAP", wrap, |text| {
+            program(text).filter(|words| hosted(words, Path::new(&words[0])))
+        })?;
         let model = needed("TOD_MODEL", model, |text| {
             ModelVersion::new(text).ok().filter(|_| fits_model(text))
         })?;
@@ -97,7 +109,14 @@ mod configured {
             window_ms: NonZeroU64::new(WINDOW_MS).expect("the window is above 0"),
         };
         let cap = Cost::from_billionths(cap.get());
-        Ok(Agent { model, cap, values })
+        Ok(Agent {
+            program: words,
+            pairs,
+            wrap,
+            model,
+            cap,
+            values,
+        })
     }
 
     type Form<T> = fn(&str) -> Option<T>;
@@ -105,17 +124,22 @@ mod configured {
     fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, String> {
         let absent = || format!("agent: {name}: absent");
         let value = value.as_ref().ok_or_else(absent)?;
-        let formed = value.to_str().and_then(form);
+        let admitted = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
+        let formed = value.to_str().filter(admitted).and_then(form);
         formed.ok_or_else(|| format!("agent: {name}: outside its form"))
     }
 
-    fn program(text: &str) -> Option<()> {
-        (text.starts_with('/') && text.split(' ').all(|word| !word.is_empty())).then_some(())
+    fn program(text: &str) -> Option<Vec<String>> {
+        let words: Vec<_> = text.split(' ').map(str::to_owned).collect();
+        (text.starts_with('/') && words.iter().all(|word| !word.is_empty())).then_some(words)
     }
 
-    fn pairs(text: &str) -> Option<()> {
-        let named = |pair: &str| pair.find('=').is_some_and(|at| at > 0);
-        text.split(' ').all(named).then_some(())
+    fn pairs(text: &str) -> Option<Vec<(String, String)>> {
+        let pair = |pair: &str| {
+            let (name, value) = pair.split_once('=')?;
+            (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        };
+        text.split(' ').map(pair).collect()
     }
 
     fn count(text: &str) -> Option<NonZeroU64> {
@@ -126,12 +150,14 @@ mod configured {
     impl Agent {
         pub fn made(
             &self,
-            on_launch: &OnLaunch,
+            launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static,
             client: PathBuf,
             home: &Path,
             clock: Arc<dyn Clock>,
         ) -> Result<Made, Refusal> {
-            let starts_no_program = Launch::new("").env("", "");
+            let starts_no_program = Launch::new("");
+            let runner = child_runner(starts_no_program)?;
+            runner.on_submit(launch);
             let client = Box::new(ChildClient {
                 path: client,
                 home: home.to_path_buf(),
@@ -139,9 +165,9 @@ mod configured {
                 clock: clock.clone(),
                 attempts: Attempts::default(),
             });
-            let version = version(b"", MAX_OUTPUT);
+            let version = version(GOAL, MAX_OUTPUT);
             Ok(Made {
-                runner: Arc::new(child_runner(on_launch(starts_no_program))?),
+                runner: Arc::new(runner),
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
                 model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
             })

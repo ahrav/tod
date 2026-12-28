@@ -56,8 +56,12 @@ pub fn source() -> SourceId {
     SourceId::new(SOURCE).expect("the source's name is valid")
 }
 
+pub(crate) fn sink() -> DestinationId {
+    DestinationId::new("private").expect("the sink's name is valid")
+}
+
 pub(super) fn sink_alone() -> BTreeSet<DestinationId> {
-    BTreeSet::from([DestinationId::new("private").expect("the sink's name is valid")])
+    BTreeSet::from([sink()])
 }
 
 /// `intake_root` returns the pair only when `scope.id` matches `cursor.scope`, differs from `ScopeId::STORE`, and

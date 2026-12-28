@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +26,23 @@ fn parent() -> PathBuf {
 
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+fn hosted(
+    words: Vec<OsString>,
+    unit: Option<cli::UnitSettings>,
+    inputs: Option<cli::Inputs>,
+    err: &mut dyn Write,
+) -> Exit {
+    let image = drill::kill::image();
+    let ended = peer::host::run(LinkProcess { image, words }, unit, inputs, in_test());
+    if let Some(line) = ended.line() {
+        let _ = err.write_all(format!("{line}\n").as_bytes());
+    }
+    match ended {
+        Ended::Stepped => Exit::Ran,
+        Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => Exit::Failed,
+    }
 }
 
 fn main() -> ExitCode {
@@ -80,17 +98,15 @@ fn main() -> ExitCode {
         }
         Ok(Line::Peer(words)) => {
             drop(out);
-            let image = drill::kill::image();
-            let ended = peer::host::run(in_test().then_some(LinkProcess { image, words }));
-            if let Some(line) = ended.line() {
-                let _ = err.write_all(format!("{line}\n").as_bytes());
-            }
-            match ended {
-                Ended::Stepped => Exit::Ran,
-                Ended::NoStep | Ended::NoResult(..) | Ended::OutsideTest | Ended::NoRunner => {
-                    Exit::Failed
-                }
-            }
+            hosted(words, None, None, &mut err)
+        }
+        Ok(Line::PeerWithUnit(words, unit)) => {
+            drop(out);
+            hosted(words, Some(unit), None, &mut err)
+        }
+        Ok(Line::PeerForTriage(words, unit, inputs)) => {
+            drop(out);
+            hosted(words, Some(unit), Some(inputs), &mut err)
         }
         Ok(Line::Serve(words)) => {
             drop((out, err));

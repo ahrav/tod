@@ -1,0 +1,567 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use tod::cli::{self, Line};
+use tod::drill::kill;
+use tod::link::{self, read_names};
+use tod::peer::Hosting;
+use tod::peer::unit::{LINK_PORT, SessionUnit};
+use tod::stores::Scratch;
+use tod_core::run::{RunReply, RunRequest};
+use tod_runner_child::wire;
+use tod_sandbox_unit::unit::Unit;
+
+use crate::agent::{self, Act};
+use crate::names::context;
+use crate::peer::{guarded, task};
+use crate::peer_loop::{QUIET, Sessions, VARIABLE};
+
+const NAME: &str = "0123456789abcdef0123456789abcdef";
+const CLIENT: &str = r#"#!/bin/sh
+printf '%s\n' "$@" >"$0.words"
+cat /proc/$$/environ >"$0.environment"
+readlink /proc/$$/fd/2 >"$0.errors"
+"#;
+const SETTINGS: [&str; 12] = [
+    "--wrap",
+    "/usr/bin/unshare",
+    "--wrap",
+    "--pid",
+    "--hide",
+    "/srv/tod/data",
+    "--cover",
+    "/srv/tod/agent",
+    "--show",
+    "/opt/program",
+    "--show",
+    "/etc/program",
+];
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+fn unit(session: &str, settings: &[&str]) -> SessionUnit {
+    let places = ["peer", session, "/srv/tod/agent/work/0123"];
+    let limit = ["--output-limit", "2000"];
+    let program = ["A=1", "B={port}", "--", "/opt/program", "word"];
+    let line = cli::line(words(&[&places[..], settings, &limit, &program].concat()));
+    let Ok(Line::PeerWithUnit(words, unit)) = line else {
+        panic!("the words of a peer with a unit's settings: {line:?}");
+    };
+    SessionUnit::new(kill::image(), words, unit)
+}
+
+fn assert_plain(path: &Path) {
+    let path = path.to_str().expect("a UTF-8 path");
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
+    assert!(
+        path.bytes().all(allowed),
+        "this case needs a target directory whose path holds ASCII letters, digits and /._-+@ alone: {path}"
+    );
+}
+
+struct Scripted {
+    scratch: Scratch,
+    client: PathBuf,
+}
+
+impl Scripted {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        assert_plain(root);
+        assert_plain(&kill::image());
+        let scratch = Scratch::new(root, name).expect("a scratch directory");
+        let client = scratch.path().join("client");
+        fs::write(&client, CLIENT).expect("the client's script");
+        let mode = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(&client, mode).expect("the script's mode");
+        Self { scratch, client }
+    }
+
+    fn start(&self, unit: SessionUnit) -> io::Result<()> {
+        self.start_resolved(SessionUnit {
+            resolve: |path| Ok(path.to_owned()),
+            ..unit
+        })
+    }
+
+    fn start_resolved(&self, unit: SessionUnit) -> io::Result<()> {
+        let unit = SessionUnit {
+            client: self.client.clone(),
+            user: || Ok(4242),
+            ..unit
+        };
+        guarded("the scripted client", move || {
+            let (input, mut output, client) = unit.start()?;
+            drop(input);
+            output.read_to_end(&mut Vec::new())?;
+            SessionUnit::end(client)
+        })
+    }
+
+    fn wrote(&self, what: &str) -> Option<String> {
+        fs::read_to_string(self.client.with_extension(what)).ok()
+    }
+
+    fn finish(self) {
+        fs::remove_dir_all(self.scratch.path()).expect("the scratch directory is removed");
+    }
+}
+
+#[test]
+fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_variable() {
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let hosting = unit(&session, &SETTINGS);
+    assert_eq!(hosting.client, Path::new("/usr/bin/systemd-run"));
+    let image = fs::read_link("/proc/self/exe").expect("the image's path");
+    assert_plain(&image);
+    let image = image.to_str().expect("a UTF-8 path");
+    let scripted = Scripted::new("unit-client");
+    scripted.start(hosting).expect("the client runs");
+    let name = format!("tod-session-{NAME}");
+    let place = "/srv/tod/agent/work/0123";
+    let properties = [
+        "NoNewPrivileges=yes",
+        "ProtectControlGroups=yes",
+        "ReadOnlyPaths=/sys/fs/cgroup",
+        "PrivateUsers=yes",
+        "PrivateNetwork=yes",
+        "PrivateIPC=yes",
+        "KeyringMode=private",
+        "ProtectSystem=strict",
+        "ProtectHome=tmpfs",
+        "InaccessiblePaths=/srv/tod/data",
+        "TemporaryFileSystem=/srv/tod/agent:ro",
+        &format!("BindReadOnlyPaths={session}"),
+        &format!("BindReadOnlyPaths={image}"),
+        "BindReadOnlyPaths=/opt/program",
+        "BindReadOnlyPaths=/etc/program",
+        "TemporaryFileSystem=/run:ro",
+        "TemporaryFileSystem=/tmp:ro",
+        "TemporaryFileSystem=/var/tmp:ro",
+        "TemporaryFileSystem=/dev/shm:ro",
+        "TemporaryFileSystem=/dev/mqueue:ro",
+        "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
+        "WorkingDirectory=/srv/tod/agent/work/0123",
+        "RuntimeMaxSec=600000ms",
+        "KillSignal=SIGKILL",
+        "MemoryMax=4294967296",
+        "TasksMax=256",
+        "LimitCORE=0",
+    ]
+    .map(|property| format!("--property\n{property}\n"));
+    let command = [
+        image,
+        "link",
+        &session,
+        place,
+        "--port",
+        "8470",
+        "--output-limit",
+        "2000",
+        "A=1",
+        "B={port}",
+        "--",
+        "/opt/program",
+        "word",
+    ];
+    let expected = format!(
+        "--user\n--quiet\n--unit={name}\n--description={name}\n--wait\n--pipe\n--collect\n{}--\n/usr/bin/env\n-i\n/usr/bin/unshare\n--pid\n/usr/bin/env\n-i\n{}\n",
+        properties.concat(),
+        command.join("\n"),
+    );
+    assert_eq!(scripted.wrote("words"), Some(expected.clone()));
+    let seen = ["/opt/program", "/etc/program"].map(Path::new);
+    let spelled = Unit {
+        name: &name,
+        run_max_ms: 600_000,
+        hidden: Path::new("/srv/tod/data"),
+        cover: Path::new("/srv/tod/agent"),
+        session: Path::new(&session),
+        image: Path::new(image),
+        seen: &seen,
+        place: Path::new(place),
+        wrap: &words(&["/usr/bin/unshare", "--pid"]),
+        command: &words(&command),
+    };
+    let spelled = spelled.words().expect("the adapter spells the unit");
+    let spelled = spelled
+        .iter()
+        .map(|word| format!("{}\n", word.to_str().expect("a text")));
+    assert_eq!(spelled.collect::<String>(), expected);
+    let environment = Some("XDG_RUNTIME_DIR=/run/user/4242\0".to_owned());
+    assert_eq!(scripted.wrote("environment"), environment);
+    assert_eq!(scripted.wrote("errors"), Some("/dev/null\n".to_owned()));
+    scripted.finish();
+}
+
+/// The case supplies dollar-free words behind `--`, so `MANAGER` hands them to `exec` verbatim.
+const MANAGER: &str = r#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@" 2>"$0.errors"
+"#;
+const WRAPPER: &str = r#"export TOD_SESSION_TEST_NO_UNIT=1
+exec "$@"
+"#;
+
+#[test]
+fn a_wrapper_that_sets_the_test_variable_and_runs_its_words_starts_a_live_link() {
+    let scripted = Scripted::new("unit-wrapped");
+    let at = |path: &str| {
+        let path = scripted.scratch.path().join(path).into_os_string();
+        path.into_string().expect("a UTF-8 path")
+    };
+    let session = at(&format!("agent/sessions/{NAME}"));
+    let place = at("agent/work/0123");
+    for dir in [&session, &place] {
+        fs::create_dir_all(dir).expect("a directory");
+    }
+    let prompt = Path::new(&session).join("prompt.md");
+    fs::write(prompt, "Say what failed.").expect("the prompt");
+    fs::write(&scripted.client, MANAGER).expect("the manager's script");
+    let wrapper = at("wrapper");
+    fs::write(&wrapper, WRAPPER).expect("the wrapper's script");
+    let left = Command::new("/bin/sh")
+        .args([&wrapper, "/usr/bin/env"])
+        .env_clear()
+        .output()
+        .expect("the wrapper runs");
+    let left = String::from_utf8(left.stdout).expect("the environment it leaves");
+    let set = format!("{VARIABLE}=1");
+    assert!(left.lines().any(|pair| pair == set), "the control: {left}");
+    let line = [
+        "peer",
+        &session,
+        &place,
+        "--wrap",
+        "/bin/sh",
+        "--wrap",
+        &wrapper,
+        "--hide",
+        "/srv/tod/data",
+        "--cover",
+        &at("agent"),
+        "--",
+        "/usr/bin/touch",
+        "started",
+    ];
+    let line = cli::line(words(&line));
+    let Ok(Line::PeerWithUnit(words, unit)) = line else {
+        panic!("the words of a peer with a unit's settings: {line:?}");
+    };
+    let hosting = SessionUnit {
+        client: scripted.client.clone(),
+        user: || Ok(4242),
+        resolve: |path| Ok(path.to_owned()),
+        ..SessionUnit::new(env!("CARGO_BIN_EXE_tod").into(), words, unit)
+    };
+    let held = TcpListener::bind(("127.0.0.1", LINK_PORT));
+    let taken = held
+        .as_ref()
+        .map_or_else(io::Error::kind, |_| ErrorKind::AddrInUse);
+    assert_eq!(taken, ErrorKind::AddrInUse, "the link's port is taken");
+    let (names, rest, status) = guarded("the link behind the wrapper", move || {
+        let (input, mut output, mut link) = hosting.start().expect("the link starts");
+        let names = read_names(&mut output);
+        drop(input);
+        let mut rest = Vec::new();
+        output.read_to_end(&mut rest).expect("the output's end");
+        (names, rest, link.wait().expect("the link's exit").code())
+    });
+    let own = link::names::own().expect("the names of this process");
+    assert_eq!((names, rest, status), (Ok(own), Vec::new(), Some(1)));
+    let errors = scripted.wrote("errors");
+    let unadmitted = "tod link: the peer admitted no session\n";
+    assert_eq!(errors.as_deref(), Some(unadmitted), "no bind was tried");
+    let started = Path::new(&place).join("started").exists();
+    assert!(!started, "no program runs ahead of the answer");
+    scripted.finish();
+}
+
+#[test]
+fn a_unit_out_of_its_form_starts_no_client() {
+    let scripted = Scripted::new("unit-refused");
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
+    let around = [&["--wrap", "/usr/../tmp/unshare"], &SETTINGS[4..]].concat();
+    let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
+    let opened = |path| [&SETTINGS[..], &["--show", path]].concat();
+    let hidden = |path| [&SETTINGS[..5], &[path], &SETTINGS[6..]].concat();
+    let place = "/srv/tod/agent/work/0123";
+    let refused = [
+        unit("/srv/tod/agent/sessions/other", &SETTINGS),
+        unit(&session, &relative),
+        unit(&session, &around),
+        unit(&session, &narrow("/srv/tod/agent/sessions")),
+        unit(&session, &narrow("/srv/tod/agent/work")),
+        unit(&format!("{place}/{NAME}"), &narrow(place)),
+        unit(
+            &format!("/srv/tod/agent/../agent/sessions/{NAME}"),
+            &SETTINGS,
+        ),
+        unit(&session, &hidden("/srv/tod/agent/data")),
+        unit(&session, &hidden("/home")),
+        unit(&session, &opened("/srv/tod/agent/sessions")),
+        unit(&session, &opened("/srv/tod/data/records")),
+        unit(&session, &opened("/srv/tod")),
+        unit(&session, &opened("/opt/../srv/tod/data")),
+        unit(&session, &opened("/run/user/1000")),
+        unit(&session, &opened("/tmp/program")),
+        unit(&session, &opened("/var/tmp/program")),
+        unit(&session, &opened("/dev/shm/program")),
+        unit(&session, &opened("/dev/mqueue/program")),
+    ];
+    let with_image = |unit| SessionUnit {
+        image: "/bin/cp".into(),
+        ..unit
+    };
+    for refused in refused.map(with_image) {
+        let settings = format!("{:?} {:?}", refused.words, refused.settings);
+        let found = scripted.start(refused).map_err(|error| error.kind());
+        assert_eq!(found, Err(ErrorKind::InvalidInput), "{settings}");
+    }
+    assert_eq!(scripted.wrote("words"), None, "no client ran");
+    let good = with_image(unit(&session, &SETTINGS));
+    scripted.start(good).expect("the control's client runs");
+    assert!(scripted.wrote("words").is_some(), "the control");
+    scripted.finish();
+}
+
+#[test]
+fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
+    let scripted = Scripted::new("unit-links");
+    let root = scripted.scratch.path().canonicalize();
+    let root = root.expect("the scratch directory's own path");
+    let at = |path: &str| {
+        let path = root.join(path).into_os_string();
+        path.into_string().expect("a UTF-8 path")
+    };
+    for dir in ["agent/sessions", "agent/work", "other"] {
+        fs::create_dir_all(at(&format!("{dir}/{NAME}"))).expect("a directory");
+    }
+    for (link, target) in [
+        ("agent/linked", "other"),
+        ("alias", "agent"),
+        ("shown", "agent/sessions"),
+    ] {
+        symlink(at(target), at(link)).expect("a link");
+    }
+    let unit = |session: &str, place: &str, cover: &str, show: &str| {
+        let [session, place] = [session, place].map(|dir| at(&format!("{dir}/{NAME}")));
+        let settings = ["--wrap", "/usr/bin/unshare", "--hide", "/etc", "--cover"];
+        let words = words(&[&["peer", &session, &place][..], &settings, &[&at(cover)]].concat());
+        let show = ["--show", show, "--", "/opt/program"].map(OsString::from);
+        let line = cli::line(words.into_iter().chain(show));
+        let Ok(Line::PeerWithUnit(words, unit)) = line else {
+            panic!("the words of a peer with a unit's settings: {line:?}");
+        };
+        SessionUnit::new("/bin/cp".into(), words, unit)
+    };
+    let (sessions, work, linked) = ("agent/sessions", "agent/work", "agent/linked");
+    let covered = SessionUnit {
+        resolve: |path| {
+            let cover = path.ends_with("agent");
+            Ok(if cover { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
+    let hidden = SessionUnit {
+        resolve: |path| {
+            let hidden = path == Path::new("/etc");
+            Ok(if hidden { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
+    let shown = SessionUnit {
+        resolve: |path| {
+            let shown = path == Path::new("/usr");
+            Ok(if shown { "/data".into() } else { path.into() })
+        },
+        ..unit(sessions, work, "agent", "/usr")
+    };
+    for (refused, kind) in [
+        (unit(linked, work, "agent", "/usr"), ErrorKind::InvalidInput),
+        (
+            unit(sessions, linked, "agent", "/usr"),
+            ErrorKind::InvalidInput,
+        ),
+        (
+            unit("alias/sessions", "alias/work", "alias", "/usr"),
+            ErrorKind::InvalidInput,
+        ),
+        (
+            unit(sessions, work, "agent", &at("shown")),
+            ErrorKind::InvalidInput,
+        ),
+        (covered, ErrorKind::InvalidInput),
+        (hidden, ErrorKind::InvalidInput),
+        (shown, ErrorKind::InvalidInput),
+        (
+            unit(sessions, work, "agent", &at("absent")),
+            ErrorKind::NotFound,
+        ),
+    ] {
+        let words = format!("{:?} {:?}", refused.words, refused.settings);
+        let found = scripted.start_resolved(refused);
+        assert_eq!(found.map_err(|error| error.kind()), Err(kind), "{words}");
+    }
+    assert_eq!(scripted.wrote("words"), None, "no client ran");
+    let plain = unit(sessions, work, "agent", "/usr");
+    let ran = scripted.start_resolved(plain);
+    ran.expect("the client of the same paths with no link");
+    assert!(scripted.wrote("words").is_some(), "the control");
+    scripted.finish();
+}
+
+#[test]
+fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
+    let scripted = Scripted::new("unit-facts");
+    let unit = unit("/srv/session", &SETTINGS);
+    let made = fs::metadata(&scripted.client).expect("a file of this process");
+    assert_eq!((unit.user)().expect("the user's id"), made.uid());
+    let names = ["user", "mnt", "net", "pid"].map(|kind| {
+        let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
+        format!("{}\n", name.display())
+    });
+    let own = unit.own_names().expect("a live launch").expect("the names");
+    assert_eq!(String::from_utf8(own), Ok(names.concat()));
+    scripted.finish();
+}
+
+#[test]
+fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_unit_starts() {
+    for (value, status) in [(Some("1"), 0), (None, 1)] {
+        guarded("the built peer", move || {
+            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+            let sessions = Sessions::new("peer-unit", &acts);
+            let mut line = sessions.words(task());
+            let place = PathBuf::from(&line[2]);
+            let refused = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
+            line.splice(3..3, words(&refused));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+                .args(line)
+                .env_clear()
+                .envs(value.map(|value| (VARIABLE, value)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the built peer starts");
+            let mut input = child.stdin.take().expect("a piped input");
+            let mut output = child.stdout.take().expect("a piped output");
+            let first = wire::read_request(&mut output);
+            assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{value:?}");
+            let reply = wire::reply_frame(&context()).expect("the context encodes");
+            input.write_all(&reply).expect("the peer reads its context");
+            let step = wire::read_request(&mut output).expect("a whole frame");
+            assert_eq!(
+                matches!(step, Some(RunRequest::CommitStep(_))),
+                status == 0,
+                "{value:?}: {step:?}"
+            );
+            let reply = wire::reply_frame(&RunReply::Stepped).expect("the reply encodes");
+            let _ = input.write_all(&reply);
+            let ran = child.wait_with_output().expect("the peer's exit");
+            let line = format!("tod peer: task {} ended with no result: unit\n", task());
+            let line = if status == 0 { "" } else { &line };
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line, "{value:?}");
+            assert_eq!(ran.status.code(), Some(status), "{value:?}");
+            let report = place.join(agent::REPORT).exists();
+            assert_eq!(report, status == 0, "the program's report");
+            sessions.finish();
+        });
+    }
+}
+
+#[test]
+fn a_wrapper_word_that_holds_the_test_variables_name_is_refused_in_each_place_and_form() {
+    let session = format!("/srv/tod/agent/sessions/{NAME}");
+    let places = ["peer", &session, "/srv/tod/agent/work/0123"];
+    let behind = ["--hide", "/srv/tod/data", "--cover", "/srv/tod/agent"];
+    let program = ["A=1", "--", "/opt/program"];
+    let line = |wrap: [&str; 3]| {
+        let wrap = wrap.map(|word| ["--wrap", word]).concat();
+        cli::line(words(&[&places[..], &wrap, &behind, &program].concat()))
+    };
+    let control = line(["/usr/bin/env", "A=1", "/usr/bin/unshare"]);
+    assert!(matches!(control, Ok(Line::PeerWithUnit(..))), "{control:?}");
+    for word in [
+        "TOD_SESSION_TEST_NO_UNIT=1",
+        "TOD_SESSION_TEST_NO_UNIT=",
+        "TOD_SESSION_TEST_NO_UNIT",
+        "/x/TOD_SESSION_TEST_NO_UNIT=1",
+        "--setenv=TOD_SESSION_TEST_NO_UNIT=1",
+        "A=1 TOD_SESSION_TEST_NO_UNIT=1",
+    ] {
+        for wrap in [
+            [word, "/usr/bin/env", "--pid"],
+            ["/usr/bin/env", word, "--pid"],
+            ["/usr/bin/env", "--pid", word],
+        ] {
+            assert_eq!(line(wrap), Err(cli::PEER_USAGE), "{wrap:?}");
+        }
+    }
+}
+
+#[test]
+fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
+    let scripted = Scripted::new("unit-payload");
+    let root = scripted.scratch.path().to_str().expect("a UTF-8 path");
+    let session = format!("{root}/agent/sessions/{NAME}");
+    let place = format!("{root}/agent/work/0123");
+    let (hide, cover) = ("/srv/tod/data", format!("{root}/agent"));
+    let line = [
+        "peer",
+        &session,
+        &place,
+        "--wrap",
+        "/usr/bin/unshare",
+        "--hide",
+        hide,
+        "--cover",
+        &cover,
+        "A=1",
+        "--",
+        "/opt/program",
+        "word",
+    ];
+    let spelled = || {
+        let line = cli::line(words(&line));
+        let Ok(Line::PeerWithUnit(words, unit)) = line else {
+            panic!("the words of a peer with a unit's settings: {line:?}");
+        };
+        let hosting = SessionUnit::new(kill::image(), words, unit);
+        scripted.start(hosting).expect("the client runs");
+        scripted.wrote("words").expect("the client's words")
+    };
+    fs::create_dir_all(&session).expect("the session directory");
+    let bare = spelled();
+    let marker = "a-byte-of-the-session";
+    for file in ["prompt.md", "bundle.json", "result.json"] {
+        let written = fs::write(Path::new(&session).join(file), marker);
+        written.expect("a file of the session");
+    }
+    let found = spelled();
+    assert!(!found.contains(marker), "{found}");
+    assert_eq!(found, bare, "the words behind the session's files");
+    scripted.finish();
+}
+
+#[test]
+fn the_units_wait_collects_its_client_and_its_exit_status_decides_nothing() {
+    for script in ["exit 0", "exit 1", "kill -9 $$"] {
+        let client = Command::new("/bin/sh").args(["-c", script]).spawn();
+        let client = client.expect("a shell starts");
+        let identity = crate::peer::identity::Identity::of(client.id());
+        let waited = guarded("the wait for the client", move || SessionUnit::end(client));
+        assert!(identity.gone(), "{script}: the client is collected");
+        assert!(waited.is_ok(), "{script}: {waited:?}");
+    }
+}

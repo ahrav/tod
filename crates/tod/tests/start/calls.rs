@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use tod::serve::agent::{self, OnLaunch};
+use tod::serve::agent;
 use tod::serve::run::{Stepped, Woke};
 use tod_core::ports::clock::Clock;
 use tod_core::ports::model_access::{ModelFault, ProviderRequest};
@@ -11,6 +11,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
 use tod_kernel::{EndCause, Kernel, PassKind};
+use tod_runner_child::Launch;
 
 use crate::configured::{self, BODY, Client, Door, MODEL, PRICE_IN, PRICE_OUT, Phase};
 use crate::support::{self, Case, Log, START, StoreClock};
@@ -84,7 +85,7 @@ fn ends(log: &Log) -> Vec<EndCause> {
 }
 
 #[test]
-fn the_production_launch_starts_no_program_and_leaves_the_event_pending() {
+fn a_launch_that_starts_no_program_leaves_the_event_pending_under_a_paced_alert() {
     let (case, clock) = (Case::new("start-no-launch"), StoreClock::at(START));
     let (keys, log) = (support::keys(), Log::default());
     let (client, door) = (Client::new(&keys), Door::new(&keys));
@@ -103,8 +104,7 @@ fn the_production_launch_starts_no_program_and_leaves_the_event_pending() {
         Woke::Again
     });
     let mut host = support::host(&clock, wait, log.stops());
-    let system = tod::serve::Host::system().expect("the production host");
-    host.on_launch = system.on_launch;
+    host.on_launch = Arc::new(|_| Launch::new("").env("", ""));
     let names = configured::names();
     let status = configured::entry(case.root(), host, &client.program(), names);
     assert_eq!(status, 0);
@@ -159,8 +159,7 @@ fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent
     configured::close_inherited();
     let agent = agent::judged(configured::names()).expect("the names stand");
     let agent = agent.expect("a configured service");
-    let unchanged: OnLaunch = Arc::new(|launch| launch);
-    let made = agent.made(&unchanged, client, case.root(), clock.clone());
+    let made = agent.made(|_| unreachable!(), client, case.root(), clock.clone());
     made.expect("the site makes its three values")
 }
 

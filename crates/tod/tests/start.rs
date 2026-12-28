@@ -24,14 +24,22 @@ mod configured;
 mod deliveries;
 #[path = "start/door.rs"]
 mod door;
+#[path = "start/launch.rs"]
+mod launch;
+#[path = "start/names.rs"]
+mod names;
 #[path = "../../tod-runner-child/tests/support/peer.rs"]
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
 #[path = "start/root.rs"]
 mod root;
+#[path = "start/session_unit.rs"]
+mod session_unit;
 #[path = "service/support.rs"]
 mod support;
+#[path = "start/triage_arm.rs"]
+mod triage_arm;
 #[path = "start/wired.rs"]
 mod wired;
 #[path = "../../tod-runner-child/tests/support/world.rs"]
