@@ -1469,6 +1469,7 @@ fn the_service_of_this_tree_is_started_stopped_and_ended_as_a_child_of_the_test(
             "lay-back" => lay_back(label, kept),
             "mark-cuts" => mark_cuts(label, kept),
             "pass-times" => pass_times(label, kept),
+            "file-lag" => file_lag(label, kept),
             other => panic!("no such row: {other}"),
         }
     }
@@ -3741,15 +3742,76 @@ impl<'a> Back<'a> {
         }
     }
 
-    fn spawn(&self) -> Child {
-        let (exe, line, named) = program(self.root, self.side);
+    fn exe_of(&self, starts: u64) -> std::path::PathBuf {
+        let (exe, _, _) = program(self.root, self.side);
         let builds = std::env::var("TOD_PLAIN_BACK_BINS").unwrap_or_default();
         let builds: Vec<&str> = builds.split(',').filter(|path| !path.is_empty()).collect();
-        let nth = usize::try_from(self.starts).unwrap_or(1).saturating_sub(1);
-        let exe = match builds.get(nth).or(builds.last()) {
+        let nth = usize::try_from(starts).unwrap_or(1).saturating_sub(1);
+        match builds.get(nth).or(builds.last()) {
             Some(path) => std::path::PathBuf::from(path),
             None => exe,
+        }
+    }
+
+    fn linked(&self, starts: u64) -> std::path::PathBuf {
+        let exe = self.exe_of(starts);
+        let (link, new) = (
+            self.side.dir.join("program"),
+            self.side.dir.join("program.new"),
+        );
+        let _ = std::fs::remove_file(&new);
+        std::os::unix::fs::symlink(&exe, &new).expect("the link to the build");
+        std::fs::rename(&new, &link).expect("the link takes its name");
+        println!(
+            "start {starts}: the unit's program {} is a link to {}",
+            link.display(),
+            exe.display()
+        );
+        link
+    }
+
+    fn watched(&mut self, limit: Duration) -> String {
+        let Some(unit) = &self.unit else {
+            return "no unit stands".to_owned();
         };
+        let from = Instant::now();
+        let (mut seen, mut last, mut serves) = (Vec::new(), String::new(), false);
+        while from.elapsed() < limit {
+            let shown = unit.show();
+            let field = |name: &str| shown.get(name).cloned().unwrap_or_default();
+            let now = format!(
+                "{}/{}/{}",
+                field("ActiveState"),
+                field("SubState"),
+                field("NRestarts")
+            );
+            if now != last {
+                seen.push(format!("{} ms {now}", from.elapsed().as_millis()));
+                last = now;
+            }
+            serves = field("ActiveState") == "active" && health_through(self.side).is_ok();
+            if serves || field("ActiveState") == "failed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if serves {
+            self.starts += 1;
+        }
+        format!(
+            "serves={serves} {} ms on; the unit's states (active state, sub state, restarts): {seen:?}; {}; the \
+             health file: {}; the document: {}; the mark: {}",
+            from.elapsed().as_millis(),
+            shown_line(unit),
+            health_text(self.root).trim(),
+            whole_document(self.side),
+            mark_text(self.root)
+        )
+    }
+
+    fn spawn(&self) -> Child {
+        let (_, line, named) = program(self.root, self.side);
+        let exe = self.exe_of(self.starts);
         println!("start {}: the program {}", self.starts, exe.display());
         let mut command = match &self.trace {
             Some(prefix) => {
@@ -3791,8 +3853,11 @@ impl<'a> Back<'a> {
         let errs = side.text("err").lines().count();
         self.starts += 1;
         if self.by_unit {
+            let link = self.linked(self.starts);
             match &self.unit {
-                None => self.unit = Some(file_unit("back", &self.settings, root, side)),
+                None => {
+                    self.unit = Some(Unit::file_named("back", &link, &self.settings, root, side));
+                }
                 Some(unit) => {
                     let _ = ctl(&["start", &unit.name]);
                 }
@@ -3838,6 +3903,14 @@ impl<'a> Back<'a> {
         if let Some(unit) = &self.unit {
             let from = Instant::now();
             if signal == KILL {
+                if knob("TOD_PLAIN_BACK_RACE", 0) == 1 {
+                    let _ = self.linked(self.starts + 1);
+                    let _ = ctl(&["kill", "--signal=KILL", &unit.name]);
+                    return format!(
+                        "signal {signal} by the manager, with no wait for the unit's end; {}",
+                        shown_line(unit)
+                    );
+                }
                 let _ = ctl(&["kill", "--signal=KILL", &unit.name]);
             } else {
                 let _ = unit.stop();
@@ -3926,23 +3999,55 @@ fn lay_back(label: &str, kept: Option<&Path>) {
     );
     println!("{label}: lay-back: start 2: {}", back.start(wait).line());
     let keys = posts(&side, "back-m", m, &mut fed_m);
-    let rested_m = rested(&side, rest);
+    let last_post = Instant::now();
+    let early = knob("TOD_PLAIN_BACK_NO_REST", 0) == 1;
+    let (rested_m, mut killed) = ((false, 0), None);
+    let rested_m = if early {
+        std::thread::sleep(Duration::from_millis(knob("TOD_PLAIN_BACK_KILL_MS", 0)));
+        let at = last_post.elapsed().as_micros();
+        let mark = mark_text(root);
+        killed = Some(format!(
+            "sent {at} us behind the last answer, the mark just ahead of it: {mark}; {}",
+            back.end(KILL)
+        ));
+        rested_m
+    } else {
+        rested(&side, rest)
+    };
     println!(
         "{label}: lay-back: M keys {keys:?}; at rest {rested_m:?}; the document: {}; the mark: {}",
         whole_document(&side),
         mark_text(root)
     );
+    if !early {
+        println!(
+            "{label}: lay-back: the hook at running: {}",
+            hooked(root, held.root(), "running")
+        );
+    }
+    let ending = if knob("TOD_PLAIN_BACK_END_STOP", 0) == 1 {
+        support::SIGTERM
+    } else {
+        KILL
+    };
+    let killed = killed.unwrap_or_else(|| back.end(ending));
     println!(
-        "{label}: lay-back: the hook at running: {}",
-        hooked(root, held.root(), "running")
-    );
-    println!(
-        "{label}: lay-back: the kill: {}; the hook at killed: {}; the mark then: {}",
-        back.end(KILL),
+        "{label}: lay-back: the kill: {killed}; the hook at killed: {}; the mark then: {}",
         hooked(root, held.root(), "killed"),
         mark_text(root)
     );
-    println!("{label}: lay-back: start 3: {}", back.start(wait).line());
+    let race = by_unit && knob("TOD_PLAIN_BACK_RACE", 0) == 1;
+    let mut served = false;
+    if race {
+        let said = back.watched(Duration::from_secs(knob("TOD_PLAIN_BACK_WATCH_S", 25)));
+        served = said.starts_with("serves=true");
+        println!("{label}: lay-back: behind the laying, by the manager alone: {said}");
+    }
+    if served {
+        println!("{label}: lay-back: start 3: none of mine, the manager's start serves");
+    } else {
+        println!("{label}: lay-back: start 3: {}", back.start(wait).line());
+    }
     for nth in 0..=again {
         if health_through(&side).is_ok() && k > 0 {
             let keys = posts(&side, &format!("back-k{nth}"), k, &mut fed_k);
@@ -4169,6 +4274,100 @@ fn pass_times(label: &str, kept: Option<&Path>) {
         whole_document(&side),
         mark_text(root),
         back.end(support::SIGTERM),
+        rows_or_refusal(root, &fed)
+    );
+    case.finish();
+    held.finish();
+}
+
+fn reached_read(root: &Path) -> Option<[u64; 3]> {
+    let beside = data(root).parent()?.join("reached");
+    let text = std::fs::read_to_string(beside).ok()?;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let number = |at: usize| -> Option<u64> {
+        let whole = words.get(at)?.parse::<u64>().ok()?;
+        Some(whole % (1 << 20))
+    };
+    Some([number(3)?, number(4)?, number(5)?])
+}
+
+fn spread(mut values: Vec<u128>) -> String {
+    values.sort_unstable();
+    let at = |part: usize| values.get(values.len() * part / 100).copied().unwrap_or(0);
+    format!(
+        "{} values, median {}, ninth decile {}, most {}",
+        values.len(),
+        at(50),
+        at(90),
+        values.last().copied().unwrap_or(0)
+    )
+}
+
+fn file_lag(label: &str, kept: Option<&Path>) {
+    let keys = knob("TOD_PLAIN_LAG_KEYS", 1_500);
+    let each = usize::try_from(knob("TOD_PLAIN_LAG_DOC_EACH", 25)).expect("a count");
+    let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
+    let root = case.root();
+    laid(root, kept);
+    let side = Side::new(held.root(), root);
+    let mut back = Back::new(root, &side, &held.root().join("ends"));
+    println!(
+        "{label}: file-lag: the span named to the child: {:?}; start: {}",
+        std::env::var("TOD_SCRATCH_REACHED_SPAN_MS").ok(),
+        back.start(Duration::from_secs(60)).line()
+    );
+    let mut fed = Vec::new();
+    let (began, mut changed_at) = (Instant::now(), Instant::now());
+    let mut last_read = reached_read(root);
+    let (mut gaps, mut behind, mut ages, mut unhandled) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for nth in 0..keys {
+        let id = format!("lag-{nth}");
+        if matches!(side.call(&post("/v1/intake", &event(&id))), Ok((202, _))) {
+            fed.push(id);
+        }
+        let read = reached_read(root);
+        if read != last_read {
+            gaps.push(changed_at.elapsed().as_millis());
+            changed_at = Instant::now();
+            last_read = read;
+        }
+        let answered = u128::try_from(fed.len()).expect("a count");
+        let file = read.unwrap_or([0; 3]);
+        behind.push(answered.saturating_sub(u128::from(file[0])));
+        ages.push(changed_at.elapsed().as_millis());
+        if fed.len() % each.max(1) == 0
+            && let Ok(shown) = health_through(&side)
+        {
+            let handled = shown
+                .accepted
+                .unwrap_or(0)
+                .saturating_sub(shown.pending.unwrap_or(0));
+            unhandled.push(u128::from(handled.saturating_sub(file[2])));
+        }
+    }
+    let posted = began.elapsed().as_millis();
+    let at_end = reached_read(root);
+    let rest = rested(&side, Duration::from_secs(120));
+    println!(
+        "{label}: file-lag: {} keys answered 202 inside {posted} ms; the file changed {} times between two \
+         of my reads, ms between two changes: {}; answers ahead of the file's last position at each read: \
+         {}; ms since the file's last change at each read: {}; handled events ahead of the file's cursor at \
+         each {each}th answer: {}; the file at the last answer {at_end:?}; at rest {rest:?}, the file then \
+         {:?}; the document: {}",
+        fed.len(),
+        gaps.len(),
+        spread(gaps.clone()),
+        spread(behind),
+        spread(ages),
+        spread(unhandled),
+        reached_read(root),
+        whole_document(&side)
+    );
+    println!(
+        "{label}: file-lag: the stop: {}; the file behind the stop {:?}; rows: {}",
+        back.end(support::SIGTERM),
+        reached_read(root),
         rows_or_refusal(root, &fed)
     );
     case.finish();
