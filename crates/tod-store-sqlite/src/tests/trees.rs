@@ -25,6 +25,7 @@ const PAGE: usize = 4_096;
 const AT: u64 = 1_700_000_000_000;
 const TABLE: &str = "record";
 const ALL: &str = "each index";
+const NONE: &str = "no index";
 const PRIMARY: &str = "sqlite_autoindex_record_1";
 const INDEXES: [(&str, &[&str]); 14] = [
     (PRIMARY, &["kind", "key"]),
@@ -255,6 +256,25 @@ fn number(value: usize) -> Key {
     ))]
 }
 
+fn pair(value: usize) -> [u8; 2] {
+    assert!(value < 1 << 14, "a number of two bytes");
+    [(value >> 7) as u8 | 0x80, value as u8 & 0x7f]
+}
+
+fn nine(value: usize) -> Vec<u8> {
+    [&[0x80; 7][..], &[(value >> 8) as u8 | 0x80, value as u8]].concat()
+}
+
+fn moved(page: &[u8], header: usize, n: usize, cell: &[u8]) -> Vec<u8> {
+    let mut page = page.to_vec();
+    let array = header + if page[header] > 5 { 8 } else { 12 };
+    let at = two(&page, header + 5) - cell.len();
+    assert!(at >= array + 2 * two(&page, header + 3), "room for a cell");
+    page[at..at + cell.len()].copy_from_slice(cell);
+    page[array + 2 * n..array + 2 * n + 2].copy_from_slice(&(at as u16).to_be_bytes());
+    page
+}
+
 fn key(page: &[u8], mut at: usize) -> Key {
     varint(page, &mut at);
     let mut kinds = at;
@@ -452,8 +472,7 @@ impl Root {
             let rows = "SELECT count(*) FROM record NOT INDEXED";
             let rows = engine.query_row(rows, [], |row| row.get::<_, i64>(0))?;
             let mut missed = 0;
-            let named = |index: &str| among == ALL || among == index;
-            for (index, columns) in INDEXES.into_iter().filter(|one| named(one.0)) {
+            for (index, columns) in chosen(among) {
                 let mut seek = engine.prepare(&seek(index, columns))?;
                 let owed = format!(
                     "SELECT {}, rowid FROM record NOT INDEXED WHERE {} IS NOT NULL",
@@ -481,9 +500,8 @@ impl Root {
     fn uneven(&self, among: &str) -> rusqlite::Result<Vec<&'static str>> {
         self.within(|dir| {
             let engine = Connection::open(dir.join(FILE_NAME))?;
-            let named = |index: &str| among == ALL || among == index;
             let mut uneven = Vec::new();
-            for (index, columns) in INDEXES.into_iter().filter(|one| named(one.0)) {
+            for (index, columns) in chosen(among) {
                 let count = |from: &str| {
                     let owed = columns[0];
                     let ask =
@@ -533,6 +551,12 @@ fn seek(index: &str, columns: &[&str]) -> String {
     let bound = columns.iter().map(|column| format!("{column} = ?"));
     let bound = bound.collect::<Vec<_>>().join(" AND ");
     format!("SELECT rowid FROM record INDEXED BY {index} WHERE {bound} AND rowid = ?")
+}
+
+fn chosen(among: &str) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    INDEXES
+        .into_iter()
+        .filter(move |one| among == ALL || among == one.0)
 }
 
 #[test]
@@ -1170,13 +1194,41 @@ fn a_child_pointer_that_leads_astray_ends_as_a_counted_fault() {
             assert_eq!(first(&read), row.min((child, index, class)), "{what}");
         }
     }
-    let mut head = of(main, 1).to_vec();
-    head[28..32].copy_from_slice(&(last + 1).to_be_bytes());
+    let head = edited(main, 1, 28, &(last + 1).to_be_bytes());
     let hole = led(main, one, 0, last + 1);
-    let log = log(last as usize + 1, &[&[(1, &head), (one.page, &hole)]]);
-    let read = Root::new(main, Some(log)).read();
-    let read = read.expect("a page that neither file holds");
-    assert_eq!(counts(&read)[4..], [0, 1], "a page that neither file holds");
+    for main in [main.clone(), [&main[..], &[0]].concat()] {
+        let what = format!(
+            "a page of which the main file holds {} bytes",
+            main.len() % PAGE
+        );
+        let log = log(last as usize + 1, &[&[(1, &head), (one.page, &hole)]]);
+        let read = Root::new(&main, Some(log)).read().expect(&what);
+        assert_eq!(counts(&read)[4..], [0, 1], "{what}");
+    }
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_tree_that_names_the_engine_s_lock_page_is_unread() {
+    let moments = moments("trees-lock-page");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let index = "record_delivery";
+    let tree = tree(main, roots[index]);
+    let above = |node: &&Node| !node.leaf && tree[&node.children[0]].leaf;
+    let node = tree.values().find(above).expect("the parent of a leaf");
+    let leaf = of(main, node.children[0]);
+    let count = 262_146_u32;
+    let head = edited(main, 1, 28, &count.to_be_bytes());
+    for (page, unread) in [(262_144, 0), (262_145, 1), (count, 0)] {
+        let what = format!("a leaf at page {page}");
+        let parent = led(main, node, 0, page);
+        let laid = [(1, &head[..]), (node.page, &parent), (page, leaf)];
+        let root = Root::new(main, Some(log(count as usize, &[&laid])));
+        let read = root.judged(index, &what);
+        assert_eq!(counts(&read)[4..], [0, unread], "{what}");
+        assert_eq!(read.frames, 3 - unread, "{what}");
+        assert_eq!(read.first.is_some(), unread > 0, "{what}");
+    }
     remove(&moments.dir);
 }
 
@@ -1187,9 +1239,7 @@ fn interior(cells: &[(u32, usize)], right: u32) -> Vec<u8> {
     for (n, (child, rowid)) in cells.iter().enumerate() {
         let at = PAGE - 8 * (n + 1);
         page[at..at + 4].copy_from_slice(&child.to_be_bytes());
-        let key =
-            [(rowid >> 7) | 0x80, rowid & 0x7f].map(|part| u8::try_from(part).expect("7 bits"));
-        page[at + 4..at + 6].copy_from_slice(&key);
+        page[at + 4..at + 6].copy_from_slice(&pair(*rowid));
         let at = u16::try_from(at)
             .expect("a place on the page")
             .to_be_bytes();
@@ -1220,8 +1270,8 @@ fn deep(main: &[u8], root: &Node, levels: usize) -> Root {
         *root.children.last().expect("a right child"),
     ));
     let count = main.len() / PAGE + levels - 2;
-    let mut head = of(main, 1).to_vec();
-    head[28..32].copy_from_slice(&u32::try_from(count).expect("a count").to_be_bytes());
+    let stated = u32::try_from(count).expect("a count").to_be_bytes();
+    let head = edited(main, 1, 28, &stated);
     let laid = numbers
         .iter()
         .copied()
@@ -1315,15 +1365,26 @@ fn a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf() {
         let ahead = page < at.0 && class == TreeFault::Rowless;
         assert!(ahead || first(&read) == at, "{what}: {read:?}");
     }
-    let node = table.values().find(|node| node.leaf).expect("a leaf");
-    let (size, at, held) = cell(of(main, node.page), 0);
-    assert!((128..4_061).contains(&held), "a size of two bytes: {held}");
+    let spills =
+        |one: &(usize, usize, usize)| (34..3_600).contains(&one.1) && (128..4_061).contains(&one.2);
+    let mut leaves = table.values().filter(|node| node.leaf);
+    let found = leaves.find_map(|node| {
+        let image = of(main, node.page);
+        let mut cells = (0..node.keys.len()).map(|n| cell(image, n));
+        Some((node, cells.find(spills)?))
+    });
+    let (node, (size, at, _)) =
+        found.expect("a cell with a size of two bytes ahead of the page's end");
     let types = at + usize::from(of(main, node.page)[at]);
+    let cut = pair(PAGE - 2 - at + 4_092);
     for (what, place, bytes) in [
         ("a header past the payload", at, &[0x9f, 0x7f][..]),
+        ("a header of no byte", at, &[0]),
         ("a value past the payload", at, &[0x81, 0x00]),
         ("a type past the header", types - 1, &[0x81]),
+        ("a payload of no byte", size, &[0]),
         ("a payload past the page", size, &[0x9f, 0x50]),
+        ("a chain's number past the page", size, &cut),
         ("a payload past the longest row", size, &[0xff, 0xff]),
     ] {
         let image = edited(main, node.page, place, bytes);
@@ -1411,7 +1472,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let main = write(&dir, RecordKind::ALL.map(|kind| made(kind, 4, 4)));
     let _ = whole(&Root::new(&main, None), "one record of each kind");
-    let edited = |at: usize, bytes: &[u8]| {
+    let with = |at: usize, bytes: &[u8]| {
         let mut main = main.clone();
         main[at..at + bytes.len()].copy_from_slice(bytes);
         main
@@ -1421,12 +1482,22 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     let row = two(&main, 108);
     let short = main[row] > 0x7f && main[row + 1] < 0x80 && main[row + 2] < 0x80;
     assert!(short, "a size of two bytes and a rowid of one");
-    let edits: [(&str, usize, &[u8], NotJudged); 14] = [
+    let edits: [(&str, usize, &[u8], NotJudged); 19] = [
         ("no leaf", 100, &[5], rows(0, 0)),
         ("a row past the page", row, &[0xff, 0x7f], rows(15, 1)),
+        ("a row of nearly 2^64 bytes", row, &[0xff; 9], rows(15, 1)),
         ("a value of no type", row + 4, &[10], rows(15, 1)),
+        ("an earlier read version", 19, &[1], header(16, 0x1000_0201)),
         ("a later read version", 19, &[3], header(16, 0x1000_0203)),
+        (
+            "an earlier write version",
+            18,
+            &[1],
+            header(16, 0x1000_0102),
+        ),
+        ("an earlier schema format", 44, &[0, 0, 0, 3], header(44, 3)),
         ("a later schema format", 44, &[0, 0, 0, 5], header(44, 5)),
+        ("a map of pointers", 52, &[0, 0, 0, 1], header(52, 1)),
         ("an earlier layout", 60, &[0, 0, 0, 3], NotJudged::Layout(3)),
         ("a later layout", 60, &[0, 0, 0, 5], NotJudged::Layout(5)),
         (
@@ -1458,17 +1529,24 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         ("another application", 68, &[0, 0, 0, 9], header(68, 9)),
     ];
     for (what, at, bytes, answer) in edits {
-        let edited = edited(at, bytes);
+        let edited = with(at, bytes);
         let read = Root::new(&edited, None).read();
         assert_eq!(read, Err(answer), "{what} in the main file");
         let read = Root::laid(&main, &[(1, of(&edited, 1))]).read();
         assert_eq!(read, Err(answer), "{what} in the log's page 1");
-        if matches!(answer, NotJudged::Header { at: 16 | 44, .. }) {
-            let engine = Root::new(&edited, None).engine(ALL);
-            assert!(engine.is_err(), "{what}: the engine");
+        if matches!(
+            answer,
+            NotJudged::Header {
+                at: 16 | 44 | 52,
+                ..
+            }
+        ) {
+            let engine = Root::new(&edited, None).engine(ALL).ok();
+            let reads = (!what.starts_with("a later")).then_some((13, 0));
+            assert_eq!(engine, reads, "{what}: the engine");
         }
     }
-    let schema = |known: usize, other: usize| Err(NotJudged::Schema { known, other });
+    let schema = |known: usize, other: usize| Err(rows(known, other));
     let renamed = |set: &str, name: &str| {
         format!("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET {set} WHERE name = '{name}'")
     };
@@ -1487,6 +1565,11 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         ("ALTER TABLE record RENAME TO records", schema(13, 1)),
         ("CREATE VIEW seen AS SELECT 1", schema(15, 1)),
         (&renamed("rootpage = 0", "record_wait_task"), schema(14, 1)),
+        (&renamed("rootpage = -1", "record_wait_task"), schema(14, 1)),
+        (
+            &renamed("rootpage = rootpage + 4294967296", "record_wait_task"),
+            schema(14, 1),
+        ),
         (&renamed("type = 'view'", "record_wait_task"), schema(14, 1)),
         (
             "CREATE TRIGGER record_wait_task AFTER INSERT ON record BEGIN SELECT 1; END;
@@ -1504,6 +1587,25 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
             "{edit}"
         );
     }
+    let last = main.len() / PAGE;
+    let led_to = |root: usize| renamed(&format!("rootpage = {root}"), "meta");
+    let text = "sql = replace(sql, 'INDEX', 'INDEZ')";
+    for (edit, answer, loads) in [
+        (renamed("rootpage = -1", "meta"), schema(15, 1), false),
+        (led_to(last), Ok(()), true),
+        (led_to(last + 1), schema(15, 1), false),
+        (renamed(text, "record_wait_task"), Ok(()), false),
+    ] {
+        let alone = behind(&main, &edit);
+        let longer = [&main[..], &[0; PAGE]].concat();
+        let logged = Root::laid(&longer, &[(1, of(&alone.main, 1))]);
+        for root in [alone, logged] {
+            let read = root.read();
+            let read = read.map(|read| assert_eq!(counts(&read), [0; 6]));
+            assert_eq!(read, answer, "{edit}");
+            assert_eq!(root.engine(ALL).is_ok(), loads, "{edit}: the engine");
+        }
+    }
     let page = of(&main, 1);
     let mut places = (0..two(page, 103)).map(|n| (n, two(page, 108 + 2 * n)));
     let named = |at: usize| page[at..].starts_with(b"tablemetameta");
@@ -1511,10 +1613,17 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     let (nth, at) = meta.expect("the row of another table");
     let mut behind_size = at;
     let size = varint(page, &mut behind_size);
-    let cell = [&nine(size)[..], &page[behind_size..=behind_size + size]].concat();
-    let long = Root::laid(&main, &[(1, &moved(page, 108, nth, &cell))]);
-    assert_eq!(long.read(), Err(rows(15, 1)), "a size in nine bytes");
-    assert!(long.engine(ALL).is_err(), "the engine takes another size");
+    let sizes = [
+        (nine(size), false),
+        ([&[0x80], &pair(size)[..]].concat(), true),
+    ];
+    for (head, reads) in sizes {
+        let what = format!("a size in {} bytes", head.len());
+        let cell = [&head[..], &page[behind_size..=behind_size + size]].concat();
+        let long = Root::laid(&main, &[(1, &moved(page, 100, nth, &cell))]);
+        assert_eq!(long.read(), Err(rows(15, 1)), "{what}");
+        assert_eq!(long.engine(ALL).is_ok(), reads, "{what}: the engine");
+    }
     let brief = "CREATE TABLE brief AS SELECT type, name, tbl_name, rootpage, NULL FROM sqlite_schema WHERE name IS NOT NULL";
     let brief = behind(&main, brief).main;
     let brief = &brief[brief.len() - PAGE..];
@@ -1529,9 +1638,11 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
             let from = 8 + 2 * if n < held { n } else { nth };
             full[108 + 2 * n..110 + 2 * n].copy_from_slice(&brief[from..from + 2]);
         }
-        let read = Root::laid(&main, &[(1, &full)]).read();
+        let root = Root::laid(&main, &[(1, &full)]);
+        let read = root.read();
         let read = read.map(|read| assert_eq!(counts(&read), [0; 6]));
         assert_eq!(read, answer, "{count} rows of page 1");
+        assert!(root.engine(ALL).is_err(), "the engine loads no such rows");
     }
     let sound = log(main.len() / PAGE, &[&[(1, of(&main, 1))]]);
     let length = sound.len() as u64;
@@ -1569,8 +1680,10 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         "a main file that does not read"
     );
     let null = File::open("/dev/null").expect("a device with no byte");
+    READS.take();
     let read = read_trees(&store, Some(&null));
     assert_eq!(read, Err(NotJudged::Log(0)), "a log that is no file");
+    assert_eq!(READS.take(), [], "no walk of a log that is no file");
     let bound = 32 + 4_120 * ((1 << 20) + 1);
     let long = fs::OpenOptions::new()
         .read(true)
@@ -1672,9 +1785,8 @@ fn on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_ord
     let read = Root::laid(main, &[(leaf.page, &hidden)]).judged(PRIMARY, "an index alone");
     assert_eq!(counts(&read), [0, 1, 1, 1, 0, 0]);
     assert_eq!(first(&read), (held.page, PRIMARY, TreeFault::Unreached));
-    let mut torn = of(main, held.page).to_vec();
-    let (_, at, _) = cell(&torn, 0);
-    torn[at..at + 2].copy_from_slice(&[0x81, 0]);
+    let (_, at, _) = cell(of(main, held.page), 0);
+    let torn = edited(main, held.page, at, &[0x81, 0]);
     let laid = [(leaf.page, &hidden[..]), (held.page, &torn)];
     let read = Root::laid(main, &laid).read().expect("a known root");
     assert_eq!(read.count(TreeFault::Unreached), 1, "{read:?}");
@@ -1688,6 +1800,10 @@ fn on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_ord
     let read = Root::laid(main, &[(leaf.page, &laid)]).judged(PRIMARY, "a leaf");
     assert_eq!(first(&read), (leaf.page, PRIMARY, TreeFault::Order));
     remove(&moments.dir);
+}
+
+#[test]
+fn on_one_page_the_indexes_stand_in_the_order_of_their_list() {
     let dir = fresh("trees-one-event");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let empty = rest(&dir);
@@ -1722,24 +1838,6 @@ fn a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page() {
             records.push(Record::Claim(claim));
         }
     }
-    for time in [
-        0,
-        1,
-        100,
-        1_000,
-        1 << 20,
-        1 << 30,
-        1 << 40,
-        1 << 50,
-        u64::MAX - 5,
-    ] {
-        let draw = draws.next().expect("a draw");
-        let Record::Event(mut event) = made(RecordKind::Event, draw, draw) else {
-            unreachable!("an event")
-        };
-        event.created_at = Timestamp::from_millis(time);
-        records.push(Record::Event(event));
-    }
     let draw = draws.next().expect("a draw");
     let Record::Event(mut widest) = made(RecordKind::Event, draw, draw) else {
         unreachable!("an event")
@@ -1757,13 +1855,38 @@ fn a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page() {
     assert!(edges.iter().all(|edge| sizes.contains(edge)), "{sizes:?}");
     let root = Root { main, log: None };
     let _ = whole(&root, "rows at each edge of what a leaf keeps");
+    remove(&dir);
+}
+
+#[test]
+fn a_row_with_an_integer_of_each_width_passes() {
+    let dir = fresh("trees-widths");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let widths = [1 << 20, 1 << 30, 1 << 40, 1 << 50, u64::MAX - 5];
+    let times = [0, 1, 100, 1_000].into_iter().chain(widths);
+    let events = times.zip(1..).map(|(time, draw)| {
+        let Record::Event(mut event) = made(RecordKind::Event, draw, draw) else {
+            unreachable!("an event")
+        };
+        event.created_at = Timestamp::from_millis(time);
+        Record::Event(event)
+    });
+    let main = write(&dir, events);
+    let read = whole(&Root::new(&main, None), "an event of each width");
+    assert_eq!(read.rows, 9);
+    remove(&dir);
+}
+
+#[test]
+fn a_row_at_the_longest_size_reads_and_one_byte_more_is_unread() {
+    let dir = fresh("trees-longest");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = write(&dir, [made(RecordKind::Claim, 1, 1)]);
+    let top = roots(&dir)[TABLE];
     let sized = |bytes: usize| {
         let edit = format!("UPDATE record SET body = zeroblob({bytes}) WHERE rowid = 1");
-        let root = behind(&root.main, &edit);
-        let table = tree(&root.main, top);
-        let mut leaves = table.values().filter(|node| node.leaf);
-        let leaf = leaves.find(|node| node.keys[0] == number(1));
-        let page = leaf.expect("the leaf of the first row").page;
+        let root = behind(&main, &edit);
+        let page = leaf_of(&tree(&root.main, top), &number(1));
         let size = cell(of(&root.main, page), 0).2;
         (root, size)
     };
@@ -1776,19 +1899,6 @@ fn a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page() {
         assert_eq!(read.count(TreeFault::Unread), unread, "{size} bytes");
     }
     remove(&dir);
-}
-
-fn nine(size: usize) -> Vec<u8> {
-    [&[0x80; 7][..], &[(size >> 8) as u8 | 0x80, size as u8]].concat()
-}
-
-fn moved(page: &[u8], array: usize, n: usize, cell: &[u8]) -> Vec<u8> {
-    let mut page = page.to_vec();
-    let at = two(&page, array - 3) - cell.len();
-    assert!(at >= array + 2 * two(&page, array - 5), "room for a cell");
-    page[at..at + cell.len()].copy_from_slice(cell);
-    page[array + 2 * n..array + 2 * n + 2].copy_from_slice(&(at as u16).to_be_bytes());
-    page
 }
 
 #[test]
@@ -1804,36 +1914,112 @@ fn a_number_in_more_bytes_than_the_engine_writes_is_unread() {
         let end = at + usize::from(name == TABLE) + size;
         (size, image[at..end].to_vec())
     };
-    let few = |size: usize| [(size >> 7) as u8 | 0x80, size as u8 & 0x7f].to_vec();
     let (row, entry, key) = (parts(TABLE), parts("record_delivery"), parts(PRIMARY));
-    let more = |head: [u8; 2]| [&[key.0 as u8 + 1][..], &head, &key.1[1..]].concat();
-    let header = key.1[0];
-    for (name, what, cell, unread) in [
-        (TABLE, "a row", [few(row.0), row.1.clone()].concat(), 0),
-        (TABLE, "a row's size", [nine(row.0), row.1].concat(), 1),
+    let [few, three] = [
+        |size| pair(size).to_vec(),
+        |size| [&[0x80], &pair(size)[..]].concat(),
+    ];
+    let entry_with = |head: [u8; 2]| [&[key.0 as u8 + 1][..], &head, &key.1[1..]].concat();
+    let row_with = |head: [u8; 2]| [&pair(row.0 + 1)[..], &row.1[..1], &head, &row.1[2..]].concat();
+    let (of_entry, of_row) = (key.1[0], row.1[1]);
+    let delivery = "record_delivery";
+    let sized = |head: Vec<u8>, part: &(usize, Vec<u8>)| [&head[..], &part.1].concat();
+    for (name, what, cell, unread, reached) in [
+        (TABLE, "a row", sized(few(row.0), &row), 0, true),
         (
-            "record_delivery",
-            "an entry",
-            [few(entry.0), entry.1.clone()].concat(),
-            0,
-        ),
-        (
-            "record_delivery",
-            "an entry's size",
-            [nine(entry.0), entry.1].concat(),
+            TABLE,
+            "a row's size in nine",
+            sized(nine(row.0), &row),
             1,
+            false,
         ),
-        (PRIMARY, "a header's size", more([0x80, header + 1]), 1),
-        (PRIMARY, "a value's type", more([header + 1, 0x80]), 1),
+        (
+            TABLE,
+            "a row's size in three",
+            sized(three(row.0), &row),
+            1,
+            true,
+        ),
+        (delivery, "an entry", sized(few(entry.0), &entry), 0, true),
+        (
+            delivery,
+            "an entry's size in nine",
+            sized(nine(entry.0), &entry),
+            1,
+            false,
+        ),
+        (
+            delivery,
+            "an entry's size in three",
+            sized(three(entry.0), &entry),
+            1,
+            true,
+        ),
+        (
+            PRIMARY,
+            "an entry's header",
+            entry_with([0x80, of_entry + 1]),
+            1,
+            false,
+        ),
+        (
+            PRIMARY,
+            "an entry's type",
+            entry_with([of_entry + 1, 0x80]),
+            1,
+            false,
+        ),
+        (
+            TABLE,
+            "a row's header",
+            row_with([0x80, of_row + 1]),
+            1,
+            true,
+        ),
+        (TABLE, "a row's type", row_with([of_row + 1, 0x80]), 1, true),
     ] {
-        let image = moved(of(&main, roots[name]), 8, 0, &cell);
+        let image = moved(of(&main, roots[name]), 0, 0, &cell);
         let root = Root::laid(&main, &[(roots[name], &image)]);
         let read = root.read().expect(what);
         assert_eq!(read.count(TreeFault::Unread), unread, "{what}: {read:?}");
-        let reached = root.engine(ALL) == Ok((1, 0));
-        assert_eq!(reached, unread == 0, "{what}: the engine");
+        let engine = root.engine(ALL) == Ok((1, 0));
+        assert_eq!(engine, reached, "{what}: the engine");
     }
     remove(&dir);
+}
+
+#[test]
+fn a_divider_with_a_size_in_nine_bytes_is_unread_and_a_rowid_in_nine_reads() {
+    let moments = moments("trees-dividers");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let index = "record_delivery";
+    let tree = tree(main, roots[index]);
+    let room = |node: &&Node| {
+        let image = of(main, node.page);
+        !node.leaf && two(image, 5) > 12 + 2 * two(image, 3) + 700
+    };
+    let node = tree
+        .values()
+        .find(room)
+        .expect("an interior page with room");
+    let image = of(main, node.page);
+    let from = two(image, 12);
+    let mut at = from + 4;
+    let size = varint(image, &mut at);
+    assert!(size > 127 && image[from] != 0x80, "a size of {size} bytes");
+    for (head, unread) in [(pair(size).to_vec(), 0), (nine(size), 1)] {
+        let what = format!("a divider's size in {} bytes", head.len());
+        let cell = [&image[from..from + 4], &head, &image[at..at + size]].concat();
+        let root = Root::laid(main, &[(node.page, &moved(image, 0, 0, &cell))]);
+        let read = root.read().expect(&what);
+        assert_eq!(read.count(TreeFault::Unread), unread, "{what}");
+        assert_eq!(read.first.is_some(), unread > 0, "{what}");
+        let missed = root.engine(index).map(|answer| answer.1);
+        assert_eq!(missed == Ok(0), unread == 0, "{what}: the engine");
+    }
+    let raise = "UPDATE record SET rowid = rowid + (1 << 56)";
+    let _ = whole(&behind(main, raise), "rowids whose first byte is 0x80");
+    remove(&moments.dir);
 }
 
 #[test]
@@ -1850,7 +2036,7 @@ fn a_page_of_681_cells_reads_and_one_of_682_is_unread() {
             let rowid = n + 1;
             let cell = match rowid {
                 0..=127 => vec![1, rowid as u8, 1],
-                _ => vec![1, (rowid >> 7) as u8 | 0x80, rowid as u8 & 0x7f, 1],
+                _ => [&[1][..], &pair(rowid), &[1]].concat(),
             };
             end -= cell.len();
             page[end..end + cell.len()].copy_from_slice(&cell);
@@ -1860,20 +2046,19 @@ fn a_page_of_681_cells_reads_and_one_of_682_is_unread() {
         let root = Root::laid(&main, &[(top, &page)]);
         let read = root.read().expect("a known root");
         assert_eq!(read.count(TreeFault::Unread), unread, "{count} cells");
-        let rows = root.engine("no index").ok();
+        let rows = root.engine(NONE).ok();
         assert_eq!(rows, (unread == 0).then_some((681, 0)), "{count} cells");
     }
     remove(&dir);
 }
 
 fn lone(length: usize) -> Vec<u8> {
-    let two = |value: usize| [value >> 7 | 0x80, value & 0x7f].map(|part| part as u8);
-    let source = two(12 + 2 * length);
+    let source = pair(12 + 2 * length);
     let head = [7, source[0], source[1], 1, 44, 9, 1];
     let entry = [&head[..], &vec![b's'; length], &[2], &[7; 16], &[5]].concat();
     let mut page = vec![0; PAGE];
     (page[0], page[4], page[8]) = (10, 1, 4);
-    page[1_024..1_026].copy_from_slice(&two(entry.len()));
+    page[1_024..1_026].copy_from_slice(&pair(entry.len()));
     page[1_026..1_026 + entry.len()].copy_from_slice(&entry);
     page
 }
@@ -1929,13 +2114,24 @@ fn a_page_past_the_count_that_page_1_states_is_unread() {
     main[..PAGE].copy_from_slice(of(&moments.earlier, 1));
     let count = four(&main, 28) as usize;
     assert!(count < main.len() / PAGE && main[24..28] == main[92..96]);
-    let root = Root::new(&main, None);
-    let read = root.read().expect("a known root");
-    assert!(read.count(TreeFault::Unread) > 0, "{read:?}");
-    let engine = root.engine(ALL).map(|answer| answer.1);
-    assert!(engine != Ok(0), "the engine ends at the count");
+    let logged = log(main.len() / PAGE, &[&[(1, of(&main, 1))]]);
+    for root in [
+        Root::new(&main, None),
+        Root::new(&moments.later, Some(logged)),
+    ] {
+        let read = root.read().expect("a known root");
+        assert!(read.count(TreeFault::Unread) > 0, "{read:?}");
+        let engine = root.engine(ALL).map(|answer| answer.1);
+        assert!(engine != Ok(0), "the engine ends at the count");
+    }
     main[27] ^= 1;
     let _ = whole(&Root::new(&main, None), "a count of another change");
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_page_1_that_states_more_pages_than_the_file_has_is_not_judged() {
+    let moments = moments("trees-count-above");
     let (mut main, top) = (moments.later.clone(), roots(&moments.dir)[TABLE]);
     let last = main.len() / PAGE;
     main.extend_from_slice(&[0; PAGE]);
@@ -1958,6 +2154,14 @@ fn a_page_past_the_count_that_page_1_states_is_unread() {
         let root = Root::new(&main[..length], log);
         assert_eq!(root.read().map(|read| read.first), answer, "{what}");
         assert_eq!(root.engine(ALL).is_ok(), answer.is_ok(), "{what}");
+    }
+    for (what, at, bytes) in [
+        ("a higher count of another change", 27, &[main[27] ^ 1][..]),
+        ("a count of 0", 28, &[0; 4]),
+    ] {
+        let mut main = main[..whole_file].to_vec();
+        main[at..at + bytes.len()].copy_from_slice(bytes);
+        let _ = whole(&Root::new(&main, None), what);
     }
     remove(&moments.dir);
 }
@@ -1998,12 +2202,16 @@ fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
         Some((node, at))
     });
     let (node, at) = found.expect("an entry with a key of 16 bytes and a rowid of two");
-    for (what, place, kind, rowless, unread) in [
-        ("a text of the key's bytes", at + 3, 45, 1, 0),
-        ("two bytes for a rowid", at + 4, 16, 0, 1),
+    let image = of(main, node.page);
+    let end = at + 1 + usize::from(image[at]);
+    let brief = [&[21, 3, 44, 2], &image[end - 18..end]].concat();
+    for (what, place, bytes, rowless, unread) in [
+        ("a text of the key's bytes", at + 3, &[45][..], 1, 0),
+        ("two bytes for a rowid", at + 4, &[16], 0, 1),
+        ("a key and a rowid alone", at, &brief, 0, 1),
+        ("no byte", at, &[0], 0, 1),
     ] {
-        let mut image = of(main, node.page).to_vec();
-        image[place] = kind;
+        let image = edited(main, node.page, place, bytes);
         let read = Root::laid(main, &[(node.page, &image)]).read();
         let read = read.expect("a known root");
         let found = (
