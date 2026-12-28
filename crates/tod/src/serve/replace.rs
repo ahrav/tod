@@ -14,7 +14,6 @@ use super::status::{range, read, read_of};
 use crate::operator::Spooled;
 use crate::render::escape;
 use crate::stores::{Lock, Unlocked, lock, stands};
-use crate::triage::route::Source;
 
 const MOVED: &str = "the root does not read as the directory under the lease";
 
@@ -84,19 +83,21 @@ fn replaced(
     }
     let projects = projects::project_sources(&records);
     let projects = projects.ok_or("the stored projects did not read")?;
-    let mut others = vec![(Source::Triage.name().to_owned(), Source::Triage.id())];
+    let [_, triage] = projects::landed();
+    let mut others = vec![(triage, String::new())];
     for (name, source) in &projects {
-        others.push((format!("{} of {name}", source.as_str()), source.clone()));
+        others.push((source.clone(), format!(" project={name}")));
     }
     let (mut whole, mut read_ahead) = (left == POSITIONS, Vec::new());
-    for (named, source) in &others {
-        let unread = |error| format!("the positions of {named} did not read: {error}");
+    for (source, project) in &others {
+        let name = source.as_str();
+        let unread = |error| format!("the positions of {name} did not read: {error}");
         let end = spool.last(source).map_err(unread)?.get();
         let taken = spool.acked(source).map_err(unread)?.get();
         if taken != end {
             return Err(format!(
-                "deliveries of the spool's source {named} are not acknowledged (acknowledged={taken} \
-                 last={end}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
+                "deliveries of the spool's source {name} are not acknowledged (acknowledged={taken} \
+                 last={end}{project}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
             ));
         }
         let rest = spool.left(source).map_err(unread)?;

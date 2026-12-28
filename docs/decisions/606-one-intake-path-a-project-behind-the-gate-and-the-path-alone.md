@@ -76,8 +76,8 @@ A word knows the projects from the stored rows, so it needs no name in its envir
 ` found=<list>`:
 
 - `the stored projects did not read`
-- `the positions of <label> of <name> did not read: <error>`
-- `deliveries of the spool's source <label> of <name> are not acknowledged (acknowledged=<acked> last=<last>); run the
+- `the positions of <label> did not read: <error>`
+- `deliveries of the spool's source <label> are not acknowledged (acknowledged=<acked> last=<last> project=<name>); run the
   configured service to acknowledge the deliveries, stop it, and retry replace-spool`
 
 The landed lines that name `intake` or `triage` keep their bytes. The health document's `sources` still lists `triage` and
@@ -98,8 +98,8 @@ stores and serves the landed bytes. The way back from a gain is the copy of the 
 sets `TOD_PROJECTS` under this build (SA3): a report line gains its project in the next milestone.
 
 **Beside the build of ticket 605.** It is the one other build that serves a gained root. It refuses an entry with a word
-as `outside its form`. With the words taken out it starts, takes in no project's source, and its `replace-spool` retires a
-spool over a project's unread deliveries, which were answered 202. So it is no way back from this build. This build in turn
+as `outside its form`. With the words taken out it starts and takes in no project's source, and its `replace-spool` refuses
+over a project's unread deliveries, which no start of it takes in. So it is no way back from this build. This build in turn
 refuses a text of that build with two or more entries and no word, as `two entries with no path word`; the refusal
 `TOD_PROJECTS lacks <entries>` prints entries with no word, since no word is stored.
 
@@ -170,9 +170,10 @@ issue #533.
   answer of the operator's endpoint to `status`, print two lines behind the fleet's lines and ahead of the `service` line:"
   One further `spool` line for each stored project stands between those two.
 
-Three statements of file 605 end with this build: that a third part of an entry is outside the form, that no worker reads
-a project's source, so `tod status` shows it stale 60 seconds behind the gain, and that `tod replace-spool` reads no
-project's source.
+Three statements of file 605 end with this build: that a third part of an entry is outside the form; that no worker reads
+a project's source, so that `tod status` shows it stale 60 seconds behind the gain; and that no start clears the refusal of
+`tod replace-spool` over a project's delivery. A start of this build takes the delivery in, so that refusal's text now ends
+as the one of `triage` does.
 
 ## Limits
 

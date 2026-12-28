@@ -75,6 +75,7 @@ impl Project {
 
 #[derive(Default)]
 pub(super) struct Listed {
+    root: Option<Scope>,
     pub sound: bool,
     pub stored: Vec<(SourceCursor, Scope)>,
     pub others: Vec<SourceId>,
@@ -89,13 +90,7 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
     let Some(projects) = value.to_str().and_then(parsed) else {
         return refused("outside its form");
     };
-    let names: BTreeSet<_> = projects.iter().map(|project| &project.name).collect();
-    if projects.len() > MOST {
-        return refused("more than 8 entries");
-    }
-    if names.len() < projects.len() {
-        return refused("one name twice");
-    }
+    check_names(&projects)?;
     if summed(&projects, Cost::from_billionths(0)).is_none_or(|sum| sum > cap) {
         return refused("the shares sum to more than TOD_SPEND_CAP");
     }
@@ -108,6 +103,21 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
         return refused("one path word twice");
     }
     Ok(projects)
+}
+
+fn check_names(projects: &[Project]) -> Result<(), String> {
+    if projects.len() > MOST {
+        return Err("agent: TOD_PROJECTS: more than 8 entries".into());
+    }
+    for (index, project) in projects.iter().enumerate() {
+        if projects[..index]
+            .iter()
+            .any(|prior| prior.name == project.name)
+        {
+            return Err("agent: TOD_PROJECTS: one name twice".into());
+        }
+    }
+    Ok(())
 }
 
 fn project(entry: &str) -> Option<Project> {
@@ -187,6 +197,7 @@ pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     let holds = |project| triage.as_ref().is_some_and(|root| sound(root, project));
     Some(Listed {
         sound: stored.iter().all(holds),
+        root: triage,
         stored,
         others,
     })
@@ -200,6 +211,7 @@ fn alias(scope: &Scope) -> Option<&str> {
 
 fn sound(root: &Scope, (cursor, scope): &(SourceCursor, Scope)) -> bool {
     scope.is_well_formed()
+        && scope.budget.cap().billionths() > 0
         && scope.compartment == root.compartment
         && cursor.compartment == root.compartment
         && scope.authority == root.authority
@@ -208,12 +220,8 @@ fn sound(root: &Scope, (cursor, scope): &(SourceCursor, Scope)) -> bool {
         && alias(scope).is_some()
 }
 
-fn pair(
-    root: &Scope,
-    (project, source): (&Project, SourceId),
-    id: ScopeId,
-    now: Timestamp,
-) -> (SourceCursor, Scope) {
+fn pair(root: &Scope, project: &Project, id: ScopeId, now: Timestamp) -> (SourceCursor, Scope) {
+    let source = source(project.name());
     let budget = Budget::capped_at(project.share);
     let mut scope = Scope::new(id, root.authority.clone(), budget, root.compartment, now);
     scope.parent = Some(root.id);
@@ -225,21 +233,31 @@ fn pair(
     (cursor, scope)
 }
 
-fn project_rows(records: &dyn RecordStore) -> Option<Vec<(SourceCursor, Scope)>> {
+fn admitted(records: &dyn RecordStore) -> Option<Listed> {
     let (listed, landed) = (listed(records)?, landed());
     let known = listed.others.iter().all(|other| landed.contains(other));
-    known.then_some(listed.stored)
+    known.then_some(listed)
 }
 
 pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
     let named =
         |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
-    project_rows(records)?.into_iter().map(named).collect()
+    let stored = admitted(records)?.stored.into_iter();
+    stored.map(named).collect()
 }
 
-pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Result<(), String> {
+pub(super) fn compared<'a>(
+    records: &dyn RecordStore,
+    projects: &'a [Project],
+) -> Result<(Scope, Vec<&'a Project>), String> {
     let mut passed_over = Vec::new();
-    for (cursor, scope) in project_rows(records).ok_or(UNREAD)? {
+    let listed = admitted(records).ok_or(UNREAD)?;
+    let root = listed.root.ok_or(UNREAD)?;
+    if !listed.sound {
+        return Err(UNSOUND.to_owned());
+    }
+    let mut lacking: Vec<_> = projects.iter().collect();
+    for (cursor, scope) in listed.stored {
         let name = alias(&scope).ok_or(UNSOUND)?;
         let cap = scope.budget.cap();
         let Some(project) = projects.iter().find(|project| project.name == name) else {
@@ -257,9 +275,10 @@ pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Resul
                 "the stored label of {name}, which TOD_PROJECTS names, is not this build's"
             ));
         }
+        lacking.retain(|project| project.name != name);
     }
     if passed_over.is_empty() {
-        return Ok(());
+        return Ok((root, lacking));
     }
     let entries = passed_over.join(" ");
     Err(format!(
@@ -267,32 +286,48 @@ pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Resul
     ))
 }
 
+#[cfg(feature = "host-os")]
+/// Registers projects in a stopped data directory that holds a triage registration. The list must include every
+/// stored project with its existing share. The directory lease covers comparison and commit.
+///
+/// ```compile_fail,E0308
+/// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
+/// # fn attempt(store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// tod::serve::projects::gain(store, ids, &[]);
+/// # }
+/// ```
 pub fn gain(
+    data: &std::path::Path,
+    ids: (&dyn Clock, &dyn Entropy),
+    projects: &[Project],
+) -> Result<(), String> {
+    const UNLOCKED: &str = "the project's data directory could not be locked";
+    let ready = |data: &std::path::Path| {
+        super::setup::restoring(data).map_or(Ok(()), |refusal| Err(refusal.to_string()))
+    };
+    ready(data)?;
+    let data = data.canonicalize().map_err(|_| UNLOCKED)?;
+    ready(&data)?;
+    let lease = crate::stores::lock(&data).map_err(|_| UNLOCKED)?;
+    ready(&data)?;
+    if !lease.stands(&data) {
+        return Err(UNLOCKED.to_owned());
+    }
+    let opened = super::wire::judged(&data, lease).map_err(|refusal| refusal.to_string())?;
+    gain_locked(&*opened.records, ids, projects)
+}
+
+pub(super) fn gain_locked(
     records: &dyn RecordStore,
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     projects: &[Project],
 ) -> Result<(), String> {
     let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
-    let mut lacking = Vec::new();
-    for project in projects {
-        let source = source(&project.name);
-        let mut holder = None;
-        let cursor = read(&Key::SourceCursor(source.clone()))?;
-        if let Some(Record::SourceCursor(cursor)) = cursor.map(Versioned::into_record) {
-            holder = read(&Key::Scope(cursor.scope))?.map(Versioned::into_record);
-        }
-        if !matches!(&holder, Some(Record::Scope(scope)) if alias(scope) == Some(project.name())) {
-            lacking.push((project, source));
-        }
-    }
+    check_names(projects)?;
+    let (root, lacking) = compared(records, projects)?;
     if lacking.is_empty() {
         return Ok(());
     }
-    if projects.len() > MOST {
-        return Err("TOD_PROJECTS names more than 8 projects".to_owned());
-    }
-    compared(records, projects)?;
-    let (_, root) = root_of(records, &Source::Triage.id()).ok_or(UNREAD)?;
     let (root_key, spend_key) = (Key::Scope(root.id), Key::Spend(root.id));
     let judged = |row: &Versioned| *row.record() == Record::Scope(root.clone());
     let root_row = read(&root_key)?.filter(judged).ok_or(UNREAD)?;
@@ -319,11 +354,11 @@ pub fn gain(
         ));
     }
     let now = records.now().map_err(|_| UNTIMED)?;
-    for (project, source) in lacking {
+    for project in lacking {
         let id = ScopeId::mint(clock.now(), entropy.next_u128())
             .filter(|id| *id != ScopeId::STORE)
             .ok_or("no scope id was minted for a project of TOD_PROJECTS")?;
-        let (cursor, scope) = pair(&root, (project, source), id, now);
+        let (cursor, scope) = pair(&root, project, id, now);
         gained = gained
             .put(Record::Scope(scope), Expect::Absent)
             .put(Record::SourceCursor(cursor), Expect::Absent);
@@ -338,3 +373,6 @@ pub fn gain(
     });
     Ok(answer?)
 }
+
+#[cfg(test)]
+mod tests;

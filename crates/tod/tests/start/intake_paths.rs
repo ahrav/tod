@@ -1029,8 +1029,8 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
         let own = label(name);
         let last = lasts(&service.spool(), &[&own])[0];
         refused(&format!(
-            "deliveries of the spool's source {own} of {name} are not acknowledged (acknowledged={} \
-             last={last}); run the configured service to acknowledge the deliveries, stop it, and retry \
+            "deliveries of the spool's source {own} are not acknowledged (acknowledged={} \
+             last={last} project={name}); run the configured service to acknowledge the deliveries, stop it, and retry \
              replace-spool",
             last - 1
         ));

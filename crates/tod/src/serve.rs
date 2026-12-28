@@ -286,7 +286,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// status of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
-/// listener's workers, and returns 1. If `projects::gain` fails, `entry` passes `down` a `Refusal` of
+/// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
 /// `Reason::Stores` and returns the status of `down`.
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
@@ -408,7 +408,9 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
-    if let Err(found) = projects::gain(records, (&*clock, &*entropy), &args.projects) {
+    if !args.projects.is_empty()
+        && let Err(found) = projects::gain_locked(records, (&*clock, &*entropy), &args.projects)
+    {
         return down(&mut health, wire::at_records(wired.layout.data(), found));
     }
     if let Err(error) = health.write(settled) {
