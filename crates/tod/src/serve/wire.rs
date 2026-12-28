@@ -449,11 +449,7 @@ fn spooled(
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let (last, left) = spool_extent(|| opened.spool.last(source), || opened.spool.left(source))
         .map_err(unread())?;
-    if cursor.position > last {
-        let (stored, last) = (cursor.position.get(), last.get());
-        let found = format!("the stored cursor {stored} stands past the last position {last}");
-        return Err(Refusal::new(Reason::Spool, spool.display(), found));
-    }
+    setup::check_cursor(&spool, cursor.position, last)?;
     let acked = opened.spool.acked(source).map_err(unread())?.get();
     let stored = cursor.position.get();
     if !covered(stored, acked, last.get(), left) {
