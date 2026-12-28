@@ -394,6 +394,11 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - "The stop ahead of the copy is the one guard of the copy, its flush and its read back." It stands for the taking. On a laid
   copy the word is a guard of the record store beside it, and of no other part.
 
+`588-the-cursor-is-judged-against-the-spool-s-last-position-ahead.md`:
+
+- "Each road of a word that judges a root passes `judge_with`: a start, and `tod status` and `tod replace-spool` on a stopped
+  root." `tod check` judges a root too, does not pass `judge_with`, and compares no cursor with the spool.
+
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md`:
 
 - "No production code calls the reader yet. The word of the binary that runs it on a stopped root is a ticket of its own."

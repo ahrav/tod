@@ -187,10 +187,15 @@ configuration names (these lines are not played):
 
     tod check "${new:?}/var/tod/data"
 
-It prints nothing until it ends. Let it end: no time counts as hung. Its memory grows with the rows of the record store. An
-end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every end
-write the status and the whole line into the deployment's record. This command lays the mark again where an end below asks
-for it, once the new unit is stopped:
+It prints nothing until it ends, and it keeps the root's lock for its whole time. Let it end: no time counts as hung. Read
+at `7b9af6d35b9f` on a warm cache, the word took 4.2 ms over 3,007 rows, 10.8 ms over 10,007, 29 ms over 30,007 and 5.9 s
+over 2,620,515 (1.0 GB), and 11.5 s on a copy written with direct output. Its memory grows with the rows of the record
+store: the peak was 3.9 MB at 10,007 rows, 5.9 MB at 30,007 and 263 MB at 2,620,515, about 100 bytes for each row more. Each
+figure is a reading of one host and no bound.
+
+An end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every
+end write the status and the whole line into the deployment's record. This command lays the mark again where an end below
+asks for it, once the new unit is stopped:
 
     : "${new:?}" && mkdir "$new/var/tod/restoring"
 

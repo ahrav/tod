@@ -378,11 +378,15 @@ is then no longer as laid (the lines on `tod check` are not played):
     tod check "${data:?}"
 
 It takes the lease, compares each main file with its log as a start does, walks the table and the 14 indexes of the record
-store, and changes no file (`check`, `crates/tod/src/main.rs`). It prints nothing until it ends. Let it end: no time counts
-as hung. Its memory grows with the rows of the record store. An end by a signal, whatever the shell prints for it, is no
-verdict on the root: take it as any other end below. Where the shell answers with a line on `data`, no word ran: set the name
-again by "Set the names", and run the command again. At every end write the status and the whole line into the deployment's
-record.
+store, and changes no file (`check`, `crates/tod/src/main.rs`). It prints nothing until it ends, and it keeps the root's lock
+for its whole time. Let it end: no time counts as hung. Read at `7b9af6d35b9f` on a warm cache, the word took 4.2 ms over
+3,007 rows, 10.8 ms over 10,007, 29 ms over 30,007 and 5.9 s over 2,620,515 (1.0 GB), and 11.5 s on a copy written with
+direct output. Its memory grows with the rows of the record store: the peak was 3.9 MB at 10,007 rows, 5.9 MB at 30,007 and
+263 MB at 2,620,515, about 100 bytes for each row more. Each figure is a reading of one host and no bound.
+
+An end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. Where the
+shell answers with a line on `data`, no word ran: set the name again by "Set the names", and run the command again. At every
+end write the status and the whole line into the deployment's record.
 
 Wherever an end below, of this word or of a later one of this step, has you lay the mark again, the unit is stopped first.
 Then run the command of act 1. At its status 0, or where it answers `File exists`, make the entry durable (not played):
@@ -691,8 +695,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** the word `tod check` and its ends; the command that makes a mark durable; the longer texts of `index` and
-`tail`, a refusal that says that a
+**Not measured:** the word `tod check` and its ends, but for its time and memory in step 6; the command that makes a mark
+durable; the longer texts of `index` and `tail`, a refusal that says that a
 store's log does not stand on the volume, a refusal for a failed cut of an index, the rule on an older build in "The
 state", and a refusal behind the cut
 of a store's index, none of which a play of these lines met
