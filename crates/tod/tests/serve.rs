@@ -12399,6 +12399,31 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         #[test]
+        fn a_row_with_a_link_after_its_last_overflow_page_is_torn() {
+            let case = Case::new("check-overflow-end");
+            let data = case.root().join("data");
+            drop(stores::create(&data).expect("a root with no rows"));
+            let main = data.join("records").join(FILE_NAME);
+            change(
+                &main,
+                "INSERT INTO record (kind, key, version, body) VALUES (1, x'01', 1, zeroblob(16000))",
+            );
+            assert_eq!(said(&case, &data).0, Some(0));
+            let file = fs::read(&main).expect("the main file");
+            let copy = case.root().join("copy.db");
+            let chain = pages(&file, &copy, "record", "overflow");
+            let end = chain
+                .into_iter()
+                .find(|&page| image(&file, page)[..4] == [0; 4])
+                .expect("the last overflow page");
+            lay(&main, u64::from(end - 1) * PAGE as u64, &end.to_be_bytes());
+            let (status, out, err) = said(&case, &data);
+            assert_eq!((status, out.as_str()), (Some(1), ""), "{err}");
+            assert!(err.starts_with("tod check: records=torn "), "{err}");
+            case.finish();
+        }
+
+        #[test]
         fn a_root_torn_on_two_pages_ends_with_the_lower_page_and_its_tree() {
             let (case, data, main) = root("check-torn-twice");
             insert_400_rows_of_an_unused_kind(&main);
