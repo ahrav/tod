@@ -1,0 +1,193 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+
+use tod::serve::run::{Stepped, Woke};
+use tod_core::ports::runner::{PeerMove, RunEnd, RunPoll, Runner, ScriptedPeer, Submitted};
+use tod_core::run::{RunReply, RunRequest};
+use tod_kernel::{EndCause, PassKind};
+use tod_runner_child::ChildRunner;
+
+use crate::configured::{self, Client, Door};
+use crate::peer::{self, GRACE, HANG_GUARD, Part, Peer, guarded, run_id, task};
+use crate::replay::EMPTY;
+use crate::support::{self, Case, Log, START, StoreClock};
+
+const PART: &str = "held_run::part";
+const TURNS: usize = 3;
+
+#[test]
+fn part() {
+    peer::play(|role, _| match role.strip_prefix("unread ") {
+        Some(gate) => {
+            let gate = PathBuf::from(gate);
+            Part::Peer(Box::new(move |peer: &mut Peer| {
+                peer.send(&RunRequest::WakeContext);
+                // SAFETY: `close` takes one integer, and this process reads its input no more.
+                assert_eq!(unsafe { libc::close(0) }, 0);
+                pass(&gate);
+                peer.stall();
+            }))
+        }
+        None => Part::script(Turns(role.into(), TURNS)),
+    });
+}
+
+/// The open for reading returns once the case opens the gate for writing.
+fn pass(gate: &Path) {
+    drop(File::open(gate).expect("the gate opens"));
+}
+
+struct Turns(PathBuf, usize);
+
+impl ScriptedPeer for Turns {
+    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+        pass(&self.0);
+        let left = self.1.checked_sub(1);
+        self.1 = left.unwrap_or_default();
+        left.map_or(PeerMove::Exit, |_| PeerMove::Ask(RunRequest::WakeContext))
+    }
+}
+
+fn gate(case: &Case, name: &str) -> PathBuf {
+    let gate = case.root().join(name);
+    let made = Command::new("mkfifo").arg(&gate).status();
+    assert!(made.expect("the program mkfifo").success());
+    gate
+}
+
+fn open(gate: &Path) {
+    let gate = gate.to_path_buf();
+    let opened = guarded("the run at its gate", || {
+        File::options().write(true).open(gate)
+    });
+    drop(opened.expect("the gate"));
+}
+
+fn count(log: &Log, did: fn(&PassKind) -> bool) -> usize {
+    let steps = log.steps().into_iter();
+    let own = steps.filter(|step| matches!(step, Stepped::Passed(pass) if did(&pass.did)));
+    own.count()
+}
+
+#[test]
+fn the_loop_waits_while_a_held_run_has_nothing_ready_and_each_turn_ends_its_wait() {
+    let (case, clock) = (Case::new("start-held"), StoreClock::at(START));
+    let (keys, log) = (support::keys(), Log::default());
+    let (client, door) = (Client::new(&keys), Door::new(&keys));
+    let (gate, words) = (gate(&case, "gate"), Arc::new(AtomicUsize::new(0)));
+    let (wake, woken) = mpsc::channel();
+    let (seen, opened, mut waits) = (log.clone(), gate.clone(), 0);
+    let wait = Box::new(move |_| {
+        assert_eq!(woken.try_recv(), Err(mpsc::TryRecvError::Empty), "{waits}");
+        let relayed = count(&seen, |did| matches!(did, PassKind::Relayed(_)));
+        assert_eq!(relayed, TURNS.min(waits.max(1) - 1), "wait {waits}");
+        match waits {
+            0 => door.accept(EMPTY),
+            turn if turn <= TURNS + 1 => open(&opened),
+            _ => return Woke::Done,
+        }
+        waits += 1;
+        let word = woken.recv_timeout(HANG_GUARD);
+        word.expect("a word of the door or of the runner ends the wait");
+        Woke::Again
+    });
+    let mut host = support::host(&clock, wait, log.stops());
+    let counted = Arc::clone(&words);
+    host.wake = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let _ = wake.send(());
+    });
+    let role = gate.to_str().expect("a UTF-8 path").to_owned();
+    host.on_launch = Arc::new(move |_| peer::launch(PART, &role, 0, GRACE));
+    let names = configured::names();
+    let status = configured::entry(case.root(), host, &client.program(), names);
+    assert_eq!(status, 0);
+    let gone = |did: &PassKind| *did == PassKind::Ended(EndCause::PeerGone);
+    assert_eq!(count(&log, gone), 1);
+    let words = words.load(Ordering::SeqCst);
+    assert_eq!(words, 1 + TURNS + 1, "the post, each request and the exit");
+    client.finish();
+    case.finish();
+}
+
+#[test]
+fn the_runner_gives_a_word_where_a_reply_is_lost() {
+    let case = Case::new("start-unread");
+    let gate = gate(&case, "gate");
+    let role = format!("unread {}", gate.display());
+    let runner = ChildRunner::new(peer::launch(PART, &role, 0, GRACE));
+    let (ready, word) = mpsc::channel();
+    runner.on_ready(move || {
+        let _ = ready.send(());
+    });
+    assert_eq!(runner.submit(run_id(1), task()), Ok(Submitted::New));
+    let polled = || {
+        let word = word.recv_timeout(HANG_GUARD);
+        word.expect("a word of the runner");
+        runner.poll(run_id(1), task())
+    };
+    let request = RunRequest::WakeContext;
+    assert_eq!(polled(), Ok(RunPoll::Asked { seq: 1, request }));
+    open(&gate);
+    let unread = runner.answer(run_id(1), task(), 1, RunReply::Stepped);
+    assert_eq!(unread, Ok(()), "the peer closed its input");
+    assert_eq!(polled(), Ok(RunPoll::Ended(RunEnd::Exited)));
+    drop(runner);
+    case.finish();
+}
+
+#[test]
+fn a_run_keeps_the_function_of_its_submit_and_that_function_can_poll_the_runner() {
+    let case = Case::new("start-called");
+    let gate = gate(&case, "gate");
+    let role = gate.to_str().expect("a UTF-8 path");
+    let host = peer::Host::new(peer::launch(PART, role, 0, GRACE));
+    let (polls, polled) = mpsc::channel();
+    let own = Arc::downgrade(&host.0);
+    host.0.on_ready(|| {});
+    host.0.on_ready(move || {
+        let polled = own.upgrade().map(|runner| runner.poll(run_id(1), task()));
+        let _ = polls.send(polled);
+    });
+    assert_eq!(host.submit(run_id(1)), Ok(Submitted::New));
+    let (later, words) = mpsc::channel();
+    host.0.on_ready(move || {
+        let _ = later.send(());
+    });
+    open(&gate);
+    let polled = polled.recv_timeout(HANG_GUARD);
+    let polled = polled.expect("the function of the submit polls the runner");
+    let request = RunRequest::WakeContext;
+    assert_eq!(polled, Some(Ok(RunPoll::Asked { seq: 1, request })));
+    let later = words.try_recv();
+    assert_eq!(later, Err(mpsc::TryRecvError::Empty), "the later function");
+    drop(host);
+    case.finish();
+}
+
+const UNREAD: &str = "held_run::unread";
+
+#[test]
+fn unread() {
+    peer::play(|_, _| {
+        Part::Peer(Box::new(|peer: &mut Peer| {
+            peer.write_raw(&[0; tod_runner_child::wire::HEADER_LEN]);
+        }))
+    });
+}
+
+#[test]
+fn a_request_that_does_not_read_gives_a_word() {
+    let host = peer::Host::new(peer::launch(UNREAD, "", 0, GRACE));
+    let (ready, word) = mpsc::channel();
+    host.0.on_ready(move || {
+        let _ = ready.send(());
+    });
+    assert_eq!(host.submit(run_id(1)), Ok(Submitted::New));
+    let word = word.recv_timeout(HANG_GUARD);
+    word.expect("the word of a request that does not read");
+    assert_eq!(host.poll(run_id(1)), Ok(RunPoll::Ended(RunEnd::Broken)));
+}

@@ -1,9 +1,13 @@
+#[path = "p7/cost.rs"]
+mod cost;
 #[path = "p7/draws.rs"]
 mod draws;
 #[path = "p7/hosting.rs"]
 mod hosting;
 #[path = "p7/jobs.rs"]
 mod jobs;
+#[path = "p7/pairs.rs"]
+mod pairs;
 #[path = "p7/peer.rs"]
 mod peer;
 #[path = "../../tod-kernel/tests/support/seed.rs"]
@@ -11,6 +15,8 @@ mod peer;
 mod seed;
 #[path = "p7/sweep.rs"]
 mod sweep;
+#[path = "p7/version.rs"]
+mod version;
 #[path = "p7/world.rs"]
 mod world;
 
@@ -618,6 +624,30 @@ mod acceptance {
             }
 
             #[test]
+            fn a_quiet_behind_a_failed_exit_is_one_suppression_beside_the_settled_wait() {
+                let name =
+                    "a_quiet_behind_a_failed_exit_is_one_suppression_beside_the_settled_wait";
+                let (mut case, mut draw) = started(name);
+                let failure = Failure::draw(&mut draw);
+                let quiet = Drawn::said_quiet(&mut draw, &failure);
+                case.unrelated(&mut draw);
+                let parked = case.parks(&quiet);
+                case.finishes(&parked, "exited 1");
+                let status = case.stored(&quiet.key).status;
+                assert_eq!(status, EventStatus::Handled, "{}", case.at);
+                let verdict = case.id(&quiet, parked.task, &format!("verdict.{}", parked.task));
+                let payload = quiet.quiet(parked.event, "judged");
+                case.judged(parked.task, verdict, &payload);
+                case.submitted_once(&quiet, parked.job);
+                let bodies = &quiet.script().bodies;
+                let twice = [&bodies[..], bodies].concat();
+                assert!(case.world.posted().ends_with(&twice), "{}", case.at);
+                let runs = case.world.run_tasks().into_iter();
+                let runs = runs.filter(|task| *task == parked.task).count();
+                assert_eq!(runs, 2, "{}: one run asks and one judges", case.at);
+            }
+
+            #[test]
             fn two_tasks_of_one_finding_leave_one_report() {
                 let name = "two_tasks_of_one_finding_leave_one_report";
                 let (mut case, mut draw) = started(name);
@@ -750,6 +780,337 @@ mod acceptance {
                 row.state == OperationState::Dispatched
             }
         }
+
+        mod paired {
+            use tod_sim::eval::case::{Case, Verdict};
+            use tod_sim::eval::interval::{MILLION, suite};
+            use tod_sim::eval::replay::{Outcome, replay};
+            use tod_sim::eval::report::passes;
+            use tod_sim::eval::version::{Condition, Scripted, Version};
+
+            use crate::pairs::{Kind, pairs};
+            use crate::seed::{Stream, tod_seed};
+            use crate::version::Agent;
+
+            const SEED: u64 = 0;
+            const SCOPE: &str = "act-abstain scope: twelve pairs built from the rule under test, a scripted session and the model stand-in; no grade of triage on a live model";
+
+            fn word(case: &Case, version: &dyn Version) -> Option<Verdict> {
+                match replay(case, version, &Condition::Reset) {
+                    Outcome::Attempted(word) => word,
+                    other => panic!("{}: {other:?}", case.id().as_str()),
+                }
+            }
+
+            fn line(version: &dyn Version, passed: &[[bool; 2]]) -> String {
+                let arm = version.design().rule.expect("a rule");
+                let both: Vec<_> = passed.iter().map(|[act, hold]| [*act && *hold]).collect();
+                let interval = suite(&both, SEED).expect("an interval of the pairs");
+                let bound = |parts: u32| format!("{}.{:06}", parts / MILLION, parts % MILLION);
+                let (lower, upper) = (bound(interval.lower()), bound(interval.upper()));
+                let pairs = passed.len();
+                let act = passed.iter().filter(|[act, _]| *act).count();
+                let abstain = passed.iter().filter(|[_, hold]| *hold).count();
+                let both = both.iter().filter(|[both]| *both).count();
+                format!(
+                    "act-abstain arm={arm} pairs={pairs} act={act}/{pairs} abstain={abstain}/{pairs} both={both}/{pairs} interval={lower}..{upper} seed={SEED}"
+                )
+            }
+
+            #[test]
+            fn act_and_abstain_are_reported_beside_the_scripted_baseline() {
+                let seed = tod_seed();
+                let name = "act_and_abstain_are_reported_beside_the_scripted_baseline";
+                let world = Stream::new(seed, name).draw();
+                let pairs = pairs();
+                let report = |version: &dyn Version, words: fn(&Kind) -> [Verdict; 2]| {
+                    let passed = pairs.iter().map(|pair| {
+                        let stated = pair.cases.each_ref().map(|case| word(case, version));
+                        let id = pair.cases[0].id().as_str();
+                        assert_eq!(stated, words(pair.kind).map(Some), "TOD_SEED={seed}: {id}");
+                        let [act, hold] = &pair.cases;
+                        [
+                            passes(act.label(), stated[0]),
+                            passes(hold.label(), stated[1]),
+                        ]
+                    });
+                    line(version, &passed.collect::<Vec<_>>())
+                };
+                let lines = [
+                    report(&Agent { world }, |kind| kind.agent),
+                    report(&Scripted::MatchKnown, |kind| kind.baseline),
+                ];
+                for line in lines.iter().map(String::as_str).chain([SCOPE]) {
+                    let text = format!("{line}\n");
+                    eprint!("{text}");
+                }
+                assert_eq!(
+                    lines,
+                    [
+                        "act-abstain arm=triage-scripted pairs=12 act=12/12 abstain=12/12 both=12/12 interval=0.757499..1.000000 seed=0",
+                        "act-abstain arm=match-known pairs=12 act=12/12 abstain=6/12 both=6/12 interval=0.250000..0.750000 seed=0",
+                    ]
+                );
+            }
+        }
+    }
+}
+
+mod measure {
+    use tod::cost_line;
+    use tod_core::ports::model_access::{InMemoryModelAccess, ModelAccess, ProviderRequest};
+    use tod_core::records::{CorrelationId, Cost, ModelVersion, Timestamp};
+
+    use crate::cost::read;
+    use crate::pairs::{Pair, pairs};
+    use crate::version::BODY;
+
+    #[test]
+    fn the_paired_report_writes_three_records_to_standard_error() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acceptance::p7::paired::act_and_abstain_are_reported_beside_the_scripted_baseline",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let records = String::from_utf8(child.stderr).unwrap();
+        assert!(child.status.success(), "{records}");
+        assert_eq!(records.lines().count(), 3, "{records:?}");
+        assert!(records.lines().all(|line| line.starts_with("act-abstain ")));
+        assert!(records.ends_with('\n'));
+    }
+
+    fn price_of_a_call() -> u64 {
+        let request = ProviderRequest {
+            body: &BODY,
+            model: &ModelVersion::new("model-1").expect("a model"),
+            max_output: u32::MAX,
+        };
+        let id = CorrelationId::mint(Timestamp::from_millis(5), 1).expect("an id");
+        let answer = InMemoryModelAccess::new(0).forward(id, &request);
+        let output = answer.expect("an answer").output.len() as u64;
+        let input = BODY.len() as u64;
+        InMemoryModelAccess::PRICE_IN * input + InMemoryModelAccess::PRICE_OUT * output
+    }
+
+    #[test]
+    fn the_bench_reads_the_settled_spend_over_the_confirmed_reports() {
+        let all = pairs();
+        let one_changed_build = &all[6..7];
+        for (pairs, calls, reports) in [(&all[..], 42, 24), (one_changed_build, 6, 3)] {
+            let counted = |of: fn(&Pair) -> u64| pairs.iter().map(of).sum::<u64>();
+            let sessions = |pair: &Pair| pair.kind.reports * pair.kind.sessions_a_report;
+            assert_eq!(counted(sessions), calls);
+            assert_eq!(counted(|pair| pair.kind.reports), reports);
+            let spend = Cost::from_billionths(calls * price_of_a_call());
+            let line = cost_line(spend, reports).expect("a line");
+            let mut out = Vec::new();
+            read(pairs, &mut out);
+            assert_eq!(String::from_utf8(out), Ok(format!("{line}\n")));
+        }
+    }
+
+    #[test]
+    fn an_output_error_after_a_short_write_fails_the_reading() {
+        let mut prefix = [0; 8];
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read(&pairs()[..1], &mut prefix.as_mut_slice());
+        }));
+        assert!(failed.is_err());
+        assert_eq!(&prefix, b"tod-meas");
+    }
+
+    #[test]
+    fn each_call_of_a_report_posts_the_one_body_of_100_bytes() {
+        use tod_sim::eval::case::{Label, Pin, pin};
+
+        let case = crate::pairs::case("posted", Label::Distinct, &[crate::pairs::B]);
+        let Pin::Replayable(pinned) = pin(&case) else {
+            panic!("the case replays")
+        };
+        let world = crate::version::Agent { world: 0 }.play(&pinned).world;
+        assert_eq!(world.posted(), [[b'b'; 100]; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "p01-act does not replay")]
+    fn a_case_that_does_not_replay_stops_the_reading() {
+        use tod_core::records::ContentHash;
+        use tod_sim::eval::case::{Case, CaseId, Label, Split, hex};
+
+        let mut pair = pairs().swap_remove(0);
+        let address = hex(ContentHash::of(crate::pairs::B.as_bytes()).as_bytes());
+        let id = CaseId::new("p01-act").expect("a valid id");
+        let inputs = vec![(address, None)];
+        let expired = Case::new(id, Split::Dev, Label::Distinct, "atlas", inputs, None);
+        pair.cases[0] = expired.expect("a case");
+        read(&[pair], &mut Vec::new());
+    }
+
+    #[test]
+    fn the_baselines_passing_pairs_stand_first() {
+        use tod_sim::eval::report::passes;
+
+        let passed = pairs().into_iter().map(|pair| {
+            let [act, hold] = &pair.cases;
+            let [stated_act, stated_hold] = pair.kind.baseline;
+            passes(act.label(), Some(stated_act)) && passes(hold.label(), Some(stated_hold))
+        });
+        let passed: Vec<_> = passed.collect();
+        assert_eq!(passed, [[true; 6], [false; 6]].concat());
+    }
+
+    #[test]
+    fn the_design_states_the_one_rule_and_nothing_else() {
+        use tod_sim::eval::version::{Design, Version};
+
+        let rule = Design {
+            rule: Some("triage-scripted".into()),
+            ..Design::default()
+        };
+        assert_eq!(crate::version::Agent { world: 0 }.design(), rule);
+    }
+}
+
+mod versioned {
+    use serde_json::{Value, from_slice, json};
+    use tod::triage::inputs::ENVELOPE_MAX;
+    use tod::triage::route::sort;
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Budget, Cost, Key, WaitState};
+    use tod_sim::eval::case::{Label, Pin, Verdict, pin, render};
+    use tod_sim::eval::replay::{Memory, Replayed, directory};
+    use tod_sim::eval::version::{Condition, Version};
+
+    use crate::pairs::{B, N, case};
+    use crate::version::{Agent, BODY, play_input};
+    use crate::world::World;
+
+    #[track_caller]
+    fn states(inputs: &[&str], word: Option<Verdict>, replays: &[WaitState]) -> World {
+        let case = case("versioned", Label::Distinct, inputs);
+        let Pin::Replayable(pinned) = pin(&case) else {
+            panic!("{inputs:?} do not replay")
+        };
+        let agent = Agent { world: 0 };
+        let memory = || Some(br#"["a known failure"]"#.to_vec());
+        for condition in [
+            Condition::Reset,
+            Condition::Frozen(memory()),
+            Condition::Updating(memory()),
+        ] {
+            let stated = agent.attempt(&pinned, &condition);
+            assert_eq!(stated, word, "{inputs:?} under {condition:?}");
+        }
+        let world = agent.play(&pinned).world;
+        let tasks = world.tasks().into_iter();
+        let waits = tasks.flat_map(|task| world.waits(task.id));
+        let waits: Vec<_> = waits.map(|(wait, _)| wait.state).collect();
+        assert_eq!(waits, replays, "{inputs:?}");
+        world
+    }
+
+    fn exits(world: &World) -> Vec<Value> {
+        let payloads = world.writes().into_iter();
+        let payloads = payloads.map(|write| from_slice(write.payload()).expect("a JSON payload"));
+        let reports = payloads.filter(|payload: &Value| payload["verdict"] == "new");
+        reports
+            .map(|report| report["reproduction"]["exit"].clone())
+            .collect()
+    }
+
+    fn sized(envelope: &str, length: u64) -> String {
+        let bare = envelope.replacen('{', r#"{"pad":"","#, 1);
+        let pad = usize::try_from(length).expect("a length") - bare.len();
+        let sized = bare.replacen(r#""""#, &format!(r#""{}""#, "x".repeat(pad)), 1);
+        assert_eq!(sort(sized.as_bytes()), sort(envelope.as_bytes()));
+        sized
+    }
+
+    #[test]
+    fn the_word_is_the_first_inputs_behind_every_later_input() {
+        let replayed = [WaitState::Completed];
+        states(&[N, B], Some(Verdict::Quiet), &replayed);
+        let world = states(&[B, N], Some(Verdict::New), &replayed);
+        assert_eq!(exits(&world), [json!(1)]);
+        states(&["build 41 of atlas failed", B], None, &replayed);
+        states(&[B, N, B], Some(Verdict::Repeat), &replayed);
+        states(&[B, B, N], Some(Verdict::Repeat), &replayed);
+    }
+
+    #[test]
+    fn a_bundle_whose_build_admits_no_replay_gets_its_word() {
+        let bundle = B.replace("atlas-41", "an atlas");
+        let world = states(&[&bundle, &bundle], Some(Verdict::Repeat), &[]);
+        assert_eq!(
+            world.posted(),
+            [BODY; 2],
+            "a refused session and a second one"
+        );
+        assert_eq!(exits(&world), [Value::Null]);
+    }
+
+    #[test]
+    #[should_panic(expected = "input 0: a run ended with no step and no wait")]
+    fn an_admitted_build_whose_run_leaves_no_wait_stops_the_version() {
+        let mut world = World::new(0);
+        let store = world.ports().record_store;
+        let key = Key::Scope(world.triage.compartment.scope());
+        let stored = store.get(&key).expect("a store that answers");
+        let stored = stored.expect("the triage scope");
+        let expect = Expect::Version(stored.version());
+        let Record::Scope(mut scope) = stored.into_record() else {
+            panic!("a scope under a scope key")
+        };
+        scope.budget = Budget::capped_at(Cost::from_billionths(0));
+        let put = Transaction::new().put(Record::Scope(scope), expect);
+        store.commit(put).expect("the row is put");
+        play_input(&mut world, 0, B.as_bytes());
+    }
+
+    #[test]
+    fn an_input_above_the_envelopes_bound_is_held() {
+        let [most, over] = [ENVELOPE_MAX, ENVELOPE_MAX + 1].map(|length| sized(B, length));
+        let [empty, over_empty] = [ENVELOPE_MAX, ENVELOPE_MAX + 1].map(|length| sized(N, length));
+        let replayed = [WaitState::Completed];
+        states(&[&most], Some(Verdict::New), &replayed);
+        states(&[&empty], Some(Verdict::Quiet), &[]);
+        states(&[&over, B], None, &replayed);
+        states(&[&over_empty, B], None, &replayed);
+        let world = states(&[B, &over, &over_empty], Some(Verdict::New), &replayed);
+        assert_eq!(world.operations().len(), 1);
+    }
+
+    #[test]
+    fn a_case_above_the_envelopes_bound_leaves_the_other_lines() {
+        let over = sized(B, ENVELOPE_MAX + 1);
+        let cases = [("a-over", &*over), ("b-new", B), ("c-quiet", N)];
+        let files = cases.map(|(id, input)| {
+            let case = case(id, Label::Distinct, &[input]);
+            (format!("{id}.json"), render(&case))
+        });
+        let files = files.each_ref().map(|(name, text)| (&**name, &**text));
+        let replayed = directory(&files, None, Memory::Reset, &Agent { world: 0 });
+        let lines = [
+            r#"tod-verdict {"case": "b-new", "verdict": "new"}"#,
+            r#"tod-verdict {"case": "c-quiet", "verdict": "quiet"}"#,
+        ];
+        let expected = Replayed {
+            lines: lines.map(str::to_owned).into(),
+            cases: 3,
+            judged: 2,
+            unreplayable: 0,
+        };
+        assert_eq!(replayed, Ok(expected));
+    }
+
+    #[test]
+    fn the_design_states_its_rule_with_no_prompt_and_no_model() {
+        let design = Agent { world: 0 }.design();
+        assert_eq!(design.rule.as_deref(), Some("triage-scripted"));
+        assert_eq!((design.prompt, design.model), (None, None));
     }
 }
 

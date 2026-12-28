@@ -57,7 +57,7 @@ fn level(handle: &IntakeSpool) -> u64 {
     pragma(handle, "synchronous")
 }
 
-fn owned(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
+pub(super) fn owned(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
     let dir = case.spool("spool");
     let owner = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW)).expect("create");
     (dir, owner)
@@ -325,7 +325,7 @@ fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
 }
 
 #[test]
-fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored() {
+fn a_handle_left_lowered_reads_as_closed_behind_its_first_call_which_changes_nothing_stored() {
     let name = source("producer");
     let closed = Err(PortError::new(
         PortErrorKind::Unavailable,
@@ -341,7 +341,14 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
         let first = match row {
             "append-first" => handle.append(&name, &arrival("b")).map(drop),
             "ack-first" => handle.ack(&name, at(BASE + 1)),
-            _ => closed.clone(),
+            _ => {
+                assert_eq!(
+                    (handle.is_dead(), kept(&handle)),
+                    (false, Some(2)),
+                    "{row}: ahead of the next call the question reads false and closes no connection"
+                );
+                handle.last(&name).map(drop)
+            }
         };
         assert_eq!(
             (first, handle.is_dead()),
@@ -1087,7 +1094,8 @@ fn handles_that_joined_ahead_of_the_mark_close_at_their_next_call() {
             fourth.is_dead()
         ),
         (closed(), closed(), true),
-        "a read, an append and is_dead, each the first call of its handle behind the mark"
+        "a read and an append, each the first call of its handle behind the mark, and the fault question of the \
+         fourth handle, which is a reading and no call"
     );
     drop((first, second, third, fourth));
     assert_eq!(
@@ -1877,7 +1885,8 @@ fn a_commit_that_passes_behind_the_mark_leaves_the_mark_standing() {
     assert_eq!(
         (stored(&dir), read_len(&reader), handle.is_dead()),
         (positions(BASE + 3, BASE + 1), closed(), true),
-        "the append is stored, and the third handle's next read and the writer's next call meet the mark"
+        "the append is stored, the third handle's next read meets the mark, and the writer's fault question reads \
+         true"
     );
     drop((handle, reader));
     case.remove();
@@ -2621,10 +2630,11 @@ fn a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_
         let joined = found.expect("the last close ran its checkpoint");
         let joined = joined.expect("a plain open joins inside the close");
         assert_eq!(
-            (stood, SYNCED.take(), file_faulted(&dir)),
-            (true, vec![0], marked),
+            (stood, SYNCED.take(), file_faulted(&dir), joined.is_dead()),
+            (true, vec![0], marked, marked),
             "{row}: the log held frames ahead of the drop, the close called the handle's sync one time, on the log \
-             at 0 bytes, and the file is marked where that sync fails beside a lowered commit"
+             at 0 bytes, and the file is marked where that sync fails beside a lowered commit, which the joined \
+             handle's fault question answers ahead of any call on it"
         );
         drop(joined);
         case.remove();

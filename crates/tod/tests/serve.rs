@@ -1926,6 +1926,8 @@ mod sv_16_the_peer_asks_twice {
             named(&found, &items),
             ["descriptors.rs", "peer/host.rs", "serve/agent.rs"]
         );
+        let types = ["ChildRunner", "child_runner"];
+        assert_eq!(named(&found, &types), ["descriptors.rs", "serve/agent.rs"]);
         assert_eq!(named(&found, &module), ["lib.rs", "serve/agent.rs"]);
         let at = |file: &str| src.join(file).display().to_string();
         let moved = [
