@@ -12194,7 +12194,9 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
     use tod_blob_fs::FsBlobStore;
     use tod_core::port_error::PortError;
     use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
     use tod_core::records::{CompartmentId, ContentHash};
+    use tod_core::run::RunReply;
 
     #[test]
     fn one_delivery_is_one_note_in_a_run_of_three_steps_or_more() {
@@ -12283,6 +12285,61 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
         let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!((status, read), (0, vec![0, 1]), "the notes at each put");
+        drop((health, faults, stops, opened));
+        case.finish();
+    }
+
+    struct Hanging;
+
+    impl ScriptedPeer for Hanging {
+        fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+            PeerMove::Hang
+        }
+    }
+
+    #[test]
+    fn a_take_in_of_an_idle_step_is_one_note_ahead_of_the_wait() {
+        let case = Case::new("serve-arrivals-idle");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        support::append(&layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let runner = InMemoryRunner::default();
+        runner.on_submit(Box::new(|_| Box::new(Hanging)));
+        let stepper = Stepper::new(ports, Arc::new(runner)).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let log = Log::default();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (notes, blobs, later) = (Arc::clone(&read), opened.blobs.clone(), clock.clone());
+        let wait = log.wait(move |waits| {
+            let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
+            notes.push(blobs.notes());
+            if waits == 1 {
+                support::append(&layout, &["b"]);
+                later.advance(1_000);
+            }
+            if waits < 3 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, log.stops());
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let steps = log.steps();
+        let idle: Vec<_> = steps.iter().map(support::idle).collect();
+        assert_eq!(idle, [false, false, true, true, true], "{steps:?}");
+        let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!((status, read), (0, vec![1, 2, 2]), "the notes at each wait");
+        assert_eq!(support::events(&*opened.records).len(), 2, "both taken in");
         drop((health, faults, stops, opened));
         case.finish();
     }

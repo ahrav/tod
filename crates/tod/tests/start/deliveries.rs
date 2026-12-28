@@ -6,13 +6,13 @@ use serde_json::Value;
 use tod::serve::agent::Names;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{GateCounts, Stepper};
+use tod::serve::run::{Faults, GateCounts, Stepped, Stepper, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::service_ports;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{Alert, Event, EventStatus, Key, SourceId, Timestamp, WorkerId};
 use tod_intake_spool::IntakeSpool;
-use tod_kernel::Kernel;
+use tod_kernel::{Kernel, PassKind};
 
 use crate::configured::{self, Client, Door, Phase};
 use crate::support::{self, Case, START, StoreClock};
@@ -449,4 +449,114 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     let names = configured::names();
     configured::served(&case, &clock, "fixed", names, phases).finish();
     case.finish();
+}
+
+type Sent = (&'static str, &'static str);
+
+fn sent(spool: &IntakeSpool, rows: &[Sent]) {
+    for (source, id) in rows {
+        let source = SourceId::new(source).expect("a source");
+        let appended = spool.append(&source, &support::arrival(id));
+        appended.expect("a delivery");
+    }
+}
+
+/// `notes_at_waits` appends `ahead` before the loop starts, `then` after sampling the first wait's note count, and
+/// `late` after the first `PassKind::Claimed` pass.
+fn notes_at_waits(
+    name: &str,
+    ahead: &[Sent],
+    then: &'static [Sent],
+    late: &'static [Sent],
+) -> [u64; 3] {
+    configured::close_inherited();
+    let case = Case::new(name);
+    let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
+    let mut wired = wired.expect("the configured root wires");
+    sent(&wired.producer, ahead);
+    let settled = wired.health.write(Status::Healthy);
+    settled.expect("the settled line");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let made = wired.agent.as_ref().expect("the site's three values");
+    let runner = wired.fixed.runner.clone();
+    let stepper = Stepper::under(ports, runner, Some(made.policy.clone())).expect("a stepper");
+    let faults = Faults::of(&wired.opened, &wired.producer);
+    let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (notes, blobs) = (Arc::clone(&read), wired.opened.blobs.clone());
+    let spool = wired.producer.clone();
+    let wait = Box::new(move |_| {
+        let mut notes = notes.lock().expect("the notes");
+        notes.push(blobs.notes());
+        if notes.len() == 1 {
+            sent(&spool, then);
+        }
+        if notes.len() < 3 {
+            Woke::Again
+        } else {
+            Woke::Done
+        }
+    });
+    let (spool, late) = (wired.producer.clone(), Mutex::new(late));
+    let stops = support::stops(move |stop| {
+        if let Stop::Stepped(Stepped::Passed(pass)) = stop
+            && pass.did == PassKind::Claimed
+        {
+            sent(&spool, std::mem::take(&mut *late.lock().expect("the rows")));
+        }
+    });
+    let (wait, stops) = support::guarded(wait, stops);
+    let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+    assert_eq!(status, 0, "{name}");
+    for source in ["triage", "intake"] {
+        let (cursor, _) = configured::registered(&*wired.opened.records, source);
+        let last = wired.opened.spool.last(&cursor.source);
+        let last = last.expect("the spool's last position");
+        assert_eq!(cursor.position, last, "{name}: {source} is taken in");
+    }
+    let read = read.lock().expect("the notes").clone();
+    drop((stops, board, faults, wired));
+    case.finish();
+    read.try_into().expect("three waits")
+}
+
+#[test]
+fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources() {
+    type Row = (
+        &'static str,
+        &'static [Sent],
+        &'static [Sent],
+        &'static [Sent],
+    );
+    let rows: [Row; 5] = [
+        ("start-note-held", &[], &[("intake", "a")], &[]),
+        ("start-note-triage", &[], &[("triage", "a")], &[]),
+        (
+            "start-note-repeat",
+            &[("intake", "a")],
+            &[("intake", "a")],
+            &[],
+        ),
+        (
+            "start-note-one-idle-step",
+            &[("triage", "a")],
+            &[("triage", "a"), ("intake", "b")],
+            &[],
+        ),
+        (
+            "start-note-one-pass",
+            &[],
+            &[("triage", "a")],
+            &[("intake", "b")],
+        ),
+    ];
+    for (name, ahead, then, late) in rows {
+        let [settled, taken, rested] = notes_at_waits(name, ahead, then, late);
+        assert_eq!(
+            (taken - settled, rested - settled),
+            (1, 1),
+            "{name}: one note by the next wait and none behind it"
+        );
+    }
 }

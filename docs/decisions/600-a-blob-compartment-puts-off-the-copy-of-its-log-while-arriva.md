@@ -44,18 +44,47 @@ to 30 ms at 1 MB.
    use. The last close, which copies the log and removes it. Each answer, class and quarantine of an error of the reading
    and of the pass. A store of `Durability::NoSync` takes the hold as one of `Full` does; the limits below state
    what that puts off there.
-6. **The caller.** `run` of `crates/tod/src/serve/run.rs` reads the cursor's position ahead of each step, as it did. It
-   keeps the last reading that answered a position. Where the reading ahead of a step is another position, a step since
-   that reading took arrivals in, and `run` calls `arrivals` on the handle that the kernel's port writes through, ahead of
-   the step. The first pass and a failed reading call nothing. No store is read more often than before. The call is one
-   pass late. So the puts of the step that first moves the cursor stand outside this burst's window: one chunk where a
-   seeking pass claims a task behind it, and otherwise up to a page of 64 arrivals, which a full backlog takes as chunks
-   of 30, 30 and 4. A note of earlier arrivals can still hold them.
+6. **The caller.** `run` of `crates/tod/src/serve/run.rs` calls `arrivals` on the handle that the kernel's port writes
+   through, at one of three places. Each stands behind the puts of the step whose arrivals it notes.
+   - *At the top of a pass, for a moved cursor of the worker's first source.* `run` reads that cursor's position ahead of
+     each step, as it did, and keeps the last reading that answered. Where this reading is another position, a step since
+     that one took arrivals in. A step that does not read idle is noted here, since no wait stands behind it.
+   - *Directly behind the step, for the take-in of a held source.* `Stepper::step` keeps whether the answer of the take-in
+     that it already makes counts a delivery, stored or repeated. A page of repeats counts, since it moves the cursor and
+     stores nothing.
+   - *Behind an idle step, ahead of the wait, for a moved cursor of the first source.* The reading is the one that the
+     loop made there before to judge whether deliveries stand behind the page. It becomes the last reading that answered,
+     so the pass behind the wait does not note the same move again.
 
-The cursor that `run` reads is that of the worker's first source: `intake` on an unconfigured service and `triage` on a
-configured one, as `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md` has it for the idle wait: "A
-configured service reads the cursor of `triage` for this, and a full page of `intake` skips the wait too." So on a
-configured service an arrival under `intake` makes no note.
+   Where the top of a pass made a note, the held take-in of that pass makes none, and where the held take-in made one, the
+   reading behind the same idle step makes none. The first reading of a position, an unchanged position and a failed
+   reading make no note. No store is read more often than before: the position is read once at the top of a pass, and once
+   behind an idle step that is not midway and has no full page of a held source.
+
+   The puts of the step that first takes a burst in stand outside this burst's window: one chunk where a seeking pass
+   claims a task behind it, and otherwise up to a page of 64 arrivals, which a full backlog takes as chunks of 30, 30 and
+   4. A note of earlier arrivals can still hold them.
+
+**The two sources.** The worker's first source is `intake` on an unconfigured service and `triage` on a configured one,
+whose held source is `intake`. So an arrival under each source of a service makes its note. No run writes into the
+compartment of `intake` on a configured service, so a put-off copy there lands behind the next arrival's first chunk.
+
+**During a run** the worker takes the arrivals of its first source in once in 1,000 ms of the store's clock at most. The
+note stands ahead of the wait and not at the wake. So where the store's clock and the steady clock run alike and that
+step took under 750 ms, the note is older than 250 ms at the next take-in, and a pass that this take-in's commit finds due
+runs as landed.
+
+## The sentences of issue 600 that these places widen
+
+Both stand in item 6 of the issue's scope and are for the decision panel to judge with the form as built.
+
+| Sentence of the issue | What holds now |
+|---|---|
+| "It keeps the last reading that answered a position, and where the reading ahead of this step is another position, it calls `arrivals` on `faults.blobs`, the adapter's handle that the kernel's port writes through, ahead of the step." | It does so for a step that did not read idle. The take-in of a held source is noted directly behind its own step, and a move of the first source's cursor under an idle step is noted behind that step, ahead of the wait. |
+| "The first pass and a failed reading call nothing." | The first reading of a position and a failed reading call nothing. The first pass makes a note where its own step takes a held source's delivery in, or where it reads idle and moved the first source's cursor. |
+
+The last sentence of that item is "The call is one pass late, so a burst's first chunk is not covered." Its second half
+stands. Only a move of the first source's cursor under a step that does not read idle is still noted one pass late.
 
 ## The sentences that read anew
 
@@ -110,9 +139,13 @@ the same rate with no note, and then one note a second.
 The adapter's seven stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window,
 the window's end and a later note, the pass at the bound with the reading behind its put, two compartments under one
 note, a failed reading inside the window, the note's reading under the handle's lock, and the clock that the constructor
-sets. The first five and the case of the lock plant the clock. The loop's two cases stand in `crates/tod/tests/serve.rs`:
-one reads `notes()` behind one delivery, and one reads it at each put and finds the note ahead of the next step's put.
-The unit case of `moved` stands in `run.rs`. No case sleeps or bounds a time.
+sets. The first five and the case of the lock plant the clock. The loop's three cases stand in `crates/tod/tests/serve.rs`:
+one reads `notes()` behind one delivery, one reads it at each put and finds the note ahead of the next step's put, and one
+reads it at each wait of a run whose peer asks nothing and finds the note ahead of the wait and no further one behind the
+wake. The case of a configured service stands in `crates/tod/tests/start/deliveries.rs` under the feature `agent`. It
+reads one note for each of five feeds: a delivery under `intake` alone, one under `triage` alone, a repeat under `intake`,
+an idle step that takes both sources in, and a take-in of `intake` in the pass that notes a move of `triage`. The unit
+case of `moved` stands in `run.rs`. No case sleeps or bounds a time.
 
 No case lays a kill's image. The landed cases of the first use hold a log of uncopied frames, and the first use does not
 change.
@@ -130,18 +163,17 @@ change.
   bound, the last close or a first use. A pause alone starts no copy. Where the worker is level with the feed and nothing
   else writes into the compartment, that next write can be the first chunk of the next arrivals. The whole copy then runs
   behind that chunk, on the thread of the loop and beside the posts of that feed. No row of this entry reads a post there.
+  Issue 600's box 8 owes that row, read outside the lane on the base and on the head: a worker level with the feed, no gap
+  of 250 ms while the log grows, a pause above 250 ms with no backlog, then the posts again, each post timed from its
+  intended time, with the length of the pass behind the first chunk.
 - Each compartment that the handle writes inside a window can hold a log up to the bound and one transaction. The service
   writes the compartment of `intake`, on a configured service that of `triage` too, and a pause puts one text into the
   store's own.
 - A stall of 250 ms between a note and the write behind it lets a pass through.
-- While a run is on, the worker takes arrivals once in 1,000 ms of the store's clock at most. A step of a run that only
-  took arrivals in reads idle, so the loop waits behind it, up to 5 s or until the next append wakes it, and makes the
-  note at that wake. Whether a pass is put off hangs on the note's age at the reading behind the commit, and not on the
-  arrivals' spacing alone. Steady arrivals about 1 to 5 s apart in a run that writes nothing else can put each pass off,
-  up to the bound, since the wake that makes the note also takes the next arrival in. With steady arrivals 500 ms apart
-  the first wake makes the note and takes nothing in, and the take-in at the second puts 500 ms behind it, so a due pass
-  runs as landed. Uneven arrivals can fall on either side.
-- On a configured service an arrival under `intake` makes no note. A burst under `intake` alone runs its passes as landed.
+- Where the reading behind an idle step fails, the next reading that answers makes the note, which can stand behind a wait
+  of up to 5 s. Where the take-in of a held source fails ahead of a chunk that it knows committed, its puts make no note.
+- The first take-in over an empty spool moves the first source's cursor to the spool's base, which makes one note with no
+  arrival behind it.
 - The log's file keeps its greatest length until the pass at the bound, a first use or the last close. A start behind a
   kill reads it whole from the volume, as the set-up reads each log it finds; the rig did not read that. The adapter's
   first use over a kept file of 150 and 250 MB took 24 and 26 ms from the cache and 238 and 135 ms from the volume,
@@ -156,8 +188,12 @@ change.
   now holds up to 256 MiB of log and one transaction of answered puts. Issue #588 asks for a refusal where a later
   commit's mark stands behind the failing frame, and issue #598 for one where the log's first block does not stand as
   written, both at the first use of a `Full` store. Neither repairs a log: with them the same fault leaves that span
-  behind a refused start, and a damaged frame of the last put still reads as a torn end. This entry does not settle
-  whether it lands ahead of those two.
+  behind a refused start, and a damaged frame of the last put still reads as a torn end.
+- **The order of landing.** This entry lands after issues #588, #598 and #608, by the lead's ruling of 28 December 2026.
+  Issue #588 refuses a log that has a later commit behind a failing frame, and issue #598 covers the log's first block,
+  both for stores of `Durability::Full`. Neither repairs a log, so once they land the same fault leaves up to 256 MiB of
+  log and one transaction behind a refused start. Issue #608 reads back at a start the blocks of a main file that its log
+  names. This entry promises no repair, and it does not promise that every damage is detected.
 - A copy needs room in the main file for the pages that the log adds, up to the log's own length. On a volume with no such
   room the pass behind a commit quarantines the handle, and a first use refuses the start. The log keeps the rows.
 - Read on the rig: a `get` through a log of 190 MB took 9 to 10 microseconds at the median against 3 at 1 MB, and the
@@ -165,8 +201,8 @@ change.
   no log. Behind a kill at 150 and 250 MB every answered put read back in 24 of 24 opens.
 - The pass runs on the thread of the loop and under the handle's lock, as landed. So the one long pass holds the loop and
   every other call of the handle for its whole length, also where new posts arrive beside it.
-- Untested: a post's time on the built form, beside the long pass above all; the loop's note on a configured service; a
-  power cut; a second volume; a row of another size.
+- Untested: a post's time on the built form, beside the long pass above all; a power cut; a second volume; a row of
+  another size.
 
 No part of this entry: a bound on the loop's turn at the spool's gate, the passes of the spool and of the record store, a
 setting for the window, and a pass with no write behind it.

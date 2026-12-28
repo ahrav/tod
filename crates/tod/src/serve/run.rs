@@ -61,6 +61,8 @@ pub struct Stepper {
     /// `worker` lists the first source, and `step` takes in each source behind it.
     sources: Vec<Source>,
     more: bool,
+    /// `step` sets `took` when it consumes a delivery from the held source, including a duplicate.
+    took: bool,
     seeking: bool,
     passes: u64,
 }
@@ -92,6 +94,7 @@ impl Stepper {
             store: ports.record_store,
             sources,
             more: false,
+            took: false,
             seeking: true,
             passes: 0,
         })
@@ -101,7 +104,9 @@ impl Stepper {
         self.passes = self.passes.saturating_add(1);
         for held in &self.sources[1..] {
             let took = self.reader.intake(&held.id(), PAGE.get());
-            self.more = took.is_ok_and(|took| took.stored.len() + took.duplicates == PAGE.get());
+            let consumed = took.map_or(0, |took| took.stored.len() + took.duplicates);
+            self.more = consumed == PAGE.get();
+            self.took = consumed > 0;
         }
         if self.seeking {
             match self.reader.store_scope_row() {
@@ -389,10 +394,15 @@ pub fn run(
             return 0;
         }
         let before = position(&stepper);
-        if moved(&mut seen, before) {
+        let first = moved(&mut seen, before);
+        if first {
             faults.blobs.arrivals();
         }
         let stepped = stepper.step();
+        let held = std::mem::take(&mut stepper.took) && !first;
+        if held {
+            faults.blobs.arrivals();
+        }
         faults.counted(&stepped);
         if let Ok(now) = store.now()
             && due(called, now)
@@ -408,7 +418,14 @@ pub fn run(
         // `worker.midway()` reports the most recent pass, so only `Stepped::Passed(_)` gives a result for the current
         // step.
         let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
-        if stepped.idle() && !midway && !stepper.more && !behind(before, &stepper, &board.spool) {
+        if stepped.idle() && !midway && !stepper.more {
+            let now = position(&stepper);
+            if moved(&mut seen, now) && !held {
+                faults.blobs.arrivals();
+            }
+            if behind(before, now, &stepper, &board.spool) {
+                continue;
+            }
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);
@@ -434,8 +451,12 @@ fn moved(seen: &mut Option<Position>, read: Option<Position>) -> bool {
 }
 
 /// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
-fn behind(before: Option<Position>, stepper: &Stepper, spool: &IntakeSpool) -> bool {
-    let now = position(stepper);
+fn behind(
+    before: Option<Position>,
+    now: Option<Position>,
+    stepper: &Stepper,
+    spool: &IntakeSpool,
+) -> bool {
     let read = (before, now, spool.last(&stepper.sources[0].id()).ok());
     matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
 }
