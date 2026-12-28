@@ -178,7 +178,8 @@ What stood ahead of this build differs by store. In the spool and in a compartme
 and, above a count of 0, the admitted frames, and nothing behind the count. In the record store the step of entry 577
 already read each whole frame behind the count, in pieces of at most 1 MiB, where the header's salts are the index's, up to
 the frame that refused. It also read the page number of each whole frame, up to the first one above 0, under a header that
-the engine ignores at a count of 0. The test's reads stand ahead of that walk. No row below times the record store.
+the engine ignores at a count of 0. The test's reads stand ahead of that walk. No row of the pull request's
+description times the record store.
 
 A hole of the file reads as zeros, and a sparse log at the frame bound holds 268,402,654 frames. Read 12 bytes at a time in
 an optimised loop, an eighth of such a hole took 9.3 to 9.7 seconds at frames of 536 and 1,048 bytes and 12.5 to 16.9 at
@@ -191,22 +192,9 @@ buffers of `past_zeros`; five runs at each of the three frame sizes.
 What stays is a limit: a start over a log with such a hole takes the times below ahead of its refusal or its open. The
 pieces read a hole at 9 to 12 GB a second, the page cache's rate on one thread.
 
-| An optimised loop of the two functions on the build host | Frame | Runs | Seconds |
-|---|---|---|---|
-| over a hole of 268,402,654 frames | 536 bytes | 3 | 12.1 to 14.2 |
-| the same | 1,048 bytes | 3 | 25.1 to 30.5 |
-| the same | 4,120 bytes | 3 | 118.4 to 119.5 |
-| over a written log of 2^28 bytes with no hole, warm | 536 bytes | 5 | 0.14 |
-| the same | 4,120 bytes | 5 | 0.02 |
-
-| A landed case in a debug build, one case at a time, three runs of each build | Frame | Holes read | The build ahead | This build |
-|---|---|---|---|---|
-| `a_log_past_the_frame_bound_is_refused_ahead_of_the_engine`, blob store | 536 bytes | 2 | 0.02 to 0.07 seconds | 24.8 to 26.7 seconds |
-| `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, spool | 1,048 bytes | 1 | 0.03 to 0.08 seconds | 24.7 to 25.9 seconds |
-| `open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages`, spool | 536 bytes | 1 | 0.07 to 0.09 seconds | 12.7 to 15.2 seconds |
-| `a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes`, spool | 1,048 bytes | 2 | 0.29 to 0.33 seconds | 51.0 to 55.5 seconds |
-
-With 12 bytes read for every frame the four took 212 to 441 seconds side by side. A frame that the engine wrote
+Read 12 bytes at a time, a hole at the frame bound takes minutes. In the pieces of rule 3 it takes seconds to about two
+minutes, by the frame's size. The figures and the runs behind them stand in the description of the pull request that
+added this file. A frame that the engine wrote
 holds a page number, so the test reaches a piece only over bytes that the engine did not write or that a volume lost. No
 write of the service makes such a hole.
 
@@ -249,6 +237,10 @@ An old frame can fall inside the window without a second random draw. For exampl
 65,537 leaves a numbered frame beyond the end of every later, shorter filling. After `2^32 - 65,536` restarts the
 header's first salt is 1. The old frame is then 65,536 above the header in unsigned arithmetic. The test refuses it
 just as it refuses a frame 65,536 fillings newer. This is a consequence of the 32-bit counter, not a measured run.
+
+- After 2^32 less 65,536 shorter restarts of a log, a tail frame of an earlier, longer filling reads as newer than the
+  header, and the next open refuses that tail: read from the engine's restart of the header (`walRestartHdr`), and no
+  run made it. The specified refusal stands.
 
 | The log | The rig | This build |
 |---|---|---|
