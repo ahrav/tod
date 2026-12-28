@@ -227,6 +227,13 @@ names, on a copy of the same two files.
 | `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged`; beside the header's words and the schema's rows, whether the engine reads the same file; and one damaged text of the schema, which passes |
 | `a_log_of_another_format_version_is_not_judged` | three other versions under sums made for them, with one whole frame and with none, where the engine cannot open the same two files; and what passes on both sides: the engine's version, another version in a header alone, and one under a broken sum |
 | `an_edited_page_passes_only_where_the_engine_reaches_every_row` | 600 edits of one page: where the reader finds no fault, the engine reads every row and reaches each one, and each index holds as many entries as rows owe it |
+| `two_entries_of_equal_columns_stand_in_order_by_their_rowids`, `an_entry_under_another_rowid_has_no_row_and_its_row_is_out_of_reach` | a second entry of a row's columns under the rowid before its own, and a row's one entry under that rowid |
+| `an_entry_whose_kind_is_below_zero_stands_ahead_of_every_other`, `an_entry_s_values_stand_in_the_order_of_null_integer_text_and_blob` | a kind of -1, and a null, a text and a blob in the place of a kind, each in its place of the engine's order |
+| `a_row_whose_kind_is_null_owes_the_primary_key_s_index_an_entry` | the primary key's index is owed an entry by every row |
+| `on_one_page_a_row_out_of_reach_stands_ahead_of_a_second_reach_and_that_ahead_of_a_failed_read` | the classes' order on one page of one index: a child pointer led to the table leaf of a hidden row, and two led to one page of another table |
+| `a_row_on_two_leaves_is_out_of_reach_at_the_lower_page_though_the_walk_meets_the_higher_first` | a row held twice counts at the lower of its two leaves, where the walk reads the higher one first |
+| `a_changed_byte_of_the_name_or_the_fractions_and_the_main_file_s_own_page_size_are_not_judged` | each of the header's bytes 4 to 15 and 21 to 23, in the main file and in the log's page 1, and a main file of another page size under a log's sound page 1 |
+| `a_row_with_a_blob_or_a_text_of_no_byte_passes`, `a_value_of_a_type_that_the_file_format_keeps_back_is_unread` | the types 12 and 13 read; the types 10 and 11 do not, on a row and on an entry |
 
 `Root::read` runs each read twice. It holds one answer, at most one walk of a log, each image fetched at most once and no
 page of the main file fetched under a valid frame. Where the answer is judged, it holds one walk beside a log longer than

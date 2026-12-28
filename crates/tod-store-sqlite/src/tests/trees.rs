@@ -927,6 +927,31 @@ fn two_entries_of_equal_columns_stand_in_order_by_their_rowids() {
 }
 
 #[test]
+fn an_entry_under_another_rowid_has_no_row_and_its_row_is_out_of_reach() {
+    let moments = moments("trees-other-rowid");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let index = "record_wait_task";
+    let tree = tree(main, roots[index]);
+    let mut leaves = tree.values().filter(|node| node.leaf);
+    let found = leaves.find_map(|node| {
+        let image = of(main, node.page);
+        let mut cells = (0..node.keys.len()).map(|n| two(image, node.pointers + 2 * n));
+        let whole = |at: &usize| image[*at..at + 6] == [40, 5, 44, 1, 44, 2] && image[at + 40] > 0;
+        Some((node.page, cells.find(whole)?))
+    });
+    let (page, at) = found.expect("an entry of 41 bytes");
+    let before = of(main, page)[at + 40] - 1;
+    let image = edited(main, page, at + 40, &[before]);
+    let read = Root::laid(main, &[(page, &image)]).judged(index, "a rowid less by one");
+    assert_eq!(
+        counts(&read),
+        [0, 0, 1, 1, 0, 0],
+        "the entry has no row and the row no entry"
+    );
+    remove(&moments.dir);
+}
+
+#[test]
 fn an_entry_whose_kind_is_below_zero_stands_ahead_of_every_other() {
     let moments = moments("trees-signed");
     let (roots, main) = (roots(&moments.dir), &moments.later);
@@ -948,6 +973,47 @@ fn an_entry_whose_kind_is_below_zero_stands_ahead_of_every_other() {
         [0, 0, 1, 1, 0, 0],
         "an entry in its place with no row"
     );
+    remove(&moments.dir);
+}
+
+#[test]
+fn an_entry_s_values_stand_in_the_order_of_null_integer_text_and_blob() {
+    let moments = moments("trees-value-order");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let tree = tree(main, roots[PRIMARY]);
+    let end = |low: bool| {
+        let outer = |node: &Node| if low { &node.low } else { &node.high }.is_none();
+        let leaf = tree.values().find(|node| node.leaf && outer(node));
+        leaf.expect("a leaf at an end of the index")
+    };
+    let (first, last) = (end(true), end(false));
+    let n = last.keys.len() - 1;
+    assert!(first.page != last.page && n > 1, "two leaves");
+    let typed = |node: &Node, edits: &[(usize, u8, u8)]| {
+        let mut image = of(main, node.page).to_vec();
+        for (n, from, to) in edits {
+            let at = two(&image, node.pointers + 2 * n);
+            assert_eq!(image[at + 1..at + 3], [4, *from], "a kind of type {from}");
+            image[at + 2] = *to;
+        }
+        Root::laid(main, &[(node.page, &image)])
+    };
+    for (what, root, entries) in [
+        (
+            "a null ahead of each integer",
+            typed(first, &[(0, 9, 0)]),
+            1,
+        ),
+        ("a text behind each integer", typed(last, &[(n, 1, 15)]), 1),
+        (
+            "a blob behind a text",
+            typed(last, &[(n - 1, 1, 15), (n, 1, 14)]),
+            2,
+        ),
+    ] {
+        let read = root.judged(PRIMARY, what);
+        assert_eq!(counts(&read), [0, 0, entries, entries, 0, 0], "{what}");
+    }
     remove(&moments.dir);
 }
 
@@ -1310,6 +1376,51 @@ fn a_child_pointer_that_leads_astray_ends_as_a_counted_fault() {
         let read = Root::new(&main, Some(log)).read().expect(&what);
         assert_eq!(counts(&read)[4..], [0, 1], "{what}");
     }
+    remove(&moments.dir);
+}
+
+#[test]
+fn on_one_page_a_row_out_of_reach_stands_ahead_of_a_second_reach_and_that_ahead_of_a_failed_read() {
+    let moments = moments("trees-class-ties");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let table = self::tree(main, roots[TABLE]);
+    let index = "record_delivery";
+    let tree = tree(main, roots[index]);
+    let above = |node: &&Node| !node.leaf && node.keys.len() > 1 && tree[&node.children[0]].leaf;
+    let node = tree.values().find(above).expect("the parent of two leaves");
+    let rows = |children: usize| {
+        let leaves = node.children[..children].iter();
+        let hidden = leaves.flat_map(|page| &tree[page].keys);
+        let hidden = hidden.chain(&node.keys[..children]);
+        hidden.map(|key| leaf_of(&table, key)).collect::<Vec<_>>()
+    };
+    let held = rows(1);
+    let lowest = held.iter().copied().min().expect("a row");
+    let laid = led(main, node, 0, lowest);
+    let read = Root::laid(main, &[(node.page, &laid)]).read();
+    let read = read.expect("a child in the table");
+    assert_eq!(counts(&read), [0, 0, 0, held.len() as u64, 1, 0]);
+    assert_eq!(
+        first(&read),
+        (lowest, index, TreeFault::Unreached),
+        "a row out of reach ahead of the second reach of its leaf"
+    );
+    let (held, other) = (rows(2), roots["meta"]);
+    let mut laid = led(main, node, 0, other);
+    let second = two(&laid, node.pointers + 2);
+    laid[second..second + 4].copy_from_slice(&other.to_be_bytes());
+    let read = Root::laid(main, &[(node.page, &laid)]).read();
+    let read = read.expect("two children in another table");
+    assert_eq!(counts(&read), [0, 0, 0, held.len() as u64, 1, 1]);
+    assert!(
+        held.iter().all(|page| *page > other),
+        "each row stands behind page {other}"
+    );
+    assert_eq!(
+        first(&read),
+        (other, index, TreeFault::Twice),
+        "the second reach of a page ahead of its failed read"
+    );
     remove(&moments.dir);
 }
 
@@ -1841,6 +1952,36 @@ fn a_log_of_another_format_version_is_not_judged() {
 }
 
 #[test]
+fn a_changed_byte_of_the_name_or_the_fractions_and_the_main_file_s_own_page_size_are_not_judged() {
+    let dir = fresh("trees-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = write(&dir, RecordKind::ALL.map(|kind| made(kind, 4, 4)));
+    for at in (4..16).chain(21..24) {
+        let mut edited = main.clone();
+        edited[at] ^= 1;
+        let word = at / 4 * 4;
+        let answer = NotJudged::Header {
+            at: u8::try_from(word).expect("a place in the header"),
+            found: four(&edited, word),
+        };
+        let alone = Root::new(&edited, None);
+        assert_eq!(alone.read(), Err(answer), "byte {at} in the main file");
+        assert!(alone.engine(ALL).is_err(), "byte {at}: the engine");
+        let read = Root::laid(&main, &[(1, of(&edited, 1))]).read();
+        assert_eq!(read, Err(answer), "byte {at} in the log's page 1");
+    }
+    let mut sized = main.clone();
+    sized[16..18].copy_from_slice(&[32, 0]);
+    let read = Root::laid(&sized, &[(1, of(&main, 1))]).read();
+    assert_eq!(
+        read,
+        Err(NotJudged::PageSize(8_192)),
+        "the main file's own size under a log's page 1"
+    );
+    remove(&dir);
+}
+
+#[test]
 fn a_row_of_20_values_is_unread() {
     let dir = fresh("trees-twenty");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
@@ -2012,6 +2153,32 @@ fn a_row_with_an_integer_of_each_width_passes() {
     let main = write(&dir, events);
     let read = whole(&Root::new(&main, None), "an event of each width");
     assert_eq!(read.rows, 9);
+    remove(&dir);
+}
+
+#[test]
+fn a_row_with_a_blob_or_a_text_of_no_byte_passes() {
+    let dir = fresh("trees-no-byte");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = write(&dir, [made(RecordKind::Claim, 1, 1)]);
+    let empty = "UPDATE record SET pending_compartment = x'' WHERE rowid = 1";
+    let root = behind(&main, empty);
+    let table = tree(&root.main, roots(&dir)[TABLE]);
+    let page = leaf_of(&table, &number(1));
+    let image = of(&root.main, page);
+    let (_, mut at, _) = cell(image, 0);
+    let from = at;
+    let end = from + varint(image, &mut at);
+    let mut kinds = std::iter::from_fn(|| (at < end).then(|| (at, varint(image, &mut at))));
+    let (place, _) = kinds.find(|one| one.1 == 12).expect("a value of type 12");
+    let read = whole(&root, "a blob of no byte");
+    assert_eq!(read.rows, 1);
+    let text = edited(&root.main, page, place, &[13]);
+    let read = whole(
+        &Root::laid(&root.main, &[(page, &text)]),
+        "a text of no byte",
+    );
+    assert_eq!(read.rows, 1);
     remove(&dir);
 }
 
@@ -2328,6 +2495,47 @@ fn a_row_on_two_leaves_of_the_table_is_out_of_reach_once_for_each() {
 }
 
 #[test]
+fn a_row_on_two_leaves_is_out_of_reach_at_the_lower_page_though_the_walk_meets_the_higher_first() {
+    let moments = moments("trees-doubled-ahead");
+    let (roots, main) = (roots(&moments.dir), &moments.earlier);
+    let top = roots[TABLE];
+    let (table, primary) = (tree(main, top), tree(main, roots[PRIMARY]));
+    let short = |node: &&Node| {
+        let image = of(main, node.page);
+        node.leaf && (0..node.keys.len()).all(|n| cell(image, n).2 <= 4_061)
+    };
+    let held = table.values().find(short).expect("a leaf with no chain");
+    let (leaf, n) = entries(&primary)
+        .find(|(node, n)| node.page > held.page && leaf_of(&table, &node.keys[*n]) == held.page)
+        .expect("an entry of the leaf's rows on a later page");
+    let root = &table[&top];
+    let rowid = |key: &Key| usize::try_from(key[0].as_ref().expect("a rowid").0).expect("small");
+    let pages = main.len() / PAGE + 1;
+    let ahead = u32::try_from(pages).expect("a page's number");
+    let cells = root
+        .children
+        .iter()
+        .copied()
+        .zip(root.keys.iter().map(rowid));
+    let cells = [(ahead, 0)].into_iter().chain(cells).collect::<Vec<_>>();
+    let above = interior(&cells, *root.children.last().expect("a right child"));
+    let head = edited(main, 1, 28, &ahead.to_be_bytes());
+    let hidden = copied(main, leaf, n);
+    let laid = [
+        (1, &head[..]),
+        (top, &above),
+        (ahead, of(main, held.page)),
+        (leaf.page, &hidden),
+    ];
+    let root = Root::new(main, Some(log(pages, &[&laid])));
+    let read = root.judged(PRIMARY, "a leaf's rows ahead of every other");
+    let rows = held.keys.len() as u64;
+    assert_eq!(counts(&read), [rows, 1, 1, 2, 0, 0], "{read:?}");
+    assert_eq!(first(&read), (held.page, PRIMARY, TreeFault::Unreached));
+    remove(&moments.dir);
+}
+
+#[test]
 fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
     let moments = moments("trees-types");
     let (roots, main) = (roots(&moments.dir), &moments.later);
@@ -2358,6 +2566,41 @@ fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
         );
         assert_eq!(found, (rowless, unread), "{what}");
         assert!(read.count(TreeFault::Unreached) > 0, "{what}");
+    }
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_value_of_a_type_that_the_file_format_keeps_back_is_unread() {
+    let moments = moments("trees-kept-back");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let (table, primary) = (tree(main, roots[TABLE]), tree(main, roots[PRIMARY]));
+    let row = table.values().filter(|node| node.leaf).find_map(|node| {
+        let image = of(main, node.page);
+        let mut rows = (0..node.keys.len()).map(|n| cell(image, n).1);
+        let at = rows.find(|at| image[*at] < 0x80 && image[at + 1] == 9)?;
+        Some((node.page, at + 1))
+    });
+    let entry = primary.values().filter(|node| node.leaf).find_map(|node| {
+        let image = of(main, node.page);
+        let mut cells = (0..node.keys.len()).map(|n| two(image, node.pointers + 2 * n));
+        let at = cells.find(|at| image[at + 1..at + 4] == [4, 9, 44])?;
+        Some((node.page, at + 2))
+    });
+    let places = [
+        ("a row", row.expect("a scope's row"), 1, false),
+        ("an entry", entry.expect("a scope's entry"), 0, true),
+    ];
+    for (what, (page, at), entries, lost) in places {
+        for kind in [10, 11] {
+            let what = format!("{what} with a kind of type {kind}");
+            let image = edited(main, page, at, &[kind]);
+            let read = Root::laid(main, &[(page, &image)]).read();
+            let read = read.expect("a known root");
+            let [bounds, order, rowless, unreached, twice, unread] = counts(&read);
+            assert_eq!([bounds, order, twice, unread], [0, 0, 0, 1], "{what}");
+            assert_eq!((rowless, unreached > 0), (entries, lost), "{what}");
+        }
     }
     remove(&moments.dir);
 }
