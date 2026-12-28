@@ -15348,6 +15348,77 @@ mod put_off {
     }
 
     #[test]
+    fn a_pass_at_the_windows_end_beside_a_peers_checkpoint_runs_its_statement_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let mut burst = Burst::noted("put_off_end_beside", Durability::Full, 0, 249);
+        burst.set(250);
+        let (start, started) = mpsc::channel::<()>();
+        let (waits, waiting) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (counted, due) = (Arc::clone(&runs), AtomicBool::new(true));
+        let hook = move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Insert { .. } if due.swap(false, Ordering::SeqCst) => {
+                    let _ = start.send(());
+                    let _ = waiting.recv();
+                }
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: Some(value),
+                } if pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                    && value.eq_ignore_ascii_case("FULL") =>
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        };
+        let mut state = burst.store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        drop(state);
+        let mut peer = open_file(&burst.store.path(at())).expect("open the peer's connection");
+        let checkpointing = std::thread::spawn(move || {
+            started.recv().ok()?;
+            let held = move |_| {
+                let _ = waits.send(());
+                let _ = released.recv();
+                false
+            };
+            peer.busy_handler(Some(held)).ok()?;
+            let full = "PRAGMA wal_checkpoint(FULL)";
+            peer.query_row(full, [], |row| row.get::<_, i64>(0)).ok()
+        });
+        burst.put();
+        let ran = runs.load(Ordering::SeqCst);
+        let _ = release.send(());
+        let peer_busy = checkpointing.join().expect("the peer's thread ends");
+        assert_eq!(
+            peer_busy,
+            Some(1),
+            "the peer's checkpoint held its lock at the put and ended busy"
+        );
+        assert_eq!(
+            ran, 1,
+            "the pass behind the window runs its statement once beside a peer's checkpoint"
+        );
+        assert_eq!(
+            burst.store.fault(),
+            None,
+            "a pass held back quarantines nothing"
+        );
+        burst.read_back();
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
     fn a_note_behind_a_long_step_holds_the_due_put_that_the_note_ahead_of_it_lets_through() {
         for (name, noted) in [("put_off_step_noted", true), ("put_off_step_bare", false)] {
             let mut burst = Burst::noted(name, Durability::Full, 0, 1);
@@ -15390,6 +15461,87 @@ mod put_off {
         assert!(
             burst.length() < Some(length),
             "the pass truncates: {length}"
+        );
+        burst.read_back();
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn the_pass_at_the_bound_inside_the_window_runs_again_behind_a_peers_checkpoint() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let mut burst = Burst::noted("put_off_bound_beside", Durability::Full, 0, 1);
+        let path = burst.store.path(at());
+        let reader = open_file(&path).expect("open the peer's reader");
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+            .expect("hold a snapshot ahead of the third put");
+        burst.put();
+        let length = burst.length().expect("the log stands");
+        let (waits, waiting) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let (ends, ended) = mpsc::channel::<()>();
+        let mut peer = open_file(&path).expect("open the peer's connection");
+        let checkpointing = std::thread::spawn(move || {
+            let held = move |_| {
+                let _ = waits.send(());
+                let _ = released.recv();
+                false
+            };
+            peer.busy_handler(Some(held)).ok()?;
+            let full = "PRAGMA wal_checkpoint(FULL)";
+            let busy = peer.query_row(full, [], |row| row.get::<_, i64>(0)).ok();
+            reader.execute_batch("COMMIT").ok()?;
+            ends.send(()).ok()?;
+            busy
+        });
+        waiting
+            .recv()
+            .expect("the peer's checkpoint waits for the reader");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (counted, again) = (Arc::clone(&runs), release.clone());
+        let hook = move |context: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(value),
+            } = context.action
+                && pragma_name.eq_ignore_ascii_case("wal_checkpoint")
+                && value.eq_ignore_ascii_case("TRUNCATE")
+                && counted.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                let _ = release.send(());
+                let _ = ended.recv();
+            }
+            Authorization::Allow
+        };
+        let mut state = burst.store.lock();
+        state.bound = 1;
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        drop(state);
+        let bytes = numbered(burst.rows.len(), 100);
+        let answer = burst.store.put(at(), &bytes);
+        let ran = runs.load(Ordering::SeqCst);
+        let _ = again.send(());
+        let peer_busy = checkpointing.join().expect("the peer's thread ends");
+        assert_eq!(
+            peer_busy,
+            Some(1),
+            "the peer's checkpoint held its lock at the put and ended busy"
+        );
+        assert_eq!(
+            (answer, ran),
+            (Ok(ContentHash::of(&bytes)), 2),
+            "inside the window the pass at the bound runs again behind the peer's checkpoint"
+        );
+        burst.rows.push(bytes);
+        assert!(
+            burst.length() < Some(length),
+            "the second run truncates: {length}"
         );
         burst.read_back();
         drop(burst.store);
@@ -15506,6 +15658,38 @@ mod put_off {
         assert_eq!(fault.step, "copy the compartment's log");
         burst.store.arrivals();
         assert_eq!(burst.store.notes(), 2, "a note on a quarantined handle");
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn a_note_on_a_quarantined_handle_leaves_its_fault_and_its_refusal() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let burst = Burst::noted("put_off_quarantined", Durability::Full, 0, 1);
+        let hook = |context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma {
+                pragma_name: "wal_checkpoint",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        let mut state = burst.store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        drop(state);
+        let denied = burst.store.put(at(), &numbered(2, 100));
+        denied.expect_err("the denied reading fails its put");
+        let fault = burst.store.fault().expect("the handle is quarantined");
+        burst.store.arrivals();
+        assert_eq!(burst.store.fault(), Some(fault), "the note keeps the fault");
+        let refusal = format!("the handle is quarantined by its first fault: {fault}");
+        let later = burst.store.put(at(), &numbered(3, 100));
+        let later = later.expect_err("a quarantined handle puts nothing behind a note");
+        assert_eq!(
+            (later.kind(), later.detail()),
+            (PortErrorKind::Unavailable, &*refusal)
+        );
         drop(burst.store);
         burst.dir.finish();
     }

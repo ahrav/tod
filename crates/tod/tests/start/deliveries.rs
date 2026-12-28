@@ -577,3 +577,72 @@ fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources()
         );
     }
 }
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::records::{CompartmentId, ContentHash};
+
+struct Refusing(Arc<AtomicUsize>);
+
+impl tod_core::ports::blob_store::BlobStore for Refusing {
+    fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let refusal = "the case refuses each put";
+        Err(PortError::new(PortErrorKind::Unavailable, refusal))
+    }
+
+    fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_held_take_in_that_fails_at_its_first_put_makes_no_note() {
+    configured::close_inherited();
+    let case = Case::new("start-note-failed-take-in");
+    let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
+    let mut wired = wired.expect("the configured root wires");
+    sent(&wired.producer, &[("intake", "a")]);
+    let settled = wired.health.write(Status::Healthy);
+    settled.expect("the settled line");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let mut ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let refused = Arc::new(AtomicUsize::new(0));
+    ports.blob_store = Arc::new(Refusing(Arc::clone(&refused)));
+    let made = wired.agent.as_ref().expect("the site's three values");
+    let runner = wired.fixed.runner.clone();
+    let stepper = Stepper::under(ports, runner, Some(made.policy.clone())).expect("a stepper");
+    let faults = Faults::of(&wired.opened, &wired.producer);
+    let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (notes, blobs) = (Arc::clone(&read), wired.opened.blobs.clone());
+    let wait = Box::new(move |_| {
+        let mut notes = notes.lock().expect("the notes");
+        notes.push((blobs.notes(), refused.load(Ordering::SeqCst)));
+        if notes.len() < 3 {
+            Woke::Again
+        } else {
+            Woke::Done
+        }
+    });
+    let (wait, stops) = support::guarded(wait, support::no_stops());
+    let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+    assert_eq!(status, 0);
+    let events = support::events(&*wired.opened.records);
+    assert!(events.is_empty(), "the take-in stored nothing: {events:?}");
+    let read = read.lock().expect("the notes").clone();
+    let [(settled, first), (taken, second), (rested, third)] = read[..] else {
+        panic!("three waits: {read:?}");
+    };
+    assert!(
+        0 < first && first < second && second < third,
+        "each step's take-in fails at its put: {read:?}"
+    );
+    assert_eq!(
+        (taken - settled, rested - settled),
+        (0, 0),
+        "no note behind a failed take-in: {read:?}"
+    );
+    drop((stops, board, faults, wired));
+    case.finish();
+}
