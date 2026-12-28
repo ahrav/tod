@@ -23,7 +23,7 @@ const INDEX_INTERIOR: u8 = 2;
 /// `ROW_MOST`, `ROW_LEAST` and `ENTRY_MOST` are SQLite's `maxLeaf`, `minLeaf` and `maxLocal` at 4,096 usable bytes.
 const ROW_MOST: usize = PAGE - 35;
 const ROW_LEAST: usize = (PAGE - 12) * 32 / 255 - 23;
-const CHAINED: usize = PAGE - 4;
+const OVERFLOW_BYTES: usize = PAGE - 4;
 const ENTRY_MOST: usize = (PAGE - 12) * 64 / 255 - 23;
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
@@ -149,14 +149,14 @@ type Judged<T> = Result<T, NotJudged>;
 pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     let mut word = [0; 2];
     main.read_exact_at(&mut word, 16)?;
-    page_size(word)?;
-    let held = main.metadata()?.len() / PAGE as u64;
+    check_page_size(word)?;
+    let main_count = main.metadata()?.len() / PAGE as u64;
     let mut reader = Reader {
         main,
-        held,
+        main_count,
         log: None,
-        frames: HashMap::new(),
-        pages: held,
+        frame_at: HashMap::new(),
+        page_count: main_count,
         seen: HashSet::new(),
         owed: TREES.map(|_| HashMap::new()),
         found: Trees::default(),
@@ -166,15 +166,15 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
         if length > LOG_HEADER {
             let walked = framed(log).ok_or(NotJudged::Log(length))?;
             if walked.valid.last > 0 {
-                reader.pages = walked.valid.last.into();
+                reader.page_count = walked.valid.last.into();
             }
             reader.log = Some(log);
-            reader.frames.extend(walked.valid.frames);
+            reader.frame_at.extend(walked.valid.frames);
         }
     }
     let first = reader.image(TABLE, 1)?;
     let first = first.ok_or(NotJudged::Read(ErrorKind::UnexpectedEof))?;
-    page_size([first[16], first[17]])?;
+    check_page_size([first[16], first[17]])?;
     let number = |at: usize| four(&first, at).unwrap_or(0);
     for (at, wanted) in HEADER {
         let found = number(at.into());
@@ -187,10 +187,10 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     }
     let count = u64::from(number(28));
     if count > 0 && number(24) == number(92) {
-        reader.pages = reader.pages.min(count);
+        reader.page_count = reader.page_count.min(count);
     }
     for (tree, root) in roots(&first)?.into_iter().enumerate() {
-        reader.tree(tree, root, None)?;
+        reader.visit(tree, root, None)?;
         for owed in std::mem::take(&mut reader.owed[tree]).into_values() {
             if !owed.reached {
                 reader.fault(tree, owed.page, TreeFault::Unreached, owed.rows.into());
@@ -206,7 +206,7 @@ fn framed(log: &File) -> Option<Walked> {
     walk(log, PAGE as u64, PAIR_FRAMES)
 }
 
-fn page_size(word: [u8; 2]) -> Judged<()> {
+fn check_page_size(word: [u8; 2]) -> Judged<()> {
     match u16::from_be_bytes(word) {
         4_096 => Ok(()),
         1 => Err(NotJudged::PageSize(65_536)),
@@ -296,14 +296,14 @@ struct Cell<'p> {
 type Cells<'p> = (Vec<Cell<'p>>, Option<u32>);
 
 fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
-    let (leaf, interior) = match tree {
+    let (leaves, interior) = match tree {
         TABLE => (TABLE_LEAF, TABLE_INTERIOR),
         _ => (INDEX_LEAF, INDEX_INTERIOR),
     };
     let right = four(page, 8).filter(|_| page[0] == interior);
     let (kind, array, ahead) = match right {
         Some(_) => (interior, 12, 4),
-        None => (leaf, 8, 0),
+        None => (leaves, 8, 0),
     };
     let cells = pointers(page, 0, kind, array)?.into_iter().map(|cell| {
         let (size, at) = varint(page, cell + ahead)?;
@@ -313,7 +313,7 @@ fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
                 let (rowid, at) = varint(page, at)?;
                 (vec![Value::Integer(rowid.cast_signed())], (at, size))
             }
-            _ => (entry(page, at, size, tree)?, (0, 0)),
+            _ => (entry_key(page, at, size, tree)?, (0, 0)),
         };
         let child = right.map_or(Some(0), |_| four(page, cell))?;
         Some(Cell { key, child, row })
@@ -321,7 +321,7 @@ fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
     Some((cells.collect::<Option<_>>()?, right))
 }
 
-fn entry(page: &[u8], at: usize, size: u64, tree: usize) -> Option<Vec<Value<'_>>> {
+fn entry_key(page: &[u8], at: usize, size: u64, tree: usize) -> Option<Vec<Value<'_>>> {
     let size = usize::try_from(size)
         .ok()
         .filter(|size| *size <= ENTRY_MOST)?;
@@ -384,10 +384,10 @@ const _: () = assert!(size_of::<((i64, u64), Owed)>() == 24);
 
 struct Reader<'f> {
     main: &'f File,
-    held: u64,
+    main_count: u64,
     log: Option<&'f File>,
-    frames: HashMap<u32, u64>,
-    pages: u64,
+    frame_at: HashMap<u32, u64>,
+    page_count: u64,
     seen: HashSet<u32>,
     owed: [HashMap<(i64, u64), Owed>; TREES.len()],
     found: Trees,
@@ -401,9 +401,9 @@ impl Reader<'_> {
     }
 
     fn image(&mut self, tree: usize, page: u32) -> Judged<Option<[u8; PAGE]>> {
-        let frame = self.log.zip(self.frames.get(&page).copied());
+        let frame = self.log.zip(self.frame_at.get(&page).copied());
         let number = u64::from(page);
-        if page == 0 || number > self.pages || (frame.is_none() && number > self.held) {
+        if page == 0 || number > self.page_count || (frame.is_none() && number > self.main_count) {
             self.fault(tree, page, TreeFault::Unread, 1);
             return Ok(None);
         }
@@ -424,8 +424,8 @@ impl Reader<'_> {
         Ok(Some(page_at(file, at)?))
     }
 
-    /// `tree` returns `true` where the search for the upper bound of `page` leaves the subtree of `page` at its right end.
-    fn tree(&mut self, tree: usize, page: u32, path: Option<&Step<'_>>) -> Judged<bool> {
+    /// `visit` returns `true` where the search for the upper bound of `page` leaves the subtree of `page` at its right end.
+    fn visit(&mut self, tree: usize, page: u32, path: Option<&Step<'_>>) -> Judged<bool> {
         if path.map_or(0, Step::depth) == DEPTH {
             self.fault(tree, page, TreeFault::Unread, 1);
             return Ok(false);
@@ -433,8 +433,9 @@ impl Reader<'_> {
         let Some(image) = self.image(tree, page)? else {
             return Ok(false);
         };
-        let empty = |right: Option<u32>| path.is_none() && right.is_none();
-        let read = cells(&image, tree).filter(|(cells, right)| !cells.is_empty() || empty(*right));
+        let may_be_empty = |right: Option<u32>| path.is_none() && right.is_none();
+        let read =
+            cells(&image, tree).filter(|(cells, right)| !cells.is_empty() || may_be_empty(*right));
         let Some((cells, right)) = read else {
             self.fault(tree, page, TreeFault::Unread, 1);
             return Ok(false);
@@ -446,7 +447,7 @@ impl Reader<'_> {
             above: path,
         };
         for (at, cell) in cells.iter().enumerate() {
-            let left = right.is_none() || self.tree(tree, cell.child, Some(&step(at)))?;
+            let child_passes = right.is_none() || self.visit(tree, cell.child, Some(&step(at)))?;
             let key = &cell.key[..];
             if at > 0 && *key <= cells[at - 1].key[..] {
                 self.fault(tree, page, TreeFault::Order, 1);
@@ -456,14 +457,14 @@ impl Reader<'_> {
                 self.fault(tree, page, TreeFault::Bounds, 1);
             }
             if tree != TABLE {
-                self.entry(tree, page, key, left && step(at).leads(key));
+                self.entry(tree, page, key, child_passes && step(at).leads(key));
             } else if right.is_none() {
                 self.row(page, &image, cell)?;
             }
         }
         let end = step(cells.len());
-        let through = right.map_or(Ok(true), |right| self.tree(tree, right, Some(&end)))?;
-        Ok(through && high.is_none_or(|high| seek(&cells, high) == cells.len()))
+        let last_passes = right.map_or(Ok(true), |right| self.visit(tree, right, Some(&end)))?;
+        Ok(last_passes && high.is_none_or(|high| seek(&cells, high) == cells.len()))
     }
 
     fn entry(&mut self, tree: usize, page: u32, key: &[Value<'_>], reached: bool) {
@@ -515,10 +516,10 @@ impl Reader<'_> {
         if size > ROW_LONGEST {
             return Ok(None);
         }
-        let chained = ROW_LEAST + size.saturating_sub(ROW_LEAST) % CHAINED;
+        let surplus = ROW_LEAST + size.saturating_sub(ROW_LEAST) % OVERFLOW_BYTES;
         let kept = match size {
             0..=ROW_MOST => size,
-            _ if chained <= ROW_MOST => chained,
+            _ if surplus <= ROW_MOST => surplus,
             _ => ROW_LEAST,
         };
         let Some(held) = image.get(at..at + kept) else {
@@ -532,7 +533,7 @@ impl Reader<'_> {
             let Some(image) = self.image(TABLE, page)? else {
                 return Ok(None);
             };
-            let more = (size - payload.len()).min(CHAINED);
+            let more = (size - payload.len()).min(OVERFLOW_BYTES);
             payload.extend_from_slice(&image[4..4 + more]);
             next = four(&image, 0);
         }
