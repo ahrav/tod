@@ -3854,6 +3854,9 @@ impl<'a> Back<'a> {
         let mut command = match &self.trace {
             Some(prefix) => {
                 let mut command = Command::new("strace");
+                if knob("TOD_PLAIN_BACK_STRACE_STAMPS", 0) == 1 {
+                    command.arg("-tt");
+                }
                 command.args(["-f", "-y", "-e"]);
                 command.arg(
                     "trace=openat,read,pread64,write,pwrite64,fsync,fdatasync,rename,renameat,renameat2",
