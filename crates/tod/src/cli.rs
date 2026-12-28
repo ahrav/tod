@@ -15,6 +15,7 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    Check(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -103,6 +104,8 @@ pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery -
 pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
+
+pub const CHECK_USAGE: &str = "usage: tod check <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -244,6 +247,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
         return match &args[1..] {
             [root] => Ok(Line::ReplaceSpool(root.into())),
             _ => Err(REPLACE_SPOOL_USAGE),
+        };
+    }
+    if args.first().is_some_and(|word| word == "check") {
+        return match &args[1..] {
+            [root] => Ok(Line::Check(root.into())),
+            _ => Err(CHECK_USAGE),
         };
     }
     if args.first().is_some_and(|word| word == "link") {
@@ -392,6 +401,23 @@ mod tests {
         }
         assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
         assert_eq!(parse(args(&["replace-spool", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_check_takes_one_root_and_is_no_command() {
+        use super::{CHECK_USAGE, Line, USAGE, line};
+
+        let root = PathBuf::from("r");
+        assert_eq!(line(args(&["check", "r"])), Ok(Line::Check(root)));
+        for words in [args(&["check"]), args(&["check", "r", "x"])] {
+            assert_eq!(line(words.clone()), Err(CHECK_USAGE), "{words:?}");
+        }
+        assert_eq!(CHECK_USAGE, "usage: tod check <root>");
+        assert_eq!(parse(args(&["check", "r"])), Err(Usage));
+        assert_eq!(
+            USAGE,
+            "usage: tod status|pause|resume <root> | tod cancel <root> <task id of 32 lowercase hexadecimal digits>"
+        );
     }
 
     #[test]

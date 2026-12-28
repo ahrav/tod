@@ -15,7 +15,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -541,6 +541,36 @@ impl Lock {
     pub fn stands(&self, dir: &Path) -> bool {
         self.holds(dir).unwrap_or(false)
     }
+
+    /// `path` names the locked directory through this process's descriptor in `/proc/self/fd`. It resolves to the
+    /// locked directory across renames while `self` lives.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    inode: u64,
+    length: u64,
+    changed: (i64, i64),
+}
+
+/// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
+/// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
+pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
+    let stamp = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(|found| {
+            Some(Stamp {
+                inode: found.ino(),
+                length: found.len(),
+                changed: (found.ctime(), found.ctime_nsec()),
+            })
+        }),
+    };
+    Ok([stamp("")?, stamp("-wal")?, stamp("-shm")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -795,7 +825,8 @@ mod tests {
     use tod_store_sqlite::system_clock;
 
     use super::{
-        BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+        BLOBS, Error, Place, RECORDS, Scratch, Stamp, Unremoved, closed, create_with,
+        restore_private, stamps,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -2496,5 +2527,60 @@ mod tests {
             assert!(!error.is_newer(), "{error:?}");
             assert!(error.source().is_some(), "{error:?}: the adapter's error");
         }
+    }
+
+    #[test]
+    fn a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told() {
+        let case = scratch("stamps");
+        let main = case.path().join("store.db");
+        let names = ["store.db", "store.db-wal", "store.db-shm"].map(|name| case.path().join(name));
+        assert_eq!(stamps(&main).expect("three absent names"), [None; 3]);
+        for (at, name) in names.iter().enumerate() {
+            fs::write(name, vec![0; at + 1]).expect("a file of the store");
+        }
+        let made = names.each_ref().map(|name| {
+            let found = fs::symlink_metadata(name).expect("the file's metadata");
+            Some(Stamp {
+                inode: found.ino(),
+                length: found.size(),
+                changed: (found.ctime(), found.ctime_nsec()),
+            })
+        });
+        let read = stamps(&main).expect("three files");
+        assert_eq!(read, made);
+        for at in 0..names.len() {
+            let stamp = made[at].expect("a made stamp");
+            let (inode, length, (seconds, nanos)) = (stamp.inode, stamp.length, stamp.changed);
+            for moved in [
+                None,
+                Some(Stamp {
+                    inode: inode + 1,
+                    ..stamp
+                }),
+                Some(Stamp {
+                    length: length + 1,
+                    ..stamp
+                }),
+                Some(Stamp {
+                    changed: (seconds + 1, nanos),
+                    ..stamp
+                }),
+                Some(Stamp {
+                    changed: (seconds, nanos ^ 1),
+                    ..stamp
+                }),
+            ] {
+                let mut behind = made;
+                behind[at] = moved;
+                assert_ne!(read, behind, "{moved:?}");
+            }
+        }
+        fs::remove_file(&names[1]).expect("the log goes");
+        symlink("absent", &names[1]).expect("a link at the log's name");
+        let linked = stamps(&main).expect("a link is no absent name");
+        assert!(linked[1].is_some_and(|log| Some(log) != made[1]));
+        let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
+        assert_eq!(beneath, Err(ErrorKind::NotADirectory));
+        case.remove(&names, &[]).expect("the case's files go");
     }
 }
