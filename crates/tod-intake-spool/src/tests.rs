@@ -14131,14 +14131,14 @@ mod a_first_block_not_as_written {
     }
 
     type Read = (&'static str, u64, usize);
+    type Open<'a> = &'a dyn Fn(&Path) -> Result<IntakeSpool, OpenError>;
 
     #[track_caller]
     fn refuses(dir: &Path, main: &[u8], log: &[u8], what: &str) -> Vec<Read> {
         let syncs = Calls::default();
         let sync = recording(&syncs, dir);
         let recorded = |dir: &Path| IntakeSpool::enter(dir, connect, |at| File::open(at), &sync);
-        let opens: [&dyn Fn(&Path) -> Result<IntakeSpool, OpenError>; 3] =
-            [&IntakeSpool::open, &IntakeSpool::open_sole, &recorded];
+        let opens: [Open<'_>; 3] = [&IntakeSpool::open, &IntakeSpool::open_sole, &recorded];
         let calls = opens.map(|open| {
             lay(dir, main, log);
             drop(positioned());
