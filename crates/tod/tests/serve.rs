@@ -11151,7 +11151,7 @@ mod the_status_judges_a_root_as_a_start_does {
         let laid = files();
         assert!(laid[1].as_ref().is_some_and(|log| log.len() > 32), "a log");
         let line = format!(
-            "spool: {}: read the application id, the layout number and the base failed with code 0",
+            "spool: {}: read the source's positions failed with code 0",
             spool.display()
         );
         let ran = status(&case);

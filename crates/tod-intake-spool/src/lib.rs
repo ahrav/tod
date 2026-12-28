@@ -1106,9 +1106,9 @@ impl IntakeSpool {
         let last = connection
             .query_row(sql, [source.as_str().as_bytes()], |row| row.get(0))
             .optional()
-            .map_err(OpenError::engine(CHECK))?;
+            .map_err(OpenError::engine(RANGE))?;
         position(last.unwrap_or(base)).map_err(|_| OpenError::Failed {
-            step: CHECK,
+            step: RANGE,
             code: 0,
         })
     }

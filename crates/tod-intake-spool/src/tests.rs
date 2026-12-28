@@ -1275,7 +1275,7 @@ fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_abs
     assert_eq!(checked, Ok(BASE.cast_signed()), "the open's own check");
     let failed = |step, code| Err(OpenError::Failed { step, code });
     let found = IntakeSpool::last_as_found(&dir, &fed);
-    assert_eq!(found, failed(super::CHECK, 11), "the damaged page");
+    assert_eq!(found, failed(super::RANGE, 11), "the damaged page");
     assert_eq!(bytes(), laid, "the three files");
     let absent = case.path().join("absent").join("spool");
     let found = IntakeSpool::last_as_found(&absent, &fed);
@@ -1379,7 +1379,7 @@ fn the_last_position_as_found_refuses_a_stored_position_under_1_and_keeps_the_fi
     let paths = [dir.join(FILE_NAME), log_of(&dir), index_of(&dir)];
     let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
     let damage = OpenError::Failed {
-        step: super::CHECK,
+        step: super::RANGE,
         code: 0,
     };
     for last in [0_i64, -1] {
