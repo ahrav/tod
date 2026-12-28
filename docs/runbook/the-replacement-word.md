@@ -3,12 +3,13 @@
 ## The state
 
 `tod status <data>` on a stopped root prints a line that opens with `spool source=intake` and holds `range=low` or
-`range=ended` (`range`, `crates/tod/src/serve/status.rs`): the spool's positions run out, and at `ended` every post is
-refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). Each source has a range of its own. On a root that holds
-projects a line `spool source=<label> ... project=<name>` can read `range=low` or `range=ended` while the line of `intake`
-reads `range=open`, and at `ended` every bundle on that project's path is refused. `tod replace-spool <data>` puts a new
-spool in place. This file is for the word's ends at status 1 or 3, each with one line `tod replace-spool: <text>` on standard error, and for a
-name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of a word in milliseconds.
+`range=ended` (`range`, `crates/tod/src/serve/status.rs`): the spool's positions run out, and at `ended` every post that is
+stored under that source is refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). Each source has a range of its
+own. On a root that holds projects a line `spool source=<label> ... project=<name>` can read `range=low` or `range=ended`
+while the line of `intake` reads `range=open`, and at `ended` every bundle on that project's path is refused.
+`tod replace-spool <data>` puts a new spool in place. This file is for the word's ends at status 1 or 3, each with one line
+`tod replace-spool: <text>` on standard error, and for a name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of
+a word in milliseconds.
 
 **An empty 503 does not identify the cause.** `unappended` returns the same empty 503 for every append error
 (`crates/tod/src/serve/endpoints/intake.rs`), including an exhausted range. A healthy service with a stale source and
@@ -81,9 +82,10 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
-stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds
-each text of the word, or in `docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md` where the
-line names a project.
+stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`; in
+`docs/decisions/550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md` where it names `triage`; or in
+`docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md` where it names a project or the stored
+projects.
 
 ## 3. A name `spool-next-<ms>`
 

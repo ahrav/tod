@@ -495,7 +495,8 @@ fn positions(stepper: &Stepper) -> Vec<Option<Position>> {
     stepper.worker_sources.iter().map(read).collect()
 }
 
-/// An idle step that advances the cursor of a source in `worker_sources` with spool entries remaining skips the `IDLE` wait.
+/// An idle step that advances the cursor of a source in `worker_sources` with spool entries remaining skips the `IDLE`
+/// wait.
 fn behind(before: &[Option<Position>], stepper: &Stepper, spool: &IntakeSpool) -> bool {
     let read = before
         .iter()

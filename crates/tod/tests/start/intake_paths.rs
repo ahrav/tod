@@ -66,7 +66,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn held_key(name: &str, id: &str) -> String {
+pub fn held_key(name: &str, id: &str) -> String {
     let digits = hex(ContentHash::of(id.as_bytes()).as_bytes());
     format!("{}/{digits}", label(name))
 }
@@ -980,15 +980,18 @@ fn the_word_status_shows_a_sound_root_with_no_stale_line_and_a_planted_stale_cur
         );
     }
     let records = service.records();
-    let (mut cursor, _) = configured::registered(&records, &label(BETA));
-    let checked = cursor.checked_at.expect("a good check").as_millis();
-    let stale = checked - cursor.stale_after_ms - 1;
-    cursor.checked_at = Some(Timestamp::from_millis(stale));
-    put(&records, Record::SourceCursor(cursor));
+    for source in [&label(BETA), "triage"] {
+        let (mut cursor, _) = configured::registered(&records, source);
+        let checked = cursor.checked_at.expect("a good check").as_millis();
+        let stale = checked - cursor.stale_after_ms - 1;
+        cursor.checked_at = Some(Timestamp::from_millis(stale));
+        put(&records, Record::SourceCursor(cursor));
+    }
     drop(records);
     let (code, lines, _) = word_lines(&service, "status");
     assert_eq!(code, Some(0));
-    assert_eq!(subjects(&lines, "stale"), [label(BETA)], "{lines:?}");
+    let stale = [&label(BETA), "triage"];
+    assert_eq!(subjects(&lines, "stale"), stale, "{lines:?}");
     service.finish();
 }
 

@@ -10,7 +10,10 @@ pub mod layout;
 pub mod peer;
 #[cfg_attr(
     not(all(feature = "host-os", feature = "listener-https")),
-    allow(dead_code, reason = "`wire` alone compares the stored projects")
+    allow(
+        dead_code,
+        reason = "`wire` and `served` alone compare the stored projects"
+    )
 )]
 pub mod projects;
 pub mod replace;
@@ -279,8 +282,8 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
 /// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
-/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::for_projects` fails, `entry` returns the status
-/// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::for_projects` fails, `entry` returns the
+/// status of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain` fails, `entry` passes `down` a `Refusal` of

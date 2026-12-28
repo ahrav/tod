@@ -3,8 +3,8 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tod_core::records::{SourceId, Timestamp};
-use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+use tod_core::records::Timestamp;
+use tod_intake_spool::{FILE_NAME, LOCK_FILE};
 
 use super::layout::SPOOL;
 use super::projects;
@@ -88,7 +88,7 @@ fn replaced(
     for (name, source) in &projects {
         others.push((format!("{} of {name}", source.as_str()), source.clone()));
     }
-    let mut whole = left == POSITIONS;
+    let (mut whole, mut read_ahead) = (left == POSITIONS, Vec::new());
     for (named, source) in &others {
         let unread = |error| format!("the positions of {named} did not read: {error}");
         let end = spool.last(source).map_err(unread)?.get();
@@ -99,7 +99,9 @@ fn replaced(
                  last={end}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
             ));
         }
-        whole &= spool.left(source).map_err(unread)? == POSITIONS;
+        let rest = spool.left(source).map_err(unread)?;
+        whole &= rest == POSITIONS;
+        read_ahead.push((rest, end));
     }
     if whole {
         return Err(format!(
@@ -107,11 +109,6 @@ fn replaced(
         ));
     }
     let ms = now.as_millis();
-    let read_at = |at: &IntakeSpool| {
-        let read = |(_, source): &(String, SourceId)| read_of(at, source, (None, None));
-        projects.iter().map(read).collect::<Vec<_>>()
-    };
-    let projects_ahead = read_at(&spool);
     let [next, retired] = ["next", "retired"].map(|role| format!("{SPOOL}-{role}-{ms}"));
     let taken = stands(&root.join(&retired))
         .map_err(|error| format!("the name {retired} did not read: {error}; nothing was made"))?;
@@ -121,13 +118,13 @@ fn replaced(
     let made = spool
         .replacement(&root.join(&next), now)
         .map_err(|error| format!("the library made no replacement at {next}: {error}"))?;
-    let pairs = projects_ahead.iter().zip(read_at(&made)).zip(&projects);
-    let further = pairs.map(|((ahead, behind), (name, _))| {
-        let line = figures(ahead, &behind)?;
+    let further = projects.iter().zip(&read_ahead[1..]);
+    let further = further.map(|((name, source), ahead)| {
+        let line = figures(*ahead, &read_of(&made, source, (None, None)))?;
         Some(format!("\n{line} project={name}"))
     });
     let further: Option<String> = further.collect();
-    let line = figures(&ahead, &read(&made, None, None));
+    let line = figures((left, last), &read(&made, None, None));
     let (line, further) = line.zip(further).ok_or_else(|| {
         format!("the replacement stands unused at {next}: its positions did not read")
     })?;
@@ -138,16 +135,14 @@ fn replaced(
     Ok((format!("{line} retired={retired}"), further))
 }
 
-fn figures(ahead: &Spooled, behind: &Spooled) -> Option<String> {
-    let [left_ahead, left_behind] = [ahead.left?, behind.left?];
+fn figures((left, last): (u64, u64), behind: &Spooled) -> Option<String> {
+    let (left_behind, last_behind) = (behind.left?, behind.last?);
     Some(format!(
-        "spool source={} left_ahead={left_ahead} left_behind={left_behind} range_ahead={} range_behind={} \
-         last_ahead={} last_behind={}",
-        ahead.source,
-        range(left_ahead),
+        "spool source={} left_ahead={left} left_behind={left_behind} range_ahead={} range_behind={} \
+         last_ahead={last} last_behind={last_behind}",
+        behind.source,
+        range(left),
         range(left_behind),
-        ahead.last?,
-        behind.last?,
     ))
 }
 

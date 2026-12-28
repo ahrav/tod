@@ -528,7 +528,7 @@ impl Shown {
 
     /// Both return values reflect the same route snapshot.
     #[must_use]
-    pub(super) fn failure(&self, source: &SourceId) -> Failure {
+    pub fn failure(&self, source: &SourceId) -> Failure {
         let route = held(&self.route).get(source).copied().unwrap_or_default();
         (route.kind, route.since_ms)
     }

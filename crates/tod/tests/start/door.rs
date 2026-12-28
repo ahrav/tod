@@ -4,12 +4,11 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::projects::label;
 use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{
-    ContentHash, DeliveryKey, Event, EventKind, Position, SourceId, SubjectId,
-};
+use tod_core::records::{DeliveryKey, Event, EventKind, Position, SourceId, SubjectId};
 use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, Door, Phase};
+use crate::intake_paths::held_key;
 use crate::support::{self, Case, START, StoreClock};
 
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
@@ -156,12 +155,13 @@ const PROJECTS: [(&str, &str); 3] = [
 fn naming(other: &str) -> Vec<Row> {
     let label = label(other);
     let found = |build: &str| vec![finding(build, 300, "i2").expect("a finding")];
-    let mut rows = vec![(
-        "build",
-        envelope("dst", "build", &BUNDLE.replacen("build-7", other, 1)),
-        "triage",
-        found(other),
-    )];
+    let longest = "i".repeat(DeliveryKey::MAX_LEN);
+    let build = envelope("dst", "build", &BUNDLE.replacen("build-7", other, 1));
+    let longest = envelope("dst", &longest, BUNDLE);
+    let mut rows = vec![
+        ("build", build, "triage", found(other)),
+        ("longest", longest, "triage", found("build-7")),
+    ];
     let members = [
         ("project", format!(r#""project":"{other}","#)),
         (
@@ -248,13 +248,8 @@ fn each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_
 }
 
 fn keyed(name: &str, arrival: &Arrival) -> Arrival {
-    let hash = ContentHash::of(arrival.key().as_str().as_bytes());
-    let digits: String = hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let key = DeliveryKey::new(&format!("{}/{digits}", label(name))).expect("a key");
-    Arrival::new(
-        key,
-        arrival.kind().clone(),
-        Vec::new(),
-        arrival.payload().to_vec(),
-    )
+    let key = held_key(name, arrival.key().as_str());
+    let key = DeliveryKey::new(&key).expect("a key");
+    let (kind, payload) = (arrival.kind().clone(), arrival.payload().to_vec());
+    Arrival::new(key, kind, Vec::new(), payload)
 }

@@ -186,8 +186,9 @@ project's source.
   project's path binds tasks under that project's share and can take that project's delivery ids first.
 - **SL5.** A path word stands in no stored row. A changed word, or a change of which project has none, moves that path's
   later deliveries under another project's source and cap, and no start sees it.
-  A delivery taken ahead of such a change and sent again to the same path is then a second event, under the other project.
-  Sent to its own project's new path it is a repeat, since its key rests on the project's name.
+  A delivery taken ahead of such a change and sent again to the same path is a second event under the project that the path
+  now names, and reads the gate's refusal where it names none. Sent to its own project's new path it is a repeat, since a
+  bundle's source and a held body's key rest on the project's name.
 - **SL7.** A delivery that the root took ahead of the first gain and that its sender sends again behind it is a second
   event. A bundle gets a task under the project, which ends as a `repeat` with no session where the first one's report
   stands confirmed, and is judged in a session otherwise. A held body then stands twice, once under its bare key and once
