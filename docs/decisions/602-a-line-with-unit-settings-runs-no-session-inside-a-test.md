@@ -1,10 +1,11 @@
 # A line with unit settings runs no session inside a test
 Area: Sessions
 
-Ticket 602. *Unit settings* are the options `--wrap`, `--hide`, `--cover` and `--show` of `tod peer`. *Inside a test*
-means that the peer's environment holds `TOD_SESSION_TEST_NO_UNIT` at `1`. Before this ticket the peer inside a test
-hosted the link itself for every line, also for one whose words asked for a unit, and wrote nothing about it. The
-variable now sets no unit aside: a line that asks for one is served by one or refused.
+Ticket 602. *Unit settings* are the options `--wrap`, `--hide`, `--cover` and `--show` of `tod peer`. They are *whole*
+with at least one `--wrap`, one `--hide`, one `--cover` and any count of `--show`. *Inside a test* means that the peer's
+environment holds `TOD_SESSION_TEST_NO_UNIT` at `1`. Before this ticket the peer inside a test hosted the link itself
+for a line with unit settings as for one with none, and wrote nothing about it. The variable now sets no unit aside: a
+line with unit settings is served by a unit or refused.
 
 **The ruling.** None is recorded yet. The decision panel reads the form as built. Until its ruling stands here with its
 date the pull request stays a draft and no line of it lands.
@@ -23,18 +24,24 @@ its one line to standard error and exits with the failed status 1. Each line is 
 of the environment and no word of the refused line.
 
 - *Unit settings inside a test.* The line tells its reader that the peer's environment holds the test variable beside a
-  line that asks for a unit. One of the two has to go. A deployment that reads it takes the variable out of the peer's
-  environment.
+  line that asks for a unit, and one of the two has to go. It reaches a caller that starts `tod peer` itself with the
+  variable set, such as a case or a hand at a shell. A service's own environment does not reach its peers.
 - *`--inputs` with no unit settings outside a test.* The line tells its reader that such a line runs inside a test
   alone. It is the landed line of a peer with no unit settings, given ahead of the first request in place of behind it.
   A line with no option keeps the landed place: the peer asks for its wake context first.
 
-**The parser runs first and reads no variable.** A line with a part of the four options, with `--inputs` or without it,
-reads the usage text and the status 2 under every value of the variable. `--inputs` with none of the four parses now,
-and the usage text shows the word outside the unit's group.
+**The hosting follows the unit settings.** `peer::host::run` hands a line with unit settings to `SessionUnit` and to no
+other hosting. A line with none gets the link itself where the variable holds `1`, and no hosting elsewhere. Before, the
+variable chose the hosting. So a later change that loses the first refusal starts a unit, and never the link alone.
+
+**The parser runs first and reads no variable.** A line with some of the four options that are not whole, with
+`--inputs` or without it, reads the usage text and the status 2 under every value of the variable. `--inputs` with none
+of the four parses now, and the usage text shows the word outside the unit's group.
 
 **The one line form that changes outside a test.** `tod peer <two directories> --inputs <file> ... -- <program>` read the
-usage text and the status 2. It reads the landed line and the status 1. It starts nothing in either form.
+usage text and the status 2. It reads the landed line and the status 1. It starts nothing in either form. In a build
+with no child-process runner, which the default build is, the same line form moves from the usage text to that build's
+own line, `tod peer: this build holds no child-process runner`, and the status 1, under every value of the variable.
 
 **What stays.** `main` holds the one read of the variable, and `LinkProcess::start` is the one production line that sets
 it. The service's launch reads no variable and writes the unit settings for every session. The runner starts a peer with
@@ -47,7 +54,9 @@ writes unit settings for each session.
 1. *The cases leave the unit settings out.* This form is built. A case sets the variable on the launch through the host
    value's function, and the case's stand-in for the service's image takes the four options with their values out before
    it becomes the built peer. A sketch over the draft of ticket 551 counted 26 changed production lines, none of them for
-   the cases. The built form has 30, counted as additions and deletions of code lines.
+   the cases. The built form has 41, counted as additions and deletions of code lines: 13 in the parser and the usage
+   text, 8 in `main`, 9 for the two refusals and 11 for the hosting that follows the unit settings, which the sketch did
+   not hold. None is for the cases.
 2. *A service inside a test writes no unit settings.* `main` would hand its read to the service's start. The sketch
    counted 47 lines more. A deployment whose service holds the variable would then run every session with no unit, and
    the specification stops a ticket that passes the variable on a production path.
@@ -74,21 +83,24 @@ writes unit settings for each session.
 - The same file: "It stands among the options `--wrap`, `--hide`, `--cover` and `--show`, in any order, directly behind
   the two directories." It also stands there alone.
 - The same file: "A line with the four can also hold `--inputs`." So can a line with none of the four.
+- The same file: "The word turns the triage arm on. A line without it runs the plain course as before." Both hold for a
+  line that neither refusal above has ended.
 - The same file: "A file that is absent, longer or out of its form ends the run ahead of the loop with no request and
-  the word `host`." It does so for a line that neither refusal above has ended. Behind a refusal the file is not read.
+  the word `host`." It does so for a line that neither refusal has ended. A refused line's file is not read.
 - The same file: "**Every ending of the triage arm with no step leaves its line.**" Each still leaves one line. The two
   refusals leave a fixed line that names no task.
-- `523-a-session-makes-at-most-32-provider-calls-and-can-ask-a-repl.md`: "`OutsideTest` stays the answer to a `Session`
-  move of a run that was given no hosting." It is also the answer to a line with `--inputs` and no unit settings outside
-  a test.
 - `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "A peer that hosts nothing writes the fixed line
   it wrote before: words out of their form, a launch outside a test, a build with no runner." A line with unit settings
   inside a test is one more, with a line of its own.
+- The same file quotes the check of EX-C18 of the companion of #533: "`always`: each is one of the fixed texts (four
+  lines of `Unstarted`, two of `Ended`, the usage texts, two documents)." The fixed lines of `Ended` are now three.
 - Issue #545: "A peer under the variable hosts as #513's draft does, whatever unit settings its words hold." It does so
   where its words hold none.
 - Issue #551: "**The words of `tod peer`** gain the triage arm with the inputs' path, beside the unit's settings of the
   session-unit ticket and the limit word of the link's ticket, a word that holds the policy's output limit." The service
   still writes them so. The parser also takes the inputs' path with no unit settings.
+- Issue #551: "A file that is absent, over the bound or unreadable ends the run with no step under the word `host`." It
+  does so for a line that neither refusal has ended.
 
 **The cases that change,** none under a judged prefix.
 
@@ -102,6 +114,11 @@ writes unit settings for each session.
 
 The crossing case of ticket 552 is not at this ticket's base. Its sessions run through the same stand-in.
 
-**Limit: the variable is no credential.** A process that can start `tod peer` can set it and leave the unit settings
-out. The peer then hosts a session with no unit, as before this ticket. The bound is that no line that asks for a unit
-is served without one.
+**The limits.**
+
+- *The variable is no credential.* A process that can start `tod peer` can set it and leave the unit settings out. The
+  peer then hosts a session with no unit, as before this ticket.
+- *An option asks for a unit as two words alone.* `--wrap=/w` is a pair of the program's environment, as before, and
+  asks for no unit. So `--wrap=/w --hide=/h --cover=/c` inside a test is hosted with no unit. Beside `--inputs` such a
+  line read the usage text before. It parses now: inside a test it runs the triage course with no unit, and outside one
+  it is refused. The service's launch writes each option as two words.

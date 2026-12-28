@@ -436,11 +436,10 @@ fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
 }
 
 const UNSTARTED: [&str; 6] = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
-const INPUTS: [&str; 2] = ["--inputs", "/nonexistent/0123456789abcdef0123456789abcdef"];
 const REFUSED: &str = "tod peer: no session with unit settings runs inside a test\n";
 
 /// `built` writes a wake context and the reply to a step into the peer's input and closes it. It returns the peer's
-/// status, standard output and standard error.
+/// status, standard output and standard error, and panics if the working place holds a file of the scripted program.
 fn built(options: &[&str], value: Option<&'static str>) -> (Option<i32>, Vec<u8>, String) {
     let options = words(options);
     guarded("the built peer", move || {
@@ -473,6 +472,24 @@ fn built(options: &[&str], value: Option<&'static str>) -> (Option<i32>, Vec<u8>
     })
 }
 
+const ABSENT: &str = "/nonexistent/0123456789abcdef0123456789abcdef";
+
+/// `unread` calls `judge` with an absent inputs file and with a FIFO. `unread` keeps a writer of the FIFO open, so a
+/// peer that reads the FIFO waits until the hang guard fails the case.
+fn unread(judge: impl Fn(&str)) {
+    judge(ABSENT);
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let scratch = Scratch::new(root, "unit-inputs").expect("a scratch directory");
+    let fifo = scratch.path().join(NAME);
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("the program mkfifo").success());
+    let held = fs::File::options().read(true).write(true).open(&fifo);
+    let held = held.expect("the FIFO opens");
+    judge(fifo.to_str().expect("a UTF-8 path"));
+    drop(held);
+    fs::remove_dir_all(scratch.path()).expect("the scratch directory is removed");
+}
+
 #[test]
 fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no_unit_starts() {
     let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
@@ -489,23 +506,38 @@ fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no
 
 #[test]
 fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_inputs_file() {
-    let behind = ["--show", "program", "--output-limit", "2000"];
-    let launched = [&INPUTS[..], &UNSTARTED, &behind].concat();
-    let refused = (Some(1), Vec::new(), REFUSED.to_owned());
-    assert_eq!(built(&launched, Some("1")), refused);
+    let launched = |inputs: &str, value| {
+        let behind = ["--show", "program", "--output-limit", "2000"];
+        built(
+            &[&["--inputs", inputs], &UNSTARTED[..], &behind].concat(),
+            value,
+        )
+    };
+    unread(|inputs| {
+        let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+        assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+    });
+    let host = format!("tod peer: task {NAME} ended with no result: host\n");
+    let read = (Some(1), Vec::new(), host);
+    assert_eq!(launched(ABSENT, None), read, "the read outside a test");
 }
 
 #[test]
-fn the_built_peer_reads_a_part_of_a_unit_as_its_usage_ahead_of_the_refusal_inside_a_test() {
+fn the_built_peer_reads_a_line_out_of_its_form_as_its_usage_ahead_of_the_refusal_inside_a_test() {
     let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
-    assert_eq!(built(&UNSTARTED[2..], Some("1")), usage);
+    let repeated = [&UNSTARTED[..], &UNSTARTED[2..4]].concat();
+    for options in [&UNSTARTED[2..], &repeated] {
+        assert_eq!(built(options, Some("1")), usage, "{options:?}");
+    }
 }
 
 #[test]
 fn the_built_peer_refuses_an_inputs_file_with_no_unit_outside_a_test_ahead_of_its_read() {
-    let line = "tod peer: no session runs outside a test\n";
-    let refused = (Some(1), Vec::new(), line.to_owned());
-    assert_eq!(built(&INPUTS, None), refused);
+    unread(|inputs| {
+        let line = "tod peer: no session runs outside a test\n";
+        let refused = (Some(1), Vec::new(), line.to_owned());
+        assert_eq!(built(&["--inputs", inputs], None), refused, "{inputs}");
+    });
 }
 
 #[test]

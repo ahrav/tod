@@ -29,8 +29,8 @@ const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
 /// The test binary runs the built `tod` only when the test variable is set and the first and fourth arguments are
-/// `peer` and `--inputs`, respectively. `become_tod` removes each unit option and its value from the words behind the
-/// inputs file.
+/// `peer` and `--inputs`, respectively. `become_tod` removes the unit options and their values that stand directly
+/// behind the inputs file.
 extern "C" fn become_tod() {
     let mut words: Vec<OsString> = std::env::args_os().skip(1).collect();
     let arm = [words.first(), words.get(3)];
@@ -67,10 +67,14 @@ fn arm(sessions: &Sessions) -> Child {
 
 fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
-    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"];
-    let own = unit.map(OsString::from).into_iter();
-    let own = own.filter(|_| variable != Some("1"));
-    words.splice(3..3, own.chain(["--inputs".into(), file(sessions).into()]));
+    let unit: &[&str] = if variable == Some("1") {
+        &[]
+    } else {
+        &["--wrap", "/w", "--hide", "/h", "--cover", "/c"]
+    };
+    let own = unit.iter().map(OsString::from);
+    let own = own.chain(["--inputs".into(), file(sessions).into()]);
+    words.splice(3..3, own);
     let mut peer = Command::new(TOD);
     peer.args(words).env_clear();
     peer.envs(variable.map(|value| (VARIABLE, value)));

@@ -56,11 +56,12 @@ mod wire {
             },
         };
         let host = over(io::stdin().lock(), io::stdout().lock());
-        let ended = if test {
-            run_course(host, Some(link), &mut *course)
-        } else {
-            let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
-            run_course(host, hosting, &mut *course)
+        let ended = match unit {
+            Some(unit) => {
+                let hosting = SessionUnit::new(link.image, link.words, unit);
+                run_course(host, Some(hosting), &mut *course)
+            }
+            None => run_course(host, test.then_some(link), &mut *course),
         };
         match (ended, task) {
             (Ended::NoStep, Some(task)) => Ended::NoResult(task, Cause::Host),

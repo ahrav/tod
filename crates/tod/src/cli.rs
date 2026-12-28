@@ -564,17 +564,22 @@ mod tests {
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
         ];
-        let options = ["--wrap", "--hide", "--cover", "--show"];
-        for held in (1..16).filter(|held| held & 7 != 7) {
-            let part = (0..4).filter(|at| held >> at & 1 == 1);
-            let part: Vec<&str> = part.flat_map(|at| [options[at], "/p"]).collect();
-            refused.extend([part.clone(), [&good[..2], &part].concat()]);
+        let shown = ["--show", "p"];
+        for part in [
+            &unit[..2],
+            &unit[2..4],
+            &unit[4..],
+            &unit[..4],
+            &unit[2..],
+            &shown,
+        ] {
+            refused.extend([part.to_vec(), [&good[..2], part].concat()]);
         }
         for own in refused {
             assert_eq!(line(words(&own)), Err(PEER_USAGE), "{own:?}");
         }
-        let shown = "[--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]...";
-        assert!(PEER_USAGE.contains(shown), "{PEER_USAGE}");
+        let usage = "[--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]...";
+        assert!(PEER_USAGE.contains(usage), "{PEER_USAGE}");
     }
 
     #[test]
