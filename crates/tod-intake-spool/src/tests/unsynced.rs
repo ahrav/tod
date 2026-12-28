@@ -57,7 +57,7 @@ fn level(handle: &IntakeSpool) -> u64 {
     pragma(handle, "synchronous")
 }
 
-fn owned(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
+pub(super) fn owned(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
     let dir = case.spool("spool");
     let owner = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW)).expect("create");
     (dir, owner)
@@ -341,7 +341,13 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
         let first = match row {
             "append-first" => handle.append(&name, &arrival("b")).map(drop),
             "ack-first" => handle.ack(&name, at(BASE + 1)),
-            _ => closed.clone(),
+            _ => {
+                assert!(
+                    !handle.is_dead(),
+                    "{row}: the handle reads as open ahead of its next call"
+                );
+                handle.last(&name).map(drop)
+            }
         };
         assert_eq!(
             (first, handle.is_dead()),
