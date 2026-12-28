@@ -11401,17 +11401,24 @@ mod the_status_judges_a_root_as_a_start_does {
             "the record store's adapter refused the store: {}",
             text("the store's log")
         );
+        let spool = data.join("spool");
+        let spool = spool.display();
+        let first_block = format!("spool: {spool}: {}", text("the spool's log"));
+        let (base, taken) = (START << 20, 6);
+        let past = format!(
+            "spool: {spool}: the stored cursor {} stands past the last position {base}",
+            base + taken
+        );
         let rows = [
-            ("stores", format!("stores: {}: {records}", data.display())),
             (
-                "spool",
-                format!(
-                    "spool: {}: {}",
-                    data.join("spool").display(),
-                    text("the spool's log")
-                ),
+                0,
+                "stores",
+                format!("stores: {}: {records}", data.display()),
             ),
+            (1, "spool", past),
+            (1, "spool", first_block.clone()),
             (
+                2,
                 "stores",
                 format!(
                     "stores: {}: the blob of no bytes does not read back: unavailable: {}",
@@ -11421,9 +11428,14 @@ mod the_status_judges_a_root_as_a_start_does {
             ),
         ];
         let task = "0123456789abcdef0123456789abcdef";
-        for (store, (reason, judged)) in rows.iter().enumerate() {
+        for (store, reason, judged) in &rows {
             lay();
-            let [main, log, _] = &files[store];
+            let [main, log, _] = &files[*store];
+            if *judged == first_block {
+                let ran = status(&case);
+                assert_eq!(ran.status.code(), Some(0), "a cursor under the last");
+                write_and_keep_the_log(main, "UPDATE source SET last = last + 1");
+            }
             let older = under_an_older_header(main);
             let stands = fs::read(main).expect("the file before the refused calls");
             fs::write(log, &older).expect("the older header");
@@ -11433,7 +11445,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(found[1] == older, "{behind} changed {log:?}");
             };
             let refusing = Some(judged.as_str());
-            let alone = (store == 0).then_some(records.as_str());
+            let alone = (*store == 0).then_some(records.as_str());
             for (name, id, refusal) in [
                 ("status", None, refusing),
                 ("replace-spool", None, refusing),

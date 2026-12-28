@@ -15453,6 +15453,7 @@ mod commits_behind_a_failing_frame {
     const PAGE_BYTE: usize = 124;
     const STORED_SUM: usize = 16;
     const STEP: &str = "find no whole commit behind a frame that fails";
+    const FIRST_BLOCK: &str = "find the log's first block as it was written";
     const LINE: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
     const QUARANTINED: &str = "the handle is quarantined by its first fault: find no whole commit behind a frame that fails failed: other error, code 0";
 
@@ -15865,8 +15866,9 @@ mod commits_behind_a_failing_frame {
                     let header = checksum(big, (0, 0), &other[..24]);
                     other[24..32].copy_from_slice(&stored(header));
                     let answer = judged(&other, index(count, SALTS, sum));
-                    let walked = expected.filter(|_| count > 0);
-                    assert_eq!(answer, walked, "another magic; {what}");
+                    let ignored = (!tail.is_empty()).then_some(FIRST_BLOCK);
+                    let step = if count == 0 { ignored } else { expected };
+                    assert_eq!(answer, step, "another magic; {what}");
                 }
             }
         }
@@ -16761,6 +16763,77 @@ mod a_first_block_not_as_written {
             log.reads.into_inner() == reads,
             "256 zero frames behind the frame that holds a byte"
         );
+    }
+
+    struct Unread {
+        log: File,
+        refused: fn(usize) -> bool,
+    }
+
+    impl std::borrow::Borrow<File> for Unread {
+        fn borrow(&self) -> &File {
+            &self.log
+        }
+    }
+
+    impl FileExt for Unread {
+        fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+            match (self.refused)(into.len()) {
+                true => Err(std::io::Error::from_raw_os_error(5)),
+                false => self.log.read_at(into, at),
+            }
+        }
+
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+            panic!("a write of the log")
+        }
+    }
+
+    #[track_caller]
+    fn fails_at_the_logs_sync(refused: fn(usize) -> bool) {
+        const LOG_SYNC: &str = "sync the compartment's log";
+        let dir = fresh("a_first_block_not_as_written_unread");
+        let path = dir.made_file(dir.join("log"));
+        let mut log = vec![7; place(2)];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        let sum = checksum(false, (0, 0), &log[..24]);
+        log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+        log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+        fs::write(&path, &log).expect("write the made log");
+        let log = File::open(&path).expect("open the made log");
+        let log = Unread { log, refused };
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| {
+            Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
+        };
+        for count in [0_u32, 1] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(7);
+            let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            let answer = compare(&log, Some(index), 512, &sync, failed);
+            let answer = answer.map_err(|failure| (failure.error.kind(), failure.fault));
+            let (step, class, code) = (LOG_SYNC, ErrorClass::Io, 5);
+            let fault = Some(Fault { step, class, code });
+            let expected = Err((PortErrorKind::Unavailable, fault));
+            assert_eq!(answer, expected, "a count of {count}");
+        }
+        dir.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_a_frames_12_bytes_alone_answers_at_the_logs_sync_step() {
+        fails_at_the_logs_sync(|length| length == 12);
+    }
+
+    #[test]
+    fn a_failed_read_of_whole_frames_alone_answers_at_the_logs_sync_step() {
+        fails_at_the_logs_sync(|length| length >= FRAME);
     }
 
     #[test]

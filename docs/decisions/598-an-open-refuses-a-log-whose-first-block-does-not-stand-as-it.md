@@ -39,9 +39,8 @@ its header to the next, and the log starts anew at each.
    12 bytes are zero is not numbered, so the pieces change no answer.
 4. A log shorter than 32 bytes at a count of 0 passes, as landed. A failed read of the 12 bytes or of a piece answers as
    the step's failed read of the log does. In the record store `not_as_written` gives that answer itself, and a case of
-   the spool fails such a read through an open. In the blob store no case tells it from the walk's: a case of entry 588
-   fails each read behind the count through `compare`, where either failure gives the same answer. The cases of this entry
-   there fail the read of `not_as_written` alone.
+   the spool fails such a read through an open. In the blob store one case fails the reads of 12 bytes alone through
+   `compare`, and one fails the walk's longer reads alone.
 
 Part (a) is #577's refusal as that ticket built it, its page size among it. The record store then answers it with the
 text below, in the place of "compare the log with the engine's index".
