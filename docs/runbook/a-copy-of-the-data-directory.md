@@ -147,7 +147,8 @@ Then, as the user that the service runs as:
 Good end: status 0. Any other end: stop. The last directory is the mark of step 6, act 1: while it stands, a start and
 `tod status` on this root are refused. It bars no start that was under way ahead of it, and a restart of the host ahead of
 the good end of the flush can lose it. Where the host restarted ahead of step 7, take step 1 on both units, lay the mark
-again where it is gone, record the path as discarded, and take this point again with another `<new>`.
+again where it is gone, record the path as discarded, and take this point again with another `<new>`. Where the mark was
+taken away ahead of that restart, a start can have run on this root: act as at status 3 of `tod check` below instead.
 
 Then take point 2 on `"$new/var/tod"`. Open the flush session by
 `: "${new:?}" && xfs_io -r "$new/var/tod"`, with `new` set in that terminal first. For the room, compare
@@ -190,8 +191,9 @@ nothing shows that this root has its mark.
   whoever owns the deployment. Only once they have accounted for what that root may have taken in and run, take this point
   again with another `<new>`.
 - **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
-  with a line that opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the
-  record store, and that the read back above is the one read of this root. Go on with "Which root serves".
+  with a line that opens with `usage: tod status`: this read is no gate for the root. Record the line, and that the word did
+  not walk the record store: the read back above stands, and behind the line on the layout the comparison of each main file
+  with its log too. Go on with "Which root serves".
 - **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
   Then lay the mark again, and stop. Where the new unit may have run, record the path and hand it over as at status 3.
   Otherwise record it as discarded.

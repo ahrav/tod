@@ -388,7 +388,8 @@ of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Wher
 you cannot tell, that line counts as any other end.
 
 At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. A copy that lacks keys passes all three reads.
+stop, with every directory kept. Where the unit may have run, as at status 3, record that too. A copy that lacks keys passes
+all three reads.
 
 The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
