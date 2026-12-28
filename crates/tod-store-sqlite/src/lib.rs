@@ -434,12 +434,12 @@ impl SqliteStore {
     /// When `first_byte` reads a byte, `empty_log` proceeds to the checkpoint only if `rewrite` succeeds. Admission then requires `Pass::Whole(0, 0)` from one `store::TRUNCATE` checkpoint and a subsequent successful sync of the WAL descriptor opened before the checkpoint. For an empty WAL, `empty_log` returns the sync result; for an absent WAL, it returns `Ok(())`.
     /// The sync makes the truncation durable.
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
-    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
+    /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `locked` waits for the write lock under the connection's busy handler, which `open_file` installs for `open` through `store::poll` with the wait `BUSY_TIMEOUT`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
-    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes, or if their first word is neither `0x377f_0682` nor `0x377f_0683` and `numbered` returns `Ok(true)`.
+    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes, or if `numbered` returns `Ok(true)` and either their first word is neither `0x377f_0682` nor `0x377f_0683` or `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
     /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `open` returns `OpenError::CommitsBehindFailingFrame` before rewriting the log prefix.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
@@ -610,8 +610,7 @@ impl SqliteStore {
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
-    /// A WAL comparison or sync failure leaves the sidecars in place. Other refusals use the same empty-log
-    /// cleanup as `open` after `synchronous=FULL` reads back and the caller's settings permit cleanup.
+    /// A WAL comparison failure, a `SYNC_LOG` failure, or `OpenError::CommitsBehindFailingFrame` skips explicit sidecar cleanup. For other refusals, empty-log cleanup requires `synchronous=FULL` readback, `keep == false`, a successful `PersistWal` query returning `0`, a nonempty main database path, and a successful connection close.
     ///
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
@@ -629,7 +628,7 @@ impl SqliteStore {
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
-    /// With `psow=0`, SQLite can repeat a synced commit's final frame to pad the log to a sector boundary. Several commit marks can therefore belong to one transaction, and `open` can return `OpenError::CommitsBehindFailingFrame` for a log where they follow a failing frame.
+    /// With `psow=0`, SQLite can repeat a synced commit's final frame to pad the log to a sector boundary. Several commit marks can therefore belong to one transaction. Where such marks follow a failing frame, `from_connection` and `open` can return `OpenError::CommitsBehindFailingFrame`. `open_as_found` can return it too when no layout step is pending.
     /// If a pending layout step or form-level raise requires a write, `from_connection` fails when the engine
     /// refuses the write.
     /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
@@ -675,9 +674,9 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error. For `frames == 0`, so does a first header word other than `0x377f_0682` and `0x377f_0683` where `numbered` returns `Ok(true)`.
+    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error. For `frames == 0`, `numbered` returning `Ok(true)` yields the same error where the header's first word is neither `0x377f_0682` nor `0x377f_0683`, or where `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
     /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `compare` returns `OpenError::CommitsBehindFailingFrame` before `rewrite_prefix` rewrites the log prefix.
-    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
+    /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, or `first_byte` or a read of `inspect` fails before `migrate`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
@@ -1359,8 +1358,9 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     if !whole_header(&head) {
         return Err(REFUSED);
     }
-    let magic = u32::from_be_bytes(head.as_chunks::<4>().0[0]) & !1;
-    if frames == 0 && magic != 0x377f_0682 && numbered(log, length, frame)? {
+    let [magic, page] = [0, 2].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at]));
+    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
+    if frames == 0 && (magic & !1 != 0x377f_0682 || !sized) && numbered(log, length, frame)? {
         return Err(REFUSED);
     }
     let salts = header.as_chunks::<8>().0[4];

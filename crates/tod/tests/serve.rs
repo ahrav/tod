@@ -10997,7 +10997,7 @@ mod the_status_judges_a_root_as_a_start_does {
         let files = [&main, &log, Path::new(&index)];
         let image = files.map(|file| {
             let copy = case.root().join(file.file_name().expect("a file's name"));
-            let mut command = Command::new("cp");
+            let mut command = Command::new("/bin/cp");
             let ran = command.arg("-p").arg(file).arg(&copy).status();
             assert!(ran.expect("cp starts").success(), "{}", file.display());
             copy
@@ -11053,22 +11053,14 @@ mod the_status_judges_a_root_as_a_start_does {
 
     #[test]
     fn s10_a_start_refuses_commits_behind_a_failing_frame_and_leaves_the_store_at_level_2() {
-        use rusqlite::config::DbConfig;
-
         let case = Case::new("status-judged-two-failing-frame");
         assert_eq!(start(&case), 0);
         let data = case.layout().data().to_path_buf();
         lower_to(&data, 2);
-        let writer = records_file(&data);
-        writer
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .expect("hold the close checkpoint");
-        for _ in 0..2 {
-            let marked = writer.execute("UPDATE meta SET clock_mark = clock_mark + 1", []);
-            assert_eq!(marked, Ok(1), "a commit in the log");
-        }
-        drop(writer);
         let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        for _ in 0..2 {
+            write_and_keep_the_log(&main, "UPDATE meta SET clock_mark = clock_mark + 1");
+        }
         let log = log_of(&main);
         let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
         let [_, mut changed] = files();

@@ -9,8 +9,8 @@ of entry 455 and widens others of both, each quoted whole under "The landed sent
 entries stands, and no sentence of entries 482 and 493 changes: `read_pair` keeps its rules and its order. The variant
 holds no path, so entries 36 and 429 stand whole too. The spool's and the blob store's steps stay as landed.
 
-At a count of 0 the open also refuses a log whose header lacks the engine's magic where a whole frame behind it names a
-page. That refusal is the landed one of the comparison.
+At a count of 0 the open also refuses a log that the engine ignores for the first word or the page size of its header,
+where a whole frame behind that header names a page. That refusal is the landed one of the comparison.
 
 The code is `inspect`, `numbered` and `later_commit` of `crates/tod-store-sqlite/src/lib.rs`. `compare` calls `inspect`
 ahead of its first write of the log.
@@ -25,7 +25,7 @@ filling.
    header, and ahead of the step's first write of the log, the step reads the log's whole frames from the count to the
    file's end, in pieces of whole frames of at most 1 MiB. If the salts differ, the checksum walk reads no frames.
    A positive count then refuses. At zero the step passes if the header check, including its scan for a page number
-   when the magic is missing, has passed.
+   when the engine ignores the header, has passed.
 2. A frame chains where its salts are the index's, its page number is above 0 and its stored sum, its bytes 16 to 23,
    equals the sum continued over its first 8 bytes and its page, in the log header's byte order. The sum starts as the
    index header's sum of the last admitted frame, and at a count of 0 as the log header's own sum.
@@ -39,7 +39,8 @@ filling.
    the log do.
 
 The refusal is `OpenError::CommitsBehindFailingFrame`. The variant holds no field, by constraint C7 of issue 19: no
-path enters an error value. Its text:
+path enters an error value. Scope item 2 of issue 577 orders the log's path in it, and the lead ruled the form without
+one behind round 1 of the review. Its text:
 
 > `whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
 
@@ -50,7 +51,9 @@ returns the same refusal. If a layout step is pending, `open_as_found` reports t
 **A pending layout step at the present form level.** `validate` calls `inspect` alone under a write lock of its own,
 ahead of `migrate`, and writes and syncs nothing. A layout step is a commit, and its frames would overwrite the frames
 that a refusal keeps. Each refusal of `inspect` then comes ahead of the step. Of the present steps this road takes a
-store of layout 1 at form level 3, which no landed build wrote, and a later layout step would take it too.
+store of layout 1 at form level 3, which no landed build wrote, and a later layout step would take it too. Issue 577
+places the walk in `compare` alone; the lead kept this road behind round 1 of the review, since no write may come ahead
+of the walk.
 
 **What the variant tells a caller.** A caller of the adapter holds the directory that it opened. A start and
 `tod status` print the service's data directory ahead of the text, as at each landed refusal of the open; `tod pause`,
@@ -59,28 +62,38 @@ pattern of marks and proves no lost commit. It promises the bytes of the log and
 recovery rebuilds the index at the connection's first read. `settle` runs no cleanup of an empty log behind this
 refusal, as behind "compare the log with the engine's index".
 
-## The header without the engine's magic
+## The header that the engine ignores
 
 By the rule of entry 455 a header of 32 zero bytes is whole, since the checksum of zeros is zero. The engine ignores a
-log whose first word is neither `0x377f0682` nor `0x377f0683`, so its index holds a count of 0, and the pass then
-truncated the log with every commit in it.
+log whose first word is neither `0x377f0682` nor `0x377f0683`, its magic. It also ignores a log whose page size, the
+big-endian word at bytes 8 to 11, is no power of two from 512 to 65,536. It leaves such a log ahead of the salts, so its
+index holds a count of 0 and salts of 0, and the pass then truncated the log with every commit in it.
 
-At a count of 0, behind the check that the header is whole, the step reads the first word of the header. Where it is
-neither magic, the step reads the page number of each whole frame behind the header, by the frame size that the main
-file's page size gives, up to the first one above 0. Such a frame refuses the open with "compare the log with the
+At a count of 0, behind the check that the header is whole, the step reads these two words of the header. Where the
+engine ignores either, the step reads the page number of each whole frame behind the header, by the frame size that the
+main file's page size gives, up to the first one above 0. Such a frame refuses the open with "compare the log with the
 engine's index", and the step has written and synced nothing. A log of zeros alone opens as before, and so does a log
-with no whole frame behind its header.
+with no whole frame behind its header. A page size that the engine takes and that is not the store's is judged by the
+salts and the walk alone.
+
+This refusal goes beyond Scope item 3 of issue 577, under which a whole header at a count of 0 answers as landed. The
+lead ruled the refusal by the first word behind round 1 of the review, since the landed step truncates such a log with
+every commit in it. Round 2 added the page size on the same ground. The refusal covers a header of zeros, whose salts
+equal the index's, and a header with another first word or page size and salts of its own. It proves no lost commit:
+"The limits" names a store that lost none.
 
 No sound log holds that state where a power cut leaves each block old or new: the engine writes and syncs the header
 ahead of the first frame's write, so a kill or a power cut of that kind on a device that keeps its syncs leaves no
-header without the magic ahead of a frame with a page number.
+header that the engine ignores ahead of a frame with a page number.
 
 The rule narrows the whole-header rule of `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` for the
 record store alone. The spool and the blob store keep theirs until the ticket on the log's first block.
 
 This build refuses such a log with nothing written: 42 of 42 logs, 21 with their first 32 bytes zero and 21 with their
 first 4,096. A build of the default branch at `b33dc966758e` opens it and truncates the log: 42 of 42, with no commit of
-the log kept. No stored number is raised, since the refusal reads no stored form that a deployed build writes otherwise.
+the log kept. It also refuses 6 of 6 logs with a page size of 0, 4,095 or 131,072 under a header sum made to fit; one
+changed byte in that word fails the header's sum and is refused as landed. No stored number is raised, since the refusal
+reads no stored form that a deployed build writes otherwise.
 
 ## What answers as landed
 
@@ -89,7 +102,9 @@ the log kept. No stored number is raised, since the refusal reads no stored form
 - frames under other salts behind the live end, an earlier filling among them;
 - a log header that is not whole, a cut log, and other salts in the header at a count above 0: the landed refusals,
   each with no frame walked and nothing written;
-- a count of 0 beside an index under other salts, where the header holds the engine's magic.
+- a count of 0 beside an index under other salts, where the header holds the engine's magic and a page size that the
+  engine takes. Scope item 3 of issue 577 names no such condition; "The header that the engine ignores" gives the
+  ruling.
 
 ## Two choices inside the rule
 
@@ -101,9 +116,13 @@ takes the byte order and the salts from that header, so its verdict rests on a w
 the review. A frame whose page or mark changed keeps the stored sum from which its writer went on, so the walk goes on
 from that one. Over a frame that lost its stored sum, the writer's sum is the one computed. Behind two neighbouring
 frames that each lost their stored sum, the third sum alone is the writer's, and a sole later commit chains from it. No
-sound log is refused through the third sum: a frame whose first 8 bytes and page stand as written while its stored sum
-does not is no state that a kill or a power cut leaves. One exception is read, not laid: a commit in flight that writes
-equal bytes over a failed commit's frames. The mark behind such frames is that commit's own, and the log opens. Three
+sound log is refused through the third sum, since the frames behind the count belong to the one commit in flight and
+that commit holds one mark, outside the exceptions of "The limits". Two states leave a frame whose first 8 bytes and
+page stand as written while its stored sum does not, and both are read, not laid. One is a commit in flight that writes
+equal bytes over a failed commit's frames. The other is a transaction that changes a page whose frame it had already
+spilled: the engine writes the page in place, writes each later frame with zeros at bytes 8 to 23, and writes the frame
+headers again one by one at the commit, ahead of its sync. In a commit without the padding of `psow=0`, and with no
+other marked run that chains behind it, the one mark behind such frames is that commit's own, and the log opens. Three
 neighbouring frames that each lost their stored sum are a limit.
 
 ## Why
@@ -150,12 +169,12 @@ anew. The first count is of the rig of issue 577, and the second is of this buil
 | that frame under a lost block to its byte 8 or 16 | opens without the last 2 or 3 commits | 20 of 20 | 24 and 18 of 42 |
 | that frame's whole header lost under a block | opens without the last 2 or 3 commits | 20 of 20 | 24 and 18 of 42 |
 | that frame under a block lost from its byte 8 or 16 on | opens without the last 2 commits | not laid | 42 of 42 |
-| a stored-sum byte in that frame and in the two ahead of it | opens without the last 2 or 4 commits | not laid | 12 and 9 of 21 |
+| a stored-sum byte in that frame and in the two ahead of it | opens without the last 2 commits where the commit ahead of the last holds 3 frames or more, the last 3 where it holds 2, or holds 1 behind a commit of 2 or more, and the last 4 where it and the commit ahead of it hold 1 each | not laid | 2 gone in 12 and 4 gone in 9 of 21; 3 gone is read, not laid |
 | a failing frame ahead of the mark of each of the last 2 commits | opens without both | read, not laid | 9 of 9 |
 | a failing frame ahead of the mark of each of the last 3 commits | opens without all three | read, not laid | 3 of 3 |
 | a log cut at a byte | opens with each commit whole ahead of the cut | 10 of 10 | 252 of 252 |
 | the log's first block lost on a log that started anew, so that the earlier filling's whole header stands, and the log cut at the live end | opens with each update of the present filling gone, as the landed step does | not laid | 8 of 8 |
-| that log with the earlier filling still behind the live end | refused, since the earlier filling's marks chain | not laid | 8 of 8 |
+| that log with the earlier filling still behind the live end | refused where enough marks chain behind the earlier filling's first remaining frame: one where that frame holds a mark, two where it holds none. A shorter remnant opens as the row above | not laid | 8 of 8 refused; a shorter remnant is read, not laid |
 
 Over the three rows of a lost mark the rig opened 24 of 46 logs with 2 answered commits gone, the last one whole among
 them, and 22 with 3 gone, where the block starts in the commit ahead of that frame's.
@@ -168,9 +187,14 @@ them, and 22 with 3 gone, where the block starts in the commit ahead of that fra
 - The mirror is refused too. A commit whose sync failed can leave a run of frames under the log's own salts, not an
   earlier filling under other salts, that is longer than the next commit and ends in a mark. A power cut inside that
   shorter commit can leave its last frame with its own first 8 or 16 header bytes, its mark among them, ahead of the
-  stale stored sum, where the header crosses a block's edge at its byte 8 or 16. The frame fails and holds a mark. Where
-  the stale frames behind it chain from its stored sum to their own mark, the open refuses. No answered commit is lost.
-  Read, not laid.
+  stale stored sum, where the header crosses a block's edge at its byte 8 or 16. So can a kill that cuts the one write
+  of that header, where the header crosses the edge of a cached page at its byte 8 or 16. The frame fails and holds a
+  mark. Where the stale frames behind it chain from its stored sum to their own mark, the open refuses. No answered
+  commit is lost. So a log that a kill left can be refused, against the property of issue 577 that the open refuses
+  none. Read, not laid.
+- The first two bullets need no power cut either. Where the write-back of the block that ends at byte 8 or 16 of the
+  header fails and the cached page is dropped ahead of the next read, that read meets the older bytes ahead of the new
+  ones. A kill writes a header front to back and leaves no such frame. Read, not laid.
 - A device that hands back zeros for the log's first block, cut inside the header's write of a log that started anew,
   leaves a header of zeros ahead of the earlier filling's numbered frames on a store that lost no commit. The open
   refuses that root with "compare the log with the engine's index" and writes nothing, where the build ahead of this
@@ -181,8 +205,8 @@ them, and 22 with 3 gone, where the block starts in the commit ahead of that fra
   filling then reads as a frame under other salts, and none chains. The two rows lay it over earlier fillings of commits
   of one frame and of large notes. Where the first frame of the earlier filling still sums, the engine can admit it, and
   the pass then copies its page into the main file: read, not laid. So a whole header of an earlier filling ahead of the
-  present filling's frames still opens with the log truncated, 8 of 8 cut at the live end, and is the later ticket's on
-  the log's first block.
+  present filling's frames still opens with the log truncated where the log is cut at the live end, 8 of 8, or where too
+  few marks of the earlier filling chain behind it. That state is the later ticket's on the log's first block.
 - A refusal is no proof of a lost commit. Frames behind the live end that someone forged to the log's salts are
   refused. A connection that a caller opened with `psow=0` pads a commit with marked frames. Both are read, not laid.
 - A wrong read by the engine's recovery alone, the step's read right, passes: the walk finds no later commit's mark
@@ -201,12 +225,27 @@ record store alone; for the spool and the blob store each sentence stands as it 
   no such prefix, and the open refuses the log in place of dropping that commit, outside "The limits".
 - Line 416, in the row on limit 8 of the `293` entry: "The step refuses that log: it syncs nothing and runs no pass,
   and a later start recovers what the device holds." Now: where the device lacks a frame of a commit whose sync failed
-  and holds later commits whole behind it, the later start is refused by this rule.
+  and holds later commits whole behind it, the later start is refused by this rule where a later commit's mark chains
+  behind that frame by "The rule". Where the lacking frame is that commit's last one and its mark is gone, a sole later
+  commit is no ground to refuse, and the start opens without both, as "The limits" says.
 - Lines 580 to 583: "A refused call that passes the index, length and salts checks does the passing call's read,
   checksum and write-back of the admitted range under the write lock, with no sync and no pass, so its cost stays
   under a passing call's; a refusal ahead of the salts check writes nothing, and a retry over an unchanged log and
   index does the same work over the same pages." Now: a call that the walk refuses passes those three checks too, and
   it reads frames behind the count alone and writes nothing.
+
+### Entries 347 and 455, the place of the checks
+
+- Entry 347, lines 22 to 23: "`rewrite`, the function of the second write, does these things in this order beside a log
+  that holds bytes, for `open` and for `from_connection` alike, and `compare`, `index_header` and `rewrite_prefix` hold
+  its comparison:" Entry 455, lines 13 to 15: "The first-use step is `compare` and `rewrite_prefix` of
+  `crates/tod-store-sqlite/src/lib.rs`, `compare` of `crates/tod-intake-spool/src/lib.rs` and `compare` of
+  `crates/tod-blob-fs/src/write.rs`, each under its `rewrite`'s `BEGIN IMMEDIATE`." Entry 455, line 25: "At a count of
+  0, inline in each `compare`, the step reads the log's length through its descriptor." Now, in the record store:
+  `inspect` holds the checks of the index header, of the log's length and of its header, and `locked` holds the read of
+  the page size, the `BEGIN IMMEDIATE` and the `ROLLBACK`. `rewrite` calls `compare` under `locked`, and `compare` calls
+  `inspect` first. `validate` also calls `inspect` under `locked`, with no `rewrite`, ahead of a pending layout step at
+  the present form level. These checks moved and answer as they did, but for what the other items here state.
 
 ### Entry 455, ended
 
@@ -220,16 +259,16 @@ record store alone; for the spool and the blob store each sentence stands as it 
 
 ### Entry 455, widened
 
-Where a sentence below has a whole header pass at a count of 0, that header now also holds the engine's magic, or no
-whole frame behind it names a page.
+Where a sentence below has a whole header pass at a count of 0, that header now also holds the engine's magic and a page
+size that the engine takes, or no whole frame behind it names a page.
 
 - Lines 21 to 22: "At a count above 0, behind the salts' comparison and ahead of the step's first write of the log,
-  the step refuses a header that is not whole." Now: `compare` refuses it ahead of the salts' comparison and of the
+  the step refuses a header that is not whole." Now: `inspect` refuses it ahead of the salts' comparison and of the
   walk, with the same answer.
 - Lines 22 to 24: "In the record store that place is `rewrite_prefix`, which answers `Ok(None)` as it does for other
   salts, and `compare` turns that into the refusal; in the spool and the blob store it is `compare`." Now: in the
-  record store `compare` judges the header too, ahead of the walk, and `rewrite_prefix` judges it again ahead of its
-  first write.
+  record store `inspect` judges the header, ahead of the walk, and `rewrite_prefix` judges it again ahead of its
+  first write, where `compare` calls it.
 - Lines 26 to 27: "Of a longer log the step reads 32 bytes at offset 0 by one `read_exact_at`: a header that is not
   whole answers the refusal, and a whole header passes." Now: a whole header whose salts are the index's passes where
   the walk of the frames behind it finds no later commit's mark behind a failing frame.
@@ -241,13 +280,17 @@ whole frame behind it names a page.
   the last whole frame where none refuses. A frame that chains from the first sum costs one checksum. The second and the
   third sum are continued only over a frame that does not chain from the first, and the third only where that frame
   holds the log's salts and a page number above 0. A held sum equal to the first is not summed again, so an earlier
-  filling's frames, each chained to the one ahead of it, cost one checksum each from the third one on.
+  filling's frames, each chained to the one ahead of it, cost one checksum each from the third one on. At a count of 0
+  under a whole header that the engine ignores, the step also reads the 4-byte page number of each whole frame, one
+  positioned read a frame, up to the first one above 0, or to the last whole frame where none is. That scan comes ahead
+  of the salts' comparison, so it runs under any salts. Each call of the walk holds one buffer of at most 1 MiB.
 - Lines 87 to 88: "A first use beside a whole header, or beside a log of fewer than 32 bytes at a count of 0, answers
   as it did." Now: a first use beside a whole header is refused where the walk finds a later commit's mark behind a
   failing frame.
 - Lines 105 to 107: "The operator judges the 32 bytes by the checksum of "The rule": bytes 24 to 31 hold, as two
   big-endian words, the engine's checksum of bytes 0 to 23 in the byte order that the low bit of byte 3 names." Now: 32
-  zero bytes pass that checksum too, so the operator also reads the magic in bytes 0 to 3.
+  zero bytes pass that checksum too, so the operator also reads the magic in bytes 0 to 3 and the page size in bytes 8
+  to 11, by "The header that the engine ignores".
 - Line 140: "the pages of the log beyond its header under a wrong read: the volume's own block check; no row."
   Now: the walk checks the frames behind the count by their own sums, so a wrong read that the engine's recovery and
   the step both meet is refused where a later commit's mark stands behind it. Every other wrong read stays with the
@@ -268,14 +311,16 @@ whole frame behind it names a page.
 - Lines 208 to 209, on line 34 of entry 347: "Now: where the admitted count is 0, the step reads the log's length and,
   of a log of 32 bytes or more, its header; it refuses a header that is not whole, and writes none of the log." Now:
   it also reads the log's frames where the header's salts are the index's, and refuses at a later commit's mark behind
-  a failing frame.
+  a failing frame. Under a header that the engine ignores it first reads page numbers, whatever the salts are, and
+  refuses at the first one above 0.
 - Lines 211 to 213, on lines 95 to 97 of entry 347: "Now: at a count of 0 the comparison reads the log's length and,
   of a log of 32 bytes or more, its header, which it requires whole; then the step goes on to its pass, which copies
   no frame." Now: where the log header's salts are the index's, the walk stands between the header's check and
   the pass.
 - Lines 215 to 217, on lines 123 to 124 of entry 347: "Now: at that file's count of 0 the comparison reads the log's
   length and requires a whole header of a log of 32 bytes or more." Now: where that file holds the log header's salts,
-  the comparison also walks the log's frames.
+  the comparison also walks the log's frames, and under a header that the engine ignores it first reads their page
+  numbers, whatever the salts are.
 - Lines 219 to 221, on line 293 of entry 347: "Now: closed: the step reads the log's length and header, requires the
   header whole and writes none of the log; a log that keeps its old whole header passes, and the engine admits none of
   its frames." It stands: the index holds other salts, so the walk reads no frame.

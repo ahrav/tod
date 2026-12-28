@@ -2739,7 +2739,6 @@ mod adapter {
                 "three commits"
             );
             let path = dir.join(format!("{FILE_NAME}-wal"));
-            let path = std::fs::canonicalize(path).expect("the log's path");
             let log = std::fs::File::options().write(true).open(&path);
             let log = log.expect("open the log");
             let middle = 32 + 4_120 + 124;
@@ -2761,6 +2760,9 @@ mod adapter {
             for answer in answers {
                 assert_eq!(answer.map(drop), Err(refused.clone()), "level {level}");
             }
+            let as_found = SqliteStore::open_as_found(&dir, clock()).map(drop);
+            let pending = OpenError::setting(crate::PENDING_STEPS);
+            assert_eq!(as_found, Err(pending), "level {level}: open_as_found");
             assert_eq!(syncs.get(), 0, "level {level}: no sync");
             assert!(files(&dir) == before, "level {level}: both files' bytes");
             let found = std::fs::metadata(&path).and_then(|found| found.modified());
@@ -2771,6 +2773,132 @@ mod adapter {
             drop(store);
             let state = super::state(&connect(&dir));
             assert_eq!(state.1, 4, "level {level}: each step ran");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn a_refused_header_at_the_present_level_comes_ahead_of_the_steps_from_layout_1() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::{OpenError, layout as steps};
+
+        type Fault = fn(&mut [u8]);
+
+        fn summed(head: &mut [u8]) {
+            let sum = crate::checksum([0, 0], &head[..24], head[3] & 1 == 1);
+            head[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+        }
+        let faults: [(&str, bool, Fault); 4] = [
+            ("a changed byte of the sum", false, |head| head[27] ^= 0xff),
+            ("32 zero bytes", false, |head| head.fill(0)),
+            ("a page size of 4,095", false, |head| {
+                head[8..12].copy_from_slice(&4_095_u32.to_be_bytes());
+                summed(head);
+            }),
+            ("another salt behind the recovery", true, |head| {
+                head[16] ^= 1;
+                summed(head);
+            }),
+        ];
+        for (what, recovered, fault) in faults {
+            let dir = layout_subjects("layout-1-refused-header", 1, 0, "");
+            sql(&dir, "UPDATE meta SET form_level = 3");
+            kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            let [main, sound] = files(&dir);
+            let connection = connect(&dir);
+            if recovered {
+                let mark =
+                    connection.query_row("SELECT clock_mark FROM meta", [], |row| row.get(0));
+                assert_eq!(mark, Ok(1), "the index admits the commit");
+            }
+            let mut laid = sound.clone();
+            fault(&mut laid[..32]);
+            let path = dir.join(format!("{FILE_NAME}-wal"));
+            let log = std::fs::File::options().write(true).open(&path);
+            let log = log.expect("open the log");
+            log.write_all_at(&laid[..32], 0).expect("lay the header");
+            let time = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            log.set_modified(time).expect("set the log's time");
+            let syncs = std::cell::Cell::new(0);
+            let sync = |_: &std::fs::File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let open = |path: &Path| std::fs::File::open(path);
+            let refused = Err(OpenError::setting(crate::COMPARE));
+            let adopted = SqliteStore::adopt(connection, clock(), steps::STEPS, &open, &sync);
+            assert_eq!(adopted.map(drop), refused, "from_connection: {what}");
+            assert_eq!(syncs.get(), 0, "no sync: {what}");
+            if !recovered {
+                let opened = SqliteStore::open(&dir, clock()).map(drop);
+                assert_eq!(opened, refused, "open: {what}");
+            }
+            assert_eq!(main[60..64], [0, 0, 0, 1], "layout 1");
+            assert!(files(&dir) == [main, laid], "both files' bytes: {what}");
+            let found = std::fs::metadata(&path).and_then(|found| found.modified());
+            assert_eq!(found.ok(), Some(time), "the log's time: {what}");
+            log.write_all_at(&sound[..32], 0).expect("the sound header");
+            drop(SqliteStore::open(&dir, clock()).expect("the sound log opens"));
+            let state = super::state(&connect(&dir));
+            assert_eq!(state.1, 4, "each step ran behind the sound header: {what}");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_steps_from_layout_1_run_beside_a_commit_in_flight_longer_than_theirs() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        use crate::layout as steps;
+
+        const FRAME: usize = 4_120;
+        for level in [1, 3] {
+            let dir = layout_subjects("layout-1-commit-in-flight", 1, 0, "");
+            sql(&dir, &format!("UPDATE meta SET form_level = {level}"));
+            kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            let end = files(&dir)[1].len();
+            kept(
+                &dir,
+                "BEGIN; CREATE TABLE filler (body BLOB);
+                 INSERT INTO filler VALUES (zeroblob(100 * 4096)); COMMIT",
+            );
+            let [_, mut laid] = files(&dir);
+            laid[end + 124] ^= 1;
+            let marks = laid[end..].as_chunks::<FRAME>().0.iter();
+            let marks: Vec<bool> = marks.map(|frame| frame[4..8] != [0; 4]).collect();
+            let sole = marks.iter().filter(|mark| **mark).count() == 1;
+            assert!(sole && marks.ends_with(&[true]), "one commit in flight");
+            let path = dir.join(format!("{FILE_NAME}-wal"));
+            let log = std::fs::File::options().write(true).open(&path);
+            let log = log.expect("open the log");
+            log.write_all_at(&laid, 0).expect("lay the log");
+            let inode = log.metadata().expect("the log").ino();
+            let synced = std::cell::RefCell::new(Vec::new());
+            let sync = |file: &std::fs::File| {
+                if file.metadata()?.ino() == inode {
+                    synced.borrow_mut().push(std::fs::read(&path)?);
+                }
+                Ok(())
+            };
+            let open = |path: &Path| std::fs::File::open(path);
+            let store = SqliteStore::adopt(connect(&dir), clock(), steps::STEPS, &open, &sync);
+            drop(store.expect("the log with a commit in flight opens"));
+            let synced = synced.into_inner();
+            let behind = synced.iter().rfind(|log| !log.is_empty());
+            let behind = behind.expect("a sync of the log ahead of the pass");
+            assert_eq!(behind.len(), laid.len(), "level {level}: the log's length");
+            let pairs = behind[end..].chunks(FRAME).zip(laid[end..].chunks(FRAME));
+            let stood: Vec<bool> = pairs.map(|(now, then)| now == then).collect();
+            assert!(!stood[0], "level {level}: the steps' commit stands");
+            assert!(
+                stood.ends_with(&[true; 2]),
+                "level {level}: frames of the commit in flight stand behind it"
+            );
+            let (_, layout, meta) = super::state(&connect(&dir));
+            assert_eq!((layout, meta.3), (4, 1), "level {level}: the state");
+            drop(SqliteStore::open(&dir, clock()).expect("a second open"));
             remove(&dir);
         }
     }
@@ -11650,22 +11778,7 @@ mod directory_sync {
                 #[track_caller]
                 fn answers(&self, refusal: OpenError, bytes: &[u8], what: &str) {
                     self.lay(bytes);
-                    let refusal = Err(refusal);
-                    let call = stopped(&self.dir, || {});
-                    assert_eq!(call.answer.map(drop), refusal, "from_connection: {what}");
-                    let acts = (call.syncs, call.checkpoints);
-                    assert_eq!(acts, (Vec::new(), 0), "no sync and no pass: {what}");
-                    for open in [SqliteStore::open, SqliteStore::open_as_found] {
-                        assert_eq!(open(&self.dir, clock()).map(drop), refusal, "{what}");
-                    }
-                    let main = fs::read(self.dir.join(FILE_NAME)).expect("read the main file");
-                    assert!(main == self.main, "the main file keeps its bytes: {what}");
-                    assert!(
-                        read_log(&self.dir, u64::MAX) == bytes,
-                        "the log's bytes: {what}"
-                    );
-                    let time = fs::metadata(log(&self.dir)).and_then(|found| found.modified());
-                    assert_eq!(time.ok(), Some(fixed()), "the log's time: {what}");
+                    refused_by_each_open(&self.dir, refusal, [&self.main, bytes], what);
                 }
 
                 #[track_caller]
@@ -11688,6 +11801,26 @@ mod directory_sync {
                         }
                     }
                 }
+            }
+
+            #[track_caller]
+            fn refused_by_each_open(dir: &Path, refusal: OpenError, laid: [&[u8]; 2], what: &str) {
+                let refusal = Err(refusal);
+                let call = stopped(dir, || {});
+                assert_eq!(call.answer.map(drop), refusal, "from_connection: {what}");
+                let acts = (call.syncs, call.checkpoints);
+                assert_eq!(acts, (Vec::new(), 0), "no sync and no pass: {what}");
+                for open in [SqliteStore::open, SqliteStore::open_as_found] {
+                    assert_eq!(open(dir, clock()).map(drop), refusal, "{what}");
+                }
+                let main = fs::read(dir.join(FILE_NAME)).expect("read the main file");
+                assert!(main == laid[0], "the main file keeps its bytes: {what}");
+                assert!(
+                    read_log(dir, u64::MAX) == laid[1],
+                    "the log's bytes: {what}"
+                );
+                let time = fs::metadata(log(dir)).and_then(|found| found.modified());
+                assert_eq!(time.ok(), Some(fixed()), "the log's time: {what}");
             }
 
             #[test]
@@ -11754,6 +11887,47 @@ mod directory_sync {
                     kill.opens(&torn, 2, "a page byte in the last commit's first frame");
                     remove(&kill.dir);
                 }
+            }
+
+            #[test]
+            fn a_commit_in_flight_over_marked_frames_opens_with_each_commit_ahead_of_it() {
+                let first = Transaction::new().put(subject(2), Expect::Absent);
+                let updates = (1..=190)
+                    .map(|version| Transaction::new().put(subject(2), Expect::Version(version)));
+                let mut commits = [0; 11];
+                commits[10] = 500;
+                let kill = Kill::over(std::iter::once(first).chain(updates).collect(), &commits);
+                let (start, end) = (kill.ends[9], kill.ends[10]);
+                let count = end - start;
+                assert!((4..=6).contains(&count), "{count} frames in flight");
+                let earlier = kill.ahead[at(start)..at(end)].as_chunks::<FRAME>().0;
+                assert!(
+                    earlier
+                        .iter()
+                        .all(|frame| marked(frame) && frame[8..16] != kill.log[16..24]),
+                    "each place holds a mark under other salts"
+                );
+                for written in 0..1_u32 << count {
+                    let mut log = kill.ahead.clone();
+                    for frame in (0..count).filter(|frame| written >> frame & 1 == 1) {
+                        let place = at(start + frame)..at(start + frame + 1);
+                        log[place.clone()].copy_from_slice(&kill.log[place]);
+                    }
+                    let kept = 10 + usize::from(written + 1 == 1 << count);
+                    kill.opens(
+                        &log,
+                        kept,
+                        &format!("frames {written:b} over marked frames"),
+                    );
+                }
+                for block in at(start) / 4_096..at(end).div_ceil(4_096) {
+                    let place = block * 4_096..(block + 1) * 4_096;
+                    let mut log = kill.log.clone();
+                    log[place.clone()].copy_from_slice(&kill.ahead[place]);
+                    assert!(log != kill.log, "block {block} changes the commit");
+                    kill.opens(&log, 10, &format!("block {block} off the device"));
+                }
+                remove(&kill.dir);
             }
 
             #[test]
@@ -11857,6 +12031,12 @@ mod directory_sync {
                         (read_log(&kill.dir, u64::MAX), end)
                     };
                     let ((mut stale, last), (shorter, middle)) = (filled(12), filled(5));
+                    let mut flight = stale.clone();
+                    let place = middle - FRAME..middle;
+                    let marks = [&shorter, &flight].map(|log| marked(&log[place.start..]));
+                    assert_eq!(marks, [true, false], "the stale frame alone holds a mark");
+                    flight[place.clone()].copy_from_slice(&shorter[place]);
+                    kill.opens(&flight, 2, &format!("a stale mark in flight; anew: {anew}"));
                     let runs = [middle - end, last - middle].map(|bytes| bytes / FRAME);
                     assert!(runs.iter().all(|frames| *frames > 2), "two runs: {runs:?}");
                     stale[end..middle].copy_from_slice(&shorter[end..middle]);
@@ -11912,6 +12092,23 @@ mod directory_sync {
             }
 
             #[test]
+            fn a_page_size_that_the_engine_refuses_ahead_of_whole_commits_is_refused() {
+                for anew in [false, true] {
+                    let kill = Kill::of(anew, &[0, 0, 0]);
+                    for size in [0, 4_095, 131_072] {
+                        let log = resized(&kill.log, size);
+                        let what = format!("a page size of {size}; anew: {anew}");
+                        kill.answers(OpenError::setting(COMPARE), &log, &what);
+                        let index = read_live(&shm(&kill.dir));
+                        let found = (&index[16..20], &index[32..40]);
+                        assert_eq!(found, (&[0; 4][..], &[0; 8][..]), "count and salts: {what}");
+                    }
+                    kill.opens(&kill.log, 3, "the log as the kill left it");
+                    remove(&kill.dir);
+                }
+            }
+
+            #[test]
             fn a_failing_frame_refuses_the_raise_from_levels_2_and_1() {
                 for level in [2, 1] {
                     let dir = logged_at(level);
@@ -11932,18 +12129,10 @@ mod directory_sync {
                     let mut changed = sound.clone();
                     changed[at(marks[0]) + PAGE_BYTE] ^= 1;
                     write_over(&dir, &changed);
-                    let before = bytes(&dir);
-                    let refusal = Err(OpenError::CommitsBehindFailingFrame);
-                    let call = stopped(&dir, || {});
-                    assert_eq!(call.answer.map(drop), refusal, "from_connection at {level}");
-                    let acts = (call.syncs, call.checkpoints);
-                    assert_eq!(acts, (Vec::new(), 0), "no sync and no pass at {level}");
-                    for open in [SqliteStore::open, SqliteStore::open_as_found] {
-                        assert_eq!(open(&dir, clock()).map(drop), refusal, "level {level}");
-                    }
-                    assert!(bytes(&dir) == before, "both files' bytes at {level}");
-                    let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
-                    assert_eq!(time.ok(), Some(fixed()), "the log's time at {level}");
+                    let (main, log) = bytes(&dir);
+                    let refusal = OpenError::CommitsBehindFailingFrame;
+                    let what = format!("level {level}");
+                    refused_by_each_open(&dir, refusal, [&main, &log], &what);
                     assert_eq!(stored_level(&dir), level, "no raise");
                     write_over(&dir, &sound);
                     let store = SqliteStore::open(&dir, clock()).expect("the sound log opens");
@@ -11992,6 +12181,8 @@ mod directory_sync {
             fn made(big: bool, frame: usize, letters: &str) -> (Vec<u8>, Vec<[u32; 2]>) {
                 let mut log = vec![0; 32];
                 log[..4].copy_from_slice(&(0x377f_0682 | u32::from(big)).to_be_bytes());
+                let size = u32::try_from(frame - 24).expect("a page size");
+                log[8..12].copy_from_slice(&size.to_be_bytes());
                 log[16..24].copy_from_slice(&SALTS);
                 let mut sum = crate::checksum([0, 0], &log[..24], big);
                 log[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
@@ -12033,6 +12224,14 @@ mod directory_sync {
                 (log, sums)
             }
 
+            fn resized(log: &[u8], size: u32) -> Vec<u8> {
+                let mut log = log.to_vec();
+                log[8..12].copy_from_slice(&size.to_be_bytes());
+                let sum = crate::checksum([0, 0], &log[..24], log[3] & 1 == 1);
+                log[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                log
+            }
+
             fn admitting(count: u32, salts: [u8; 8], sum: [u32; 2]) -> Vec<u8> {
                 let mut copy = index_bytes(1, VERSION, 0)[..48].to_vec();
                 copy[16..20].copy_from_slice(&count.to_ne_bytes());
@@ -12045,36 +12244,10 @@ mod directory_sync {
 
             #[test]
             fn the_walk_judges_each_failing_frame_by_its_own_mark_and_three_sums() {
-                let dir = fresh("walked-frames");
-                fs::create_dir(&dir).expect("make the store directory");
-                let main = dir.join(FILE_NAME);
-                File::create(&main).expect("make the store file");
-                let share = crate::Share::take(&fs::metadata(&main).expect("read the store file"));
+                let (dir, share) = made_store("walked-frames");
                 let refused = Err(OpenError::CommitsBehindFailingFrame);
                 let unlike = Err(OpenError::setting(COMPARE));
-                let judge = |bytes: &[u8], index: Vec<u8>| {
-                    fs::write(log(&dir), bytes).expect("make the log");
-                    fs::write(shm(&dir), index).expect("write the index");
-                    let file = File::options().read(true).write(true).open(log(&dir));
-                    let file = file.expect("open the log");
-                    file.set_modified(fixed()).expect("set the log's time");
-                    let syncs = std::cell::Cell::new(0);
-                    let sync = |_: &File| {
-                        syncs.set(syncs.get() + 1);
-                        Ok(())
-                    };
-                    let answer = crate::compare(&main, &file, 536, &sync);
-                    let time = file.metadata().and_then(|found| found.modified());
-                    assert!(
-                        answer.is_ok() || time.is_ok_and(|time| time == fixed()),
-                        "a refusal writes nothing"
-                    );
-                    assert!(
-                        fs::read(log(&dir)).is_ok_and(|log| log == bytes),
-                        "the log's bytes"
-                    );
-                    (answer, syncs.get())
-                };
+                let judge = |bytes: &[u8], index: Vec<u8>| compared(&dir, bytes, index);
                 let rows = [
                     ("", false),
                     ("fFfF", false),
@@ -12105,6 +12278,7 @@ mod directory_sync {
                     ("zFF", true),
                     ("oF", false),
                     ("OF", true),
+                    ("OxF", false),
                     ("QF", true),
                     ("xfFxfF", false),
                     ("XxFX", false),
@@ -12165,6 +12339,34 @@ mod directory_sync {
                     let expected = if stands { unlike.clone() } else { Ok(()) };
                     assert_eq!(answer, (expected, 0), "a header without the magic: {what}");
                 }
+                for (size, stands) in [
+                    (0, true),
+                    (256, true),
+                    (4_095, true),
+                    (131_072, true),
+                    (512, false),
+                    (65_536, false),
+                ] {
+                    for salts in [[0; 8], SALTS] {
+                        let log = resized(&commits, size);
+                        let sum = [24, 28].map(|at| log[at..].first_chunk().copied());
+                        let sum = sum.map(|word| word.map_or(0, u32::from_be_bytes));
+                        let answer = judge(&log, admitting(0, salts, sum));
+                        let chained = size == 512 || salts != SALTS;
+                        let expected = match (stands, chained) {
+                            (true, _) => unlike.clone(),
+                            (false, true) => Ok(()),
+                            (false, false) => refused.clone(),
+                        };
+                        let what = format!("a page size of {size}; salts {salts:?}");
+                        assert_eq!(answer, (expected, 0), "{what}");
+                    }
+                    let answer = judge(
+                        &resized(&commits, size)[..one - 1],
+                        admitting(0, [0; 8], [0, 0]),
+                    );
+                    assert_eq!(answer, (Ok(()), 0), "a page size of {size}, no whole frame");
+                }
                 drop(share);
                 remove(&dir);
             }
@@ -12206,37 +12408,14 @@ mod directory_sync {
                 (answer, syncs.get())
             }
 
-            #[test]
-            fn inspection_refuses_other_salts_before_a_pending_step() {
-                let (dir, share) = made_store("pending-other-salts");
-                let (bytes, sums) = made(false, 536, "F");
-                fs::write(log(&dir), bytes).expect("write the log");
-                let file = File::open(log(&dir)).expect("open the log read-only");
-                for count in [0, 1] {
-                    let index = admitting(count, [9; 8], sums[count as usize]);
-                    fs::write(shm(&dir), index).expect("write the index");
-                    let answer = crate::inspect(&dir.join(FILE_NAME), &file, 536);
-                    let expected = if count == 0 {
-                        Ok(None)
-                    } else {
-                        Err(OpenError::setting(COMPARE))
-                    };
-                    assert_eq!(answer, expected, "admitted frames: {count}");
-                }
-                drop(share);
-                remove(&dir);
-            }
-
-            fn inspected_beside_one_other_salt(name: &str, changed: usize) {
+            fn inspected_beside_other_salts(name: &str, letters: &str, salts: [u8; 8]) {
                 let (dir, share) = made_store(name);
                 let main = dir.join(FILE_NAME);
-                let (bytes, sums) = made(false, 536, "FPF");
+                let (bytes, sums) = made(false, 536, letters);
                 fs::write(log(&dir), bytes).expect("write the log");
                 let file = File::open(log(&dir)).expect("open the log read-only");
                 let both = || [log(&dir), main.clone()].map(|path| fs::read(path).ok());
                 let laid = both();
-                let mut salts = SALTS;
-                salts[changed] ^= 1;
                 for count in [0, 1] {
                     let index = admitting(count, salts, sums[count as usize]);
                     fs::write(shm(&dir), index).expect("write the index");
@@ -12255,13 +12434,22 @@ mod directory_sync {
             }
 
             #[test]
+            fn inspection_refuses_other_salts_before_a_pending_step() {
+                for letters in ["F", "FPF"] {
+                    inspected_beside_other_salts("pending-other-salts", letters, [9; 8]);
+                }
+            }
+
+            #[test]
             fn inspection_refuses_a_first_salt_that_alone_differs_from_the_index() {
-                inspected_beside_one_other_salt("pending-first-salt", 0);
+                let salts = [0, 2, 3, 4, 5, 6, 7, 8];
+                inspected_beside_other_salts("pending-first-salt", "FPF", salts);
             }
 
             #[test]
             fn inspection_refuses_a_second_salt_that_alone_differs_from_the_index() {
-                inspected_beside_one_other_salt("pending-second-salt", 4);
+                let salts = [1, 2, 3, 4, 4, 6, 7, 8];
+                inspected_beside_other_salts("pending-second-salt", "FPF", salts);
             }
 
             #[test]
@@ -12285,17 +12473,17 @@ mod directory_sync {
             #[test]
             fn above_a_count_of_0_a_header_without_the_magic_is_judged_by_the_walk() {
                 let (dir, share) = made_store("walked-other-word");
-                for big in [false, true] {
+                for (big, size) in [(false, 512), (true, 512), (false, 768), (true, 768)] {
                     let (mut bytes, sums) = made(big, 536, "fFpfFF");
-                    bytes[0] ^= 1;
-                    let sum = crate::checksum([0, 0], &bytes[..24], big);
-                    bytes[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                    bytes[0] ^= u8::from(size == 512);
+                    let bytes = resized(&bytes, size);
+                    let what = format!("big-endian: {big}; a page size of {size}");
                     let answer = compared(&dir, &bytes, admitting(2, SALTS, sums[2]));
                     let refused = Err(OpenError::CommitsBehindFailingFrame);
-                    assert_eq!(answer, (refused, 0), "a count of 2; big-endian: {big}");
+                    assert_eq!(answer, (refused, 0), "a count of 2; {what}");
                     let answer = compared(&dir, &bytes, admitting(0, SALTS, [0, 0]));
                     let unlike = Err(OpenError::setting(COMPARE));
-                    assert_eq!(answer, (unlike, 0), "a count of 0; big-endian: {big}");
+                    assert_eq!(answer, (unlike, 0), "a count of 0; {what}");
                 }
                 drop(share);
                 remove(&dir);
