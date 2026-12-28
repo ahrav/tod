@@ -147,7 +147,10 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   its frame of the positions' page tells one append more. Another open handle can acknowledge over those frames with no
   sync. A power cut that loses the first such acknowledgement and keeps the next two shows the old frames in its place, and
   the open is refused though the spool holds every answered append. The two logs are laid from the engine's own frames, and
-  no device laid one. The walk has no sign of whose append such a frame tells. The question is with the lead.
+  no device laid one. The walk has no sign of whose append such a frame tells. The lead ruled on 28 December 2026 that
+  this refusal of a spool that holds every answered append stays a stated limit on the closed side, since no answered
+  append is lost and the refusal leaves the log and the spool's file as it found them, and it is a named point of the
+  lead's question to the decision panel on the form as built.
 - **One append told, with no later mark.** A tail that tells one append beyond the admitted ones behind a failing frame,
   with no later commit's mark, opens, since that append can be the one in flight. So the rule does not refuse each loss
   of two appends: where the later append's frame of the positions' page fails too, the frames tell one append at most. The
@@ -158,8 +161,15 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 - **A checkpoint that ran ahead.** Where the log's first commit holds the failing frame, the count is 0 and the engine
   reads `spool.db` alone, so the admitted count of appends is what an earlier checkpoint copied there. A commit that the
   checkpoint had passed then tells nothing more, and a last append alone behind them passes as one in flight. With one
-  commit more behind that append the open refused each such log, 48 of 48. By its code the landed step opens all of them. The
-  answer lies in the ticket's own definition of the admitted count, and the question is with the lead.
+  commit more behind that append the open refused each such log, 48 of 48. By its code the landed step opens all of them.
+  Its two rows in the table above are limits of this change, each at 12 of 12 in this build: a checkpoint that had copied
+  every commit but the last append, and a kill inside that checkpoint that left the positions' page copied and the
+  deliveries not. The lead ruled so on 28 December 2026. The decision panel read the decline of the review round's finding
+  on them: one seat passed it, and one asked that both be stated against item 9 of the ticket, as this point and the table
+  do. Both states open the same way on the default branch ahead of this change, and the rule built here changes neither. A
+  ticket of its own takes both, and its first row is a kill inside a checkpoint that no reader holds back. Outside these
+  two states and the other rows and points of this section, the obligation of item 9 holds as the ticket words it: an open
+  empties no log that holds an answered append whole behind a frame that fails.
 - Where the frame of the positions' page fails in each commit behind an append, the open comes up without them all. One
   lost block between the last two commits is enough, as its row says.
 - Where the log's first block reads as zeros, or as another filling's whole header, the spool takes the log as empty, as
