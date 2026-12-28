@@ -12105,7 +12105,8 @@ mod the_status_judges_a_root_as_a_start_does {
             entries(case.root(), &mut ahead);
             let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
             command.arg("check").args(roots).stdin(Stdio::null());
-            let ran = command.stdout(out).output().expect("the word runs");
+            command.stdout(out).stderr(Stdio::piped());
+            let ran = support::Child::start(command, "check").ended();
             entries(case.root(), &mut behind);
             let moved = ahead.iter().zip(&behind).find(|(one, other)| one != other);
             assert_eq!(moved.map(|(entry, _)| &entry.0), None, "{ran:?}");
@@ -12351,6 +12352,8 @@ mod the_status_judges_a_root_as_a_start_does {
             let held = (Some(3), String::new(), held.to_owned());
             assert_eq!(said(&case, &data), held);
             drop(lease);
+            let whole = said(&case, &data);
+            assert_eq!(whole.0, Some(0), "the control");
 
             let alias = case.root().join("alias");
             symlink(&data, &alias).expect("a link to the root");
@@ -12365,12 +12368,15 @@ mod the_status_judges_a_root_as_a_start_does {
                 let marked = refusal("the stores did not open");
                 assert_eq!(said(&case, root), marked, "{mark:?} {root:?}");
                 fs::remove_file(mark).expect("the mark is removed");
-                assert_eq!(said(&case, root).0, Some(0), "behind the mark's removal");
+                assert_eq!(said(&case, root), whole, "behind the mark's removal");
             }
 
             let failed = |kind| refusal(&format!("the stores did not open: the root: {kind}"));
             let absent = said(&case, &case.root().join("absent"));
             assert_eq!(absent, failed("entity not found"));
+            mode(&data, 0o770);
+            assert_eq!(said(&case, &data), failed("permission denied"));
+            mode(&data, 0o700);
             let (records, other) = (data.join("records"), case.root().join("other"));
             drop(stores::create(&other).expect("another root"));
             fs::rename(&records, case.root().join("aside")).expect("the store moves");
@@ -12390,8 +12396,13 @@ mod the_status_judges_a_root_as_a_start_does {
                 fs::rename(path, &aside).expect("the file moves");
                 symlink(&aside, path).expect("a link at its name");
             };
+            let pipe = |path: &Path| {
+                fs::remove_file(path).expect("the file goes");
+                let made = Command::new("mkfifo").arg(path).status();
+                assert!(made.expect("mkfifo runs").success(), "a pipe at its name");
+            };
             let read_failed = |kind: &str| format!("a read failed: {kind}");
-            let rows: [(&str, Lay<'_>); 10] = [
+            let rows: [(&str, Lay<'_>); 12] = [
                 ("no record store", &|main| fs::remove_file(main).unwrap()),
                 ("page size 8192", &|main| lay(main, 16, &[0x20, 0])),
                 ("layout 3", &|main| {
@@ -12413,6 +12424,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 (&read_failed(LOOP), &|main| link(&log_of(main))),
                 (&read_failed(LOOP), &link),
                 (&read_failed("invalid input parameter"), &|main| {
+                    pipe(&log_of(main));
+                }),
+                (&read_failed("invalid input parameter"), &pipe),
+                (&read_failed("invalid input parameter"), &|main| {
                     fs::remove_file(log_of(main)).unwrap();
                     fs::create_dir(log_of(main)).unwrap();
                 }),
@@ -12428,37 +12443,53 @@ mod the_status_judges_a_root_as_a_start_does {
                 let line = format!("not judged: {reason}");
                 assert_eq!(said(&case, &data), refusal(&line), "{reason}");
             }
+            let bare = case.root().join("bare");
+            fs::create_dir(&bare).expect("a directory of no store");
+            mode(&bare, 0o700);
+            assert_eq!(said(&case, &bare), refusal("not judged: no record store"));
             case.finish();
         }
 
-        const STEPS: [&str; 10] = [
+        const STEPS: [&str; 15] = [
             "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
             "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
             "let data = lock.path();",
+            "if marked(&named) {\n        return Err(unopened(None));\n    }",
             "every_main_file(&named)",
+            "let beneath = |main: &PathBuf| Some(data.join(main.strip_prefix(&named).ok()?));",
+            "let Some(mains) = mains.filter(|_| lock.stands(&named)) else {\n        return Err(unopened(None));\n    };",
+            "let main = data.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);",
             "let stamps = || stores::stamps(&main)",
             "let ahead = stamps()?;",
             ".read_pairs(&mains)",
-            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());",
-            "if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
+            "let file = open(&main)?",
+            "let log = open(&stores::beside(&main, \"-wal\"))?;",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());\n    if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
-        fn ordered(main: &str) -> bool {
+        fn misplaced(main: &str) -> Option<&'static str> {
             let body = main.split_once("fn check(");
             let Some((body, _)) = body.and_then(|(_, rest)| rest.split_once("\n}")) else {
-                return false;
+                return Some("no body");
             };
-            let at = STEPS.map(|step| {
-                body.match_indices(step)
-                    .map(|(at, _)| at)
-                    .collect::<Vec<_>>()
-            });
-            let beneath = body.split_once(STEPS[3]).map(|(_, beneath)| beneath);
-            at.iter().all(|at| at.len() == 1)
-                && at.is_sorted()
-                && beneath.is_some_and(|beneath| !beneath.contains("root"))
-                && !body.contains("drop")
+            let mut last = 0;
+            for step in STEPS {
+                let mut at = body.match_indices(step).map(|(at, _)| at);
+                match (at.next(), at.next()) {
+                    (Some(at), None) if at < last => return Some("the order"),
+                    (Some(at), None) => last = at,
+                    _ => return Some(step),
+                }
+            }
+            let behind = |step: &str| body.split_once(step).map_or(body, |(_, behind)| behind);
+            let [_, _, second, _, _, _, _, listed, ..] = STEPS;
+            let mut uses = ["root", "named", "listed", "drop"].into_iter();
+            uses.find(|name| match *name {
+                "root" => behind(second).contains(name),
+                "drop" => body.contains(name),
+                _ => behind(listed).contains(name),
+            })
         }
 
         #[test]
@@ -12466,8 +12497,13 @@ mod the_status_judges_a_root_as_a_start_does {
             let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
             let calls = |dir: &str, call: &str| -> Vec<(String, usize)> {
                 let mut found = Vec::new();
-                crate::sv_02_args_refused_line::sources(&crates.join(dir), &mut found);
-                found.retain(|(path, _)| !path.contains("/src/tests"));
+                let base = crates.join(dir);
+                crate::sv_02_args_refused_line::sources(&base, &mut found);
+                found.retain(|(path, _)| {
+                    let beneath = Path::new(path).strip_prefix(&base);
+                    let beneath = beneath.expect("a file beneath the directory");
+                    !beneath.starts_with("tests") && beneath != Path::new("tests.rs")
+                });
                 let count = |(path, text): (String, String)| (path, text.matches(call).count());
                 let found = found.into_iter().map(count);
                 found.filter(|(_, count)| *count > 0).collect()
@@ -12482,15 +12518,35 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!(main.matches("check(").count(), 2, "the function, its call");
             let arm = "Ok(Line::Check(root)) => {\n            let written = check(&root)";
             assert!(main.contains(arm), "the call stands in the word's arm");
-            assert!(ordered(&main), "the order of the word's steps");
-            let [_, _, second, .., walk, look] = STEPS;
-            let unread = main.replacen(second, &second.replace("marked(root) || ", ""), 1);
-            assert!(!ordered(&unread), "the second read of the mark left out");
-            let swapped = main
-                .replace(walk, "\0")
-                .replace(look, walk)
-                .replace('\0', look);
-            assert!(!ordered(&swapped), "the second look ahead of the walk");
+            assert_eq!(misplaced(&main), None, "the order of the word's steps");
+            let (head, word) = main.split_once("fn check(").expect("the function");
+            let form =
+                |from: &str, to: &str| format!("{head}fn check({}", word.replacen(from, to, 1));
+            let step = |text: &str| STEPS.into_iter().find(|step| step.contains(text));
+            let step = |text: &str| step(text).expect("a step of the word");
+            let [second, target] = ["!lock.stands(root)", "marked(&named)"].map(step);
+            let [listed, name] = ["mains.filter(", "let main = "].map(step);
+            let [ahead, pairs] = ["let ahead", ".read_pairs("].map(step);
+            let [file, walk] = ["let file", "let walked"].map(step);
+            let (call, look) = walk.split_once("\n    ").expect("the walk, then the look");
+            let unfiltered = listed.replace(".filter(|_| lock.stands(&named))", "");
+            for (from, to, told) in [
+                (second, second.replace("marked(root) || ", ""), second),
+                (target, String::new(), target),
+                (listed, unfiltered, listed),
+                (listed, listed.replace("&named", "&data"), listed),
+                (listed, format!("{listed} let other = &named;"), "named"),
+                (name, name.replace("data", "named"), name),
+                (pairs, pairs.replace("mains", "listed"), pairs),
+                (file, file.replace("main", "named"), file),
+                (walk, format!("{look}\n    {call}"), walk),
+                (walk, format!("{call}\n    walked?;\n    {look}"), walk),
+                (walk, format!("{walk}\n    drop(lock);"), "drop"),
+            ] {
+                assert_eq!(misplaced(&form(from, &to)), Some(told), "{to}");
+            }
+            let late = form(pairs, &format!("{pairs}{ahead}")).replacen(ahead, "", 1);
+            assert_eq!(misplaced(&late), Some("the order"), "a late first look");
         }
     }
 }

@@ -337,6 +337,7 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
+// A source-based test in `crates/tod/tests/serve.rs` enforces the order of `check`'s steps.
 fn check(root: &Path) -> Result<String, (Exit, String)> {
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
@@ -365,6 +366,9 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let data = lock.path();
     let unlisted = |error: io::Error| unopened(Some(error.kind()));
     let named = std::fs::read_link(&data).map_err(unlisted)?;
+    if marked(&named) {
+        return Err(unopened(None));
+    }
     let listed = tod::serve::setup::every_main_file(&named).map_err(unlisted)?;
     let beneath = |main: &PathBuf| Some(data.join(main.strip_prefix(&named).ok()?));
     let mains: Option<Vec<_>> = listed.iter().map(beneath).collect();

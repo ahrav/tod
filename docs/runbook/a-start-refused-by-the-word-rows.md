@@ -342,19 +342,25 @@ it refused the start and no such start came: go on by the statuses of the acts.
 check 1 of step 5. `tod check` comes first, since the first run of `tod status` at status 0 folds the logs, and the root
 is then no longer as laid (the lines on `tod check` are not played):
 
-    tod check "$data"
+    tod check "${data:?}"
 
 It takes the lease, compares each main file with its log as a start does, walks the table and the 14 indexes of the record
 store, and changes no file (`check`, `crates/tod/src/main.rs`). It prints nothing until it ends. Let it end: no time counts
-as hung.
+as hung. Its memory grows with the rows of the record store. An end by a signal, whatever the shell prints for it, is no
+verdict on the root: take it as any other end below. Where the shell answers with a line on `data`, no word ran: set the name
+again by "Set the names", and run the command again. At every end write the status and the whole line into the deployment's
+record.
 
 - **Good end:** status 0 with one line that opens with `check records=whole`. Go on with `tod status`.
-- **Status 3:** a start came first, and the root is no longer as laid. End that start and lay the copy again: act as the
-  paragraph above says for a start that came inside a laying.
+- **Status 3:** another process held the lease, so a start may have come first, and the root may no longer be as laid. End
+  that start and lay the copy again: act as the paragraph above says for a start that came inside a laying, which keeps the
+  directory with the keys that the start answered.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
-  opens with `usage: tod status`: this read is no gate for the root. Go on with `tod status`.
+  opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the record store. Go
+  on with `tod status`.
 - **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
-  Then lay the mark again by the command of act 1, and stop, with every directory kept.
+  Then lay the mark again by the command of act 1, and stop, with every directory kept. Where the unit may have run, record
+  that too: arrivals that it answered stand in this directory alone.
 
 The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
 that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its

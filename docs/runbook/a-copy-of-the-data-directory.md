@@ -170,19 +170,31 @@ configuration names (these lines are not played):
 
     tod check "${new:?}/var/tod/data"
 
-It prints nothing until it ends. Let it end: no time counts as hung. This command lays the mark again where an end below
-asks for it, with status 0 as its good end:
+It prints nothing until it ends. Let it end: no time counts as hung. Its memory grows with the rows of the record store. An
+end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every end
+write the status and the whole line into the deployment's record. This command lays the mark again where an end below asks
+for it:
 
     : "${new:?}" && mkdir "$new/var/tod/restoring"
 
+Good end: status 0. Where it answers `File exists`, an entry stands at that name already and is the mark: leave it as it is,
+and go on with the act that sent you here. Any other end: stop with the new unit held off, and take no further copy, since
+nothing shows that this root has its mark.
+
 - **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Go on with "Which
   root serves".
-- **Status 3:** a start came first, and the root is no longer as laid. Stop the new unit by step 1, lay the mark again,
-  record the path as discarded, and take this point again with another `<new>`.
+- **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
+  Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
+  of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
+  have run there. Keep the directory, and keep both units stopped, with whatever starts them held off. Hand the path to
+  whoever owns the deployment. Only once they have accounted for what that root may have taken in and run, take this point
+  again with another `<new>`.
 - **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
-  with a line that opens with `usage: tod status`: this read is no gate for the root. Go on with "Which root serves".
+  with a line that opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the
+  record store, and that the read back above is the one read of this root. Go on with "Which root serves".
 - **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
-  Then lay the mark again, record the path as discarded, and stop.
+  Then lay the mark again, and stop. Where the new unit may have run, record the path and hand it over as at status 3.
+  Otherwise record it as discarded.
 
 Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
 nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
