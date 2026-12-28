@@ -18,6 +18,7 @@ pub enum Line {
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
+    /// The parser stores `None` when the line holds none of `--wrap`, `--hide`, `--cover` and `--show`.
     PeerForTriage(Vec<OsString>, Option<UnitSettings>, Inputs),
     /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
@@ -106,7 +107,7 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -563,25 +564,23 @@ mod tests {
         let mut refused = vec![
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
+            vec!["--inputs", "/i/none"],
+            [&good[..2], &good[..2]].concat(),
+            [&good[..2], &["--port", "7"]].concat(),
         ];
-        let [wrap, hide, cover] = [&unit[..2], &unit[2..4], &unit[4..]];
-        let show = ["--show", "p"];
-        for part in [
-            wrap,
-            hide,
-            cover,
-            &show,
-            &[wrap, hide].concat(),
-            &[wrap, cover].concat(),
-            &[hide, cover].concat(),
-        ] {
-            refused.extend([part.to_vec(), [&good[..2], part].concat()]);
+        let options = [&unit[..2], &unit[2..4], &unit[4..], &["--show", "p"]];
+        for set in (1..16).filter(|set| set & 7 != 7) {
+            let held = (0..4).filter(|at| (set >> at) & 1 == 1);
+            let part: Vec<_> = held.flat_map(|at| options[at]).copied().collect();
+            refused.extend([part.clone(), [&good[..2], &part].concat()]);
         }
         for own in refused {
             assert_eq!(line(words(&own)), Err(PEER_USAGE), "{own:?}");
         }
-        let usage = "[--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]...";
-        assert!(PEER_USAGE.contains(usage), "{PEER_USAGE}");
+        assert_eq!(
+            PEER_USAGE,
+            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]..."
+        );
     }
 
     #[test]

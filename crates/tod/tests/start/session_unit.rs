@@ -538,6 +538,9 @@ fn the_built_peer_refuses_an_inputs_file_with_no_unit_outside_a_test_ahead_of_it
         let refused = (Some(1), Vec::new(), line.to_owned());
         assert_eq!(built(&["--inputs", inputs], None), refused, "{inputs}");
     });
+    let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
+    let read = built(&["--inputs", "/i/none"], None);
+    assert_eq!(read, usage, "a file that no task id names");
 }
 
 #[test]

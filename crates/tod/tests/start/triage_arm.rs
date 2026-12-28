@@ -37,7 +37,7 @@ extern "C" fn become_tod() {
     if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
             let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
-            while words.get(5).is_some_and(|word| unit.contains(word)) {
+            while words.len() > 6 && unit.contains(&words[5]) {
                 words.drain(5..7);
             }
             let _ = Command::new(TOD).args(words).exec();
@@ -51,6 +51,17 @@ extern "C" fn become_tod() {
 // loader's arguments.
 #[unsafe(link_section = ".init_array")]
 static BECOME_TOD: extern "C" fn() = become_tod;
+
+#[test]
+fn the_stand_in_hands_the_built_peer_a_units_option_that_no_value_follows() {
+    let mut image = Command::new(std::env::current_exe().expect("this test binary"));
+    image.args(["peer", "s", "w", "--inputs", "/i/none", "--wrap"]);
+    let ran = image.env_clear().env(VARIABLE, "1").output();
+    let ran = ran.expect("the built peer's exit");
+    let usage = format!("{}\n", tod::cli::PEER_USAGE);
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), usage);
+    assert_eq!(ran.status.code(), Some(2));
+}
 
 fn line(task: impl std::fmt::Display, word: &str) -> String {
     format!("tod peer: task {task} ended with no result: {word}\n")
