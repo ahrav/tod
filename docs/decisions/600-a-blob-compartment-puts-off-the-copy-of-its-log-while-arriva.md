@@ -34,8 +34,8 @@ to 30 ms at 1 MB.
    The crate's unit tests plant it. The age of the note is taken saturating, so a note ahead of the clock reads as inside
    the window.
 3. **The hold.** At a due reading inside the window `copy` runs no pass and answers as it answers a reading that is not
-   due. The window is the constant `PUT_OFF` beside `THRESHOLD`, and no setting sets it. The clock is read behind the
-   commit, and the reading itself runs inside the window as outside it. The note is the handle's, so the hold covers
+   due. The window is the constant `PUT_OFF` beside `THRESHOLD`, and no setting sets it. When the post-commit reading
+   returns a due row and the handle has a note, `copy` checks the clock. The note is the handle's, so the hold covers
    every compartment that the handle writes inside the window.
 4. **The end.** A due reading 250 ms or more behind the note, or on a handle with no note, runs the pass with the full
    statement, not patient, as landed. The window alone ends the hold: no length of the log, no count of frames and no
@@ -47,8 +47,8 @@ to 30 ms at 1 MB.
 6. **The caller.** `run` of `crates/tod/src/serve/run.rs` calls `arrivals` on the handle that the kernel's port writes
    through, at three places. Each place notes on its own signal, behind the puts of the step whose arrivals it notes.
    - *At the top of a pass, for a moved cursor of the worker's first source.* `run` reads that cursor's position ahead of
-     each step, as it did, and keeps the last reading that answered. Where this reading is another position, a step since
-     that one took arrivals in. A step behind which the loop does not read the position is noted here: one that does not
+     each step and keeps the last reading that answered. A different position above the spool's base signals intake.
+     The loop reads the cached base once at startup. A step behind which the loop does not read the position is noted here: one that does not
      read idle, one that is midway and one with a full page of a held source.
    - *Directly behind the step, for a held source's take-in that consumed a delivery.* `Stepper::step` keeps whether the
      answer of the take-in that it already makes counts a delivery, stored or repeated. A page of repeats counts, since it
@@ -81,24 +81,20 @@ whose held source is `intake`. So an arrival under each source of a service is n
 run writes into the compartment of `intake` on a configured service, so a put-off copy there lands behind the next
 arrival's first chunk.
 
-**During a run** the worker takes the arrivals of its first source in once in 1,000 ms of the store's clock at most. The
-note of that take-in stands ahead of the wait and not at the wake. The age of the handle's last note at the reading behind
-a commit decides. So where the store's clock and the steady clock run alike, that step took under 750 ms and no later note
-was made, the note is older than 250 ms at the next take-in of the first source, and a pass that this take-in's commit
-finds due runs as landed. On an unconfigured service no other source makes a later note.
+**During a run** the worker takes in its first source at most once per 1,000 ms of the store's clock. The handle uses its
+steady clock to measure from the last note to the due reading. If the clocks advance together, the handle records the
+note within 750 ms of the start of intake, and no later note intervenes, the window has ended by the next intake.
+On an unconfigured service no other source makes a later note.
 
 On a configured service each step takes `intake` in ahead of the worker's pass, with no such spacing, and a delivery that it
 consumes, stored or repeated, makes its note behind the step. The note is the handle's, so while it is under 250 ms old it
 puts off the next due pass in the compartment of `triage` as in that of `intake`.
 
-**How late a note can stand.** The note of either source stands behind the whole step that took its arrivals in, and its
-age counts from there. The held source's note is younger than its arrivals by the length of its step, up to 45 s behind a
-relayed provider call, whose deadline is 45,000 ms, and no wait stands behind such a step. The first source's note is
-younger than its arrivals in the same way. During a run its take-ins stand 1,000 ms apart or more, so that delay reaches
-its next take-in behind a step of 750 ms or more. A due reading under 250 ms behind the last note is put off, however long
-ago the noted arrivals came. So arrivals seconds apart can put off a due pass where such steps follow each other. The cost
-is a longer uncopied log under the same bound, and the truncating pass at the bound ends it. A due reading 250 ms or more
-behind the last note, as behind an idle wait of that length, runs its pass.
+**How late a note can stand.** The handle records the note after the step, once it acquires the blob lock. A relayed
+provider call has a 45,000 ms deadline. For the first source, alert processing, health collection and the cursor read
+can also delay the note. For example, a step that returns at 20 ms can record its note at 900 ms. A due reading at
+1,000 ms then sees a note only 100 ms old. The hold can span arrivals seconds apart; the truncating pass at the bound
+still runs before a write.
 
 ## The sentences of issue 600 that these places widen
 
@@ -164,20 +160,16 @@ the same rate with no note, and then one note a second.
 
 ## The cases
 
-The adapter's ten stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window,
-the window's end and a later note, a due put below the bound that the note behind a long step holds and the note ahead of
-that step alone lets through, the pass at the bound with the reading behind its put, two compartments under one
-note, a first use inside the window, a batch whose own commit moves the clock to the window's end, a failed reading inside
-the window, the note's reading under the handle's lock, and the clock that the constructor sets. Each but the last plants
-the clock. The loop's three cases stand in `crates/tod/tests/serve.rs`: one reads `notes()` behind one delivery, one reads
-it at each put and finds the note ahead of the next step's put, and one reads it at each wait of a run whose peer asks
-nothing and finds the note ahead of the wait and no further one behind the wake. The case of a configured service stands
-in `crates/tod/tests/start/deliveries.rs` under the feature `agent`. It
-reads the notes of seven feeds. Five make one note: a delivery under `intake` alone, one under `triage` alone, a repeat
-under `intake`, a full page of one delivery and its repeats under `intake`, and an idle step that takes both sources in.
-Two make two notes, one for each source: a step that takes `intake` in and claims a task of `triage`, and a take-in of
-`intake` in the pass whose top notes a move of `triage`, where the case first finds its late delivery sent. The unit case
-of `moved` stands in `run.rs`. No case sleeps or bounds a time.
+The adapter cases in `crates/tod-blob-fs/src/tests.rs` read the WAL frame count and checkpoint mark to distinguish a
+deferred pass from a completed one. They cover the 250 ms boundary, renewed notes, both durability modes, multiple
+compartments, first use, last close, the log bound, and failed readings. With a peer holding the checkpoint lock they
+check that the full pass runs once and that the truncating pass retries. A note on a quarantined handle preserves the
+fault and the refusal of the next put.
+
+The loop cases in `crates/tod/tests/serve.rs` observe notes at puts and waits and check that a step which cannot read
+the store row makes no note. Under the `agent` feature, `crates/tod/tests/start/deliveries.rs` exercises both sources,
+including repeats, full pages, claims, and a held intake whose first put fails. The cursor comparison has a unit case
+in `crates/tod/src/serve/run.rs`.
 
 No case lays a kill's image. The landed cases of the first use hold a log of uncopied frames, and the case of a first use
 inside the window opens a new handle on a sound log that a peer's connection keeps. The first use does not change.
@@ -216,8 +208,8 @@ inside the window opens a new handle on a sound log that a peer's connection kee
   lets a pass through.
 - Where the reading behind an idle step fails, the next reading that answers makes the note, which can stand behind a wait
   of up to 5 s. Where the take-in of a held source fails ahead of a chunk that it knows committed, its puts make no note.
-- The first take-in over an empty spool moves the first source's cursor to the spool's base, which makes one note with no
-  arrival behind it.
+- An empty first take-in can move the first source's cursor to the spool's base. The loop remembers that position
+  without making a note. The first delivery advances the cursor above the base and can then make a note.
 - The log's file keeps its greatest length until the pass at the bound, a first use or the last close. A start behind a
   kill reads it whole from the volume, as the set-up reads each log it finds; the rig did not read that. The adapter's
   first use over a kept file of 150 and 250 MB took 24 and 26 ms from the cache and 238 and 135 ms from the volume,

@@ -12199,11 +12199,23 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
     use tod_core::run::RunReply;
 
     #[test]
+    fn an_empty_first_pass_makes_no_note_and_the_first_delivery_makes_one() {
+        one_delivery("serve-arrivals-empty", false);
+    }
+
+    #[test]
     fn one_delivery_is_one_note_in_a_run_of_three_steps_or_more() {
-        let case = Case::new("serve-arrivals-note");
+        one_delivery("serve-arrivals-note", true);
+    }
+
+    fn one_delivery(name: &str, preloaded: bool) {
+        let case = Case::new(name);
         let clock = StoreClock::at(START);
         let wired = support::wired(&case, &clock);
-        support::append(&wired.layout, &["a"]);
+        let layout = wired.layout.clone();
+        if preloaded {
+            support::append(&layout, &["a"]);
+        }
         let Wired {
             mut health,
             opened,
@@ -12219,7 +12231,18 @@ mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
         let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
         let board = support::board(&stepper, &health, &opened.spool);
         let log = Log::default();
-        let wait = log.wait(|waits| if waits < 2 { Woke::Again } else { Woke::Done });
+        let blobs = opened.blobs.clone();
+        let wait = log.wait(move |waits| {
+            if waits == 1 {
+                assert_eq!(blobs.notes(), u64::from(preloaded), "at the first wait");
+                if !preloaded {
+                    support::append(&layout, &["a"]);
+                }
+                Woke::Again
+            } else {
+                Woke::Done
+            }
+        });
         let (wait, stops) = support::guarded(wait, log.stops());
         let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         let steps = log.steps();

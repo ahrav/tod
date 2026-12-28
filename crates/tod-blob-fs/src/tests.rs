@@ -15263,9 +15263,11 @@ mod put_off {
             entry.connection.commit_hook(Some(hook)).expect("the hook");
         }
 
-        fn length(&self) -> Option<u64> {
+        fn length(&self) -> std::io::Result<u64> {
             let log = crate::file::sidecar(&self.store.path(at()), "-wal");
-            fs::symlink_metadata(log).ok().map(|found| found.len())
+            let found = fs::symlink_metadata(log)?;
+            assert!(found.is_file(), "the log is a regular file");
+            Ok(found.len())
         }
 
         fn read_back(&self) {
@@ -15288,13 +15290,17 @@ mod put_off {
             ("put_off_note_ahead", Durability::Full, 250, 0),
         ] {
             let mut burst = Burst::noted(name, durability, note, now);
-            let length = burst.length().expect("the log stands");
-            burst.store.lock().bound = length + 1;
+            let bound = burst.length().expect("the log stands") + 1;
+            burst.store.lock().bound = bound;
             let batch: Vec<_> = (2..202).map(|n| numbered(n, 100)).collect();
             let rows: Vec<_> = batch.iter().map(Vec::as_slice).collect();
             let hashes = burst.store.put_batch(at(), &rows);
             assert_eq!(hashes.map(|hashes| hashes.len()), Ok(200), "{name}");
             burst.rows.extend(batch);
+            assert!(
+                burst.length().expect("the log stands") > bound,
+                "{name}: past the bound"
+            );
             let (frames, mark) = burst.log();
             assert!(
                 frames >= 16 * FRAMES && mark == 0,
@@ -15302,7 +15308,14 @@ mod put_off {
             );
             burst.read_back();
             burst.store = open(&burst.root);
-            assert_eq!(burst.length(), None, "{name}: the close removes the log");
+            assert_eq!(
+                burst
+                    .length()
+                    .expect_err("the close removes the log")
+                    .kind(),
+                std::io::ErrorKind::NotFound,
+                "{name}: the close removes the log"
+            );
             burst.read_back();
             drop(burst.store);
             burst.dir.finish();
@@ -15321,7 +15334,7 @@ mod put_off {
             "the pass is whole: {frames}, {mark}"
         );
         assert!(
-            burst.length() >= Some(length),
+            burst.length().expect("the log stands") >= length,
             "the log's file keeps its length: {length}"
         );
         burst.store.arrivals();
@@ -15429,7 +15442,10 @@ mod put_off {
             burst.set_at_commit(499);
             burst.put();
             let bound = burst.store.lock().bound;
-            assert!(burst.length() < Some(bound), "{name}: below the bound");
+            assert!(
+                burst.length().expect("the log stands") < bound,
+                "{name}: below the bound"
+            );
             let (frames, mark) = burst.log();
             assert!(frames >= FRAMES, "{name}: {frames}");
             assert_eq!(mark, if noted { 0 } else { frames }, "{name}: the mark");
@@ -15459,7 +15475,7 @@ mod put_off {
             "the window holds the reading behind that put: {behind}, {mark}"
         );
         assert!(
-            burst.length() < Some(length),
+            burst.length().expect("the log stands") < length,
             "the pass truncates: {length}"
         );
         burst.read_back();
@@ -15511,16 +15527,22 @@ mod put_off {
             } = context.action
                 && pragma_name.eq_ignore_ascii_case("wal_checkpoint")
                 && value.eq_ignore_ascii_case("TRUNCATE")
-                && counted.fetch_add(1, Ordering::SeqCst) == 1
             {
-                let _ = release.send(());
-                let _ = ended.recv();
+                match counted.fetch_add(1, Ordering::SeqCst) {
+                    0 => {}
+                    1 => {
+                        let _ = release.send(());
+                        let _ = ended.recv();
+                    }
+                    _ => return Authorization::Deny,
+                }
             }
             Authorization::Allow
         };
         let mut state = burst.store.lock();
         state.bound = 1;
         let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        set_wait(entry, Duration::from_millis(i32::MAX.unsigned_abs().into()));
         entry.connection.authorizer(Some(hook)).expect("the hook");
         drop(state);
         let bytes = numbered(burst.rows.len(), 100);
@@ -15540,7 +15562,7 @@ mod put_off {
         );
         burst.rows.push(bytes);
         assert!(
-            burst.length() < Some(length),
+            burst.length().expect("the log stands") < length,
             "the second run truncates: {length}"
         );
         burst.read_back();
@@ -15719,6 +15741,35 @@ mod put_off {
         );
         burst.read_back();
         drop((peer, burst.store));
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn a_window_that_expires_during_the_checkpoint_reading_allows_the_full_pass() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let mut burst = Burst::noted("put_off_during_reading", Durability::Full, 0, 249);
+        let end = burst.base + Duration::from_millis(250);
+        let hook = move |context: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "wal_checkpoint",
+                pragma_value: Some("NOOP"),
+            } = context.action
+            {
+                NOW.set(Some(end));
+            }
+            Authorization::Allow
+        };
+        let mut state = burst.store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        drop(state);
+        burst.put();
+        assert_eq!(planted(), end);
+        let (frames, mark) = burst.log();
+        assert!(frames >= FRAMES, "the reading is due: {frames}");
+        assert_eq!(mark, frames, "the full pass copies the committed frames");
+        drop(burst.store);
         burst.dir.finish();
     }
 

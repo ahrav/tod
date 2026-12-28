@@ -388,6 +388,7 @@ pub fn run(
     board: &Board,
 ) -> u8 {
     let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
+    let base = board.spool.base_position();
     let mut called: Option<Timestamp> = None;
     let mut seen: Option<Position> = None;
     loop {
@@ -395,7 +396,7 @@ pub fn run(
             return 0;
         }
         let before = position(&stepper);
-        if moved(&mut seen, before) {
+        if moved(&mut seen, before, base) {
             faults.blobs.arrivals();
         }
         let stepped = stepper.step();
@@ -422,7 +423,7 @@ pub fn run(
             let after = position(&stepper);
             // `moved` processes `after` for the next pass's comparison even when `noted_held` suppresses the `arrivals`
             // call.
-            let advanced = moved(&mut seen, after);
+            let advanced = moved(&mut seen, after, base);
             if advanced && !noted_held {
                 faults.blobs.arrivals();
             }
@@ -446,11 +447,11 @@ fn position(stepper: &Stepper) -> Option<Position> {
     root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
 }
 
-/// `moved` returns `true` when successive `Some` positions differ. The first position returns `false`. A failed
-/// reading (`None`) makes `moved` return `false` and leaves `seen` unchanged for the next comparison.
-fn moved(seen: &mut Option<Position>, read: Option<Position>) -> bool {
+/// An empty first page can move the cursor to the spool's base. Deliveries have positions above the base.
+fn moved(seen: &mut Option<Position>, read: Option<Position>, base: Position) -> bool {
     let Some(read) = read else { return false };
-    seen.replace(read).is_some_and(|last| last != read)
+    seen.replace(read)
+        .is_some_and(|last| last != read && read > base)
 }
 
 /// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
@@ -483,7 +484,7 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, Wait, Woke, due, moved, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
     use tod_core::records::{Position, Timestamp};
@@ -519,6 +520,7 @@ mod tests {
     #[test]
     fn the_position_moved_where_a_reading_differs_from_the_last_one_that_answered() {
         let mut seen = None;
+        let base = Position::new(2).unwrap();
         for (row, read, answer) in [
             ("the first reading", Some(3), false),
             ("the same position", Some(3), false),
@@ -530,11 +532,19 @@ mod tests {
             ("the same behind a failed reading", Some(6), false),
         ] {
             assert_eq!(
-                moved(&mut seen, read.and_then(Position::new)),
+                moved(&mut seen, read.and_then(Position::new), base),
                 answer,
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn reaching_the_aligned_end_of_a_full_spool_counts_as_a_delivery() {
+        let mut seen = Some(Position::START);
+        let base = Position::new(POSITIONS).unwrap();
+        assert!(!moved(&mut seen, None, base));
+        assert!(moved(&mut seen, Position::new(2 * POSITIONS), base));
     }
 
     #[test]

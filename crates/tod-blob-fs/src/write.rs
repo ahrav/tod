@@ -196,7 +196,7 @@ impl FsBlobStore {
             let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
             let put_off =
-                noted.is_some_and(|at| (self.clock)().saturating_duration_since(at) < PUT_OFF);
+                || noted.is_some_and(|at| (self.clock)().saturating_duration_since(at) < PUT_OFF);
             let copied = copy(connection, pass_at, entry.wait, put_off);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
@@ -301,10 +301,10 @@ fn copy(
     connection: &mut Connection,
     pass_at: u64,
     own: Option<Duration>,
-    put_off: bool,
+    put_off: impl FnOnce() -> bool,
 ) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off => {
+        Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off() => {
             pass(connection, FULL, false, own).map(drop)
         }
         reading => reading.map(drop),
