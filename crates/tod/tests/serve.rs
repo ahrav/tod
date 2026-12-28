@@ -12317,6 +12317,54 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         #[test]
+        fn a_root_torn_on_two_pages_ends_with_the_lower_page_and_its_tree() {
+            let (case, data, main) = root("check-torn-twice");
+            let kinds = RecordKind::ALL.map(RecordKind::code).into_iter();
+            let kind = kinds.max().expect("a kind") + 1;
+            change(
+                &main,
+                &format!(
+                    "WITH RECURSIVE n (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 400)
+                     INSERT INTO record (kind, key, version, body)
+                     SELECT {kind}, CAST(printf('%016d', id) AS BLOB), 1, zeroblob(40) FROM n;"
+                ),
+            );
+            let whole = fs::read(&main).expect("the main file with the case's rows");
+            let copy = case.root().join("copy.db");
+            let rows = pages(&whole, &copy, "record", "leaf");
+            let low = pages(&whole, &copy, PRIMARY, "leaf")[1];
+            let high = rows[rows.len() - 1];
+            assert!(low < high, "an index leaf below a table leaf: {low} {high}");
+            log_a_row(&main);
+            for page in [low, high] {
+                let end = usize::try_from(page).expect("a page") * PAGE;
+                let mut image = whole[end - PAGE..end].to_vec();
+                let cells = usize::from(u16::from_be_bytes([image[3], image[4]]));
+                let last = 8 + 2 * (cells - 1);
+                image[last - 2..last + 2].rotate_left(2);
+                lay(&main, u64::from(page - 1) * PAGE as u64, &image);
+            }
+            assert_eq!(read_pair(&main), None, "the four reads are silent");
+            let read = walked(&main);
+            assert!(
+                read.frames > 0 && read.count(TreeFault::Order) >= 2,
+                "{read:?}"
+            );
+            let line = format!(
+                "records=torn tree={PRIMARY} page={low} class=order bounds={} order={} rowless={} unreached={} \
+                 twice={} unread={}",
+                read.count(TreeFault::Bounds),
+                read.count(TreeFault::Order),
+                read.count(TreeFault::Rowless),
+                read.count(TreeFault::Unreached),
+                read.count(TreeFault::Twice),
+                read.count(TreeFault::Unread),
+            );
+            assert_eq!(said(&case, &data), refusal(&line));
+            case.finish();
+        }
+
+        #[test]
         fn a_told_pair_of_each_store_ends_with_the_landed_text_ahead_of_the_walk() {
             let (case, data, main) = root("check-told");
             log_a_row(&main);
@@ -12338,6 +12386,35 @@ mod the_status_judges_a_root_as_a_start_does {
                 lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
                 assert_eq!(said(&case, &data), told(store, "cover"));
                 fs::remove_file(log_of(&main)).expect("the later log is taken away");
+            }
+            assert_eq!(said(&case, &data).0, Some(0), "the control");
+            case.finish();
+        }
+
+        #[test]
+        fn told_pairs_of_three_stores_end_with_the_name_of_the_one_a_start_lists_first() {
+            let (case, data, main) = root("check-told-first");
+            log_a_row(&main);
+            let older = fs::read(log_of(&main)).expect("the older log");
+            support::append(&case.layout(), &["d"]);
+            assert_eq!(start(&case), 0);
+            let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            let blobs = compartment(&case);
+            for store in [&blobs, &spool] {
+                lay_an_older_main_file_beside_the_log_of_a_later_life(store);
+            }
+            fs::write(log_of(&main), older).expect("the older log is laid");
+            for (store, read, told) in [
+                ("blobs", "cover", &blobs),
+                ("records", "rows", &main),
+                ("spool", "cover", &spool),
+            ] {
+                let line = format!(
+                    "{store}: the main file and its log are not of one life ({read}); lay the whole directory \
+                     of one copy"
+                );
+                assert_eq!(said(&case, &data), refusal(&line));
+                fs::remove_file(log_of(told)).expect("the told log is taken away");
             }
             assert_eq!(said(&case, &data).0, Some(0), "the control");
             case.finish();
@@ -12447,6 +12524,22 @@ mod the_status_judges_a_root_as_a_start_does {
             fs::create_dir(&bare).expect("a directory of no store");
             mode(&bare, 0o700);
             assert_eq!(said(&case, &bare), refusal("not judged: no record store"));
+            case.finish();
+        }
+
+        #[test]
+        fn a_main_file_none_may_write_is_walked_and_a_pipe_at_the_log_s_name_is_a_failed_read() {
+            let (case, data, main) = root("check-files");
+            log_a_row(&main);
+            let whole = said(&case, &data);
+            assert_eq!(whole.0, Some(0), "the control");
+            mode(&main, 0o400);
+            assert_eq!(said(&case, &data), whole, "a main file that none may write");
+            fs::remove_file(log_of(&main)).expect("the log is taken away");
+            let made = Command::new("mkfifo").arg(log_of(&main)).status();
+            assert!(made.expect("mkfifo runs").success(), "a pipe at the log");
+            let line = "not judged: a read failed: invalid input parameter";
+            assert_eq!(said(&case, &data), refusal(line));
             case.finish();
         }
 
