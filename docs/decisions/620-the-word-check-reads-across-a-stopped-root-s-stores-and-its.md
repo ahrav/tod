@@ -177,8 +177,10 @@ file that changes while the word reads.
   operator's act.
 - They tell no payload of a record other than an event. A hash that stands is no proof that a read answers its bytes.
 - Behind a start that published on, the highest receipt is silent and `shared` alone tells the root.
-- A sink of a later moment than the record store passes. `lines` above `receipt` is its one sign, and an operation that was
-  sent and not yet confirmed shows the same.
+- A sink of a later moment than the record store passes. In the line, `lines` above `receipt` is the one sign of it, and an
+  operation that was sent and not yet confirmed shows the same. A count of the stored operations past `Intended` would be a
+  sharper sign, since each whole line is the write of an operation that was sent, and the word does not make it. It would be a
+  bound by count, which tells no line's owner.
 - A destination outside the root is not read, and neither are the deliveries between a cursor and the acknowledged position.
 - A copy of a stopped root gains no refusal by these reads.
 - A start does not make the third read. Whether it does is a ticket of its own, behind the decision panel's ruling.
