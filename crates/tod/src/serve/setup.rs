@@ -531,6 +531,15 @@ fn judge_with(
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
+    if let Some((cursor, _)) = intake_root(&opened.records) {
+        let last = IntakeSpool::last_as_found(&spool, &source())
+            .map_err(refused(Reason::Spool, spool.display()))?;
+        if cursor.position > last {
+            let (stored, last) = (cursor.position.get(), last.get());
+            let found = format!("the stored cursor {stored} stands past the last position {last}");
+            return Err(Refusal::new(Reason::Spool, spool.display(), found));
+        }
+    }
     let spool = IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let at = || refused(Reason::Sink, sink.display());
     let unknown = || {

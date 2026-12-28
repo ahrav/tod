@@ -1247,6 +1247,63 @@ fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
 }
 
 #[test]
+fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
+    let mut case = case("last-as-found");
+    let (dir, handle) = spool(&mut case);
+    let (fed, unfed) = (source("producer"), source("unfed"));
+    let paths = [dir.join(FILE_NAME), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let link = case.file(case.path().join("link"));
+    std::os::unix::fs::symlink(case.path(), &link).expect("a link to the parent");
+    let linked = link.join("spool");
+    let found = || [&fed, &unfed].map(|source| IntakeSpool::last_as_found(&linked, source));
+    for (key, position) in [("a", 1), ("b", 2)] {
+        assert_eq!(handle.append(&fed, &arrival(key)), Ok(at(BASE + position)));
+    }
+    let killed = bytes();
+    assert!(
+        killed.iter().all(Option::is_some),
+        "the live handle's files"
+    );
+    let busy = OpenError::Failed {
+        step: super::CHECK,
+        code: 5,
+    };
+    assert_eq!(found(), [Err(busy.clone()), Err(busy)], "beside a holder");
+    assert_eq!(bytes(), killed, "the holder's files");
+    drop(handle);
+    drop(IntakeSpool::open_sole(&dir).expect("a sole owner"));
+    let emptied = bytes();
+    assert_eq!(emptied[1], Some(Vec::new()), "the sole owner's empty log");
+    assert_ne!(
+        emptied[0], killed[0],
+        "the two appends stood in the log alone"
+    );
+    for (laid, what) in [(emptied, "an empty log"), (killed, "a log of two appends")] {
+        for (path, bytes) in paths.iter().zip(&laid) {
+            let Some(bytes) = bytes else { continue };
+            std::fs::write(path, bytes).expect("lay the file");
+            set_mode(path, 0o600);
+        }
+        assert_eq!(found(), [Ok(at(BASE + 2)), Ok(at(BASE))], "beside {what}");
+        assert_eq!(bytes(), laid, "the three files beside {what}");
+        let handle = IntakeSpool::open(&dir).expect("a later open");
+        let read = [&fed, &unfed].map(|source| handle.last(source));
+        assert_eq!(
+            read,
+            [Ok(at(BASE + 2)), Ok(at(BASE))],
+            "an open beside {what}"
+        );
+    }
+    other(&dir, Duration::from_secs(5))
+        .execute_batch("PRAGMA application_id = 7")
+        .expect("another application's file");
+    let foreign = OpenError::ApplicationId { found: 7 };
+    assert_eq!(found(), [Err(foreign.clone()), Err(foreign)], "the check");
+    case.remove();
+}
+
+#[test]
 fn a_busy_lock_in_a_read_is_unavailable_and_the_handle_goes_on() {
     let mut case = case("busy-read");
     let (dir, created) = spool(&mut case);

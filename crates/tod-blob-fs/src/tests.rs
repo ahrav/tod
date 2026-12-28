@@ -15429,3 +15429,483 @@ fn the_kept_statements_of_a_lazily_opened_compartment_run_with_no_compile_past_t
     drop(store);
     dir.finish();
 }
+
+mod commits_behind_a_failing_frame {
+    use std::fs::{self, File};
+    use std::ops::Range;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use rusqlite::config::DbConfig;
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash};
+
+    use super::scratch::Scratch;
+    use super::{compartment, created, fresh, made_store, numbered, open};
+    use crate::file::sidecar;
+    use crate::write::{checksum, compare, later_commit};
+    use crate::{Durability, ErrorClass, Fault};
+
+    const FRAME: usize = 536;
+    const PAGE_BYTE: usize = 124;
+    const STORED_SUM: usize = 16;
+    const STEP: &str = "find no whole commit behind a frame that fails";
+    const LINE: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
+    const QUARANTINED: &str = "the handle is quarantined by its first fault: find no whole commit behind a frame that fails failed: other error, code 0";
+
+    fn place(frame: usize) -> usize {
+        32 + frame * FRAME
+    }
+
+    fn past() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    /// A kill's image of one compartment: `logs` holds the log ahead of the first put and behind each one, and `ends`
+    /// the frame count at the same moments.
+    struct Kill {
+        dir: Scratch,
+        root: PathBuf,
+        at: CompartmentId,
+        files: [PathBuf; 3],
+        main: Vec<u8>,
+        index: Vec<u8>,
+        logs: Vec<Vec<u8>>,
+        ends: Vec<usize>,
+        puts: Vec<Vec<Vec<u8>>>,
+        earlier: Vec<Vec<u8>>,
+    }
+
+    impl Kill {
+        fn of(durability: Durability, anew: bool, lengths: &[&[usize]]) -> Self {
+            let at = compartment(588);
+            let dir = fresh("commits_behind_a_failing_frame");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            let store = created(&dir, &root, durability);
+            let main = root.join(crate::hex(at) + ".db");
+            let files = [&main, &sidecar(&main, "-wal"), &sidecar(&main, "-shm")].map(Clone::clone);
+            let mut drawn = 0;
+            let mut put = |threshold: u64, lengths: &[usize]| {
+                store.lock().threshold = threshold;
+                let payloads = lengths.iter().map(|length| {
+                    drawn += 1;
+                    numbered(drawn, *length)
+                });
+                let payloads: Vec<Vec<u8>> = payloads.collect();
+                let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+                let stored = match batch[..] {
+                    [one] => store.put(at, one).map(drop),
+                    _ => store.put_batch(at, &batch).map(drop),
+                };
+                assert_eq!(stored, Ok(()), "a put of the case");
+                payloads
+            };
+            let earlier = 0..if anew { 60 } else { 0 };
+            let earlier =
+                earlier.flat_map(|before| put(if before == 59 { 1 } else { u64::MAX }, &[700]));
+            let earlier = earlier.collect();
+            let read = |file: &PathBuf| fs::read(file).unwrap_or_default();
+            let (mut logs, mut ends, mut puts) = (vec![read(&files[1])], vec![0], Vec::new());
+            for lengths in lengths {
+                puts.push(put(u64::MAX, lengths));
+                let sql = "PRAGMA main.wal_checkpoint(NOOP)";
+                let frames = store.lock().open[&at]
+                    .connection
+                    .query_row(sql, [], |row| row.get::<_, u32>(1));
+                ends.push(frames.expect("the log's frame count") as usize);
+                logs.push(read(&files[1]));
+            }
+            let (main, index) = (read(&files[0]), read(&files[2]));
+            drop(store);
+            let (log, end) = (&logs[puts.len()], place(ends[puts.len()]));
+            assert_eq!(log.len() > end, anew, "an earlier filling behind the end");
+            assert!(ends[1] < 26, "the first put opens the filling");
+            Self {
+                dir,
+                root,
+                at,
+                files,
+                main,
+                index,
+                logs,
+                ends,
+                puts,
+                earlier,
+            }
+        }
+
+        fn log(&self) -> &[u8] {
+            &self.logs[self.puts.len()]
+        }
+
+        fn span(&self, put: usize) -> Range<usize> {
+            self.ends[put]..self.ends[put + 1]
+        }
+
+        fn changed(&self, byte: usize) -> Vec<u8> {
+            let mut log = self.log().to_vec();
+            log[byte] ^= 1;
+            log
+        }
+
+        fn lay(&self, log: &[u8]) {
+            let bytes = [self.main.as_slice(), log, &self.index];
+            for (path, bytes) in self.files.iter().zip(bytes) {
+                let mut file = File::options();
+                let file = file.write(true).create(true).truncate(true).mode(0o600);
+                let file = file.open(path).expect("open a file of the image");
+                file.write_all_at(bytes, 0).expect("write the image");
+                file.set_modified(past()).expect("set the file's time");
+            }
+        }
+
+        #[track_caller]
+        fn refuses(&self, log: &[u8], what: &str) {
+            let unavailable = |detail| Err(PortError::new(PortErrorKind::Unavailable, detail));
+            let hash = ContentHash::of(&self.puts[0][0]);
+            for by_put in [false, true] {
+                self.lay(log);
+                let store = open(&self.root);
+                let used = || match by_put {
+                    true => store.put(self.at, b"a first put").map(drop),
+                    false => store.get(self.at, &hash).map(drop),
+                };
+                assert_eq!(used(), unavailable(LINE), "by a put {by_put}: {what}");
+                let (step, class, code) = (STEP, ErrorClass::Other, 0);
+                let fault = Fault { step, class, code };
+                assert_eq!(store.fault(), Some(fault), "{what}");
+                let later = store.put(self.at, b"a later put").map(drop);
+                assert_eq!(later, unavailable(QUARANTINED), "the next put: {what}");
+                assert_eq!(used(), unavailable(QUARANTINED), "the next call: {what}");
+                let held = store.lock().open[&self.at]
+                    .connection
+                    .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
+                assert_eq!(held, Ok(true), "the close checkpoint is held: {what}");
+                drop(store);
+                let [main, laid] = [0, 1].map(|at| fs::read(&self.files[at]).expect("a file"));
+                assert!(main == self.main, "the compartment's file: {what}");
+                assert!(laid == log, "the log's bytes: {what}");
+                let time = fs::metadata(&self.files[1]).and_then(|log| log.modified());
+                assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+            }
+        }
+
+        #[track_caller]
+        fn opens(&self, log: &[u8], kept: usize, what: &str) {
+            self.lay(log);
+            let store = open(&self.root);
+            for payload in &self.earlier {
+                let read = store.get(self.at, &ContentHash::of(payload));
+                assert!(read == Ok(Some(payload.clone())), "an earlier put: {what}");
+            }
+            for (before, payloads) in self.puts.iter().enumerate() {
+                for payload in payloads {
+                    let read = store.get(self.at, &ContentHash::of(payload));
+                    let held = (before < kept).then(|| payload.clone());
+                    assert!(read == Ok(held), "put {before} of {kept}: {what}");
+                }
+            }
+            assert_eq!(store.fault(), None, "{what}");
+        }
+
+        /// The image `ahead` puts back, with the frames that `written` names by its bits and every other frame as it
+        /// stood. The second value counts the puts that stand whole with each frame ahead of them.
+        fn torn(&self, ahead: usize, written: u32) -> (Vec<u8>, usize) {
+            let first = self.puts.len() - ahead;
+            let start = self.ends[first];
+            let stands = |frame: usize| written >> (frame - start) & 1 == 1;
+            let mut log = self.logs[first].clone();
+            for frame in (start..self.ends[self.puts.len()]).filter(|frame| stands(*frame)) {
+                let bytes = place(frame)..place(frame + 1);
+                log.resize(log.len().max(bytes.end), 0);
+                log[bytes.clone()].copy_from_slice(&self.log()[bytes]);
+            }
+            let whole = (first..self.puts.len()).take_while(|put| self.span(*put).all(stands));
+            (log, first + whole.count())
+        }
+    }
+
+    #[test]
+    fn a_page_byte_at_the_middle_frame_of_60_puts_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40][..]; 60]);
+            let middle = kill.changed(place(kill.ends[60] / 2) + PAGE_BYTE);
+            kill.refuses(&middle, &format!("anew: {anew}"));
+            kill.opens(kill.log(), 60, "the log as the kill left it");
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn one_later_put_behind_the_failing_frame_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (first, ahead, last) = (kill.span(0), kill.span(1), kill.span(2));
+            let counts = [&first, &ahead, &last].map(ExactSizeIterator::len);
+            assert!(counts.iter().all(|frames| *frames > 2), "{counts:?} frames");
+            for (frame, byte) in [
+                (first.start, PAGE_BYTE),
+                (first.end - 1, PAGE_BYTE),
+                (ahead.start, PAGE_BYTE),
+                (ahead.end - 1, PAGE_BYTE),
+                (ahead.end - 1, STORED_SUM),
+            ] {
+                let what = format!("byte {byte} of frame {frame} of {counts:?}; anew: {anew}");
+                kill.refuses(&kill.changed(place(frame) + byte), &what);
+            }
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_put_in_flight_opens_with_every_blob_ahead_of_it() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40], &[700, 40], &[40], &[40]]);
+            let flight = kill.span(3);
+            assert!((4..=6).contains(&flight.len()), "{flight:?} in flight");
+            for written in 0..1 << flight.len() {
+                let (log, whole) = kill.torn(1, written);
+                kill.opens(&log, whole, &format!("frames {written:b}; anew: {anew}"));
+            }
+            let cut = &kill.log()[..place(flight.end - 1) + 300];
+            kill.opens(cut, 3, "a log cut inside its last frame");
+            let torn = kill.changed(place(flight.start) + PAGE_BYTE);
+            kill.opens(&torn, 3, "a page byte in the last put's first frame");
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_lost_block_across_a_frames_edge_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40][..]; 60]);
+            let block = |frame| (place(frame) / 512 + 1) * 512;
+            let middle = (kill.ends[60] / 2..).find(|frame| block(*frame) >= place(*frame) + 48);
+            let frame = middle.expect("a block that holds the next frame's header");
+            let (block, edge) = (block(frame)..block(frame) + 512, place(frame + 1));
+            let mut log = kill.log().to_vec();
+            for lost in [block.start..edge, edge..block.end] {
+                assert!(log[lost].iter().any(|byte| *byte != 0), "both frames fail");
+            }
+            log[block.clone()].fill(0);
+            kill.refuses(&log, &format!("the block at {}; anew: {anew}", block.start));
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_store_without_a_sync_opens_each_subset_of_its_last_two_puts() {
+        for anew in [false, true] {
+            let puts: [&[usize]; 5] = [&[40], &[700, 40], &[40], &[40], &[40]];
+            let kill = Kill::of(Durability::NoSync, anew, &puts);
+            let frames = kill.ends[5] - kill.ends[3];
+            assert!((5..=8).contains(&frames), "{frames} frames of two puts");
+            for written in 0..1 << frames {
+                let (log, whole) = kill.torn(2, written);
+                kill.opens(&log, whole, &format!("frames {written:b}; anew: {anew}"));
+            }
+            kill.dir.finish();
+        }
+    }
+
+    const SALTS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    const COMPARE: &str = "compare the log with the engine's index";
+
+    fn stored(sum: (u32, u32)) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&sum.0.to_be_bytes());
+        bytes[4..].copy_from_slice(&sum.1.to_be_bytes());
+        bytes
+    }
+
+    /// A made log and the running checksum ahead of its first frame and behind each one. An uppercase letter gives the
+    /// frame a mark. `f` is sound. Behind its sum `p` changes a page byte, `c` and `d` a word of the stored checksum, and
+    /// `s` and `u` a salt. `n` holds page number 0, and `r` starts from another checksum than the frame ahead.
+    fn made(big: bool, letters: &str) -> (Vec<u8>, Vec<(u32, u32)>) {
+        let mut log = [0; 32];
+        log[..4].copy_from_slice(&(0x377f_0682 | u32::from(big)).to_be_bytes());
+        log[16..24].copy_from_slice(&SALTS);
+        let mut sum = checksum(big, (0, 0), &log[..24]);
+        log[24..].copy_from_slice(&stored(sum));
+        let (mut log, mut sums) = (log.to_vec(), vec![sum]);
+        for letter in letters.chars() {
+            let mut frame = [9; FRAME];
+            frame[..8].fill(0);
+            let kind = letter.to_ascii_lowercase();
+            frame[1] = u8::from(kind != 'n');
+            frame[4] = u8::from(letter.is_ascii_uppercase());
+            frame[8..16].copy_from_slice(&SALTS);
+            if kind == 'r' {
+                sum.0 ^= 1;
+            }
+            sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+            frame[16..24].copy_from_slice(&stored(sum));
+            let changed = match kind {
+                'p' => Some(PAGE_BYTE),
+                'c' => Some(16),
+                'd' => Some(20),
+                's' => Some(8),
+                'u' => Some(12),
+                _ => None,
+            };
+            if let Some(byte) = changed {
+                frame[byte] ^= 1;
+            }
+            log.extend(frame);
+            sums.push(sum);
+        }
+        (log, sums)
+    }
+
+    fn index(count: u32, salts: [u8; 8], sum: (u32, u32)) -> [u8; 100] {
+        let mut index = [0; 100];
+        index[12] = 1;
+        index[16..20].copy_from_slice(&count.to_ne_bytes());
+        index[24..28].copy_from_slice(&sum.0.to_ne_bytes());
+        index[28..32].copy_from_slice(&sum.1.to_ne_bytes());
+        index[32..40].copy_from_slice(&salts);
+        let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+        index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+        index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+        index.copy_within(..48, 48);
+        index
+    }
+
+    fn laid(path: &PathBuf, bytes: &[u8]) -> File {
+        fs::write(path, bytes).expect("write the made log");
+        let file = File::options().read(true).write(true).open(path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        file
+    }
+
+    #[test]
+    fn the_walk_judges_each_failing_frame_by_its_own_mark() {
+        let dir = fresh("a_made_tail_of_a_log");
+        let path = dir.made_file(dir.join("log"));
+        let judged = |bytes: &[u8], index: [u8; 100]| {
+            let (file, syncs) = (laid(&path, bytes), std::cell::Cell::new(0));
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            let answer = compare(&file, Some(index), 512, &sync, failed);
+            let step = answer.err().and_then(|failure| failure.fault);
+            let time = file.metadata().and_then(|log| log.modified()).ok();
+            assert!(
+                step.is_none() || (time, syncs.get()) == (Some(past()), 0),
+                "a refusal writes and syncs nothing"
+            );
+            assert!(fs::read(&path).is_ok_and(|log| log == bytes), "the bytes");
+            step.map(|fault| fault.step)
+        };
+        for (tail, refused) in [
+            ("", false),
+            ("fFfF", false),
+            ("pfF", false),
+            ("pfFfF", true),
+            ("PfF", true),
+            ("fP", false),
+            ("cfF", false),
+            ("cfFF", true),
+            ("CF", true),
+            ("DF", true),
+            ("cCF", true),
+            ("ccCF", false),
+            ("pCF", true),
+            ("cPF", true),
+            ("ppFF", true),
+            ("PpF", false),
+            ("sF", false),
+            ("SF", true),
+            ("UF", true),
+            ("nF", false),
+            ("NF", true),
+            ("PNfF", true),
+            ("rfFrfF", false),
+            ("RrFR", false),
+        ] {
+            for (big, ahead) in [(false, ""), (true, ""), (false, "fF"), (true, "fF")] {
+                let what = format!("{tail:?} behind {ahead:?}; big-endian: {big}");
+                let (bytes, sums) = made(big, &[ahead, tail].concat());
+                let count = u32::try_from(ahead.len()).expect("a count");
+                let sum = if count == 0 {
+                    (0, 0)
+                } else {
+                    sums[ahead.len()]
+                };
+                let expected = refused.then_some(STEP);
+                assert_eq!(judged(&bytes, index(count, SALTS, sum)), expected, "{what}");
+                let unlike = (count > 0).then_some(COMPARE);
+                let other = index(count, [8; 8], sum);
+                assert_eq!(judged(&bytes, other), unlike, "other salts; {what}");
+                let mut torn = bytes.clone();
+                torn[24] ^= 1;
+                let answer = judged(&torn, index(count, SALTS, sum));
+                assert_eq!(answer, Some(COMPARE), "a torn header; {what}");
+                let short = judged(&bytes[..31], index(count, SALTS, sum));
+                assert_eq!(short, unlike, "a log of 31 bytes; {what}");
+                if count == 0 || refused {
+                    let mut other = bytes;
+                    other[1] ^= 1;
+                    let header = checksum(big, (0, 0), &other[..24]);
+                    other[24..32].copy_from_slice(&stored(header));
+                    let answer = judged(&other, index(count, SALTS, sum));
+                    let walked = expected.filter(|_| count > 0);
+                    assert_eq!(answer, walked, "another magic; {what}");
+                }
+            }
+        }
+        dir.finish();
+    }
+
+    #[test]
+    fn the_walk_reads_each_whole_frame_past_its_first_piece_and_answers_a_failed_read() {
+        let dir = fresh("a_made_tail_of_two_pieces");
+        let path = dir.made_file(dir.join("log"));
+        let (mut bytes, sums) = made(false, &format!("P{}F", "f".repeat(2_000)));
+        assert!(
+            place(2_001) > 1 << 20,
+            "the last frame stands in a second piece"
+        );
+        let end = bytes.len() as u64;
+        bytes.extend([9; 100]);
+        let (file, head) = (
+            laid(&path, &bytes),
+            bytes[..32].try_into().expect("32 bytes"),
+        );
+        let walk = |end| later_commit(&file, 32..end, FRAME, &head, sums[0]);
+        assert!(
+            matches!(walk(end + 100), Ok(true)),
+            "a partial frame behind it"
+        );
+        assert!(matches!(walk(end), Ok(true)), "whole frames alone");
+        assert!(
+            matches!(walk(end - 1), Ok(false)),
+            "the mark's frame cut by a byte"
+        );
+        let failed = walk(end + 2 * FRAME as u64).map_err(|error| error.kind());
+        assert_eq!(
+            failed,
+            Err(std::io::ErrorKind::UnexpectedEof),
+            "a short file"
+        );
+        let (mut holed, _) = made(false, "P");
+        holed.resize(place(2_001), 0);
+        holed.extend(&made(false, "rFF").0[32..]);
+        let end = holed.len() as u64;
+        let file = laid(&path, &holed);
+        let walked = later_commit(&file, 32..end, FRAME, &head, sums[0]);
+        assert!(
+            matches!(walked, Ok(true)),
+            "a later mark behind a hole longer than a piece"
+        );
+        dir.finish();
+    }
+}

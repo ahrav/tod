@@ -35,9 +35,11 @@ it before then. These lines give no other way to take a copy:
 
 - The first word at status 0 changes files of `<data>` (played; the row "`tod status` on a stopped root" of the first
   procedure names them).
-- Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` (`registered_in`,
-  `crates/tod/src/serve/wire.rs`) the spool's log was empty, in each of 32 refusals on logs with one byte changed
-  (measured at `c48f2880e4eb` and `7ca134c7b9d6`). A copy taken then holds less than one taken ahead of the first word.
+- Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` an earlier build had emptied
+  the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
+  A copy taken then holds less than one taken ahead of the first word. A build that judges the cursor ahead of the
+  spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line. A later refusal of
+  that build, such as one of a blob compartment's log, still comes behind the spool's open and finds the log emptied.
 
 ## 2. The copy
 

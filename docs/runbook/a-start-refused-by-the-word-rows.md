@@ -225,12 +225,16 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   first path of the command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
-  `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
-  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names
-  it. End it, and run the word or the start again.
-- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
-  `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
-  `spool`.
+  `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`),
+  `read the application id, the layout number and the base failed with code 5` (`CHECK`, the same file).
+  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" <file> <file>-wal`
+  names it. End it, and run the word or the start again.
+- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
+  `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused
+  the health file reads `unhealthy` with the reason `spool`.
+- It holds `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
+  `crates/tod-blob-fs/src/write.rs`): stop, and run no word on this root. The log and the compartment's file stand as they
+  were found. Copy the data directory aside by step 3 with the service stopped, where no copy of this recovery stands.
 - It is the line below, at this word: an older binary left the store short of a layout step, which the word refuses and a
   start runs (`validate`, `crates/tod-store-sqlite/src/lib.rs`).
 

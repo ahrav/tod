@@ -1094,6 +1094,23 @@ impl IntakeSpool {
         })
     }
 
+    pub fn last_as_found(dir: &Path, source: &SourceId) -> Result<Position, OpenError> {
+        let path = resolve(dir)
+            .map_err(OpenError::io(RESOLVE))?
+            .join(FILE_NAME);
+        let user = run_user().map_err(OpenError::io(OWNER))?;
+        let (connection, base, _) = quiescent(&path, user)?;
+        let sql = "SELECT last FROM source WHERE name = ?1";
+        let last = connection
+            .query_row(sql, [source.as_str().as_bytes()], |row| row.get(0))
+            .optional()
+            .map_err(OpenError::engine(CHECK))?;
+        position(last.unwrap_or(base)).map_err(|_| OpenError::Failed {
+            step: CHECK,
+            code: 0,
+        })
+    }
+
     /// `is_dead` returns `true` once the handle closes its connection. Later calls that use the connection
     /// return `Unavailable`; [`IntakeSpool`] lists the causes.
     /// If another call holds the handle's lock, `is_dead` waits for that call to release it.
@@ -2110,6 +2127,10 @@ fn joined(
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
 /// lock that another SQLite client holds on the file answers the engine's busy code at once.
 fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
+    quiescent(path, user).map(|(_, base, log)| (base, log))
+}
+
+fn quiescent(path: &Path, user: u32) -> Result<(Connection, i64, u64), OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
@@ -2155,7 +2176,8 @@ fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
         fits(&connection, path, length, log)?;
         connection
     };
-    check(&connection).map(|base| (base, log))
+    let base = check(&connection)?;
+    Ok((connection, base, log))
 }
 
 /// `fits` enforces the size limits before the connection's first read. It returns `Failed` at `CHECK` with

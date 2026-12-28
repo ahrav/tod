@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -26,7 +27,9 @@ const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const LOG_SYNC: &str = "sync the compartment's log";
 const COMPARE: &str = "compare the log with the engine's index";
-pub(crate) const FIRST_USE: [&str; 3] = [EMPTY, LOG_SYNC, COMPARE];
+const BEHIND: &str = "find no whole commit behind a frame that fails";
+pub(crate) const FIRST_USE: [&str; 4] = [EMPTY, LOG_SYNC, COMPARE, BEHIND];
+const LATER_COMMIT: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
@@ -450,6 +453,9 @@ fn rewrite(
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
 /// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
 /// checksummed and calls `sync` after verifying `aFrameCksum`.
+/// Where `later_commit` returns true, `compare` returns the detail `LATER_COMMIT` and a fault at `BEHIND` ahead of
+/// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
+/// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
 pub(crate) fn compare(
     log: &File,
     index: Option<[u8; 100]>,
@@ -469,27 +475,40 @@ pub(crate) fn compare(
     {
         return Err(refused());
     }
-    if admitted == 0 {
-        if log.metadata().map_err(&failed)?.len() < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0).map_err(&failed)?;
-        return whole_header(&head).then_some(()).ok_or_else(refused);
-    }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
-    if copied > admitted || log.metadata().map_err(&failed)?.len() < end {
+    let length = log.metadata().map_err(&failed)?.len();
+    if admitted == 0 && length < 32 {
+        return Ok(());
+    }
+    if admitted > 0 && (copied > admitted || length < end) {
         return Err(refused());
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts || !whole_header(&head) {
+    let same_salts = head[16..24] == *salts;
+    if !whole_header(&head) || (admitted > 0 && !same_salts) {
         return Err(refused());
     }
-    log.write_all_at(&head, 0).map_err(&failed)?;
+    // Recovery ignores an unrecognized WAL magic and leaves the index salts at zero. An all-zero header therefore
+    // satisfies `same_salts`; checking `magic` avoids scanning a potentially large sparse log.
+    let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & !1;
+    if admitted == 0 && !(same_salts && magic == 0x377f_0682) {
+        return Ok(());
+    }
     let big = head[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &head[..24]);
+    let last = if admitted == 0 { sum } else { frame_cksum };
+    if later_commit(log, end..length, frame, &head, last).map_err(&failed)? {
+        return Err(Failure {
+            error: PortError::new(PortErrorKind::Unavailable, LATER_COMMIT),
+            fault: Some(Fault::other(BEHIND)),
+        });
+    }
+    if admitted == 0 {
+        return Ok(());
+    }
+    log.write_all_at(&head, 0).map_err(&failed)?;
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
@@ -497,7 +516,7 @@ pub(crate) fn compare(
         let read = &mut buffer[..left];
         log.read_exact_at(read, at).map_err(&failed)?;
         for frame in read.chunks_exact(frame) {
-            sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+            sum = frame_sum(big, sum, frame);
         }
         log.write_all_at(read, at).map_err(&failed)?;
     }
@@ -505,6 +524,54 @@ pub(crate) fn compare(
         return Err(refused());
     }
     sync(log).map_err(failed)
+}
+
+/// `later_commit` reads the whole frames of `behind` and returns true at a chained frame with a nonzero mark, its
+/// bytes 4 to 7, where `own_ended` is `Some(true)`. A frame chains where its page number is above 0, it holds the
+/// log header's salts and its stored checksum is one of `sums`. After a chain break, `later_commit` uses three
+/// checksum seeds for the next frame: the broken frame's stored checksum and the first two of `sums`.
+pub(crate) fn later_commit(
+    log: &File,
+    behind: Range<u64>,
+    frame: usize,
+    head: &[u8; 32],
+    sum: (u32, u32),
+) -> std::io::Result<bool> {
+    let big = head[3] & 1 == 1;
+    let word = |at: &[u8]| u32::from_be_bytes([at[0], at[1], at[2], at[3]]);
+    let piece = PIECE / frame * frame;
+    let mut buffer = vec![0; piece];
+    let mut held = [sum; 3];
+    let mut own_ended = None;
+    for at in behind.clone().step_by(piece) {
+        let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
+        let read = &mut buffer[..left / frame * frame];
+        log.read_exact_at(read, at)?;
+        for frame in read.chunks_exact(frame) {
+            let sums = if held == [held[0]; 3] {
+                [frame_sum(big, held[0], frame); 3]
+            } else {
+                held.map(|sum| frame_sum(big, sum, frame))
+            };
+            let mark = word(&frame[4..]) > 0;
+            let stored = (word(&frame[16..]), word(&frame[20..]));
+            if word(frame) == 0 || frame[8..16] != head[16..24] || !sums.contains(&stored) {
+                held = [stored, sums[0], sums[1]];
+                own_ended = Some(mark);
+                continue;
+            }
+            held = [stored; 3];
+            if mark && own_ended == Some(true) {
+                return Ok(true);
+            }
+            own_ended = own_ended.map(|ended| ended || mark);
+        }
+    }
+    Ok(false)
+}
+
+fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
+    checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

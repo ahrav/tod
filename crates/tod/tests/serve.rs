@@ -17,6 +17,9 @@ use tod_kernel::{EndCause, PassKind};
 
 use support::{Case, LINE, Log, START, Seen, StoreClock};
 
+/// The keys that the child role `fed` appends at its first waits, one group a wait.
+const FED: [&[&str]; 4] = [&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"], &["j"]];
+
 fn start(case: &Case) -> u8 {
     let clock = StoreClock::at(START);
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
@@ -429,6 +432,27 @@ fn child() {
         // role opens with a line end.
         "hold" => {
             wait = Box::new(|_| {
+                println!("\n@waiting");
+                held();
+                Woke::Done
+            });
+            (dir.clone(), support::no_stops())
+        }
+        "fed" => {
+            let log = layout.data().join("spool").join("spool.db-wal");
+            let mut waits = 0;
+            wait = Box::new(move |_| {
+                waits += 1;
+                if waits == FED.len() {
+                    let found = std::fs::metadata(&log).expect("the spool's log");
+                    println!("\n@cut {}", found.len());
+                }
+                if let Some(ids) = FED.get(waits - 1) {
+                    support::append(&layout, ids);
+                }
+                if waits < 10 {
+                    return Woke::Again;
+                }
                 println!("\n@waiting");
                 held();
                 Woke::Done
@@ -10976,6 +11000,96 @@ mod the_status_judges_a_root_as_a_start_does {
         assert!(bytes_under(&data) == laid, "pause changed a file");
         drop(log);
         case.finish();
+    }
+
+    /// `fed` returns the case after its holder accepts all ten deliveries and receives SIGKILL. The second value is the
+    /// spool log's byte length before the final append.
+    fn fed(name: &str) -> (Case, usize) {
+        use std::os::unix::process::ExitStatusExt;
+        let case = Case::new(name);
+        assert_eq!(start(&case), 0);
+        let mut holder = cq_17_a_root_has_one_owning_process::holder(&case, "fed");
+        let cut = holder.line(support::OUT, "@cut ");
+        let cut = cut["@cut ".len()..].parse().expect("the log's length");
+        holder.line(support::OUT, "@waiting");
+        let killed = holder.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        (case, cut)
+    }
+
+    #[track_caller]
+    fn keeps_its_files_behind_each_word(
+        case: Case,
+        main: &Path,
+        changed: &[u8],
+        reason: &str,
+        line: &str,
+    ) {
+        let log = log_of(main);
+        let sound = fs::read(&log).expect("the log as the kill left it");
+        fs::write(&log, changed).expect("the changed log");
+        let index = beside(main, "-shm");
+        let index = (reason == "spool").then_some(index.as_path());
+        let read = |file: &Path| fs::read(file).expect("a file");
+        let files = || [Some(main), Some(&log), index].map(|file| file.map(read));
+        let laid = files();
+        let kept = |behind: &str| {
+            let now = files();
+            let lengths = now.each_ref().map(|file| file.as_ref().map(Vec::len));
+            assert!(
+                now == laid,
+                "the file and its log behind {behind}: {lengths:?}"
+            );
+        };
+        let ran = status(&case);
+        let answer = (Some(1), format!("{FAILED}{line}\n"));
+        assert_eq!((ran.status.code(), stderr(&ran)), answer);
+        kept("the status");
+        assert_eq!(start(&case), 1);
+        kept("a start");
+        assert_eq!(refused(&case, reason), line);
+        kept("the later words");
+        fs::write(&log, &sound).expect("the sound log");
+        assert_eq!(status(&case).status.code(), Some(0), "the sound log");
+        support::delivered(&case.layout(), &StoreClock::at(START), &FED.concat());
+        case.finish();
+    }
+
+    #[test]
+    fn puts_behind_a_failing_frame_of_a_compartments_log_refuse_the_status_and_a_start() {
+        const FRAME: usize = 536;
+        let (case, _) = fed("status-judged-failing-put");
+        let main = compartment(&case);
+        let mut log = fs::read(log_of(&main)).expect("the compartment's log");
+        let frames = (log.len() - 32) / FRAME;
+        let mark = |frame: usize| log[32 + frame * FRAME + 4..][..4] != [0; 4];
+        let later = (frames / 2 + 1..frames).filter(|frame| mark(*frame));
+        let later = later.count();
+        assert!(later > 1, "{later} marks behind the middle of {frames}");
+        log[32 + frames / 2 * FRAME + 124] ^= 1;
+        let line = format!(
+            "stores: {}: the blob of no bytes does not read back: unavailable: whole commits stand in this \
+             compartment's log behind a frame that fails; copy the data directory aside with the service stopped and \
+             run no word on this root",
+            case.layout().data().join("blobs").display()
+        );
+        keeps_its_files_behind_each_word(case, &main, &log, "stores", &line);
+    }
+
+    #[test]
+    fn a_spool_whose_log_lost_its_last_append_keeps_its_files_behind_the_status_and_a_start() {
+        let (case, cut) = fed("status-judged-lost-append");
+        let spool = case.layout().data().join("spool");
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let log = fs::read(log_of(&main)).expect("the spool's log");
+        assert!((33..log.len()).contains(&cut), "{cut} of {}", log.len());
+        let last = (START << 20) + 9;
+        let line = format!(
+            "spool: {}: the stored cursor {} stands past the last position {last}",
+            spool.display(),
+            last + 1
+        );
+        keeps_its_files_behind_each_word(case, &main, &log[..cut], "spool", &line);
     }
 
     #[test]
