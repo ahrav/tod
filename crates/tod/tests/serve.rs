@@ -12683,7 +12683,7 @@ mod the_status_judges_a_root_as_a_start_does {
             let (ended, end) = std::sync::mpsc::channel::<()>();
             let guard = std::thread::spawn(move || {
                 if end.recv_timeout(support::DEADLINE) == Err(RecvTimeoutError::Timeout) {
-                    // SAFETY: `ended` lives until the child is reaped, so `pid` still names that child.
+                    // SAFETY: `ended` drops ahead of the wait that reaps the word, so `pid` still names it here.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             });
@@ -12742,9 +12742,9 @@ mod the_status_judges_a_root_as_a_start_does {
             left.iter().filter(at_the_end).for_each(|(_, act)| act());
             let missed = left.iter().find(|act| !at_the_end(act));
             go(libc::PTRACE_DETACH, 0);
-            let ran = child.wait_with_output().expect("the word's end");
             drop(ended);
             guard.join().expect("the guard of the word");
+            let ran = child.wait_with_output().expect("the word's end");
             let missed = missed.map(|(moment, _)| *moment);
             assert_eq!(missed, None, "a moment that never came: {calls:?}");
             unmoved(&ahead, &stood(), &ran);

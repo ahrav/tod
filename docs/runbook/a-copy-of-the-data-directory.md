@@ -149,8 +149,9 @@ Good end: status 0. Any other end: stop. The last directory is the mark of step 
 the good end of the flush can lose it. Where the host restarted ahead of step 7, take step 1 on both units, and write down
 whether the mark stands and whether you had taken it away. Where it stands, you had not taken it away, and the
 deployment's record shows no start on this root, record the path as discarded, and take this point again with another
-`<new>`. Where it is gone, by the restart or by you, or where it stands again though you had taken it away, a start can have
-run on this root: act as at status 3 of `tod check` below instead.
+`<new>`. At any other reading a start can have run on this root: where the mark is gone, by the restart or by you, where it
+stands again though you had taken it away, and where the record shows a start or does not say. Act as at status 3 of
+`tod check` below then.
 
 Then take point 2 on `"$new/var/tod"`. Open the flush session by
 `: "${new:?}" && xfs_io -r "$new/var/tod"`, with `new` set in that terminal first. For the room, compare
@@ -223,8 +224,8 @@ whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, take step 1 on both
 units. Where the mark stood throughout and the deployment's record shows no start on this root, record the path as
-discarded, leave its mark standing, and take this point again with another `<new>`. Where the mark is gone, a start can have
-run on this root: act as at status 3 of `tod check` above.
+discarded, leave its mark standing, and take this point again with another `<new>`. Where the mark is gone, or the record
+shows a start or does not say, a start can have run on this root: act as at status 3 of `tod check` above.
 
 **Which root serves.** The two roots hold one state at the copy. Where both serve, an unfinished task can run in both, and
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
