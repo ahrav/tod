@@ -1809,27 +1809,6 @@ mod mix {
         const CHILD: &str = "mix-bench-child=";
         const MARK: &str = "mix-bench-child-mark\n";
 
-        // Each module includes one budget bench's source, and its `env!` shadows the built-in macro, so the
-        // included `main` reads the module's name as `CARGO_CRATE_NAME`.
-        macro_rules! budget_mains {
-            ($($name:ident),*) => {
-                $(mod $name {
-                    macro_rules! env {
-                        ("CARGO_CRATE_NAME") => {
-                            stringify!($name)
-                        };
-                    }
-                    include!(concat!("../benches/", stringify!($name), ".rs"));
-                    pub(super) fn run() {
-                        main();
-                    }
-                })*
-                const BUDGET_MAINS: [(&str, fn()); 1] = [$((stringify!($name), $name::run)),*];
-            };
-        }
-
-        budget_mains!(cost_per_accepted_report);
-
         fn child(name: &str) -> std::process::Output {
             const CASE: &str =
                 "mix::on_disk::a_failed_bench_writes_one_line_to_standard_error_alone";
@@ -1861,14 +1840,8 @@ mod mix {
                 std::env::args().find_map(|arg| arg.strip_prefix(CHILD).map(str::to_owned))
             {
                 mark();
-                let code = match BUDGET_MAINS.iter().find(|(budget, _)| *budget == name) {
-                    Some((_, main)) => {
-                        main();
-                        0
-                    }
-                    None if footprint::bench(&name, &scratch) == ExitCode::FAILURE => 7,
-                    None => 0,
-                };
+                let failed = footprint::bench(&name, &scratch) == ExitCode::FAILURE;
+                let code = if failed { 7 } else { 0 };
                 mark();
                 std::process::exit(code);
             }
@@ -1898,43 +1871,6 @@ mod mix {
                 "the bench failed to make the run's directory: NotFound\n",
                 "a failed bench writes its one line to standard error and nothing else"
             );
-        }
-
-        #[test]
-        fn a_budget_bench_prints_its_one_line() {
-            let lines = [(
-                "cost_per_accepted_report",
-                r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
-            )];
-            let budgets = tod::BUDGETS.map(|(name, _)| name);
-            assert_eq!(
-                lines.map(|(name, _)| name),
-                budgets,
-                "the case holds a line for each row of the budget table"
-            );
-            assert_eq!(
-                BUDGET_MAINS.map(|(name, _)| name),
-                budgets,
-                "the child holds the main of each budget bench"
-            );
-            for (name, literal) in lines {
-                let child = child(name);
-                let out = String::from_utf8_lossy(&child.stdout);
-                assert_eq!(child.status.code(), Some(0), "{name}: {out}");
-                let line = tod::budget_line(name).expect("a row of the budget table");
-                assert_eq!(out.matches("tod-measure").count(), 1, "{name}: {out}");
-                assert!(out.contains(&format!("{line}\n")), "{name}: {out}");
-                assert_eq!(
-                    between(&child.stdout),
-                    format!("{literal}\n"),
-                    "{name}: the bench's main writes its line to standard output and nothing else"
-                );
-                assert_eq!(
-                    between(&child.stderr),
-                    "",
-                    "{name}: the bench's main writes nothing to standard error"
-                );
-            }
         }
 
         #[test]

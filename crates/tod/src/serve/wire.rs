@@ -32,8 +32,6 @@ use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-#[cfg(all(feature = "listener-https", feature = "agent"))]
-use super::launch::Launcher;
 use super::peer;
 use super::run::POSITIONS;
 use super::setup::Opened;
@@ -47,6 +45,8 @@ use super::{
     layout::{Layout, SPOOL},
     setup,
 };
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+use super::{agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
 #[cfg(feature = "listener-https")]
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]
@@ -76,8 +76,8 @@ impl Default for Fixed {
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
-    /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
-    /// reference while `Opened::lease` holds the data directory.
+    /// The listener's workers and `hand_over` share `producer` for their appends. Field order releases the service's
+    /// `producer` reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
     /// `Made::runner` holds clones of `Opened::records` and `Opened::blobs`, so `agent` precedes `opened` to release them
     /// while `Opened::lease` holds the data directory.
@@ -184,12 +184,14 @@ pub fn wire(
             });
             let made = made.transpose()?;
             capped(&layout, &opened)?;
-            if made.is_some() {
-                layout.make_agent().map_err(|(dir, error)| {
-                    let (entry, found) = setup::unmade(&dir, &error);
-                    Refusal::new(Reason::Stores, entry, found)
-                })?;
-            }
+            #[cfg(feature = "agent")]
+            let made = match made {
+                Some(made) => Some(Made {
+                    jobs: Some(Arc::new(agent_dirs(&layout)?)),
+                    ..made
+                }),
+                None => None,
+            };
             Ok((opened, entropy, listener, producer, made))
         },
     );
@@ -213,6 +215,19 @@ pub fn wire(
             None
         }
     }
+}
+
+#[cfg(all(feature = "listener-https", feature = "agent"))]
+fn agent_dirs(layout: &Layout) -> Result<UnitDirectory, Refusal> {
+    let unmade = |(dir, error): (std::path::PathBuf, std::io::Error)| {
+        let (entry, found) = setup::unmade(&dir, &error);
+        Refusal::new(Reason::Stores, entry, found)
+    };
+    layout.make_agent().map_err(unmade)?;
+    let dir = layout.data().join(SANDBOX);
+    let made = stores::make_owned_dir(&dir, layout.user());
+    made.map_err(|error| unmade((dir.clone(), error)))?;
+    UnitDirectory::open(&dir).map_err(refused(Reason::Stores, dir.display()))
 }
 
 #[cfg(all(feature = "listener-https", feature = "agent"))]
@@ -413,12 +428,7 @@ fn placed(
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
         .map_err(unread())?;
-    if cursor.position > last {
-        let (stored, last) = (cursor.position.get(), last.get());
-        let found = format!("the stored cursor {stored} stands past the last position {last}");
-        let spool = at(super::layout::SPOOL);
-        return Err(Refusal::new(Reason::Spool, spool.display(), found));
-    }
+    setup::check_cursor(&spool, cursor.position, last)?;
     let acked = opened.spool.acked(&source).map_err(unread())?.get();
     let stored = cursor.position.get();
     if !covered(stored, acked, last.get(), left) {
