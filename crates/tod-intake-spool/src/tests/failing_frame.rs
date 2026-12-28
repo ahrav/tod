@@ -994,11 +994,16 @@ fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
                 .write(true)
                 .open(log_of(&kill.dir));
             let file = file.expect("open the log");
+            let read = || {
+                Ok(Some(Positions {
+                    root: kill.root,
+                    base: BASE.cast_signed(),
+                    admitted: 0,
+                }))
+            };
             let source = Source {
                 frame: 4_120,
-                root: kill.root,
-                base: BASE.cast_signed(),
-                admitted: 0,
+                read: &read,
             };
             let found = compare(share.as_ref(), &main, &file, source, &File::sync_all);
             assert_eq!(
