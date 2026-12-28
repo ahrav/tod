@@ -127,17 +127,17 @@ failed seek and for a handle with no descriptor:
 Two landed cases change. `file_full_answers_ahead_of_a_failed_read_of_the_logs_metadata` gains the line named above.
 `alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open` of the package
 `tod` asserted that behind the set-up the process holds no read-only descriptor of a store's main file or log. It now
-asserts one on the record store's log, one on the spool's, and none on the compartment's log or on a main file. It reads
-no index, before and behind this entry: the comparison of the first-use step keeps a read-only descriptor of the record
-store's index and one of the spool's.
+counts read-only descriptors on all three stores' main files, logs and indexes. The record store and the spool each
+hold one on their log and one on their index. The compartment holds none, and no main file has a read-only descriptor.
 
 ## The limits
 
 - *A replaced name.* The three length reads do not see a name that another entry takes behind the open; the store's next
   open does. On a live spool handle the two uses of the name remain. Where the log's length counted in the smallest
-  frames leaves no room for the write and the reservation alone fits, `header_page` compares the length of the file at
-  the name with the held log's length: a file of another length reads as no room, and an absent name fails at "read the
-  log's header" and closes the handle. The sole owner's last close syncs the file that stands at the name.
+  frames leaves no room for the write and the reservation alone fits, `header_page` reads 32 bytes from the file at
+  the name. An absent file or a short read fails at "read the log's header" and closes the handle. If all 32 bytes are
+  read but the file's length differs from the held log's length, the write returns `LOG_FULL` and the handle stays open.
+  The sole owner's last close syncs the file that stands at the name.
 - *The spool's header read.* Where the log's length counted in the smallest frames leaves no room for the write and the
   reservation alone fits, `header_page` opens the log by its name with the spool's `READ_FLAGS`. With a named pipe that
   has no writer, a link, a directory or a socket at the name, that open returns at once and the call answers at the step
