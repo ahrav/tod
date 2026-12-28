@@ -142,7 +142,7 @@ pub enum NotJudged {
     /// The log's length in bytes.
     Log(u64),
     Read(ErrorKind),
-    /// `known` counts the expected trees with a nonzero root in the schema.
+    /// Each schema row that gives an expected tree its root adds 1 to `known`. A row that the reader rejects adds 1 to `other`.
     Schema {
         known: usize,
         other: usize,

@@ -207,13 +207,25 @@ each receipt of an operation confirmed to `private` (not played). With `serves=0
 nor a sink: take that as any other end. `pending` on the line counts the pending events whose payload is not held, so it is 0
 at every good end. It is not the `pending` of `tod status`, and says nothing of what is left to do.
 
+The good end leaves two things open (not played). A sink of a later moment than the record store passes: `lines` above
+`receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An operation that
+was sent and not yet confirmed shows either as well, so neither is a stop. And the word compares no payload of a record
+other than an event: a hash that stands is no proof that a read answers its bytes.
+
 The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
-Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played): compare
-the root with the deliveries that each sender records as acknowledged ahead of the copy. Where one is missing, take that as
-any other end. Where you cannot make the comparison, write that into the deployment's record and go on. Make it behind the
-good end of `tod check` and ahead of the start of the new unit, by a record of this root's deliveries that needs no open of
-a store: open none by hand for it. Match the deliveries by their ids and not by a count. One that stands unread in the spool
-is not missing.
+Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played). Make it
+behind each end above that goes on with "Which root serves": the good end, the line with nothing behind `indexes=14`, and
+the read that is no gate. Make it ahead of the start of the new unit, and open no store by hand for it. Take the deliveries
+that each sender records as acknowledged ahead of the copy, and match them by source and id, not by a count, with a record
+of what this copy holds. The words of `tod` that this page runs print positions and counts and no delivery's id, so that
+record is one that the deployment keeps itself.
+
+- **Each id is accounted for,** as a stored event or as a delivery that stands unread in the spool: write down the record
+  that you used, and go on.
+- **An id is missing:** the record rules out a stored event and an unread delivery both. Take that as any other end.
+- **You cannot tell,** since no such record stands or it does not tell an unread delivery from an absent one: write into the
+  deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
+
 Point 5 holds whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as
@@ -224,7 +236,8 @@ each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
 
-- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped.
+- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. Ahead of that start make the
+  comparison with the senders above, whichever end of `tod check` led here (not played).
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
   on `<data>` ahead of the start of the unit of `<root>`.
 

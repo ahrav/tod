@@ -128,8 +128,6 @@ impl Made {
 
     fn schema(&self, sql: &str) {
         let engine = self.engine();
-        let open = engine.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false);
-        open.expect("a schema that can be written");
         let sql = format!("PRAGMA writable_schema = ON; {sql}");
         engine.execute_batch(&sql).expect("a schema row");
         engine.close().expect("a clean close");
@@ -430,6 +428,30 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
 }
 
 #[test]
+fn an_index_s_interior_page_keeps_a_cell_of_the_most_bytes_and_none_longer() {
+    let made = Made::new(1_024, 200);
+    let sound = fs::read(&made.main).expect("the main file");
+    let root = made.pages("keyed", "internal")[0];
+    let read = || made.read(&TREES[1..2]).map(|read| read[0].len());
+    let count = read().expect("a known file");
+    for (length, answer) in [(225_u8, Ok(count)), (226, Err(NotJudged::Page(root)))] {
+        fs::write(&made.main, &sound).expect("the sound file");
+        made.page(root, |image| {
+            let at = two(image, 12);
+            let kind = 2 * u16::from(length) + 12;
+            let kind = [0x80 | (kind >> 7) as u8, (kind & 0x7f) as u8];
+            let head = [0x81, (length + 5) & 0x7f, 5, kind[0], kind[1], 8, 0];
+            let cell = [&image[at..at + 4], &head, &vec![b'n'; length.into()]].concat();
+            assert!(100 + cell.len() <= two(image, 5), "{length}: room");
+            image[100..100 + cell.len()].copy_from_slice(&cell);
+            image[12..14].copy_from_slice(&100_u16.to_be_bytes());
+        });
+        assert_eq!(read(), answer, "a key of {length} bytes");
+    }
+    made.finish();
+}
+
+#[test]
 fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
     let mut met = 0;
     for length in 300..420 {
@@ -523,7 +545,8 @@ fn a_page_holds_as_many_cells_as_the_engine_admits_and_no_more() {
             fs::write(&made.main, &sound).expect("the sound file");
             made.page(root, |image| {
                 let pointer = [image[8], image[9]].repeat(count);
-                assert!(8 + pointer.len() <= two(image, 8), "room for the pointers");
+                let room = 8 + pointer.len() <= two(image, 8);
+                assert!(room, "room for {count} pointers in {size} bytes");
                 let stated = u16::try_from(count).expect("a small count");
                 image[3..5].copy_from_slice(&stated.to_be_bytes());
                 image[8..8 + pointer.len()].copy_from_slice(&pointer);
@@ -601,11 +624,15 @@ fn a_named_tree_has_one_schema_row_of_its_kind_and_a_row_of_another_name_is_pass
         (format!("'table', 'other', {root}"), Ok(())),
         ("'view', 'other', 0".to_owned(), Ok(())),
         ("'table', 'other', NULL".to_owned(), unread),
+        (
+            "'table', 'plain', 0), (200, 'table', 'other', NULL".to_owned(),
+            unread,
+        ),
     ];
-    let read = |what: &str, answer: Result<(), NotJudged>| {
+    let read = |what: &str, tree: usize, answer: Result<(), NotJudged>| {
         let main = File::open(&made.main).expect("the main file");
         let mut handed = 0;
-        let read = read_cells(&main, None, NUMBERS, &TREES[..1], &mut |_, _| {
+        let read = read_cells(&main, None, NUMBERS, &TREES[tree..=tree], &mut |_, _| {
             handed += 1;
             true
         });
@@ -615,16 +642,22 @@ fn a_named_tree_has_one_schema_row_of_its_kind_and_a_row_of_another_name_is_pass
     for (row, answer) in rows {
         for rowid in [-1, 100] {
             fs::write(&made.main, &sound).expect("the sound file");
-            read("the control", Ok(()));
+            read(&format!("{row} at {rowid}: the control"), 0, Ok(()));
             made.schema(&format!(
                 "INSERT INTO sqlite_schema (rowid, type, name, rootpage) VALUES ({rowid}, {row})"
             ));
-            read(&format!("{row} at {rowid}"), answer);
+            read(&format!("{row} at {rowid}"), 0, answer);
         }
     }
-    fs::write(&made.main, &sound).expect("the sound file");
-    made.schema("UPDATE sqlite_schema SET type = 'index' WHERE name = 'plain'");
-    let other = NotJudged::Schema { known: 0, other: 1 };
-    read("a table stated as an index", Err(other));
+    for (tree, kind) in [(0, "index"), (1, "index"), (2, "table")] {
+        let name = TREES[tree].0;
+        fs::write(&made.main, &sound).expect("the sound file");
+        read(&format!("{name}: the control"), tree, Ok(()));
+        made.schema(&format!(
+            "UPDATE sqlite_schema SET type = '{kind}' WHERE name = '{name}'"
+        ));
+        let other = NotJudged::Schema { known: 0, other: 1 };
+        read(&format!("{name} stated as {kind}"), tree, Err(other));
+    }
     made.finish();
 }

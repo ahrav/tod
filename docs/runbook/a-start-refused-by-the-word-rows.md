@@ -379,14 +379,26 @@ With `serves=0` the root holds neither a spool nor a sink. Take that as any othe
 pending events whose payload is not held, so it is 0 at every good end. It is not the `pending` of `tod status`, and says
 nothing of what is left to do.
 
+With `serves=1` too the good end leaves two things open (not played). A sink of a later moment than the record store passes:
+`lines` above `receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An
+operation that was sent and not yet confirmed shows either as well, so neither is a stop. And the word compares no payload of
+a record other than an event: a hash that stands is no proof that a read answers its bytes.
+
 The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
 so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
-gives a command for it (not played): compare the root with the deliveries that each sender records as acknowledged ahead of
-the copy. Where one is missing, take that as any other end. Where you cannot make the comparison, write that into the
-deployment's record and go on. Make it behind the good ends of `tod status` and of check 1 below and ahead of step 7, by a
-record of this root's deliveries that needs no open of a store: open none by hand for it. Match the deliveries by their ids
-and not by a count. One that stands unread in the spool is not missing. The arrivals since the copy are the loss that this
-step states.
+gives a command for it (not played). Make it ahead of any start on this root, and open no store by hand for it: behind the
+good ends of `tod status` and of check 1 below and ahead of step 7, or, at the line of the pending layout steps, behind the
+good end of check 1 and ahead of that row's one start. Take the deliveries that each sender records as acknowledged ahead of
+the copy, and match them by source and id, not by a count, with a record of what this copy holds. The words of `tod` that
+this page runs print positions and counts and no delivery's id, so that record is one that the deployment keeps itself.
+
+- **Each id is accounted for,** as a stored event or as a delivery that stands unread in the spool: write down the record
+  that you used, and go on.
+- **An id is missing:** the record rules out a stored event and an unread delivery both. Take that as any other end.
+- **You cannot tell,** since no such record stands or it does not tell an unread delivery from an absent one: write into the
+  deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
+
+The arrivals since the copy are the loss that this step states.
 
 Then run `tod status`:
 
@@ -399,12 +411,14 @@ run check 1 of step 5, to its good end.
 
 Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
 ahead of any start. `tod status` has compared the files with their logs ahead of that line (`judge_with`), and a start writes
-the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
-service once and read it as started healthy (step 7), stop it by step 1, run `tod status` again and go on from its result.
+the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then make the comparison with the senders
+above, or record that you cannot (not played). Then take the act of that row: start the service once and read it as started
+healthy (step 7), stop it by step 1, run `tod status` again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
-the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
-store was not paused at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead
-of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
+the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where that
+comparison found no id missing or stands recorded as not made, the store was not paused at the refusal and no `tod cancel`
+was said since the copy, since the start can claim a task ahead of the pause and the cancels below (`step`,
+`crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
 you cannot tell, that line counts as any other end.
 
 At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and

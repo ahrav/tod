@@ -1,8 +1,9 @@
 # The word check reads across a stopped root's stores and its sink
 Area: Operator commands
 
-`tod check <root>` now makes three reads behind its walk of the record store, and refuses a root whose stores and sink are
-of different moments. It compares each stored event's payload with its compartment's file, each stored source cursor with
+`tod check <root>` now makes three reads behind its walk of the record store. It refuses a root where a stored event's
+payload is not held, a stored cursor stands apart from the spool's positions, or a receipt stands above the sink's whole
+lines or on two operations. It compares each stored event's payload with its compartment's file, each stored source cursor with
 the spool's positions, and each receipt of a confirmed operation with the lines of the private sink. It opens no store, calls
 no engine, locks nothing more and writes no byte. This file adds to
 `610-the-word-check-judges-a-stopped-root-s-record-store-and-writ.md`, which describes the word.
@@ -18,7 +19,8 @@ show the states that a copy can hold and nothing of what the three reads find.
 ## The order
 
 The word runs as that file states it to the end of its walk, and each end that is no whole root stays. Behind a walk with no
-fault the three reads run in the order payload, position, receipt, each to its end. Where one cannot judge, the word ends as
+fault it looks at the spool and the sink, and holds the main files that the reads would open against its list ("The files").
+Then the three reads run in the order payload, position, receipt, each to its end. Where one cannot judge, the word ends as
 not judged, ahead of any class. The second look at the files comes behind the last read.
 
 ## The rows
@@ -40,13 +42,15 @@ and the caller answers whether they are its table's.
 - `walk` gives the log's valid frames, which are laid over the main file. Each page image is fetched at most once.
 - It judges no bound and no order. It follows a tree, the schema's too, to the 20 levels that the engine and the walk take
   (`DEPTH`).
-- It reads the schema as a tree from page 1. A named tree has one row there, of its kind's type and with a root above 0. The
-  caller states the kind, and the reader takes nothing from the row's SQL text. A row of another name is passed over.
-  Page 1 can be an interior page with no cell, where its one child does not fit beside the file's header.
+- It reads the schema as a tree from page 1. A named tree has one row there, of its kind's type and with a root from 1 to
+  2^32 - 1. The caller states the kind, and the reader takes nothing from the row's SQL text. A row of another name is passed
+  over. Page 1 can be an interior page with no cell, where its one child does not fit beside the file's header.
 
-The caller's `false` is a refusal of the cell and ends the read, and cells can have been handed over ahead of any end. A
-rowid column reads as null, and the values of a table of rowids have the row's id behind them. A row holds at most 19 values,
-the bound of the walk. The order of the cells is no key order.
+The trees are read in the order of the caller's list, each to its end ahead of the next. The cells of one tree come in no key
+order. The caller's `false` is a refusal of the cell and ends the read, and cells can have been handed over ahead of any end.
+A record holds at most 19 values, the bound of the walk, and a rowid column reads as null in it. For a table of rowids the
+row's id stands behind the record's values, as one value more. A table without rowids and an index hand over the record's
+values alone, and the rowid of an index entry is part of its record.
 
 It ends as not judged, with the reasons of `NotJudged`:
 
@@ -57,12 +61,15 @@ It ends as not judged, with the reasons of `NotJudged`:
   where it is above the laid-over file's count, and is the count of pages where it is not.
 - `PageSize` at a size that the engine does not take, or where the laid-over page 1 states another size than the main file.
 - `Log` where `walk` answers nothing, and `Read` for a failed read.
-- `Schema` where the whole schema has no row of a named tree as above, or has a further row of its name, whatever that row's
-  type and root and in whichever order the two stand. `known` counts the trees found and `other` the further rows.
+- `Schema` where the whole schema has no row of a named tree as above, or a row under a named tree's name that is not taken as
+  its root. `known` counts the trees with a root. `other` counts the rows that are not taken: one of another type, one whose
+  integer root is outside that range, and each one behind the first that fits. A row of another name counts in neither.
 - `Page`, the new reason, with the page's number. A page ends so where it does not read as its tree's, states more cells than
   the engine admits, is reached twice, stands below the 20 levels, or holds a cell that passes into another page or that the
-  caller refuses. A row of the schema that is no type, name, table's name, integer root and SQL text ends so too, with the
-  page that holds it, ahead of `Schema`. A size that the engine would write in fewer bytes does not read, as in the walk.
+  caller refuses. A row of the schema that is other than five values with a text type, a text name and an integer root ends so
+  too, whatever its name, with the page that holds it, ahead of `Schema`. The reader decodes the row's table name and its SQL
+  and compares neither: the SQL is null for an automatic index. A size that the engine would write in fewer bytes does not
+  read, as in the walk.
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` says that a third reader of pages brings one shared
 reader. `Laid` is that reader for the walk and for `read_cells`: it opens the laid-over file, checks page 1 and fetches each
@@ -114,7 +121,8 @@ in `blobs` or `spool` that no read opens moves it too, and the word then ends as
 
 A file made behind the word's list and ahead of the first look has no stamp of its own, and no comparison of a pair read it.
 So ahead of the first read, behind the look at the spool and the sink, the word ends as `a file changed under the walk` where
-a main file that a read would open stands and the list lacks it. One made later moves its directory's time of change.
+a main file that a read would open stands and the list lacks it. The names are compared as whole paths beneath the one data
+directory. A file made later moves its directory's time of change.
 
 ## The lines
 
@@ -130,8 +138,10 @@ order, follow:
 
 `events` and `cursors` count the stored rows, `lines` the whole lines, `part` the part line's bytes, and `receipt` is the
 highest receipt or 0. Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of `a stored
-body`; `the spool or the sink`, or `a read failed: <kind>` where the look at the two fails; `blobs: ` or `spool: ` with a
-reason of the reader or `page <n>`; `a receipt`; `sink: a read failed: <kind>`; and `a file changed under the walk`.
+body`; `the spool or the sink`, or `a read failed: <kind>` where the look at the two fails; `a file changed under the walk`
+where a main file that a read would open stands and the list lacks it, or `a read failed: <kind>` where the look at such a
+name fails; `blobs: ` or `spool: ` with a reason of the reader or `page <n>`; `a receipt`; `sink: a read failed: <kind>`; and
+`a file changed under the walk` at the second look.
 
 No member of the word's earlier lines changes its bytes or its place, and the statuses stay. A later ticket may add a member
 behind `shared`, on both lines, and changes none that stands. A count and a position are numbers. No line holds a key, a
@@ -162,10 +172,11 @@ members that a pass holds at 0 equal the counts that the case takes on the copy 
 | `the_reads_across_have_one_caller_by_the_sources` | the one call of each function, and what the two looks read. `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` holds the reads ahead of the second look |
 
 The unit cases of `across.rs` hold the sink's count over a reader that hands out small pieces, the forms of a receipt, a full
-and drained spool, the comparison of the two looks, a store file that the list lacks, and `a read failed: <kind>` for a
-failed look at the spool. Those of `crates/tod-store-sqlite/src/tests/cells.rs` hold `read_cells` against the engine's rows at
-four page sizes, each reason, the most bytes that a cell keeps, the most cells of a page and the most levels of a tree beside
-the engine's answer, the rows of the schema, and the reads: one walk of a log and each page fetched at most once.
+and drained spool, the comparison of the two looks, a store file that the list lacks, which ends the word with no file opened,
+and `a read failed: <kind>` for a failed look at the spool. Those of `crates/tod-store-sqlite/src/tests/cells.rs` hold
+`read_cells` against the engine's rows at four page sizes, each reason, the most bytes that a cell keeps on a leaf and on an
+interior page, the most cells of a page and the most levels of a tree beside the engine's answer, the rows of the schema with
+a row of another type for each kind of tree, and the reads: one walk of a log and each page fetched at most once.
 `each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what `read_trees` hands over. The word's own lines for `the
 first page`, `the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and neither has a
 file that changes while the word reads.
@@ -177,10 +188,11 @@ file that changes while the word reads.
   operator's act.
 - They tell no payload of a record other than an event. A hash that stands is no proof that a read answers its bytes.
 - Behind a start that published on, the highest receipt is silent and `shared` alone tells the root.
-- A sink of a later moment than the record store passes. In the line, `lines` above `receipt` is the one sign of it, and an
-  operation that was sent and not yet confirmed shows the same. A count of the stored operations past `Intended` would be a
-  sharper sign, since each whole line is the write of an operation that was sent, and the word does not make it. It would be a
-  bound by count, which tells no line's owner.
+- A sink of a later moment than the record store passes. In the line, `lines` above `receipt` is a sign of it, and so is
+  `part` above 0, where the sink ends inside a further line. An operation that was sent and not yet confirmed shows either as
+  well. A count of the stored operations past `Intended` would be a sharper sign for the whole lines, since each of them is the
+  write of an operation that was sent, and the word does not make it. It would be a bound by count, which tells no line's
+  owner.
 - A destination outside the root is not read, and neither are the deliveries between a cursor and the acknowledged position.
 - A copy of a stopped root gains no refusal by these reads.
 - A start does not make the third read. Whether it does is a ticket of its own, behind the decision panel's ruling.
@@ -214,8 +226,8 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - "The line of a whole root goes to standard output, and every other line goes to standard error with nothing on standard
   output." That holds. The row of a whole root, "`check records=whole pages=<n> frames=<n> rows=<n> indexes=14`", has eleven
   members more, and a refusal by one of the three reads is a further end at status 1.
-- "A file that changed under the walk is told ahead of what the walk answered." It is. It is told behind the reasons of the
-  three reads.
+- "A file that changed under the walk is told ahead of what the walk answered." It is. A main file that the list lacks is told
+  ahead of the three reads too, and a change between the two looks is told behind their reasons.
 - The row of `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources`: "the walk's answer used
   behind the second look alone". The word looks at the answer ahead of the second look to decide whether the three reads run,
   and a reason of theirs ends the word there. A torn walk or a failed one makes none of them. Its answer is told behind the
@@ -235,9 +247,11 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   spool's acknowledged position agrees with the stored cursor, or whether the highest receipt of a confirmed operation stands
   among the whole lines of the private sink. A copy taken under a running service can differ in each and pass. The two pages
   say so beside the word, until a later ticket adds those reads behind the walk." This is that ticket. The two pages say what
-  the reads tell and the first limit above.
-- "For the word status 0 is an answer: the record store is whole." It also says that the three reads found no difference.
-- "For the word status 1 is also a torn root, a told pair and a root that is not judged." And a root of different moments.
+  the reads tell, the first two limits above and the one on a sink of a later moment.
+- "For the word status 0 is an answer: the record store is whole." It also says that the three reads found none of the four
+  classes.
+- "For the word status 1 is also a torn root, a told pair and a root that is not judged." And a root of one of the four
+  classes.
 - "The word walks them once more, and the record store's log twice." It walks the log of the spool, and of each compartment
   that an event names, twice as well.
 - "On a laid copy the word is a guard of the record store beside it, and of no other part." It also guards what the three

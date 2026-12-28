@@ -13172,8 +13172,11 @@ mod the_status_judges_a_root_as_a_start_does {
                     let file = fs::read(main).unwrap();
                     let two = |at: usize| usize::from(u16::from_be_bytes([file[at], file[at + 1]]));
                     let start = (page as usize - 1) * two(16);
-                    let id = start + two(start + 10) + 1;
-                    assert_eq!(file[id], 2, "the id of the second row");
+                    let (id, name) = (start + two(start + 10) + 1, main.display());
+                    assert_eq!(
+                        file[id], 2,
+                        "the id of the second row on page {page} of {name}"
+                    );
                     lay(main, id as u64, &[1]);
                 };
                 let rows: [(&str, &dyn Fn()); 42] = [
@@ -13206,6 +13209,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         lay(&root.spooled(), at.expect("the twin") as u64, b"intake");
                     }),
                     ("spool: layout 2", &|| {
+                        given(None);
                         change(&root.spooled(), "PRAGMA user_version = 2");
                     }),
                     (&format!("spool: {unread}: {LOOP}"), &|| {
@@ -13242,7 +13246,10 @@ mod the_status_judges_a_root_as_a_start_does {
                         body(RecordKind::Operation);
                         fs::remove_file(&sink).unwrap();
                     }),
-                    (spool, &|| fs::remove_file(&sink).unwrap()),
+                    (spool, &|| {
+                        change(&root.blobs(), "PRAGMA user_version = 2");
+                        fs::remove_file(&sink).unwrap();
+                    }),
                     (spool, &|| {
                         fs::remove_dir_all(root.data.join("spool")).unwrap()
                     }),
@@ -13307,17 +13314,15 @@ mod the_status_judges_a_root_as_a_start_does {
                         fs::create_dir(&sink).unwrap();
                     }),
                 ];
-                for (reason, unjudge) in rows {
+                for (at, (reason, unjudge)) in rows.into_iter().enumerate() {
+                    let row = format!("row {at}, {reason}");
                     let _ = fs::remove_dir(&sink);
                     root.lay("", &sound);
-                    assert_eq!(
-                        said(&root.case, &root.data).0,
-                        Some(0),
-                        "{reason}: the control"
-                    );
+                    let control = said(&root.case, &root.data).0;
+                    assert_eq!(control, Some(0), "{row}: the control");
                     unjudge();
                     let line = refusal(&format!("not judged: {reason}"));
-                    assert_eq!(said(&root.case, &root.data), line);
+                    assert_eq!(said(&root.case, &root.data), line, "{row}");
                 }
                 let _ = fs::remove_dir(&sink);
                 root.lay("", &sound);

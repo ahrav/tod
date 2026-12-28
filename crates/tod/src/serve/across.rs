@@ -180,12 +180,12 @@ fn payloads(
 ) -> Result<(), NotJudged> {
     for (compartment, mut owed) in stored {
         found.events += owed.values().map(|(events, _)| events).sum::<u64>();
-        let main = named(&compartment);
-        let trees = [("meta", Rowid), ("sqlite_autoindex_blob_1", Index)];
-        let (wanted, mut own) = (compartment.scope().to_bytes(), None);
-        cells(&main, COMPARTMENT, &trees, open, &mut |at, row| match row {
-            [Null, Blob(id), Integer(1)] if at == 0 && *id == wanted => own.replace(()).is_none(),
-            [Blob(hash), Integer(_)] if at == 1 && own.is_some() => {
+        let main = &named(&compartment);
+        let trees = &[("meta", Rowid), ("sqlite_autoindex_blob_1", Index)];
+        let (own, mut due) = (compartment.scope().to_bytes(), true);
+        cells(main, COMPARTMENT, trees, open, &mut |tree, row| match row {
+            [Null, Blob(id), Integer(1)] if tree == 0 && *id == own => std::mem::take(&mut due),
+            [Blob(hash), Integer(_)] if tree == 1 && !due => {
                 owed.remove(*hash);
                 hash.len() == 32
             }
@@ -372,6 +372,11 @@ mod tests {
         fs::write(data.join(SINK), "").expect("a sink");
         let held = data.join(BLOBS).join(format!("{}.db", compartment.scope()));
         let spool = data.join(SPOOL).join(tod_intake_spool::FILE_NAME);
+        let opens = std::cell::Cell::new(0);
+        let counting = |path: &Path| {
+            opens.set(opens.get() + 1);
+            opened(path)
+        };
         let answer = |mains: &[&PathBuf]| {
             let payloads = HashMap::from([(*hash.as_bytes(), (1, 0))]);
             let stored = Stored {
@@ -379,18 +384,26 @@ mod tests {
                 ..Stored::default()
             };
             let mains = Vec::from_iter(mains.iter().map(|main| (*main).clone()));
-            let found = read(&data, &mains, stored, &opened);
-            found.map(|found| (found.serves, found.unheld))
+            opens.set(0);
+            let found = read(&data, &mains, stored, &counting);
+            let found = found.map(|found| (found.serves, found.unheld));
+            (found, opens.get())
         };
-        let changed = Err("a file changed under the walk".to_owned());
-        assert_eq!(answer(&[&held, &spool]), Ok((true, 0)), "both are listed");
+        let unread = |reason: &str| (Err(reason.to_owned()), 0);
+        let changed = unread("a file changed under the walk");
+        let listed = answer(&[&held, &spool]);
+        assert_eq!(listed, (Ok((true, 0)), 5), "both are listed");
         assert_eq!(answer(&[&spool]), changed, "an unlisted compartment's file");
         assert_eq!(answer(&[&held]), changed, "an unlisted spool");
+        fs::remove_file(data.join(SINK)).expect("the sink goes");
+        let sunk = unread("the spool or the sink");
+        assert_eq!(answer(&[&spool]), sunk, "an unlisted file and no sink");
+        fs::write(data.join(SINK), "").expect("a sink");
         fs::remove_file(&held).expect("the compartment's file goes");
-        assert_eq!(answer(&[&spool]), Ok((true, 1)), "an absent file");
+        assert_eq!(answer(&[&spool]), (Ok((true, 1)), 4), "an absent file");
         fs::remove_dir_all(data.join(SPOOL)).expect("the spool goes");
         fs::write(data.join(SPOOL), "").expect("a file at its name");
-        let failed = Err("a read failed: not a directory".to_owned());
+        let failed = unread("a read failed: not a directory");
         assert_eq!(answer(&[&spool]), failed, "a failed look at the spool");
         fs::remove_dir_all(&data).expect("the root goes");
         let made = [case.path().to_path_buf()];
@@ -422,7 +435,11 @@ mod tests {
             let mut found = Found::default();
             let cursors = [at(base), at(full)];
             let read = positions(&main, &cursors[..1], &opened, &mut found);
-            assert_eq!((read, found.apart), (Ok(()), 1), "a cursor at the base");
+            assert_eq!(
+                (read, found.apart),
+                (Ok(()), 1),
+                "a cursor at the base, with the last position {last}"
+            );
             let mut found = Found::default();
             let read = positions(&main, &cursors[1..], &opened, &mut found);
             assert_eq!(

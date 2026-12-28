@@ -8,8 +8,12 @@ const SCHEMA: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeKind {
+    /// A `Rowid` tree has a `table` row in the schema. The reader appends the row ID as an `Integer` after the decoded
+    /// record fields.
     Rowid,
+    /// A `WithoutRowid` tree has a `table` row in the schema. The reader hands over the decoded record fields.
     WithoutRowid,
+    /// An `Index` tree has an `index` row in the schema. The reader hands over the decoded record fields.
     Index,
 }
 
@@ -58,8 +62,8 @@ fn read_tree(
     while let Some((page, depth)) = left.pop() {
         let unread = NotJudged::Page(page);
         let image = match first.take() {
+            _ if depth > DEPTH => return Err(unread),
             Some(first) => first,
-            None if depth > DEPTH => return Err(unread),
             None => laid.image(page)?.map_err(|_| unread)?,
         };
         let children = read_page(&image, page, (root, kind), each).ok_or(unread)?;
@@ -98,8 +102,8 @@ fn read_page(
         if interior && rows {
             continue;
         }
-        let (size, at) = packed(image, cell + ahead)?;
-        let (id, from) = if rows { varint(image, at)? } else { (0, at) };
+        let (size, end) = packed(image, cell + ahead)?;
+        let (id, from) = if rows { varint(image, end)? } else { (0, end) };
         let size = usize::try_from(size).ok().filter(|size| *size <= most)?;
         let mut values = fields(image.get(from..from + size)?)?;
         values.extend(rows.then_some(Integer(id.cast_signed())));
