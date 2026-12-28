@@ -5,6 +5,15 @@ Ticket 552. Behind issue 551 a configured service ran triage sessions, and two g
 waited out one idle period of the loop where the intake was quiet. And the ports for the sandbox and compute were the
 in-memory stand-ins, so nothing closed a session's replay and its wait ended at its deadline. This change closes both.
 
+**The decision panel's reading.** On 27 December 2026 it read the form as built at `b0c74fda`: the ready hook as the
+runner's method, with the host's wake as first caller; the adapter in both ports of a configured service; its pass at
+the head of each loop pass; what a failed pass, append or mark does; and the refused park behind a tool call, unchanged
+but here first reached on a service. One seat admitted it as built, the other with the one change of `aae1e459b`: a line
+for each streak of failed passes. A change of the acts that give the runner's word, the pass's place, those three
+failures, the adapter's ports or a line of the triage course returns to it; a round's fix under the form, with its case,
+does not. It ran no unit, placed program, provider's call or case; the first review round and the probe came later. By
+its rulings on the session's unit, no real program's session starts on a deployment ahead of its host-run lines.
+
 ## The runner's word
 
 `ChildRunner::on_ready` takes a function. It is the second hook that issue #509 states, and an inherent method of the
