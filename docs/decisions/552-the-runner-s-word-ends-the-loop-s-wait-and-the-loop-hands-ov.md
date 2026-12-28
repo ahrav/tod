@@ -65,7 +65,7 @@ the handler's does, under the same guard. It calls no wake, since the step follo
 | What fails | What follows |
 |---|---|
 | the record store's time does not read | no pass of the adapter; the loop goes on, and a fault that the store latched ends it behind the step |
-| `sweep` | no arrival; the loop goes on, and the next pass tries again |
+| `sweep` | no arrival; the loop goes on, and the next pass tries again. The first failed pass of a streak prints one line, as the limits below say |
 | an append | the result stays unsent and is handed over at the next pass. The row of `triage` shows the kind until a later append of that source lands. Where the error closed the producer's handle, the loop ends behind the step by the landed rule, and the next start hands the result over |
 | an append of unknown outcome | such an answer closes the producer's handle, so the same follows. Where the append had landed, the intake drops the repeat |
 | `sent` behind a landed append | the loop ends as it does on a fault of a store: status 1, `unhealthy` with `stores`, and one line that names the directory. The step of that pass is not made. The next start appends the result once more, and the intake drops the repeat |
@@ -88,7 +88,8 @@ the first program that writes under it.
   of the adapter fails, so no result is handed over. A tool call answers `Unavailable` ahead of its wait's commit: no
   wait is stored, the run ends with no step, and the restart bound grants the task again. Each such grant runs a
   session and pays its calls. Behind eight of them the `restarts` alert names the task, and it is granted again behind
-  each rest, which grows from 300 s to 9,600 s, inside the scope's cap. The service reads `healthy` meanwhile. It ends
+  each rest, which grows from 300 s to 9,600 s, inside the scope's cap. The line of the first failed pass tells it and
+  names the instance. The service reads `healthy` meanwhile. It ends
   when a hand writes the file `ended` beside that record. The chaos stage of the deployment's ticket reads it, with a
   host lost at several delays behind a `provision`.
 - **No start reads the file system of the adapter's directory.**
@@ -104,8 +105,13 @@ the first program that writes under it.
   under `var/tod/data/sandbox/jobs`. The stress stage of the deployment's ticket reads the pass's time in the
   configured loop at several such counts, with the cache's state. That reading brings the question of a removal or an
   index back, whatever it says.
-- **A failed pass leaves no line.** The error of `sweep` is dropped. A stored wait times out. A call whose own read of
-  the directory fails stores none, as the limit above says.
+- **A failed pass leaves one line for each streak.** Where `sweep` fails and the pass before it answered, or no pass ran
+  since the start, the loop prints `tod serve: stores: /r/var/tod/data/sandbox: <the error>` on the service's error
+  stream and goes on. The error is the adapter's, its kind and its text. A further failed pass of the same streak prints
+  nothing, also where its error is another one. A pass that answers ends the streak, and the next failed pass prints
+  again. No row of the health document changes. The loop waits for the write as the worker does for the line of a failed
+  launch: up to 5,000 ms on a full pipe, and with no bound on a regular file with no thread to write it. A stored wait
+  times out. A call whose own read of the directory fails stores none, as the limit above says.
 - **A result can arrive ahead of its own run's park.** `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md`
   states what follows, and the paragraph stands: "**A refused park ends the run with no step.** A worker's take-in can
   settle the wait between the tool call and the park, and the kernel refuses a park with no open wait. The course asks
