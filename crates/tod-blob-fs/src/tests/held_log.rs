@@ -157,6 +157,43 @@ fn an_adopt_whose_first_metadata_read_fails_answers_its_error_and_leaves_no_log_
 }
 
 #[test]
+fn an_adopt_beside_a_pipe_at_the_log_s_name_refuses_it_ahead_of_its_failed_first_metadata_read() {
+    let dir = fresh("held_unshared_pipe");
+    let name = OsStr::from_bytes(b"root-\xff");
+    let root = dir.join(name);
+    made_store(&dir, &root, &[at()]);
+    let first = created(&dir, &root, Durability::Full).put(at(), b"first");
+    assert_eq!(first, Ok(ContentHash::of(b"first")), "the first put");
+    let alias = dir.made_file(dir.join("alias"));
+    symlink(".", &alias).expect("lay the alias");
+    let store = open(&alias.join(name));
+    let main = open(&root).path(at());
+    let log = sidecar(&main, "-wal");
+    lay(PIPE, &log);
+    let _writer = held_by_a_writer(PIPE, &log);
+    let mut connection = open_file(&main).expect("open a connection");
+    fs::remove_file(&alias).expect("take the alias away");
+    let hook = move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "database_list",
+            ..
+        } = context.action
+        {
+            symlink(".", &alias).expect("lay the alias again");
+        }
+        Authorization::Allow
+    };
+    let set = connection.authorizer(Some(hook));
+    set.expect("set the authorizer");
+    let refused = Err(OpenError::NotRegularFile);
+    assert_eq!(store.adopt(at(), connection), refused, "the held open");
+    assert!(store.lock().open.is_empty(), "no compartment is installed");
+    drop(store);
+    unlay(PIPE, &log);
+    dir.finish();
+}
+
+#[test]
 fn a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes() {
     for row in ["the lazy open", "adopt"] {
         let (dir, root) = stored("held_made", at(), b"first");

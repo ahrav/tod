@@ -210,6 +210,53 @@ fn a_pipe_at_the_log_s_name_holds_no_append_and_no_acknowledgement() {
 }
 
 #[test]
+fn the_header_read_follows_no_link_at_the_log_s_name_and_leaves_no_descriptor_of_its_own() {
+    let mut case = case("held-header-kinds");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (log, aside) = (log_in(&dir), case.path().join("aside"));
+    let aside = case.file(aside);
+    let name = source("producer");
+    let kinds = [
+        ("the handle's own log", None),
+        ("a link to a file", Some(40)),
+        ("a link to nothing", Some(40)),
+        ("a directory", Some(21)),
+        ("a socket", Some(6)),
+    ];
+    for (kind, code) in kinds {
+        let mut handle = IntakeSpool::open(&dir).expect(kind);
+        handle.append(&name, &arrival(kind)).expect(kind);
+        let second = other(&dir, Duration::ZERO);
+        let rows = "SELECT count(*) FROM delivery";
+        let rows = second.query_row(rows, [], |row| row.get::<_, i64>(0));
+        rows.expect("the second connection opens the log");
+        let length = fs::metadata(&log).expect("the log").len();
+        let (frames, smallest) = (whole(4_096, length), whole(512, length));
+        assert!(0 < frames && frames < smallest, "{kind}: the log's frames");
+        handle.frames = pragma(&handle, "page_count") + 2 * GROWTH + frames;
+        let next = arrival(&format!("{kind}, next"));
+        let Some(code) = code else {
+            handle.append(&name, &next).expect("the header is read");
+            assert_eq!(read_only(&log), [HELD], "{kind}: the held one alone");
+            continue;
+        };
+        fs::rename(&log, &aside).expect("move the log aside");
+        lay(kind, &log);
+        let failed = handle.append(&name, &next).expect_err(kind);
+        let detail = format!("read the log's header failed with code {code}");
+        assert_eq!(failed.detail(), detail, "{kind}");
+        assert!(handle.is_dead(), "{kind}: the slot is empty");
+        assert_eq!(read_only(&log), [], "{kind}: none at the name");
+        let lock = second.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        lock.expect("the second connection takes the write lock");
+        unlay(kind, &log);
+        fs::rename(&aside, &log).expect("move the log back");
+    }
+    case.remove();
+}
+
+#[test]
 fn an_append_reads_0_where_the_handle_holds_no_log_and_refuses_where_the_seek_fails() {
     let mut case = case("held-unread");
     let (_, mut handle) = spool(&mut case);
