@@ -2281,6 +2281,45 @@ mod tests {
     }
 
     #[test]
+    fn the_read_back_opens_both_files_for_reading_alone_and_goes_on_behind_a_store_with_no_log() {
+        let case = scratch("named-blocks-opens");
+        let names = ["bare.db", "a.db", "link.db"];
+        let [bare, main, link] = names.map(|name| case.path().join(name));
+        let [log, link_log] = [&main, &link].map(|main| super::beside(main, "-wal"));
+        for file in [&bare, &main] {
+            let file = File::create(file).expect("a main file");
+            file.set_len(8 * 4_096).expect("8 blocks");
+        }
+        let frames = [1, 41].map(|page| frame(page, [7; 8])).concat();
+        let bytes = [header(512), frames].concat();
+        fs::write(&log, &bytes).expect("a log");
+        let read = |mains: &[PathBuf]| {
+            super::read_named_blocks(mains, ranged);
+            RANGES.take()
+        };
+        let behind = read(&[bare.clone(), main.clone()]);
+        assert_eq!(behind, [(0, 5)], "the store behind one with no log");
+        let modes = |mode| {
+            for file in [&main, &log] {
+                fs::set_permissions(file, Permissions::from_mode(mode)).expect("the mode");
+            }
+        };
+        modes(0o400);
+        let one = std::slice::from_ref(&main);
+        assert_eq!(read(one), [(0, 5)], "two files that admit no write");
+        modes(0o600);
+        symlink(&main, &link).expect("a link at a main file's name");
+        fs::write(&link_log, &bytes).expect("a log beside the link");
+        if super::READ_FLAGS != 0 {
+            let linked = read(std::slice::from_ref(&link));
+            assert_eq!(linked, [], "a linked main file");
+        }
+        let files = [bare, log, link_log, link, main];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
     fn the_step_lists_each_advised_store_and_none_where_one_file_proves_nothing() {
         let case = scratch("advised-list");
         let mains = ["a.db", "b.db"].map(|name| case.path().join(name));

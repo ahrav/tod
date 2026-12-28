@@ -5768,6 +5768,107 @@ mod the_set_ups_syncs {
         case.finish(&[], &[]);
     }
 
+    #[test]
+    fn the_step_of_the_other_words_advises_each_store_and_reads_nothing_back() {
+        const CASE: &str = "the_set_ups_syncs::the_step_of_the_other_words_advises_each_store_and_reads_nothing_back";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let case = held_root("read-back-words", CASE);
+        let [compartment, _, records, _, spool, _] = files(&case);
+        let stepped = noted_fns().drop_logs(&[compartment, records, spool]);
+        assert_eq!(stepped, Ok(()), "the step refuses nothing");
+        let calls = CALLS.take();
+        let count = |name: &str| calls.iter().filter(|(call, ..)| *call == name).count();
+        assert_eq!((count("advise"), count("read_range")), (6, 0), "{calls:?}");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_failed_read_back_writes_no_line_to_standard_error() {
+        const CASE: &str = "the_set_ups_syncs::a_failed_read_back_writes_no_line_to_standard_error";
+        const FAILING: &str = "failing";
+        match role() {
+            Some((role, path)) if role == FAILING => {
+                let layout = Layout::new(&path).expect("the case root resolves");
+                let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+                let entropy = InMemoryEntropy::new(SEED);
+                let ids = (
+                    &clock as &dyn tod_core::ports::clock::Clock,
+                    &entropy as &dyn Entropy,
+                );
+                let failing = HostFns {
+                    read_range: |file, offset, length| {
+                        noted_range(file, offset, length)?;
+                        Err(std::io::ErrorKind::Other.into())
+                    },
+                    ..noted_fns()
+                };
+                let (at, publish) = (store_clock(START), BTreeSet::new());
+                let opened = setup::set_up(&layout, &at, &publish, ids, &no_stops(), failing);
+                drop(opened.expect("the set-up comes up"));
+                let calls = CALLS.take();
+                let reads = calls.iter().filter(|(call, ..)| *call == "read_range");
+                assert_eq!(reads.count(), 1, "one failed call: {calls:?}");
+                return;
+            }
+            Some((role, path)) => return child(&role, &path),
+            None => {}
+        }
+        let case = held_root("read-back-silent", CASE);
+        let ran = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                CASE,
+                "--nocapture",
+                "--test-threads=1",
+                ROLE,
+                FAILING,
+            ])
+            .arg(case.dir())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the start runs in a process of its own");
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(
+            (ran.status.code(), &*err),
+            (Some(0), ""),
+            "the start's own lines"
+        );
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_log_that_no_longer_opens_behind_the_pair_reads_ends_its_own_read_back_alone() {
+        const CASE: &str = "the_set_ups_syncs::a_log_that_no_longer_opens_behind_the_pair_reads_ends_its_own_read_back_alone";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let case = held_root("read-back-shut-log", CASE);
+        let log = files(&case)[1].clone();
+        let before = fs::symlink_metadata(&log).expect("the log").permissions();
+        let shut = HostFns {
+            read_pair: |main| {
+                if main.parent().is_some_and(|dir| dir.ends_with("blobs")) {
+                    let log = format!("{}-wal", main.display());
+                    let none = Permissions::from_mode(0o000);
+                    fs::set_permissions(log, none).expect("the log admits no open");
+                }
+                None
+            },
+            ..noted_fns()
+        };
+        let opened = set_up_with(&case, START, shut, &no_stops());
+        fs::set_permissions(&log, before).expect("the log's mode is put back");
+        drop(opened.expect("the set-up comes up"));
+        let calls = CALLS.take();
+        let reads = calls.iter().filter(|(call, ..)| *call == "read_range");
+        assert_eq!(reads.count(), 0, "{calls:?}");
+        case.finish(&[], &[]);
+    }
+
     thread_local! {
         static VOLUME: RefCell<(PathBuf, Vec<u8>)> = const { RefCell::new((PathBuf::new(), Vec::new())) };
     }
