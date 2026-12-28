@@ -19,9 +19,11 @@ A *plan* is what `bind_event` plans for one event. A *group* is the rows whose p
    under the same expectation, is held and counted once. Two guards on one key under different expectations both stay, so
    the store refuses that commit. A plan that does not fit ends its group. Where another row stands behind it, it is planned
    again as the first of the next group. Where it is the last row, `bind_event` binds it.
-3. *The count.* With g distinct guards a group holds at most the greatest n with 3n + g at most 64: 20 events at a chain of
-   one to three scopes and 19 at four to six. A group holds rows of one page, so a page at such a chain takes its unbound
-   rows over that number, rounded up, in commits. A page of 64 takes four commits where it took 64.
+3. *The count.* With g distinct guards, n events fit if 3n + g is at most 64. When each event's scope is `ScopeId::STORE`,
+   `judged_chain` adds the store guard and `scope_chain` stops at that id. With one shared guard for the unpaused store,
+   21 events fit exactly. With one to three additional scopes on a shared chain, 20 fit; with four to six, 19 fit.
+   Where all plans on the page bind on their first attempt under the same guards, the commit count is the number of
+   unbound rows divided by that capacity, rounded up. A page of 64 such rows takes four commits in each of these cases.
 4. *All or none.* Each put keeps its own expectation: the event at the version its plan read, the task and the entry as
    absent. The store applies a joined transaction whole or leaves every row as it was. So each event of a group gets one
    task, that task's first entry and its binding with its group, or none of the three.
@@ -34,10 +36,12 @@ A *plan* is what `bind_event` plans for one event. A *group* is the rows whose p
    - *A plan that fails,* or that asks to be planned again, ends the group ahead of its event. The group commits, and
      `bind_event` then binds that event alone. Where the failed read ends the store's handle, both commits fail, as the
      limits state.
-   - An event whose own bind fails stays pending with no task, and a later pass meets it, as before.
+   - A failed single bind adds 0 to `TakeIn::bound`. A failed plan writes nothing; a commit refused as `Conflict` or
+     `Invalid` applies none of its puts. A commit that answers `Unavailable` may already have applied, may apply later,
+     or may never apply. A later pass can bind an event that is still unbound; a read that finds its task keeps that binding.
 6. *What the take-in counts.* `TakeIn::bound` rises by the bindings whose commit answered `Ok` to this take-in: the plans
-   of a joined commit, and each single bind. A binding that a peer made counts 0 here, and so does one of a joined commit
-   that applied while its answer was lost. The section on a lost answer says what that count does to a later round's claim.
+   of a joined commit, and each single bind. A binding that a peer made counts 0 here, and so does each binding of a
+   joined or single commit that applied while its answer was lost. The section on a lost answer gives the effect on claims.
 7. *What stays.* `bind_event`, the verb `bind`, `take_event`, the retire, the read-on rule of entry 489 with its counts, the
    record store's port and its bound. A page with one unbound row goes straight to `bind_event` and makes the port calls it
    made before. The one row left behind a full group, or behind an event bound alone, goes to `bind_event` too and ends at
@@ -58,20 +62,21 @@ where the milliseconds in the ids match too. Ascending event id is no delivery o
 ## A joined commit whose answer is lost
 
 The port says of `Unavailable` that the commit may have applied. Case J4, `behind_an_answer_that_is_no_conflict_each_event_of_the_group_is_bound_alone`,
-holds the three legs: a commit that applied with its answer lost, one that answered `Unavailable` and changed no row, and
+covers three outcomes: a commit that applied with its answer lost, one that answered `Unavailable` and changed no row, and
 one refused as invalid. In each, every event of the group ends with one task, one first entry and one binding.
 
 - *The read that finds the binding.* The single bind behind the failed commit starts with a read of the event's own row.
   Where the joined commit applied, that row names its task, so `bind_event` answers with it, mints no id and makes no
-  commit. It counts 0, so the first leg reads `bound` 44 of 64 while all 64 events hold a task.
+  commit. It counts 0, so J4's lost answer for a group of 20 leaves `bound` at 44 of 64 while all 64 events hold a task.
 - *What the count of 0 does to a claim.* The first round of a seeking pass claims whatever the count reads. A later round
   claims where `bound`, `settled` or `retired` rose in it, or where a claim cursor stands. Where a lost joined commit held all
-  that such a round bound, and no other ground stands, the round tries no claim. The group's tasks, up to 20 of them, stay
+  that such a round bound, and no other ground stands, the round tries no claim. The group's tasks, up to 21 by item 3, stay
   stored for a later round with a ground or for the next pass. Before, one lost answer hid one binding.
 - *A commit that lands late.* A store may still apply the joined commit behind that read. Both commits put the event under
   the version they read, and a put raises the version, so the store refuses whichever comes second. Where the single bind
   came first, the joined commit is refused whole. Where the joined commit came first, the single bind meets a conflict,
-  reads the event again and finds its task. This follows from the port's contract, and no case holds it.
+  reads the event again and finds its task. The late-commit case below checks the joined commit winning after the first
+  single bind reads its event: both events end bound, the stale single bind conflicts, and `bound` stays 0.
 
 ## The limits
 
@@ -140,7 +145,7 @@ Each entry named here keeps its bytes. Each sentence is quoted whole, with what 
   beside those of its first plan where that plan did not fit.
 - Of `461-a-later-round-of-a-seeking-pass-runs-only-what-it-has-to-act.md`, step 4: "*A page's act*: the pages of step 3 bound
   an event, settled a wait or retired an event in this round, so `TakeIn::bound`, `settled` or `retired` rose." Now a joined
-  commit that applied with its answer lost binds up to 20 events and raises `TakeIn::bound` for none of them.
+  commit that applied with its answer lost binds up to 21 events and raises `TakeIn::bound` for none of them.
 - Of `363-the-record-store-port-lists-a-source-s-pending-events.md`: "Before updating a listed event, `bind_event` and `retire`
   fetch the event by key, then build a transaction whose put requires the version they fetched." Now each plan of a group
   does so too, and one transaction holds the puts of the whole group. An intervening update of one event refuses that commit.
@@ -178,6 +183,7 @@ of its page, one distinct task, that task's row in the event's scope and compart
 | J2 | `a_kill_between_two_joined_commits_leaves_each_event_bound_whole_or_pending` |
 | J3 | `a_peer_s_bind_of_one_event_leaves_it_out_of_the_next_plan_of_its_group` |
 | J4 | `behind_an_answer_that_is_no_conflict_each_event_of_the_group_is_bound_alone` |
+| a late joined commit | `a_joined_commit_applies_after_the_first_single_bind_reads_its_event` |
 | J5 | `two_plans_over_two_versions_of_the_store_s_scope_commit_only_when_planned_again` |
 | J6 | `a_pause_ahead_of_the_plans_or_of_the_commit_binds_no_event_of_the_page` |
 | J7 | `behind_the_last_refused_plan_each_event_of_the_group_is_bound_alone` |

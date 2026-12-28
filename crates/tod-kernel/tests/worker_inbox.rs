@@ -1732,6 +1732,52 @@ mod joined_binds {
     }
 
     #[test]
+    fn a_joined_commit_applies_after_the_first_single_bind_reads_its_event() {
+        let mut page = Page::of(2, 1);
+        let first = Key::Event(page.events[0]);
+        page.store.refuse_attempt_after(1, CommitError::Unavailable);
+        page.store.after_get(first.clone(), || {});
+        let store = page.store.clone();
+        page.store.after_get(first.clone(), move || {
+            let joined = store.take_refused_transaction().expect("the joined bind");
+            assert_eq!(joined.puts().len(), 6);
+            store.records().commit(joined).unwrap();
+        });
+
+        assert_eq!(page.worker.take_in().bound, 0);
+        let errors = vec![CommitError::Unavailable, CommitError::Conflict(first)];
+        assert_eq!(page.attempts(), (3, errors));
+        assert_eq!(page.reads(), [3, 2]);
+        page.holds(2, "the delayed joined bind");
+    }
+
+    #[test]
+    fn a_lost_reply_counts_zero_for_each_binding_in_a_store_scope_group() {
+        let rig = Rig::new();
+        deliver_later_to(&rig, ScopeId::STORE);
+        let mut page = Page::over(rig, 21);
+        page.store.lose_commit_reply_after(1);
+        assert_eq!(page.worker.take_in().bound, 0);
+        assert_eq!(page.applied(), [(0, 1), (1, 63)]);
+        assert_eq!(page.attempts(), (2, vec![CommitError::Unavailable]));
+        page.holds(21, "one shared guard and 63 puts");
+    }
+
+    #[test]
+    fn a_single_bind_with_a_lost_reply_leaves_its_event_bound() {
+        let mut page = Page::of(2, 1);
+        page.store.refuse_attempt_after(1, CommitError::Invalid);
+        page.store.lose_commit_reply_after(1);
+        assert_eq!(page.worker.take_in().bound, 1);
+        assert_eq!(page.applied(), [(0, 1), (2, 3), (2, 3)]);
+        assert_eq!(
+            page.attempts(),
+            (4, vec![CommitError::Invalid, CommitError::Unavailable])
+        );
+        page.holds(2, "the first single bind applied despite its lost reply");
+    }
+
+    #[test]
     fn two_plans_over_two_versions_of_the_store_s_scope_commit_only_when_planned_again() {
         let mut page = Page::of(3, 1);
         page.rig.resume();
