@@ -142,7 +142,8 @@ count.
 Every build deployed ahead of this one empties such a log at its first word. It then serves the root without the log's
 commits, or with earlier pages copied, or refuses it by another line. Under "Refused with no loss proved" below, it serves
 whole most roots of the first row and each root that a commit of its own left in the state of the second. No stored
-number tells it otherwise: a raise is a commit, and a commit writes over the log that the refusal keeps. So on a suspected root the copy of the data directory comes ahead of a word of any build.
+number tells it otherwise: a raise is a commit, and a commit writes over the log that the refusal keeps. So on a suspected
+root the copy of the data directory comes ahead of a word of any build.
 
 ## The cost
 
@@ -157,11 +158,20 @@ a debug build, against under a second. So the lead ruled the pieces of rule 3 be
 piece counted in pages of 4,096 bytes, 256 frames: the run then spans about one piece at the page of the record store and
 of the spool, and its 256 reads take about as long as one piece, 74 against 45 to 114 microseconds.
 
-What stays is a limit. The pieces read a hole at 9 to 12 GB a second, the page cache's rate on one thread. An open beside
-such a hole takes 12 seconds in an optimised build at a page of 512 bytes, 24 seconds at 1,024 and 116 seconds at 4,096,
-where the landed step read one header. Over two runs, one case at a time, the four cases took 13 to 15, 25 to 28, 25 to 26
-and 50 to 61 seconds in a debug build; the last one lays the log twice. A frame that the engine wrote holds a page number,
-so the test reaches a piece only over bytes that the engine did not write or that a volume lost.
+What stays is a limit: a start over a log with such a hole takes the times below ahead of its refusal or its open, where the
+landed step read one header. The pieces read a hole at 9 to 12 GB a second, the page cache's rate on one thread.
+
+| What was read, on the build host | Before | This build |
+|---|---|---|
+| an optimised loop of the two functions over a hole of 268,402,654 frames of 536, 1,048 and 4,120 bytes | one read | 12.2, 24.0 and 115.5 seconds |
+| the same loop over a written log of 2^28 bytes with no hole, warm, at 536 and 4,120 bytes a frame | one read | 0.14 and 0.02 seconds |
+| `a_log_past_the_frame_bound_is_refused_ahead_of_the_engine`, blob store, debug build | 0.20 seconds | 25 to 26 seconds |
+| `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, spool, debug build | 0.31 seconds | 25 to 28 seconds |
+| `open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages`, spool, debug build | 0.32 seconds | 13 to 15 seconds |
+| `a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes`, spool, debug build; it lays the log twice | 0.73 seconds | 50 to 61 seconds |
+
+The cases ran one at a time, this build's twice. A frame that the engine wrote holds a page number, so the test reaches a
+piece only over bytes that the engine did not write or that a volume lost. No write of the service makes such a hole.
 
 ## The limits
 
