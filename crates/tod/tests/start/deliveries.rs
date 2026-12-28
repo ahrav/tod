@@ -565,7 +565,7 @@ fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources()
             &[],
             &[("triage", "a")],
             &[("intake", "b")],
-            1,
+            2,
         ),
     ];
     for (name, ahead, then, late, notes) in rows {

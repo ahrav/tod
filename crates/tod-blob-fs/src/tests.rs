@@ -15348,6 +15348,28 @@ mod put_off {
     }
 
     #[test]
+    fn a_note_behind_a_long_step_holds_the_due_put_that_the_note_ahead_of_it_lets_through() {
+        for (name, noted) in [("put_off_step_noted", true), ("put_off_step_bare", false)] {
+            let mut burst = Burst::noted(name, Durability::Full, 0, 1);
+            burst.set(250);
+            if noted {
+                burst.store.arrivals();
+            }
+            burst.set_at_commit(499);
+            burst.put();
+            let bound = burst.store.lock().bound;
+            assert!(burst.length() < Some(bound), "{name}: below the bound");
+            let (frames, mark) = burst.log();
+            assert!(frames >= FRAMES, "{name}: {frames}");
+            assert_eq!(mark, if noted { 0 } else { frames }, "{name}: the mark");
+            assert_eq!(burst.store.notes(), 1 + u64::from(noted), "{name}");
+            burst.read_back();
+            drop(burst.store);
+            burst.dir.finish();
+        }
+    }
+
+    #[test]
     fn the_pass_at_the_bound_runs_inside_the_window() {
         let mut burst = Burst::noted("put_off_bound", Durability::Full, 0, 1);
         let (ahead, _) = burst.log();

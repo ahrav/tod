@@ -395,12 +395,11 @@ pub fn run(
             return 0;
         }
         let before = position(&stepper);
-        let noted_ahead = moved(&mut seen, before);
-        if noted_ahead {
+        if moved(&mut seen, before) {
             faults.blobs.arrivals();
         }
         let stepped = stepper.step();
-        let noted_held = stepper.took && !noted_ahead;
+        let noted_held = stepper.took;
         if noted_held {
             faults.blobs.arrivals();
         }

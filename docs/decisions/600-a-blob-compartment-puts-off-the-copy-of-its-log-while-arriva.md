@@ -45,22 +45,30 @@ to 30 ms at 1 MB.
    and of the pass. A store of `Durability::NoSync` takes the hold as one of `Full` does; the limits below state
    what that puts off there.
 6. **The caller.** `run` of `crates/tod/src/serve/run.rs` calls `arrivals` on the handle that the kernel's port writes
-   through, at one of three places. Each stands behind the puts of the step whose arrivals it notes.
+   through, at three places. Each place notes on its own signal, behind the puts of the step whose arrivals it notes.
    - *At the top of a pass, for a moved cursor of the worker's first source.* `run` reads that cursor's position ahead of
      each step, as it did, and keeps the last reading that answered. Where this reading is another position, a step since
      that one took arrivals in. A step behind which the loop does not read the position is noted here: one that does not
      read idle, one that is midway and one with a full page of a held source.
-   - *Directly behind the step, for the take-in of a held source.* `Stepper::step` keeps whether the answer of the take-in
-     that it already makes counts a delivery, stored or repeated. A page of repeats counts, since it moves the cursor and
-     stores nothing.
-   - *Behind an idle step, ahead of the wait, for a moved cursor of the first source.* The reading is the one that the
-     loop made there before to judge whether deliveries stand behind the page. It becomes the last reading that answered,
-     so the pass behind the wait does not note the same move again.
+   - *Directly behind the step, for a held source's take-in that consumed a delivery.* `Stepper::step` keeps whether the
+     answer of the take-in that it already makes counts a delivery, stored or repeated. A page of repeats counts, since it
+     moves the cursor and stores nothing. What the top of the pass noted does not bear on this note.
+   - *Behind an idle step, ahead of the wait, where the first source's cursor moved and the step made no held note.* The
+     reading is the one that the loop made there before to judge whether deliveries stand behind the page. It becomes the
+     last reading that answered, so the pass behind the wait does not note the same move again.
 
-   Where the top of a pass made a note, the held take-in of that pass makes none, and where the held take-in made one, the
-   reading behind the same idle step makes none. The first reading of a position, an unchanged position and a failed
-   reading make no note. No store is read more often than before: the position is read once at the top of a pass, and once
-   behind an idle step that is not midway and has no full page of a held source.
+   So a pass whose top notes a move of the first source and whose step takes a held source's delivery in makes two notes,
+   the second behind that delivery's puts. An idle step that takes both sources in makes one, since its two notes would
+   carry nearly the same instant. One move of the first source's cursor gives one note at most. The first reading of a
+   position, an unchanged position and a failed reading make no note. No store is read more often than before: the
+   position is read once at the top of a pass, and once behind an idle step that is not midway and has no full page of a
+   held source.
+
+   The draft of this entry held this sentence here: "Where the top of a pass made a note, the held take-in of that pass
+   makes none, and where the held take-in made one, the reading behind the same idle step makes none." Its second half
+   stands. Its first half is replaced, by the lead's ruling of 28 December 2026: behind a step of 250 ms or more it left
+   the held source's next put with an old note, so a due pass ran inside the burst, and whether it did hung on a delivery
+   of the other source one step earlier.
 
    The puts of the step that first takes a burst in stand outside this burst's window. Each source has its own page of 64
    arrivals. The worker's first source gives one chunk where a seeking pass claims a task right behind it, and otherwise
@@ -69,9 +77,9 @@ to 30 ms at 1 MB.
    reads make more chunks. A note of earlier arrivals can still hold these puts.
 
 **The two sources.** The worker's first source is `intake` on an unconfigured service and `triage` on a configured one,
-whose held source is `intake`. So an arrival under each source of a service is noted; for a held take-in in a pass whose
-top made a note, that note stands ahead of the step. No run writes into the compartment of `intake` on a configured
-service, so a put-off copy there lands behind the next arrival's first chunk.
+whose held source is `intake`. So an arrival under each source of a service is noted, also where one pass notes both. No
+run writes into the compartment of `intake` on a configured service, so a put-off copy there lands behind the next
+arrival's first chunk.
 
 **During a run** the worker takes the arrivals of its first source in once in 1,000 ms of the store's clock at most. The
 note of that take-in stands ahead of the wait and not at the wake. The age of the handle's last note at the reading behind
@@ -81,11 +89,16 @@ finds due runs as landed. On an unconfigured service no other source makes a lat
 
 On a configured service each step takes `intake` in ahead of the worker's pass, with no such spacing, and a delivery that it
 consumes, stored or repeated, makes its note behind the step. The note is the handle's, so while it is under 250 ms old it
-puts off the next due pass in the compartment of `triage` as in that of `intake`. It is as late as the step is long: a step
-can relay a provider call, whose deadline is 45,000 ms, and no wait stands behind such a step. A due reading under 250 ms
-behind that note is put off, however long ago the noted arrivals came. One at 250 ms or more behind the last note, as
-behind an idle wait, runs its pass. The first source's note is as late behind a step of 750 ms or more. The pass at the
-bound ends a put-off that such notes renew.
+puts off the next due pass in the compartment of `triage` as in that of `intake`.
+
+**How late a note can stand.** The note of either source stands behind the whole step that took its arrivals in, and its
+age counts from there. The held source's note is younger than its arrivals by the length of its step, up to 45 s behind a
+relayed provider call, whose deadline is 45,000 ms, and no wait stands behind such a step. The first source's note is
+younger than its arrivals in the same way. During a run its take-ins stand 1,000 ms apart or more, so that delay reaches
+its next take-in behind a step of 750 ms or more. A due reading under 250 ms behind the last note is put off, however long
+ago the noted arrivals came. So arrivals seconds apart can put off a due pass where such steps follow each other. The cost
+is a longer uncopied log under the same bound, and the truncating pass at the bound ends it. A due reading 250 ms or more
+behind the last note, as behind an idle wait of that length, runs its pass.
 
 ## The sentences of issue 600 that these places widen
 
@@ -93,12 +106,13 @@ Both stand in item 6 of the issue's scope and are for the decision panel to judg
 
 | Sentence of the issue | What holds now |
 |---|---|
-| "It keeps the last reading that answered a position, and where the reading ahead of this step is another position, it calls `arrivals` on `faults.blobs`, the adapter's handle that the kernel's port writes through, ahead of the step." | It does so for a step behind which the loop does not read the position: one that does not read idle, is midway or has a full page of a held source. The take-in of a held source is noted directly behind its own step, and a move of the first source's cursor under any other step is noted behind that step, ahead of any wait. |
+| "It keeps the last reading that answered a position, and where the reading ahead of this step is another position, it calls `arrivals` on `faults.blobs`, the adapter's handle that the kernel's port writes through, ahead of the step." | It does so for a step behind which the loop does not read the position: one that does not read idle, is midway or has a full page of a held source. The take-in of a held source is noted directly behind its own step, whatever the top of that pass noted, and a move of the first source's cursor under any other step is noted behind that step, ahead of any wait, by the held take-in's note where the step made one. |
 | "The first pass and a failed reading call nothing." | The first reading of a position and a failed reading call nothing. The first pass makes a note where its own step takes a held source's delivery in, or where the loop reads the position behind that step and it differs from the first reading. |
 
 The last sentence of that item is "The call is one pass late, so a burst's first chunk is not covered." A move of the first
 source's cursor is still noted one pass late where the loop does not read the position behind the step, and later where a
 reading fails. The first chunk is not covered, and it is no bound: rule 6 states by source what one step leaves uncovered.
+The count of notes is a point for the panel too: one pass can make two, one for each source.
 
 ## The sentences that read anew
 
@@ -150,18 +164,20 @@ the same rate with no note, and then one note a second.
 
 ## The cases
 
-The adapter's nine stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window,
-the window's end and a later note, the pass at the bound with the reading behind its put, two compartments under one
+The adapter's ten stand in `tests::put_off` of `crates/tod-blob-fs/src/tests.rs`: a put and a batch inside the window,
+the window's end and a later note, a due put below the bound that the note behind a long step holds and the note ahead of
+that step alone lets through, the pass at the bound with the reading behind its put, two compartments under one
 note, a first use inside the window, a batch whose own commit moves the clock to the window's end, a failed reading inside
 the window, the note's reading under the handle's lock, and the clock that the constructor sets. Each but the last plants
 the clock. The loop's three cases stand in `crates/tod/tests/serve.rs`: one reads `notes()` behind one delivery, one reads
 it at each put and finds the note ahead of the next step's put, and one reads it at each wait of a run whose peer asks
 nothing and finds the note ahead of the wait and no further one behind the wake. The case of a configured service stands
 in `crates/tod/tests/start/deliveries.rs` under the feature `agent`. It
-reads the notes of seven feeds. Six make one note: a delivery under `intake` alone, one under `triage` alone, a repeat
-under `intake`, a full page of one delivery and its repeats under `intake`, an idle step that takes both sources in, and a
-take-in of `intake` in the pass that notes a move of `triage`. A step that takes `intake` in and claims a task of `triage`
-makes two, one for each source. The unit case of `moved` stands in `run.rs`. No case sleeps or bounds a time.
+reads the notes of seven feeds. Five make one note: a delivery under `intake` alone, one under `triage` alone, a repeat
+under `intake`, a full page of one delivery and its repeats under `intake`, and an idle step that takes both sources in.
+Two make two notes, one for each source: a step that takes `intake` in and claims a task of `triage`, and a take-in of
+`intake` in the pass whose top notes a move of `triage`, where the case first finds its late delivery sent. The unit case
+of `moved` stands in `run.rs`. No case sleeps or bounds a time.
 
 No case lays a kill's image. The landed cases of the first use hold a log of uncopied frames, and the case of a first use
 inside the window opens a new handle on a sound log that a peer's connection keeps. The first use does not change.
@@ -192,13 +208,12 @@ inside the window opens a new handle on a sound log that a peer's connection kee
   panel rule on the form without the rows.
 - While a run is on, the hold ends by the age of the last note and not at each take-in, as the paragraph "During a run"
   states. With no later note a due pass at the next take-in of the first source runs as landed. A note of the held source
-  can put it off.
-- Where the top of a pass made a note, the held take-in of that pass has no note behind its puts. Where that step takes 250
-  ms or more, the next due reading can find the note old and run the pass while arrivals are taken.
+  can put it off, and so can a note of either source that stands late behind a long step.
 - Each compartment that the handle writes inside a window can hold a log up to the bound and one transaction. The service
   writes the compartment of `intake`, on a configured service that of `triage` too, and a pause puts one text into the
   store's own.
-- A stall of 250 ms between a note and the write behind it lets a pass through.
+- This entry does not promise that every put of a burst is held. A stall of 250 ms between a note and the write behind it
+  lets a pass through.
 - Where the reading behind an idle step fails, the next reading that answers makes the note, which can stand behind a wait
   of up to 5 s. Where the take-in of a held source fails ahead of a chunk that it knows committed, its puts make no note.
 - The first take-in over an empty spool moves the first source's cursor to the spool's base, which makes one note with no
