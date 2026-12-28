@@ -20,7 +20,7 @@ no row: the position that `IntakeSpool::last` of a later open reads.
   file, to read alone.
 - It runs the landed checks of that connection (`sound`, `fits` and `check`) ahead of its one query. Its errors are the
   landed ones: `NoSpoolFile`, `ApplicationId`, `Layout`, `Schema` and `Failed` with its step. A failed query, or a stored
-  position under 1, is `Failed` at "read the application id, the layout number and the base".
+  position under 1, is `Failed` at "read the source's positions".
 - It writes no byte of the three files and syncs nothing.
 - It checks no mode bit of the spool's directory or of `spool.db`, and a parent that is absent is `Failed` at "resolve the
   spool path", where the open answers `NoSpoolFile`. `judge_with` refuses a wrong mode of either path ahead of the call,
@@ -35,15 +35,16 @@ these two sentences in the function's rustdoc, so they stand here in its place, 
 
 `judge_with` runs the step behind the stores' open and the check of the blob root's handle, and ahead of the spool's open:
 
-1. It reads the cursor by `intake_root`, which the landed check uses too. Where the store holds no cursor of `intake`, or
-   its scope does not read as a root scope, the step judges nothing, and the landed check behind the opens answers.
+1. It reads the cursor of `intake` and its scope. An error on either lookup refuses the word with the reason `stores`,
+   the records directory and the error's text before the spool opens. If either record is absent or the pair does not
+   identify a well-formed root, the registration check behind the opens answers.
 2. It reads the last position by `last_as_found`. A failed read refuses the word with the reason `spool`, the spool's
    directory and the error's text, the form of a failed open of the spool.
 3. Where the cursor stands past that position it refuses the word with the reason `spool`, the spool's directory and the
    landed line, `the stored cursor <n> stands past the last position <m>`. The spool is not opened.
 
-`registered_in` of `crates/tod/src/serve/wire.rs` keeps its own test of the two positions, with the same line, behind
-the opens. No case reaches that line now. A build without that one test still refused such a cursor behind the opens
+`judge_with` in `setup.rs` and `registered_in` in `wire.rs` use `check_cursor` for the comparison and refusal.
+The check in `registered_in` stays behind the opens. A build without that check still refused such a cursor behind the opens
 with the reason `spool`, by the read of the deliveries under it. Each road of a word that judges a root passes
 `judge_with`: a start, and `tod status` and `tod replace-spool` on a stopped root. `tod pause`, `tod resume` and `tod
 cancel` open no spool and end as landed.

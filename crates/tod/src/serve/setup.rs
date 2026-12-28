@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
+use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
-    SourceId,
+    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Position, Scope, ScopeId,
+    SourceCursor, SourceId,
 };
 use tod_destination_file::{FileDestination, OpenError};
 use tod_intake_spool::IntakeSpool;
@@ -58,19 +59,36 @@ pub fn source() -> SourceId {
 /// `intake_root` returns the pair only when `scope.id` matches `cursor.scope`, differs from `ScopeId::STORE`, and
 /// `scope` is a well-formed root. Failed lookups also yield `None`.
 pub fn intake_root(store: &dyn RecordStore) -> Option<(SourceCursor, Scope)> {
-    let cursor = store.get(&Key::SourceCursor(source())).ok()??;
-    let Record::SourceCursor(cursor) = cursor.into_record() else {
-        return None;
+    read_intake_root(store).ok().flatten()
+}
+
+fn read_intake_root(store: &dyn RecordStore) -> Result<Option<(SourceCursor, Scope)>, PortError> {
+    let Some(Record::SourceCursor(cursor)) = store
+        .get(&Key::SourceCursor(source()))?
+        .map(|r| r.into_record())
+    else {
+        return Ok(None);
     };
-    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
-    let Record::Scope(scope) = scope.into_record() else {
-        return None;
+    let Some(Record::Scope(scope)) = store
+        .get(&Key::Scope(cursor.scope))?
+        .map(|r| r.into_record())
+    else {
+        return Ok(None);
     };
     let root = scope.id == cursor.scope
         && scope.id != ScopeId::STORE
         && scope.is_well_formed()
         && scope.parent.is_none();
-    root.then_some((cursor, scope))
+    Ok(root.then_some((cursor, scope)))
+}
+
+pub(super) fn check_cursor(spool: &Path, cursor: Position, last: Position) -> Result<(), Refusal> {
+    if cursor > last {
+        let (stored, last) = (cursor.get(), last.get());
+        let found = format!("the stored cursor {stored} stands past the last position {last}");
+        return Err(Refusal::new(Reason::Spool, spool.display(), found));
+    }
+    Ok(())
 }
 
 pub struct Opened {
@@ -532,14 +550,12 @@ fn judge_with(
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
     // `open_sole` empties the spool's log, so this check runs first and its refusal keeps the log's bytes.
-    if let Some((cursor, _)) = intake_root(&opened.records) {
+    if let Some((cursor, _)) =
+        read_intake_root(&opened.records).map_err(refused_at(Reason::Stores, data, RECORDS))?
+    {
         let last = IntakeSpool::last_as_found(&spool, &source())
             .map_err(refused(Reason::Spool, spool.display()))?;
-        if cursor.position > last {
-            let (stored, last) = (cursor.position.get(), last.get());
-            let found = format!("the stored cursor {stored} stands past the last position {last}");
-            return Err(Refusal::new(Reason::Spool, spool.display(), found));
-        }
+        check_cursor(&spool, cursor.position, last)?;
     }
     let spool = IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let at = || refused(Reason::Sink, sink.display());
@@ -580,6 +596,77 @@ mod tests {
 
     use super::{compartments, private, restoring, stated, unmade};
     use crate::stores::{self, Scratch};
+
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn an_interrupted_registration_read_keeps_the_spool_log() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{HostFns, RECORDS, SPOOL, SqliteStore, judge_with};
+        use crate::load;
+        use rusqlite::{Connection, config::DbConfig};
+
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-interrupted").expect("a new scratch directory");
+        let (run, opened) = load::open_on_host(case.path()).expect("a built root");
+        let cursor = load::cursor(&*opened.records).expect("the cursor");
+        drop(opened);
+        let data = run.path().join("var/tod/data");
+        let spool = data.join(SPOOL);
+        let edit = Connection::open(spool.join(tod_intake_spool::FILE_NAME)).expect("the spool");
+        edit.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        let version: i64 = edit
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        edit.pragma_update(None, "user_version", version).unwrap();
+        drop(edit);
+        let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+        let before = fs::read(&log).expect("the spool log");
+        assert!(before.len() > 32, "a log with frames");
+        let judged = judge_with(
+            &data,
+            fs::metadata(&data).unwrap().uid(),
+            &load::host_clock(),
+            stores::lock(&data).expect("the lease"),
+            HostFns::system(),
+            |data, clock| {
+                let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
+                drop(records);
+                let mut db =
+                    Connection::open(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME)).unwrap();
+                let armed = Arc::new(AtomicBool::new(false));
+                let interrupt = armed.clone();
+                db.progress_handler(1, Some(move || interrupt.swap(false, Ordering::Relaxed)))
+                    .unwrap();
+                let records = SqliteStore::from_connection(db, clock).unwrap();
+                armed.store(true, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_err());
+                assert!(records.fault().is_none());
+                assert!(load::cursor(&records).is_ok());
+                armed.store(true, Ordering::Relaxed);
+                Ok(stores::Stores { records, blobs })
+            },
+            |_| Ok(()),
+        );
+        let result = judged.map(drop);
+        assert!(
+            fs::read(&log).expect("the spool log") == before,
+            "the interrupted lookup must preserve the spool log"
+        );
+        let refused = result.expect_err("an interrupted pre-open lookup");
+        assert!(
+            refused.to_string().starts_with(&format!(
+                "stores: {}: unavailable:",
+                data.join(RECORDS).display()
+            )),
+            "{refused}"
+        );
+        load::removed(&run, cursor.compartment).expect("the root's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()]).unwrap();
+    }
 
     #[cfg(feature = "host-os")]
     #[test]
