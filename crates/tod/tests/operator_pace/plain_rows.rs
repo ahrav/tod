@@ -4295,6 +4295,32 @@ fn passes_of(side: &Side) -> Option<u64> {
     read["passes"].as_u64()
 }
 
+fn service_pid(side: &Side) -> Option<u64> {
+    let (_, body) = side.call(&get("/v1/health")).ok()?;
+    let read: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    Some(read["pid"].as_u64()?).filter(|pid| *pid > 0)
+}
+
+fn write_count(pid: u64) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    let line = text.lines().find_map(|line| line.strip_prefix("syscw: "));
+    line.and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn last_write(pid: u64, quiet: Duration, poll: Duration) -> Instant {
+    let (mut seen, mut last) = (write_count(pid), Instant::now());
+    while last.elapsed() < quiet {
+        let now = write_count(pid);
+        if now != seen {
+            seen = now;
+            last = Instant::now();
+        }
+        std::thread::sleep(poll);
+    }
+    last
+}
+
 fn pass_times(label: &str, kept: Option<&Path>) {
     let chunks = knob("TOD_PLAIN_TIMES_CHUNKS", 101);
     let (each, senders) = (
@@ -4317,17 +4343,38 @@ fn pass_times(label: &str, kept: Option<&Path>) {
     );
     let mut fed = Vec::new();
     let (mut all_posted, mut all_whole) = (Vec::new(), Vec::new());
+    let quiet = knob("TOD_PLAIN_TIMES_QUIET_MS", 0);
+    let pid = service_pid(&side).filter(|_| quiet > 0);
+    println!(
+        "{label}: pass-times: the end of a chunk is read as {}",
+        match pid {
+            Some(pid) => format!(
+                "the last change of the count of write calls of the process {pid}, by /proc, ahead of {quiet} ms \
+                 with no change"
+            ),
+            None => "the health document with no pending arrival and no lease held".to_owned(),
+        }
+    );
     let began = Instant::now();
     for nth in 0..chunks {
         let ahead = passes_of(&side).unwrap_or(0);
         let from = Instant::now();
         let keys = posts_by(&side, &format!("t{nth}"), each, senders, &mut fed);
         let posted = from.elapsed().as_micros();
-        let until = Instant::now() + Duration::from_secs(120);
-        while !at_rest(&side) && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(poll));
-        }
-        let whole = from.elapsed().as_micros();
+        let whole = if let Some(pid) = pid {
+            let last = last_write(
+                pid,
+                Duration::from_millis(quiet),
+                Duration::from_micros(poll),
+            );
+            last.duration_since(from).as_micros()
+        } else {
+            let until = Instant::now() + Duration::from_secs(120);
+            while !at_rest(&side) && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(poll));
+            }
+            from.elapsed().as_micros()
+        };
         let passes = passes_of(&side).unwrap_or(0).saturating_sub(ahead);
         all_posted.push(posted);
         all_whole.push(whole);
