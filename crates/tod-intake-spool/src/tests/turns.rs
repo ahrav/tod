@@ -10,7 +10,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Intake;
 
 use super::unsynced::owned;
-use super::{AFTER_METADATA, BASE, arrival, at, case, counted, other, short, source};
+use super::{AFTER_METADATA, BASE, arrival, at, case, counted, other, pragma, short, source};
 use crate::{FILE_NAME, Indexed, IntakeSpool, RELEASED, Share, sidecar};
 
 const GUARD: Duration = Duration::from_secs(10);
@@ -122,6 +122,14 @@ fn seen(share: &Share, read: impl Fn(&mut Indexed) -> bool) {
     }
 }
 
+/// Nextest isolates each case in its own process. In a shared process, `Gate::drop` in another case calls
+/// `RELEASED.notify_all` when it releases the calling thread's gate, which can wake the waiting acknowledgement early.
+fn free_with_no_wake_behind_a_waiting_ack(share: &Share) {
+    seen(share, |entry| {
+        entry.acks == 1 && entry.gate.take().is_some()
+    });
+}
+
 fn busy<T>() -> Result<T, PortError> {
     let text = "begin the write failed with code 5";
     Err(PortError::new(PortErrorKind::Unavailable, text))
@@ -147,6 +155,11 @@ fn an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_and_leaves_the_
         ),
         (busy(), false, (None, vec![planted], 0)),
         "the append answers busy with its handle kept, the gate free and the earlier asker in the queue"
+    );
+    assert_eq!(
+        pragma(&handle, "busy_timeout"),
+        20,
+        "the handle keeps its busy timeout behind the busy answer at the gate"
     );
     share.with(|entry| entry.queue.clear());
     assert_eq!(
@@ -292,7 +305,7 @@ fn an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one
     }
     let (zero, second) = (
         joined(&dir, Duration::ZERO),
-        joined(&dir, Duration::from_secs(1)),
+        joined(&dir, Duration::from_secs(3)),
     );
     let (share, planted) = (share(&dir), elsewhere());
     share.with(|entry| entry.queue.push(planted));
@@ -306,14 +319,17 @@ fn an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one
         entry.gate = Some(planted);
     });
     assert_eq!(
-        (ack(&zero, 2).within(), zero.is_dead(), state(&share)),
-        (busy(), false, (Some(planted), Vec::new(), 0)),
-        "a zero timeout at a held gate keeps its handle and leaves no waiter"
+        (
+            ack(&zero, 2).within(),
+            zero.is_dead(),
+            pragma(&zero, "synchronous"),
+            state(&share)
+        ),
+        (busy(), false, 2, (Some(planted), Vec::new(), 0)),
+        "a zero timeout at a held gate keeps its handle, at the level FULL, and leaves no waiter"
     );
     let waiting = ack(&second, 2);
-    seen(&share, |entry| {
-        entry.acks == 1 && entry.gate.take().is_some()
-    });
+    free_with_no_wake_behind_a_waiting_ack(&share);
     assert_eq!(
         (waiting.within(), state(&share)),
         (Ok(()), IDLE),
@@ -369,9 +385,7 @@ fn an_append_that_finds_the_gate_free_stands_back_for_a_waiting_ack() {
     let holder = elsewhere();
     share.with(|entry| entry.gate = Some(holder));
     let acked = ack(&acking, 1);
-    seen(&share, |entry| {
-        entry.acks == 1 && entry.gate.take().is_some()
-    });
+    free_with_no_wake_behind_a_waiting_ack(&share);
     let appended = append(&producer, "b");
     seen(&share, |entry| {
         entry.gate.is_none() && entry.queue.len() == 1 && entry.acks == 1
@@ -402,9 +416,7 @@ fn an_append_that_stands_back_takes_the_free_gate_at_its_timeout() {
     let holder = elsewhere();
     share.with(|entry| entry.gate = Some(holder));
     let acked = ack(&acking, 1);
-    seen(&share, |entry| {
-        entry.acks == 1 && entry.gate.take().is_some()
-    });
+    free_with_no_wake_behind_a_waiting_ack(&share);
     assert_eq!(
         (
             append(&producer, "b").within(),

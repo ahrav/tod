@@ -82,22 +82,36 @@ The ticket asked for a bound on the loop's turn: an acknowledgement at a held ga
 ms behind the last wake where the appends end. The lead's ruling of 27 December 2026 leaves both constants out. The
 rows are an outside search's preview on scratch forms, one run each where one figure stands. They are no promise and no
 measurement of this change. A day is 86,400 events that 16 sources lay without pause on a root of 50,000 events, read
-until all are level.
+until all are level. The default branch's row was read at `8257a110fe50`. The day of 1,140.0 s and the days of both
+bounds were read at `4184deea1a34`.
 
 | The form | Seconds to level | A post's longest while the events are laid |
 |---|---|---|
-| The default branch at `8257a110fe50` | 1,229.1 | 63.5 ms |
+| The default branch | 1,229.1 | 63.5 ms |
 | A turn with no bound, two days | 1,140.4 and 1,140.0 | 286.7 and 264.2 ms |
 | One turn in 4 appends | 1,138.2 | 275.0 ms |
 | One turn in 16 appends | 1,160.1 | 49.6 ms |
 
-- Beside the three other forms of the same cycle, the lay held 36 seconds with a post over 100 ms.
-- Where the blob compartment's copy pass was put off while arrivals came, no second of three lays held such a post.
-- Under that put-off, a bound of 16 or of 24 appends left the listener's side as it was and took passes from the
-  loop.
+The last column is the longest post of each day. It shows the direction of the cost and no share of the posts. This
+entry holds no percentile of them.
 
-So the bound costs the loop its turns and gives the listener nothing once the copy pass is put off, and the put-off
-is a ticket of its own. Where the put-off does not land, the bound returns as a ticket of its own.
+- In these rows the bound of 16 is the better one for a post's longest: 49.6 ms against 286.7 and 264.2 ms with no
+  bound.
+- The turn with no bound, beside the three other forms of the same cycle, held 36 seconds with a post over 100 ms while
+  the events were laid.
+- Where the blob compartment's copy pass was put off while arrivals came, no second of three lays held such a post.
+  Issue 600 states the longest post of three such lays: 46.8, 46.3 and 31.6 ms.
+- Under that put-off, the search read a bound of 16 and of 24 appends. The listener's side stayed as it was, and the
+  loop lost passes. This entry holds no figure of those runs: no seconds to level, no longest post, no count of
+  passes and no count of runs.
+
+The ruling rests on the last point: once the copy pass is put off, the bound costs the loop its turns and gives the
+listener nothing. That is an outside preview of a build that this change does not hold. The put-off is issue 600, which
+builds another form than the search's. Where issue 600 does not land, the bound returns as a ticket of its own.
+
+The effect of this change on the service is unmeasured: no reading of this build stands with posts against a started
+service. The measures `burst_intake` and `oldest_pending_age` come from one thread on one handle, so neither reaches the
+wait at a held gate.
 
 ## Other forms weighed
 
@@ -120,12 +134,12 @@ a scratch copy.
 | Row | Case | Red on |
 |---|---|---|
 | G1 | `is_dead_answers_during_a_call_in_flight_and_reads_the_call_s_end_behind_it` | the question under the handle's mutex; a flag that is never stored; a flag stored at a call's entry alone |
-| G6 | `an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_and_leaves_the_queue_as_it_stood` | a gate that lets an append pass one that asked ahead of it; the newest asker first |
+| G6 | `an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_and_leaves_the_queue_as_it_stood` | a gate that lets an append pass one that asked ahead of it; the newest asker first; a busy answer at the gate that leaves the handle's busy timeout at 0 |
 | G7 | `an_append_that_waits_goes_on_where_the_gate_s_holder_unwinds` | no wake where the holder ends by a panic |
 | G8 | `a_zero_timeout_at_a_gate_that_no_thread_gives_back_answers_busy_and_queues_nothing` | a timeout that no longer answers |
 | B1 | `a_waiting_ack_takes_the_first_release_and_the_appends_follow_in_the_order_they_asked` | an acknowledgement in the order of asking; the newest asker first; a wake that reaches one waiter |
 | B2 | `a_waiting_ack_goes_on_at_a_release_that_no_append_waits_for` | a release that wakes the front of the queue alone |
-| B3 | `an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one` | busy at a free gate where the time has passed |
+| B3 | `an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one` | busy at a free gate where the time has passed; a busy answer at the gate that leaves the handle's level at `NORMAL` |
 | B4 | `an_ack_waits_at_no_gate_that_it_finds_free` | an acknowledgement that waits at a free gate for a wake, and one that waits 1 ms there |
 | B5 | `an_append_that_finds_the_gate_free_stands_back_for_a_waiting_ack` | an append that does not stand back |
 | none | `an_append_that_stands_back_takes_the_free_gate_at_its_timeout` | an append that stood back and answers busy at its timeout |
@@ -137,9 +151,14 @@ below. A file's flag that is never set is red in the landed case
 `handles_that_joined_ahead_of_the_mark_close_at_their_next_call`. A question that closes a lowered handle is red in the
 row `poll-first`. B1 has one append that asks ahead of the acknowledgement and three behind it. With no append ahead of
 it, an acknowledgement in the order of asking takes the first release too, and a wake that reaches one waiter reaches
-it first. B5 and the case of the append that stands back until its timeout free the gate by hand with no wake, so they
-rest on no other wake of `RELEASED` in the process. They are judged under nextest, which gives each case a process of
-its own.
+it first.
+
+Six cases need a process in which no other case releases a gate, since every spool file of a process shares `RELEASED`.
+B5, the third scene of B3 and the case of the append that stands back until its timeout free the gate by hand with no
+wake. The red runs of G7, B1 and B2 need a waiter that no other release wakes. Nextest gives each case a process of its
+own, and the six are judged there. Under plain `cargo test` a sibling case's release can wake such a waiter early. B5
+can then fail on correct code, and each of the others can pass without the step that it holds. So a run of that form is
+no verdict on them. The system can also wake a waiter with no notification, and no case rules that out.
 
 Two landed cases change:
 
@@ -311,16 +330,20 @@ wake. The other counts stand.
   free takes it ahead of the appends that wait. A thread that acknowledges again and again with no work between two
   calls can so keep an append waiting up to the append's timeout. The service's loop does the work of a step between
   two acknowledgements.
+- Two or more threads that acknowledge again and again, each through a handle of its own, can have an acknowledgement
+  waiting at every release. An append then goes on only at its own timeout: it takes a gate that is free at that
+  instant and answers busy at a held one. The service acknowledges from one thread.
 - An acknowledgement whose timeout is shorter than the hold it meets reads busy. The service's timeout is 5 s.
-- The listener's tail is the price of a loop that takes the spool while posts arrive. No call holds the gate long: over
-  156,400 posts of the outside search one hold reached 50 ms. In the slow seconds the loop's syncs of the blob
-  compartment's main file share the volume with the appends' syncs of the spool's log. The posts then wait at
-  `appending`.
+- The listener's tail is the price of a loop that takes the spool while posts arrive. The length of a hold and the
+  posts' wait are unread on this build. In the outside search, whose form also held an acknowledgement at a free gate,
+  one hold over 156,400 posts reached 50 ms. In its slow seconds the loop's syncs of the blob compartment's main file
+  shared the volume with the appends' syncs of the spool's log, and the posts waited at `appending`.
 - The last close can mark the file where its open or its sync of the emptied log fails. That mark sets no flag. A
   handle that joined inside that close reads `false` until its next call, which answers the closed handle's text.
 - No case plants a holder that ends without a return or an unwind. Such a gate answers each asker busy at its timeout.
-- B4 reads the entry again and again beside twenty acknowledgements. A build that waits a moment at a free gate and
-  counts itself nowhere passes it.
+- B4 samples. Its second thread reads the entry again and again beside twenty acknowledgements. A build that waits a
+  moment at a free gate and counts itself turns the case red only where a read falls inside a wait. A build that counts
+  itself nowhere passes it.
 - No case tells the wake that an append gives where it leaves the queue at its timeout. From the code, no waiter rests
   on it: an append leaves only a held gate, whose release wakes every waiter, or a place behind an earlier append.
 - Untested, each a later row: a second process at the spool; `appending` handed on in the order of arrival; fewer than

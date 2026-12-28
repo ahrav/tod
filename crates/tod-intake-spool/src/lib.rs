@@ -135,11 +135,13 @@ impl Kept for Connection {}
 /// that uses the handle's connection answers `Unavailable`, and the caller opens a new handle;
 /// [`IntakeSpool::replacement`] uses the base the handle holds in memory. A busy lock or [`LOG_FULL`] leaves the
 /// handle usable if its transaction ended and the synchronous level reads back as `FULL`.
+/// When `entry.faulted` is set, the next `lock` of each handle on that file drops the handle's connection.
 /// The handle also closes after a commit whose threshold checkpoint fails to read or restore the busy timeout,
 /// and after a busy lock, a refusal or a full answer whose rollback leaves the transaction open.
 /// After a commit, a failed `wal_checkpoint(NOOP)` query or a `wal_checkpoint(FULL)` statement that `checkpoint`
 /// answers as `Checkpoint::Failed` leaves the handle usable, and the call returns its committed result.
 /// Calls that share a connection run one at a time. The busy timeout starts after the call acquires the handle.
+/// When `connection.indexed` is `Some`, time spent in `Share::turn` counts toward the `BEGIN IMMEDIATE` retry timeout.
 /// Use a separate handle per producer thread to avoid waiting for the handle.
 /// On drop, a handle claims `entry.gate` when `entry.owned()` is true, `entry.closing` equals `entry.shares`,
 /// `entry.faulted` is false and `entry.gate` is `None`, and then calls `run_checkpoint` with `truncate_sql`,
@@ -150,6 +152,7 @@ impl Kept for Connection {}
 /// `_gate` guard releases `entry.gate` when `IntakeSpool::drop` returns, before the connection closes.
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
+    // `dead` stays set once a call leaves `connection` empty.
     dead: AtomicBool,
     // Handles with the same `Indexed` entry share its `fault_flag`.
     fault_flag: Arc<AtomicBool>,
@@ -197,6 +200,8 @@ struct Indexed {
     index: Option<File>,
     lowered: bool,
     faulted: bool,
+    /// `meets` sets the shared `fault_flag` when `faulted` is true. After `Checkpoint::Complete` on last close, a
+    /// failed log open or `log_sync` sets only `faulted` when `lowered` is true.
     fault_flag: Arc<AtomicBool>,
     gate: Option<std::thread::ThreadId>,
     /// `queue` stores each waiting append's thread ID in `gate` request order.
@@ -250,18 +255,19 @@ impl Share {
     /// `entry.queue`. An acknowledgement takes an unowned gate at once. An append takes an unowned gate when
     /// `entry.queue` is empty or the caller is first, provided `entry.acks` is zero or the append's timeout has
     /// expired.
-    fn turn(&self, ack: bool, started: std::time::Instant, timeout: Duration) -> Option<bool> {
+    fn turn(&self, asker: Asker, started: std::time::Instant, timeout: Duration) -> Option<bool> {
         let me = std::thread::current().id();
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = list.entry(self.0).or_default();
+        // A nested call returns ahead of `queue` and `acks`, so a thread that holds the gate never waits for itself.
         if entry.gate == Some(me) {
             return Some(entry.faulted);
         }
-        if ack {
-            entry.acks += 1;
-        } else {
-            entry.queue.push(me);
+        match asker {
+            Asker::Append => entry.queue.push(me),
+            Asker::Ack => entry.acks += 1,
         }
+        let ack = asker == Asker::Ack;
         loop {
             let entry = list.entry(self.0).or_default();
             let may_take = entry.gate.is_none() && (ack || entry.queue.first() == Some(&me));
@@ -272,8 +278,10 @@ impl Share {
                 timeout.saturating_sub(started.elapsed())
             };
             if left.is_zero() {
-                entry.acks -= usize::from(ack);
-                entry.queue.retain(|asked| *asked != me);
+                match asker {
+                    Asker::Append => entry.queue.retain(|asked| *asked != me),
+                    Asker::Ack => entry.acks -= 1,
+                }
                 if may_take {
                     entry.gate = Some(me);
                     return Some(entry.faulted);
@@ -282,12 +290,21 @@ impl Share {
                 RELEASED.notify_all();
                 return None;
             }
+            // `RELEASED` serves every file, so releasing another file's `gate` can wake this waiter.
             let woken = RELEASED.wait_timeout(list, left);
             list = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    Append,
+    Ack,
+}
+
+/// `Gate::drop` releases the keyed file's `entry.gate` only if the dropping thread owns it, and then calls
+/// `notify_all`, because waiters of every file share `RELEASED`. `Gate(None)` leaves all gates unchanged.
 struct Gate(Option<(u64, u64)>);
 
 impl Drop for Gate {
@@ -1009,7 +1026,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused("the arrival names more than 65,280 subjects"));
             }
             let subjects: Vec<u8> = arrival.subjects().iter().flat_map(|id| id.to_bytes()).collect();
-            let write = begin(connection, false)?;
+            let write = begin(connection, Asker::Append)?;
             // Under the write lock, `range` checks the source row and tests for a conflicting delivery in one
             // snapshot, so the position after `last` holds no delivery when the row passes.
             let (last, acked) = self.range(&write, source)?;
@@ -1427,6 +1444,7 @@ impl Intake for IntakeSpool {
 
     /// Repeated acknowledgements return before taking the write lock.
     /// An advancing acknowledgement updates the cursor and deletes the covered deliveries in one transaction.
+    /// `Share::turn` gives an advancing acknowledgement an unowned gate at once.
     /// If the reserve exceeds the available log space, `ack` attempts a truncating checkpoint.
     /// A completed checkpoint permits one retry. A blocked checkpoint leaves the cursor and deliveries unchanged.
     /// The handle closes if rollback leaves the transaction open.
@@ -1449,7 +1467,7 @@ impl Intake for IntakeSpool {
                     .execute_batch("PRAGMA synchronous = NORMAL")
                     .map_err(Fault::engine(LOWER))?;
             }
-            let write = begin(connection, true)?;
+            let write = begin(connection, Asker::Ack)?;
             let (last, acked) = self.range(&write, source)?;
             if through > last || through <= acked {
                 write.rollback().map_err(Fault::engine(UNDO))?;
@@ -1770,7 +1788,7 @@ fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u3
     (first, second)
 }
 
-fn begin(connection: &LiveConnection, ack: bool) -> Result<Transaction<'_>, Fault> {
+fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, Fault> {
     let timeout = timeout(connection).map_err(Fault::engine(TIMEOUT))?;
     connection
         .busy_timeout(Duration::ZERO)
@@ -1778,7 +1796,7 @@ fn begin(connection: &LiveConnection, ack: bool) -> Result<Transaction<'_>, Faul
     let started = std::time::Instant::now();
     let held = || rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None);
     let share = connection.indexed.as_ref();
-    let begun = match share.map(|share| share.turn(ack, started, timeout)) {
+    let begun = match share.map(|share| share.turn(asker, started, timeout)) {
         Some(Some(true)) => return Err(Fault::Closed),
         Some(None) => Err(held()),
         None | Some(Some(false)) => loop {
