@@ -23,6 +23,18 @@ fn start(case: &Case) -> u8 {
     support::entry(support::line(), case.root(), host)
 }
 
+#[test]
+fn a_rejected_agent_leaves_the_stop_signals_available() {
+    let case = Case::new("serve-rejected-agent");
+    let mut names = tod::serve::agent::Names::default();
+    names[0] = Some(OsString::from("relative"));
+    let status = tod::serve::start(support::line(), case.root(), Default::default(), names);
+    assert_eq!(status, 1);
+    assert!(!case.layout().tod().exists());
+    tod::serve::Host::system().expect("the stop signals remain available after rejection");
+    case.finish();
+}
+
 fn stderr(ran: &support::Ran) -> String {
     String::from_utf8_lossy(&ran.stderr).into_owned()
 }
@@ -500,7 +512,7 @@ fn child() {
     #[cfg(target_os = "linux")]
     let before = (role == "bind").then(stderr_handles);
     let _full = (role == "no user").then(filled);
-    let status = tod::serve::entry(words, &root, host, references, &client);
+    let status = tod::serve::entry(words, &root, host, references, &client, Default::default());
     #[cfg(target_os = "linux")]
     if before.is_some_and(|before| stderr_handles() != before) {
         std::process::exit(77);
@@ -870,7 +882,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 8] = [
+    const READS: [(&str, &str); 17] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -882,6 +894,15 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT_ENV\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_UNIT_WRAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_SPEND_CAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL_REGIONS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_REGION_UNITS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -1019,7 +1040,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -1901,8 +1922,11 @@ mod sv_16_the_peer_asks_twice {
             "runner_child",
         ];
         let module = ["descriptors::", "mod descriptors"];
-        assert_eq!(named(&found, &items), ["descriptors.rs", "peer/host.rs"]);
-        assert_eq!(named(&found, &module), ["lib.rs"]);
+        assert_eq!(
+            named(&found, &items),
+            ["descriptors.rs", "peer/host.rs", "serve/agent.rs"]
+        );
+        assert_eq!(named(&found, &module), ["lib.rs", "serve/agent.rs"]);
         let at = |file: &str| src.join(file).display().to_string();
         let moved = [
             (at("serve/descriptors.rs"), "ChildRunner".to_owned()),
@@ -1914,14 +1938,22 @@ mod sv_16_the_peer_asks_twice {
 
     #[test]
     fn the_entry_takes_no_runner_and_no_peer() {
-        let entry: fn(Vec<OsString>, &Path, tod::serve::Host, tod::serve::References, &Path) -> u8 =
-            tod::serve::entry;
+        type Entry = fn(
+            Vec<OsString>,
+            &Path,
+            tod::serve::Host,
+            tod::serve::References,
+            &Path,
+            tod::serve::agent::Names,
+        ) -> u8;
+        let entry: Entry = tod::serve::entry;
         let tod::serve::Host {
             store_clock: _,
             wait: _,
             wake: _,
             stop_asked: _,
             stops: _,
+            on_launch: _,
             fns: _,
             read_deadline,
             read_wait: _,
@@ -2853,6 +2885,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3111,6 +3144,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3209,6 +3243,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3428,6 +3463,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer: intake,
@@ -7161,6 +7197,7 @@ mod sv_27_the_listeners_rows {
             host,
             references,
             program,
+            Default::default(),
         );
         (status, support::words_of(&written))
     }
@@ -7412,6 +7449,7 @@ mod sv_27_the_listeners_rows {
             host,
             support::references(),
             stand_in.program(),
+            Default::default(),
         );
         assert_eq!(
             (status, support::words_of(&written)),
@@ -9968,6 +10006,14 @@ mod the_status_judges_a_root_as_a_start_does {
 
     const FAILED: &str = "tod status: the stores did not open: ";
     const OWN: u64 = tod_core::records::FORM_LEVEL.get();
+    const INDEX: &str = "the main file and its log are not of one life (index): a page that the index counts as \
+                         copied does not stand in the main file as its frame in the log holds it; the volume lost \
+                         writes, or the files were put back from copies of two ages; lay the whole directory of \
+                         one copy";
+    const TAIL: &str = "the main file and its log are not of one life (tail): the main file does not hold the \
+                        pages that the last whole pass of this log wrote, and events handled ahead of that pass \
+                        may be absent from this volume; the volume lost writes, or the files were put back from \
+                        copies of two ages; lay the whole directory of one copy";
 
     pub(super) fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
@@ -10073,6 +10119,34 @@ mod the_status_judges_a_root_as_a_start_does {
         let line = format!("{FAILED}stores: {}: {found}\n", records.display());
         assert_eq!((word.status.code(), stderr(&word)), (Some(1), line));
         assert!(word.stdout.is_empty(), "{word:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn tod_status_on_a_store_that_is_no_service_root_raises_each_source_beside_triage() {
+        let case = Case::new("status-plain-triage");
+        let root = case.root().join("plain");
+        let made = tod::stores::create(&root).expect("both stores are made");
+        let at = Timestamp::from_millis(START);
+        let scope = ScopeId::mint(at, 1).expect("a scope's id");
+        for name in ["intake", "triage"] {
+            let name = SourceId::new(name).expect("a source's name");
+            let cursor = SourceCursor::new(name, 60_000, scope, CompartmentId::of(scope), at);
+            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            made.records.commit(put).expect("a source cursor");
+        }
+        drop(made);
+        let ran = word("status", &root, None);
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(0), String::new()));
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let alerts: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("alert "))
+            .collect();
+        let onset = START + 60_000;
+        let stale = ["intake", "triage"]
+            .map(|name| format!("alert kind=stale subject={name} onset_ms={onset} recorded=yes"));
+        assert_eq!(alerts, stale, "{out}");
         case.finish();
     }
 
@@ -10670,10 +10744,14 @@ mod the_status_judges_a_root_as_a_start_does {
         files.into_iter().map(read).collect()
     }
 
+    fn beside(main: &Path, suffix: &str) -> std::path::PathBuf {
+        let mut path = main.as_os_str().to_owned();
+        path.push(suffix);
+        path.into()
+    }
+
     fn log_of(main: &Path) -> std::path::PathBuf {
-        let mut log = main.as_os_str().to_owned();
-        log.push("-wal");
-        log.into()
+        beside(main, "-wal")
     }
 
     fn write_and_keep_the_log(main: &Path, sql: &str) {
@@ -10904,23 +10982,19 @@ mod the_status_judges_a_root_as_a_start_does {
                 .then_some("tail")
         };
         let rows = [
-            (of_records, "index", Reason::Stores, &records),
-            (of_spool, "tail", Reason::Spool, &spool),
+            (of_records, INDEX, Reason::Stores, &records),
+            (of_spool, TAIL, Reason::Spool, &spool),
         ];
         let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
-        for (read_pair, read, reason, main) in rows {
+        for (read_pair, found, reason, main) in rows {
             let fns = tod::serve::host::HostFns {
                 read_pair,
                 ..tod::serve::host::HostFns::system()
             };
             let lease = tod::stores::lock(&data).expect("the root's lease");
             let judged = tod::serve::setup::judge(&data, user(&case), &clock, lease, fns);
-            let found = format!(
-                "the main file and its log are not of one life ({read}); \
-                 lay the whole directory of one copy"
-            );
             let refusal = Refusal::new(reason, main.display(), found);
-            assert_eq!(judged.map(drop), Err(refusal), "{read}");
+            assert_eq!(judged.map(drop), Err(refusal), "{found}");
         }
         case.finish();
     }
@@ -11068,6 +11142,807 @@ mod the_status_judges_a_root_as_a_start_does {
             assert!(bytes_under(&data) == laid, "{name} changed a file");
         }
         case.finish();
+    }
+
+    mod a_volume_that_loses_writes {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::fs::File;
+        use std::io;
+        use std::ops::Range;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        use std::path::PathBuf;
+        use tod::serve::host::HostFns;
+        use tod::serve::setup;
+        use tod_core::ports::intake::Intake;
+        use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind};
+        use tod_intake_spool::IntakeSpool;
+        use tod_store_sqlite::SqliteStore;
+
+        thread_local! {
+            static VOLUME: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+            static ADVICES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        /// The three files' bytes: the main file, the log and the index.
+        struct Image([Vec<u8>; 3]);
+
+        impl Image {
+            fn of(main: &Path) -> Self {
+                let read = |end| fs::read(beside(main, end)).expect("a file of the store");
+                Self(["", "-wal", "-shm"].map(read))
+            }
+
+            fn lay(&self, main: &Path) {
+                for (end, bytes) in ["", "-wal", "-shm"].into_iter().zip(&self.0) {
+                    let path = beside(main, end);
+                    fs::write(&path, bytes).expect("a file of the image");
+                    mode(&path, 0o600);
+                }
+            }
+        }
+
+        fn holds(main: &Path, stands: &[u8], logged: &[u8]) {
+            let files = [(main.to_path_buf(), stands), (log_of(main), logged)];
+            VOLUME.set(files.map(|(path, bytes)| (path, bytes.to_vec())).to_vec());
+        }
+
+        fn advised(file: &File) -> io::Result<PathBuf> {
+            fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        }
+
+        fn from_the_volume(file: &File) -> io::Result<bool> {
+            let path = advised(file)?;
+            let cached = usize::try_from(file.metadata()?.len()).expect("a length");
+            VOLUME.with_borrow(|volume| {
+                let kept = volume.iter().find(|(name, _)| *name == path);
+                let (_, kept) = kept.expect("a file whose volume's bytes the case names");
+                assert!(kept.len() <= cached, "{path:?}: {cached} cached bytes");
+                let mut bytes = kept.clone();
+                bytes.resize(cached, 0);
+                file.write_all_at(&bytes, 0)?;
+                Ok(true)
+            })
+        }
+
+        fn counted(file: &File) -> io::Result<bool> {
+            ADVICES.set(ADVICES.get() + 1);
+            from_the_volume(file)
+        }
+
+        fn fns() -> HostFns {
+            HostFns {
+                sole: |path| {
+                    let file = File::options().read(true).write(true).open(path);
+                    file.map(Some)
+                },
+                advise: from_the_volume,
+                leased: |_| Ok(true),
+                ..HostFns::system()
+            }
+        }
+
+        fn judged_by(case: &Case, fns: HostFns) -> Result<setup::Opened, Refusal> {
+            let data = case.layout().data().to_path_buf();
+            let lease = tod::stores::lock(&data).expect("the root's lease");
+            let clock = StoreClock::at(START).host();
+            setup::judge(&data, user(case), &clock, lease, fns)
+        }
+
+        fn judged(case: &Case) -> Result<setup::Opened, Refusal> {
+            judged_by(case, fns())
+        }
+
+        /// `pass` copies every frame of the log through a second connection beside the store's handle.
+        fn pass(main: &Path) {
+            let second = rusqlite::Connection::open(main).expect("a second connection");
+            let ran = second.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                Ok([0, 1, 2].map(|at| row.get::<_, i64>(at).expect("a count")))
+            });
+            let [busy, frames, copied] = ran.expect("a pass");
+            assert_eq!((busy, frames), (0, copied), "each frame is copied");
+            assert!(frames > 0, "a pass over frames");
+        }
+
+        fn event_id(n: u64) -> EventId {
+            let at = Timestamp::from_millis(START);
+            EventId::mint(at, u128::from(n) + 1).expect("an event id")
+        }
+
+        fn event(n: u64, scope: ScopeId) -> Event {
+            let key = DeliveryKey::new(&format!("event-{n}")).expect("a key");
+            Event::new(
+                event_id(n),
+                DeliveryId::new(support::source(), key),
+                EventKind::new("feed.mail").expect("a kind"),
+                ContentHash::of(&n.to_be_bytes()),
+                scope,
+                CompartmentId::of(scope),
+                Timestamp::from_millis(START),
+            )
+        }
+
+        fn sound(main: &Path) {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let second = rusqlite::Connection::open_with_flags(main, flags);
+            let second = second.expect("a connection of the case");
+            let found = second.query_row("PRAGMA main.integrity_check", [], |row| {
+                row.get::<_, String>(0)
+            });
+            assert_eq!(found.as_deref(), Ok("ok"), "{main:?}");
+        }
+
+        struct Records {
+            case: Case,
+            main: PathBuf,
+            store: SqliteStore,
+            scope: ScopeId,
+        }
+
+        impl Records {
+            fn new(name: &str) -> Self {
+                let case = Case::new(name);
+                assert_eq!(start(&case), 0);
+                let dir = case.layout().data().join("records");
+                let store = support::open_records(&case.layout(), &StoreClock::at(START));
+                Self {
+                    main: dir.join(tod_store_sqlite::FILE_NAME),
+                    scope: support::registered(&store),
+                    store,
+                    case,
+                }
+            }
+
+            fn commit(&self, events: Range<u64>) {
+                for n in events {
+                    let event = Record::Event(event(n, self.scope));
+                    let put = Transaction::new().put(event, Expect::Absent);
+                    self.store.commit(put).expect("one event a commit");
+                }
+            }
+
+            fn image(&self) -> Image {
+                Image::of(&self.main)
+            }
+
+            fn killed(self) -> (Case, PathBuf, Image) {
+                let cached = self.image();
+                drop(self.store);
+                cached.lay(&self.main);
+                (self.case, self.main, cached)
+            }
+        }
+
+        fn present(opened: &setup::Opened, events: Range<u64>) -> Vec<u64> {
+            let scope = support::registered(&*opened.records);
+            let stands = |n: &u64| {
+                let row = opened.records.get(&Key::Event(event_id(*n)));
+                let row = row.expect("a read by key");
+                if let Some(row) = &row {
+                    assert_eq!(row.record(), &Record::Event(event(*n, scope)), "event {n}");
+                }
+                row.is_some()
+            };
+            events.filter(stands).collect()
+        }
+
+        fn refuses(case: &Case, fns: HostFns, main: &Path, index: &[u8], found: &str) {
+            let refusal = Refusal::new(Reason::Stores, main.display(), found);
+            assert_eq!(judged_by(case, fns).map(drop), Err(refusal));
+            let kept = fs::read(beside(main, "-shm")).expect("the index");
+            assert!(kept == index, "the refusal changed the index");
+        }
+
+        fn refused_with(case: Case, main: &Path, index: &[u8], found: &str, at_the_next: &str) {
+            refuses(&case, fns(), main, index, found);
+            refuses(&case, fns(), main, index, at_the_next);
+            case.finish();
+        }
+
+        fn lost_last_writes(name: &str) -> (Case, PathBuf, Image, Image) {
+            let records = Records::new(name);
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let moment = records.image();
+            records.commit(15..60);
+            pass(&records.main);
+            records.commit(60..63);
+            let (case, main, cached) = records.killed();
+            assert!(moment.0[1][..32] != cached.0[1][..32], "a log anew");
+            holds(&main, &moment.0[0], &moment.0[1]);
+            (case, main, moment, cached)
+        }
+
+        #[test]
+        fn s10_a_start_over_lost_last_writes_reads_each_event_ahead_of_the_loss() {
+            let (case, main, ..) = lost_last_writes("lost-writes-last");
+            let opened = judged(&case).expect("the start comes up");
+            let ahead: Vec<u64> = (0..15).collect();
+            assert_eq!(present(&opened, 0..63), ahead);
+            drop(opened);
+            sound(&main);
+            case.finish();
+        }
+
+        #[test]
+        fn s10_a_main_file_that_left_the_cache_ahead_of_the_first_read_is_refused_at_each_start() {
+            let (case, main, moment, cached) = lost_last_writes("lost-writes-reclaimed");
+            let mut stands = moment.0[0].clone();
+            stands.resize(cached.0[0].len(), 0);
+            assert!(stands != cached.0[0], "the second pass wrote the main file");
+            fs::write(&main, &stands).expect("the volume's main file at its cached length");
+            let unadvised = HostFns {
+                advise: |file| panic!("an advice on {file:?}"),
+                ..fns()
+            };
+            for _ in 0..2 {
+                refuses(&case, unadvised, &main, &cached.0[2], TAIL);
+            }
+            case.finish();
+        }
+
+        #[test]
+        fn s10_a_start_behind_an_advice_that_failed_on_the_log_is_refused_by_tail() {
+            let (case, main, _, cached) = lost_last_writes("lost-writes-last-advice");
+            let failing = HostFns {
+                advise: |file| match advised(file)?.to_string_lossy().ends_with("-wal") {
+                    true => Err(io::ErrorKind::TimedOut.into()),
+                    false => from_the_volume(file),
+                },
+                ..fns()
+            };
+            let found = format!("the advice on the log of {}: timed out", main.display());
+            refuses(&case, failing, &main, &cached.0[2], &found);
+            refuses(&case, fns(), &main, &cached.0[2], TAIL);
+            case.finish();
+        }
+
+        #[test]
+        fn s11_a_log_that_moved_behind_the_step_s_first_read_refuses_the_start() {
+            let records = Records::new("lost-writes-moved");
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let moment = records.image();
+            records.commit(15..27);
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            assert!(moment.0[1][..32] == cached.0[1][..32], "one log");
+            holds(&main, &moment.0[0], &moment.0[1]);
+            let found = format!(
+                "the log of {} does not stand on the volume as this start first read it; the volume lost \
+                 writes, and events handled behind them may be absent from this volume; lay the whole \
+                 directory of one copy",
+                main.display()
+            );
+            refused_with(case, &main, &cached.0[2], &found, INDEX);
+        }
+
+        fn lost_pass(name: &str, more: u64) -> (Case, PathBuf, Image, Image) {
+            let records = Records::new(name);
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..20);
+            let before = records.image();
+            pass(&records.main);
+            records.commit(20..20 + more);
+            let (case, main, cached) = records.killed();
+            assert!(before.0[0] != cached.0[0], "the pass wrote the main file");
+            holds(&main, &before.0[0], &cached.0[1]);
+            (case, main, before, cached)
+        }
+
+        fn reads_every_event(case: Case, main: &Path) {
+            let opened = judged(&case).expect("the start comes up");
+            let every: Vec<u64> = (0..20).collect();
+            assert_eq!(present(&opened, 0..20), every);
+            drop(opened);
+            sound(main);
+            case.finish();
+        }
+
+        #[test]
+        fn s12_a_start_over_a_lost_pass_whose_log_held_reads_every_event() {
+            let (case, main, ..) = lost_pass("lost-writes-pass", 0);
+            reads_every_event(case, &main);
+        }
+
+        #[test]
+        fn s12_a_lease_lost_ahead_of_a_store_s_turn_ends_the_start_with_no_advice_and_the_next_one_comes_up()
+         {
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-turn", 0);
+            let unleased = HostFns {
+                advise: counted,
+                leased: |_| Ok(false),
+                ..fns()
+            };
+            let found = format!("no sole lease stood on {} or its log", main.display());
+            refuses(&case, unleased, &main, &cached.0[2], &found);
+            assert_eq!(ADVICES.get(), 0, "no advice behind the lost lease");
+            reads_every_event(case, &main);
+        }
+
+        #[test]
+        fn s12_a_start_behind_a_lease_that_was_lost_behind_the_advices_is_refused_by_index() {
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-lease", 0);
+            let unleased = HostFns {
+                advise: counted,
+                leased: |_| Ok(ADVICES.get() == 0),
+                ..fns()
+            };
+            let found = format!("no sole lease stood on {} or its log", main.display());
+            refuses(&case, unleased, &main, &cached.0[2], &found);
+            assert_eq!(ADVICES.get(), 2, "the main file and its log");
+            refuses(&case, fns(), &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s12_a_start_whose_first_read_could_not_judge_a_lost_pass_is_refused_by_index() {
+            let (case, main, _, cached) = lost_pass("lost-writes-pass-unjudged", 0);
+            let [index, aside] = ["-shm", "-aside"].map(|end| beside(&main, end));
+            fs::rename(&index, &aside).expect("the index leaves its name");
+            std::os::unix::fs::symlink(&aside, &index).expect("a link at the index's name");
+            let late = HostFns {
+                advise: |file| {
+                    let path = advised(file)?;
+                    if !path.to_string_lossy().ends_with("-wal") {
+                        fs::rename(beside(&path, "-aside"), beside(&path, "-shm"))?;
+                    }
+                    from_the_volume(file)
+                },
+                ..fns()
+            };
+            refuses(&case, late, &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s13_a_lost_pass_behind_a_log_that_started_anew_refuses_the_start() {
+            for more in [1, 3] {
+                let name = format!("lost-writes-anew-{more}");
+                let (case, main, before, cached) = lost_pass(&name, more);
+                assert!(before.0[1][..32] != cached.0[1][..32], "a log anew");
+                refused_with(case, &main, &cached.0[2], TAIL, TAIL);
+            }
+        }
+
+        const SPOOLED: [&str; 20] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r", "s", "t",
+        ];
+
+        /// `spooled` leaves the spool behind a second pass and `more` appends, and returns the image from ahead of
+        /// that pass with the image of the kill.
+        fn spooled(name: &str, more: &[&str]) -> (Case, PathBuf, Image, Image) {
+            let case = Case::new(name);
+            assert_eq!(start(&case), 0);
+            let dir = case.layout().data().join("spool");
+            let main = dir.join(tod_intake_spool::FILE_NAME);
+            let spool = IntakeSpool::open(&dir).expect("the spool's handle");
+            let append = |ids: &[&str]| {
+                for id in ids {
+                    let taken = spool.append(&support::source(), &support::arrival(id));
+                    taken.expect("one event a commit");
+                }
+            };
+            append(&SPOOLED[..12]);
+            pass(&main);
+            append(&SPOOLED[12..]);
+            let before = Image::of(&main);
+            pass(&main);
+            append(more);
+            let cached = Image::of(&main);
+            drop(spool);
+            cached.lay(&main);
+            (case, main, before, cached)
+        }
+
+        fn reads_every_spooled(opened: &setup::Opened) {
+            let batch = opened.spool.read(&support::source(), Position::START, 64);
+            let batch = batch.expect("a read of the spool");
+            assert_eq!(batch.arrivals(), SPOOLED.map(support::arrival));
+        }
+
+        #[test]
+        fn s14_the_step_of_a_word_cuts_the_index_of_a_spool_that_the_word_does_not_open() {
+            let (case, main, before, cached) = spooled("lost-writes-spool", &[]);
+            holds(&main, &before.0[0], &cached.0[1]);
+            let mains = setup::every_main_file(case.layout().data()).expect("the word's list");
+            assert_eq!(fns().drop_logs(&mains), Ok(()));
+            assert_eq!(fns().read_pairs(&mains), None);
+            let index = fs::metadata(beside(&main, "-shm")).expect("the index");
+            assert_eq!(index.len(), 3, "the cut");
+            let opened = judged(&case).expect("the start comes up");
+            reads_every_spooled(&opened);
+            drop(opened);
+            sound(&main);
+            case.finish();
+        }
+
+        #[test]
+        fn s14_a_failed_cut_refuses_the_start_with_the_store_s_reason_and_its_main_file() {
+            let (case, main, before, cached) = spooled("lost-writes-uncut", &[]);
+            holds(&main, &before.0[0], &cached.0[1]);
+            let index = beside(&main, "-shm");
+            mode(&index, 0o400);
+            if File::options().write(true).open(&index).is_ok() {
+                support::waived(
+                    "uncut-index",
+                    "s14_a_failed_cut_refuses_the_start_with_the_store_s_reason_and_its_main_file: this process writes a file of mode 0400",
+                );
+                case.finish();
+                return;
+            }
+            let found = format!(
+                "the cut of the index of {}: permission denied",
+                main.display()
+            );
+            let refusal = Refusal::new(Reason::Spool, main.display(), found);
+            assert_eq!(judged(&case).map(drop), Err(refusal));
+            assert!(fs::read(&index).expect("the index") == cached.0[2]);
+            case.finish();
+        }
+
+        #[test]
+        fn s15_pause_over_a_lost_pass_that_the_cache_no_longer_hides_names_what_the_volume_lacks() {
+            for (more, found) in [(&[][..], INDEX), (&["u", "v"][..], TAIL)] {
+                let name = format!("lost-writes-pause-{}", more.len());
+                let (case, main, before, _) = spooled(&name, more);
+                fs::write(&main, &before.0[0]).expect("the volume's main file");
+                let data = case.layout().data().to_path_buf();
+                let laid = bytes_under(&data);
+                let ran = word("pause", &data, None);
+                let line = format!(
+                    "tod pause: the stores did not open: spool: {}: {found}\n",
+                    main.display()
+                );
+                assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+                assert!(ran.stdout.is_empty(), "{ran:?}");
+                assert!(bytes_under(&data) == laid, "the word changed a file");
+                case.finish();
+            }
+        }
+
+        #[test]
+        fn s15_pause_behind_a_step_that_proves_nothing_is_refused_by_the_reads_in_their_order() {
+            let (case, main, before, _) = spooled("lost-writes-pause-unproven", &["u", "v"]);
+            fs::write(&main, &before.0[0]).expect("the volume's main file");
+            let data = case.layout().data().to_path_buf();
+            let records = data.join("records").join(tod_store_sqlite::FILE_NAME);
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&records);
+            let compartment = data.join("blobs").join(format!("{}.db", "0".repeat(32)));
+            fs::write(&compartment, "").expect("a compartment's main file");
+            let laid = bytes_under(&data);
+            let link = log_of(&compartment);
+            std::os::unix::fs::symlink(&main, &link).expect("a link at its log's name");
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            assert_eq!(mains[0], compartment);
+            let proven = HostFns::system().drop_logs(&mains);
+            assert_eq!(proven, Ok(()), "a step that proves nothing");
+            let ran = word("pause", &data, None);
+            fs::remove_file(&link).expect("the link is removed");
+            let line = format!(
+                "tod pause: the stores did not open: stores: {}: the main file and its log are not \
+                 of one life (cover); lay the whole directory of one copy\n",
+                records.display()
+            );
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            assert!(bytes_under(&data) == laid, "the word changed a file");
+            case.finish();
+        }
+
+        /// `pages` returns the page numbers of the leading frames of `log` that carry the salts of its header.
+        fn pages(log: &[u8]) -> Vec<u32> {
+            let frames = log[32..].as_chunks::<{ 24 + 4_096 }>().0.iter();
+            let kept = frames.take_while(|frame| frame[8..16] == log[16..24]);
+            let page = |frame: &[u8; 24 + 4_096]| *frame.first_chunk().expect("four bytes");
+            kept.map(|frame| u32::from_be_bytes(page(frame))).collect()
+        }
+
+        /// `shortened` returns the pre-commit log padded with zeros to its length after 12 more commits.
+        fn shortened(name: &str) -> (Case, PathBuf, Image, Vec<u8>) {
+            let records = Records::new(name);
+            records.commit(0..12);
+            pass(&records.main);
+            records.commit(12..15);
+            let mut log = fs::read(log_of(&records.main)).expect("the log");
+            records.commit(15..27);
+            pass(&records.main);
+            let (case, main, cached) = records.killed();
+            let [_, logged, index] = &cached.0;
+            assert!(log[..32] == logged[..32], "one log");
+            let kept = u32::try_from(pages(&log).len()).expect("a count of frames");
+            let admitted = u32::from_ne_bytes(index[16..20].try_into().expect("four bytes"));
+            assert!(0 < kept && kept < admitted, "{kept} frames of {admitted}");
+            log.resize(logged.len(), 0);
+            (case, main, cached, log)
+        }
+
+        #[test]
+        fn s17_a_start_whose_first_read_meets_a_shortened_log_is_sent_to_a_whole_copy() {
+            let (case, main, cached, log) = shortened("lost-writes-short-start");
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            let unadvised = HostFns {
+                advise: |file| panic!("an advice on {file:?}"),
+                ..fns()
+            };
+            refuses(&case, unadvised, &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s17_a_status_word_whose_pair_read_meets_a_shortened_log_is_sent_to_a_whole_copy() {
+            let (case, main, _, log) = shortened("lost-writes-short-status");
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            let data = case.layout().data().to_path_buf();
+            let compartment = data.join("blobs").join(format!("{}.db", "0".repeat(32)));
+            fs::write(&compartment, "").expect("a compartment's main file");
+            let laid = bytes_under(&data);
+            let link = log_of(&compartment);
+            std::os::unix::fs::symlink(&main, &link).expect("a link at its log's name");
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            let proven = HostFns::system().drop_logs(&mains);
+            assert_eq!(proven, Ok(()), "a step that proves nothing");
+            let ran = status(&case);
+            fs::remove_file(&link).expect("the link is removed");
+            let line = format!("{FAILED}stores: {}: {INDEX}\n", main.display());
+            assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), line));
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            assert!(bytes_under(&data) == laid, "the word changed a file");
+            case.finish();
+        }
+
+        #[test]
+        fn s17_a_start_behind_a_comparison_that_ended_over_a_shortened_log_is_sent_to_a_whole_copy()
+        {
+            let (case, main, cached, log) = shortened("lost-writes-short-ended");
+            holds(&main, &cached.0[0], &log);
+            let ending = HostFns {
+                advise: |file| {
+                    let path = advised(file)?;
+                    from_the_volume(file)?;
+                    match path.to_string_lossy().ends_with("-wal") {
+                        true => Err(io::ErrorKind::TimedOut.into()),
+                        false => Ok(true),
+                    }
+                },
+                ..fns()
+            };
+            let ended = format!("the advice on the log of {}: timed out", main.display());
+            refuses(&case, ending, &main, &cached.0[2], &ended);
+            let stands = fs::read(log_of(&main)).expect("the log");
+            assert!(stands == log, "the volume's log behind the advice");
+            refuses(&case, fns(), &main, &cached.0[2], INDEX);
+            case.finish();
+        }
+
+        #[test]
+        fn s18_a_log_that_was_short_ahead_of_the_first_digest_earns_no_cut_and_is_refused_by_index()
+        {
+            short_before_digest(Checkpoint::Full);
+            short_before_digest(Checkpoint::Partial);
+        }
+
+        #[test]
+        fn s18_a_larger_admitted_count_on_the_second_read_earns_no_cut() {
+            short_before_digest(Checkpoint::PartialAfterAdvice);
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Checkpoint {
+            Full,
+            Partial,
+            PartialAfterAdvice,
+        }
+
+        fn short_before_digest(checkpoint: Checkpoint) {
+            let partial = checkpoint != Checkpoint::Full;
+            let changed_index = checkpoint == Checkpoint::PartialAfterAdvice;
+            ADVICES.set(0);
+            let records = Records::new(if partial {
+                "lost-writes-short-partial"
+            } else {
+                "lost-writes-short-silent"
+            });
+            records.commit(0..60);
+            let second = rusqlite::Connection::open(&records.main).expect("a second connection");
+            let emptied = second.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            assert_eq!(emptied, Ok(0), "a log of no byte");
+            drop(second);
+            let row = records.store.get(&Key::SourceCursor(support::source()));
+            let row = row.expect("a read").expect("the source's row");
+            let again = Expect::Version(row.version());
+            let again = Transaction::new().put(row.record().clone(), again);
+            records.store.commit(again).expect("the source's row again");
+            let moment = records.image();
+            let reader = partial.then(|| {
+                let reader = rusqlite::Connection::open(&records.main).expect("a reader");
+                reader
+                    .execute_batch("BEGIN; SELECT count(*) FROM record")
+                    .expect("a snapshot before the last four commits");
+                reader
+            });
+            records.commit(60..64);
+            if partial {
+                let checkpoint = rusqlite::Connection::open(&records.main).expect("a checkpoint");
+                let (admitted, copied): (u32, u32) = checkpoint
+                    .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                        Ok((row.get(1)?, row.get(2)?))
+                    })
+                    .expect("a partial checkpoint");
+                assert_eq!(usize::try_from(copied).unwrap(), pages(&moment.0[1]).len());
+                assert!(copied > 0 && admitted > copied);
+            } else {
+                pass(&records.main);
+            }
+            drop(reader);
+            let (case, main, cached) = records.killed();
+            let (kept, every) = (pages(&moment.0[1]), pages(&cached.0[1]));
+            assert!(cached.0[1].starts_with(&moment.0[1]), "one log");
+            let (stand, lost) = every.split_at(kept.len());
+            let apart = lost.iter().all(|page| !stand.contains(page));
+            assert!(apart && !kept.is_empty() && !lost.is_empty(), "{every:?}");
+            let [_, mut log, _] = moment.0.clone();
+            log.resize(cached.0[1].len(), 0);
+            fs::write(log_of(&main), &log).expect("the volume's log");
+            holds(&main, &moment.0[0], &log);
+            if changed_index {
+                let index = beside(&main, "-shm");
+                fs::rename(&index, beside(&main, "-next-index")).expect("keep the later index");
+                fs::write(index, &moment.0[2]).expect("the index admitting the prefix");
+                let held =
+                    [&main, &log_of(&main)].map(|path| File::open(path).expect("a held file"));
+                assert_eq!(
+                    tod_store_sqlite::read_held(&held[0], &held[1], &main),
+                    Some(tod_store_sqlite::HeldRead::Silent)
+                );
+            }
+            assert_eq!(tod_store_sqlite::read_pair(&main), None, "the cached pair");
+            let counting = HostFns {
+                advise: if changed_index {
+                    |file| {
+                        let main = advised(file)?;
+                        if !main.to_string_lossy().ends_with("-wal") {
+                            fs::rename(beside(&main, "-next-index"), beside(&main, "-shm"))?;
+                        }
+                        counted(file)
+                    }
+                } else {
+                    counted
+                },
+                ..fns()
+            };
+            refuses(&case, counting, &main, &cached.0[2], INDEX);
+            assert_eq!(ADVICES.get(), 2, "the first read gave no word");
+            let stands = fs::read(log_of(&main)).expect("the log");
+            assert!(stands == log, "the log ahead of the start and behind it");
+            let found = tod_store_sqlite::read_pair(&main);
+            assert_eq!(found, Some("index"), "the pair behind the advices");
+            case.finish();
+        }
+
+        const ATTACHED: &str = "@attached";
+
+        fn attached(main: &Path) {
+            let connection = rusqlite::Connection::open(main).expect("a connection");
+            let no_pass = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+            let set = connection.set_db_config(no_pass, true);
+            assert_eq!(set, Ok(true), "a close that runs no pass");
+            let read = connection.query_row("SELECT count(*) FROM record", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            assert!(read.is_ok_and(|rows| rows > 0), "the connection reads");
+            let index = beside(main, "-shm");
+            let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+            let shares = table.map(|entry| entry.expect("an entry")).any(|entry| {
+                let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+                let shared = |line: &str| line.contains(" READ ") && line.ends_with(" 128 128");
+                fs::read_link(entry.path()).is_ok_and(|path| path == index)
+                    && fs::read_to_string(info).is_ok_and(|info| info.lines().any(shared))
+            });
+            assert!(shares, "a shared record lock on byte 128 of the index");
+            println!("\n{ATTACHED}");
+            held();
+            drop(connection);
+        }
+
+        #[test]
+        fn s19_the_step_cuts_no_index_that_another_process_has_attached_and_cuts_it_behind_the_close()
+         {
+            if let Some((_, words)) = support::role() {
+                return attached(Path::new(&words[0]));
+            }
+            let (case, main, _, cached) = lost_pass("lost-writes-attached", 0);
+            let thread = std::thread::current();
+            let name = thread.name().expect("the test case's name");
+            let words = [main.to_str().expect("a path of UTF-8")];
+            let mut command = support::rerun(name, "attached", case.root(), &words);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn().expect("the child starts");
+            let out = io::BufReader::new(child.stdout.take().expect("the child's output"));
+            let mut lines = io::BufRead::lines(out);
+            let mark = lines.any(|line| line.is_ok_and(|line| line == ATTACHED));
+            assert!(mark, "the child holds its lock");
+            let index = beside(&main, "-shm");
+            let file = File::options().write(true).open(&index);
+            let laid = file.and_then(|file| file.write_all_at(&cached.0[2], 0));
+            laid.expect("the index of the lost pass");
+            let mains = setup::every_main_file(case.layout().data()).expect("the start's list");
+            let answer = fns().drop_logs(&mains);
+            let kept = fs::read(&index).expect("the index") == cached.0[2];
+            let uncut = tod::stores::Error::Uncut(main.clone(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                (answer, kept),
+                (Err(uncut), true),
+                "beside the child's lock"
+            );
+            drop(child.stdin.take());
+            let ended = child.wait().expect("the child ends");
+            assert_eq!(ended.code(), Some(0), "the child behind its close");
+            cached.lay(&main);
+            assert_eq!(fns().drop_logs(&mains), Ok(()), "behind the child's close");
+            assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");
+            reads_every_event(case, &main);
+        }
+
+        #[test]
+        fn s16_the_step_cuts_no_index_beside_a_second_handle_and_cuts_it_behind_the_close() {
+            let (case, main, before, cached) = spooled("lost-writes-holder", &[]);
+            fs::write(&main, &before.0[0]).expect("the volume's main file");
+            let index = beside(&main, "-shm");
+            fs::write(&index, &before.0[2]).expect("the index from ahead of the pass");
+            VOLUME.set(vec![(index.clone(), cached.0[2].clone())]);
+            let fns = HostFns {
+                advise: |_| {
+                    ADVICES.set(ADVICES.get() + 1);
+                    VOLUME.with_borrow(|volume| {
+                        let (index, bytes) = &volume[0];
+                        fs::write(index, bytes)
+                    })?;
+                    Ok(true)
+                },
+                ..HostFns::system()
+            };
+            let data = case.layout().data().to_path_buf();
+            let mains = setup::every_main_file(&data).expect("the word's list");
+            let laid = bytes_under(&data);
+            let holder = File::open(&main).expect("a second handle");
+            let held = tod::stores::Error::Held(main.clone());
+            assert_eq!(fns.drop_logs(&mains), Err(held.clone()));
+            assert_eq!(ADVICES.get(), 0, "no advice beside the holder");
+            assert!(bytes_under(&data) == laid, "the step changed a file");
+            drop(holder);
+            let met = HostFns {
+                advise: |file| {
+                    let path = advised(file)?;
+                    if !path.to_string_lossy().ends_with("-wal") {
+                        let mut options = File::options();
+                        options
+                            .read(true)
+                            .custom_flags(tod_store_sqlite::READ_FLAGS);
+                        assert!(options.open(&path).is_err(), "an open that meets the lease");
+                    }
+                    VOLUME.with_borrow(|volume| fs::write(&volume[0].0, &volume[0].1))?;
+                    Ok(true)
+                },
+                ..HostFns::system()
+            };
+            assert_eq!(met.drop_logs(&mains), Err(held));
+            let kept = fs::read(&index).expect("the index");
+            assert!(kept == cached.0[2], "a cut behind a lease that an open met");
+            fs::write(&index, &before.0[2]).expect("the index from ahead of the pass");
+            assert_eq!(fns.drop_logs(&mains), Ok(()));
+            assert_eq!(ADVICES.get(), 2, "the main file and its log");
+            assert_eq!(fs::metadata(&index).expect("the index").len(), 3, "the cut");
+            case.finish();
+        }
     }
 }
 

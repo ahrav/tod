@@ -94,27 +94,35 @@ impl Counts {
     }
 }
 
-/// `read` returns `None` if a file read fails, `root` returns `None`, or the page size, text encoding or layout
-/// number differs from `PAGE`, 1 (UTF-8) or `LAYOUT`.
-pub(crate) fn read(header: &[u8; 100], pair: &Pair, valid: &Run, budget: usize) -> Option<Counts> {
+pub(crate) fn read(
+    header: &[u8; 100],
+    pair: &Pair,
+    valid: &Run,
+    budget: usize,
+) -> Result<Option<Counts>> {
     let known = usize::try_from(pair.size) == Ok(PAGE)
         && four(header, 56) == Some(1)
         && four(header, 60).map(i64::from) == Some(LAYOUT)
         && four(header, 68).map(i64::from) == Some(APPLICATION_ID);
     if !known {
-        return None;
+        return Ok(None);
     }
-    let page = page_at(&pair.main, 0).ok()?;
+    let Some(root) = root(&page_at(&pair.main, 0)?) else {
+        return Ok(None);
+    };
     let mut table = Table {
         pair,
-        root: root(&page)?,
+        root,
         path: Vec::new(),
         budget: Budget(Cell::new(budget)),
     };
     let mut counts = Counts::default();
-    first_arm(&mut table, valid, &mut counts).ok()?;
-    second_arm(&mut table, valid, &mut counts).ok()?;
-    Some(counts)
+    let arms = first_arm(&mut table, valid, &mut counts)
+        .and_then(|()| second_arm(&mut table, valid, &mut counts));
+    match arms {
+        Err(error) if error.kind() == ErrorKind::QuotaExceeded => Ok(None),
+        arms => arms.map(|()| Some(counts)),
+    }
 }
 
 fn first_arm(table: &mut Table<'_>, valid: &Run, counts: &mut Counts) -> Result<()> {

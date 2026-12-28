@@ -958,6 +958,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         wake: Arc::new(|| {}),
         stop_asked: unstopped(),
         stops,
+        on_launch: Arc::new(|launch| launch),
         fns: fns(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: guarded_read(),
@@ -966,7 +967,14 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
 
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
     let stand_in = StandIn::serving(&keys());
-    tod::serve::entry(words, root, host, references(), stand_in.program())
+    tod::serve::entry(
+        words,
+        root,
+        host,
+        references(),
+        stand_in.program(),
+        Default::default(),
+    )
 }
 
 const CLIENT: &str = "TOD_SERVE_CLIENT";

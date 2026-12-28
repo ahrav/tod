@@ -26,6 +26,7 @@ use super::host::{HostFns, UNLIMITED, XFS};
 use super::layout::{Layout, RESTORING, SINK, SPOOL, STAGING};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocked};
+use crate::triage::route::Source;
 
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
@@ -55,10 +56,18 @@ pub fn source() -> SourceId {
     SourceId::new(SOURCE).expect("the source's name is valid")
 }
 
+pub(super) fn sink_alone() -> BTreeSet<DestinationId> {
+    BTreeSet::from([DestinationId::new("private").expect("the sink's name is valid")])
+}
+
 /// `intake_root` returns the pair only when `scope.id` matches `cursor.scope`, differs from `ScopeId::STORE`, and
 /// `scope` is a well-formed root. Failed lookups also yield `None`.
 pub fn intake_root(store: &dyn RecordStore) -> Option<(SourceCursor, Scope)> {
-    let cursor = store.get(&Key::SourceCursor(source())).ok()??;
+    root_of(store, &source())
+}
+
+pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(of.clone())).ok()??;
     let Record::SourceCursor(cursor) = cursor.into_record() else {
         return None;
     };
@@ -263,7 +272,12 @@ fn build(
     let spool =
         IntakeSpool::create(&spool, created).map_err(refused(Reason::Spool, spool.display()))?;
     stops(Stop::Spool);
-    register(&staging, &made, publish, ids, stops)?;
+    register(&staging, &made, (source(), publish, BUDGET), ids, stops)?;
+    if let Some(cap) = layout.triage_cap {
+        let added = (Source::Triage.id(), &sink_alone(), cap);
+        register(&staging, &made, added, ids, stops)?;
+    }
+    stops(Stop::Registered);
     drop((spool, made));
     stops(Stop::Dropped(&staging));
     if let Some((reason, file)) = unclosed(&staging).map_err(at(Reason::Stores))? {
@@ -343,7 +357,7 @@ fn listed(blobs: &Path, uid: u32) -> Result<(), Refusal> {
 fn register(
     staging: &Path,
     made: &Stores,
-    publish: &BTreeSet<DestinationId>,
+    (source, publish, budget): (SourceId, &BTreeSet<DestinationId>, Cost),
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     stops: &Stops,
 ) -> Result<(), Refusal> {
@@ -369,17 +383,16 @@ fn register(
     let record = Scope::new(
         scope,
         authority,
-        Budget::capped_at(BUDGET),
+        Budget::capped_at(budget),
         compartment,
         now,
     );
-    let cursor = SourceCursor::new(source(), STALE_AFTER_MS, scope, compartment, now);
+    let cursor = SourceCursor::new(source, STALE_AFTER_MS, scope, compartment, now);
     let registration = Transaction::new()
         .put(Record::Scope(record), Expect::Absent)
         .put(Record::SourceCursor(cursor), Expect::Absent);
     let commit = made.records.commit(registration);
     commit.map_err(refused_at(Reason::Stores, staging, RECORDS))?;
-    stops(Stop::Registered);
     Ok(())
 }
 
@@ -510,10 +523,17 @@ fn judge_with(
     listed(&data.join(BLOBS), uid)?;
     let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
     fns.drop_logs(&mains).map_err(|error| match &error {
-        stores::Error::Held(main) | stores::Error::Log(main, _) => {
-            Refusal::new(reason(main), main.display(), &error)
-        }
-        _ => Refusal::new(Reason::Stores, data.display(), &error),
+        stores::Error::Held(main)
+        | stores::Error::Log(main, _)
+        | stores::Error::Told(main, _)
+        | stores::Error::Moved(main)
+        | stores::Error::Uncut(main, _) => Refusal::new(reason(main), main.display(), &error),
+        stores::Error::Records(_)
+        | stores::Error::Blobs(_)
+        | stores::Error::OneOfTwo
+        | stores::Error::NotFull(_)
+        | stores::Error::Root(_)
+        | stores::Error::Quarantined(_) => Refusal::new(Reason::Stores, data.display(), &error),
     })?;
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));

@@ -113,7 +113,8 @@ const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const PAIR_FRAMES: u64 = 1 << 20;
-const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+/// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
+pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
     0
 } else if cfg!(any(
     target_arch = "arm",
@@ -1419,8 +1420,42 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if logged.len() <= LOG_HEADER {
         return None;
     }
-    let indexed = regular(&index).ok()?;
-    let (main, log) = (same_file(main, &named)?, same_file(&log, &logged)?);
+    read_files(same_file(main, &named)?, same_file(&log, &logged)?, &index)?.word()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldRead {
+    Silent,
+    Mismatch(&'static str),
+    ShortIndex,
+}
+
+impl HeldRead {
+    #[must_use]
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Silent => None,
+            Self::Mismatch(word) => Some(word),
+            Self::ShortIndex => Some("index"),
+        }
+    }
+}
+
+/// `main` and `log` identify open files. `path` is the main file's path; `read_held` finds the index at that path with
+/// `-shm` appended.
+///
+/// `read_held` returns `None` if a clone, open, or read fails.
+///
+/// The caller must close all connections to the store across all threads in its process before calling `read_held`:
+/// closing a descriptor drops the process's record locks on that file.
+#[must_use]
+pub fn read_held(main: &File, log: &File, path: &Path) -> Option<HeldRead> {
+    let index = sidecar(path, "-shm");
+    read_files(main.try_clone().ok()?, log.try_clone().ok()?, &index)
+}
+
+fn read_files(main: File, log: File, index: &Path) -> Option<HeldRead> {
+    let indexed = regular(index).ok()?;
     let held = main.metadata().ok()?.len();
     let mut header = [0; 100];
     main.read_exact_at(&mut header, 0).ok()?;
@@ -1439,10 +1474,11 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     let pages = held / size;
     let named = valid.frames.iter().map(|one| u64::from(one.0)).collect();
     if uncovered(size, pages, valid.last, &named) {
-        return Some("cover");
+        return Some(HeldRead::Mismatch("cover"));
     }
-    let count = copied(&index, indexed.as_ref(), salts)?;
-    let (first, later) = valid.frames.split_at(count.min(valid.frames.len()));
+    let (copied, admitted) = index_counts(index, indexed.as_ref(), salts)?;
+    let complete = copied == 0 || (copied <= admitted && admitted <= valid.frames.len());
+    let (first, later) = valid.frames.split_at(copied.min(valid.frames.len()));
     let pair = Pair {
         main,
         log,
@@ -1451,17 +1487,25 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     };
     let past = |one: &(u32, u64)| u64::from(one.0) > pages;
     if pair.strays(first, later).ok()? || first.iter().any(past) {
-        return Some("index");
+        return Some(if complete {
+            HeldRead::Mismatch("index")
+        } else {
+            HeldRead::ShortIndex
+        });
     }
     // `strays` takes the page images of the last transaction in `older` as later images. Only pages named before that
     // transaction can trigger `"tail"`.
     let (left, last) = older.frames.split_at(older.before);
     if pair.strays(left, &[last, &valid.frames].concat()).ok()? {
-        return Some("tail");
+        return Some(HeldRead::Mismatch("tail"));
     }
-    rows::read(&header, &pair, &valid, rows::BUDGET)?
-        .tell()
-        .then_some("rows")
+    let counts = rows::read(&header, &pair, &valid, rows::BUDGET).ok()?;
+    let told = counts.is_some_and(|counts| counts.tell());
+    if told {
+        Some(HeldRead::Mismatch("rows"))
+    } else {
+        complete.then_some(HeldRead::Silent)
+    }
 }
 
 /// `same_file` checks the opened handle against `named`, so the caller reads the file that it inspected even if
@@ -1483,22 +1527,27 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
     (pages + 1..=u64::from(last)).any(|page| page != lock && !named.contains(&page))
 }
 
-/// `copied` returns the word at byte 96 of the index, the count of frames that a checkpoint copied. It returns 0
-/// where `named` is `None` or its length is below 136, where the header's two copies differ, or where bytes 32 to 39
-/// differ from `salts`. It returns `None` where the open or the read fails.
-fn copied(index: &Path, named: Option<&fs::Metadata>, salts: [u8; 8]) -> Option<usize> {
+/// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
+/// index, differing header copies, or salts from another log.
+fn index_counts(
+    index: &Path,
+    named: Option<&fs::Metadata>,
+    salts: [u8; 8],
+) -> Option<(usize, usize)> {
     let mut header = [0; 136];
     let Some(named) = named.filter(|named| named.len() >= 136) else {
-        return Some(0);
+        return Some((0, 0));
     };
     same_file(index, named)?
         .read_exact_at(&mut header, 0)
         .ok()?;
     if header[..48] != header[48..96] || header[32..40] != salts {
-        return Some(0);
+        return Some((0, 0));
     }
-    let count = u32::from_ne_bytes(header.as_chunks::<4>().0[24]);
-    Some(usize::try_from(count).unwrap_or(usize::MAX))
+    let words = header.as_chunks::<4>().0;
+    let count =
+        |at: usize| usize::try_from(u32::from_ne_bytes(words[at / 4])).unwrap_or(usize::MAX);
+    Some((count(96), count(16)))
 }
 
 struct Pair {
