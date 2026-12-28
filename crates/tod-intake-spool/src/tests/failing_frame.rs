@@ -36,6 +36,7 @@ impl From<u64> for Source<'_> {
 const FRAME: usize = 4_120;
 const PAGE_BYTE: usize = 124;
 const STORED_SUM: usize = 16;
+const LONG: usize = 460_000;
 const REFUSED: OpenError = OpenError::CommitsBehindFailingFrame;
 
 fn place(frame: usize) -> usize {
@@ -84,6 +85,7 @@ impl Kill {
                 'a' => handle.append(&name, &arrival("small")),
                 'b' => handle.append(&source("second"), &arrival("small")),
                 'A' => handle.append(&name, &payload(12_000)),
+                'L' => handle.append(&name, &payload(LONG)),
                 'M' => handle.append(&name, &payload(MAX_BODY_LEN)),
                 _ => {
                     acked += 1;
@@ -137,6 +139,28 @@ impl Kill {
         let mut log = self.earlier.clone();
         self.lay_over(&mut log, 0..place(self.span(act).start));
         log
+    }
+
+    fn stood(&self, mut log: Vec<u8>) -> Vec<u8> {
+        log.resize(self.log.len(), 0);
+        log
+    }
+
+    fn log_file(&self) -> File {
+        let mut file = File::options();
+        let file = file.read(true).write(true).open(log_of(&self.dir));
+        file.expect("open the log")
+    }
+
+    fn positions(&self, admitted: u64) -> impl Fn() -> Result<Option<Positions>, OpenError> {
+        let (root, base, admitted) = (self.root, BASE.cast_signed(), admitted.cast_signed());
+        move || {
+            Ok(Some(Positions {
+                root,
+                base,
+                admitted,
+            }))
+        }
     }
 
     fn changed(&self, byte: usize) -> Vec<u8> {
@@ -247,6 +271,7 @@ impl Kill {
                     'e' => arrival("earlier"),
                     'a' => arrival("small"),
                     'A' => payload(12_000),
+                    'L' => payload(LONG),
                     'M' => payload(MAX_BODY_LEN),
                     _ => unreachable!(),
                 });
@@ -315,8 +340,7 @@ fn two_appends_told_behind_a_failing_frame_are_refused_and_fewer_are_a_stated_li
         );
         let what = format!("three frames of the positions' page; anew: {anew}");
         kill.opens(&changed(&root), 1, &what);
-        let mut stood = kill.earlier.clone();
-        stood.resize(kill.log.len(), 0);
+        let stood = kill.stood(kill.earlier.clone());
         let block = place(kill.span(3).start) / 4_096 * 4_096;
         for lost in [&[0; 4_096][..], &stood[block..block + 4_096]] {
             let mut log = kill.log.clone();
@@ -401,8 +425,7 @@ fn each_part_of_an_append_in_flight_opens() {
         }
         let cut = &kill.log[..place(frames.end - 1) + 2_000];
         kill.opens(cut, 2, "a log cut inside its last frame");
-        let mut stood = ahead;
-        stood.resize(kill.log.len(), 0);
+        let stood = kill.stood(ahead);
         for lost in kill.blocks(&frames, &stood) {
             let mut log = kill.log.clone();
             log[lost.clone()].copy_from_slice(&stood[lost.clone()]);
@@ -416,8 +439,7 @@ fn every_tail_opens(anew: bool, acts: &'static str) {
     let bytes = |frames: Range<usize>| place(frames.start)..place(frames.end);
     let kill = Kill::of(anew, acts);
     let first = acts.find('k').expect("an acknowledgement");
-    let mut stood = kill.ahead(first);
-    stood.resize(kill.log.len(), 0);
+    let stood = kill.stood(kill.ahead(first));
     let mut tails = Vec::new();
     for written in 0..8 {
         let lost = (0..3).filter(|act| written >> act & 1 == 0);
@@ -468,8 +490,7 @@ fn a_tail_opens_again_beside_the_spool_file_that_its_first_open_checkpointed() {
     for anew in [false, true] {
         let mut kill = Kill::of(anew, "aaakkka");
         let lost = place(kill.span(4).start)..place(kill.span(4).end);
-        let mut stood = kill.ahead(3);
-        stood.resize(kill.log.len(), 0);
+        let stood = kill.stood(kill.ahead(3));
         let mut log = kill.log.clone();
         log[lost.clone()].copy_from_slice(&stood[lost]);
         kill.opens(&log, 4, &format!("the first open; anew: {anew}"));
@@ -483,39 +504,136 @@ fn a_tail_opens_again_beside_the_spool_file_that_its_first_open_checkpointed() {
 
 #[test]
 fn a_lost_acknowledgement_over_an_append_that_never_ended_is_refused_a_stated_limit() {
-    for anew in [false, true] {
-        let kill = Kill::of(anew, "aaaa");
-        let turned_back = kill.span(3);
-        assert!(kill.holds_root(turned_back.start), "the positions' frame");
-        let mut stood = kill.ahead(3);
-        let unmarked = place(turned_back.start)..place(turned_back.end - 1);
-        kill.lay_over(&mut stood, unmarked);
-        kill.lay(&stood);
-        let peer = other(&kill.dir, Duration::ZERO);
-        let held = peer.set_db_config(HOLD, true);
-        held.expect("keep the log at close");
-        for acked in BASE + 1..=BASE + 3 {
-            let acknowledged = peer.execute_batch(&format!(
-                "BEGIN IMMEDIATE; UPDATE source SET acked = {acked};
-                 DELETE FROM delivery WHERE position <= {acked}; COMMIT"
-            ));
-            acknowledged.expect("acknowledge");
+    let commit = |act: char, acked: u64| match act {
+        'k' => format!(
+            "UPDATE source SET acked = {acked}; DELETE FROM delivery WHERE position <= {acked}"
+        ),
+        _ => "UPDATE source SET last = last + 1;
+              INSERT INTO delivery
+              SELECT source, position + 1, key, kind, subjects, payload, correlation, task
+              FROM delivery ORDER BY position DESC LIMIT 1"
+            .to_owned(),
+    };
+    for (acts, whole, refused) in [
+        ("kkk", true, true),
+        ("kka", true, true),
+        ("ka", false, true),
+        ("ka", true, false),
+    ] {
+        for anew in [false, true] {
+            let kill = Kill::of(anew, "aaaa");
+            let turned_back = kill.span(3);
+            assert!(kill.holds_root(turned_back.start), "the positions' frame");
+            let mut stood = kill.ahead(3);
+            let unmarked = place(turned_back.start)..place(turned_back.end - 1);
+            kill.lay_over(&mut stood, unmarked);
+            kill.lay(&stood);
+            let peer = other(&kill.dir, Duration::ZERO);
+            let held = peer.set_db_config(HOLD, true);
+            held.expect("keep the log at close");
+            for (acked, act) in (BASE + 1..).zip(acts.chars()) {
+                let sql = format!("BEGIN IMMEDIATE; {}; COMMIT", commit(act, acked));
+                let ended = peer.execute_batch(&sql);
+                ended.expect("a commit over the unmarked frames");
+            }
+            drop(peer);
+            let (main, mut log) = files(&kill.dir);
+            assert!(main == kill.main, "no checkpoint ran");
+            stood.resize(log.len(), 0);
+            let marked = |frame: &usize| log[place(*frame) + 4..place(*frame) + 8] != [0; 4];
+            let last = turned_back.clone().find(marked);
+            let last = last.expect("the first acknowledgement's last frame");
+            assert!(last > turned_back.start, "an acknowledgement of two frames");
+            let end = if whole { last } else { turned_back.start } + 1;
+            let lost = place(turned_back.start)..place(end);
+            log[lost.clone()].copy_from_slice(&stood[lost]);
+            let what = format!("{acts}, the first lost whole: {whole}; anew: {anew}");
+            if refused {
+                kill.refuses(&log, &what);
+                let index = fs::read(index_of(&kill.dir)).expect("read the index");
+                let admitted = u32::from_ne_bytes(*index[16..].first_chunk().expect("a word"));
+                assert_eq!(admitted as usize, kill.ends[2], "three answered appends");
+            } else {
+                kill.opens(&log, 3, &what);
+            }
+            kill.case.remove();
         }
-        drop(peer);
-        let (main, mut log) = files(&kill.dir);
-        assert!(main == kill.main, "no checkpoint ran");
-        stood.resize(log.len(), 0);
-        let marked = |frame: &usize| log[place(*frame) + 4..place(*frame) + 8] != [0; 4];
-        let last = turned_back.clone().find(marked);
-        let last = last.expect("the first acknowledgement's last frame");
-        let lost = place(turned_back.start)..place(last + 1);
-        log[lost.clone()].copy_from_slice(&stood[lost]);
-        kill.refuses(&log, &format!("anew: {anew}"));
-        let index = fs::read(index_of(&kill.dir)).expect("read the index");
-        let admitted = u32::from_ne_bytes(*index[16..].first_chunk().expect("a word"));
-        assert_eq!(admitted as usize, kill.ends[2], "three answered appends");
+    }
+}
+
+#[test]
+fn an_answered_append_ahead_of_a_part_of_an_acknowledgement_is_left_out_a_stated_limit() {
+    for anew in [false, true] {
+        for (acts, failing) in [("aaak", 2), ("aaakak", 3)] {
+            let kill = Kill::of(anew, acts);
+            let next = kill.span(acts.len() - 1);
+            assert!(next.len() > 1, "a part of the acknowledgement");
+            for written in next.start + 1..next.end {
+                let mut part = kill.ahead(acts.len() - 1);
+                kill.lay_over(&mut part, place(next.start)..place(written));
+                for frame in kill.span(failing) {
+                    let mut log = part.clone();
+                    log[place(frame) + PAGE_BYTE] ^= 1;
+                    let what = format!("{acts}: {written} frames, frame {frame}; anew: {anew}");
+                    kill.opens(&log, failing, &what);
+                }
+            }
+            kill.case.remove();
+        }
+    }
+}
+
+#[test]
+fn an_answered_append_ahead_of_a_damaged_acknowledgement_is_left_out_a_stated_limit() {
+    for anew in [false, true] {
+        for (acts, failing) in [("aaak", 2), ("aaakak", 3)] {
+            let kill = Kill::of(anew, acts);
+            for behind in kill.span(acts.len() - 1) {
+                for frame in kill.span(failing) {
+                    let mut log = kill.changed(place(frame) + PAGE_BYTE);
+                    log[place(behind) + PAGE_BYTE] ^= 1;
+                    let what = format!("{acts}: frames {frame} and {behind}; anew: {anew}");
+                    kill.opens(&log, failing, &what);
+                }
+            }
+            kill.case.remove();
+        }
+        let kill = Kill::of(anew, "aaak");
+        let last = place(kill.span(2).end - 1);
+        let mut unmarked = kill.log.clone();
+        unmarked[last + 4..last + 8].fill(0);
+        kill.opens(&unmarked, 2, &format!("a mark field of zero; anew: {anew}"));
         kill.case.remove();
     }
+}
+
+#[test]
+fn a_lost_block_that_ends_inside_a_header_of_an_append_in_flight_is_a_stated_limit() {
+    let kill = Kill::of(true, "aaL");
+    let (frames, stood) = (kill.span(2), kill.stood(kill.ahead(2)));
+    let root = frames.clone().find(|frame| kill.holds_root(*frame));
+    let told = root.expect("the positions' frame");
+    let (mut refused, mut opened) = (0, 0);
+    for frame in told + 2..frames.end - 1 {
+        for kept in [8, 16] {
+            let edge = place(frame) + kept;
+            if !edge.is_multiple_of(512) {
+                continue;
+            }
+            let mut log = kill.log.clone();
+            log[edge - 512..edge].copy_from_slice(&stood[edge - 512..edge]);
+            let what = format!("frame {frame}, its first {kept} bytes");
+            if stood[place(frame) + 4..place(frame) + 8] == [0; 4] {
+                kill.opens(&log, 2, &what);
+                opened += 1;
+            } else {
+                kill.refuses(&log, &what);
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((refused, opened), (2, 1), "an earlier mark and none");
+    kill.case.remove();
 }
 
 #[test]
@@ -556,8 +674,7 @@ fn a_lost_block_across_two_frames_among_appends_is_refused() {
         let lost = [block..edge, edge..block + 4_096];
         let held = lost.map(|bytes| kill.log[bytes].iter().any(|byte| *byte != 0));
         assert_eq!(held, [true; 2], "both frames change");
-        let mut stood = kill.earlier.clone();
-        stood.resize(kill.log.len(), 0);
+        let stood = kill.stood(kill.earlier.clone());
         for lost in [&[0; 4_096][..], &stood[block..block + 4_096]] {
             let mut log = kill.log.clone();
             log[block..block + 4_096].copy_from_slice(lost);
@@ -567,15 +684,19 @@ fn a_lost_block_across_two_frames_among_appends_is_refused() {
     }
 }
 
+#[track_caller]
+fn refused_at_a_count_of_0(kill: &Kill, frame: usize, what: &str) {
+    kill.refuses(&kill.changed(place(frame) + PAGE_BYTE), what);
+    let index = fs::read(index_of(&kill.dir)).expect("read the index");
+    assert_eq!(index[16..20], [0; 4], "an admitted count of 0: {what}");
+}
+
 #[test]
 fn a_failing_frame_of_the_first_commit_is_refused_at_a_count_of_0() {
     for anew in [false, true] {
         let kill = Kill::of(anew, "Aaa");
         for frame in kill.span(0) {
-            let what = format!("frame {frame}; anew: {anew}");
-            kill.refuses(&kill.changed(place(frame) + PAGE_BYTE), &what);
-            let index = fs::read(index_of(&kill.dir)).expect("read the index");
-            assert_eq!(index[16..20], [0; 4], "an admitted count of 0: {what}");
+            refused_at_a_count_of_0(&kill, frame, &format!("frame {frame}; anew: {anew}"));
         }
         kill.case.remove();
     }
@@ -589,9 +710,7 @@ fn a_page_byte_in_the_logs_first_append_ahead_of_one_acknowledgement_is_refused(
         for frame in kill.span(0).skip(1) {
             let what = format!("frame {frame}; anew: {anew}");
             assert!(!kill.holds_root(frame), "{what}");
-            kill.refuses(&kill.changed(place(frame) + PAGE_BYTE), &what);
-            let index = fs::read(index_of(&kill.dir)).expect("read the index");
-            assert_eq!(index[16..20], [0; 4], "an admitted count of 0: {what}");
+            refused_at_a_count_of_0(&kill, frame, &what);
         }
         kill.case.remove();
     }
@@ -604,29 +723,31 @@ fn the_walk_reads_its_pieces_under_the_write_lock_ahead_of_the_headers_write() {
     let kill = Kill::of(false, "aaM");
     let (start, end) = (place(kill.span(2).start), place(kill.span(2).end - 1));
     assert!(start + PIECE < end && end < start + 2 * PIECE, "two pieces");
-    kill.lay(&kill.log[..end + 2_000]);
-    drop(positioned());
-    WALKED.set(Some(Vec::new()));
-    PROBED.set(Some(kill.dir.clone()));
-    let handle = IntakeSpool::open(&kill.dir);
-    PROBED.set(None);
-    let walked = WALKED.take().expect("the armed list");
-    drop(handle.expect("an append in flight"));
     let read = |from: usize, to: usize| (READ_LOCKED, from as u64, to - from, 1);
-    let pieces = [read(start, start + PIECE), read(start + PIECE, end)];
-    assert_eq!(walked, pieces, "behind one noted call, the header's read");
-    let noted = positioned();
-    let calls = noted.iter().map(|call| (call.0, call.1)).take(2);
-    let header = [READ_LOCKED, super::WRITE_LOCKED].map(|call| (call, 0));
-    assert!(calls.eq(header), "the header's read and write: {noted:?}");
+    let pieces = vec![read(start, start + PIECE), read(start + PIECE, end)];
+    let mut zeros = kill.log[..start].to_vec();
+    zeros.resize(start + 15 * FRAME + 2_000, 0);
+    for (log, reads, what) in [
+        (&kill.log[..end + 2_000], pieces, "an append in flight"),
+        (&zeros, vec![read(start, start + 15 * FRAME)], "zeros"),
+    ] {
+        kill.lay(log);
+        drop(positioned());
+        WALKED.set(Some(Vec::new()));
+        PROBED.set(Some(kill.dir.clone()));
+        let handle = IntakeSpool::open(&kill.dir);
+        PROBED.set(None);
+        let walked = WALKED.take().expect("the armed list");
+        drop(handle.expect(what));
+        assert_eq!(walked, reads, "{what}: behind the header's read alone");
+        let calls = super::under_lock(super::pieces(start as u64, 4_096));
+        assert_eq!(positioned(), calls, "{what}: the admitted frames alone");
+    }
     kill.case.remove();
 }
 
-#[test]
-fn a_log_cut_inside_its_admitted_positions_page_answers_the_comparisons_refusal() {
-    let kill = Kill::of(false, "aaa");
-    let root = kill.span(2).find(|frame| kill.holds_root(*frame));
-    let cut = place(root.expect("the positions' frame")) + 100;
+#[track_caller]
+fn a_cut_log_is_refused(kill: &Kill, cut: usize) {
     kill.lay(&kill.log);
     let log = log_of(&kill.dir);
     let stop = once(move || set_len(&log, cut as u64));
@@ -634,11 +755,18 @@ fn a_log_cut_inside_its_admitted_positions_page_answers_the_comparisons_refusal(
     assert_eq!(
         (open.opened.map(drop), open.record),
         (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
-        "the length's refusal, with no sync and no checkpoint"
+        "the length's refusal at {cut} bytes, with no sync and no checkpoint"
     );
-    assert_eq!(positioned(), [], "no call on the log");
+    assert_eq!(positioned(), [], "no call on the log of {cut} bytes");
     let kept = files(&kill.dir) == (kill.main.clone(), kill.log[..cut].to_vec());
-    assert!(kept, "both files behind the cut");
+    assert!(kept, "both files behind the cut at {cut} bytes");
+}
+
+#[test]
+fn a_log_cut_inside_its_admitted_positions_page_answers_the_comparisons_refusal() {
+    let kill = Kill::of(false, "aaa");
+    let root = kill.span(2).find(|frame| kill.holds_root(*frame));
+    a_cut_log_is_refused(&kill, place(root.expect("the positions' frame")) + 100);
     kill.case.remove();
 }
 
@@ -646,18 +774,7 @@ fn a_log_cut_inside_its_admitted_positions_page_answers_the_comparisons_refusal(
 fn a_log_cut_inside_its_header_beside_admitted_frames_answers_the_comparisons_refusal() {
     for cut in [1, 31] {
         let kill = Kill::of(false, "aaa");
-        kill.lay(&kill.log);
-        let log = log_of(&kill.dir);
-        let stop = once(move || set_len(&log, cut as u64));
-        let open = stepped(&kill.dir, false, || {}, stop);
-        assert_eq!(
-            (open.opened.map(drop), open.record),
-            (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
-            "the length's refusal at {cut} bytes, with no sync and no checkpoint"
-        );
-        assert_eq!(positioned(), [], "no call on the log of {cut} bytes");
-        let kept = files(&kill.dir) == (kill.main.clone(), kill.log[..cut].to_vec());
-        assert!(kept, "both files behind the cut at {cut} bytes");
+        a_cut_log_is_refused(&kill, cut);
         kill.case.remove();
     }
 }
@@ -777,6 +894,18 @@ fn a_page_that_does_not_read_tells_nothing() {
             None,
             "types outside the record header",
         ),
+        (&[4, 2, 12, 1, 8], None, "the second type behind the header"),
+        (
+            &[4, 3, 12, 1, 8],
+            Some(7),
+            "a header that ends at its types",
+        ),
+        (
+            &[5, 0x80, 4, 12, 1, 8],
+            Some(7),
+            "a header length of two bytes",
+        ),
+        (&[4, 3, 12, 2, 0, 8], None, "a field past the payload"),
         (&[0x87, 0x6a, 4, 12, 1, 9, 8][..], Some(7), "1,002 bytes"),
         (&[0x87, 0x6b, 4, 12, 1, 9, 8], None, "1,003 bytes"),
         (&[0x80, 0x80, 5, 4, 12, 1, 9, 8], Some(7), "three bytes"),
@@ -937,24 +1066,30 @@ fn the_walk_reads_whole_frames_across_its_pieces_and_answers_a_failed_read() {
         let answer = walked(&log, log.len(), 0);
         assert_eq!(answer.ok(), Some(refused), "{behind} behind zeros");
     }
-    let sound = made(false, &format!("1{}f!f!", "f".repeat(PIECE - 1)));
-    let (ahead, behind) = sound.split_at(32 + PIECE * 536);
-    let log = [ahead, &vec![0; PIECE * 536], behind].concat();
-    let answers = [&sound, &log].map(|log| walked(log, log.len(), 0).ok());
+    let answers = beside_zeros(&format!("1{}", "f".repeat(PIECE - 1)), "f!f!");
     let expected = [Some(false), Some(true)];
     assert_eq!(answers, expected, "a piece of zeros between sound frames");
 }
 
+fn beside_zeros(ahead: &str, behind: &str) -> [Option<bool>; 2] {
+    const PIECE: usize = (1 << 20) / 536;
+    let frames = ahead.matches(|letter| letter != '!').count();
+    assert_eq!(frames % PIECE, 0, "whole pieces ahead of the zeros");
+    let sound = made(false, &format!("{ahead}{behind}"));
+    let (ahead, behind) = sound.split_at(32 + frames * 536);
+    let log = [ahead, &vec![0; PIECE * 536], behind].concat();
+    [&sound, &log].map(|log| walked(log, log.len(), 0).ok())
+}
+
 #[test]
 fn a_frame_behind_a_piece_of_zeros_continues_no_sum_from_ahead_of_the_zeros() {
-    const PIECE: usize = (1 << 20) / 536;
     for letters in ["1!f!", "2!", "1!f!f!"] {
-        let sound = made(false, letters);
-        let (header, frames) = sound.split_at(32);
-        let log = [header, &vec![0; PIECE * 536], frames].concat();
-        let answers = [&sound, &log].map(|log| walked(log, log.len(), 0).ok());
         let expected = [Some(false), Some(false)];
-        assert_eq!(answers, expected, "{letters} with no zeros and behind them");
+        assert_eq!(
+            beside_zeros("", letters),
+            expected,
+            "{letters} with no zeros and behind them"
+        );
     }
 }
 
@@ -963,10 +1098,7 @@ fn two_appends_told_ahead_of_a_piece_of_zeros_at_the_logs_end_are_refused() {
     const PIECE: usize = (1 << 20) / 536;
     for (told, refused) in [("2", true), ("2f!", true), ("1", false), ("1f!", false)] {
         let frames = told.matches(|letter| letter != '!').count();
-        let sound = made(false, &format!("{told}{}", "f".repeat(PIECE - frames)));
-        assert_eq!(sound.len(), 32 + PIECE * 536, "a piece of sound frames");
-        let log = [sound.as_slice(), &vec![0; PIECE * 536]].concat();
-        let answers = [&sound, &log].map(|log| walked(log, log.len(), 0).ok());
+        let answers = beside_zeros(&format!("{told}{}", "f".repeat(PIECE - frames)), "");
         let expected = [Some(false), Some(refused)];
         assert_eq!(answers, expected, "{told} ahead of the zeros");
     }
@@ -1032,24 +1164,25 @@ fn a_failed_read_of_the_walk_refuses_the_open_at_the_logs_step_with_the_systems_
     kill.case.remove();
 }
 
+fn index_at_a_count_of_0(salts: &[u8], frame_sum: u8) -> Vec<u8> {
+    let mut copy = super::made(0);
+    copy[24..32].fill(frame_sum);
+    copy[32..40].copy_from_slice(salts);
+    let sum = summed(cfg!(target_endian = "big"), (0, 0), &copy[..40]);
+    copy[40..44].copy_from_slice(&sum.0.to_ne_bytes());
+    copy[44..48].copy_from_slice(&sum.1.to_ne_bytes());
+    [copy.clone(), copy, vec![0; 40]].concat()
+}
+
 #[test]
 fn at_a_count_of_0_the_walk_runs_beside_an_index_that_holds_the_logs_salts_alone() {
+    use recorded::unnoted::WALKED;
     let kill = Kill::of(false, "aaa");
     let log = kill.changed(place(0) + PAGE_BYTE);
     kill.lay(&log);
     let main = kill.dir.join(FILE_NAME);
     let share = Share::take(&main);
-    let mut file = File::options();
-    let file = file.read(true).write(true).open(log_of(&kill.dir));
-    let file = file.expect("open the log");
-    let salted = |salts: &[u8]| {
-        let mut copy = super::made(0);
-        copy[32..40].copy_from_slice(salts);
-        let sum = summed(cfg!(target_endian = "big"), (0, 0), &copy[..40]);
-        copy[40..44].copy_from_slice(&sum.0.to_ne_bytes());
-        copy[44..48].copy_from_slice(&sum.1.to_ne_bytes());
-        [copy.clone(), copy, vec![0; 40]].concat()
-    };
+    let file = kill.log_file();
     let mut first = log[16..24].to_vec();
     first[0] ^= 1;
     let mut second = log[16..24].to_vec();
@@ -1059,20 +1192,19 @@ fn at_a_count_of_0_the_walk_runs_beside_an_index_that_holds_the_logs_salts_alone
         (&first, Ok(())),
         (&second, Ok(())),
     ] {
-        fs::write(index_of(&kill.dir), salted(salts)).expect("write the index");
-        let read = || {
-            Ok(Some(Positions {
-                root: kill.root,
-                base: BASE.cast_signed(),
-                admitted: 0,
-            }))
-        };
+        let index = index_at_a_count_of_0(salts, 0);
+        fs::write(index_of(&kill.dir), index).expect("write the index");
+        let read = kill.positions(0);
         let source = Source {
             frame: 4_120,
             read: &read,
         };
+        WALKED.set(Some(Vec::new()));
         let found = compare(share.as_ref(), &main, &file, source, &File::sync_all);
+        let walked = WALKED.take().expect("the armed list");
+        let passed = answer.is_ok();
         assert_eq!(found, answer, "an index of the salts {salts:?}");
+        assert_eq!(walked.is_empty(), passed, "the walk's reads: {salts:?}");
     }
     drop(share);
     assert!(files(&kill.dir) == (kill.main.clone(), log), "both files");
@@ -1118,15 +1250,13 @@ fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
     let changed = kill.changed(place(kill.span(1).start) + PAGE_BYTE);
     let main = kill.dir.join(FILE_NAME);
     let denied = emptying(rusqlite::ffi::SQLITE_AUTH);
+    let ended = emptying(rusqlite::ffi::SQLITE_IOERR_READ);
     for (row, log, answer) in [
         ("a read that passes", &changed, REFUSED),
         ("a denied read", &changed, denied.clone()),
         ("a denied read", &kill.log, denied),
-        (
-            "a read that ends the transaction",
-            &changed,
-            emptying(rusqlite::ffi::SQLITE_IOERR_READ),
-        ),
+        ("a read that ends the transaction", &changed, ended.clone()),
+        ("a read that ends the transaction", &kill.log, ended),
     ] {
         kill.lay(log);
         let mut connection = other(&kill.dir, Duration::ZERO);
@@ -1149,21 +1279,27 @@ fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
             made.expect("replace the sum");
         }
         let share = Share::take(&main);
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(log_of(&kill.dir));
-        let file = file.expect("open the log");
+        let file = kill.log_file();
         drop(positioned());
         let syncs = std::cell::Cell::new(0);
         let sync = |log: &File| {
             syncs.set(syncs.get() + 1);
             log.sync_all()
         };
+        recorded::unnoted::WALKED.set(Some(Vec::new()));
         let found = rewrite(&connection, share.as_ref(), &main, &file, &sync);
-        let wrote = positioned().iter().any(|call| call.0 == "write");
+        let walked = recorded::unnoted::WALKED.take().expect("the armed list");
+        let noted = positioned();
+        let wrote = noted.iter().any(|call| call.0 == "write");
         let acts = (wrote, syncs.get());
         assert_eq!((found, acts), (Err(answer), (false, 0)), "{row}");
+        if row == "a read that ends the transaction" {
+            let header = (vec![("read", 0, 32)], Vec::new());
+            assert_eq!((noted, walked), header, "{row}: the header's read alone");
+        } else {
+            let sound = log == &kill.log;
+            assert_eq!(walked.is_empty(), sound, "{row}: the frames behind");
+        }
         assert!(connection.is_autocommit(), "{row}: no transaction stands");
         drop((connection, share));
         assert!(
@@ -1175,46 +1311,11 @@ fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
 }
 
 #[test]
-fn a_read_of_the_positions_that_ends_the_transaction_ends_the_step_at_the_logs_header() {
-    let kill = Kill::of(false, "aaa");
-    let main = kill.dir.join(FILE_NAME);
-    kill.lay(&kill.log);
-    let connection = other(&kill.dir, Duration::ZERO);
-    let held = connection.set_db_config(HOLD, true);
-    held.expect("keep the log at close");
-    let flags = FunctionFlags::SQLITE_UTF8;
-    let made = connection.create_aggregate_function("sum", 1, flags, FailedSum);
-    made.expect("replace the sum");
-    let share = Share::take(&main);
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .open(log_of(&kill.dir));
-    let file = file.expect("open the log");
-    drop(positioned());
-    let found = rewrite(&connection, share.as_ref(), &main, &file, &File::sync_all);
-    let refusal = emptying(rusqlite::ffi::SQLITE_IOERR_READ);
-    assert_eq!(found, Err(refusal), "the engine's code");
-    let header = [("read", 0, 32)];
-    assert_eq!(positioned(), header, "no call on the log behind its header");
-    drop((connection, share));
-    let kept = files(&kill.dir) == (kill.main.clone(), kill.log.clone());
-    assert!(kept, "both files");
-    kill.case.remove();
-}
-
-#[test]
 fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
     for anew in [false, true] {
         let kill = Kill::of(anew, "aaa");
         let main = kill.dir.join(FILE_NAME);
-        let mut index = super::made(0);
-        index[24..32].fill(7);
-        index[32..40].copy_from_slice(&kill.log[16..24]);
-        let sum = summed(cfg!(target_endian = "big"), (0, 0), &index[..40]);
-        index[40..44].copy_from_slice(&sum.0.to_ne_bytes());
-        index[44..48].copy_from_slice(&sum.1.to_ne_bytes());
-        let index = [index.clone(), index, vec![0; 40]].concat();
+        let index = index_at_a_count_of_0(&kill.log[16..24], 7);
         let changed = kill.changed(place(0) + PAGE_BYTE);
         let whole = kill.log[..place(kill.ends[2])].to_vec();
         let behind = if anew { Err(REFUSED) } else { Ok(()) };
@@ -1226,18 +1327,8 @@ fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
             kill.lay(log);
             let share = Share::take(&main);
             fs::write(index_of(&kill.dir), &index).expect("write the index");
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .open(log_of(&kill.dir));
-            let file = file.expect("open the log");
-            let read = || {
-                Ok(Some(Positions {
-                    root: kill.root,
-                    base: BASE.cast_signed(),
-                    admitted: kill.drained.cast_signed(),
-                }))
-            };
+            let file = kill.log_file();
+            let read = kill.positions(kill.drained);
             let source = Source {
                 frame: 4_120,
                 read: &read,

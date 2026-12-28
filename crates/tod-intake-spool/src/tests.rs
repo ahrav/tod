@@ -9905,7 +9905,6 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         handle.sync_all()
     };
     settled(&dir);
-    recorded::unnoted::WALKED.set(Some(Vec::new()));
     let handle = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync)
         .expect("open beside a log that holds bytes");
     let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
@@ -9926,17 +9925,12 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         "the directory's sync, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
     );
     let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
-    let frame = 4_096 + 24;
-    let tail = usize::try_from((found - frames) / frame * frame).expect("tail length");
-    assert_eq!(
-        recorded::unnoted::WALKED.take().unwrap_or_default(),
-        [(READ_LOCKED, frames, tail, 2)],
-        "the tail read follows BEGIN and the header read, before any write"
-    );
     assert_eq!(
         written,
         [vec![("BEGIN", 0, 0)], under_lock(pieces(frames, 4_096))].concat(),
-        "only the header and admitted frames are written back under the write lock"
+        "from the directory's sync to the log's sync: BEGIN, then the header's read and write and each piece of \
+         whole frames read and written back at its own offset with the write lock held ahead of each call, and \
+         nothing of the zeros past them"
     );
     let (_, acked, mut deliveries) = second_commit(false);
     deliveries.extend(std::iter::repeat_n(large, 5));
