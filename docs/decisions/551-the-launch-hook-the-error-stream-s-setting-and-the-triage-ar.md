@@ -9,8 +9,11 @@ directories have a file each.
 `ChildRunner::on_submit` takes a function from a task to a launch. It is a method of the runner's type and no item of a
 port. `submit` calls the function behind its check of the id, under the lock that it holds from that check to the record
 of the run. So each submit of a free id runs the function once, and a repeated submit runs nothing. The function calls
-no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held. That the call stands under the
-lock is a review rule: no case fails where it stands outside, as the cases submit one after another.
+no `submit`, `set_launch` or `on_submit` of the same runner, since that lock is held.
+`a_submit_calls_the_function_with_the_lock_of_the_starts_held` tries the lock from inside the function. It fails where
+the function is called outside the lock, also where the id is checked again under it. The landed conformance case of the
+child-process runner, `conformance::runner::child_process`, sends eight overlapping submissions of one id. It fails
+where the start and the record of the run leave the lock with the call.
 
 - *A function that fails accepts nothing.* Its error is the error of `submit`, and the id stays free. The service's
   function answers `Unavailable`, and the worker ends the wake as not started. The worker keeps the kind alone, so the
@@ -20,7 +23,8 @@ lock is a review rule: no case fails where it stands outside, as the cases submi
 - *The order inside `submit`:* the window's join, the check of the id, the reaper thread's start, the function, the
   child's start. A reaper thread that does not start costs no launch.
 - *`new` and `set_launch` keep their forms.* Each gives one launch for every task. The last call of `set_launch` or
-  `on_submit` decides.
+  `on_submit` decides. The function that it replaces is dropped once the lock is free, so what that function holds can
+  call the runner as it is dropped.
 - *The time.* The function runs in the worker's pass. The service's launch walks no tree and makes a fixed count of
   calls on the file system. Its reads of the store have one part that grows: read (d) of issue 523 scans the event rows
   for a task with a completed wait. A failed launch also waits for its line: `serve::said` gives a full pipe on standard
@@ -60,24 +64,29 @@ usage text. The word turns the triage arm on. A line without it runs the plain c
 
 The service's launch writes the unit's settings, `--inputs`, and the policy's output limit as the two words
 `--output-limit` and the number. The spelling as one word would read as a pair of the program's environment and would
-turn the link's shaping off with no message, so a case reads the limit back from the link's own parser. No word names a
-model, since the link removes that member. The one pair of the peer's environment is `XDG_RUNTIME_DIR=/run/user/<id>`,
-where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's client. The peer does not read it:
-`SessionUnit` makes the same pair for the client by itself. The form is that of section 2.13 of the companion of issue
-533. The grace is the runner's default of 2 seconds.
+turn the link's shaping off with no message.
+`a_bundle_s_task_is_handed_the_prompt_and_three_typed_values_beside_an_empty_working_place` compares each word of the
+launch with a list of its own, and reads the limit and the pairs back from that list by the parsers of the peer and of
+the link. No word names a model, since the link removes that member. The one pair of the peer's environment is
+`XDG_RUNTIME_DIR=/run/user/<id>`, where `<id>` is what `stores::run_user` reads, as the peer spells it for the unit's
+client. The peer does not read it: `SessionUnit` makes the same pair for the client by itself. The form is that of
+section 2.13 of the companion of issue 533. The grace is the runner's default of 2 seconds.
 
 ## The triage arm and the inputs file
 
 The three host reads are made in the service, and the course runs in the peer, which holds no store handle. The launch
 writes the reads as `var/tod/agent/inputs/<task>`, mode 0600, by an exclusive create behind the removal of an earlier
-one. The form is JSON of three parts: the typed delivery, the stored judgment and the replay's outcome. It is private to
-one build and holds no version, since the peer starts from the service's own image.
+one. The file on the agent's directories states the condition on that directory's writers. The form is JSON of three
+parts: the typed delivery, the stored judgment and the replay's outcome. It is private to one build and holds no
+version, since the peer starts from the service's own image.
 
-`Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes: the typed bundle's
-bounds and those of the two later reads. The largest value that the reads can give stands inside it. A file that is
-absent, longer or out of its form ends the run ahead of the loop with no request and the word `host`. No wake context
-was read by then, so the line takes the task's id from the file's name. The loop then runs with the course `Triage` for
-the private sink.
+`Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes. The companion of issue
+533 gives the number as a sum of bounds on raw bytes, those of a typed bundle and of the two later reads. The file is
+JSON and holds no locator, so its longest form is another sum: at most 4 bytes for a byte of the judgment, 6 for a byte
+of the build, the invariant and the delivery's key, and 1,024 for the ids, the names and the marks. An assertion at
+compile time holds that sum inside `INPUTS_MAX`. A file that is absent, longer or out of its form ends the run ahead of
+the loop with no request and the word `host`. No wake context was read by then, so the line takes the task's id from the
+file's name. The loop then runs with the course `Triage` for the private sink.
 
 ## The word `cut`
 
@@ -125,7 +134,8 @@ The landed files keep their bytes.
   the null device". The last clause holds for a launch without `host_errors`.
 - `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "**One caller, a case.** A case hands the launch
   to the runner with the landed `ChildRunner::set_launch`, ahead of the pass that submits the run. No command of the
-  binary calls `launch`." The word `serve` of a configured service now does, through the triage launch.
+  binary calls `launch`." The word `serve` of a configured service now launches sessions, through
+  `session::launch_into_absent`.
 - `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "Under the child-process runner the peer's
   error stream is the null device, so a case is the one reader today." The service's error stream is the reader.
 - The same file: "An exit ahead of the wake context, which knows no task and returns `Ended::NoStep`." Under the triage
@@ -148,6 +158,8 @@ The landed files keep their bytes.
 - `550-the-agent-s-names-the-construction-site-and-its-working-figu.md`: "The first three values are judged and dropped
   here." The launch uses them. And: "The site hands an empty goal until the launch's ticket hands the goal file in, and
   no call is made under that version." The site hands the goal file's bytes in.
+- The same file, the row of `TOD_UNIT_WRAP` in its table: "| `TOD_UNIT_WRAP` | as `TOD_AGENT` | yes |". The wrapper's
+  first word is also one that a session's unit takes, judged by the unit's own rule at the start.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "The construction site hands the runner a
   launch that `tod-runner-child` refuses ahead of any process. So a configured service starts no session and makes no
   provider call." It starts one `tod peer` for each grant of a task of `triage`.
@@ -157,9 +169,10 @@ The landed files keep their bytes.
 
 ## The cases that change
 
-None stands under a judged prefix. The first is landed, and the file on what a session is handed names it. The others
-are of the drafts of issues 523 and 550. The three cases of the cut stand outside the list of the ticket's scope, and
-the campaign's lead ruled on 27 December 2026 that they change so.
+None stands under a judged prefix. The first is landed, and the file on what a session is handed names it. Of the three
+cases of the cut, the first two stand on the default branch as landed cases of issue 523, and the third is of the draft
+of issue 545 alone; the cases of issue 550 are of its draft. The three cases of the cut stand outside the list of the
+ticket's scope, and the campaign's lead ruled on 27 December 2026 that they change so.
 
 | Case | Change |
 |---|---|
@@ -174,7 +187,11 @@ Beside the lines that the scope names, two of the service's code of issue 550 ch
 it gives its two callers, the set-up's registration and the check of the registration, and takes the one id from the new
 `sink`. The field `agent` of `Wired` stands ahead of `opened`: the launch function holds both stores, so the runner
 leaves while the data directory's lease is held.
-`the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order.
+`the_launch_function_leaves_a_wired_service_while_the_data_directory_s_lease_is_held` reads that order for a `Wired`
+that is dropped whole. A running service takes the runner out of it: `served` hands the runner to the worker, whose loop
+drops it at its end, and what is left of `Wired`, the lease with it, leaves behind that.
+`a_configured_service_that_ends_closes_its_stores_ahead_of_the_data_directory_s_lease` reads that second order from the
+closes that the system reports for the data directory, `records` and `blobs` at a configured service's end.
 
 `the_word_peer_takes_the_words_of_link_and_keeps_them_as_given` keeps its lines: the triage arm is a line of its own,
 and a line without the word reads as before.

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tod_core::message::is_owner_bound;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
-use tod_core::ports::failure_bundles::finding;
+use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN, finding};
 use tod_core::ports::record_store::{
     IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
@@ -85,9 +85,11 @@ impl From<Inputs> for Snapshot {
     }
 }
 
-/// `INPUTS_MAX` sums the size bounds for the typed bundle including its locators, the stored judgment, and the replay
-/// result.
+/// The judgment contains at most `JUDGMENT_BYTES_MAX` bytes; the build, invariant, and delivery key together contain at
+/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte.
 pub const INPUTS_MAX: u64 = 164_368;
+const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
+const _: () = assert!(4 * JUDGMENT_BYTES_MAX + 6 * TEXTS_MAX as u64 + 1_024 <= INPUTS_MAX);
 
 type Handed = (
     Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,

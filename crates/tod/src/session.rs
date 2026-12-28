@@ -26,6 +26,8 @@ pub enum Unlaunched {
     Directory(ErrorKind),
 }
 
+pub type Launched = Result<Vec<OsString>, Unlaunched>;
+
 /// `launch` returns the words of `tod peer` for one session of `task`: `peer`, `<sessions>/<task>`, `<working>/<task>`,
 /// each pair of `settings.pairs` as `<name>=<value>`, `--` and `settings.program`.
 ///
@@ -50,6 +52,14 @@ pub fn launch(
     task: TaskId,
     prompt: &[u8],
 ) -> Result<Vec<OsString>, Unlaunched> {
+    launched(settings, task, prompt, true)
+}
+
+pub fn launch_into_absent(settings: &Settings, task: TaskId, prompt: &[u8]) -> Launched {
+    launched(settings, task, prompt, false)
+}
+
+fn launched(settings: &Settings, task: TaskId, prompt: &[u8], clear: bool) -> Launched {
     if prompt.len() > PROMPT_MAX || std::str::from_utf8(prompt).is_err() {
         return Err(Unlaunched::Prompt);
     }
@@ -70,12 +80,12 @@ pub fn launch(
     if cli::link(&words[1..]).is_none_or(|read| read.pairs != settings.pairs) {
         return Err(Unlaunched::Words);
     }
-    remade(&session, &place, prompt).map_err(|error| Unlaunched::Directory(error.kind()))?;
+    remade(&session, &place, prompt, clear).map_err(|error| Unlaunched::Directory(error.kind()))?;
     Ok(words)
 }
 
-fn remade(session: &Path, place: &Path, prompt: &[u8]) -> io::Result<()> {
-    for dir in [session, place] {
+fn remade(session: &Path, place: &Path, prompt: &[u8], clear: bool) -> io::Result<()> {
+    for dir in [session, place].into_iter().filter(|_| clear) {
         match fs::remove_dir_all(dir) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}

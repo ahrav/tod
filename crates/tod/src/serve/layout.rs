@@ -204,8 +204,33 @@ fn staging(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::staging;
+    use super::{AGENT, INPUTS, Layout, SESSIONS, WORK, staging};
+    use crate::stores::Scratch;
     use std::ffi::OsStr;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn a_directory_of_the_agent_of_another_owner_than_the_layout_s_user_is_refused() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let place = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(place, "layout-agent").expect("a new scratch directory");
+        let mut layout = Layout::new(case.path()).expect("the run's user");
+        layout.make().expect("the service's directories");
+        layout.make_agent().expect("the agent's directories");
+        let agent = layout.tod().join(AGENT);
+        layout.user += 1;
+        let refused = layout
+            .make_agent()
+            .map_err(|(dir, error)| (dir, error.kind()));
+        assert_eq!(refused, Err((agent.clone(), ErrorKind::PermissionDenied)));
+        layout.user -= 1;
+        layout.make_agent().expect("the directories of its user");
+        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        let above = [&agent, layout.tod(), &case.path().join("var"), case.path()];
+        let dirs = parts.into_iter().chain(above.map(Into::into));
+        case.remove(&[], &dirs.collect::<Vec<_>>())
+            .expect("the case's names are removed");
+    }
 
     #[test]
     fn a_staging_name_is_the_prefix_and_32_lowercase_hexadecimal_digits() {

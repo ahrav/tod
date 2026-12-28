@@ -57,12 +57,17 @@ fn file(sessions: &Sessions) -> PathBuf {
 }
 
 fn arm(sessions: &Sessions) -> Child {
+    arm_under(sessions, Some("1"))
+}
+
+fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
     let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c", "--inputs"];
     let own = unit.map(OsString::from).into_iter();
     words.splice(3..3, own.chain([file(sessions).into()]));
     let mut peer = Command::new(TOD);
-    peer.args(words).env_clear().env(VARIABLE, "1");
+    peer.args(words).env_clear();
+    peer.envs(variable.map(|value| (VARIABLE, value)));
     peer.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -209,6 +214,34 @@ fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_hos
     });
 }
 
+#[test]
+fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_with_the_word_unit()
+{
+    guarded("the built peer", || {
+        let acts = [
+            Act::Result(QUIET.to_owned()),
+            Act::End("end_turn".to_owned()),
+        ];
+        let sessions = Sessions::new("arm-unit", &acts);
+        let (context, inputs, _) = bundled();
+        fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
+        let place = sessions.settings.working.join(task().to_string());
+        for (variable, ran) in [(Some("1"), true), (None, false), (Some("0"), false)] {
+            let mut peer = arm_under(&sessions, variable);
+            assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+            reply(&mut peer, &RunReply::WakeContext(context.clone()));
+            assert!(matches!(asked(&mut peer), Some(RunRequest::Read(_))));
+            reply(&mut peer, &RunReply::Refused(RunRefusal::Denied));
+            let judged = matches!(asked(&mut peer), Some(RunRequest::RequestEffect(_)));
+            assert_eq!(judged, ran, "{variable:?}");
+            let word = if ran { "host" } else { "unit" };
+            assert_eq!(ended(peer), (Some(1), line(task(), word)), "{variable:?}");
+            assert_eq!(place.join("result.json").exists(), ran, "{variable:?}");
+        }
+        sessions.finish();
+    });
+}
+
 const ENTRY: &str =
     "triage_arm::the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone";
 const BUNDLE: &str = r#"{"build":"b","seed":7,"invariant":"i","artifacts":[]}"#;
@@ -300,4 +333,38 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         let read = (task.state, event);
         assert_eq!(read, (TaskState::Done, EventStatus::Handled));
     });
+}
+
+#[test]
+fn the_line_of_an_ending_with_no_step_names_the_task_of_the_inputs_file_under_another_context() {
+    guarded("the built peer", || {
+        let sessions = Sessions::new("arm-other-task", &[]);
+        let (context, inputs, _) = bundled();
+        fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
+        let at = Timestamp::from_millis(5);
+        let other = tod_core::records::TaskId::mint(at, 99).expect("a time inside the id range");
+        let apart = Serves::Finding(finding("other", 7, "i").expect("a finding"));
+        let (scope, home) = (context.task.scope, context.task.compartment);
+        let row = Task::new(other, apart, scope, home, at);
+        let woken = WakeContext::new(row, vec![], vec![], vec![], context.pending_events);
+        let mut peer = arm(&sessions);
+        assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+        reply(&mut peer, &RunReply::WakeContext(woken));
+        assert_eq!(asked(&mut peer), None, "no request for another finding");
+        assert_eq!(ended(peer), (Some(1), line(task(), "host")));
+        sessions.finish();
+    });
+}
+
+#[test]
+fn an_inputs_file_of_164_368_bytes_reads_and_one_of_one_byte_more_does_not() {
+    let case = Case::new("start-arm-figure");
+    let inputs = case.root().join("inputs");
+    fs::write(&inputs, padded(164_368)).expect("the inputs file");
+    let read = Snapshot::read(&inputs).map_err(|error| error.kind());
+    assert_eq!(read, Ok(Snapshot::from(None)), "the decision file's figure");
+    fs::write(&inputs, padded(164_369)).expect("the inputs file");
+    let read = Snapshot::read(&inputs).map_err(|error| error.kind());
+    assert_eq!(read, Err(std::io::ErrorKind::FileTooLarge), "one byte more");
+    case.finish();
 }
