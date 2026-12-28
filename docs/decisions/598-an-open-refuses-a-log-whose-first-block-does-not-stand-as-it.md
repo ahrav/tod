@@ -10,8 +10,8 @@ landed sentences". Every other line of the two entries stands. Issue 598 holds t
 milestone under package 1, "Records and store" (#19).
 
 The code is `not_as_written` with `past_zeros`, two private functions that each adapter holds as copies, since an adapter
-depends on no adapter: in `crates/tod-store-sqlite/src/lib.rs`, called by `inspect`; in `crates/tod-intake-spool/src/lib.rs` and in
-`crates/tod-blob-fs/src/write.rs`, called by `compare`.
+depends on no adapter: in `crates/tod-store-sqlite/src/lib.rs`, called by `inspect`; in
+`crates/tod-intake-spool/src/lib.rs` and in `crates/tod-blob-fs/src/write.rs`, called by `compare`.
 
 ## The rule
 
@@ -123,9 +123,9 @@ unreadable and 216 refused, 44 of these behind such a copy.
 **Why a sound log is not refused.** The engine adds one to the header's first salt each time the log starts anew behind
 a checkpoint (`walRestartHdr`), so earlier fillings stand below the header. A connection that has read no log header and
 run no such restart draws random salts for the header it writes; "The limits" holds the one draw in 65,536 that this
-rule then refuses. It writes a filling's header and syncs the log ahead of
-that filling's first frame (`walFrames`) at `synchronous` NORMAL and FULL, and no store runs lower. So neither a kill nor
-a power cut on a device that keeps its syncs leaves a frame of a later filling behind an earlier header. Inside a
+rule then refuses. The engine writes a filling's header and syncs the log ahead of that filling's first frame
+(`walFrames`) at `synchronous` NORMAL and FULL, and no store runs lower. So neither a kill nor a power cut on a device
+that keeps its syncs leaves a frame of a later filling behind an earlier header. Inside a
 transaction that rewrites a page it had spilled, the engine writes frames with zeros in bytes 8 to 23
 (`walEncodeFrame`), so a first salt of 0 names no filling and the test passes it.
 
@@ -140,9 +140,9 @@ count.
 ## The deployed builds
 
 Every build deployed ahead of this one empties such a log at its first word. It then serves the root without the log's
-commits, or with earlier pages copied, or refuses it by another line. It serves whole most roots of the second group of
-"The limits" and each of the third. No stored number tells it otherwise: a raise is a commit, and a commit writes over
-the log that the refusal keeps. So on a suspected root the copy of the data directory comes ahead of a word of any build.
+commits, or with earlier pages copied, or refuses it by another line. Under "Refused with no loss proved" below, it serves
+whole most roots of the first row and each root that a commit of its own left in the state of the second. No stored
+number tells it otherwise: a raise is a commit, and a commit writes over the log that the refusal keeps. So on a suspected root the copy of the data directory comes ahead of a word of any build.
 
 ## The cost
 
@@ -159,9 +159,9 @@ of the spool, and its 256 reads take about as long as one piece, 74 against 45 t
 
 What stays is a limit. The pieces read a hole at 9 to 12 GB a second, the page cache's rate on one thread. An open beside
 such a hole takes 12 seconds in an optimised build at a page of 512 bytes, 24 seconds at 1,024 and 116 seconds at 4,096,
-where the landed step read one header. The four cases take 13, 25, 25 and 50 seconds in a debug build; the last one lays the
-log twice. A frame that the engine wrote holds a page number, so the test reaches a piece only over bytes that the engine
-did not write or that a volume lost.
+where the landed step read one header. Over two runs, one case at a time, the four cases took 13 to 15, 25 to 28, 25 to 26
+and 50 to 61 seconds in a debug build; the last one lays the log twice. A frame that the engine wrote holds a page number,
+so the test reaches a piece only over bytes that the engine did not write or that a volume lost.
 
 ## The limits
 
