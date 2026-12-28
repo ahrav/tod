@@ -753,15 +753,16 @@ fn a_thread_that_waits_in_its_read_keeps_no_buffer_that_its_attempt_let_go() {
     let buffer = BUFFERS.take().remove(0);
     let bytes = |buffer: &Bytes| buffer.lock().expect("no panic under the lock").clone();
     writer.write_all(b"held").expect("the pipe takes the bytes");
-    seen(|| bytes(&buffer.upgrade().expect("the attempt's own")) == b"held");
+    seen(|| bytes(&buffer.upgrade().expect("the attempt's own")).as_deref() == Some(b"held"));
     let appending = buffer.upgrade().expect("the attempt's own");
     let thread = pipe.release();
-    assert_eq!(bytes(&appending), b"", "an append's handle keeps no byte");
-    drop(appending);
-    seen(|| buffer.strong_count() == 0);
+    assert_eq!(bytes(&appending), None, "an append's handle keeps no byte");
     let further = vec![b'f'; PAST_A_PIPE];
     writer.write_all(&further).expect("the thread reads on");
     assert!(!thread.is_finished(), "the thread waits for the pipe's end");
+    assert_eq!(bytes(&appending), None, "a released buffer cannot refill");
+    drop(appending);
+    seen(|| buffer.strong_count() == 0);
     drop(writer);
     assert!(thread.join().is_ok_and(|read| read.is_ok()));
 }
@@ -863,10 +864,17 @@ impl Clock for Appending {
         let listed = BUFFERS.with_borrow(Vec::clone);
         let mut taken = self.taken.lock().expect("no panic under the lock");
         if listed.len() == 3 && taken.is_empty() {
-            let len = |buffer: &Bytes| buffer.lock().expect("no panic under the lock").len();
+            let len = |buffer: &Bytes| {
+                buffer
+                    .lock()
+                    .expect("no panic under the lock")
+                    .as_ref()
+                    .expect("the attempt's buffer")
+                    .len()
+            };
             let own = |buffer: &Weak<Bytes>| buffer.upgrade().expect("the attempt's own");
             let held: Vec<_> = listed.iter().map(own).collect();
-            seen(|| len(&held[1]) == 7);
+            seen(|| len(&held[1]) == 7 && len(&held[2]) == 16_385);
             taken.extend(held.into_iter().map(|buffer| {
                 let read = len(&buffer);
                 (buffer, read)
@@ -896,14 +904,10 @@ impl Appending {
             [0, 7, 16_385],
             "{case}: each buffer at the last reading"
         );
-        let left = |(buffer, _): &(Arc<Bytes>, usize)| {
-            let bytes = buffer.lock().expect("no panic under the lock");
-            (bytes.len(), bytes.capacity())
-        };
-        let left: Vec<_> = taken.iter().map(left).collect();
-        assert_eq!(
-            left,
-            [(0, 0); 3],
+        assert!(
+            taken
+                .iter()
+                .all(|(buffer, _)| buffer.lock().expect("no panic under the lock").is_none()),
             "{case}: an append's handle keeps no byte"
         );
     }
@@ -912,8 +916,8 @@ impl Appending {
 const WRITES: &str = r#"exec 3< hold
 echo $$ >> pids
 while read -r word; do :; done
-/bin/cat long >&2
 echo answer
+/bin/cat long >&2
 read -r line <&3"#;
 
 fn writes(world: &World) -> PathBuf {
@@ -1008,17 +1012,16 @@ fn an_attempt_whose_wait_fails_empties_each_buffer_under_a_handle_that_an_append
     });
 }
 
-fn resident_kb() -> usize {
-    let status = fs::read_to_string("/proc/self/status").expect("the process's own status");
-    let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-    let kb = resident.and_then(|line| line.split_whitespace().next());
-    kb.and_then(|kb| kb.parse().ok()).expect("a size in kB")
-}
-
 #[test]
 fn a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go() {
-    const MOST: usize = 64 << 20;
-    const HALF_KB: usize = 32 << 10;
+    const LIMITED: &str = "TOD_MODEL_CLI_ONE_COPY";
+    const MOST: usize = 144 << 20;
+    if std::env::var_os(LIMITED).is_none() {
+        let limited = r#"ulimit -c 0 && ulimit -v 262144 && exec "$0" --exact "$1""#;
+        let case = "a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go";
+        again(LIMITED, Path::new(""), limited, case);
+        return;
+    }
     let part = vec![b'h'; 1 << 20];
     let (reader, mut writer) = io::pipe().expect("a pipe");
     let mut feed = || {
@@ -1026,26 +1029,26 @@ fn a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go() {
             writer.write_all(&part).expect("the thread reads on");
         }
     };
-    let ahead = resident_kb();
     let pipe = hold(reader, MOST).expect("a thread");
-    let buffer = BUFFERS.take().remove(0);
+    let buffer = &pipe.bytes;
+    let mut held = buffer.lock().expect("no panic under the lock");
+    let bytes = held.as_mut().expect("the attempt's buffer");
+    bytes.try_reserve_exact(MOST).expect("room for one copy");
+    drop(held);
     feed();
-    let len = |buffer: Arc<Bytes>| buffer.lock().expect("no panic under the lock").len();
-    seen(|| buffer.upgrade().map(len) == Some(MOST));
-    let held = resident_kb();
-    assert!(
-        held >= ahead + HALF_KB,
-        "the held bytes stand in the process"
-    );
+    seen(|| {
+        let bytes = buffer.lock().expect("no panic under the lock");
+        bytes.as_ref().is_some_and(|bytes| bytes.len() == MOST)
+    });
+    let mut next = Vec::<u8>::new();
+    assert!(next.try_reserve_exact(MOST).is_err());
     let thread = pipe.release();
+    next.try_reserve_exact(MOST)
+        .expect("release frees room for the next body while the reader waits");
     feed();
-    let behind = resident_kb();
-    assert!(
-        behind < ahead + HALF_KB,
-        "{ahead} kB ahead, {behind} kB behind"
-    );
     drop(writer);
     assert!(thread.join().is_ok_and(|read| read.is_ok()));
+    drop(next);
 }
 
 #[test]
@@ -1064,9 +1067,10 @@ fn a_reader_that_the_host_refuses_memory_ends_with_the_error() {
         .remove(0)
         .upgrade()
         .expect("the attempt's own");
-    *buffer.lock().expect("no panic under the lock") = vec![0; 512 << 20];
+    *buffer.lock().expect("no panic under the lock") = Some(vec![0; 512 << 20]);
     drop(buffer);
     writer.write_all(b"r").expect("the pipe takes the byte");
+    drop(writer);
     let read = pipe.join().expect("no panic of the thread");
     let read = read.map(|held| held.len()).map_err(|error| error.kind());
     assert_eq!(read, Err(io::ErrorKind::OutOfMemory));

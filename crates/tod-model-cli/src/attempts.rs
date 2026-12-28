@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -5,7 +6,6 @@ use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::{fmt, mem};
 
 use crate::Ending;
 
@@ -72,11 +72,7 @@ impl Attempts {
         Some(Flight {
             attempts: self,
             child: None,
-            pipes: Pipes {
-                input: None,
-                output: None,
-                error: None,
-            },
+            pipes: Pipes::default(),
             reap_ended: false,
         })
     }
@@ -189,7 +185,7 @@ fn kill(child: &mut Child) -> io::Result<()> {
     child.kill()
 }
 
-type Bytes = Mutex<Vec<u8>>;
+type Bytes = Mutex<Option<Vec<u8>>>;
 
 pub(crate) struct Pipe {
     thread: JoinHandle<io::Result<()>>,
@@ -200,7 +196,7 @@ impl Pipe {
     pub(crate) fn spawn(
         work: impl FnOnce(Weak<Bytes>) -> io::Result<()> + Send + 'static,
     ) -> Option<Self> {
-        let bytes = Arc::default();
+        let bytes = Arc::new(Mutex::new(Some(Vec::new())));
         let lent = Arc::downgrade(&bytes);
         #[cfg(all(test, unix))]
         tests::list(&lent);
@@ -218,14 +214,17 @@ impl Pipe {
     }
 
     fn release(self) -> JoinHandle<io::Result<()>> {
-        // The thread can hold an upgraded `Arc` of `bytes` here, so `release` empties the buffer before it drops its own.
         drop(taken(&self.bytes));
         self.thread
     }
 }
 
 fn taken(bytes: &Bytes) -> Vec<u8> {
-    mem::take(&mut bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    bytes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .expect("the pipe owns its buffer")
 }
 
 pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<Pipe> {
@@ -238,16 +237,21 @@ pub(crate) fn hold(mut pipe: impl Read + Send + 'static, most: usize) -> Option<
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
-            if let Some(bytes) = bytes.upgrade() {
-                let mut held = bytes.lock().unwrap_or_else(PoisonError::into_inner);
-                let part = &part[..read.min(most - held.len())];
-                held.try_reserve(part.len())?;
-                held.extend_from_slice(part);
+            let Some(bytes) = bytes.upgrade() else { break };
+            let mut held = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(held) = held.as_mut() else { break };
+            let part = &part[..read.min(most - held.len())];
+            held.try_reserve(part.len())?;
+            held.extend_from_slice(part);
+            if held.len() == most {
+                break;
             }
         }
+        io::copy(&mut pipe, &mut io::sink()).map(|_| ())
     })
 }
 
+#[derive(Default)]
 pub(crate) struct Pipes {
     input: Option<Pipe>,
     output: Option<Pipe>,

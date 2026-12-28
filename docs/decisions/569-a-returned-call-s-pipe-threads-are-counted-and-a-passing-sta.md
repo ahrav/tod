@@ -37,8 +37,7 @@ In entry 544:
 
 - "Such a process also keeps the thread of the pipe that it holds, the input's thread with its copy of the body among
   them." It still does while that thread has not finished. Behind the attempt's return a thread that reads a pipe keeps
-  its read buffer of 8,192 bytes alone, which can hold bytes of its last reads. An append under way at the return can
-  hold as many again until it ends.
+  a fixed read buffer, which can hold bytes of its last reads. It cannot append to a released buffer.
 - "Of standard output at most 1,048,578 bytes are held: the answer's bound of ticket 543 and the one byte that shows a
   longer answer. Of standard error at most 16,385 are held: 16,384, a working figure for one structured error until a
   host run records the longest, and the one byte that shows a longer text." Each of the two readers also has a read
@@ -69,18 +68,18 @@ In entry 568:
 
 **The buffer is the attempt's.** Each of a child's three pipes has one thread and one buffer. The attempt owns the
 buffer, and the thread holds a weak handle of it. A reader reads at most 8,192 bytes at a time into a read buffer of its
-own. Where the attempt's buffer still stands, the reader takes it for the length of one append. Where it does not, the
-bytes are dropped. Bytes past the bounds of entry 544 are read and dropped, as before, so a child never blocks on a full
-pipe. The input's thread puts nothing into its buffer.
+own. The reader holds the buffer lock during each append. Once the buffer is closed or full, the reader drains the rest
+of the pipe into a sink without taking the lock again. The input's thread puts nothing into its buffer.
 
 | The way out | Who has the bytes |
 |---|---|
 | an exit status or a signal, with the three threads finished, the body written and standard output read to its end | the attempt takes those of standard output, and those of standard error where that read succeeded and stayed under 16,385 bytes |
 | a failed write, or a failed read of standard output | nobody: the threads have finished, and the buffers are dropped |
-| the deadline, a failed wait, a status that is no end of the child, a thread that cannot start, a panic of the clock | nobody: the attempt empties each buffer and lets it go |
+| the deadline, a failed wait, a status that is no end of the child, a thread that cannot start, a panic of the clock | nobody: the attempt closes each buffer and drops its bytes |
 
-The attempt empties a buffer under its lock, because a reader in the middle of an append holds the buffer too. Such a
-reader can still append its last read behind the return. It then holds that read twice, until the append ends.
+The attempt takes the vector and leaves `None` under the same lock the reader uses to append. An append that wins the
+lock finishes before the attempt takes the vector. A reader that takes the lock after release sees `None`, even if it
+already holds a strong handle.
 
 The reason for a weak handle is the reader that the limit names: it waits in its read. A flag that tells it to drop its
 bytes would reach it only behind that read, so the attempt lets the bytes go itself.
@@ -158,12 +157,11 @@ number, since no case makes the host run short. It stands behind the admission a
   macOS and the BSDs `EAGAIN` is 35 and 11 is `EDEADLK`. A start that a process limit stops there ends `NotStarted`.
 - No case makes the host run short, so none observes which number a real shortage gives. No case makes the start of a
   thread fail either.
-- No case observes a reader in the middle of an append at its attempt's return. A case holds the buffer in such a
-  reader's place and reads it empty behind the attempt's release.
-- No case can read a thread's own memory. A build whose reader keeps a private copy of all its bytes beside the buffer
-  turns `a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go` red, by the resident size of the
-  whole process. A private copy that stays well under that case's 32 MiB, or that goes at the first read behind the
-  attempt's return, turns no case red.
+- A case holds a strong buffer handle across release, feeds more bytes through the reader and checks that the buffer
+  stays closed through the end of the pipe.
+- The private-copy case feeds 144 MiB through a reader under a 256 MiB address-space limit. A second reservation of
+  the same size must fail before release and succeed after it, while the reader is still running. The case then feeds
+  another 144 MiB. It does not measure resident memory or exclude smaller private copies.
 - One case refuses memory to a reader, by an address-space limit on its own process. The reader reserves room ahead of an
   append, so a refusal is a failed read there. A build that aborts instead turns
   `a_reader_that_the_host_refuses_memory_ends_with_the_error` red. That case runs a reader with no attempt around it, so
