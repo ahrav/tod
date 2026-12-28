@@ -3712,6 +3712,12 @@ impl Began {
     }
 }
 
+fn mark_path(root: &Path) -> std::path::PathBuf {
+    let beside = data(root).parent().map(|home| home.join("reached"));
+    let beside = beside.filter(|path| path.exists());
+    beside.unwrap_or_else(|| data(root).join("mark"))
+}
+
 fn mark_text(root: &Path) -> String {
     let beside = data(root).parent().map(|home| home.join("reached"));
     let beside = beside.filter(|path| path.exists());
@@ -4117,7 +4123,7 @@ fn mark_cuts(label: &str, kept: Option<&Path>) {
     println!(
         "{label}: mark-cuts: start 1: {first}; five keys {keys:?}; at rest {rest:?}; the stop: {stop}"
     );
-    let mark = data(root).join("mark");
+    let mark = mark_path(root);
     let Ok(whole) = std::fs::read(&mark) else {
         println!("{label}: mark-cuts: no mark stands on this tree, so the row ends here");
         case.finish();
@@ -4144,7 +4150,7 @@ fn mark_cuts(label: &str, kept: Option<&Path>) {
             Ok(bytes) => format!("other bytes: {:?}", String::from_utf8_lossy(&bytes)),
             Err(error) => format!("not read: {:?}", error.kind()),
         };
-        let new = data(root).join("mark.new").exists();
+        let new = mark.with_extension("new").exists();
         let said: Vec<String> = began.said.iter().map(|line| digits(line)).collect();
         let lacks = began.document.split("\"lacks\":").nth(1).map(str::to_owned);
         let stop = back.end(support::SIGTERM);
@@ -4196,7 +4202,7 @@ fn mark_cuts(label: &str, kept: Option<&Path>) {
     let keys = posts(&other_side, "other", 2, &mut fed);
     let rest = rested(&other_side, Duration::from_secs(120));
     let stop = second.end(support::SIGTERM);
-    let foreign = std::fs::read(data(other.root()).join("mark")).expect("the second root's mark");
+    let foreign = std::fs::read(mark_path(other.root())).expect("the second root's mark");
     println!(
         "{label}: mark-cuts: a second root: {began}; two keys {keys:?}; at rest {rest:?}; the stop: {stop}; its \
          mark: {:?}",
