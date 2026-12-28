@@ -1,9 +1,9 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, Permissions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -57,6 +57,21 @@ const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
 const PLANS: &str = "turn on the planner stability setting";
+/// `READ_FLAGS` encodes `O_NONBLOCK | O_NOFOLLOW` on Linux arm, aarch64, x86, x86_64, and riscv64 targets; it is
+/// zero elsewhere.
+const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
+    0
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o4000 | 0o100_000
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    0o4000 | 0o400_000
+} else {
+    0
+};
 
 impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
@@ -160,7 +175,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
-        let share = fs::symlink_metadata(self.path(compartment)).ok();
+        let share = fs::symlink_metadata(self.path(compartment)).map_err(OpenError::io(METADATA));
         let share = share.map(|file| Share::take(&file));
         // Locals drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
         let connection = connection;
@@ -249,7 +264,7 @@ impl FsBlobStore {
             connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, Some(share), connection, None)?;
+            self.install(state, compartment, Ok(share), connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -262,17 +277,23 @@ impl FsBlobStore {
     /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
     /// where none does, `release` lets the close remove the log and index that the first read made, on a
     /// connection that writes and holds no persistent log.
+    /// After `admit` succeeds, a `held_log` error takes precedence in `checked` over an error stored in `share`.
     fn install(
         &self,
         state: &mut State,
         compartment: CompartmentId,
         // Parameters drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
-        share: Option<Share>,
+        mut share: Result<Share, OpenError>,
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
         let mut made = false;
         let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        let checked = checked.and_then(|page| {
+            let log = held_log(&self.path(compartment))?;
+            share.as_mut().map_err(|unread| unread.clone())?.1 = log;
+            Ok(page)
+        });
         if checked.is_err() && made {
             release(&connection);
         }
@@ -295,7 +316,7 @@ impl FsBlobStore {
                 page,
                 close: deferred.then_some(close),
                 wait: saved.is_none().then_some(BUSY_TIMEOUT),
-                share,
+                share: share.ok(),
             },
         );
         Ok(())
@@ -584,6 +605,20 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// `held_log` returns a read-only handle to the `-wal` sidecar when the opened file is regular, and `None` when
+/// `regular` finds no entry at its name. An entry of another kind yields `NotRegularFile`, and a regular file
+/// whose open fails yields `Failed` at `LOG_LENGTH` with the system's code.
+pub(crate) fn held_log(path: &Path) -> Result<Option<File>, OpenError> {
+    let name = sidecar(path, "-wal");
+    let mut options = File::options();
+    let opened = options.read(true).custom_flags(READ_FLAGS).open(&name);
+    match opened.and_then(|log| Ok((log.metadata()?.is_file(), log))) {
+        Ok((true, log)) => Ok(Some(log)),
+        Ok(_) => Err(OpenError::NotRegularFile),
+        Err(error) => regular(&name)?.map_or(Ok(None), |_| Err(OpenError::io(LOG_LENGTH)(error))),
+    }
+}
+
 fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_file() => Ok(Some(found)),
@@ -808,7 +843,8 @@ pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
 }
 
 /// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
-pub(crate) struct Share((u64, u64));
+/// Each `Share` owns its optional log descriptor and closes it on drop.
+pub(crate) struct Share((u64, u64), pub(crate) Option<File>);
 
 impl Share {
     pub(crate) fn take(file: &Metadata) -> Self {
@@ -823,7 +859,13 @@ impl Share {
                 retired: Vec::new(),
             }),
         }
-        Self(key)
+        Self(key, None)
+    }
+
+    /// `log_length` returns 0 where the share holds no log or the seek fails.
+    pub(crate) fn log_length(&self) -> u64 {
+        let end = self.1.as_ref().map(|mut log| log.seek(SeekFrom::End(0)));
+        end.and_then(Result::ok).unwrap_or(0)
     }
 
     /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached

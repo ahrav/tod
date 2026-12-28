@@ -66,6 +66,7 @@ pub enum OpenError {
     /// The marker must name the hash `blake3`.
     HashName,
     /// A compartment's file must be a regular file.
+    /// The `-wal` file opened in `held_log` must also be a regular file.
     NotRegularFile,
     /// The engine reads the file as damaged or as no database; `code` is the engine's extended result code.
     Damaged { code: i32 },

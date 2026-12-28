@@ -5462,15 +5462,17 @@ mod the_set_ups_syncs {
             .chain((0..6).map(read))
             .collect();
         assert_eq!(seen, expected);
-        let held = own_files(&files);
+        let indexes = [0, 2, 4].map(|index| files[index].with_extension("db-shm"));
+        let held = own_files(&[files.as_slice(), &indexes].concat());
         let read_only: Vec<&PathBuf> = held
             .iter()
             .filter(|(_, info)| read_only(info))
             .map(|(file, _)| file)
             .collect();
-        assert!(
-            read_only.is_empty(),
-            "no read-only descriptor of a store's file: {read_only:?}"
+        assert_eq!(
+            read_only,
+            [&indexes[1], &files[3], &indexes[2], &files[5]],
+            "one read-only descriptor on each live store's index and log"
         );
         for main in [&files[2], &files[4]] {
             let locked = held
