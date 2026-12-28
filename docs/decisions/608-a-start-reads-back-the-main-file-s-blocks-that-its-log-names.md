@@ -48,10 +48,8 @@ By arithmetic on these rows, and not by a measurement, a named block that stands
 about what the copy pays for it, on a kernel with pages of 4,096 bytes. The bound leaves out the blocks between two named
 ones; "Limits" says where they cost a read for nothing.
 
-The rows of the built form on a device (box 6 of #608) are read outside the repository, on the head and on its base, and
-were owed when this entry was written. Where they stand before this change lands, this entry holds them in a table of
-their own, with the two commits measured and the runs and the spread of each cell, and the pull request's description
-holds them too. Without them the gain of this form in the time of a start is unmeasured.
+The rows of the built form on a device (box 6 of #608) stand under "Rows on a device, on the base and on the head", and
+in the pull request's description too.
 
 ## The read back
 
@@ -93,13 +91,14 @@ does, under the data directory's lock. *The other branch of `leased`* of `crates
 `HostFns::drop_logs` and reads nothing back: `pause`, `resume` and `cancel` on every root, and `status` and
 `replace-spool` on a root that is not served.
 
-**Thin and dense** (expected, not measured). No share of the file ends the read back: at 250 MB, with 59% of the blocks
-named, the copy read each block alone. Where the frames name most blocks, the runs are nearly the file, read once by
-rising offset. The 98 MB more of the whole read in the second case fit the record store's main file; that is a reading of
-the byte counts and no measurement, and this form reads no block of that file. The rows do not tell whether the judging
-reads or the copy's own reads bring the main file in at the dense starts. For a named block the form holds under both:
-one that stands in the cache costs a copy in memory, and one that does not is a block that the copy would wait for. It
-does not hold for the blocks between two named ones; see "Gaps read for nothing" under "Limits".
+**Thin and dense** (by reading; "Rows on a device, on the base and on the head" holds the measured times). No share of
+the file ends the read back: at 250 MB, with 59% of the blocks named, the copy read each block alone. Where the frames
+name most blocks, the runs are nearly the file, read once by rising offset. The 98 MB more of the whole read in the
+second case fit the record store's main file; that is a reading of the byte counts and no measurement, and this form
+reads no block of that file. The first figures do not tell whether the judging reads or the copy's own reads bring the
+main file in at the dense starts. For a named block the form holds under both: one that stands in the cache costs a copy
+in memory, and one that does not is a block that the copy would wait for. It does not hold for the blocks between two
+named ones; see "Gaps read for nothing" under "Limits".
 
 ## The sentences of entry 564
 
@@ -126,22 +125,80 @@ What the drop serves, in entry 564's words: "The reads then judged a cached main
 were refused, and earlier events were damaged (#529)." The reads are to judge the volume's main file. They have ended
 where the read back begins, so nothing needs the file out of the cache from there on.
 
+## Rows on a device, on the base and on the head
+
+A session that built none of this change read the rows of box 6 of #608 outside the repository. The base tree is that of
+the commit `5576d44ad66e`, the head tree that of `4a26e9e5da08`. (a) to (d) are the parts of the box. *A filling* is one
+pass of the log's frames from its header on, and *an older filling* is what an earlier pass left behind the live frames.
+The table gives medians and no spread.
+
+Base tree `78547fcb70c6`, head tree `002ef7b7bcb7`. Milliseconds from the spawn to the first healthy line, behind signal
+9, with the root's files out of the page cache. Medians, with the count of runs.
+
+| Root, by its compartment's log | Base | Head |
+|---|---|---|
+| (a) backlog of 114,888 events, 1.1 MB | 1,592 (12) | 1,310 (6) |
+| (a) level root, 1.0 MB | 729 (12) | 459 (6) |
+| (a) ten times the backlog, 1.1 MB * | 8,451 (6) | 8,396 (6) |
+| (b) short events, 1.1 MB | 1,267 (12) | 996 (6) |
+| (b) 16 MB | 3,799 (12) | 988 (6) |
+| (b) 64 MB | 4,975 (12) | 2,123 (6) |
+| (b) 150 MB | 6,329 (12) | 4,330 (6) |
+| (b) 250 MB | 8,778 (12) | 7,016 (6) |
+| (b) 250 MB, file of 836 MB * | 8,880 (6) | 7,976 (6) |
+| the same, memory limit 512 MiB * | 10,296 (6) | 7,994 (6) |
+| (d) thin, 15 MB on 49 MB | 2,800 (12) | 829 (6) |
+| (d) the same, an older filling behind | 1,620 (12) | 1,620 (6) |
+| (d) dense, 63 MB on 58 MB, all copied | 2,034 (12) | 2,031 (6) |
+| (d) dense, 62 MB on 63 MB, none copied | 4,038 (12) | 1,883 (6) |
+| (d) dense, 22 MB on 58 MB | 1,650 (12) | 1,651 (6) |
+| copied log, 1.1 MB, file of 46 MB | 1,678 (12) | 1,806 (6) |
+| copied log, 1.1 MB, file of 82 MB | 2,223 (12) | 2,402 (6) |
+
+\* On the host's own disk; the others on a device that reports lost writes as done.
+
+- **The thin log with an older filling behind it is a second laying beside the Goal's thin state, and it neither gains
+  nor loses,** since the judging reads bring the main file in on both builds.
+- **The copied log is slower on the head by 8 percent,** the limit "Gaps read for nothing". A kill behind a whole copy
+  and ahead of the next commit leaves it.
+- **The drop's judgment (box 6(c)):** nine cells, six runs each, read on the head as on the base.
+- **Limits:** one host, one volume a cell. The service's own parts made the roots in one process, and the roots were then
+  copied. Logs above 1.1 MB come from a scratch form that puts the copy off. The memory limit is that of
+  `fixtures/stress/README.md`; no start reached it.
+
+**Which thin state is the Goal's.** The Goal is the section of that name of #608, and its second case is the table "A
+second case" above. By the source that the ticket's cycle kept, the Goal's thin state had 15.2 and 15.4 MB of frames in a
+log file of 16.8 MB on a main file of 48.3 MB, and it started in 2,105 and 2,742 ms with about 4,000 device reads. The
+laying with no older filling is that state in kind: a log file of 15.0 MB on 48.6 MB, which the base starts on in 2,149
+to 2,823 ms. Neither laying is the Goal's state to the byte: the Goal's log held 1.4 to 1.6 MB behind its frames, and a
+thin log behind a second pass at a mark of 16 MB was not laid.
+
+**The decision panel's ruling, 28 December 2026.** The panel read this form as built three times at `4a26e9e5da08` and
+admits it as it stands. A production line changed behind that head returns to the panel. A ticket of its own takes both
+rows, the thin log over an older filling and the copied log: whether the judging read of a start over an older filling
+can be narrowed with its verdicts unchanged, and a walk that leaves out the frames that the index counts as copied,
+weighed beside the kernel's advice with no wait.
+
 ## Limits
 
 - **Near 1 MB,** the length that a compartment's log has where no copy is put off, the gain is at most the copy's reads,
-  370 of the 1,140 ms. About a tenth of a start is expected, since the judging reads and the health board's count stay.
-  Before the step of entry 564 such a start took 101 and 108 ms. The gain is not measured; boxes 6(a) and 6(b) of #608
-  hold the rows that settle it. The seconds come with the put-off of a compartment's copy (#600), which has not landed;
-  that is a projection from the rows above.
-- **The health board's first figures** stay: 30 to 670 ms in the states above. A backlog ten times as long was not
-  measured; by the rate of those rows it would cost about 6.6 s.
+  370 of the 1,140 ms of the first figures, since the judging reads and the health board's count stay. The rows on a
+  device read 1,310 ms against 1,592 on the backlog, 459 against 729 on the level root and 996 against 1,267 on short
+  events, and 8,396 against 8,451 on ten times the backlog. A kill early or midway in a filling near 1 MB is unmeasured,
+  since every root near 1 MB held 0.9 MB or more of live frames. A copied log near 1 MB starts slower; see "Gaps read for
+  nothing". Before the step of entry 564 a start near 1 MB took 101 and 108 ms. The seconds come with the put-off of a
+  compartment's copy (#600), which has not landed; that is a projection from the rows above.
+- **The health board's first figures** stay: 30 to 670 ms in the states of "The reason". With a backlog ten times as
+  long the rows hold the whole start alone, 8,451 ms on the base and 8,396 on the head. By the rate of the first figures
+  the board would take about 6.6 s of it.
 - **Thin logs** (expected, not measured). Named blocks with more than 16 blocks between them are read one by one. There
   the read back moves the time and saves none. On a kernel of longer pages it can add time.
-- **Gaps read for nothing** (by reading, not measured). Where the log's index counts every frame as copied, as behind a
-  kill between a whole copy and the next commit, the judging reads can have brought every named block into the cache. The
-  copy then waits for no read, and the read back can still read the blocks between two named ones, up to 16 in a gap,
-  from the volume. Such a start gains nothing and can be slower. Near 1 MB, where a whole copy runs, a kill can leave
-  that state.
+- **Gaps read for nothing.** Where the log's index counts every frame as copied, the judging reads can have brought every
+  named block into the cache. The copy then waits for no read, and the read back can still read the blocks between two
+  named ones, up to 16 in a gap, from the volume. That cause is by reading; the times are measured: 1,806 ms against
+  1,678 on a main file of 46 MB and 2,402 against 2,223 on one of 82 MB, the head slower by 128 and 179 ms. A kill behind
+  a whole copy and ahead of the next commit leaves that state. This is the row that the box "no slower near 1 MB" fails,
+  by the lead's line that made the copied log a state of box 6(b).
 - **One walk more.** The read back reads each piece through the first one containing a frame with different salts. If
   every whole frame has the header's salts, the walk reads to the end of the log.
 - **Dense logs.** The read back waits for its own reads ahead of the open, where a read ahead by the kernel runs beside
@@ -162,7 +219,7 @@ where the read back begins, so nothing needs the file out of the cache from ther
 - **Cache pressure** (by arithmetic, not measured). With gaps of 16 blocks throughout, the 7,068 blocks of the long file
   would bring in about 490 MB. Where the runs do not fit in the memory left for the page cache, the kernel can drop
   blocks again ahead of the copy, and the start pays for both.
-- **One host.** The figures are of one host and one volume, and the gap of 16 blocks rests on them: at the volume's
+- **One host.** The first figures are of one host and one volume, and the gap of 16 blocks rests on them: at the volume's
   sustained 130 MB a second, 64 KB pass in 0.5 ms, the time of one single read.
 
 ## The forms not taken
@@ -171,7 +228,7 @@ where the read back begins, so nothing needs the file out of the cache from ther
 |---|---|
 | A whole read of each advised main file | It loses 3.4 s on the long file and 0.1 to 0.4 s in the dense states of the second case. It costs by the file's bytes and saves by the named blocks, 3.5% of the long file, so no bound on a file's length mends it |
 | A whole read of the record store's file alone | About 1.1 s at the sustained rate, for the health board's 0.66 s at 250 MB |
-| The kernel's read-ahead advice, `POSIX_FADV_WILLNEED` | It asks the kernel to start the reads and answers no count of bytes, so pages can still be on their way at the open. The form of this entry waits for each run ahead of the next, where the advice could let reads of blocks far apart overlap. On Linux 6.18 one call covers at most the larger of the device's largest request and its read-ahead window: a short run fits in one call, and a longer one takes several, as `read_range` takes one for each 1 MiB. Neither form has a row on a device. Where a row of this form fails its line, the advice over the same runs is the form to weigh next |
+| The kernel's read-ahead advice, `POSIX_FADV_WILLNEED` | It asks the kernel to start the reads and answers no count of bytes, so pages can still be on their way at the open. The form of this entry waits for each run ahead of the next, where the advice could let reads of blocks far apart overlap. On Linux 6.18 one call covers at most the larger of the device's largest request and its read-ahead window: a short run fits in one call, and a longer one takes several, as `read_range` takes one for each 1 MiB. The advice has no row on a device. The ticket that the panel's ruling names weighs it |
 | The read back inside the step | `read_pairs` would read the pages that it brought, and every word that takes the step would pay for it |
 | The read back behind the open | Its closes would drop the process's record locks on the open stores |
 
