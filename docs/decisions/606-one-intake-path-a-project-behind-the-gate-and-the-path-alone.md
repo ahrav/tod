@@ -4,7 +4,7 @@ Area: Service
 Ticket 606, milestone SU2 of issue #603. On a root that holds projects, the admitted path alone decides under which
 project a bundle is stored, bound and paid for. The worker and every reader of a source cover each project's source. The
 launch refuses a task whose scope reads beyond the task's own compartment. This file stands beside
-`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` and ends three of its statements, named below.
+`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` and ends four of its statements, named below.
 A root with no project keeps every answer, row and line. The launch's check alone runs for every task.
 
 ## The path word
@@ -72,7 +72,8 @@ scope's own cap.
 | `tod replace-spool` | refuses while a project's delivery is unacknowledged, counts a project's used range as used, and prints one further line for each project |
 
 A word knows the projects from the stored rows, so it needs no name in its environment. Where those rows do not read,
-`status` ends with `the status read failed`, and `replace-spool` makes nothing. That word gains three texts, each ahead of
+`status` ends with `the status read failed`, and `replace-spool` makes nothing. Beside the texts of files 491 and 550 that
+word has three, each ahead of
 ` found=<list>`:
 
 - `the stored projects did not read`
@@ -87,8 +88,8 @@ The landed lines that name `intake` or `triage` keep their bytes. The health doc
 
 At the handover the launch reads the task's scope row once. It refuses unless the publish set is exactly the private
 sink's id, as ticket 551 built it, and unless the read set is exactly the task's own compartment (`Unlaunched::ReadGrant`).
-The check runs for every task. The registration's check judges a project's scope at a start alone, so this one meets a
-scope that changed behind the start.
+The check runs for every task. The registration's check judges a project's scope at a start and at the two words over a
+stopped root, and never while the service runs, so this one meets a scope that changed behind the start.
 
 ## Stored forms
 
@@ -170,7 +171,8 @@ issue #533.
   answer of the operator's endpoint to `status`, print two lines behind the fleet's lines and ahead of the `service` line:"
   One further `spool` line for each stored project stands between those two.
 
-Three statements of file 605 end with this build: that a third part of an entry is outside the form; that no worker reads
+Four statements of file 605 end with this build: that the door and the worker send and receive bundles under `triage`; that
+a third part of an entry is outside the form; that no worker reads
 a project's source, so that `tod status` shows it stale 60 seconds behind the gain; and that no start clears the refusal of
 `tod replace-spool` over a project's delivery. A start of this build takes the delivery in, so that refusal's text now ends
 as the one of `triage` does.

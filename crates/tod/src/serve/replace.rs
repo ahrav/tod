@@ -83,6 +83,9 @@ fn replaced(
     }
     let projects = projects::project_sources(&records);
     let projects = projects.ok_or("the stored projects did not read")?;
+    if projects.len() > projects::MOST {
+        return Err(projects::CROWDED.to_owned());
+    }
     let [_, triage] = projects::landed();
     let mut others = vec![(triage, String::new())];
     for (name, source) in &projects {
