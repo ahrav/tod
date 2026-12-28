@@ -490,7 +490,8 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read, pipe};
+    use std::io::{self, Read, Write, pipe};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
@@ -563,6 +564,17 @@ mod tests {
         panic!("the child's request arrives in {BOUND} paces");
     }
 
+    #[track_caller]
+    fn paced(what: &str, stands: impl Fn() -> bool) {
+        for _ in 0..BOUND {
+            if stands() {
+                return;
+            }
+            thread::sleep(PACE);
+        }
+        panic!("{what} in {BOUND} paces");
+    }
+
     struct HeldClock(u32);
 
     impl HeldClock {
@@ -591,16 +603,10 @@ mod tests {
         let (_witness, writer) = pipe().expect("a witness pipe");
         for launch in [roles::asking(&writer, GRACE), Launch::new("/bin/true")] {
             let run = Run::start(&launch, reaper()).expect("the child starts");
-            let acted = || {
+            paced("the child asks or ends", || {
                 let state = run.lock();
                 state.ready() || state.end.is_some()
-            };
-            let mut paces = 0;
-            while !acted() {
-                paces += 1;
-                assert!(paces < BOUND, "the child asks or ends");
-                thread::sleep(PACE);
-            }
+            });
             let (ready, word) = mpsc::channel();
             run.on_ready(Arc::new(move || {
                 let _ = ready.send(());
@@ -609,6 +615,35 @@ mod tests {
             let ended = roles::guarded("the end", move || run.end(RunEnd::Stopped));
             assert_eq!(ended, Ok(()), "{launch:?}");
         }
+    }
+
+    #[test]
+    fn a_written_reply_gives_the_word_for_a_request_that_stands_parked_behind_it() {
+        let (output, mut requests) = pipe().expect("a pipe of requests");
+        let frame = wire::request_frame(&roles::request()).expect("the request fits one frame");
+        let sent = requests.write_all(&frame.repeat(2));
+        sent.expect("the pipe holds two requests");
+        let output = format!("/proc/{}/fd/{}", std::process::id(), output.as_raw_fd());
+        let copies = Launch::new("/bin/cat").arg(output);
+        let run = Run::start(&copies, reaper()).expect("the child starts");
+        asked(&run);
+        paced("the reader parks the second request", || {
+            run.lock().parked.is_some()
+        });
+        let (ready, word) = mpsc::channel();
+        run.on_ready(Arc::new(move || {
+            let _ = ready.send(());
+        }));
+        assert_eq!(word.try_iter().count(), 0, "the first reply is unwritten");
+        assert_eq!(run.answer(1, &RunReply::Stepped), Ok(()));
+        let written = word.recv_timeout(roles::HANG_GUARD);
+        written.expect("the writer's word");
+        let request = roles::request();
+        assert_eq!(run.poll(), Ok(RunPoll::Asked { seq: 2, request }));
+        assert_eq!(word.try_iter().count(), 0, "one word");
+        drop(requests);
+        let ended = roles::guarded("the end", move || run.end(RunEnd::Stopped));
+        assert_eq!(ended, Ok(()));
     }
 
     #[test]

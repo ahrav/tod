@@ -276,7 +276,7 @@ pub enum Woke {
 
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
-/// The intake's handler calls the host's `Wake` after each append returns.
+/// The intake and operator handlers call the host's `Wake`; the runner receives the callback through `Made::on_ready`.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Each call of the returned `Wait` answers `Woke::Again` at the first of three events: a wake that the channel holds

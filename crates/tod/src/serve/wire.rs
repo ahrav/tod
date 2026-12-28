@@ -76,8 +76,8 @@ impl Default for Fixed {
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
-    /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
-    /// reference while `Opened::lease` holds the data directory.
+    /// The listener's workers and `hand_over` share `producer` for their appends. Field order releases the service's
+    /// `producer` reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
     /// `Made::runner` holds clones of `Opened::records` and `Opened::blobs`, so `agent` precedes `opened` to release them
     /// while `Opened::lease` holds the data directory.

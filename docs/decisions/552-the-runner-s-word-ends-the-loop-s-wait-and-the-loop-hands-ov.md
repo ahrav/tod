@@ -82,19 +82,28 @@ the first program that writes under it.
 
 ## Limits
 
-- **An empty record stops every replay (L21, wider).** The adapter syncs nothing. A host lost just behind a
-  `provision` can leave an instance's `record` empty. `held` then fails for every owner and each pass of the adapter
-  fails, so no result is handed over. A tool call answers `Unavailable` ahead of its wait's commit: no wait is stored,
-  the run ends with no step, and the restart bound grants the task again. Each such grant runs a session and pays its
-  calls. Behind eight of them the `restarts` alert names the task, and it is granted again behind each rest, which
-  grows from 300 s to 9,600 s, inside the scope's cap. The service reads `healthy` meanwhile. It ends when a hand
-  writes the file `ended` beside that record. The chaos stage of the deployment's ticket reads it, with a host lost
-  just behind a `provision`.
+- **An empty record stops every replay (L21, wider).** The adapter syncs nothing, and no later step of a tool call
+  syncs an instance's `record`. A process kill leaves no empty one. A host loss that discards unsynced writes can,
+  as long as the host has not written the record's bytes to the disk. `held` then fails for every owner and each pass
+  of the adapter fails, so no result is handed over. A tool call answers `Unavailable` ahead of its wait's commit: no
+  wait is stored, the run ends with no step, and the restart bound grants the task again. Each such grant runs a
+  session and pays its calls. Behind eight of them the `restarts` alert names the task, and it is granted again behind
+  each rest, which grows from 300 s to 9,600 s, inside the scope's cap. The service reads `healthy` meanwhile. It ends
+  when a hand writes the file `ended` beside that record. The chaos stage of the deployment's ticket reads it, with a
+  host lost at several delays behind a `provision`.
+- **No start reads the file system of the adapter's directory.**
+  `540-one-directory-answers-the-sandbox-and-compute-ports-and-clos.md` asks its caller for "a root whose three parts
+  stand on one local file system that holds hard links, and `open` does not check it". This start is that caller. It
+  asks for XFS on `var/tod/data` and its `records/`, `blobs/` and `spool/`, and not on `sandbox/`. The deployment
+  therefore mounts nothing at `instances/`, `jobs/` or `scratch/` under it. Under such a mount the start succeeds, and
+  each `rename` or hard link that crosses it fails, as a tool call that answers `Unavailable` or a failed pass.
 - **The pass grows with every replay ever made (L21).** No name of an instance or a job is removed, and each pass of
   the loop lists all of them. On one aarch64 host with a warm cache a pass over 100 ended instances with their sent
   jobs took 0.93 ms, over 1,000 10.9 ms and over 5,000 55.4 ms, the median of 21 each. A cold cache was not read. A
-  triage task makes at most one replay. The stress stage of the deployment's ticket reads the growth, and a pass that
-  takes a named share of the loop's time brings a removal or an index back.
+  triage task makes at most one replay. The service shows no time of the pass, and a host reads the count of names
+  under `var/tod/data/sandbox/jobs`. The stress stage of the deployment's ticket reads the pass's time in the
+  configured loop at several such counts, with the cache's state. That reading brings the question of a removal or an
+  index back, whatever it says.
 - **A failed pass leaves no line.** The error of `sweep` is dropped. A stored wait times out. A call whose own read of
   the directory fails stores none, as the limit above says.
 - **A result can arrive ahead of its own run's park.** `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md`
@@ -147,5 +156,10 @@ The landed files keep their bytes.
   names it in the same form.
 - `216-the-working-figures-of-the-service.md`: "After a pass with nothing to do the loop waits this long or until a
   wake." A word of the child-process runner is such a wake.
+- `523-a-task-makes-one-tool-call-the-replay-of-its-bundle.md`: "The sandbox port leaves both forms to its adapter, and
+  no adapter writes a result line yet: these forms are what the first one meets." `UnitDirectory` is the first one: its
+  pass writes `not started: no command` for a job with no result, and the loop appends that line. The adapter starts no
+  command and writes no `exited <n>`, so the form that types still has no writer, and a replay that this pass closed is
+  judged with no reproduction.
 - Issue #509, KTD22: "This increment builds nothing of it, since its one reader here would be a case's drive". It is
   built here, and criterion A15 is read through the service's entry.

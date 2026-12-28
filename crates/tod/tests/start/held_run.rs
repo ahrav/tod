@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use tod::serve::run::{Stepped, Woke};
 use tod_core::ports::runner::{PeerMove, RunEnd, RunPoll, Runner, ScriptedPeer, Submitted};
-use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
+use tod_core::run::{RunReply, RunRequest};
 use tod_kernel::{EndCause, PassKind};
 use tod_runner_child::ChildRunner;
 
@@ -20,17 +20,14 @@ const TURNS: usize = 3;
 
 #[test]
 fn part() {
-    peer::play(|role, _| match role.strip_prefix("ahead ") {
+    peer::play(|role, _| match role.strip_prefix("unread ") {
         Some(gate) => {
             let gate = PathBuf::from(gate);
             Part::Peer(Box::new(move |peer: &mut Peer| {
                 peer.send(&RunRequest::WakeContext);
-                peer.send(&RunRequest::WakeContext);
-                pass(&gate);
-                peer.reply();
                 // SAFETY: `close` takes one integer, and this process reads its input no more.
                 assert_eq!(unsafe { libc::close(0) }, 0);
-                pass(&gate.with_extension("closed"));
+                pass(&gate);
                 peer.stall();
             }))
         }
@@ -117,10 +114,10 @@ fn the_loop_waits_while_a_held_run_has_nothing_ready_and_each_turn_ends_its_wait
 }
 
 #[test]
-fn the_runner_gives_a_word_once_a_reply_frees_the_next_request_and_once_a_reply_is_lost() {
-    let case = Case::new("start-ahead");
-    let [gate, closed] = ["gate", "gate.closed"].map(|name| gate(&case, name));
-    let role = format!("ahead {}", gate.display());
+fn the_runner_gives_a_word_where_a_reply_is_lost() {
+    let case = Case::new("start-unread");
+    let gate = gate(&case, "gate");
+    let role = format!("unread {}", gate.display());
     let runner = ChildRunner::new(peer::launch(PART, &role, 0, GRACE));
     let (ready, word) = mpsc::channel();
     runner.on_ready(move || {
@@ -133,18 +130,9 @@ fn the_runner_gives_a_word_once_a_reply_frees_the_next_request_and_once_a_reply_
         runner.poll(run_id(1), task())
     };
     let request = RunRequest::WakeContext;
-    let asked = |seq| {
-        let request = request.clone();
-        assert_eq!(polled(), Ok(RunPoll::Asked { seq, request }));
-    };
-    asked(1);
-    let past_the_pipe = RunReply::Model(vec![0; MAX_FRAME_BODY_LEN / 2]);
-    let answered = runner.answer(run_id(1), task(), 1, past_the_pipe);
-    assert_eq!(answered, Ok(()));
+    assert_eq!(polled(), Ok(RunPoll::Asked { seq: 1, request }));
     open(&gate);
-    asked(2);
-    open(&closed);
-    let unread = runner.answer(run_id(1), task(), 2, RunReply::Stepped);
+    let unread = runner.answer(run_id(1), task(), 1, RunReply::Stepped);
     assert_eq!(unread, Ok(()), "the peer closed its input");
     assert_eq!(polled(), Ok(RunPoll::Ended(RunEnd::Exited)));
     drop(runner);

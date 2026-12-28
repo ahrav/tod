@@ -117,7 +117,9 @@ impl ChildRunner {
         lock(&self.starts).launch = Box::new(launch);
     }
 
-    /// Subsequent `submit` calls register `ready` with each run they start.
+    /// Subsequent `submit` calls register `ready` with each run they start. During registration, `submit` calls `ready` on
+    /// its own thread if a request is ready or the run has ended. `call_ready` drops the run's lock before it calls
+    /// `ready`. Blocking in `ready` stalls the caller; a panic propagates to the caller.
     pub fn on_ready(&self, ready: impl Fn() + Send + Sync + 'static) {
         lock(&self.starts).ready = Arc::new(ready);
     }

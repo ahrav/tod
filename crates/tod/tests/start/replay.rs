@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,9 +24,9 @@ use tod_core::verbs::{LEASE_TERM_MS, SANDBOX_TERM_MS, Step, StepEnd, ToolRequest
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, RequestKind};
 
-use crate::configured::{self, Client, Phase};
+use crate::configured::{self, Client, Door, Phase};
 use crate::peer::{self, GRACE, Part, run_id, task};
-use crate::support::{self, Case, START, StoreClock};
+use crate::support::{self, Case, LINE, START, StoreClock};
 
 const PART: &str = "replay::part";
 pub const EMPTY: &[u8] = br#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
@@ -118,19 +118,29 @@ fn posts() -> Phase<'static> {
     Box::new(|door| door.accept(EMPTY))
 }
 
+type Slot = Arc<Mutex<Option<Client>>>;
+
+fn finish(slot: &Slot) {
+    let client = slot.lock().expect("the client's slot").take();
+    client.expect("a client of the start").finish();
+}
+
 fn served(
     root: &Path,
     clock: &StoreClock,
     launch: OnLaunch,
     phases: Vec<Phase<'static>>,
     stops: Stops,
+    slot: &Slot,
 ) -> i32 {
     let keys = support::keys();
     let client = Client::new(&keys);
+    let program = client.program();
+    *slot.lock().expect("the client's slot") = Some(client);
     let mut host = support::host(clock, configured::wait(&keys, phases), stops);
     host.on_launch = launch;
-    let status = configured::entry(root, host, &client.program(), configured::names());
-    client.finish();
+    let status = configured::entry(root, host, &program, configured::names());
+    finish(slot);
     i32::from(status)
 }
 
@@ -168,18 +178,36 @@ fn assert_settled_once(case: &Case, clock: &StoreClock) {
     assert_eq!(job(&sandbox(&case.layout())), ["job", "result", "sent"]);
 }
 
+fn operate(door: &Door, command: &str) {
+    let body = format!(r#"{{"v":1,"command":"{command}"}}"#);
+    let answer = support::document(&door.post("/v1/operator", body.as_bytes()));
+    assert_eq!(answer["exit"], 0, "{answer}");
+}
+
 #[test]
 fn a_tool_call_s_result_settles_its_wait_at_the_next_pass_that_reaches_the_directory() {
     for away in [false, true] {
         let (case, clock) = (Case::new("start-replay"), StoreClock::at(START));
         let stops = watched(sandbox(&case.layout()), away, |_| {});
         let (dir, stepped) = (sandbox(&case.layout()), clock.clone());
-        let then: Phase<'static> = Box::new(move |_| match away {
-            true => fs::rename(dir.with_file_name("aside"), &dir).expect("the directory is back"),
+        let handed = dir.clone();
+        let then: Phase<'static> = Box::new(move |door| match away {
+            true => {
+                operate(door, "pause");
+                fs::rename(dir.with_file_name("aside"), &dir).expect("the directory is back");
+            }
             false => stepped.advance(SANDBOX_TERM_MS),
         });
-        let phases = vec![posts(), then];
-        assert_eq!(served(case.root(), &clock, on_launch(), phases, stops), 0);
+        let paused: Phase<'static> = Box::new(move |door| {
+            if away {
+                assert_eq!(door.health()["paused"], true);
+                assert_eq!(job(&handed), ["job", "result", "sent"], "under the pause");
+                operate(door, "resume");
+            }
+        });
+        let (phases, slot) = (vec![posts(), then, paused], Slot::default());
+        let status = served(case.root(), &clock, on_launch(), phases, stops, &slot);
+        assert_eq!(status, 0);
         let ended = instance(&sandbox(&case.layout())).contains(&"ended".to_owned());
         assert_eq!(
             ended, !away,
@@ -197,11 +225,14 @@ const STOPPED: &str =
 fn stopped(end: &str) -> ! {
     let root = std::env::current_dir().expect("the case's root");
     let layout = Layout::new(&root).expect("the case's layout");
-    let then: fn(&Path) = match end {
-        "killed" => |_| std::process::exit(KILLED),
-        _ => |sandbox| {
-            fs::rename(sandbox, sandbox.with_file_name("aside")).expect("the directory leaves");
-        },
+    let (slot, killed) = (Slot::default(), end == "killed");
+    let held = Arc::clone(&slot);
+    let then = move |sandbox: &Path| {
+        if killed {
+            finish(&held);
+            std::process::exit(KILLED);
+        }
+        fs::rename(sandbox, sandbox.with_file_name("aside")).expect("the directory leaves");
     };
     let stops = watched(sandbox(&layout), false, then);
     let status = served(
@@ -210,6 +241,7 @@ fn stopped(end: &str) -> ! {
         on_launch(),
         vec![posts()],
         stops,
+        &slot,
     );
     std::process::exit(status)
 }
@@ -240,6 +272,7 @@ fn a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alon
             configured::child("fixed"),
             vec![Box::new(|_| {})],
             support::no_stops(),
+            &Slot::default(),
         );
         assert_eq!(next, 0, "{end}");
         assert_eq!(appended(&layout), 3, "{end}: the result once more");
@@ -248,14 +281,46 @@ fn a_result_appended_and_not_marked_is_appended_once_more_by_the_next_start_alon
     }
 }
 
+fn mode(path: &Path, bits: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(bits)).expect("the mode is set");
+}
+
+#[test]
+fn a_configured_start_makes_the_adapter_s_directory_private_and_refuses_one_it_cannot_hold() {
+    // SAFETY: `umask` takes one integer and touches no memory of this process.
+    unsafe { libc::umask(0o022) };
+    configured::close_inherited();
+    let case = Case::new("start-sandbox");
+    let dir = sandbox(&case.layout());
+    let wired = configured::wired(&case, configured::names(), on_launch());
+    drop(wired.expect("a first start"));
+    let made = fs::metadata(&dir).expect("the adapter's directory");
+    assert_eq!(made.permissions().mode() & 0o777, 0o700);
+    let user = made.uid();
+    let refused = |found: &str| {
+        let ran = support::spawn("root::child", "configured", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{found}: {ran:?}");
+        let line = format!("tod serve: stores: {}: {found}\n", dir.display());
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("stores"), "{found}");
+    };
+    mode(&dir, 0o750);
+    refused(&format!(
+        "a directory, mode 0750, user {user}: permission denied"
+    ));
+    mode(&dir, 0o700);
+    mode(&dir.join("jobs"), 0o750);
+    refused("unavailable: open the directory: jobs: no directory that this user alone reaches");
+    case.finish();
+}
+
 #[test]
 fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next_pass() {
     configured::close_inherited();
     let case = Case::new("start-unappended");
     let wired = configured::wired(&case, configured::names(), on_launch());
     let wired = wired.expect("the configured root wires");
-    let made = fs::metadata(sandbox(&case.layout())).expect("the adapter's directory");
-    assert_eq!(made.permissions().mode() & 0o777, 0o700);
     let made = wired.agent.as_ref().expect("the site's values");
     let jobs = made.jobs.as_ref().expect("the adapter");
     let (now, own): (_, [CorrelationId; 2]) = (Timestamp::from_millis(START), [1, 2].map(run_id));
@@ -284,7 +349,11 @@ fn a_failed_append_shows_on_the_row_of_triage_and_leaves_the_result_for_the_next
         assert_eq!(appends.load(Ordering::SeqCst), landed);
         board.post(&stepper, &wired.health);
         let shown: Value = serde_json::from_slice(&board.shown.bytes()).expect("a document");
-        assert_eq!(shown["sources"][0]["append_failure_kind"], kind);
+        let rows = shown["sources"].as_array().expect("the rows").iter();
+        let kinds = rows.map(|row| (&row["source"], row.get("append_failure_kind")));
+        let (triage, intake) = (Value::from("triage"), Value::from("intake"));
+        let expected = [(&triage, Some(&kind)), (&intake, Some(&Value::Null))];
+        assert_eq!(kinds.collect::<Vec<_>>(), expected);
     };
     let file = support::spool_file(&case.layout());
     let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
