@@ -1835,21 +1835,25 @@ fn walk(
     let (big, size) = (header[3] & 1 == 1, piece_size(frame));
     let end = behind.end - (behind.end - behind.start) % frame;
     let (mut sums, mut more) = (vec![sum], 0);
-    let (mut failed, mut told_ended) = (false, false);
+    let (mut failed, mut told_mark_chained) = (false, None);
     let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
     for at in (behind.start..end).step_by(size(u64::MAX)) {
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {
-            (sums, failed, told_ended) = (vec![(0, 0)], true, false);
+            (sums, failed, told_mark_chained) = (vec![(0, 0)], true, None);
             continue;
         }
         for one in piece.chunks_exact(size(frame)) {
             let word = |at: usize| u32::from_be_bytes(one.as_chunks::<4>().0[at / 4]);
             let (page, mark, stored) = (word(0), word(4) > 0, (word(16), word(20)));
             let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
-            if page > 0 && one[8..16] == header[16..24] && over.contains(&stored) {
+            let chains = page > 0 && one[8..16] == header[16..24] && over.contains(&stored);
+            if chains {
+                if told_mark_chained == Some(true) {
+                    return Ok(true);
+                }
                 sums = vec![stored];
                 if let Some(positions) = &positions
                     && page == positions.root
@@ -1859,13 +1863,13 @@ fn walk(
                 }
             } else {
                 sums = std::iter::once(stored).chain(over).take(3).collect();
-                (failed, told_ended) = (true, false);
+                (failed, told_mark_chained) = (true, None);
             }
             if mark && failed {
-                if more > 1 || told_ended {
+                if more > 1 || told_mark_chained.is_some() {
                     return Ok(true);
                 }
-                told_ended = more > 0;
+                told_mark_chained = (more > 0).then_some(chains);
             }
         }
     }
