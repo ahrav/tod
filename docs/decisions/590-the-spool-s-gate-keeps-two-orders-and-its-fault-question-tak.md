@@ -172,10 +172,11 @@ Two landed cases change:
 - `is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end` is replaced by row G1. It held that the
   question waits until the call gives the handle back and then reads `true`. Now the question answers inside the call
   and reads `false` there, and `true` behind the call.
-- `a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored`, in its row `poll-first` alone.
-  The row sets the handle's lowered mark by hand and asks with no call. It read `true`. Now it reads `false` with the
-  connection kept, and
-  `true` behind the handle's next call, which answers the closed handle's text.
+- `a_handle_left_lowered_reads_as_closed_behind_its_first_call_which_changes_nothing_stored`, in its row `poll-first`
+  alone. The row sets the handle's lowered mark by hand and asks with no call. It read `true`. Now it reads `false`
+  with the connection kept, and `true` behind the handle's next call, which answers the closed handle's text. The case
+  was named `a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored`. Entry 420 names it so
+  and keeps its bytes.
 
 A third landed case, `a_sole_owner_s_last_close_syncs_the_emptied_log_once_and_a_failed_sync_marks_a_lowered_file`,
 gains one reading and keeps the others. A handle that joined inside the close answers `is_dead` with no call before

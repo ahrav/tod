@@ -325,7 +325,7 @@ fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
 }
 
 #[test]
-fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored() {
+fn a_handle_left_lowered_reads_as_closed_behind_its_first_call_which_changes_nothing_stored() {
     let name = source("producer");
     let closed = Err(PortError::new(
         PortErrorKind::Unavailable,
@@ -1094,7 +1094,8 @@ fn handles_that_joined_ahead_of_the_mark_close_at_their_next_call() {
             fourth.is_dead()
         ),
         (closed(), closed(), true),
-        "a read, an append and is_dead, each the first call of its handle behind the mark"
+        "a read and an append, each the first call of its handle behind the mark, and the fault question of the \
+         fourth handle, which is a reading and no call"
     );
     drop((first, second, third, fourth));
     assert_eq!(
@@ -1884,7 +1885,8 @@ fn a_commit_that_passes_behind_the_mark_leaves_the_mark_standing() {
     assert_eq!(
         (stored(&dir), read_len(&reader), handle.is_dead()),
         (positions(BASE + 3, BASE + 1), closed(), true),
-        "the append is stored, and the third handle's next read and the writer's next call meet the mark"
+        "the append is stored, the third handle's next read meets the mark, and the writer's fault question reads \
+         true"
     );
     drop((handle, reader));
     case.remove();
