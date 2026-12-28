@@ -856,8 +856,8 @@ impl std::io::Read for Taken<'_> {
 
 #[test]
 fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
-    use tod::serve::endpoints::{Endpoints, Sink, handler_for};
-    use tod::serve::{projects::judged, run::Stepper, wire::service_ports};
+    use tod::serve::endpoints::{Endpoints, Sink, handler};
+    use tod::serve::{run::Stepper, wire::service_ports};
     use tod_listener_https::{Gate, Handler, Listener};
     configured::close_inherited();
     let (service, keys) = (Service::new("paths-short-list"), support::keys());
@@ -879,11 +879,7 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
         sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled.clone(),
     };
-    let one = judged(
-        Some("acme/alpha:5:first".as_ref()),
-        Cost::from_billionths(CAP),
-    );
-    let inner = handler_for(endpoints, one.expect("one project"));
+    let inner = handler(endpoints);
     let reads = Arc::new(Mutex::new(Vec::new()));
     let handled = Arc::clone(&reads);
     let handler: Handler = Box::new(move |admission, body| {
@@ -924,14 +920,41 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
     unavailable(FIRST);
     unavailable(SECOND);
     settled.store(true, Ordering::Release);
+    unavailable(FIRST);
     unavailable(SECOND);
-    assert_eq!(
-        support::parts(&post(FIRST, "dst")).0,
-        ACCEPTED,
-        "the control"
-    );
-    assert_eq!(ends(), [before[0] + 1, before[1], before[2], before[3]]);
+    let status = support::exchange(address, &client, &support::post("/v1/operator", STATUS));
+    assert_eq!(support::document(&status)["exit"], 0, "the control");
     drop((serving, stepper, wired));
+    service.finish();
+}
+
+#[test]
+fn each_path_stores_under_the_project_whose_word_the_gate_numbered_at_that_place() {
+    const TURNED: &str = "acme/gamma:4000000000:second acme/beta:5000000000:first";
+    let turned = [(SECOND, "acme/gamma"), (FIRST, BETA)];
+    let labels = turned.map(|(_, name)| label(name));
+    assert!(turned[0].1 > turned[1].1 && labels[0] > labels[1]);
+    let (service, sources) = (Service::new("paths-turned"), labels.clone());
+    let layout = service.case.layout();
+    let phase: Phase<'static> = Box::new(move |door| {
+        let spool = spool(&layout);
+        let ends = || lasts(&spool, &[&sources[0], &sources[1], "triage", "intake"]);
+        let mut expected = ends();
+        for (place, (path, name)) in turned.into_iter().enumerate() {
+            accept(door, path, &envelope("dst", path, "null"));
+            expected[place] += 1;
+            assert_eq!(ends(), expected, "{path} is the path of {name}");
+        }
+    });
+    service.served("fixed", TURNED, vec![phase]);
+    for ((path, name), own) in turned.into_iter().zip(&labels) {
+        let events = service.events(own);
+        let stored = events
+            .iter()
+            .map(|one| (one.delivery_id.key().as_str(), one.scope));
+        let stored: Vec<_> = stored.collect();
+        assert_eq!(stored, [(path, service.scope(own).id)], "{name}");
+    }
     service.finish();
 }
 
