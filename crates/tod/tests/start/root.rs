@@ -559,6 +559,27 @@ fn a_cursor_of_either_source_past_its_last_position_keeps_the_spool_s_log() {
 }
 
 #[test]
+fn a_cursor_past_its_last_position_is_refused_beside_a_held_lock_file_of_the_spool() {
+    let case = Case::new("start-cursor-lock-held");
+    wired(&case);
+    let dir = case.layout().data().join(SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    let last = spool.last(&triage).expect("the last position");
+    drop(spool);
+    let above = Position::new(last.get() + 1).expect("a position");
+    moved(&case, "triage", above);
+    let lock = std::fs::File::open(dir.join(tod_intake_spool::LOCK_FILE));
+    let lock = lock.expect("the spool's lock file");
+    lock.lock().expect("the case holds the lock file");
+    let (stored, last) = (above.get(), last.get());
+    let found = format!("the stored cursor {stored} stands past the last position {last}");
+    refuses_at(&case, "configured", ("spool", SPOOL), &found);
+    drop(lock);
+    case.finish();
+}
+
+#[test]
 fn a_triage_acknowledgement_above_the_stored_cursor_ends_the_start() {
     use tod_core::ports::intake::Intake;
     let case = Case::new("start-acked-above");
