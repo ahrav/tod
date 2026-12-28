@@ -751,6 +751,51 @@ fn an_answered_append_ahead_of_a_damaged_acknowledgement_is_refused_by_its_whole
 }
 
 #[test]
+fn a_whole_acknowledgement_behind_a_lost_frame_of_its_append_and_ahead_of_a_lost_first_frame_opens_a_stated_limit()
+ {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aakakk");
+        let (append, whole, torn) = (kill.span(3), kill.span(4), kill.span(5));
+        assert!(kill.holds_root(append.start), "the positions' frame");
+        let stood = kill.stood(kill.ahead(3));
+        let mut log = kill.log.clone();
+        for frame in [append.start, torn.start] {
+            let lost = place(frame)..place(frame + 1);
+            log[lost.clone()].copy_from_slice(&stood[lost]);
+        }
+        let held = place(whole.start)..place(whole.end);
+        assert!(
+            log[held.clone()] == kill.log[held],
+            "a whole acknowledgement"
+        );
+        let limit = "a failing frame in each commit behind an answered append";
+        kill.opens(&log, 3, &format!("a stated limit, {limit}; anew: {anew}"));
+        kill.case.remove();
+    }
+}
+
+// Limit "the same block between an append and a last acknowledgement": reopening recovers the prefix before the append.
+#[test]
+fn a_lost_last_frame_of_an_append_ahead_of_one_whole_acknowledgement_opens_a_stated_limit() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aakak");
+        let (append, whole) = (kill.span(3), kill.span(4));
+        let stood = kill.stood(kill.ahead(3));
+        let mut log = kill.log.clone();
+        let lost = place(append.end - 1)..place(append.end);
+        log[lost.clone()].copy_from_slice(&stood[lost]);
+        let held = place(whole.start)..place(whole.end);
+        assert!(
+            log[held.clone()] == kill.log[held],
+            "a whole acknowledgement"
+        );
+        let limit = "the same block between an append and a last acknowledgement";
+        kill.opens(&log, 3, &format!("a stated limit, {limit}; anew: {anew}"));
+        kill.case.remove();
+    }
+}
+
+#[test]
 fn a_lost_block_that_ends_inside_a_header_of_an_append_in_flight_is_a_stated_limit() {
     let kill = Kill::of(true, "aaL");
     let (frames, stood) = (kill.span(2), kill.stood(kill.ahead(2)));

@@ -168,7 +168,7 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 | a byte in the frame of the positions' page of each of the last 3 appends | opens without all three | read, not laid | 2 of 2 |
 | a byte in the last frame or in the frame ahead of it, or the mark field zero, in each of the last 3 appends | refused | read, not laid | 6 of 6 |
 | a lost block of 4,096 bytes across the edge between the last two commits, both appends | opens without both | not laid | 296 of 296 |
-| the same block between an append and a last acknowledgement | opens without that append | not laid | 26 of 26 |
+| the same block between an append and a last acknowledgement | opens without that append. The same holds where the device holds that last acknowledgement whole: with the last frame of the append lost whole, the acknowledgement's first frame does not chain, its mark is its own commit's, and the open passes without that append; with a page byte changed in that last frame the open is refused | not laid | 26 of 26 |
 | a changed frame in the log's first commit, a checkpoint having copied every commit but the last one, an append, into `spool.db` | opens without the last append | not laid | 12 of 12 |
 | the same frame, a kill inside that checkpoint having left the positions' page copied and the deliveries not | opens, and the deliveries read as damage | not laid | 12 of 12 |
 | a changed frame in the log's first commit, and the type or the row count damaged in the positions' page of `spool.db` | refused, by the engine's code at "empty the spool's log" | not laid | 4 of 4 |
@@ -220,10 +220,10 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   then be the one in flight, and no read tells it from one. Where such a frame chains, the engine wrote it behind the
   append's sync, so the append was answered, and the open is refused.
 - **The append's last frame, or its frame of the positions' page, is the damaged one.** With a part of the next commit
-  behind it, the open leaves that answered append out. A damaged last frame has no chained mark, and a damaged frame of
-  the positions' page tells nothing. So the rule does not catch every torn later commit. Nor does it where the next
-  commit's first frame is damaged too. The rows of a part of the next append, of a part of an acknowledgement and of the
-  pairs of frames show it.
+  behind it that tells no second append, the open leaves that answered append out. A damaged last frame has no chained
+  mark, and a damaged frame of the positions' page tells nothing. So the rule does not catch every torn later commit.
+  Nor does it where the next commit's first frame is damaged too. The rows of a part of the next append, of a part of an
+  acknowledgement and of the pairs of frames show it.
 - **Two appends told as one.** The rule does not refuse each loss of two appends: where the later append's frame of the
   positions' page fails too, the frames tell one append at most. The rows of the lost block between the last two commits
   and of the positions' page of each of the last 3 appends show it.
@@ -246,14 +246,21 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   two states and the other rows and points of this section, the obligation of item 9 holds as the ticket words it: an open
   empties no log that holds an answered append whole behind a frame that fails.
 - **A failing frame in each commit behind an answered append.** Each further failing frame starts its commit anew, so its
-  mark ends no later commit. Where the chained frames tell at most one append beyond the admitted ones, the open comes up
-  without every append from the first failing frame's commit on, the answered ones among them: where each acknowledgement
-  behind the append holds a failing frame, each further append holds one in its frame of the positions' page, and the
-  first frame of a commit is the failing one wherever the commit ahead of it told an append and ended with a chained
-  mark. The append can be the damaged commit itself, or stand whole behind a damaged
+  mark ends no later commit. Where a whole acknowledgement stands behind an append whose frame of the positions' page
+  fails, tells that append and ends with a chained mark, and the first frame of the next commit fails, the open passes
+  and leaves that answered append out. Where the chained frames tell at most one append beyond the admitted ones, the
+  open comes up without every append from the first failing frame's commit on, the answered ones among them: where each
+  acknowledgement behind the append holds a failing frame, each further append holds one in its frame of the positions'
+  page, and the first frame of a commit is the failing one wherever the commit ahead of it told an append and ended with
+  a chained mark. The append can be the damaged commit itself, or stand whole behind a damaged
   acknowledgement. One lost block between the last two commits is enough. The rows with one append and its
   acknowledgements are laid; the general form is read from the walk. The step's checkpoint then empties the log where the
   comparison and the rollback pass.
+- One run of a rig of files outside the repository, which loses whole frames on commits of three frames: of 18,222 such
+  logs this build opened 8,838 without an answered append (8,610 with a failing frame in each commit behind the first,
+  126 with one append told and no later mark, 102 with a whole commit that tells one append ahead of a lost first
+  frame), in 848 of them with a commit whole on the device behind the last lost frame; of 5,376 logs that hold every
+  answered append it refused 304, each in the form of an append that never ended.
 - Where the log's first block reads as zeros, or as another filling's whole header, the spool takes the log as empty, as
   it did; that is a ticket of its own across the stores.
 - The frames tell nothing where `source` is no single leaf page, as with more sources than one page holds, or where a
