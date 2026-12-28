@@ -5496,4 +5496,14 @@ mod project_intakes {
         let refused = Gate::for_projects("no certificate", &WORDS).err();
         assert_eq!(refused, Some(ListenerError::Anchor));
     }
+
+    #[test]
+    fn a_word_held_twice_is_admitted_as_the_place_of_its_first_entry() {
+        let words = [Some("a"), None, Some("a"), None, Some("b")];
+        let targets = PATHS.map(|path| ("POST", path));
+        let own = [(1, 1), (2, 0)].map(|(at, place)| (at, Action::ProjectIntake(place)));
+        assert_eq!(admitted(&words, &targets), own);
+        let last = [("POST", "/v1/intake/b")];
+        assert_eq!(admitted(&words, &last), [(0, Action::ProjectIntake(4))]);
+    }
 }

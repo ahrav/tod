@@ -533,6 +533,34 @@ fn a_held_body_of_each_path_stands_under_the_held_source_with_its_project_s_key_
 }
 
 #[test]
+fn a_held_body_that_names_a_task_and_a_correlation_id_stands_with_neither() {
+    use tod_core::ports::intake::Intake;
+    use tod_core::records::{CorrelationId, Position, TaskId};
+    let service = Service::new("paths-held-names");
+    let id = format!("{:032x}", 7);
+    assert!(id.parse::<TaskId>().is_ok() && id.parse::<CorrelationId>().is_ok());
+    let members = format!(r#"{{"task":"{id}","correlation_id":"{id}","#);
+    let named = envelope("mail", "k", "null").replacen('{', &members, 1);
+    let layout = service.case.layout();
+    let held: Phase<'static> = Box::new(move |door: &Door| {
+        for path in [FIRST, SECOND] {
+            accept(door, path, &named);
+        }
+        let read = spool(&layout).read(&source("intake"), Position::START, 64);
+        let read = read.expect("a read");
+        let named = |held: &Arrival| (held.task(), held.correlation_id());
+        let stored: Vec<_> = read.arrivals().iter().map(named).collect();
+        assert_eq!(stored, [(None, None); 2]);
+    });
+    service.served("fixed", BOTH, vec![held]);
+    let events = service.events("intake");
+    let bound = |event: &Event| (event.task, event.correlation_id);
+    let bound: Vec<_> = events.iter().map(bound).collect();
+    assert_eq!(bound, [(None, None); 2]);
+    service.finish();
+}
+
+#[test]
 fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_session() {
     let service = Service::new("paths-grant");
     let (layout, clock) = (service.case.layout(), service.clock.clone());
@@ -992,6 +1020,49 @@ fn the_word_status_shows_a_sound_root_with_no_stale_line_and_a_planted_stale_cur
     assert_eq!(code, Some(0));
     let stale = [&label(BETA), "triage"];
     assert_eq!(subjects(&lines, "stale"), stale, "{lines:?}");
+    service.finish();
+}
+
+#[test]
+fn the_further_lines_of_status_stand_between_the_spool_s_landed_line_and_the_store_s_line() {
+    let service = Service::new("paths-status-order");
+    service.served("fixed", BOTH, vec![posts_of_both()]);
+    let (code, lines, _) = word_lines(&service, "status");
+    assert_eq!(code, Some(0));
+    let spool = |line: &String| line.starts_with("spool source=");
+    let first = lines.iter().position(spool).expect("a line of the spool");
+    assert!(
+        lines[first].starts_with("spool source=intake "),
+        "{lines:?}"
+    );
+    let further = &lines[first + 1..first + 3];
+    let project = |line: &String| line.split(" project=").nth(1).map(str::to_owned);
+    let mut named: Vec<_> = further.iter().filter_map(project).collect();
+    named.sort_unstable();
+    assert_eq!(named, [ALPHA, BETA], "{lines:?}");
+    assert!(further.iter().all(spool), "{lines:?}");
+    assert!(lines[first + 3].starts_with("store "), "{lines:?}");
+    service.finish();
+}
+
+#[test]
+fn the_operator_s_status_ends_with_one_line_where_the_stored_projects_do_not_read() {
+    let service = Service::new("paths-status-unread");
+    let (layout, clock) = (service.case.layout(), service.clock.clone());
+    let unread: Phase<'static> = Box::new(move |door: &Door| {
+        assert!(!status_lines(door).is_empty(), "the control");
+        let records = support::open_records(&layout, &clock);
+        let (mut cursor, _) = configured::registered(&records, "triage");
+        cursor.source = source("other");
+        put(&records, Record::SourceCursor(cursor));
+        drop(records);
+        let answer = support::document(&door.post("/v1/operator", STATUS));
+        let line = serde_json::json!(["tod status: the status read failed"]);
+        assert_eq!(answer["exit"], 1, "{answer}");
+        assert_eq!(answer["err"], line, "{answer}");
+        assert_eq!(answer["out"], serde_json::json!([]), "{answer}");
+    });
+    service.served("fixed", BOTH, vec![unread]);
     service.finish();
 }
 
