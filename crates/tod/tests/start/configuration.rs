@@ -276,6 +276,10 @@ fn another_cap_is_named_ahead_of_a_listener_s_refusal() {
     other[4] = Some((CAP + 1).to_string().into());
     let port = held.address().port();
     for (port, key) in [(0, false), (port, true)] {
+        let refused = listening(&case, configured::names(), port, key);
+        assert!(refused.is_none(), "the stored cap: port {port}, key {key}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"), "port {port}");
         let refused = listening(&case, other.clone(), port, key);
         assert!(refused.is_none(), "port {port}, key {key}");
         let status = support::status(&case.layout());

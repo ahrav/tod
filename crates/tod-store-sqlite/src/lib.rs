@@ -508,10 +508,8 @@ impl SqliteStore {
     ///
     /// When a layout step is pending, `open_held_as_found` returns the error of `open_as_found`.
     pub fn open_held_as_found(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
-        let (open, older) = (
-            |path: &Path| File::open(path),
-            Older::Held { raises: false },
-        );
+        let open = |path: &Path| File::open(path);
+        let older = Older::Held { raises: false };
         Self::enter_by(dir, clock, older, &open, &File::sync_all)
     }
 
@@ -519,7 +517,8 @@ impl SqliteStore {
         let sync = &File::sync_all;
         let mut inner = self.raw();
         let Some((main, raises)) = inner.held.take() else {
-            return Ok(());
+            let open = inner.connection.as_ref().map(drop);
+            return open.ok_or(OpenError::setting(OPEN_FILE));
         };
         let connection = inner.connection.take();
         let mut connection = connection.ok_or(OpenError::setting(OPEN_FILE))?;
@@ -648,15 +647,11 @@ impl SqliteStore {
                     Some(BUSY_TIMEOUT),
                 )
             });
-        let store = Self::settle(connection, clock, false, true, Some(&path), checked, sync)?;
+        let keep = checked.is_ok() && matches!(older, Older::Held { .. });
+        let store = Self::settle(connection, clock, keep, true, Some(&path), checked, sync)?;
         let store = store.synced(held, sync).owning(share).waiting(BUSY_TIMEOUT);
         if let Older::Held { raises } = older {
-            let mut inner = store.raw();
-            inner.held = Some((path, raises));
-            let connection = inner.connection.as_ref();
-            connection
-                .map_or(Ok(false), |open| open.set_db_config(NO_CHECKPOINT, true))
-                .map_err(OpenError::engine(HOLD_LOG))?;
+            store.raw().held = Some((path, raises));
         }
         Ok(store)
     }
@@ -1006,9 +1001,8 @@ fn validate(
     if filled && matches!(older, Older::Held { .. }) {
         let (log, _) =
             first_byte(&sidecar(main, "-wal"), false).map_err(OpenError::io(SYNC_LOG))?;
-        let kept = Unwritten(&log);
         locked(connection, |frame| {
-            prefix(main, &log, frame, &kept).map(drop)
+            prefix(main, &log, frame, &Unwritten(&log)).map(drop)
         })?;
     } else if filled {
         empty_log(connection, main, sync, wait)?;

@@ -4,8 +4,10 @@ Area: Service
 Ticket 623. A start, `tod status` and `tod replace-spool` judge a root across its stores ahead of the first write to a
 store's main file, to a log that holds bytes or to the sink. Each adapter opens in two steps. A *first step* reads and
 judges. A *second step* writes: it is the landed first-use step of the store. Between the two a handle or a store is
-*held*. A root that one of the judgments refuses keeps each main file and each log as found, whichever store's line
-refuses it. An index (`-shm`) can change, and so can the health document, which stands outside the data directory.
+*held*, and its caller reads alone: it commits, appends, acknowledges and puts behind the second step. A root that one of
+the judgments refuses keeps each main file and each log as found, whichever store's line refuses it. The one exception is
+a start on a record store with a pending layout step (see "The limits"). An index (`-shm`) can change, and so can the
+health document, which stands outside the data directory.
 
 Ahead of this change each open that passed ended with its second step. A root that a line across the stores, the spool's
 own open, the sink or the stored cap refused had then had its stores' files rewritten ahead of the refusal. No stored row
@@ -21,7 +23,7 @@ the root as found.
 3. The registration (`registered_in` of `crates/tod/src/serve/wire.rs`), for `triage` where the pair stands and then for
    `intake`. Each source cursor that the record store holds is judged by both lines of the position.
 4. At a start, the stored cap (`capped`).
-5. The writes, in one function (`Held::written`): a start's repair of the sink and the open of the destination; the
+5. The writes, in one function (`Held::write`): a start's repair of the sink and the open of the destination; the
    record store's `fold`, with the raise of the form level at a start; the blob store's `release`; the spool's `fold`. A
    failure is refused with the landed text of its step. That of `release` has the line of the blob of no bytes.
 6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up and the first
@@ -30,7 +32,7 @@ the root as found.
 `set_up`, `set_up_named`, `judge` and `judge_as_found` run points 2 and 5 for their other callers. `tod pause`, `resume`
 and `cancel`, and `tod status` on a root that is no service's, open the record store by its two steps with the handle's
 fault read between them. An entry that names `judge_with` or `judge_as_found` as the road of a start or of `tod status`
-now means `first_steps` and then `Held::written`.
+now means `first_steps` and then `Held::write`.
 
 **A check that a later change adds to a first-use step stands in the first step.**
 

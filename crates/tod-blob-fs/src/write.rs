@@ -210,10 +210,10 @@ impl FsBlobStore {
             Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
         };
         let path = self.path(compartment);
-        let back = (!self.held.load(Ordering::Relaxed)).then_some(sync);
+        let back = (!self.holding.load(Ordering::Relaxed)).then_some(sync);
         let log = log_entry(&sidecar(&path, "-wal"), |path| {
-            let mut options = File::options();
-            options.read(true).write(back.is_some()).open(path)
+            let write = back.is_some();
+            File::options().read(true).write(write).open(path)
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;

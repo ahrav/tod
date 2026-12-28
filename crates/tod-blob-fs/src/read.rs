@@ -77,7 +77,7 @@ impl FsBlobStore {
         }
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
-                let used = self.owed(compartment, entry);
+                let used = self.use_first(compartment, entry);
                 used.and_then(|()| {
                     let connection = &entry.connection;
                     let read = match sql {
@@ -96,7 +96,11 @@ impl FsBlobStore {
         finish(&mut state, compartment, read)
     }
 
-    fn owed(&self, compartment: CompartmentId, entry: &mut Compartment) -> Result<(), Failure> {
+    fn use_first(
+        &self,
+        compartment: CompartmentId,
+        entry: &mut Compartment,
+    ) -> Result<(), Failure> {
         let full = self.durability == Durability::Full;
         if full && !entry.used && self.compare_root().is_ok() {
             self.first_use(compartment, entry, &self.sync)?;
@@ -104,18 +108,18 @@ impl FsBlobStore {
         Ok(())
     }
 
-    /// While `held` is set, `first_use` opens the log read-only.
+    /// While `holding` is set, `first_use` opens the log read-only.
     pub fn hold(&self) {
-        self.held.store(true, Ordering::Relaxed);
+        self.holding.store(true, Ordering::Relaxed);
     }
 
     pub fn release(&self) -> Result<(), PortError> {
-        self.held.store(false, Ordering::Relaxed);
+        self.holding.store(false, Ordering::Relaxed);
         let mut state = self.lock();
         let read: Vec<CompartmentId> = state.open.keys().copied().collect();
         for compartment in read {
             let entry = state.open.get_mut(&compartment);
-            let used = entry.map_or(Ok(()), |entry| self.owed(compartment, entry));
+            let used = entry.map_or(Ok(()), |entry| self.use_first(compartment, entry));
             finish(&mut state, compartment, used)?;
         }
         Ok(())

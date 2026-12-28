@@ -96,7 +96,7 @@ executable. Read the deployment's record that the manager loaded the change and 
 will start. Run that program's `version`: it must print `form_level=3`. If either the record or the version does not
 match, stop. Then start the unit by the commands of step 7, and read it as started healthy there.
 
-- **Started healthy:** the start has raised the store (`written`, `crates/tod/src/serve/setup.rs`), and the procedure
+- **Started healthy:** the start has raised the store (`write`, `crates/tod/src/serve/setup.rs`), and the procedure
   ends here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
 - **Refused:** stop the unit by step 1. Read the line as point 4 reads the word's, and start again by this point behind
   the act. Take no new copy for point 7, since it would be of a root that counts as raised. The copy aside of the first
@@ -110,8 +110,10 @@ A refused start can have raised the store, by the entry:
 
 `docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md` narrows that sentence. From that
 ticket on, a start that the spool's open, the blob root, the sink, the registration or the stored cap refuses leaves the
-level, where no layout step was pending. A start refused at the connections writer, the client's directory, the listener,
-the gate or the agent's set-up has raised the store, and so has one that is killed behind the raise's commit.
+level, where no layout step was pending. These have raised the store: a start refused at the later log steps of the blob
+store and of the spool, at the connections writer, the client's directory, the listener, the gate or the agent's set-up,
+and one that is killed behind the raise's commit. A line does not always tell the two apart: a later log step prints its
+store's own words.
 
 In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's

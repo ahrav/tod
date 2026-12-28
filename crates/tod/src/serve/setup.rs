@@ -132,23 +132,35 @@ impl Held {
         data: &Path,
         repair: fn(&Path) -> Result<(), OpenError>,
     ) -> Result<Opened, Refusal> {
-        let (spool, sink) = (data.join(SPOOL), data.join(SINK));
+        let destination = self.write(data, repair)?;
+        Ok(self.opened(destination))
+    }
+
+    pub(super) fn write(
+        &self,
+        data: &Path,
+        repair: fn(&Path) -> Result<(), OpenError>,
+    ) -> Result<FileDestination, Refusal> {
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", self.pin.as_raw_fd()));
         let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
-        let destination = destination.map_err(refused(Reason::Sink, sink.display()))?;
+        let destination = destination.map_err(refused_at(Reason::Sink, data, SINK))?;
         self.fold(data)?;
         let released = self.stores.blobs.release();
         released.map_err(|error| unread_blob(data, error))?;
         let folded = self.spool.fold();
-        folded.map_err(refused(Reason::Spool, spool.display()))?;
-        Ok(Opened {
+        folded.map_err(refused_at(Reason::Spool, data, SPOOL))?;
+        Ok(destination)
+    }
+
+    pub(super) fn opened(self, destination: FileDestination) -> Opened {
+        Opened {
             records: Arc::new(self.stores.records),
             blobs: Arc::new(self.stores.blobs),
             spool: Arc::new(self.spool),
             sink: Arc::new(destination),
             sink_identity: self.sink_identity,
             lease: self.lease,
-        })
+        }
     }
 }
 

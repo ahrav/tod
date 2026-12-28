@@ -58,39 +58,28 @@ fn named(at: &Path, suffix: &str) -> bool {
     at.to_str().is_some_and(|name| name.ends_with(suffix))
 }
 
-pub fn logs(files: &Files) -> Vec<(&Path, usize)> {
-    let logs = files.iter().filter(|(at, _)| named(at, "-wal"));
-    logs.map(|(at, bytes)| (at.as_path(), bytes.len()))
-        .collect()
-}
-
 pub struct Laid {
     data: PathBuf,
     files: Files,
-    /// A file that stands at mode 0200 while a word or a start runs.
-    pub unread: Option<PathBuf>,
+    pub masked: Option<(PathBuf, u32)>,
 }
 
 impl Laid {
     pub fn of(case: &Case) -> Self {
         let data = case.layout().data().to_path_buf();
         let files = files(&data);
-        let unread = None;
+        let masked = None;
         Self {
             data,
             files,
-            unread,
+            masked,
         }
     }
 
     pub fn logs(&self) -> Vec<(&Path, usize)> {
-        logs(&self.files)
-    }
-
-    fn mode(&self, bits: u32) {
-        if let Some(at) = &self.unread {
-            fs::set_permissions(at, Permissions::from_mode(bits)).expect("a mode");
-        }
+        let logs = self.files.iter().filter(|(at, _)| named(at, "-wal"));
+        logs.map(|(at, bytes)| (at.as_path(), bytes.len()))
+            .collect()
     }
 
     /// Asserts that each file but an index holds the bytes it was laid with, an absent log equal to a log of 0
@@ -128,9 +117,13 @@ impl Laid {
 
     /// Runs `run` over the root as the last run left it and asserts that it stands as laid.
     pub fn again<T>(&self, what: &str, run: impl FnOnce() -> T) -> T {
-        self.mode(0o200);
+        if let Some((at, bits)) = &self.masked {
+            mode(at, *bits);
+        }
         let ran = run();
-        self.mode(0o600);
+        if let Some((at, _)) = &self.masked {
+            mode(at, 0o600);
+        }
         self.stands(what);
         ran
     }
@@ -146,21 +139,31 @@ impl Laid {
         }
     }
 
-    /// Asserts that a start of a child ends at status 1 with `line` and `reason` twice over one root, and keeps it.
     pub fn refuses_two_starts(&self, case: &Case, line: &str, start: impl Fn() -> Ran) {
         let refused = |ran: Ran| {
             assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-            let line = format!("tod serve: {line}\n");
-            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-            let (reason, _) = line["tod serve: ".len()..]
-                .split_once(':')
-                .expect("a reason");
-            let health = support::status(&case.layout());
-            assert_eq!(health, support::unhealthy(reason), "{line}");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(said, format!("tod serve: {line}\n"));
+            unhealthy(case, line);
         };
         refused(self.around("a start", &start));
         refused(self.again("a second start", &start));
     }
+
+    pub fn refuses_in_process(&self, case: &Case, line: &str, start: impl FnOnce() -> bool) {
+        assert!(!self.around("a start in process", start), "{line}");
+        unhealthy(case, line);
+    }
+}
+
+fn unhealthy(case: &Case, line: &str) {
+    let (reason, _) = line.split_once(':').expect("a reason");
+    let health = support::status(&case.layout());
+    assert_eq!(health, support::unhealthy(reason), "{line}");
+}
+
+fn mode(at: &Path, bits: u32) {
+    fs::set_permissions(at, Permissions::from_mode(bits)).expect("a mode");
 }
 
 pub fn word(name: &str, data: &Path) -> Ran {

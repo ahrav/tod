@@ -321,10 +321,10 @@ fn open(
     }
     let scope = registered_in(data, held.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
-    let opened = held.written(data, FileDestination::repair)?;
-    store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
+    let destination = held.write(data, FileDestination::repair)?;
+    store_admitted(records, &held.stores.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, data.display()))?;
-    Ok((opened, entropy, producer))
+    Ok((held.opened(destination), entropy, producer))
 }
 
 #[cfg(feature = "listener-https")]

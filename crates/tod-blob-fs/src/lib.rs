@@ -294,7 +294,7 @@ pub struct FsBlobStore {
     /// its failed open.
     root_handle: Result<File, Fault>,
     puts: AtomicU64,
-    held: AtomicBool,
+    holding: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -348,7 +348,7 @@ impl FsBlobStore {
             remove: |path| fs::remove_file(path),
             root_handle,
             puts: AtomicU64::new(0),
-            held: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,

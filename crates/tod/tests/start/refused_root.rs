@@ -4,7 +4,7 @@ mod kept_files;
 use std::path::PathBuf;
 
 use tod::serve::agent::Names;
-use tod::serve::layout::SPOOL;
+use tod::serve::layout::{SINK, SPOOL};
 use tod::serve::run::Woke;
 use tod::stores::RECORDS;
 use tod_core::ports::record_store::RecordKind;
@@ -105,13 +105,14 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
         let line = format!("spool: {}: {found}", part(&case, SPOOL).display());
         laid.refuses_the_words(&line);
         let start = || started(&case, configured::names());
-        assert!(!laid.around("a start in process", start), "{line}");
+        laid.refuses_in_process(&case, &line, start);
         laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
         case.finish();
     }
 }
 
 fn refused_by_the_cap(case: &Case, role: &str) {
+    std::fs::write(part(case, SINK), br#"{"key":"torn"#).expect("a part line");
     let line = format!(
         "stores: {}: {OTHER_CAP}{CAP}",
         part(case, RECORDS).display()
@@ -124,17 +125,49 @@ fn connections(case: &Case) -> usize {
     support::rows(&records, RecordKind::Connection).len()
 }
 
-#[test]
-fn k5_a_start_under_another_cap_stores_no_connection_row() {
-    let case = killed("refused-other-cap");
+fn without_connections(name: &str) -> Case {
+    let case = killed(name);
     let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
     let sql = format!(
         "DELETE FROM record WHERE kind = {}",
         RecordKind::Connection.code()
     );
     assert_eq!(run_keeping(&main, &sql), 2, "the two connection rows");
+    case
+}
+
+#[test]
+fn k5_a_start_under_another_cap_stores_no_connection_row() {
+    let case = without_connections("refused-other-cap");
     refused_by_the_cap(&case, "another cap");
     assert_eq!(connections(&case), 0);
+    case.finish();
+}
+
+#[test]
+fn a_start_with_no_key_reference_has_stored_the_connection_rows_and_raised_the_level() {
+    let case = without_connections("refused-key");
+    let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let lowered = run_keeping(&main, "UPDATE meta SET form_level = 2");
+    assert_eq!(lowered, 1, "the meta row");
+    let mut command = support::rerun("root::child", "configured", case.root(), &LINE);
+    let mut references = support::references();
+    references.key = None;
+    let stand_in = support::StandIn::serving(&support::keys());
+    support::give(&mut command, &stand_in, &references);
+    let ran = support::ran_with(command, "configured", "");
+    let line = "tod serve: listener: the key reference: absent\n";
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let store = rusqlite::Connection::open(main).expect("a connection of the case");
+    let read = |sql: &str| store.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let level = read("SELECT form_level FROM meta");
+    assert_eq!(
+        level.map(i64::cast_unsigned),
+        Ok(tod_core::records::FORM_LEVEL.get())
+    );
+    drop(store);
+    assert_eq!(connections(&case), 2);
     case.finish();
 }
 

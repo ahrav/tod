@@ -182,6 +182,7 @@ fn a_changed_log_is_refused_by_a_held_open_and_by_a_fold_and_keeps_its_bytes() {
     change();
     let before = main_and_log(&dir);
     assert_eq!(store.fold(), Err(refusal.clone()), "the second step");
+    assert!(store.fold().is_err(), "a second call over a closed handle");
     assert!(store.get(&subject(1).key()).is_err(), "a closed handle");
     drop(store);
     let refused = SqliteStore::open_held(&dir, clock()).map(drop);

@@ -564,26 +564,26 @@ fn delivered(case: &Case, ids: &[&str]) -> Position {
 }
 
 #[test]
-fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigured_start() {
-    let case = Case::new("start-scope-unread");
-    wired(&case);
-    refuses(&case, "scope unread behind the check", OTHER_CAP);
-    case.finish();
-
-    let case = Case::new("start-cursor-unread");
-    wired(&case);
-    let role = "cursor unread behind the check";
-    let ran = support::spawn("root::child", role, case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let line = String::from_utf8_lossy(&ran.stderr);
-    let records = case.layout().data().join(tod::stores::RECORDS);
-    let expected = format!("tod serve: stores: {}: {OTHER_CAP}\n", records.display());
-    assert_eq!(line, expected);
-    let out = String::from_utf8_lossy(&ran.stdout);
-    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
+fn an_unconfigured_start_compares_the_stored_cap_ahead_of_its_reads_of_the_references() {
+    for role in [
+        "scope unread behind the check",
+        "cursor unread behind the check",
+    ] {
+        let case = Case::new("start-cap-ahead");
+        wired(&case);
+        let ran = support::spawn("root::child", role, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = String::from_utf8_lossy(&ran.stderr);
+        let records = case.layout().data().join(tod::stores::RECORDS);
+        let expected = format!("tod serve: stores: {}: {OTHER_CAP}\n", records.display());
+        assert_eq!(line, expected);
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("stores"));
+        both(&opened(&case));
+        case.finish();
+    }
 }
 
 #[test]

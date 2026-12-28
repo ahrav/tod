@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tod::serve::layout::{SINK, SPOOL};
+use tod::serve::stop::Stop;
 use tod::stores::{BLOBS, RECORDS};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{CompartmentId, Key, Position, ScopeId, SourceCursor, SourceId, Timestamp};
@@ -52,8 +54,7 @@ fn two_lives(name: &str, part: &str) -> Case {
 
 fn refused(case: &Case, laid: &Laid, line: &str) {
     laid.refuses_the_words(line);
-    let status = laid.around("a start in process", || crate::start(case));
-    assert_eq!(status, 1, "{line}");
+    laid.refuses_in_process(case, line, || crate::start(case) == 0);
     let spawn = || support::spawn("child", crate::CHILD, case.root(), &LINE);
     laid.refuses_two_starts(case, line, spawn);
 }
@@ -194,10 +195,13 @@ fn named_again(main: &Path) -> Option<&'static str> {
 fn k4_a_refused_sink_keeps_each_store_and_a_refused_root_keeps_the_sink_s_part_line() {
     let case = killed("refused-sink");
     let sink = data(&case).join(SINK);
-    let mut unread = laid(&case);
-    unread.unread = Some(sink.clone());
-    let line = at(&case, "sink", SINK, "Permission denied (os error 13)");
-    refused(&case, &unread, &line);
+    let mut masked = laid(&case);
+    masked.masked = Some((sink.clone(), 0o200));
+    let denied = "Permission denied (os error 13)";
+    refused(&case, &masked, &at(&case, "sink", SINK, denied));
+    masked.masked = Some((sink.clone(), 0o400));
+    let found = format!("the destination file could not be opened: {denied}");
+    refused(&case, &masked, &at(&case, "sink", SINK, &found));
 
     let laid = Laid::of(&case);
     let (layout, clock) = (case.layout(), StoreClock::at(START));
@@ -254,6 +258,28 @@ fn k5_a_start_that_refuses_a_root_leaves_its_form_level() {
     case.finish();
 }
 
+#[test]
+fn a_start_runs_a_pending_layout_step_ahead_of_its_refusal() {
+    let case = two_lives("refused-layout", RECORDS);
+    let main = data(&case).join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+    for sql in [
+        "DROP INDEX record_at_restart_bound",
+        "ALTER TABLE record DROP COLUMN at_restart_bound",
+        "PRAGMA user_version = 3",
+        "UPDATE meta SET layout = 3",
+    ] {
+        run_keeping(&main, sql);
+    }
+    let ran = support::spawn("child", crate::CHILD, case.root(), &LINE);
+    let line = format!("tod serve: {}\n", above(&case));
+    assert_eq!((ran.status.code(), crate::stderr(&ran)), (Some(1), line));
+    let store = rusqlite::Connection::open(main).expect("a connection of the case");
+    let layout = store.query_row("SELECT layout FROM meta", [], |row| row.get::<_, i64>(0));
+    assert_eq!(layout, Ok(tod_store_sqlite::LAYOUT));
+    drop(store);
+    case.finish();
+}
+
 fn emptied(case: &Case, what: &str) {
     let found = Laid::of(case);
     let logs = found.logs();
@@ -279,6 +305,29 @@ fn k7_a_word_and_a_start_that_pass_empty_each_log() {
     case.finish();
 }
 
+fn records_log(case: &Case) -> u64 {
+    let log = data(case).join(RECORDS).join("store.db-wal");
+    fs::metadata(log).map_or(0, |log| log.len())
+}
+
+#[test]
+fn a_word_and_an_open_of_the_two_stores_empty_the_record_store_s_log() {
+    let case = killed("passed-pause");
+    assert!(records_log(&case) > 32);
+    let ran = word("pause", &data(&case));
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    assert_eq!(records_log(&case), 0, "tod pause");
+    case.finish();
+
+    let case = killed("passed-open");
+    assert!(records_log(&case) > 32);
+    let stores = tod::stores::open_on(&data(&case), StoreClock::at(START).host());
+    let stores = stores.expect("the two stores open");
+    assert_eq!(records_log(&case), 0, "stores::open_on");
+    drop(stores);
+    case.finish();
+}
+
 /// The start waits out the spool's bound of 5,000 ms once, since no lock file lets the producer join.
 #[test]
 fn k12_a_refused_producer_keeps_each_main_file_and_each_log() {
@@ -294,5 +343,55 @@ fn k12_a_refused_producer_keeps_each_main_file_and_each_log() {
     assert_eq!(crate::stderr(&ran), line);
     let health = support::status(&case.layout());
     assert_eq!(health, support::unhealthy("spool"));
+    let ran = word("status", &data(&case));
+    assert_eq!(ran.status.code(), Some(0), "no producer joins: {ran:?}");
     case.finish();
+}
+
+fn change_the_header(log: &Path) {
+    let mut bytes = fs::read(log).expect("the log");
+    bytes[24] ^= 0xff;
+    fs::write(log, bytes).expect("the changed header");
+}
+
+#[test]
+fn a_failed_second_step_is_refused_and_leaves_the_logs_behind_it() {
+    let parts = [(RECORDS, "stores"), (BLOBS, "stores"), (SPOOL, "spool")];
+    for (failing, (part, reason)) in parts.into_iter().enumerate() {
+        let case = Case::new("refused-second-step");
+        assert_eq!(crate::start(&case), 0);
+        let dir = data(&case).join(SPOOL);
+        let spool = IntakeSpool::open(&dir).expect("the case's handle");
+        spool
+            .append(&support::source(), &support::arrival("a"))
+            .expect("a delivery");
+        close_keeping(&dir, spool);
+        let unacknowledged = files(&dir);
+        killed_at_its_first_wait("child", &case);
+        lay(&unacknowledged);
+        laid(&case);
+        let compartment = compartment(&case);
+        let name = compartment.to_str().expect("a UTF-8 name");
+        let logs = [
+            data(&case).join(RECORDS).join("store.db-wal"),
+            PathBuf::from(format!("{name}-wal")),
+            dir.join("spool.db-wal"),
+        ];
+        let (changed, clears) = (logs[failing].clone(), AtomicUsize::new(0));
+        let stops = support::stops(move |stop| {
+            if let Stop::Cleared = stop
+                && clears.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                change_the_header(&changed);
+            }
+        });
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        let status = support::entry(support::line(), case.root(), host);
+        let health = support::status(&case.layout());
+        assert_eq!((status, health), (1, support::unhealthy(reason)), "{part}");
+        let emptied = logs.map(|log| fs::metadata(log).map_or(0, |log| log.len()) == 0);
+        assert_eq!(emptied, [failing > 0, failing > 1, false], "{part}");
+        case.finish();
+    }
 }
