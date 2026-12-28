@@ -58,16 +58,18 @@ impl HostFns {
     /// The caller must close all connections to files in `mains` across all threads in its process before calling
     /// `drop_logs`: closing a descriptor drops the process's record locks on that file.
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
-        self.drop_logs_listed(mains).map(drop)
+        self.drop_logs_advised(mains).map(drop)
     }
 
-    pub fn drop_logs_listed(&self, mains: &[PathBuf]) -> Result<Vec<PathBuf>, stores::Error> {
+    /// Before calling `drop_logs_advised`, the caller must close all connections to files in `mains` across all threads
+    /// in its process. Closing a descriptor drops the process's record locks on that file.
+    pub fn drop_logs_advised(&self, mains: &[PathBuf]) -> Result<Vec<PathBuf>, stores::Error> {
         let read = tod_store_sqlite::read_held;
         #[cfg(feature = "host-os")]
         let lock = tod_host_os::cache::lock_index;
         #[cfg(not(feature = "host-os"))]
         let lock = |_: &File| Err(io::ErrorKind::Unsupported.into());
-        stores::drop_logs_listed(mains, self.sole, self.advise, self.leased, read, lock)
+        stores::drop_logs_advised(mains, self.sole, self.advise, self.leased, read, lock)
     }
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns

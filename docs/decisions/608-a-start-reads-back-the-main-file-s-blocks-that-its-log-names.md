@@ -40,7 +40,7 @@ In the build before this entry the copy into blocks that the file held takes 370
 |---|---|---|
 | 15 MB, thinly on 48 MB | 2,105; 2,742 | 1,180; 1,127 |
 | 62 MB, densely on 58 MB | 1,375; 1,401 | 1,771; 1,726, with 98 MB more read |
-| 22 MB on 58 MB | 1,105 | 1,232 |
+| 22 MB on 58 MB, densely too | 1,105 | 1,232 |
 
 By arithmetic on these rows, and not by a measurement, a named block costs the read back at most about what the copy pays
 for it. The rows of the built form on a device are read outside the repository, on the head and on its base. They were
@@ -58,20 +58,21 @@ owed when this entry was written, and the pull request's description takes them.
 
    Inside the step, a word that takes the step alone would run the read back too, and `read_pairs` would read the pages
    that it brought.
-2. **The stores.** `stores::drop_logs_listed` and `HostFns::drop_logs_listed` are the step with a list for an answer: at
-   `Ok`, the main file of each advised store, and an empty list where `sole` answered `Ok(None)` or no store was held.
+2. **The stores.** `stores::drop_logs_advised` and `HostFns::drop_logs_advised` are the step with a list for an answer:
+   at `Ok`, the main file of each advised store, and an empty list where `sole` answered `Ok(None)` or no store was held.
    `stores::drop_logs` and `HostFns::drop_logs` keep their signatures and their answers and drop the list. A start that
    the step or `read_pairs` refuses reads nothing back.
-3. **The blocks.** `stores::read_named` opens each listed main file and its log by name with
+3. **The blocks.** `stores::read_named_blocks` opens each advised main file and its log by name with
    `tod_store_sqlite::READ_FLAGS` and reads the log's header: the page size at bytes 8 to 11 and the salts at bytes 16 to
    23. Where the page size is 512, it walks the log from byte 32 in pieces of whole frames, each of at most 1 MiB. A
    whole frame of 536 bytes whose bytes 8 to 15 equal the header's salts names the page of its bytes 0 to 3. The first
    frame of other salts ends the walk. A page above 0 names the block `(page - 1) / 8`, and a block at or behind the main
-   file's end is left. The named blocks in rising order make runs: a block joins the run ahead of it where at most 16
-   blocks lie between. The walk checks no checksum, since a frame that the engine would not copy costs one read.
+   file's end is left. The named blocks, sorted and without doubles, make runs: a block joins the run ahead of it where
+   at most 16 blocks lie between. The walk checks no checksum, since a frame that the engine would not copy costs one
+   read.
 4. **The read.** `HostFns` gains the member `read_range`, a function of a file, an offset and a length that answers the
    bytes it read. The system's reads the range by offset in pieces of at most 1 MiB and ends at the file's end. The
-   member gets each run of each listed store by rising offset, and both descriptors close ahead of the open.
+   member gets each run of each advised store by rising offset, and both descriptors close ahead of the open.
 5. **A failed read back** (an open, a read of the log, the member's error) ends that store's read back and nothing else.
    The start goes on to the next store and to the open. No line tells of it, since the set-up speaks only to refuse.
 
@@ -94,7 +95,9 @@ Each sentence stands whole, with what holds now.
 
 - "The order of a start stays the landed one on both roads: the step, `HostFns::read_pairs`, the open." On the road of
   `judge_with` the read back now stands between `read_pairs` and the open. The road of `leased` keeps the order as
-  quoted.
+  quoted. Two sentences of entry 564 on landed files restate that order, and each now holds on the road of `leased`
+  alone: "The order is lease, digest, read, then for each store read back, advice, read and the cut where it is due,
+  then read back, release, `read_pairs`, open." and "The order is the one above, and it is the same on both roads."
 - "The timed span ends at the opened stores. A page of the main file that the advice dropped and no read brought back
   comes from the volume when the service's later work asks for it, outside that span." The second sentence still holds
   for the pages of the record store and the spool, and for a compartment's page in no run. The pages of a compartment's
@@ -102,6 +105,8 @@ Each sentence stands whole, with what holds now.
   behind the open.
 - "It did not measure a cold start." The rows above measure a start whose main files' pages the step has dropped. A start
   behind a restart of the host, where the files' pages stand in no cache when the step begins, stays unmeasured.
+- "Each now reads such a log once for its digest and walks it three times." A start now walks a compartment's log once
+  more, for its frames' page numbers. A word that comes through `leased` walks it as quoted.
 
 What the drop serves, in entry 564's words: "The reads then judged a cached main file beside the volume's log: starts
 were refused, and earlier events were damaged (#529)." The reads are to judge the volume's main file. They have ended
@@ -109,9 +114,9 @@ where the read back begins, so nothing needs the file out of the cache from ther
 
 ## Limits
 
-- **Near 1 MB,** the state that a build with no longer log leaves, the gain is at most the copy's reads, 370 of the
-  1,140 ms. About a tenth of a start is expected, since the judging reads and the health board's count stay. Before the
-  step of entry 564 such a start took 101 and 108 ms. The seconds come with longer logs.
+- **Near 1 MB,** the length that a compartment's log has where no copy is put off, the gain is at most the copy's reads,
+  370 of the 1,140 ms. About a tenth of a start is expected, since the judging reads and the health board's count stay.
+  Before the step of entry 564 such a start took 101 and 108 ms. The seconds come with longer logs.
 - **The health board's first figures** stay: 30 to 670 ms in the states above. A backlog ten times as long was not
   measured; by the rate of those rows it would cost about 6.6 s.
 - **Thin logs.** Named blocks with more than 16 blocks between them are read one by one. There the read back moves the
@@ -121,6 +126,11 @@ where the read back begins, so nothing needs the file out of the cache from ther
   other work. It can lose that wait.
 - **Another page size.** A store whose page is not 512 bytes is not read back. On a file system of blocks longer than
   4,096 bytes its copy pays as before.
+- **A compartment that no call names.** Its log keeps its bytes, so each start reads its named blocks back again, and no
+  copy of that start uses them.
+- **Cache pressure** (by arithmetic, not measured). With gaps of 16 blocks throughout, the 7,068 blocks of the long file
+  would bring in about 490 MB. Where the runs do not fit in the memory left for the page cache, the kernel can drop
+  blocks again ahead of the copy, and the start pays for both.
 - **One host.** The figures are of one host and one volume, and the gap of 16 blocks rests on them: at the volume's
   sustained 130 MB a second, 64 KB pass in 0.5 ms, the time of one single read.
 
@@ -128,9 +138,9 @@ where the read back begins, so nothing needs the file out of the cache from ther
 
 | Form | What ruled it out |
 |---|---|
-| A whole read of each advised main file | It loses 3.4 s on the long file and 0.3 to 0.4 s in the dense states. It costs by the file's bytes and saves by the named blocks, 3.5% of the long file, so no bound on a file's length mends it |
+| A whole read of each advised main file | It loses 3.4 s on the long file and 0.1 to 0.4 s in the dense states of the second case. It costs by the file's bytes and saves by the named blocks, 3.5% of the long file, so no bound on a file's length mends it |
 | A whole read of the record store's file alone | About 1.1 s at the sustained rate, for the health board's 0.66 s at 250 MB |
-| The kernel's read-ahead advice, `POSIX_FADV_WILLNEED` | On Linux 6.18 one call reads at most the device's largest request or its read-ahead window |
+| The kernel's read-ahead advice, `POSIX_FADV_WILLNEED` | On Linux 6.18 one call reads at most the larger of the device's largest request and its read-ahead window, so a long run would need several calls |
 | The read back inside the step | `read_pairs` would read the pages that it brought, and every word that takes the step would pay for it |
 | The read back behind the open | Its closes would drop the process's record locks on the open stores |
 
@@ -142,6 +152,7 @@ what the cache holds behind the advice are no part of this change.
 | Case | What it holds |
 |---|---|
 | `a_start_reads_back_the_blocks_that_...` of `crates/tod/tests/serve_parts.rs` | behind a killed child, the first call of `read_range` stands behind every call of `advise`, `leased` and `read_pair`; each call names the compartment's main file; the ranges hold every block that the case's own walk of the log names |
-| `a_start_that_advised_no_store_...` of `crates/tod/tests/serve_parts.rs` | no call where `sole` proves nothing for the last store alone, and none where a lease is lost, with that refusal; a failed call ends no start; a call that takes the record store's main file away ends the start at the open, with the reason `stores` |
-| `the_read_back_takes_the_runs_...` of `crates/tod/src/stores.rs` | over logs laid by hand: the gaps of 16 and 17, the frames of other salts, a page 0, a double, the main file's end, a falling order, a second piece, a cut frame, a page of 4,096 bytes, a short and an absent log, an absent main file ahead of a store that is read, and one call a store where the call fails |
+| `a_start_that_advised_no_store_...` of `crates/tod/tests/serve_parts.rs` | no call where `read_pair` tells a word, where `sole` proves nothing for the last store alone, or where a lease is lost, with the landed refusal of the first and the last; a failed call ends no start; a call that takes the record store's main file away ends the start at the open, with the reason `stores` |
+| `the_read_back_takes_the_runs_...` of `crates/tod/src/stores.rs` | over logs laid by hand: the gaps of 16 and 17, a frame of another first salt and of another second salt, a page 0, a double, the main file's end, a falling order, a second piece, a cut frame, a page of 4,096 bytes, a short, an absent and a linked log, an absent main file ahead of a store that is read, and one call a store where the call fails |
+| `the_step_lists_each_advised_store_...` of `crates/tod/src/stores.rs` | the list of two held stores, and the empty list where the last log's `sole` answers `Ok(None)` |
 | `the_hosts_own_range_read_...` of `crates/tod/tests/serve_parts.rs` | the system's read counts its bytes to the range's end or the file's, over a file longer than one piece |

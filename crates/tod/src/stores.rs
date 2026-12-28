@@ -11,6 +11,7 @@
 //!
 //! Callers run `HostFns::read_pairs` before `open`, `open_on`, `open_as_found` or `open_as_found_on`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
@@ -33,7 +34,7 @@ const LOG_HEADER: usize = 32;
 const PAGE: u64 = 512;
 const FRAME: usize = 24 + PAGE as usize;
 const BLOCK: u64 = 4_096;
-/// `read_named_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
+/// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
 const GAP: u64 = 16;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
@@ -293,11 +294,10 @@ pub fn drop_logs(
     read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
-    drop_logs_listed(mains, sole, advise, leased, read, lock).map(drop)
+    drop_logs_advised(mains, sole, advise, leased, read, lock).map(drop)
 }
 
-/// `drop_logs_listed` returns the main paths collected in `held`, in input order.
-pub fn drop_logs_listed(
+pub fn drop_logs_advised(
     mains: &[PathBuf],
     sole: fn(&Path) -> io::Result<Option<File>>,
     advise: fn(&File) -> io::Result<bool>,
@@ -365,13 +365,13 @@ pub fn drop_logs_listed(
     Ok(held.iter().map(|(main, ..)| (*main).clone()).collect())
 }
 
-pub fn read_named(mains: &[PathBuf], read: fn(&File, u64, u64) -> io::Result<u64>) {
+pub fn read_named_blocks(mains: &[PathBuf], read: fn(&File, u64, u64) -> io::Result<u64>) {
     for main in mains {
-        let _ = read_named_of(main, read);
+        let _ = read_blocks_of(main, read);
     }
 }
 
-fn read_named_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
+fn read_blocks_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
     let mut options = File::options();
     let options = options.read(true).custom_flags(READ_FLAGS);
     let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
@@ -383,14 +383,14 @@ fn read_named_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> i
     Ok(())
 }
 
-fn named_blocks(log: &File, length: u64) -> io::Result<Vec<u64>> {
+fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
     let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let mut header = [0; LOG_HEADER];
     log.read_exact_at(&mut header, 0)?;
-    let mut blocks = Vec::new();
     if u64::from(word(&header[8..])) != PAGE {
-        return Ok(blocks);
+        return Ok(Vec::new());
     }
+    let mut blocks = BTreeSet::new();
     let end = log.metadata()?.len();
     let mut piece = vec![0; PIECE / FRAME * FRAME];
     'walk: for at in (LOG_HEADER as u64..end).step_by(piece.len()) {
@@ -400,13 +400,12 @@ fn named_blocks(log: &File, length: u64) -> io::Result<Vec<u64>> {
             if frame[8..16] != header[16..24] {
                 break 'walk;
             }
-            let page = word(frame).checked_sub(1);
-            let block = page.map(|page| u64::from(page) * PAGE / BLOCK);
-            blocks.extend(block.filter(|block| block * BLOCK < length));
+            let index = word(frame).checked_sub(1);
+            let block = index.map(|index| u64::from(index) * PAGE / BLOCK);
+            blocks.extend(block.filter(|block| block * BLOCK < main_length));
         }
     }
-    blocks.sort_unstable();
-    Ok(blocks)
+    Ok(blocks.into_iter().collect())
 }
 
 fn digest(log: &File) -> io::Result<u64> {
@@ -2168,10 +2167,10 @@ mod tests {
         header
     }
 
-    fn frame(page: u32, last_salt: u8) -> Vec<u8> {
+    fn frame(page: u32, salts: [u8; 8]) -> Vec<u8> {
         let mut frame = vec![5; 536];
         frame[..4].copy_from_slice(&page.to_be_bytes());
-        frame[8..16].copy_from_slice(&[7, 7, 7, 7, 7, 7, 7, last_salt]);
+        frame[8..16].copy_from_slice(&salts);
         frame
     }
 
@@ -2185,12 +2184,11 @@ mod tests {
         blocks(100, 1).expect("100 blocks and one byte");
         let (first, last) = (|block: u32| block * 8 + 1, |block: u32| block * 8 + 8);
         let laid = |page_size, pages: &[u32]| {
-            let frames = pages.iter().flat_map(|page| frame(*page, 7));
+            let frames = pages.iter().flat_map(|page| frame(*page, [7; 8]));
             header(page_size).into_iter().chain(frames).collect()
         };
-        let read = |mains: &[&PathBuf], member: Member| {
-            let mains: Vec<PathBuf> = mains.iter().map(|main| (*main).clone()).collect();
-            super::read_named(&mains, member);
+        let read = |mains: &[PathBuf], member: Member| {
+            super::read_named_blocks(mains, member);
             RANGES.take()
         };
         let named = [
@@ -2205,8 +2203,12 @@ mod tests {
             first(100),
             last(3),
         ];
-        let mut mixed: Vec<u8> = laid(512, &named);
-        mixed.extend([frame(first(30), 8), frame(first(90), 7)].concat());
+        let ended = |mut log: Vec<u8>, salts| {
+            log.extend([frame(first(30), salts), frame(first(90), [7; 8])].concat());
+            log
+        };
+        let mixed = ended(laid(512, &named), [8, 7, 7, 7, 7, 7, 7, 7]);
+        let other_salt = ended(laid(512, &[last(3)]), [7, 7, 7, 7, 7, 7, 7, 8]);
         let falling: Vec<u32> = (0..101).rev().map(last).collect();
         let mut long = vec![0; 1_999];
         long.push(first(90));
@@ -2220,23 +2222,57 @@ mod tests {
             ("a cut frame", cut, &[(3, 3)]),
             ("a page of 4,096 bytes", laid(4_096, &apart), &[]),
             ("31 bytes", header(512)[..31].to_vec(), &[]),
+            ("another second salt", other_salt, &[(3, 3)]),
             ("a mixed log", mixed, &[(3, 21), (40, 58), (100, 100)]),
         ] {
             fs::write(&log, bytes).expect("a log");
-            assert_eq!(read(&[&absent, &main], ranged), runs, "{leg}");
+            let mains = [absent.clone(), main.clone()];
+            assert_eq!(read(&mains, ranged), runs, "{leg}");
         }
         let failing: Member = |file, offset, length| {
             ranged(file, offset, length)?;
             Err(ErrorKind::Other.into())
         };
-        let once_each = read(&[&main, &main], failing);
+        let once_each = read(&[main.clone(), main.clone()], failing);
         assert_eq!(once_each, [(3, 21), (3, 21)], "one call a store");
         blocks(100, 0).expect("100 blocks");
-        let runs = read(&[&main], ranged);
-        assert_eq!(runs, [(3, 21), (40, 58)], "a block at the end is left");
-        fs::remove_file(&log).expect("the log is removed");
-        assert_eq!(read(&[&main], ranged), [], "no log");
-        case.remove(&[main], &[case.path().to_path_buf()])
+        let one = std::slice::from_ref(&main);
+        let runs = [(3, 21), (40, 58)];
+        assert_eq!(read(one, ranged), runs, "a block at the end is left");
+        let aside = case.path().join("aside");
+        fs::rename(&log, &aside).expect("the log leaves its name");
+        assert_eq!(read(one, ranged), [], "no log");
+        symlink(&aside, &log).expect("a link at the log's name");
+        if super::READ_FLAGS != 0 {
+            assert_eq!(read(one, ranged), [], "a linked log");
+        }
+        case.remove(&[log, aside, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_step_lists_each_advised_store_and_none_where_one_file_proves_nothing() {
+        let case = scratch("advised-list");
+        let mains = ["a.db", "b.db"].map(|name| case.path().join(name));
+        let logs = mains.each_ref().map(|main| super::beside(main, "-wal"));
+        for file in mains.iter().chain(&logs) {
+            fs::write(file, "x").expect("a file of one byte");
+        }
+        let listed = |sole| {
+            let (advise, leased) = (|_: &File| Ok(true), |_: &File| Ok(true));
+            let read = |_: &File, _: &File, _: &Path| Some(Silent);
+            super::drop_logs_advised(&mains, sole, advise, leased, read, |_| Ok(()))
+        };
+        assert_eq!(
+            listed(|path| File::open(path).map(Some)),
+            Ok(mains.to_vec())
+        );
+        let unproven = listed(|path| match path.ends_with("b.db-wal") {
+            true => Ok(None),
+            false => File::open(path).map(Some),
+        });
+        assert_eq!(unproven, Ok(Vec::new()), "the last log proves nothing");
+        case.remove(&[mains, logs].concat(), &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 

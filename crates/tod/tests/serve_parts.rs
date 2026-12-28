@@ -4385,7 +4385,7 @@ mod the_host_reads {
         };
         let length = (1 << 20) + 5_000;
         assert_eq!(read(0, length), Ok(length), "the whole range");
-        assert_eq!(read(4_096, 2 * length), Ok(length - 4_096), "past the end");
+        assert_eq!(read(4_096, u64::MAX), Ok(length - 4_096), "past the end");
         assert_eq!(read(4_096, 8_192), Ok(8_192), "inside the file");
         case.finish(&[path], &[]);
     }
@@ -5680,11 +5680,8 @@ mod the_set_ups_syncs {
             assert_eq!((*call, file), ("read_range", &main), "{calls:?}");
         }
         for start in named {
-            let whole = |range: &std::ops::Range<u64>| {
-                range.contains(&start) && range.contains(&(start + 4_095))
-            };
-            let read = reads.iter().any(|(_, _, range)| whole(range));
-            assert!(read, "the block at {start}: {reads:?}");
+            let holds = |(_, _, range): &Call| range.start <= start && start + 4_096 <= range.end;
+            assert!(reads.iter().any(holds), "the block at {start}: {reads:?}");
         }
         case.finish(&[], &[]);
     }
@@ -5698,6 +5695,10 @@ mod the_set_ups_syncs {
         }
         let case = held_root("read-back-ends", CASE);
         let records = files(&case)[2].clone();
+        let told = HostFns {
+            read_pair: |_| Some("cover"),
+            ..noted_fns()
+        };
         let unproven = HostFns {
             sole: |path| match path.ends_with("spool/spool.db") {
                 true => Ok(None),
@@ -5727,6 +5728,7 @@ mod the_set_ups_syncs {
             ..noted_fns()
         };
         for (start, fns, refusal, reads) in [
+            ("a pair of two lives", told, Some(Reason::Stores), 0),
             ("the last store unproven", unproven, None, 0),
             ("a lost lease", lost, Some(Reason::Stores), 0),
             ("a failed read", failing, None, 1),
