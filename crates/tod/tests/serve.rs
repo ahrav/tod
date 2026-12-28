@@ -12580,7 +12580,197 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
-        const STEPS: [&str; 15] = [
+        type Called = (libc::c_long, String);
+        type Moment = (libc::c_long, &'static str, usize);
+        type Act<'a> = (Moment, &'a dyn Fn());
+
+        fn last(calls: &[Called], call: libc::c_long, tail: &'static str) -> Moment {
+            let named = |(at, path): &&Called| *at == call && path.ends_with(tail);
+            (call, tail, calls.iter().filter(named).count())
+        }
+
+        fn stepped(case: &Case, root: &Path, acts: &[Act<'_>]) -> (Said, Vec<Called>) {
+            let stood = || {
+                let mut found = Vec::new();
+                entries(case.root(), &mut found);
+                let directory = |entry: &&mut Entry| entry.1 & libc::S_IFMT == libc::S_IFDIR;
+                for entry in found.iter_mut().filter(directory) {
+                    (entry.2, entry.3) = (0, [0; 4]);
+                }
+                found
+            };
+            let ahead = stood();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("check").arg(root).stdin(Stdio::null());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let traced = || {
+                // SAFETY: Linux ignores the arguments behind `PTRACE_TRACEME`.
+                match unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0_usize, 0_usize) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            };
+            // SAFETY: `traced` makes one system call and allocates nothing.
+            unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, traced) };
+            let child = command.spawn().expect("the word under its tracer");
+            let pid = libc::pid_t::try_from(child.id()).expect("a process id");
+            let go = |request, data: libc::c_int| {
+                let data = usize::try_from(data).expect("a request's data");
+                // SAFETY: Each request passed to `go` takes a null address and an integer as its data.
+                let gone = unsafe { libc::ptrace(request, pid, 0_usize, data) };
+                assert_eq!(gone, 0, "{}", std::io::Error::last_os_error());
+            };
+            let stop = || {
+                let mut status = 0;
+                // SAFETY: `status` is a live `c_int` that `waitpid` writes.
+                let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+                assert_eq!(waited, pid, "{}", std::io::Error::last_os_error());
+                assert!(libc::WIFSTOPPED(status), "a stop: {status:#x}");
+                libc::WSTOPSIG(status)
+            };
+            assert_eq!(stop(), libc::SIGTRAP, "the stop behind the exec");
+            let marks = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL;
+            go(libc::PTRACE_SETOPTIONS, marks);
+            let memory = File::open(format!("/proc/{pid}/mem")).expect("the word's memory");
+            let (mut calls, mut left) = (Vec::new(), acts);
+            loop {
+                go(libc::PTRACE_SYSCALL, 0);
+                assert_eq!(stop(), libc::SIGTRAP | 0x80, "the entry of a call");
+                let line = fs::read_to_string(format!("/proc/{pid}/syscall"));
+                let line = line.expect("the call and its arguments");
+                let mut words = line.split(' ');
+                let call = words.next().and_then(|call| call.parse().ok());
+                let call: libc::c_long = call.expect("the call's number");
+                let path = match call {
+                    libc::SYS_openat | libc::SYS_statx => {
+                        let at = words.nth(1).and_then(|at| at.strip_prefix("0x"));
+                        let at = at.and_then(|at| u64::from_str_radix(at, 16).ok());
+                        let mut text = [0; 4_096];
+                        let _ = memory.read_at(&mut text, at.expect("the path's address"));
+                        let path = std::ffi::CStr::from_bytes_until_nul(&text).expect("a path");
+                        path.to_str().expect("a path of the case").to_owned()
+                    }
+                    libc::SYS_exit_group => break,
+                    _ => String::new(),
+                };
+                let before = calls.len();
+                calls.push((call, path));
+                if let [((at, tail, nth), act), behind @ ..] = left {
+                    let count = |calls: &[Called]| last(calls, *at, tail).2;
+                    if count(&calls) == *nth && count(&calls[..before]) < *nth {
+                        act();
+                        left = behind;
+                    }
+                }
+                go(libc::PTRACE_SYSCALL, 0);
+                assert_eq!(stop(), libc::SIGTRAP | 0x80, "the end of a call");
+            }
+            assert!(acts.is_empty() || left.len() < acts.len(), "{calls:?}");
+            left.iter().for_each(|(_, act)| act());
+            go(libc::PTRACE_DETACH, 0);
+            let ran = child.wait_with_output().expect("the word's end");
+            assert!(stood() == ahead, "an entry moved: {ran:?}");
+            let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("a line");
+            let said = (ran.status.code(), text(ran.stdout), text(ran.stderr));
+            (said, calls)
+        }
+
+        #[test]
+        fn the_word_reads_the_directory_it_opened_at_records_and_tells_what_took_its_place() {
+            let (case, data, main) = root("check-exchanged");
+            let rested = fs::read(&main).expect("the main file at rest");
+            log_a_row(&main);
+            let logged = fs::read(log_of(&main)).expect("a log of its life");
+            fs::write(&main, &rested).expect("the main file at rest");
+            fs::remove_file(log_of(&main)).expect("the log is taken away");
+            let (records, aside) = (data.join("records"), case.root().join("aside"));
+            let other = case.root().join("other");
+            drop(stores::create(&other).expect("a whole store with no row"));
+            let another = said(&case, &other);
+            let other = other.join("records");
+            let moves = |from: &Path, to: &Path| fs::rename(from, to).expect("a directory moves");
+            let exchange = || {
+                moves(&records, &aside);
+                moves(&other, &records);
+            };
+            let restore = || {
+                moves(&records, &other);
+                moves(&aside, &records);
+            };
+            let link = || {
+                moves(&records, &aside);
+                symlink(&other, &records).expect("a link at records");
+            };
+            let unlink = || {
+                fs::remove_file(&records).expect("the link goes");
+                moves(&aside, &records);
+            };
+            let log = || fs::write(log_of(&main), &logged).expect("a log is laid");
+            let unlog = || fs::remove_file(log_of(&main)).expect("the log goes");
+
+            let (whole, calls) = stepped(&case, &data, &[]);
+            assert_eq!(whole, said(&case, &data), "the control");
+            assert_eq!((whole.0, another.0), (Some(0), Some(0)));
+            assert_ne!(whole, another, "the two stores read otherwise");
+            let last = |call, tail| last(&calls, call, tail);
+            let listed = last(libc::SYS_statx, "/spool");
+            let main_opens = last(libc::SYS_openat, FILE_NAME);
+            let log_opens = last(libc::SYS_openat, "store.db-wal");
+            let second_look = last(libc::SYS_statx, FILE_NAME);
+            let end = (libc::SYS_exit_group, "", 1);
+            let changed = refusal("not judged: a file changed under the walk");
+            let linked = refusal(&format!("not judged: a read failed: {LOOP}"));
+            let rows: [(&str, [Act<'_>; 2], &Said); 4] = [
+                (
+                    "another store for the time of the opens",
+                    [(main_opens, &exchange), (second_look, &restore)],
+                    &whole,
+                ),
+                (
+                    "another store from the opens on",
+                    [(main_opens, &exchange), (end, &restore)],
+                    &changed,
+                ),
+                (
+                    "a link behind the list",
+                    [(listed, &link), (end, &unlink)],
+                    &linked,
+                ),
+                (
+                    "a log for the time of the opens",
+                    [(log_opens, &log), (second_look, &unlog)],
+                    &changed,
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (name, acts, line) in rows {
+                let (said, _) = stepped(&case, &data, &acts);
+                if said != *line {
+                    wrong.push((name, said));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&main);
+            let told = said(&case, &data);
+            let text = "tod check: records: the main file and its log are not of one life (cover)";
+            assert!(told.0 == Some(1) && told.2.starts_with(text), "{told:?}");
+            let four_reads = (libc::SYS_statx, FILE_NAME, 2);
+            let acts: [Act<'_>; 2] = [(four_reads, &exchange), (end, &restore)];
+            let (again, _) = stepped(&case, &data, &acts);
+            assert_eq!(again, told, "another store for the time of the four reads");
+
+            moves(&records, &aside);
+            let absent = said(&case, &data);
+            assert_eq!(absent, refusal("not judged: no record store"));
+            let spool = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            lay_an_older_main_file_beside_the_log_of_a_later_life(&spool);
+            let told = said(&case, &data).2;
+            assert!(told.starts_with("tod check: spool: the main"), "{told}");
+            case.finish();
+        }
+
+        const STEPS: [&str; 17] = [
             "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
             "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
@@ -12589,13 +12779,15 @@ mod the_status_judges_a_root_as_a_start_does {
             "every_main_file(&named)",
             "let beneath = |main: &PathBuf| Some(data.join(main.strip_prefix(&named).ok()?));",
             "let Some(mains) = mains.filter(|_| lock.stands(&named)) else {\n        return Err(unopened(None));\n    };",
-            "let main = data.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);",
+            "let records = data.join(stores::RECORDS);\n    let pinned = open_as(&records, Metadata::is_dir)?;\n    let store = pinned.as_ref().map_or(records.clone(), stores::path_of);",
+            "let mains: Vec<_> = mains.into_iter().map(pin).collect();",
+            "let main = store.join(tod_store_sqlite::FILE_NAME);",
             "let stamps = || stores::stamps(&main)",
             "let ahead = stamps()?;",
             ".read_pairs(&mains)",
             "let file = open(&main)?",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
-            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());\n    if stamps()? != ahead {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref());\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
         fn misplaced(main: &str) -> Option<&'static str> {
@@ -12678,7 +12870,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 (listed, unfiltered, listed),
                 (listed, listed.replace("&named", "&data"), listed),
                 (listed, format!("{listed} let other = &named;"), "named"),
-                (name, name.replace("data", "named"), name),
+                (name, name.replace("store.join", "named.join"), name),
                 (pairs, pairs.replace("mains", "listed"), pairs),
                 (file, file.replace("main", "named"), file),
                 (walk, format!("{look}\n    {call}"), walk),

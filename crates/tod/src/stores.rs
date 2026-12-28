@@ -548,21 +548,40 @@ impl Lock {
     /// descriptor, and a later open can reuse its number for another file.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+        path_of(&self.dir)
     }
+}
+
+#[must_use]
+pub fn path_of(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// When the final component of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A
+/// failed metadata read yields `false`.
+#[must_use]
+pub fn stands_at(dir: &File, path: &Path) -> bool {
+    let named = fs::symlink_metadata(path).map(|named| (named.dev(), named.ino()));
+    let held = dir.metadata();
+    held.is_ok_and(|held| named.is_ok_and(|named| Lock::matches_identity(&held, named)))
 }
 
 /// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
 pub type Stamp = (u64, u64, i64, i64);
 
+#[must_use]
+pub fn stamp(at: &Metadata) -> Stamp {
+    (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
+}
+
 /// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
 pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
-    let stamp = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
+    let read = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(|at| Some((at.ino(), at.len(), at.ctime(), at.ctime_nsec()))),
+        found => found.map(|at| Some(stamp(&at))),
     };
-    Ok([stamp("")?, stamp("-wal")?, stamp("-shm")?])
+    Ok([read("")?, read("-wal")?, read("-shm")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -818,7 +837,7 @@ mod tests {
 
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
-        stamps,
+        stamp, stamps, stands_at,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -2584,5 +2603,41 @@ mod tests {
         assert_eq!(beneath, Err(ErrorKind::NotADirectory));
         case.remove(&names, &[case.path().to_path_buf()])
             .expect("the case's files and its directory go");
+    }
+
+    #[test]
+    fn a_handle_opened_in_another_directory_reads_another_stamp_behind_equal_names() {
+        let case = scratch("stamps-handle");
+        let [records, other, aside] = ["records", "other", "aside"].map(|at| case.path().join(at));
+        for dir in [&records, &other] {
+            fs::create_dir(dir).expect("a directory of a store");
+            fs::write(dir.join("store.db"), "one page").expect("a main file");
+        }
+        let main = records.join("store.db");
+        let opened = || {
+            let file = File::open(&main).and_then(|file| file.metadata());
+            Some(stamp(&file.expect("the opened file's metadata")))
+        };
+        let held = File::open(&records).expect("the directory");
+        let ahead = stamps(&main).expect("a main file alone");
+        assert_eq!(opened(), ahead[0], "the file that the name gives");
+        assert!(stands_at(&held, &records));
+
+        fs::rename(&records, &aside).expect("the directory moves");
+        assert!(!stands_at(&held, &records), "an absent name");
+        symlink(&aside, &records).expect("a link to the directory");
+        assert!(!stands_at(&held, &records), "a link to the same directory");
+        fs::remove_file(&records).expect("the link goes");
+        fs::rename(&other, &records).expect("another directory takes the name");
+        assert!(!stands_at(&held, &records), "another directory");
+        let elsewhere = opened();
+        fs::rename(&records, &other).expect("the other directory goes back");
+        fs::rename(&aside, &records).expect("the first directory goes back");
+        assert!(stands_at(&held, &records));
+        assert_eq!(stamps(&main).expect("a main file alone"), ahead);
+        assert_ne!(elsewhere, ahead[0], "the file of the other directory");
+        let files = [main.clone(), other.join("store.db")];
+        case.remove(&files, &[records, other, case.path().to_path_buf()])
+            .expect("the case's files and its directories go");
     }
 }
