@@ -30,8 +30,11 @@ its header to the next, and the log starts anew at each.
      `0x377f0683` or for a page size that is no power of two from 512 to 65,536;
    - (b) at each count, the frame's first salt is not 0, and that salt less the header's, wrapping at 32 bits, is 1 to
      65,536.
-3. A log shorter than 32 bytes at a count of 0 passes, as landed. A failed read of the 12 bytes answers as the step's
-   failed read of the log does.
+3. Behind 256 frames in a row whose first 12 bytes are all zero, the test reads on in pieces of 1 MiB up to the first byte
+   above 0 or the log's end. It takes the reads of 12 bytes up again at the frame that holds that byte. A frame whose first
+   12 bytes are zero is not numbered, so the pieces change no answer.
+4. A log shorter than 32 bytes at a count of 0 passes, as landed. A failed read of the 12 bytes or of a piece answers as
+   the step's failed read of the log does.
 
 Part (a) is #577's refusal as that ticket built it, its page size among it. The record store then answers it with the
 text below, in the place of "compare the log with the engine's index".
@@ -144,12 +147,21 @@ the log that the refusal keeps. So on a suspected root the copy of the data dire
 ## The cost
 
 At each count the step makes one positioned read of 12 bytes for each whole frame from the count to the file's end, under
-the write lock, and it reads no page. The number of frames follows the file's length, and a log that started anew keeps
-its earlier filling there. A hole of the file is read like any other part. A sparse log at the frame bound holds about
-268.4 million frames; an optimised loop of these reads over an eighth of such a hole took 9.9 seconds on the build host,
-so one such open takes about 79 seconds, where the landed step read one header. Four landed cases lay such a log, and
-each took between 212 and 441 seconds in a debug build beside the others, against under a second. A log at a
-compartment's bound of 2^28 bytes holds 500,812 frames of a 512-byte page.
+the write lock. The number of frames follows the file's length, and a log that started anew keeps its earlier filling
+there. A log at a compartment's bound of 2^28 bytes takes 0.14 seconds in an optimised loop of these reads at 500,812
+frames of 536 bytes, and 0.02 seconds at 65,154 frames of 4,120, both warm.
+
+A hole of the file reads as zeros, and a sparse log at the frame bound holds 268,402,654 frames. Read 12 bytes at a time,
+such a hole took about 79 seconds in an optimised loop, and four landed cases that lay one took 212 to 441 seconds each in
+a debug build, against under a second. So the lead ruled the pieces of rule 3 behind a run of zero frames. `ZERO_RUN` is a
+piece counted in pages of 4,096 bytes, 256 frames: the run then spans about one piece at the page of the record store and
+of the spool, and its 256 reads take about as long as one piece, 74 against 45 to 114 microseconds.
+
+What stays is a limit. The pieces read a hole at 9 to 12 GB a second, the page cache's rate on one thread. An open beside
+such a hole takes 12 seconds in an optimised build at a page of 512 bytes, 24 seconds at 1,024 and 116 seconds at 4,096,
+where the landed step read one header. The four cases take 13, 25, 25 and 50 seconds in a debug build; the last one lays the
+log twice. A frame that the engine wrote holds a page number, so the test reaches a piece only over bytes that the engine
+did not write or that a volume lost.
 
 ## The limits
 
@@ -170,6 +182,7 @@ and 11 frames in a compartment). "With the test off" is the same build without t
 
 - The third row is a class, and the log of one commit is its laid case. The frame's first salt equals such a header's, so
   this test reads nothing in it.
+- An open beside a sparse log at the frame bound is slow by "The cost".
 - Read, not laid: a header more than 65,536 fillings old.
 - A frame whose bytes 0 to 3 are 0 is not numbered, and the test reads past it. So does #577's walk where one whole
   commit alone stands behind a commit frame of zeros: that log opens without both commits. Read, not laid here.

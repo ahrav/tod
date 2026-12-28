@@ -113,6 +113,7 @@ const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
 const PAIR_FRAMES: u64 = 1 << 20;
 /// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
 pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
@@ -1394,6 +1395,8 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
 /// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
 fn not_as_written(
     log: &impl FileExt,
     behind: Range<u64>,
@@ -1405,9 +1408,8 @@ fn not_as_written(
     let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
     let none_admitted = behind.start == 32;
     let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
-    let step = usize::try_from(frame).unwrap_or(PIECE);
-    let mut first = [0; 12];
-    for at in (behind.start..=behind.end.saturating_sub(frame)).step_by(step) {
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame <= behind.end {
         log.read_exact_at(&mut first, at)
             .map_err(OpenError::io(SYNC_LOG))?;
         let (number, frame_salt) = (word(&first, 0), word(&first, 8));
@@ -1415,8 +1417,32 @@ fn not_as_written(
         if number > 0 && (ignored || newer) {
             return Ok(true);
         }
+        at += frame;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let byte = past_zeros(log, at..behind.end).map_err(OpenError::io(SYNC_LOG))?;
+            at = byte - (byte - behind.start) % frame;
+            zeros = 0;
+        }
     }
     Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+    let mut piece = vec![0; PIECE];
+    let blank = piece.clone();
+    for at in within.clone().step_by(PIECE) {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+    }
+    Ok(within.end)
 }
 
 enum OnMark {

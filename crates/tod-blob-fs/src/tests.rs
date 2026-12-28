@@ -15831,4 +15831,108 @@ mod a_first_block_not_as_written {
             "a refused read of the third frame"
         );
     }
+
+    #[test]
+    fn a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte() {
+        const PIECE: usize = 1 << 20;
+        let judged = |frame: usize, length: usize, bytes: &[usize]| {
+            let mut log = vec![0; 32 + length];
+            log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+            log[19] = 7;
+            for at in bytes {
+                log[32 + at] = 8;
+            }
+            let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+            let log = Firsts {
+                log,
+                reads: RefCell::default(),
+            };
+            let answer =
+                not_as_written(&log, 32..end, frame, &header).map_err(|error| error.kind());
+            (answer, log.reads.into_inner())
+        };
+        let heads = |frame: usize, frames: Range<usize>| -> Vec<_> {
+            frames.map(|n| ((32 + n * frame) as u64, 12)).collect()
+        };
+        let piece = |at: usize, length: usize| vec![((32 + at) as u64, length)];
+        let newer = |at: usize| vec![at + 3, at + 11];
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert!(
+            edge < over && over <= edge + 3,
+            "a page number across two pieces"
+        );
+        let rows = [
+            (
+                536,
+                300 * 536,
+                newer(255 * 536),
+                true,
+                vec![heads(536, 0..256)],
+            ),
+            (
+                536,
+                300 * 536,
+                newer(256 * 536),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 44 * 536),
+                    heads(536, 256..257),
+                ],
+            ),
+            (
+                1_025,
+                1_300 * 1_025,
+                newer(edge),
+                true,
+                vec![
+                    heads(1_025, 0..256),
+                    piece(256 * 1_025, PIECE),
+                    piece(over, 1_300 * 1_025 - over),
+                    heads(1_025, 1_279..1_280),
+                ],
+            ),
+            (
+                536,
+                600 * 536,
+                [vec![256 * 536 + 500], newer(590 * 536)].concat(),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 344 * 536),
+                    heads(536, 256..512),
+                    piece(512 * 536, 88 * 536),
+                    heads(536, 590..591),
+                ],
+            ),
+            (
+                536,
+                300 * 536 + 100,
+                vec![300 * 536 + 50],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536 + 100)],
+            ),
+            (
+                536,
+                300 * 536,
+                vec![],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
+            ),
+        ];
+        for (frame, length, bytes, refused, reads) in rows {
+            let (answer, found) = judged(frame, length, &bytes);
+            assert_eq!(answer, Ok(refused), "{bytes:?} of {length}");
+            assert!(found == reads.concat(), "the reads: {bytes:?} of {length}");
+        }
+        let log = Firsts {
+            log: vec![0; 32 + 300 * 536],
+            reads: RefCell::default(),
+        };
+        let past = log.log.len() as u64 + 1;
+        let short =
+            not_as_written(&log, 32..past, 536, &[0; 32]).map_err(|error| error.raw_os_error());
+        assert_eq!(short, Err(Some(5)), "a refused read of a piece");
+    }
 }

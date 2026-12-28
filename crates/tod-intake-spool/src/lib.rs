@@ -1617,6 +1617,9 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
+const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
+
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
 fn compare(
@@ -1684,6 +1687,8 @@ fn compare(
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
 /// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
 fn not_as_written(
     log: &File,
     behind: std::ops::Range<u64>,
@@ -1699,17 +1704,44 @@ fn not_as_written(
     let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
     let none_admitted = behind.start == 32;
     let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
-    let step = usize::try_from(frame).unwrap_or(usize::MAX);
-    let mut first = [0; 12];
-    for at in (behind.start..=behind.end.saturating_sub(frame)).step_by(step) {
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame <= behind.end {
         log.read_exact_at(&mut first, at)?;
         let (number, frame_salt) = (word(&first, 0), word(&first, 8));
         let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
         if number > 0 && (ignored || newer) {
             return Ok(true);
         }
+        at += frame;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let byte = past_zeros(log, at..behind.end)?;
+            at = byte - (byte - behind.start) % frame;
+            zeros = 0;
+        }
     }
     Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let mut piece = vec![0; PIECE];
+    let blank = piece.clone();
+    for at in within.clone().step_by(PIECE) {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+    }
+    Ok(within.end)
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
