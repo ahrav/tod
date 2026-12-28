@@ -2791,19 +2791,25 @@ mod adapter {
             let sum = crate::checksum([0, 0], &head[..24], head[3] & 1 == 1);
             head[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
         }
-        let faults: [(&str, bool, Fault); 4] = [
-            ("a changed byte of the sum", false, |head| head[27] ^= 0xff),
-            ("32 zero bytes", false, |head| head.fill(0)),
-            ("a page size of 4,095", false, |head| {
+        let (unlike, first) = (
+            OpenError::setting(crate::COMPARE),
+            OpenError::FirstBlockNotAsWritten,
+        );
+        let faults: [(&str, bool, &OpenError, Fault); 4] = [
+            ("a changed byte of the sum", false, &unlike, |head| {
+                head[27] ^= 0xff;
+            }),
+            ("32 zero bytes", false, &first, |head| head.fill(0)),
+            ("a page size of 4,095", false, &first, |head| {
                 head[8..12].copy_from_slice(&4_095_u32.to_be_bytes());
                 summed(head);
             }),
-            ("another salt behind the recovery", true, |head| {
+            ("another salt behind the recovery", true, &unlike, |head| {
                 head[16] ^= 1;
                 summed(head);
             }),
         ];
-        for (what, recovered, fault) in faults {
+        for (what, recovered, refusal, fault) in faults {
             let dir = layout_subjects("layout-1-refused-header", 1, 0, "");
             sql(&dir, "UPDATE meta SET form_level = 3");
             kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
@@ -2828,7 +2834,7 @@ mod adapter {
                 Ok(())
             };
             let open = |path: &Path| std::fs::File::open(path);
-            let refused = Err(OpenError::setting(crate::COMPARE));
+            let refused = Err(refusal.clone());
             let adopted = SqliteStore::adopt(connection, clock(), steps::STEPS, &open, &sync);
             assert_eq!(adopted.map(drop), refused, "from_connection: {what}");
             assert_eq!(syncs.get(), 0, "no sync: {what}");
@@ -12085,7 +12091,7 @@ mod directory_sync {
                         let mut log = kill.log.clone();
                         log[..lost].fill(0);
                         let what = format!("{lost} zero bytes; anew: {anew}");
-                        kill.answers(OpenError::setting(COMPARE), &log, &what);
+                        kill.answers(OpenError::FirstBlockNotAsWritten, &log, &what);
                     }
                     kill.opens(&kill.log, 3, "the log as the kill left it");
                     remove(&kill.dir);
@@ -12099,7 +12105,7 @@ mod directory_sync {
                     for size in [0, 4_095, 131_072] {
                         let log = resized(&kill.log, size);
                         let what = format!("a page size of {size}; anew: {anew}");
-                        kill.answers(OpenError::setting(COMPARE), &log, &what);
+                        kill.answers(OpenError::FirstBlockNotAsWritten, &log, &what);
                         let index = read_live(&shm(&kill.dir));
                         let found = (&index[16..20], &index[32..40]);
                         assert_eq!(found, (&[0; 4][..], &[0; 8][..]), "count and salts: {what}");
@@ -12248,6 +12254,7 @@ mod directory_sync {
                 let (dir, share) = made_store("walked-frames");
                 let refused = Err(OpenError::CommitsBehindFailingFrame);
                 let unlike = Err(OpenError::setting(COMPARE));
+                let first = Err(OpenError::FirstBlockNotAsWritten);
                 let judge = |bytes: &[u8], index: Vec<u8>| compared(&dir, bytes, index);
                 let rows = [
                     ("", false),
@@ -12337,7 +12344,7 @@ mod directory_sync {
                 ];
                 for (what, log, stands) in headers {
                     let answer = judge(&log, admitting(0, [0; 8], [0, 0]));
-                    let expected = if stands { unlike.clone() } else { Ok(()) };
+                    let expected = if stands { first.clone() } else { Ok(()) };
                     assert_eq!(answer, (expected, 0), "a header without the magic: {what}");
                 }
                 for (size, stands) in [
@@ -12355,7 +12362,7 @@ mod directory_sync {
                         let answer = judge(&log, admitting(0, salts, sum));
                         let chained = size == 512 || salts != SALTS;
                         let expected = match (stands, chained) {
-                            (true, _) => unlike.clone(),
+                            (true, _) => first.clone(),
                             (false, true) => Ok(()),
                             (false, false) => refused.clone(),
                         };
@@ -12461,7 +12468,7 @@ mod directory_sync {
                 file.set_len(32 + 536).expect("one whole frame");
                 let length = file.metadata().expect("read the log length").len();
                 file.set_len(34).expect("leave half the page number");
-                let answer = crate::numbered(&file, length, 536);
+                let answer = crate::not_as_written(&file, 32..length, 536, &[0; 32]);
                 let error = OpenError::Failed {
                     step: "sync the store's log",
                     class: ErrorClass::Io,
@@ -12483,8 +12490,8 @@ mod directory_sync {
                     let refused = Err(OpenError::CommitsBehindFailingFrame);
                     assert_eq!(answer, (refused, 0), "a count of 2; {what}");
                     let answer = compared(&dir, &bytes, admitting(0, SALTS, [0, 0]));
-                    let unlike = Err(OpenError::setting(COMPARE));
-                    assert_eq!(answer, (unlike, 0), "a count of 0; {what}");
+                    let first = Err(OpenError::FirstBlockNotAsWritten);
+                    assert_eq!(answer, (first, 0), "a count of 0; {what}");
                 }
                 drop(share);
                 remove(&dir);
@@ -12588,6 +12595,276 @@ mod directory_sync {
                         kill.refuses(&log, &what);
                     }
                     remove(&kill.dir);
+                }
+            }
+
+            mod a_first_block_not_as_written {
+                use std::ops::Range;
+
+                use super::*;
+
+                const REFUSED: OpenError = OpenError::FirstBlockNotAsWritten;
+
+                struct Filling {
+                    first: Kill,
+                    last: Kill,
+                    version: u64,
+                }
+
+                fn fillings() -> (PathBuf, Vec<Filling>) {
+                    let dir = closed_store("first-block");
+                    let store = SqliteStore::open(&dir, Arc::new(|| Timestamp::from_millis(1)));
+                    let store = store.expect("the handle");
+                    let image = || {
+                        let (main, log) = bytes(&dir);
+                        let frames = log[32..].as_chunks::<FRAME>().0.iter();
+                        let live = frames.take_while(|frame| frame[8..16] == log[16..24]);
+                        Kill {
+                            dir: dir.clone(),
+                            main,
+                            index: read_live(&shm(&dir)),
+                            ahead: Vec::new(),
+                            ends: vec![live.count()],
+                            log,
+                            commits: Vec::new(),
+                        }
+                    };
+                    let commit = |threshold, record, expected| {
+                        store.raw().threshold = threshold;
+                        let put = Transaction::new().put(record, expected);
+                        store.commit(put).expect("a commit of the case");
+                    };
+                    let mut version = 1;
+                    let mut fillings: Vec<Filling> = Vec::new();
+                    for (filling, updates) in [6, 4, 2].into_iter().enumerate() {
+                        commit(i64::MAX, note(filling + 1, 500), Expect::Absent);
+                        let first = image();
+                        if filling == 0 {
+                            commit(i64::MAX, large(1_001), Expect::Absent);
+                        }
+                        if let Some(earlier) = fillings.last() {
+                            let salt = |kill: &Kill| {
+                                let salt = kill.log[16..].first_chunk().expect("a salt");
+                                u32::from_be_bytes(*salt)
+                            };
+                            let next = salt(&earlier.last).wrapping_add(1);
+                            assert_eq!(salt(&first), next, "the log started anew");
+                        }
+                        for left in (0..updates).rev() {
+                            let last = left == 0 && filling < 2;
+                            let threshold = if last { 1 } else { i64::MAX };
+                            commit(threshold, subject(1), Expect::Version(version));
+                            version += 1;
+                        }
+                        let last = image();
+                        fillings.push(Filling {
+                            first,
+                            last,
+                            version,
+                        });
+                    }
+                    drop(store);
+                    (dir, fillings)
+                }
+
+                #[test]
+                fn the_header_of_an_earlier_filling_is_refused() {
+                    let text = "the first block of the store's log does not stand as it was written; copy the data \
+                                directory aside with the service stopped and run no word on this root";
+                    assert_eq!(REFUSED.to_string(), text, "the whole text");
+                    let (dir, fillings) = fillings();
+                    let present = &fillings[2].last;
+                    let (cut, left) = (at(present.ends[0]), present.log.len());
+                    assert!(cut < left, "an earlier filling behind the live end");
+                    for (age, length) in [(1, cut), (1, left), (2, cut)] {
+                        let mut log = present.log[..length].to_vec();
+                        log[..4_096].copy_from_slice(&fillings[2 - age].last.log[..4_096]);
+                        let what = format!("{age} old, {length} of {left} bytes");
+                        present.answers(REFUSED, &log, &what);
+                    }
+                    remove(&dir);
+                }
+
+                #[test]
+                fn earlier_frames_admitted_under_their_header_are_refused_with_no_write_ahead() {
+                    let (dir, fillings) = fillings();
+                    let present = &fillings[2].last;
+                    for age in [1, 2] {
+                        let earlier = &fillings[2 - age].first;
+                        let own = at(earlier.ends[0]);
+                        let mut log = present.log[..at(present.ends[0])].to_vec();
+                        assert!(own < log.len(), "frames of the present filling behind");
+                        log[..own].copy_from_slice(&earlier.log[..own]);
+                        present.answers(REFUSED, &log, &format!("{age} old"));
+                        let index = read_live(&shm(&dir));
+                        let count =
+                            u32::from_ne_bytes(*index[16..].first_chunk().expect("a count"));
+                        assert_eq!(count as usize, earlier.ends[0], "admitted, {age} old");
+                    }
+                    remove(&dir);
+                }
+
+                #[test]
+                fn the_refusal_skips_the_cleanup_of_an_empty_log() {
+                    let dir = closed_store("settled-first-block");
+                    let connection = connect(&dir);
+                    connection
+                        .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("hold the close checkpoint");
+                    reading(&connection);
+                    let stands = || (len(&dir), shm(&dir).exists());
+                    assert_eq!(stands(), (Some(0), true), "laid");
+                    let sync = |_: &File| panic!("a sync of the cleanup");
+                    let checked = Err(REFUSED);
+                    let answer =
+                        SqliteStore::settle(connection, clock(), false, true, None, checked, &sync);
+                    assert_eq!(answer.map(drop), Err(REFUSED));
+                    assert_eq!(stands(), (Some(0), true), "behind the refusal");
+                    remove(&dir);
+                }
+
+                #[test]
+                fn no_tail_of_a_log_that_starts_anew_is_refused() {
+                    let (dir, fillings) = fillings();
+                    for start in [1, 2] {
+                        let (ahead, anew) = (&fillings[start - 1], &fillings[start].first);
+                        let count = anew.ends[0];
+                        assert!(count > 2, "{count} frames in the first commit");
+                        let opens = |log: &[u8], what: &str| {
+                            ahead.last.lay(log);
+                            let store = SqliteStore::open(&dir, clock());
+                            let store = store.unwrap_or_else(|error| panic!("{what}: {error}"));
+                            let read = |record: &Record| store.get(&record.key());
+                            let updated = Versioned::new(subject(1), ahead.version);
+                            assert_eq!(read(&subject(1)), Ok(Some(updated)), "{what}");
+                            for filling in 1..=start + 1 {
+                                let record = note(filling, 500);
+                                let written = log.get(..at(count)) == Some(&anew.log[..at(count)]);
+                                let stored = (filling <= start || written)
+                                    .then(|| Versioned::new(record.clone(), 1));
+                                assert_eq!(read(&record), Ok(stored), "note {filling}: {what}");
+                            }
+                        };
+                        let over = |writes: &[Range<usize>]| {
+                            let mut log = ahead.last.log.clone();
+                            for bytes in writes {
+                                log[bytes.clone()].copy_from_slice(&anew.log[bytes.clone()]);
+                            }
+                            log
+                        };
+                        let frames = (0..count).flat_map(|frame| {
+                            [at(frame)..at(frame) + 24, at(frame) + 24..at(frame + 1)]
+                        });
+                        let writes: Vec<_> = std::iter::once(0..32).chain(frames).collect();
+                        for written in 0..=writes.len() {
+                            opens(
+                                &over(&writes[..written]),
+                                &format!("{written} writes, {start}"),
+                            );
+                        }
+                        for frame in 0..count {
+                            let alone = over(&[0..32, at(frame)..at(frame + 1)]);
+                            opens(&alone, &format!("frame {frame} alone, {start}"));
+                            let others = over(&[0..at(frame), at(frame + 1)..at(count)]);
+                            opens(&others, &format!("all but frame {frame}, {start}"));
+                        }
+                        for length in [0, 1, 31, 32, at(1) - 1] {
+                            opens(&anew.log[..length], &format!("{length} bytes, {start}"));
+                        }
+                    }
+                    remove(&dir);
+                }
+
+                struct Firsts {
+                    log: Vec<u8>,
+                    reads: RefCell<Vec<(u64, usize)>>,
+                }
+
+                impl FileExt for Firsts {
+                    fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                        self.reads.borrow_mut().push((at, into.len()));
+                        let at = usize::try_from(at).expect("an offset");
+                        into.copy_from_slice(&self.log[at..at + into.len()]);
+                        Ok(into.len())
+                    }
+
+                    fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                        unreachable!("the test writes nothing")
+                    }
+                }
+
+                #[test]
+                fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
+                    const SIZE: usize = 536;
+                    const MAGIC: u32 = 0x377f_0682;
+                    let judged =
+                        |[magic, page, salt]: [u32; 3], count: usize, frames: &[[u32; 2]]| {
+                            let mut log = vec![0; 32 + SIZE * frames.len() + SIZE - 1];
+                            for (at, word) in [(0, magic), (8, page), (16, salt)] {
+                                log[at..at + 4].copy_from_slice(&word.to_be_bytes());
+                            }
+                            for (frame, [number, first]) in frames.iter().enumerate() {
+                                let at = 32 + frame * SIZE;
+                                log[at..at + 4].copy_from_slice(&number.to_be_bytes());
+                                log[at + 8..at + 12].copy_from_slice(&first.to_be_bytes());
+                            }
+                            let partial = 32 + SIZE * frames.len();
+                            log[partial..partial + 12].fill(1);
+                            let header = *log.first_chunk().expect("a header");
+                            let behind = (32 + count * SIZE) as u64..log.len() as u64;
+                            let log = Firsts {
+                                log,
+                                reads: RefCell::default(),
+                            };
+                            let answer = crate::not_as_written(&log, behind, SIZE as u64, &header);
+                            let reads = log.reads.into_inner();
+                            let each = |(read, found): (usize, &(u64, usize))| {
+                                *found == ((32 + (count + read) * SIZE) as u64, 12)
+                            };
+                            assert!(reads.iter().enumerate().all(each), "{reads:?}");
+                            (answer, reads.len())
+                        };
+                    for (salt, first, refused) in [
+                        (7, 8, true),
+                        (7, 7 + 65_536, true),
+                        (7, 7 + 65_537, false),
+                        (7, 7, false),
+                        (7, 6, false),
+                        (u32::MAX, 1, true),
+                        (0xffff_fff0, 0, false),
+                    ] {
+                        let header = [MAGIC, 512, salt];
+                        let what = format!("{first} behind {salt}");
+                        assert_eq!(judged(header, 0, &[[1, first]]), (Ok(refused), 1), "{what}");
+                        let behind =
+                            judged(header, 1, &[[1, 8], [1, salt], [256, first], [1, salt]]);
+                        let reads = if refused { 2 } else { 3 };
+                        assert_eq!(behind, (Ok(refused), reads), "a count of 1: {what}");
+                        let unnumbered = judged(header, 0, &[[0, first], [0, first]]);
+                        assert_eq!(unnumbered, (Ok(false), 2), "no page number: {what}");
+                    }
+                    for (magic, page, taken) in [
+                        (MAGIC, 512, true),
+                        (MAGIC + 1, 65_536, true),
+                        (MAGIC - 1, 512, false),
+                        (MAGIC + 2, 512, false),
+                        (0, 512, false),
+                        (MAGIC, 0, false),
+                        (MAGIC, 256, false),
+                        (MAGIC, 4_095, false),
+                        (MAGIC, 131_072, false),
+                    ] {
+                        let header = [magic, page, 7];
+                        let what = format!("the first word {magic:#x}, the page size {page}");
+                        assert_eq!(judged(header, 0, &[[1, 7]]), (Ok(!taken), 1), "{what}");
+                        assert_eq!(
+                            judged(header, 0, &[[0, 7]]),
+                            (Ok(false), 1),
+                            "zeros: {what}"
+                        );
+                        let above = judged(header, 1, &[[1, 7], [1, 7]]);
+                        assert_eq!(above, (Ok(false), 1), "a count of 1: {what}");
+                    }
                 }
             }
         }

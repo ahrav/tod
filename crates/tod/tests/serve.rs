@@ -11156,6 +11156,152 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn s12_each_word_and_a_start_refuse_the_log_whose_first_block_is_older_than_its_frames() {
+        const IDS: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let case = Case::new("status-judged-first-block");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let mains = [
+            data.join("records").join(tod_store_sqlite::FILE_NAME),
+            data.join("spool").join(tod_intake_spool::FILE_NAME),
+            compartment(&case),
+        ];
+        let ends = ["", "-wal", "-shm"];
+        let files = mains
+            .each_ref()
+            .map(|main| ends.map(|end| beside(main, end)));
+        let (layout, from, to) = (
+            case.layout().clone(),
+            files.clone(),
+            case.root().join("copy"),
+        );
+        let mut fed = IDS.chunks(3);
+        let wait = Box::new(move |_| {
+            if let Some(ids) = fed.next() {
+                support::append(&layout, ids);
+            }
+            if fed.len() > 0 {
+                return Woke::Again;
+            }
+            for (store, files) in from.iter().enumerate() {
+                for (file, end) in files.iter().zip(ends) {
+                    let mut command = Command::new("/bin/cp");
+                    let ran = command.arg(file).arg(beside(&to, &format!("{store}{end}")));
+                    assert!(ran.status().expect("cp starts").success(), "{ran:?}");
+                }
+            }
+            Woke::Done
+        });
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, wait, support::no_stops());
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let image = [0, 1, 2].map(|store| {
+            ends.map(|end| {
+                let copy = beside(&case.root().join("copy"), &format!("{store}{end}"));
+                let bytes = fs::read(&copy).expect("a copy of the image");
+                fs::remove_file(&copy).expect("the copy goes");
+                bytes
+            })
+        });
+        let lay = || {
+            for (file, bytes) in files.iter().flatten().zip(image.iter().flatten()) {
+                fs::write(file, bytes).expect("a file is laid");
+                mode(file, 0o600);
+            }
+        };
+        let text = |log: &str| {
+            format!(
+                "the first block of {log} does not stand as it was written; copy the data directory aside with the \
+                 service stopped and run no word on this root"
+            )
+        };
+        let records = format!(
+            "the record store's adapter refused the store: {}",
+            text("the store's log")
+        );
+        let rows = [
+            ("stores", format!("stores: {}: {records}", data.display())),
+            (
+                "spool",
+                format!(
+                    "spool: {}: {}",
+                    data.join("spool").display(),
+                    text("the spool's log")
+                ),
+            ),
+            (
+                "stores",
+                format!(
+                    "stores: {}: the blob of no bytes does not read back: unavailable: {}",
+                    data.join("blobs").display(),
+                    text("this compartment's log")
+                ),
+            ),
+        ];
+        let task = "0123456789abcdef0123456789abcdef";
+        for (store, (reason, judged)) in rows.iter().enumerate() {
+            lay();
+            let [main, log, _] = &files[store];
+            let mut older = image[store][1].clone();
+            let salt = u32::from_be_bytes(*older[16..].first_chunk().expect("a salt"));
+            assert_eq!(older[40..44], older[16..20], "the first frame's first salt");
+            older[16..20].copy_from_slice(&salt.wrapping_sub(1).to_be_bytes());
+            let sum = header_sum(&older);
+            older[24..32].copy_from_slice(&sum);
+            fs::write(log, &older).expect("the older header");
+            let kept = |behind: &str| {
+                let found = [main, log].map(|file| fs::read(file).expect("a file"));
+                assert!(found[0] == image[store][0], "{behind} changed {main:?}");
+                assert!(found[1] == older, "{behind} changed {log:?}");
+            };
+            let refusing = Some(judged.as_str());
+            let alone = (store == 0).then_some(records.as_str());
+            for (name, id, refusal) in [
+                ("status", None, refusing),
+                ("replace-spool", None, refusing),
+                ("pause", None, alone),
+                ("resume", None, alone),
+                ("cancel", Some(task), alone),
+            ] {
+                let ran = word(name, &data, id);
+                let line = match (refusal, name) {
+                    (Some(text), _) => format!("tod {name}: the stores did not open: {text}\n"),
+                    (None, "cancel") => format!("tod cancel: {task}: no task stands at the id\n"),
+                    (None, _) => String::new(),
+                };
+                let status = i32::from(!line.is_empty());
+                let found = (ran.status.code(), stderr(&ran));
+                assert_eq!(found, (Some(status), line), "{name}: {}", log.display());
+                kept(name);
+            }
+            assert_eq!(refused(&case, reason), *judged);
+            kept("a start");
+        }
+        lay();
+        assert_eq!(status(&case).status.code(), Some(0), "the sound image");
+        assert_eq!(start(&case), 0, "a start behind the sound image");
+        support::delivered(&case.layout(), &clock, &IDS);
+        case.finish();
+    }
+
+    fn header_sum(log: &[u8]) -> [u8; 8] {
+        let word = |at: usize| {
+            let bytes = *log[at..].first_chunk().expect("a word");
+            if log[3] & 1 == 1 {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            }
+        };
+        let (mut first, mut second) = (0_u32, 0_u32);
+        for at in [0, 8, 16] {
+            first = first.wrapping_add(word(at)).wrapping_add(second);
+            second = second.wrapping_add(word(at + 4)).wrapping_add(first);
+        }
+        (u64::from(first) << 32 | u64::from(second)).to_be_bytes()
+    }
+
+    #[test]
     fn the_pair_list_requires_a_directory_at_the_spools_name_when_present() {
         let case = Case::new("pair-list-spool-directory");
         let data = case.root();

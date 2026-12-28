@@ -16,19 +16,30 @@ pub enum OpenError {
     /// The spool's directory or `spool.db` has a group or other mode bit.
     ModeBits,
     /// The file's application id differs from the spool's; `found` is 0 where the file holds none.
-    ApplicationId { found: i64 },
+    ApplicationId {
+        found: i64,
+    },
     /// The file's layout number `found` differs from this binary's layout number `known`.
-    Layout { found: i64, known: i64 },
+    Layout {
+        found: i64,
+        known: i64,
+    },
     /// `Failed` identifies the step for other engine and filesystem errors, including the engine's "not a
     /// database" error. `code` is the engine's extended result code, the operating system's error number, or 0
     /// where the failure carries neither.
-    Failed { step: &'static str, code: i32 },
+    Failed {
+        step: &'static str,
+        code: i32,
+    },
     /// `replacement` received a `now` less than 2 milliseconds after `earlier`, the creation time of the spool
     /// whose handle made the call.
-    NowNotLater { earlier: Timestamp },
+    NowNotLater {
+        earlier: Timestamp,
+    },
     /// The file's `sqlite_schema` rows differ from those that `layout::STEP_1` makes in an in-memory database: a
     /// table, an index, a trigger or a view is missing, changed or added.
     Schema,
+    FirstBlockNotAsWritten,
 }
 
 impl OpenError {
@@ -74,6 +85,9 @@ impl fmt::Display for OpenError {
                 earlier.as_millis()
             ),
             Self::Schema => f.write_str("the spool file's schema differs from the layout's"),
+            Self::FirstBlockNotAsWritten => f.write_str(
+                "the first block of the spool's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root",
+            ),
         }
     }
 }

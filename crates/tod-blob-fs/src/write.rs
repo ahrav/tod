@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -26,7 +27,9 @@ const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const LOG_SYNC: &str = "sync the compartment's log";
 const COMPARE: &str = "compare the log with the engine's index";
-pub(crate) const FIRST_USE: [&str; 3] = [EMPTY, LOG_SYNC, COMPARE];
+const FIRST_BLOCK: &str = "find the log's first block as it was written";
+pub(crate) const FIRST_USE: [&str; 4] = [EMPTY, LOG_SYNC, COMPARE, FIRST_BLOCK];
+const NOT_AS_WRITTEN: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
@@ -468,23 +471,29 @@ pub(crate) fn compare(
     {
         return Err(refused());
     }
-    if admitted == 0 {
-        if log.metadata().map_err(&failed)?.len() < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0).map_err(&failed)?;
-        return whole_header(&head).then_some(()).ok_or_else(refused);
+    let length = log.metadata().map_err(&failed)?.len();
+    if admitted == 0 && length < 32 {
+        return Ok(());
     }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
-    if copied > admitted || log.metadata().map_err(&failed)?.len() < end {
+    if admitted > 0 && (copied > admitted || length < end) {
         return Err(refused());
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts || !whole_header(&head) {
+    let other = admitted > 0 && head[16..24] != *salts;
+    if other || !whole_header(&head) {
         return Err(refused());
+    }
+    if not_as_written(log, end..length, frame, &head).map_err(&failed)? {
+        return Err(Failure {
+            error: PortError::new(PortErrorKind::Unavailable, NOT_AS_WRITTEN),
+            fault: Some(Fault::other(FIRST_BLOCK)),
+        });
+    }
+    if admitted == 0 {
+        return Ok(());
     }
     log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
@@ -504,6 +513,31 @@ pub(crate) fn compare(
         return Err(refused());
     }
     sync(log).map_err(failed)
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. When the engine admits zero frames, `behind` starts at byte offset 32.
+pub(crate) fn not_as_written(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: usize,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, page, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
+    let ignored = behind.start == 32 && (magic & !1 != 0x377f_0682 || !sized);
+    let mut first = [0; 12];
+    for at in (behind.start..=behind.end.saturating_sub(frame as u64)).step_by(frame) {
+        log.read_exact_at(&mut first, at)?;
+        let (page, later) = (word(&first, 0), word(&first, 8));
+        let newer = later > 0 && (1..=65_536).contains(&later.wrapping_sub(salt));
+        if page > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

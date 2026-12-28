@@ -1640,22 +1640,25 @@ fn compare(
         return Err(MISMATCH);
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
-    if frames == 0 {
-        if log.metadata().map_err(&io)?.len() < 32 {
-            return Ok(());
-        }
-        let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0).map_err(&io)?;
-        return whole_header(&header).then_some(()).ok_or(MISMATCH);
+    let length = log.metadata().map_err(&io)?.len();
+    if frames == 0 && length < 32 {
+        return Ok(());
     }
     let end = 32 + frames * frame;
-    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+    if frames > 0 && (u64::from(word(96)) > frames || length < end) {
         return Err(MISMATCH);
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] || !whole_header(&header) {
+    let other = frames > 0 && header[16..24] != index[32..40];
+    if other || !whole_header(&header) {
         return Err(MISMATCH);
+    }
+    if not_as_written(log, end..length, frame, &header).map_err(&io)? {
+        return Err(OpenError::FirstBlockNotAsWritten);
+    }
+    if frames == 0 {
+        return Ok(());
     }
     log.write_all_at(&header, 0).map_err(&io)?;
     let big = header[3] & 1 == 1;
@@ -1677,6 +1680,36 @@ fn compare(
         return Err(MISMATCH);
     }
     sync(log).map_err(&io)
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. When the engine admits zero frames, `behind` starts at byte offset 32.
+fn not_as_written(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, page, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
+    let ignored = behind.start == 32 && (magic & !1 != 0x377f_0682 || !sized);
+    let step = usize::try_from(frame).unwrap_or(usize::MAX);
+    let mut first = [0; 12];
+    for at in (behind.start..=behind.end.saturating_sub(frame)).step_by(step) {
+        log.read_exact_at(&mut first, at)?;
+        let (page, later) = (word(&first, 0), word(&first, 8));
+        let newer = later > 0 && (1..=65_536).contains(&later.wrapping_sub(salt));
+        if page > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
