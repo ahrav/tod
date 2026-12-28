@@ -498,7 +498,9 @@ fn notes_at_waits(
             Woke::Done
         }
     });
-    let (spool, late) = (wired.producer.clone(), Mutex::new(late));
+    let spool = wired.producer.clone();
+    let unsent = Arc::new(Mutex::new(late));
+    let late = Arc::clone(&unsent);
     let stops = support::stops(move |stop| {
         if let Stop::Stepped(Stepped::Passed(pass)) = stop
             && pass.did == PassKind::Claimed
@@ -509,6 +511,8 @@ fn notes_at_waits(
     let (wait, stops) = support::guarded(wait, stops);
     let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
     assert_eq!(status, 0, "{name}");
+    let unsent = *unsent.lock().expect("the rows");
+    assert!(unsent.is_empty(), "{name}: never sent: {unsent:?}");
     for source in ["triage", "intake"] {
         let (cursor, _) = configured::registered(&*wired.opened.records, source);
         let last = wired.opened.spool.last(&cursor.source);
@@ -528,35 +532,48 @@ fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources()
         &'static [Sent],
         &'static [Sent],
         &'static [Sent],
+        u64,
     );
-    let rows: [Row; 5] = [
-        ("start-note-held", &[], &[("intake", "a")], &[]),
-        ("start-note-triage", &[], &[("triage", "a")], &[]),
+    const FULL_PAGE: [Sent; 64] = [("intake", "a"); 64];
+    let rows: [Row; 7] = [
+        ("start-note-held", &[], &[("intake", "a")], &[], 1),
+        ("start-note-triage", &[], &[("triage", "a")], &[], 1),
         (
             "start-note-repeat",
             &[("intake", "a")],
             &[("intake", "a")],
             &[],
+            1,
+        ),
+        ("start-note-full-page", &[], &FULL_PAGE, &[], 1),
+        (
+            "start-note-claiming-step",
+            &[],
+            &[("triage", "a"), ("intake", "b")],
+            &[],
+            2,
         ),
         (
             "start-note-one-idle-step",
             &[("triage", "a")],
             &[("triage", "a"), ("intake", "b")],
             &[],
+            1,
         ),
         (
             "start-note-one-pass",
             &[],
             &[("triage", "a")],
             &[("intake", "b")],
+            1,
         ),
     ];
-    for (name, ahead, then, late) in rows {
+    for (name, ahead, then, late, notes) in rows {
         let [settled, taken, rested] = notes_at_waits(name, ahead, then, late);
         assert_eq!(
             (taken - settled, rested - settled),
-            (1, 1),
-            "{name}: one note by the next wait and none behind it"
+            (notes, notes),
+            "{name}: the notes by the next wait and none behind it"
         );
     }
 }

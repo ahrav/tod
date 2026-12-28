@@ -245,7 +245,7 @@ impl Compartment {
     /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
     /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
     /// row is not busy and the log holds at least this many frames and more frames than the mark.
-    /// A `noted` instant younger than `PUT_OFF` defers that pass.
+    /// `copy` defers that pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
     }

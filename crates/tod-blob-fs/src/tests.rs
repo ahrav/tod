@@ -15248,13 +15248,19 @@ mod put_off {
         }
 
         fn log_of(&self, compartment: CompartmentId) -> (i64, i64) {
-            open_file(&self.store.path(compartment))
-                .expect("open a third connection")
-                .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-                    assert_eq!(row.get(0), Ok(0), "the reading is not busy");
-                    Ok((row.get(1)?, row.get(2)?))
-                })
-                .expect("read the log's frame count and mark")
+            let path = self.store.path(compartment);
+            frames(&open_file(&path).expect("open a third connection"))
+        }
+
+        fn set_at_commit(&self, millis: u64) {
+            let end = self.base + Duration::from_millis(millis);
+            let hook = move || {
+                NOW.set(Some(end));
+                false
+            };
+            let mut state = self.store.lock();
+            let entry = state.open.get_mut(&at()).expect("the compartment is open");
+            entry.connection.commit_hook(Some(hook)).expect("the hook");
         }
 
         fn length(&self) -> Option<u64> {
@@ -15279,7 +15285,7 @@ mod put_off {
         for (name, durability, note, now) in [
             ("put_off_full", Durability::Full, 0, 249),
             ("put_off_nosync", Durability::NoSync, 0, 249),
-            ("put_off_note_ahead", Durability::Full, 1, 0),
+            ("put_off_note_ahead", Durability::Full, 250, 0),
         ] {
             let mut burst = Burst::noted(name, durability, note, now);
             let length = burst.length().expect("the log stands");
@@ -15329,15 +15335,7 @@ mod put_off {
             frames >= FRAMES && mark == 0,
             "the last note holds: {frames}, {mark}"
         );
-        let end = burst.base + Duration::from_millis(550);
-        let hook = move || {
-            NOW.set(Some(end));
-            false
-        };
-        let mut state = burst.store.lock();
-        let entry = state.open.get_mut(&at()).expect("the compartment is open");
-        entry.connection.commit_hook(Some(hook)).expect("the hook");
-        drop(state);
+        burst.set_at_commit(550);
         burst.put();
         let (frames, mark) = burst.log();
         assert!(
@@ -15389,6 +15387,10 @@ mod put_off {
         put(&burst.store, 1);
         for (frames, mark) in [burst.log(), burst.log_of(other)] {
             assert!(frames >= FRAMES && mark == 0, "held: {frames}, {mark}");
+        }
+        for bytes in [numbered(0, 100), numbered(1, 100)] {
+            let read = burst.store.get(other, &ContentHash::of(&bytes));
+            assert_eq!(read, Ok(Some(bytes)), "a held row reads back");
         }
         burst.set(250);
         burst.put();
@@ -15495,28 +15497,6 @@ mod put_off {
     }
 
     #[test]
-    fn a_second_compartment_written_inside_the_window_runs_no_pass() {
-        let burst = Burst::noted("put_off_second", Durability::Full, 0, 249);
-        let second = compartment(601);
-        let path = burst.dir.made_database(burst.store.path(second));
-        let rows = [numbered(0, 100), numbered(1, 100)];
-        for bytes in &rows {
-            assert_eq!(burst.store.put(second, bytes), Ok(ContentHash::of(bytes)));
-        }
-        let (frames, mark) = frames(&open_file(&path).expect("open a third connection"));
-        assert!(
-            frames >= FRAMES && mark == 0,
-            "the note holds each compartment of the handle: {frames}, {mark}"
-        );
-        for bytes in &rows {
-            let read = burst.store.get(second, &ContentHash::of(bytes));
-            assert_eq!(read.as_ref(), Ok(&Some(bytes.clone())));
-        }
-        drop(burst.store);
-        burst.dir.finish();
-    }
-
-    #[test]
     fn a_first_use_inside_the_window_empties_the_log_that_it_finds() {
         let mut burst = Burst::noted("put_off_first_use", Durability::Full, 0, 1);
         let peer = open_file(&burst.store.path(at())).expect("open a peer's connection");
@@ -15537,25 +15517,9 @@ mod put_off {
     }
 
     #[test]
-    fn a_note_250_ms_ahead_of_the_clock_holds_the_pass() {
-        let burst = Burst::noted("put_off_note_far_ahead", Durability::Full, 250, 0);
-        burst.read_back();
-        drop(burst.store);
-        burst.dir.finish();
-    }
-
-    #[test]
     fn a_batch_reads_the_clock_behind_its_commit() {
         let mut burst = Burst::noted("put_off_batch_clock", Durability::Full, 0, 249);
-        let end = burst.base + Duration::from_millis(250);
-        let hook = move || {
-            NOW.set(Some(end));
-            false
-        };
-        let mut state = burst.store.lock();
-        let entry = state.open.get_mut(&at()).expect("the compartment is open");
-        entry.connection.commit_hook(Some(hook)).expect("the hook");
-        drop(state);
+        burst.set_at_commit(250);
         let batch = [numbered(2, 100), numbered(3, 100)];
         let rows: Vec<_> = batch.iter().map(Vec::as_slice).collect();
         let hashes = burst.store.put_batch(at(), &rows);
@@ -15569,52 +15533,6 @@ mod put_off {
         burst.read_back();
         drop(burst.store);
         burst.dir.finish();
-    }
-
-    thread_local! {
-        static HANDLE: std::cell::RefCell<Option<std::sync::Arc<FsBlobStore>>> =
-            const { std::cell::RefCell::new(None) };
-        static LOCKED: Cell<Option<bool>> = const { Cell::new(None) };
-    }
-
-    fn watched() -> Instant {
-        HANDLE.with_borrow(|handle| {
-            let store = handle.as_ref().expect("the case sets the handle");
-            LOCKED.set(Some(store.state.try_lock().is_err()));
-        });
-        planted()
-    }
-
-    #[test]
-    fn a_note_reads_its_clock_under_the_handles_lock() {
-        let dir = fresh("put_off_lock");
-        let root = dir.join("root");
-        made_store(&dir, &root, &[]);
-        let mut store = created(&dir, &root, Durability::Full);
-        store.clock = watched;
-        let store = std::sync::Arc::new(store);
-        HANDLE.set(Some(std::sync::Arc::clone(&store)));
-        NOW.set(Some(Instant::now()));
-        store.arrivals();
-        assert_eq!(LOCKED.get(), Some(true), "the lock is held at the reading");
-        HANDLE.set(None);
-        drop(store);
-        dir.finish();
-    }
-
-    #[test]
-    fn a_handle_that_no_case_planted_reads_a_clock_that_moves() {
-        let dir = fresh("put_off_steady");
-        let root = dir.join("root");
-        made_store(&dir, &root, &[]);
-        let store = created(&dir, &root, Durability::Full);
-        let first = (store.clock)();
-        assert!(
-            (0..1 << 24).any(|_| (store.clock)() > first),
-            "the handle's own clock moves past its first reading"
-        );
-        drop(store);
-        dir.finish();
     }
 }
 

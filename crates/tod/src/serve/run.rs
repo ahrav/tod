@@ -61,7 +61,8 @@ pub struct Stepper {
     /// `worker` lists the first source, and `step` takes in each source behind it.
     sources: Vec<Source>,
     more: bool,
-    /// `step` sets `took` when it consumes a delivery from the held source, including a duplicate.
+    /// `took` stays `false` when `policy` is `None`. When `policy` is `Some`, `took` records whether the last `step`
+    /// consumed a delivery from `sources[1..]`, counting duplicates.
     took: bool,
     seeking: bool,
     passes: u64,
@@ -103,8 +104,8 @@ impl Stepper {
     pub fn step(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
         for held in &self.sources[1..] {
-            let took = self.reader.intake(&held.id(), PAGE.get());
-            let consumed = took.map_or(0, |took| took.stored.len() + took.duplicates);
+            let answer = self.reader.intake(&held.id(), PAGE.get());
+            let consumed = answer.map_or(0, |taken| taken.stored.len() + taken.duplicates);
             self.more = consumed == PAGE.get();
             self.took = consumed > 0;
         }
@@ -394,13 +395,13 @@ pub fn run(
             return 0;
         }
         let before = position(&stepper);
-        let first = moved(&mut seen, before);
-        if first {
+        let noted_ahead = moved(&mut seen, before);
+        if noted_ahead {
             faults.blobs.arrivals();
         }
         let stepped = stepper.step();
-        let held = std::mem::take(&mut stepper.took) && !first;
-        if held {
+        let noted_held = stepper.took && !noted_ahead;
+        if noted_held {
             faults.blobs.arrivals();
         }
         faults.counted(&stepped);
@@ -419,11 +420,14 @@ pub fn run(
         // step.
         let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
         if stepped.idle() && !midway && !stepper.more {
-            let now = position(&stepper);
-            if moved(&mut seen, now) && !held {
+            let after = position(&stepper);
+            // `moved` processes `after` for the next pass's comparison even when `noted_held` suppresses the `arrivals`
+            // call.
+            let advanced = moved(&mut seen, after);
+            if advanced && !noted_held {
                 faults.blobs.arrivals();
             }
-            if behind(before, now, &stepper, &board.spool) {
+            if behind(before, after, &stepper, &board.spool) {
                 continue;
             }
             let woke = wait(IDLE);
@@ -437,8 +441,8 @@ pub fn run(
     }
 }
 
-/// `position` tracks the `Source::Triage` cursor when `policy` is `Some` and the `Source::Held` cursor when `policy` is
-/// `None`.
+/// `position` reads the cursor of `sources[0]`, which `Stepper::under` sets to `Source::Triage` when `policy` is `Some`
+/// and to `Source::Held` when `policy` is `None`.
 fn position(stepper: &Stepper) -> Option<Position> {
     root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
 }
@@ -453,12 +457,12 @@ fn moved(seen: &mut Option<Position>, read: Option<Position>) -> bool {
 /// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
 fn behind(
     before: Option<Position>,
-    now: Option<Position>,
+    after: Option<Position>,
     stepper: &Stepper,
     spool: &IntakeSpool,
 ) -> bool {
-    let read = (before, now, spool.last(&stepper.sources[0].id()).ok());
-    matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
+    let read = (before, after, spool.last(&stepper.sources[0].id()).ok());
+    matches!(read, (Some(before), Some(after), Some(last)) if before < after && after < last)
 }
 
 fn ended(stepper: &Stepper, health: &mut HealthFile, board: &Board) -> u8 {
@@ -516,7 +520,7 @@ mod tests {
     #[test]
     fn the_position_moved_where_a_reading_differs_from_the_last_one_that_answered() {
         let mut seen = None;
-        for (row, now, answer) in [
+        for (row, read, answer) in [
             ("the first reading", Some(3), false),
             ("the same position", Some(3), false),
             ("another", Some(5), true),
@@ -527,7 +531,7 @@ mod tests {
             ("the same behind a failed reading", Some(6), false),
         ] {
             assert_eq!(
-                moved(&mut seen, now.and_then(Position::new)),
+                moved(&mut seen, read.and_then(Position::new)),
                 answer,
                 "{row}"
             );
