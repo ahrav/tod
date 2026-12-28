@@ -37,7 +37,11 @@ it before then. These lines give no other way to take a copy:
   procedure names them).
 - Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` (`registered_in`,
   `crates/tod/src/serve/wire.rs`) the spool's log was empty, in each of 32 refusals on logs with one byte changed
-  (measured at `c48f2880e4eb` and `7ca134c7b9d6`). A copy taken then holds less than one taken ahead of the first word.
+  (measured at `c48f2880e4eb` and `7ca134c7b9d6`). A copy taken behind such a refusal of those builds holds less than one
+  taken ahead of the first word. From ticket 623 on, a word or a start that this line refuses keeps each main file and
+  each log as found, and an index can change
+  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). The order here stays: stop, copy,
+  then the first word.
 
 ## 2. The copy
 

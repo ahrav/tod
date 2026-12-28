@@ -22,6 +22,8 @@ use tod_core::{
     records::{CompartmentId, ContentHash, Key},
 };
 #[cfg(feature = "listener-https")]
+use tod_destination_file::FileDestination;
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
 #[cfg(feature = "listener-https")]
 use tod_intake_spool::IntakeSpool;
@@ -30,11 +32,11 @@ use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
 use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
-use tod_store_sqlite::HostClock;
+use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::peer;
 use super::run::POSITIONS;
-use super::setup::Opened;
+use super::setup::{Handles, Opened};
 #[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
@@ -183,7 +185,6 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
-            capped(&layout, &opened)?;
             #[cfg(feature = "agent")]
             let made = match made {
                 Some(made) => Some(Made {
@@ -310,19 +311,25 @@ fn open(
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let opened = setup::set_up_named(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
-    let spool = layout.data().join(SPOOL);
+    let held = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let (data, records) = (layout.data(), &held.stores.records);
+    let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
+    if records.layout_pending() {
+        held.fold(data)?;
+    }
+    let scope = registered_in(data, held.handles(), &BTreeSet::new(), Some(health))?.scope();
+    capped(layout, records)?;
+    let opened = held.written(data, FileDestination::repair)?;
     store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
-        .map_err(refused(Reason::Connections, layout.data().display()))?;
+        .map_err(refused(Reason::Connections, data.display()))?;
     Ok((opened, entropy, producer))
 }
 
 #[cfg(feature = "listener-https")]
-fn capped(layout: &Layout, opened: &Opened) -> Result<(), Refusal> {
-    let (data, records, triage) = (layout.data(), &*opened.records, Source::Triage.id());
+fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
+    let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
@@ -347,9 +354,10 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
     let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
-    let opened = super::setup::judge_as_found(&data, uid, &clock, lease, fns)?;
-    registered_in(&data, &opened, &Publish::new(), None)?;
-    Ok(opened)
+    let open_stores = crate::stores::open_held_as_found_on;
+    let held = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
+    registered_in(&data, held.handles(), &Publish::new(), None)?;
+    held.written(&data, |_| Ok(()))
 }
 
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
@@ -357,12 +365,17 @@ type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
-    registered_in(data, opened, publish, None).map_err(|refusal| refusal.reason())
+    let handles = Handles {
+        records: &opened.records,
+        blobs: &opened.blobs,
+        spool: &opened.spool,
+    };
+    registered_in(data, handles, publish, None).map_err(|refusal| refusal.reason())
 }
 
 fn registered_in(
     data: &Path,
-    opened: &Opened,
+    opened: Handles<'_>,
     publish: &Publish,
     mut health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
@@ -387,7 +400,7 @@ fn registered_in(
 
 fn placed(
     data: &Path,
-    opened: &Opened,
+    opened: Handles<'_>,
     source: SourceId,
     publish: &Publish,
     paired: bool,
@@ -395,9 +408,9 @@ fn placed(
 ) -> Result<CompartmentId, super::health::Refusal> {
     use super::health::{Reason, Refusal};
     use super::setup;
-    use crate::stores::{BLOBS, RECORDS};
+    use crate::stores::RECORDS;
     let at = |part| data.join(part);
-    let (cursor, scope) = setup::root_of(&*opened.records, &source).ok_or_else(|| {
+    let (cursor, scope) = setup::root_of(opened.records, &source).ok_or_else(|| {
         let name = source.as_str();
         let found = format!("the cursor of {name} or its scope does not read as a root scope");
         Refusal::new(Reason::Stores, at(RECORDS).display(), found)
@@ -421,8 +434,7 @@ fn placed(
         Err(error) => Some(error.to_string()),
     };
     if let Some(found) = found {
-        let found = format!("the blob of no bytes does not read back: {found}");
-        return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
+        return Err(setup::unread_blob(data, found));
     }
     let spool = at(super::layout::SPOOL);
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
@@ -460,7 +472,7 @@ const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
 }
 
 fn held(
-    opened: &Opened,
+    opened: Handles<'_>,
     source: &SourceId,
     (acked, cursor): (u64, u64),
     data: &Path,

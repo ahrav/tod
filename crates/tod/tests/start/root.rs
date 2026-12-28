@@ -244,20 +244,29 @@ fn child_holding_a_descriptor() {
 }
 
 #[test]
-fn a_descriptor_open_across_exec_is_named_ahead_of_a_root_of_intake_alone() {
+fn a_root_of_intake_alone_is_named_ahead_of_a_descriptor_open_across_exec() {
     let case = Case::new("start-inherited-alone");
     unconfigured(&case);
     let before = support::versioned(&opened(&case));
     let test = "root::child_holding_a_descriptor";
-    let ran = support::spawn(test, "configured", case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let line = String::from_utf8_lossy(&ran.stderr);
-    let named = line.starts_with("tod serve: stores: the process's descriptors: ");
-    assert!(named, "{line}");
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
+    let started = |case: &Case| {
+        let ran = support::spawn(test, "configured", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("stores"));
+        String::from_utf8_lossy(&ran.stderr).into_owned()
+    };
+    let records = case.layout().data().join(tod::stores::RECORDS);
+    let line = format!("tod serve: stores: {}: {FRESH}\n", records.display());
+    assert_eq!(started(&case), line);
     assert_eq!(support::versioned(&opened(&case)), before);
     refuses_a_root_of_intake_alone(&case);
+    case.finish();
+    let case = Case::new("start-inherited-configured");
+    wired(&case);
+    let line = started(&case);
+    let named = line.starts_with("tod serve: stores: the process's descriptors: ");
+    assert!(named, "{line}");
     case.finish();
 }
 
@@ -558,8 +567,7 @@ fn delivered(case: &Case, ids: &[&str]) -> Position {
 fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigured_start() {
     let case = Case::new("start-scope-unread");
     wired(&case);
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
-    refuses(&case, "scope unread behind the check", found);
+    refuses(&case, "scope unread behind the check", OTHER_CAP);
     case.finish();
 
     let case = Case::new("start-cursor-unread");
@@ -569,12 +577,8 @@ fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigure
     assert_eq!(ran.status.code(), Some(1), "{ran:?}");
     let line = String::from_utf8_lossy(&ran.stderr);
     let records = case.layout().data().join(tod::stores::RECORDS);
-    let opens = format!("tod serve: stores: {}: ", records.display());
-    assert!(line.starts_with(&opens), "{line}");
-    assert!(
-        !line.contains("TOD_SPEND_CAP"),
-        "the read's own error: {line}"
-    );
+    let expected = format!("tod serve: stores: {}: {OTHER_CAP}\n", records.display());
+    assert_eq!(line, expected);
     let out = String::from_utf8_lossy(&ran.stdout);
     assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
     let status = support::status(&case.layout());

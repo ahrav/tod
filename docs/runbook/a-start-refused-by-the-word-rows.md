@@ -223,7 +223,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 - Status 3, or a line that ends with one of these: a program holds the root or one of its files.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of the command below,
-  `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
+  `another process holds the lease` (`set_up_held`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
   With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names
@@ -342,13 +342,13 @@ it refused the start and no such start came: go on by the statuses of the acts.
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_with`,
+Good end: status 0. The word compares each main file with its log (`first_steps`,
 `crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end.
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
-of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
+of any start. The word has compared the files with their logs ahead of that line (`first_steps`), and a start writes the
 pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
 service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on

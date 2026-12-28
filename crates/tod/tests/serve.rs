@@ -3,6 +3,7 @@
 
 #[path = "service/parent_arms.rs"]
 mod parent_arms;
+mod service;
 #[path = "service/support.rs"]
 mod support;
 
@@ -9786,7 +9787,7 @@ mod cq_17_a_root_has_one_owning_process {
         ];
         let rows = [
             (&main, "fn leased(", word),
-            (&setup, "fn set_up_named(", start),
+            (&setup, "fn set_up_held(", start),
         ];
         for (source, head, calls) in rows {
             let [_, check, open] = calls;

@@ -237,7 +237,7 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
 }
 
 #[test]
-fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_stood() {
+fn a_configured_start_over_a_root_of_intake_alone_names_the_root_ahead_of_the_listener() {
     configured::close_inherited();
     let case = Case::new("start-unbound");
     let held = wired(&case, Names::default())
@@ -253,7 +253,7 @@ fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_sto
         let refused = listening(&case, configured::names(), port, key);
         assert!(refused.is_none(), "port {port}, key {key}");
         let status = support::status(&case.layout());
-        assert_eq!(status, support::unhealthy("listener"));
+        assert_eq!(status, support::unhealthy("stores"));
         assert_eq!(rows(), before, "port {port}, key {key}");
     }
     drop(held);
@@ -266,7 +266,7 @@ fn a_configured_start_that_the_listener_refuses_leaves_a_standing_root_as_it_sto
 }
 
 #[test]
-fn a_listener_s_refusal_is_named_ahead_of_another_cap() {
+fn another_cap_is_named_ahead_of_a_listener_s_refusal() {
     configured::close_inherited();
     let case = Case::new("start-cap-behind");
     let held = wired(&case, configured::names())
@@ -279,7 +279,7 @@ fn a_listener_s_refusal_is_named_ahead_of_another_cap() {
         let refused = listening(&case, other.clone(), port, key);
         assert!(refused.is_none(), "port {port}, key {key}");
         let status = support::status(&case.layout());
-        assert_eq!(status, support::unhealthy("listener"), "port {port}");
+        assert_eq!(status, support::unhealthy("stores"), "port {port}");
     }
     drop(held);
     assert!(listening(&case, other, 0, true).is_none(), "the control");

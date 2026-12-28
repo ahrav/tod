@@ -1,0 +1,172 @@
+# A refused start or word keeps each store's main file and log
+Area: Service
+
+Ticket 623. A start, `tod status` and `tod replace-spool` judge a root across its stores ahead of the first write to a
+store's main file, to a log that holds bytes or to the sink. Each adapter opens in two steps. A *first step* reads and
+judges. A *second step* writes: it is the landed first-use step of the store. Between the two a handle or a store is
+*held*. A root that one of the judgments refuses keeps each main file and each log as found, whichever store's line
+refuses it. An index (`-shm`) can change, and so can the health document, which stands outside the data directory.
+
+Ahead of this change each open that passed ended with its second step. A root that a line across the stores, the spool's
+own open, the sink or the stored cap refused had then had its stores' files rewritten ahead of the refusal. No stored row
+was lost by that, since each open plays a whole log into its main file. A copy taken behind such a refusal was no longer
+the root as found.
+
+## The order
+
+1. As landed: the mask, the file size limit, the lease, the checks of the parts, `drop_logs` and `read_pairs`.
+2. The first steps (`first_steps` of `crates/tod/src/serve/setup.rs`): the blob root and the record store, then the fault
+   of the record store's handle and that of the blob root; the spool; the sink's flags, its pin and its state. At a start
+   the producer's handle then joins the spool, and the record store's second step runs where a layout step is pending.
+3. The registration (`registered_in` of `crates/tod/src/serve/wire.rs`), for `triage` where the pair stands and then for
+   `intake`. Each source cursor that the record store holds is judged by both lines of the position.
+4. At a start, the stored cap (`capped`).
+5. The writes, in one function (`Held::written`): a start's repair of the sink and the open of the destination; the
+   record store's `fold`, with the raise of the form level at a start; the blob store's `release`; the spool's `fold`. A
+   failure is refused with the landed text of its step. That of `release` has the line of the blob of no bytes.
+6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up and the first
+   `healthy`, as landed.
+
+`set_up`, `set_up_named`, `judge` and `judge_as_found` run points 2 and 5 for their other callers. `tod pause`, `resume`
+and `cancel`, and `tod status` on a root that is no service's, open the record store by its two steps with the handle's
+fault read between them. An entry that names `judge_with` or `judge_as_found` as the road of a start or of `tod status`
+now means `first_steps` and then `Held::written`.
+
+**A check that a later change adds to a first-use step stands in the first step.**
+
+## The writes that move
+
+- The record store's second step and its raise of the form level: from ahead of the spool's open to behind the cap.
+- The second step of each compartment that the registration names: from the read of its blob of no bytes to `release`.
+- The spool's second step: from ahead of the sink to the end of the writes.
+- The cut of the sink's part line: from ahead of the registration to behind the cap.
+- The two connection rows and their manifests: from ahead of the cap to behind it.
+
+## What a first step may write
+
+- a store's index;
+- the mode of an empty log or an empty index;
+- an empty log and an index where none stood;
+- a compartment's first read also removes the private name that a builder left, as landed.
+
+It syncs a directory and an empty log. It compares the log's admitted prefix with the engine's index under the landed
+`BEGIN IMMEDIATE`, with each check of the landed step, and leaves the close checkpoint off beside a log that holds bytes.
+A held record store's drop runs the landed `clean_empty_log`. While the spool's entry is held, the drop of its last sole
+handle runs no `TRUNCATE` pass, and a handle that joins writes nothing. While the blob store is held, a read runs the
+comparison in the place of `first_use`.
+
+An absent log and a log of 0 bytes are read as equal by the cases, and by the rows that a host owes.
+
+## The repairs that stay ahead of a refusal
+
+- `drop_logs` advises the kernel to drop each log's cached pages and can cut an index to 3 bytes.
+- The engine makes an index anew at a refused open.
+- A store's own refusal leaves what it left.
+- The cleanup of an empty log and its index.
+
+## The two other forms
+
+By reading the three groups of refusals that the ticket's goal counts; neither form was built or measured.
+
+- **Judgments by readers with no engine, ahead of the opens.** They hold each row whose judgment has such a reader. The
+  rows of the acknowledged position (4 copies of a running root, 139 sets of clones) need the two cursors alone. The 24
+  refusals by the spool's own open and the 3 by the stored cap need the spool's open and the scope's decoder a second
+  time. Each later line needs a reader of its own.
+- **The order of the opens alone.** With the spool opened first, the record store's files keep their bytes at the 24 refusals of
+  the spool's open. The rows of the acknowledged position and of the cap compare two stores or read an opened one, so each
+  open that passed has written ahead of them.
+
+## The landed sentences
+
+Each landed file keeps its bytes. Each sentence stands whole, with what holds now.
+
+### Narrowed
+
+- `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`: "**From the first start of the new build on, the
+  root is treated as raised, whatever the start answered (point 5).**" The rule stands as the operator's safe reading. A
+  start that a judgment of points 2 to 4 refuses has raised nothing where no layout step was pending.
+- The same file: "By the entry a start that is refused behind the record store's open has raised the store." It holds for
+  a start that is refused behind the record store's `fold`: at `release`, at the spool's `fold`, at the connections
+  writer, the client's directory, the listener, the gate or the agent's set-up.
+- `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`: "A start that is refused behind the record store's
+  open, at the spool, the blob root or the listener, or that is killed behind the raise's commit, has raised the store, so
+  the copy of the data directory is taken ahead of the first start attempt." It holds for the listener and for a kill
+  behind the raise's commit. A start refused by the spool's open or by the blob root leaves the level. The copy is still
+  taken ahead of the first start attempt.
+- `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "That write stands ahead of each refusal behind
+  the open, the listener's and the descriptor check's among them." It holds for the client's directory, the listener, the
+  gate and the agent's set-up. The registration and the stored cap are judged ahead of that write.
+- `550-the-agent-s-names-the-construction-site-and-its-working-figu.md`: "`wire::wire` calls it behind the bind, so the
+  descriptor check reads a table that holds the stores, the spool and the listener, and ahead of the comparison of the
+  stored cap." It holds up to the word "listener". The comparison of the stored cap now stands ahead of the bind.
+- `456-a-sole-owner-s-last-close-empties-the-spool-s-log.md`: "The last live handle of a sole entry, dropped with a live
+  connection, runs the crate's own truncating checkpoint once, taking the file's gate only if it is free, and gives its
+  error to the file's mark." It holds for an entry that is not held.
+
+### Ended
+
+All five are of `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`.
+
+- "The refusal also stands behind the reads of the keys, the bind and the runner's descriptor check, so a fault of one of
+  them is named first." The refusal of a root of `intake` alone stands ahead of all three and is named first.
+- "The start compares the stored cap with the configured one after the bind and the descriptor check." It compares them
+  behind the registration and ahead of the writes.
+- "Each start reads the registration's cap between the bind and `healthy`, and a configured start makes the descriptor
+  check ahead of that read." Each start reads it ahead of the writes, and the descriptor check stands behind it.
+- "So on a root of `intake` alone that holds no `Connection` row, the refused start has first stored those two rows." The
+  refused start stores neither.
+- "On a root of `intake` alone that holds no `Connection` row, a refused configured start has first stored the two
+  admitted connections with their manifests, as every start does." The refused start stores neither.
+
+### Widened
+
+- `36-a-refused-store-keeps-its-files-as-they-were.md`: "A refused handle or connection then closes without the
+  checkpoint, so the main file keeps its bytes and the log keeps every frame it held." It holds for a held handle too,
+  whichever store's line refused the root.
+- `347-the-first-use-step-compares-the-log-with-what-the-engine-adm.md`: "`rewrite`, the function of the second write,
+  does these things in this order beside a log that holds bytes, for `open` and for `from_connection` alike, and
+  `compare`, `index_header` and `rewrite_prefix` hold its comparison:" A first step runs the same comparison with each
+  write answered by its length and with no sync. `fold` runs the list whole.
+- `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md`: "The first-use step is `compare` and
+  `rewrite_prefix` of `crates/tod-store-sqlite/src/lib.rs`, `compare` of `crates/tod-intake-spool/src/lib.rs` and
+  `compare` of `crates/tod-blob-fs/src/write.rs`, each under its `rewrite`'s `BEGIN IMMEDIATE`." The first step makes the
+  same comparison under the same lock, by `prefix` in the record store and the blob store and by `compare` in the spool.
+- `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`: "A compartment's log keeps its bytes until a call
+  names the compartment, and the spool's until the next start opens it, so each word on a stopped root can walk those logs
+  again, and each start a compartment's, up to 256 MiB for each such compartment." Each log also keeps its bytes behind a
+  refused start or word, so the next one walks it again.
+
+### Standing
+
+A reader could take these for ended. They stand whole.
+
+- `223-every-start-calls-the-connections-writer-outside-the-build-o.md`: "Every start of the service calls
+  `tod::connections::store_admitted` once, with the two admitted connections `INTAKE` and `TRACKER` as their constants
+  stand, under the scope of the source `intake`." and "The call stands in `serve::wire`, behind the check of the
+  registration and ahead of the client's home, the three reads of referenced values, the bind and the first `healthy`."
+- `577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`: "At the refusal the step has written and synced
+  nothing and runs no pass."
+- `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`: "A read's refusal comes ahead of the open and is
+  a clause beside those four: the line `tod <word>: the stores did not open: <refusal>`, at status 1."
+
+## The pairs of faults whose line changes
+
+Where one root holds both faults of a pair, another line prints first than before. There are these three pairs.
+
+1. At a start, another cap or a root of `intake` alone, beside a fault of the connections writer, the client's directory,
+   the listener, the gate or the agent's set-up: the cap's line or the fresh-root line.
+2. A refused repair of the sink or a refused open of the destination, beside the producer's refusal, a line of the
+   registration or the cap: that line.
+3. A failed second step or raise beside a refusal that now stands ahead of it, or at a start a refused layout step beside
+   a later refusal of the first steps: that refusal.
+
+## The limits
+
+- A start or a word that passes writes what it wrote before. `tod status` at status 0 still copies each log into its main
+  file. So do `tod cancel` of an unknown id, `tod pause` and `tod resume`, for the record store alone.
+- A start that passes pays one more read of each log's admitted prefix and one more run of the record store's checks. No
+  bound is stated for either.
+- A start on a record store below the binary's layout runs that store's second step ahead of the registration.
+- A second step that fails is refused behind the writes ahead of it, the sink's first.
+- On a volume that loses writes, a first step can judge bytes that the device does not hold, since no step has synced the
+  logs yet.

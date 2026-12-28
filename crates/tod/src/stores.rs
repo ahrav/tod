@@ -217,7 +217,11 @@ pub fn open_as_found(root: &Path) -> Result<Stores, Error> {
 ///
 /// The errors of `open`.
 pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open)
+    folded(open_held_on(root, clock)?)
+}
+
+pub(crate) fn open_held_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open_held)
 }
 
 /// `open_as_found_on` preserves the record store's existing form level.
@@ -226,7 +230,16 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
 ///
 /// `open_as_found_on` returns `Error::Records` when a layout step is pending.
 pub fn open_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open_as_found)
+    folded(open_held_as_found_on(root, clock)?)
+}
+
+pub(crate) fn open_held_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open_held_as_found)
+}
+
+fn folded(stores: Stores) -> Result<Stores, Error> {
+    stores.records.fold().map_err(Error::Records)?;
+    Ok(stores)
 }
 
 fn open_by(
