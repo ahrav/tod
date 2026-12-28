@@ -56,9 +56,10 @@ connection.
 
 A failed read of a frame answers the system's error at "sync the spool's log", as the step's other failed reads of the
 log do. That holds for the piece that would decide a refusal and for each piece ahead of it. A piece behind the deciding
-one is not read, so the refusal stands ahead of a failed read there. A failed read of the three values that ends the
-step's transaction, as an I/O error does, answers the engine's
-code at "empty the spool's log": the step no longer holds the write lock, and it writes nothing without it.
+one is not read, so the refusal stands ahead of a failed read there.
+
+A failed read of the three values that ends the step's transaction, as an I/O error does, answers the engine's code at
+"empty the spool's log": the step no longer holds the write lock, and it writes nothing without it.
 
 A failed read of the three values that leaves the transaction open refuses the open behind the comparison. The step walks
 and compares the log, writes none of it back and syncs nothing. Each refusal of the comparison answers first. Where the
@@ -262,8 +263,8 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 - A log cut short is a shorter log, and frames that someone forged to the log's salts are refused. The second is read,
   not laid.
 - A piece of the log that is a hole of the file is read like any other where no refusal is decided ahead of it. An open
-  beside a sparse log at the frame bound
-  reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug build, and 1.1 TB at the spool's own
+  beside a sparse log at the frame bound reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug
+  build, and 1.1 TB at the spool's own
   page of 4,096 bytes, not laid. The read runs under the step's write lock and the directory's locks. Another open that
   waits for them gives up after 5 seconds with an error at "hold the live spool", and the read goes on. The spool's writes
   start the log anew near 1,000 frames where no reader holds the checkpoint back.
@@ -351,8 +352,8 @@ alone; for the record store and the blob store each sentence stands as their own
 - Lines 41 to 42: "Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the log's
   length and, of a log of 32 bytes or more, a read of its 32 bytes." Now: where the log header's salts are the index's,
   the cost also holds one statement that reads the three values and a read of the whole frames behind the count, up to
-  the piece that decides a refusal. A frame
-  costs one checksum behind a chained frame, two behind a first failing frame and three behind further ones. A piece of
+  the piece that decides a refusal. A frame costs one checksum behind a chained frame, two behind a first failing frame
+  and three behind further ones. A piece of
   zeros costs one comparison.
 - Lines 51 to 54: "Where the index header passes its checks and holds an `iVersion` of `3_007_000` and an `mxFrame` of 0,
   `compare` returns `Ok(())` for a log shorter than 32 bytes; for a log of at least 32 bytes, it reads the first 32 bytes

@@ -618,15 +618,15 @@ fn a_lost_acknowledgement_over_an_append_that_never_ended_is_refused_a_stated_li
             assert!(last > turned_back.start, "an acknowledgement of two frames");
             assert!(last < turned_back.end, "over the unmarked frames");
             let end = if whole { last } else { turned_back.start } + 1;
-            let mut lost = vec![place(turned_back.start)..place(end)];
-            if torn {
+            let first = place(turned_back.start)..place(end);
+            let behind = torn.then(|| {
                 let [.., ahead, last] = ends[..] else {
                     panic!("two commits");
                 };
                 assert!(ahead + 2 <= last, "a last commit of two frames");
-                lost.push(place(ahead + 2)..place(last + 1));
-            }
-            for lost in lost {
+                place(ahead + 2)..place(last + 1)
+            });
+            for lost in std::iter::once(first).chain(behind) {
                 log[lost.clone()].copy_from_slice(&stood[lost]);
             }
             let what = format!(
