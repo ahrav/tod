@@ -307,3 +307,33 @@ fn a_build_with_no_runner_refuses_the_word_peer_by_its_fixed_line() {
         assert_eq!(ran.status.code(), Some(1), "{value:?}");
     }
 }
+
+#[cfg(all(
+    not(feature = "runner-child"),
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file",
+    feature = "listener-https"
+))]
+#[test]
+fn a_build_with_no_runner_answers_unit_settings_and_an_inputs_file_by_the_same_fixed_line() {
+    use std::process::Command;
+
+    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"];
+    let inputs = ["--inputs", "/i/0123456789abcdef0123456789abcdef"];
+    for options in [&unit[..], &inputs, &[&inputs[..], &unit].concat()] {
+        for value in [None, Some("1")] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            let words = [&["peer", "s", "w"], options, &["--", "/bin/p"]].concat();
+            command.args(words).env_clear();
+            command.envs(value.map(|value| ("TOD_SESSION_TEST_NO_UNIT", value)));
+            let ran = silence::bounded(&mut command, CHILD_PACES);
+            let ran = ran.expect("the built peer ends in time");
+            let line = String::from_utf8(ran.stderr).expect("a text");
+            let expected = "tod peer: this build holds no child-process runner\n";
+            assert_eq!(line, expected, "{options:?} {value:?}");
+            assert_eq!(ran.stdout, b"", "{options:?} {value:?}");
+            assert_eq!(ran.status.code(), Some(1), "{options:?} {value:?}");
+        }
+    }
+}

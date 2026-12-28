@@ -115,7 +115,7 @@ impl Status {
 }
 
 pub struct HealthFile {
-    layout: Layout,
+    pub(super) layout: Layout,
     clock: Arc<dyn Clock>,
     started_at_ms: u64,
     region: Region,
@@ -543,8 +543,8 @@ impl Shown {
         (route.kind, route.since_ms)
     }
 
-    /// The intake's handler holds the guard of `appending` from its `append` through its call of `fail`, so the
-    /// kinds that `fail` stores in `route` follow the order in which the appends end.
+    /// `intake::answer` and `hand_over` each hold the guard of `appending` from `producer.append` through `shown.fail`, so
+    /// the kinds that `fail` stores in `route` follow the order in which the appends end.
     pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
         held(&self.appending)
     }

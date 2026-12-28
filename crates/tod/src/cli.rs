@@ -18,7 +18,8 @@ pub enum Line {
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
-    PeerForTriage(Vec<OsString>, UnitSettings, Inputs),
+    /// The parser stores `None` when the line holds none of `--wrap`, `--hide`, `--cover` and `--show`.
+    PeerForTriage(Vec<OsString>, Option<UnitSettings>, Inputs),
     /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
 }
@@ -106,7 +107,7 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]... [--inputs <file named by a task id>]] [<name>=<value>]... -- <program> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -195,8 +196,11 @@ fn peer(args: &[OsString]) -> Option<Line> {
     }
     let words = [places, rest].concat();
     link(&words).filter(|link| link.port.is_none())?;
-    if words.len() == args.len() {
-        return Some(Line::Peer(words));
+    if wrap.is_empty() && hide.is_none() && cover.is_none() && show.is_empty() {
+        return Some(match inputs {
+            None => Line::Peer(words),
+            Some(inputs) => Line::PeerForTriage(words, None, inputs),
+        });
     }
     let (hide, cover) = (hide?, cover?);
     let switched = |word: &OsString| {
@@ -214,7 +218,7 @@ fn peer(args: &[OsString]) -> Option<Line> {
     };
     Some(match inputs {
         None => Line::PeerWithUnit(words, unit),
-        Some(inputs) => Line::PeerForTriage(words, unit, inputs),
+        Some(inputs) => Line::PeerForTriage(words, Some(unit), inputs),
     })
 }
 
@@ -536,27 +540,47 @@ mod tests {
     }
 
     #[test]
-    fn the_word_peer_takes_one_inputs_file_that_a_task_id_names_beside_a_units_settings_alone() {
-        use super::{Inputs, Line, PEER_USAGE, line};
+    fn the_word_peer_takes_one_inputs_file_that_a_task_id_names_beside_a_whole_unit_or_none_of_it()
+    {
+        use super::{Inputs, Line, PEER_USAGE, UnitSettings, line};
 
         let task = TaskId::mint(Timestamp::from_millis(1), 0xabc).unwrap();
         let file = format!("/i/{task}");
         let unit = ["--wrap", "/w", "--hide", "h", "--cover", "c"];
         let words = |own: &[&str]| args(&[&["peer", "s", "w"], own, &["--", "/bin/p"]].concat());
         let good = [&["--inputs", &*file], &unit[..]].concat();
-        let Ok(Line::PeerForTriage(link, _, inputs)) = line(words(&good)) else {
-            panic!("the triage arm is refused");
+        let settings = UnitSettings {
+            wrap: args(&["/w"]),
+            hide: "h".into(),
+            cover: "c".into(),
+            show: vec![],
         };
-        assert_eq!(link, args(&["s", "w", "--", "/bin/p"]));
-        let read = PathBuf::from(&file);
-        assert_eq!(inputs, Inputs { file: read, task });
-        for own in [
+        for (own, unit) in [(&good[..], Some(settings)), (&good[..2], None)] {
+            let link = args(&["s", "w", "--", "/bin/p"]);
+            let file = PathBuf::from(&file);
+            let read = Line::PeerForTriage(link, unit, Inputs { file, task });
+            assert_eq!(line(words(own)), Ok(read), "{own:?}");
+        }
+        let mut refused = vec![
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
-            good[..2].to_vec(),
-        ] {
+            vec!["--inputs", "/i/none"],
+            [&good[..2], &good[..2]].concat(),
+            [&good[..2], &["--port", "7"]].concat(),
+        ];
+        let options = [&unit[..2], &unit[2..4], &unit[4..], &["--show", "p"]];
+        for set in (1..16).filter(|set| set & 7 != 7) {
+            let held = (0..4).filter(|at| (set >> at) & 1 == 1);
+            let part: Vec<_> = held.flat_map(|at| options[at]).copied().collect();
+            refused.extend([part.clone(), [&good[..2], &part].concat()]);
+        }
+        for own in refused {
             assert_eq!(line(words(&own)), Err(PEER_USAGE), "{own:?}");
         }
+        assert_eq!(
+            PEER_USAGE,
+            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]..."
+        );
     }
 
     #[test]

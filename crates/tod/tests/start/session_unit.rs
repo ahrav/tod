@@ -435,48 +435,200 @@ fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
     scripted.finish();
 }
 
+const UNSTARTED: [&str; 6] = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
+const REFUSED: &str = "tod peer: no session with unit settings runs inside a test\n";
+
+/// `built` writes a wake context and the reply to a step into the peer's input and closes it. It returns the peer's
+/// status, standard output and standard error, and panics if the working place holds a file of the scripted program.
+fn built(options: &[&str], value: Option<&'static str>) -> (Option<i32>, Vec<u8>, String) {
+    let options = words(options);
+    guarded("the built peer", move || {
+        let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+        let sessions = Sessions::new("peer-unit", &acts);
+        let mut line = sessions.words(task());
+        let place = PathBuf::from(&line[2]);
+        line.splice(3..3, options);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+            .args(line)
+            .env_clear()
+            .envs(value.map(|value| (VARIABLE, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the built peer starts");
+        let replies = [context(), RunReply::Stepped];
+        let replies = replies.map(|reply| wire::reply_frame(&reply).expect("the reply encodes"));
+        let mut input = child.stdin.take().expect("a piped input");
+        let _ = input.write_all(&replies.concat());
+        drop(input);
+        let ran = child.wait_with_output().expect("the peer's exit");
+        for file in [agent::REPORT, "result.json"] {
+            assert!(!place.join(file).exists(), "{file} of a program");
+        }
+        sessions.finish();
+        let errors = String::from_utf8(ran.stderr).expect("a text");
+        (ran.status.code(), ran.stdout, errors)
+    })
+}
+
+/// `unread` calls `judge` with an absent inputs file and with a FIFO. `unread` keeps a writer of the FIFO open, so a
+/// peer that reads the FIFO waits until the hang guard fails the case.
+fn unread(judge: impl FnOnce(&str, &str)) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let scratch = Scratch::new(root, "unit-inputs").expect("a scratch directory");
+    let absent = scratch.path().join("missing").join(NAME);
+    let fifo = scratch.path().join(NAME);
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("the program mkfifo").success());
+    let held = fs::File::options().read(true).write(true).open(&fifo);
+    let held = held.expect("the FIFO opens");
+    judge(
+        absent.to_str().expect("a UTF-8 path"),
+        fifo.to_str().expect("a UTF-8 path"),
+    );
+    drop(held);
+    fs::remove_dir_all(scratch.path()).expect("the scratch directory is removed");
+}
+
 #[test]
-fn the_built_peer_hosts_by_the_variable_with_settings_and_nothing_else_where_no_unit_starts() {
-    for (value, status) in [(Some("1"), 0), (None, 1)] {
-        guarded("the built peer", move || {
-            let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
-            let sessions = Sessions::new("peer-unit", &acts);
-            let mut line = sessions.words(task());
-            let place = PathBuf::from(&line[2]);
-            let refused = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
-            line.splice(3..3, words(&refused));
-            let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
-                .args(line)
-                .env_clear()
-                .envs(value.map(|value| (VARIABLE, value)))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("the built peer starts");
-            let mut input = child.stdin.take().expect("a piped input");
-            let mut output = child.stdout.take().expect("a piped output");
-            let first = wire::read_request(&mut output);
-            assert_eq!(first, Ok(Some(RunRequest::WakeContext)), "{value:?}");
-            let reply = wire::reply_frame(&context()).expect("the context encodes");
-            input.write_all(&reply).expect("the peer reads its context");
-            let step = wire::read_request(&mut output).expect("a whole frame");
-            assert_eq!(
-                matches!(step, Some(RunRequest::CommitStep(_))),
-                status == 0,
-                "{value:?}: {step:?}"
-            );
-            let reply = wire::reply_frame(&RunReply::Stepped).expect("the reply encodes");
-            let _ = input.write_all(&reply);
-            let ran = child.wait_with_output().expect("the peer's exit");
-            let line = format!("tod peer: task {} ended with no result: unit\n", task());
-            let line = if status == 0 { "" } else { &line };
-            assert_eq!(String::from_utf8_lossy(&ran.stderr), line, "{value:?}");
-            assert_eq!(ran.status.code(), Some(status), "{value:?}");
-            let report = place.join(agent::REPORT).exists();
-            assert_eq!(report, status == 0, "the program's report");
-            sessions.finish();
-        });
+fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no_unit_starts() {
+    let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
+    let unit = format!("tod peer: task {} ended with no result: unit\n", task());
+    for (value, output, line) in [
+        (Some("1"), &[][..], REFUSED),
+        (None, &asked, &unit),
+        (Some("0"), &asked, &unit),
+    ] {
+        let expected = (Some(1), output.to_vec(), line.to_owned());
+        assert_eq!(built(&UNSTARTED, value), expected, "{value:?}");
+    }
+}
+
+#[test]
+fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_inputs_file() {
+    let launched = |inputs: &str, value| {
+        let behind = ["--show", "program", "--output-limit", "2000"];
+        built(
+            &[&["--inputs", inputs], &UNSTARTED[..], &behind].concat(),
+            value,
+        )
+    };
+    unread(|absent, fifo| {
+        for inputs in [absent, fifo] {
+            let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+            assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+        }
+        let host = format!("tod peer: task {NAME} ended with no result: host\n");
+        let read = (Some(1), Vec::new(), host);
+        assert_eq!(launched(absent, None), read, "the read outside a test");
+    });
+}
+
+#[test]
+fn the_built_peer_reads_a_line_out_of_its_form_as_its_usage_ahead_of_the_refusal_inside_a_test() {
+    let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
+    let trailed = [&UNSTARTED[..], &["word"]].concat();
+    for options in [&UNSTARTED[2..], &trailed] {
+        assert_eq!(built(options, Some("1")), usage, "{options:?}");
+    }
+}
+
+#[test]
+fn the_built_peer_refuses_an_inputs_file_with_no_unit_outside_a_test_ahead_of_its_read() {
+    unread(|absent, fifo| {
+        let line = "tod peer: no session runs outside a test\n";
+        let refused = (Some(1), Vec::new(), line.to_owned());
+        for inputs in [absent, fifo] {
+            assert_eq!(built(&["--inputs", inputs], None), refused, "{inputs}");
+        }
+    });
+    let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
+    let read = built(&["--inputs", "/i/none"], None);
+    assert_eq!(read, usage, "a file that no task id names");
+}
+
+fn listed(root: &Path) -> Vec<(PathBuf, u64)> {
+    let (mut found, mut dirs) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("a directory lists") {
+            let path = entry.expect("an entry").path();
+            let data = fs::symlink_metadata(&path).expect("an entry's metadata");
+            if data.is_dir() {
+                dirs.push(path.clone());
+            }
+            found.push((path, data.len()));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn the_built_peer_that_refuses_a_units_settings_leaves_both_roots_as_the_launch_made_them() {
+    unread(|absent, _| {
+        for inputs in [&[][..], &["--inputs", absent]] {
+            let options = words(&[inputs, &UNSTARTED[..]].concat());
+            let (ran, before, after) = guarded("the built peer", move || {
+                let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+                let sessions = Sessions::new("peer-unit-roots", &acts);
+                let mut line = sessions.words(task());
+                line.splice(3..3, options);
+                let roots = [&sessions.settings.sessions, &sessions.settings.working];
+                let before = roots.map(|root| listed(root));
+                let ran = Command::new(env!("CARGO_BIN_EXE_tod"))
+                    .args(line)
+                    .env_clear()
+                    .env(VARIABLE, "1")
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("the built peer runs");
+                let after = roots.map(|root| listed(root));
+                sessions.finish();
+                (ran, before, after)
+            });
+            let errors = String::from_utf8(ran.stderr).expect("a text");
+            let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+            let found = (ran.status.code(), ran.stdout, errors);
+            assert_eq!(found, refused, "{inputs:?}");
+            assert!(before.iter().all(|root| !root.is_empty()), "{before:?}");
+            assert_eq!(after, before, "{inputs:?}");
+        }
+    });
+}
+
+/// If `Writer::drop` opens the FIFO for reading and writing, a peer blocked in a read-only open can complete that open.
+struct Writer<'a>(&'a Path);
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let _ = fs::File::options().read(true).write(true).open(self.0);
+    }
+}
+
+#[test]
+fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_the_open_of_a_fifo() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let scratch = Scratch::new(root, "unit-inputs-unopened").expect("a scratch directory");
+    let fifo = scratch.path().join(NAME);
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("the program mkfifo").success());
+    let writer = Writer(&fifo);
+    let inputs = fifo.to_str().expect("a UTF-8 path");
+    let line = [&["--inputs", inputs], &UNSTARTED[..]].concat();
+    let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+    assert_eq!(built(&line, Some("1")), refused);
+    drop(writer);
+    fs::remove_dir_all(scratch.path()).expect("the scratch directory is removed");
+}
+
+#[test]
+fn the_built_peer_reads_a_value_with_a_byte_beside_the_1_as_outside_a_test() {
+    let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
+    let unit = format!("tod peer: task {} ended with no result: unit\n", task());
+    for value in [" 1", "1 ", "1\n", "1x", "11", "+1"] {
+        let expected = (Some(1), asked.clone(), unit.clone());
+        assert_eq!(built(&UNSTARTED, Some(value)), expected, "{value:?}");
     }
 }
 

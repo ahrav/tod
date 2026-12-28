@@ -42,6 +42,11 @@ mod wire {
         inputs: Option<Inputs>,
         test: bool,
     ) -> Ended {
+        match (test, &unit, &inputs) {
+            (true, Some(_), _) => return Ended::UnitInTest,
+            (false, None, Some(_)) => return Ended::OutsideTest,
+            _ => {}
+        }
         let task = inputs.as_ref().map(|inputs| inputs.task);
         let mut course: Box<dyn Course> = match inputs {
             None => Box::new(Plain::default()),
@@ -51,11 +56,12 @@ mod wire {
             },
         };
         let host = over(io::stdin().lock(), io::stdout().lock());
-        let ended = if test {
-            run_course(host, Some(link), &mut *course)
-        } else {
-            let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
-            run_course(host, hosting, &mut *course)
+        let ended = match unit {
+            Some(unit) => {
+                let hosting = SessionUnit::new(link.image, link.words, unit);
+                run_course(host, Some(hosting), &mut *course)
+            }
+            None => run_course(host, test.then_some(link), &mut *course),
         };
         match (ended, task) {
             (Ended::NoStep, Some(task)) => Ended::NoResult(task, Cause::Host),
