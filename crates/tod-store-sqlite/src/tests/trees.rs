@@ -2,6 +2,7 @@ use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rusqlite::types::Value as Cell;
@@ -10,10 +11,10 @@ use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Tra
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, Connection as Connected,
     ConnectionId, ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, Link, LinkId, LinkKind,
-    Note, NoteId, Operation, OperationId, Origin, PayloadRef, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Spend, Statement, SubjectId, Task, TaskId, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EvidenceRef, Link, LinkId,
+    LinkKind, MAX_BODY_LEN, Note, NoteId, Operation, OperationId, Origin, PayloadRef, RunId, Scope,
+    ScopeId, Serves, SourceCursor, SourceId, Spend, Statement, SubjectId, Task, TaskId, Timestamp,
+    TraceEntry, TraceId, TraceKind, Trigger, Wait,
 };
 
 use super::{clock, connect, fresh, remove, subject};
@@ -364,12 +365,13 @@ struct Root {
 }
 
 impl Root {
+    fn new(main: &[u8], log: Option<Vec<u8>>) -> Self {
+        let main = main.to_vec();
+        Self { main, log }
+    }
+
     fn laid(main: &[u8], pages: &[(u32, &[u8])]) -> Self {
-        let log = Some(log(main.len() / PAGE, &[pages]));
-        Self {
-            main: main.to_vec(),
-            log,
-        }
+        Self::new(main, Some(log(main.len() / PAGE, &[pages])))
     }
 
     fn within<T>(&self, ask: impl FnOnce(&Path) -> T) -> T {
@@ -404,14 +406,23 @@ impl Root {
     }
 
     fn logged(&self) -> BTreeSet<u32> {
-        let log = self.log.as_deref().filter(|log| log.len() > 32);
-        let frames = log.map_or(&[][..], |log| &log[32..]);
-        let frames = frames.as_chunks::<{ PAGE + 24 }>().0.iter();
-        let own = |frame: &&[u8; PAGE + 24]| log.is_some_and(|log| frame[8..16] == log[16..24]);
-        frames
-            .take_while(own)
-            .map(|frame| four(&frame[..], 0))
-            .collect()
+        let Some(log) = self.log.as_deref().filter(|log| log.len() > 32) else {
+            return BTreeSet::new();
+        };
+        let mut sum = [four(log, 24), four(log, 28)];
+        let (mut named, mut committed) = (Vec::new(), 0);
+        for frame in log[32..].as_chunks::<{ PAGE + 24 }>().0 {
+            sum = frame_sum(sum, frame, log[3] & 1 == 1);
+            let stored = [four(frame, 16), four(frame, 20)];
+            if frame[8..16] != log[16..24] || stored != sum {
+                break;
+            }
+            named.push(four(frame, 0));
+            if four(frame, 4) > 0 {
+                committed = named.len();
+            }
+        }
+        named.into_iter().take(committed).collect()
     }
 
     fn bounded(&self, answer: Option<&Trees>, reads: &[Read]) {
@@ -444,12 +455,7 @@ impl Root {
             let mut missed = 0;
             let named = |index: &str| among == ALL || among == index;
             for (index, columns) in INDEXES.into_iter().filter(|one| named(one.0)) {
-                let bound = columns.iter().map(|column| format!("{column} = ?"));
-                let bound = bound.collect::<Vec<_>>().join(" AND ");
-                let seek = format!(
-                    "SELECT rowid FROM record INDEXED BY {index} WHERE {bound} AND rowid = ?"
-                );
-                let mut seek = engine.prepare(&seek)?;
+                let mut seek = engine.prepare(&seek(index, columns))?;
                 let owed = format!(
                     "SELECT {}, rowid FROM record NOT INDEXED WHERE {} IS NOT NULL",
                     columns.join(", "),
@@ -504,17 +510,19 @@ fn first(read: &Trees) -> (u32, &'static str, TreeFault) {
     (first.page, first.tree(), first.class)
 }
 
+fn seek(index: &str, columns: &[&str]) -> String {
+    let bound = columns.iter().map(|column| format!("{column} = ?"));
+    let bound = bound.collect::<Vec<_>>().join(" AND ");
+    format!("SELECT rowid FROM record INDEXED BY {index} WHERE {bound} AND rowid = ?")
+}
+
 #[test]
 fn the_seek_of_the_cases_is_the_engine_s_search_by_a_whole_entry() {
     let dir = fresh("trees-plan");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let engine = connect(&dir);
     for (index, columns) in INDEXES {
-        let bound = columns.iter().map(|column| format!("{column} = ?"));
-        let bound = bound.collect::<Vec<_>>().join(" AND ");
-        let plan = format!(
-            "EXPLAIN SELECT rowid FROM record INDEXED BY {index} WHERE {bound} AND rowid = ?"
-        );
+        let plan = format!("EXPLAIN {}", seek(index, columns));
         let mut plan = engine.prepare(&plan).expect("a plan");
         let bound = params_from_iter((0..=columns.len()).map(|_| 0));
         let rows = plan.query_map(bound, |row| Ok((row.get(1)?, row.get(5)?)));
@@ -771,13 +779,17 @@ fn a_cell_out_of_order_is_told_on_a_leaf_and_on_an_interior_page() {
                     node.page
                 );
                 let laid = exchanged(main, node, n);
+                let mut copy = main.clone();
+                copy[start(node.page)..start(node.page) + PAGE].copy_from_slice(&laid);
+                let copy = self::tree(&copy, roots[index]);
+                let out = copy
+                    .values()
+                    .map(|node| outside(node, &node.keys).0.len() as u64);
                 let read = Root::laid(main, &[(node.page, &laid)]).judged(index, &what);
                 let [bounds, order, rowless, unreached, twice, unread] = counts(&read);
                 assert_eq!([order, rowless, twice, unread], [1, 0, 0, 0], "{what}");
-                assert!(
-                    bounds > 0 && unreached > 0,
-                    "{what}: {bounds} and {unreached}"
-                );
+                assert_eq!(bounds, out.sum::<u64>(), "{what}");
+                assert!(bounds > 0 && unreached > 0, "{what}: {unreached}");
                 (dividers, told) = (dividers + 1, told + unreached);
             }
         }
@@ -880,28 +892,26 @@ fn whole(root: &Root, what: &str) -> Trees {
 fn live(dir: &Path) -> Root {
     let bytes =
         |end: &str| fs::read(dir.join(format!("{FILE_NAME}{end}"))).expect("a store's file");
-    Root {
-        main: bytes(""),
-        log: Some(bytes("-wal")),
+    Root::new(&bytes(""), Some(bytes("-wal")))
+}
+
+fn kept(size: usize) -> usize {
+    let surplus = 489 + size.saturating_sub(489) % 4_092;
+    match size {
+        0..=4_061 => size,
+        _ if surplus <= 4_061 => surplus,
+        _ => 489,
     }
 }
 
-fn chained(main: &[u8], table: &BTreeMap<u32, Node>) -> Vec<(u32, usize)> {
-    let mut found = Vec::new();
-    for node in table.values().filter(|node| node.leaf) {
+fn chained(main: &[u8], table: &BTreeMap<u32, Node>) -> usize {
+    let leaves = table.values().filter(|node| node.leaf);
+    let sizes = leaves.flat_map(|node| {
         let image = of(main, node.page);
-        for n in 0..node.keys.len() {
-            let mut at = two(image, node.pointers + 2 * n);
-            let size = varint(image, &mut at);
-            varint(image, &mut at);
-            let kept = 489 + size.saturating_sub(489) % 4_092;
-            let kept = if kept > 4_061 { 489 } else { kept };
-            if size > 4_061 && kept < 1 + 16 + 4 + 2 * SourceId::MAX_LEN {
-                found.push((node.page, size));
-            }
-        }
-    }
-    found
+        (0..node.keys.len()).map(move |n| cell(image, n).2)
+    });
+    let cut = |size: &usize| *size > 4_061 && kept(*size) < 1 + 16 + 4 + 2 * SourceId::MAX_LEN;
+    sizes.filter(cut).count()
 }
 
 #[test]
@@ -909,40 +919,27 @@ fn a_sound_store_passes_at_rest_and_beside_a_log_of_one_filling_or_two() {
     let moments = moments("trees-sound");
     let table = roots(&moments.dir)[TABLE];
     for (main, what) in [(&moments.earlier, "earlier"), (&moments.later, "later")] {
-        assert!(
-            chained(main, &tree(main, table)).len() > 10,
-            "{what}: columns in chains"
-        );
-        let none = whole(
-            &Root {
-                main: main.clone(),
-                log: None,
-            },
-            what,
-        );
+        assert!(chained(main, &tree(main, table)) > 10, "{what}: chains");
+        let none = whole(&Root::new(main, None), what);
         assert!(
             (none.rows, none.frames) > (13 * 150 - 1, 0) && none.pages > 200,
             "{none:?}"
         );
-        let empty = whole(
-            &Root {
-                main: main.clone(),
-                log: Some(Vec::new()),
-            },
-            what,
+        let uncommitted = log(
+            0,
+            &[&[(1, of(main, 1)), (roots(&moments.dir)[PRIMARY], &[0; PAGE])]],
         );
-        let header = whole(
-            &Root {
-                main: main.clone(),
-                log: Some(log(1, &[])),
-            },
-            what,
-        );
-        assert_eq!(
-            [empty, header],
-            [none; 2],
-            "{what}: a log of at most its header is none"
-        );
+        let mut broken = log(main.len() / PAGE, &[&[(1, of(main, 1))]]);
+        broken[40] ^= 1;
+        for (log, name) in [
+            (Vec::new(), "no byte"),
+            (log(1, &[]), "a header alone"),
+            (uncommitted, "no commit frame"),
+            (broken, "no valid frame"),
+        ] {
+            let read = whole(&Root::new(main, Some(log)), name);
+            assert_eq!(read, none, "{what}: a log of {name}");
+        }
     }
     let store = SqliteStore::open(&moments.dir, clock()).expect("the store opens");
     for draw in [4 * 7 + 2, 4 * 70 + 2, 4 * 71 + 2] {
@@ -1023,7 +1020,7 @@ fn a_store_raised_from_layout_3_passes_with_its_rows_of_18_values() {
         .map(|node| width(&main, node));
     let widths = widths.collect::<BTreeSet<_>>();
     assert_eq!(widths, [18, 19].into(), "the rows' counts of values");
-    let read = whole(&Root { main, log: None }, "at rest");
+    let read = whole(&Root::new(&main, None), "at rest");
     assert_eq!(read.rows, beside.rows);
     remove(&dir);
     remove(&moments.dir);
@@ -1079,13 +1076,8 @@ fn a_child_pointer_that_leads_astray_ends_as_a_counted_fault() {
     for (what, child, class) in shapes {
         for main in [main, &longer] {
             let laid = led(main, one, 0, child);
-            let log = Some(log(last as usize, &[&[(one.page, &laid)]]));
-            let read = Root {
-                main: main.clone(),
-                log,
-            }
-            .read()
-            .expect(what);
+            let log = log(last as usize, &[&[(one.page, &laid)]]);
+            let read = Root::new(main, Some(log)).read().expect(what);
             let of_class = CLASSES.map(|one| u64::from(one == class));
             assert_eq!(counts(&read)[4..], of_class[4..], "{what}");
             let hidden = tree[&one.children[0]].keys.iter().chain([&one.keys[0]]);
@@ -1100,13 +1092,11 @@ fn a_child_pointer_that_leads_astray_ends_as_a_counted_fault() {
             assert_eq!(first(&read), row.min((child, index, class)), "{what}");
         }
     }
+    let mut head = of(main, 1).to_vec();
+    head[28..32].copy_from_slice(&(last + 1).to_be_bytes());
     let hole = led(main, one, 0, last + 1);
-    let log = Some(log(last as usize + 1, &[&[(one.page, &hole)]]));
-    let read = Root {
-        main: main.clone(),
-        log,
-    }
-    .read();
+    let log = log(last as usize + 1, &[&[(1, &head), (one.page, &hole)]]);
+    let read = Root::new(main, Some(log)).read();
     let read = read.expect("a page that neither file holds");
     assert_eq!(counts(&read)[4..], [0, 1], "a page that neither file holds");
     remove(&moments.dir);
@@ -1161,10 +1151,7 @@ fn deep(main: &[u8], root: &Node, levels: usize) -> Root {
         .chain([(1, &head[..])])
         .collect::<Vec<_>>();
     let log = Some(log(count, &[&laid]));
-    Root {
-        main: main.to_vec(),
-        log,
-    }
+    Root::new(main, log)
 }
 
 #[test]
@@ -1173,17 +1160,10 @@ fn a_tree_of_20_levels_passes_and_each_page_at_level_21_is_unread() {
     let main = &moments.earlier;
     let root = roots(&moments.dir)[TABLE];
     let root = tree(main, root).remove(&root).expect("the table's root");
-    let count = |root: &Root| {
-        root.within(|dir| {
-            let engine = Connection::open(dir.join(FILE_NAME)).expect("the engine opens");
-            let rows = "SELECT count(*) FROM record NOT INDEXED";
-            engine.query_row(rows, [], |row| row.get::<_, i64>(0)).ok()
-        })
-    };
     let read = whole(&deep(main, &root, 20), "20 levels");
     assert_eq!(read.rows, 13 * 150);
     let deeper = deep(main, &root, 21);
-    assert_eq!(count(&deeper), None, "the engine ends at its own bound");
+    assert!(deeper.engine(ALL).is_err(), "the engine's own bound");
     let read = deeper.read().expect("21 levels");
     let (single, under) = (19, root.children.len() as u64 - 19);
     assert_eq!(
@@ -1217,8 +1197,8 @@ fn a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf() {
     let long = table.values().filter(|node| node.leaf).find_map(|node| {
         let image = of(main, node.page);
         let cells = (0..node.keys.len()).map(|n| cell(image, n));
-        let (_, at, _) = cells.into_iter().find(|one| one.2 > 12_000)?;
-        Some((node.page, four(image, at + 520)))
+        let (_, at, size) = cells.into_iter().find(|one| one.2 > 12_000)?;
+        Some((node.page, four(image, at + kept(size))))
     });
     let (leaf, one) = long.expect("a row with three pages in its chain");
     let two = four(of(main, one), 0);
@@ -1347,10 +1327,7 @@ fn a_page_of_another_tree_or_with_no_cell_or_a_cell_past_its_end_is_unread() {
 }
 
 fn behind(main: &[u8], edit: &str) -> Root {
-    let root = Root {
-        main: main.to_vec(),
-        log: None,
-    };
+    let root = Root::new(main, None);
     let main = root.within(|dir| {
         let engine = Connection::open(dir.join(FILE_NAME)).expect("the engine opens");
         engine.execute_batch(edit).expect(edit);
@@ -1368,13 +1345,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     let dir = fresh("trees-unknown");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let main = write(&dir, RecordKind::ALL.map(|kind| made(kind, 4, 4)));
-    whole(
-        &Root {
-            main: main.clone(),
-            log: None,
-        },
-        "one record of each kind",
-    );
+    whole(&Root::new(&main, None), "one record of each kind");
     let edited = |at: usize, bytes: &[u8]| {
         let mut main = main.clone();
         main[at..at + bytes.len()].copy_from_slice(bytes);
@@ -1414,11 +1385,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     ];
     for (what, at, bytes, answer) in edits {
         let edited = edited(at, bytes);
-        let read = Root {
-            main: edited.clone(),
-            log: None,
-        }
-        .read();
+        let read = Root::new(&edited, None).read();
         assert_eq!(read, Err(answer), "{what} in the main file");
         let read = Root::laid(&main, &[(1, of(&edited, 1))]).read();
         assert_eq!(read, Err(answer), "{what} in the log's page 1");
@@ -1430,6 +1397,10 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     for (edit, answer) in [
         ("CREATE INDEX more ON record (version)", schema(15, 1)),
         ("DROP INDEX record_wait_task", schema(14, 0)),
+        (
+            &renamed("rootpage = NULL", "record_wait_task"),
+            schema(14, 1),
+        ),
         (
             &renamed("name = 'record_wait_task'", "record_child_of"),
             schema(14, 1),
@@ -1451,32 +1422,20 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     for (what, at) in [("magic", 3), ("page size", 10)] {
         let mut log = sound.clone();
         log[at] ^= 0x10;
-        let read = Root {
-            main: main.clone(),
-            log: Some(log),
-        }
-        .read();
+        let read = Root::new(&main, Some(log)).read();
         assert_eq!(
             read,
             Err(NotJudged::Log(length)),
             "a log with another {what}"
         );
     }
-    let short = Root {
-        main: main[..PAGE - 1].to_vec(),
-        log: None,
-    }
-    .read();
+    let short = Root::new(&main[..PAGE - 1], None).read();
     assert_eq!(
         short,
         Err(NotJudged::Read(ErrorKind::UnexpectedEof)),
         "a part of page 1"
     );
-    let none = Root {
-        main: Vec::new(),
-        log: Some(sound),
-    }
-    .read();
+    let none = Root::new(&[], Some(sound)).read();
     assert_eq!(
         none,
         Err(NotJudged::Read(ErrorKind::UnexpectedEof)),
@@ -1501,12 +1460,17 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         .open(dir.join(format!("{FILE_NAME}-wal")));
     let long = long.expect("make a log");
     long.set_len(bound).expect("a log of holes");
+    long.write_all_at(&log(1, &[]), 0).expect("a sound header");
     let read = read_trees(&store, Some(&long));
     assert_eq!(
         read,
         Err(NotJudged::Log(bound)),
         "a frame more than the bound"
     );
+    let more =
+        "ALTER TABLE record ADD COLUMN more BLOB; UPDATE record SET more = x'01' WHERE rowid = 1";
+    let read = behind(&main, more).read().expect("a known root");
+    assert_eq!(counts(&read)[4..], [0, 1], "a row of 20 values");
     remove(&dir);
 }
 
@@ -1560,22 +1524,213 @@ fn on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_ord
     let moments = moments("trees-ties");
     let (roots, main) = (roots(&moments.dir), &moments.later);
     let (table, primary) = (tree(main, roots[TABLE]), tree(main, roots[PRIMARY]));
-    let entries = primary.values().filter(|node| node.leaf && node.page > 40);
+    let copied = |node: &Node, n: usize| {
+        let mut image = of(main, node.page).to_vec();
+        let at = node.pointers + 2 * n;
+        image.copy_within(at - 2..at, at);
+        image
+    };
+    let held = table.values().find(|node| node.leaf).expect("a leaf");
+    let hides = |node: &&Node, n: &usize| leaf_of(&table, &node.keys[*n]) == held.page;
+    let entries = primary.values().filter(|node| node.leaf);
     let mut entries = entries.flat_map(|node| (1..node.keys.len()).map(move |n| (node, n)));
     let (leaf, n) = entries
-        .find(|(node, n)| leaf_of(&table, &node.keys[*n]) < node.page)
-        .expect("an entry behind its row");
-    let held = &table[&leaf_of(&table, &leaf.keys[n])];
-    let mut copied = of(main, leaf.page).to_vec();
-    let at = leaf.pointers + 2 * n;
-    copied.copy_within(at - 2..at, at);
-    let swapped = exchanged(main, held, 0);
-    let read = Root::laid(main, &[(leaf.page, &copied)]).judged(PRIMARY, "an index alone");
+        .find(|(node, n)| hides(node, n) && node.keys[*n].last() != held.keys[0].last())
+        .expect("an entry of a row behind the first");
+    let hidden = copied(leaf, n);
+    let read = Root::laid(main, &[(leaf.page, &hidden)]).judged(PRIMARY, "an index alone");
     assert_eq!(counts(&read), [0, 1, 1, 1, 0, 0]);
     assert_eq!(first(&read), (held.page, PRIMARY, TreeFault::Unreached));
-    let laid = [(leaf.page, &copied[..]), (held.page, &swapped)];
-    let read = Root::laid(main, &laid).judged(PRIMARY, "the table and an index");
-    assert_eq!(counts(&read), [0, 2, 1, 1, 0, 0]);
-    assert_eq!(first(&read), (held.page, TABLE, TreeFault::Order));
+    let mut torn = of(main, held.page).to_vec();
+    let (_, at, _) = cell(&torn, 0);
+    torn[at..at + 2].copy_from_slice(&[0x81, 0]);
+    let laid = [(leaf.page, &hidden[..]), (held.page, &torn)];
+    let read = Root::laid(main, &laid).read().expect("a known root");
+    assert_eq!(read.count(TreeFault::Unreached), 1, "{read:?}");
+    assert_eq!(first(&read), (held.page, TABLE, TreeFault::Unread));
+    let behind = |node: &Node| leaf_of(&table, &node.keys[1]) > node.page;
+    let mut leaves = primary.values().filter(|node| node.leaf);
+    let leaf = leaves
+        .find(|node| behind(node))
+        .expect("a leaf ahead of its row");
+    let read = Root::laid(main, &[(leaf.page, &copied(leaf, 1))]).judged(PRIMARY, "a leaf");
+    assert_eq!(first(&read), (leaf.page, PRIMARY, TreeFault::Order));
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page() {
+    let dir = fresh("trees-sizes");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let mut draws = 1..;
+    let mut records = Vec::new();
+    for traces in [0, 240] {
+        for length in 3_905..3_935 {
+            let draw = draws.next().expect("a draw");
+            let Record::Claim(mut claim) = made(RecordKind::Claim, draw, draw) else {
+                unreachable!("a claim")
+            };
+            claim.statement = Statement::new(&"s".repeat(length)).expect("a statement");
+            let trace = TraceId::mint(claim.created_at, draw).expect("a trace");
+            claim.evidence = vec![EvidenceRef::Trace(trace); traces];
+            records.push(Record::Claim(claim));
+        }
+    }
+    for time in [
+        0,
+        1,
+        100,
+        1_000,
+        1 << 20,
+        1 << 30,
+        1 << 40,
+        1 << 50,
+        u64::MAX - 5,
+    ] {
+        let draw = draws.next().expect("a draw");
+        let Record::Event(mut event) = made(RecordKind::Event, draw, draw) else {
+            unreachable!("an event")
+        };
+        event.created_at = Timestamp::from_millis(time);
+        records.push(Record::Event(event));
+    }
+    let draw = draws.next().expect("a draw");
+    let Record::Note(mut note) = made(RecordKind::Note, draw, draw) else {
+        unreachable!("a note")
+    };
+    let subject = SubjectId::mint(note.created_at, draw).expect("a subject");
+    note.subjects = vec![subject; (MAX_BODY_LEN - 512) / 16];
+    records.push(Record::Note(note));
+    let main = write(&dir, records);
+    let table = tree(&main, roots(&dir)[TABLE]);
+    let sizes = table.values().filter(|node| node.leaf).flat_map(|node| {
+        let image = of(&main, node.page);
+        (0..node.keys.len()).map(move |n| cell(image, n).2)
+    });
+    let sizes = sizes.collect::<BTreeSet<_>>();
+    let edges = [4_061, 4_062, 8_153, 8_154];
+    assert!(sizes.last() > Some(&(MAX_BODY_LEN - 1_024)), "{sizes:?}");
+    assert!(edges.iter().all(|edge| sizes.contains(edge)), "{sizes:?}");
+    whole(
+        &Root { main, log: None },
+        "rows at each edge of what a leaf keeps",
+    );
+    remove(&dir);
+}
+
+fn lone(length: usize) -> Vec<u8> {
+    let two = |value: usize| [value >> 7 | 0x80, value & 0x7f].map(|part| part as u8);
+    let source = two(12 + 2 * length);
+    let head = [7, source[0], source[1], 1, 44, 9, 1];
+    let entry = [&head[..], &vec![b's'; length], &[2], &[7; 16], &[5]].concat();
+    let mut page = vec![0; PAGE];
+    (page[0], page[4], page[8]) = (10, 1, 4);
+    page[1_024..1_026].copy_from_slice(&two(entry.len()));
+    page[1_026..1_026 + entry.len()].copy_from_slice(&entry);
+    page
+}
+
+#[test]
+fn an_entry_longer_than_an_index_page_keeps_is_unread() {
+    let moments = moments("trees-long");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let tree = tree(main, roots["record_pending_source"]);
+    let node = tree.values().find(|node| node.leaf).expect("a leaf");
+    for (length, rowless, unread) in [(977, 1, 0), (978, 0, 1)] {
+        let read = Root::laid(main, &[(node.page, &lone(length))]).read();
+        let read = read.expect("a known root");
+        let what = format!("an entry of {} bytes", length + 25);
+        assert_eq!(read.count(TreeFault::Rowless), rowless, "{what}");
+        assert_eq!(read.count(TreeFault::Unread), unread, "{what}");
+    }
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_record_with_a_byte_behind_its_last_value_is_unread() {
+    let moments = moments("trees-behind");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    for name in [TABLE, PRIMARY] {
+        let tree = tree(main, roots[name]);
+        let mut nodes = tree.values().filter(|node| node.leaf);
+        let found = nodes.find_map(|node| {
+            let image = of(main, node.page);
+            let mut cells = (0..node.keys.len()).map(|n| two(image, node.pointers + 2 * n));
+            let at = cells.find(|at| image[*at] < 0x7f || image[at + 1] < 0x7f)?;
+            Some((node, at + usize::from(image[at] > 0x7f)))
+        });
+        let (node, low) = found.expect("a cell whose size rises in place");
+        let mut image = of(main, node.page).to_vec();
+        image[low] += 1;
+        let read = Root::laid(main, &[(node.page, &image)]).read();
+        let read = read.expect("a known root");
+        assert_eq!(read.count(TreeFault::Unread), 1, "{name}: {read:?}");
+    }
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_page_past_the_count_that_page_1_states_is_unread() {
+    let moments = moments("trees-count");
+    let mut main = moments.later.clone();
+    main[..PAGE].copy_from_slice(of(&moments.earlier, 1));
+    let count = four(&main, 28) as usize;
+    assert!(count < main.len() / PAGE && main[24..28] == main[92..96]);
+    let root = Root::new(&main, None);
+    let read = root.read().expect("a known root");
+    assert!(read.count(TreeFault::Unread) > 0, "{read:?}");
+    let engine = root.engine(ALL).map(|answer| answer.1);
+    assert!(engine != Ok(0), "the engine ends at the count");
+    main[27] ^= 1;
+    whole(&Root::new(&main, None), "a count of another change");
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_row_on_two_leaves_of_the_table_is_out_of_reach_once_for_each() {
+    let moments = moments("trees-doubled");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let (table, primary) = (tree(main, roots[TABLE]), tree(main, roots[PRIMARY]));
+    let leaf = primary.values().find(|node| node.leaf).expect("a leaf");
+    let held = leaf_of(&table, &leaf.keys[1]);
+    let mut others = table.values().filter(|node| node.leaf && node.page != held);
+    let other = others.next().expect("another leaf").page;
+    let mut copied = of(main, leaf.page).to_vec();
+    copied.copy_within(leaf.pointers..leaf.pointers + 2, leaf.pointers + 2);
+    let laid = [(leaf.page, &copied[..]), (other, of(main, held))];
+    let read = Root::laid(main, &laid).judged(PRIMARY, "a row on two leaves");
+    assert!(read.count(TreeFault::Unreached) >= 2, "{read:?}");
+    assert_eq!(first(&read).0, held.min(other).min(leaf.page), "{read:?}");
+    remove(&moments.dir);
+}
+
+#[test]
+fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
+    let moments = moments("trees-types");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let tree = tree(main, roots[PRIMARY]);
+    let mut leaves = tree.values().filter(|node| node.leaf);
+    let found = leaves.find_map(|node| {
+        let image = of(main, node.page);
+        let mut cells = (0..node.keys.len()).map(|n| two(image, node.pointers + 2 * n));
+        let at = cells.find(|at| (image[at + 1], image[at + 3], image[at + 4]) == (4, 44, 2))?;
+        Some((node, at))
+    });
+    let (node, at) = found.expect("an entry with a key of 16 bytes and a rowid of two");
+    for (what, place, kind, rowless, unread) in [
+        ("a text of the key's bytes", at + 3, 45, 1, 0),
+        ("two bytes for a rowid", at + 4, 16, 0, 1),
+    ] {
+        let mut image = of(main, node.page).to_vec();
+        image[place] = kind;
+        let read = Root::laid(main, &[(node.page, &image)]).read();
+        let read = read.expect("a known root");
+        let found = (
+            read.count(TreeFault::Rowless),
+            read.count(TreeFault::Unread),
+        );
+        assert_eq!(found, (rowless, unread), "{what}");
+        assert!(read.count(TreeFault::Unreached) > 0, "{what}");
+    }
     remove(&moments.dir);
 }

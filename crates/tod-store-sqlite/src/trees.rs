@@ -1,3 +1,5 @@
+//! `docs/decisions/609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` describes the table and index walks.
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -9,7 +11,7 @@ use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
 
 use crate::layout::APPLICATION_ID;
 use crate::rows::{four, integer, leaf, page_at, pointers, varint};
-use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk};
+use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, Walked, walk};
 
 const PAGE: usize = 4_096;
 /// SQLite's `BTCURSOR_MAX_DEPTH`.
@@ -162,9 +164,7 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     if let Some(log) = log {
         let length = log.metadata()?.len();
         if length > LOG_HEADER {
-            #[cfg(test)]
-            seam::note(seam::Read::Walk);
-            let walked = walk(log, PAGE as u64, PAIR_FRAMES).ok_or(NotJudged::Log(length))?;
+            let walked = framed(log).ok_or(NotJudged::Log(length))?;
             if walked.valid.last > 0 {
                 reader.pages = walked.valid.last.into();
             }
@@ -185,6 +185,10 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
     if i64::from(number(60)) != LAYOUT {
         return Err(NotJudged::Layout(number(60)));
     }
+    let count = u64::from(number(28));
+    if count > 0 && number(24) == number(92) {
+        reader.pages = reader.pages.min(count);
+    }
     for (tree, root) in roots(&first)?.into_iter().enumerate() {
         reader.tree(tree, root, None)?;
         for owed in std::mem::take(&mut reader.owed[tree]).into_values() {
@@ -194,6 +198,12 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
         }
     }
     Ok(reader.found)
+}
+
+fn framed(log: &File) -> Option<Walked> {
+    #[cfg(test)]
+    seam::note(seam::Read::Walk);
+    walk(log, PAGE as u64, PAIR_FRAMES)
 }
 
 fn page_size(word: [u8; 2]) -> Judged<()> {
@@ -268,7 +278,7 @@ fn fields(record: &[u8]) -> Option<Vec<Value<'_>>> {
         });
         (next, from) = (behind, end);
     }
-    Some(values)
+    (from == record.len()).then_some(values)
 }
 
 fn digest<'p>(columns: impl Iterator<Item = Value<'p>>) -> u64 {
