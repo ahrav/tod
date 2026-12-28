@@ -5,7 +5,8 @@ An open of the record store, an open of the spool and a compartment's first use 
 engine's, or is older than a frame behind it. The log and the store's file keep their bytes. This entry widens the
 first-use step of `455-the-first-use-step-requires-a-whole-log-header-at-each-count.md` for the three stores, and it
 stands under the record store's area as that entry does. It ends two sentences of
-`577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md` and changes others, and it changes one sentence or
+`577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`, widens several of
+`588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md` and changes others, and it changes one sentence or
 two of each of entries 295, 311, 348 and 349. Each is quoted whole under "The landed sentences". Where another line of
 these entries says otherwise of the first-use step than "The rule", "The rule" holds. Issue 598 holds the rule as a defect
 of the first milestone under package 1, "Records and store" (#19).
@@ -24,7 +25,8 @@ its header to the next, and the log starts anew at each.
 1. The test stands under the step's `BEGIN IMMEDIATE`, behind the landed checks of the index header, of the copied count,
    of the log's length and of a whole log header, and ahead of the step's first write of the log. Above a count of 0 it
    also stands behind the comparison of the two salts. In the record store it takes the place of #577's `numbered` and
-   stands ahead of the walk of `later_commit`.
+   stands ahead of the walk of `later_commit`. In the blob store it stands ahead of entry 588's walk of that name, at each
+   count.
 2. The test reads bytes 0 to 11 of each whole frame from the count to the file's end, one positioned read a frame, and
    refuses at the first numbered frame for which one of two holds:
    - (a) the count is 0 and the engine ignores the header, for a first word that is neither `0x377f0682` nor
@@ -37,8 +39,9 @@ its header to the next, and the log starts anew at each.
    12 bytes are zero is not numbered, so the pieces change no answer.
 4. A log shorter than 32 bytes at a count of 0 passes, as landed. A failed read of the 12 bytes or of a piece answers as
    the step's failed read of the log does. In the record store `not_as_written` gives that answer itself, and a case of
-   the spool fails such a read through an open. In the blob store no case does: `compare` takes the log's descriptor, so
-   the cases there fail the read of `not_as_written` alone.
+   the spool fails such a read through an open. In the blob store no case tells it from the walk's: a case of entry 588
+   fails each read behind the count through `compare`, where either failure gives the same answer. The cases of this entry
+   there fail the read of `not_as_written` alone.
 
 Part (a) is #577's refusal as that ticket built it, its page size among it. The record store then answers it with the
 text below, in the place of "compare the log with the engine's index".
@@ -52,8 +55,8 @@ Each has one text and names no path, no credential and no engine message:
 `<the log>` is `the store's log` in the record store, `the spool's log` in the spool and `this compartment's log` in the
 blob store. The record store and the spool answer with the unit variant `OpenError::FirstBlockNotAsWritten` of each
 crate. The blob store answers through the port: `Unavailable` with the text as its detail, and the handle is quarantined
-under the step text `find the log's first block as it was written`, which `FIRST_USE` lists. `settle` of the record store
-keeps its cleanup of an empty log away from the new variant, as from #577's.
+under the step text `find the log's first block as it was written`, the fourth of the five that `FIRST_USE` lists.
+`settle` of the record store keeps its cleanup of an empty log away from the new variant, as from #577's.
 
 The step has then written and synced nothing and runs no pass. On a stopped root each word named here ends at status 1 and
 prints `tod <word>: the stores did not open: ` and then, by the log, at a count of 0:
@@ -61,7 +64,10 @@ prints `tod <word>: the stores did not open: ` and then, by the log, at a count 
 - the record store's log: `stores: <data directory>: the record store's adapter refused the store: ` and the text at
   `tod status` and `tod replace-spool`, and the same without `stores: <data directory>: ` at `tod pause`, `tod resume`
   and `tod cancel`;
-- the spool's log: `spool: <data directory>/spool: ` and the text at `tod status` and `tod replace-spool`;
+- the spool's log: `spool: <data directory>/spool: ` and the text at `tod status` and `tod replace-spool`. Where the
+  stored cursor of `intake` or of `triage` stands past the last position that the spool holds as found, the landed early
+  check of `588-the-cursor-is-judged-against-the-spool-s-last-position-ahead.md` answers first at these two and at a
+  start, with `the stored cursor <n> stands past the last position <m>` in the text's place, and keeps every byte;
 - the log of a registered source's compartment: `stores: <data directory>/blobs: the blob of no bytes does not read back:
   unavailable: ` and the text at the same two, which read that blob.
 
@@ -109,7 +115,8 @@ holds none of them, and they stand here:
 landed refusal as one that answers ahead of it. The two sentences meet in one state alone: an earlier filling's header
 over the present filling, with enough marks of the earlier filling chained behind the live end. #577's walk refuses that
 log, and so does the test. The test answers it, since its place is the one the ticket names; both refusals order the same
-copy, and neither writes.
+copy, and neither writes. In a compartment the test stands ahead of entry 588's walk by the lead's ruling at the join of
+the two, so a log that fails both gets this entry's refusal.
 
 **The page size is part of (a) in each store.** The ticket's words name the first word alone. #577 added the page size
 in the review round behind which the ticket was written, since the engine's recovery leaves a log for either word, and the
@@ -174,11 +181,13 @@ These are warm figures of a loop, and no time of a whole first use. At frames of
 the device. Read from the code, not timed: the cold cost of a first use, on this build and on the one ahead of it, is a row
 of the device step of issue 598.
 
-What stood ahead of this build differs by store. In the spool and in a compartment the landed step read the log's header
-and, above a count of 0, the admitted frames, and nothing behind the count. In the record store the step of entry 577
-already read each whole frame behind the count, in pieces of at most 1 MiB, where the header's salts are the index's, up to
+What stood ahead of this build differs by store. In the spool the landed step read the log's header and, above a count of
+0, the admitted frames, and nothing behind the count. In a compartment the step of entry 588 already read each whole frame
+behind the count, in pieces of at most 1 MiB, where the header holds the index's salts and, at a count of 0, the engine's
+magic. In the record store the step of entry 577 already read each whole frame behind the count, in pieces of at most
+1 MiB, where the header's salts are the index's, up to
 the frame that refused. It also read the page number of each whole frame, up to the first one above 0, under a header that
-the engine ignores at a count of 0. The test's reads stand ahead of that walk. No row of the pull request's
+the engine ignores at a count of 0. The test's reads stand ahead of both walks. No row of the pull request's
 description times the record store.
 
 A hole of the file reads as zeros, and a sparse log at the frame bound holds 268,402,654 frames. Read 12 bytes at a time in
@@ -200,15 +209,17 @@ write of the service makes such a hole.
 
 A skip by the file system's own map of holes (`lseek` with `SEEK_DATA`) would pass a hole without a read of it. It is not
 built: the standard library has no safe call for it, the three adapters forbid `unsafe`, and issue 598 takes no new
-dependency. In the record store `later_commit` reads the same range again where the salts are the index's, so a skip in
-`past_zeros` alone would leave that open as slow as its walk. A written run of zeros costs by its length in any form.
+dependency. In the record store and in a compartment `later_commit` reads the same range again where the salts are the
+index's, so a skip in `past_zeros` alone would leave that open as slow as its walk. A written run of zeros costs by its
+length in any form.
 
 ## The limits
 
 The first counts are of the rig of issue 598, over logs laid outside the repository. The second are of this build, over
 logs that a scratch case laid from each store's own commits: two starts anew, each behind first commits of three sizes
 (1, 2 and 5 frames in the record store; 3 and 6 frames, and three acknowledgements of 9 frames together, in the spool; 2, 5
-and 11 frames in a compartment). "With the test off" is the same build without this rule.
+and 11 frames in a compartment). "With the test off" is the same build without this rule. A compartment's counts were read
+ahead of the join with entry 588, whose walk can refuse more of these logs, but for the fourth row of the first table.
 
 ### Opened with a loss that no read of the first block tells
 
@@ -217,7 +228,7 @@ and 11 frames in a compartment). "With the test off" is the same build without t
 | the present filling stands inside the lost block, behind an earlier filling's header | a first commit of one frame in the record store, 8 of 12 rows; 0 of 24 in the spool; commits inside a compartment's first seven frames, 12 of 48 | a first commit of one frame in the record store: 3 of 6, the other 3 refused by the engine's own read of the file; 0 of 18 in the spool; a compartment's first commit of 2 or 5 frames: 7 of 12, 4 refused by the engine's own read and 1 by the test; 0 of 6 at 11 frames |
 | an earlier header, with a part of the next filling behind it that holds no frame's first 12 bytes; the engine admits earlier frames and the pass copies them | 6 of 2,006 tails of a volume that does not keep the header's sync; 158 with the test off | record store 0 of 800, and 0 with the test off; spool 46 of 1,732 and 318; compartment 1 of 4,164 and 3 |
 | a whole header that the engine takes and that is not the one written, ahead of a numbered frame at a count of 0, with a changed word at bytes 12 to 15 or a changed second salt under a fitting sum; laid over a log of one commit | not laid | the commit is gone in 12 of 12 in each store |
-| the same header over the log of several commits | not laid | the spool and a compartment open 12 of 12 and empty the log, with the commits that the main file lacks gone in 6; the record store opens 6 of 12, with 3 such, and #577's walk refuses 6 |
+| the same header over the log of several commits | not laid | the spool opens 12 of 12 and empties the log, with the commits that the main file lacks gone in 6; the record store opens 6 of 12, with 3 such, and #577's walk refuses 6; a compartment, read behind the join, opens 18 of 18 with a changed second salt, and entry 588's walk refuses 18 of 18 with a changed word |
 | a header of fresh salts under a fitting sum, with the frames outside its window (65,537 or 2^31 above it, or 1 below) | not laid | opens 18 of 18 in each store and empties the log, with the commits that the main file lacks gone in 9 |
 
 - The third row is a class, and the log of one commit is its laid case. The frame's first salt equals such a header's, so
@@ -472,14 +483,43 @@ still open.
   handle whose fault carries one of the block's three step texts, `empty the compartment's log`, `sync the compartment's
   log` and `compare the log with the engine's index`, answers that quarantine for a compartment whose block has not passed
   on the handle, an unopened one among them, ahead of any open, block or statement, as a put does: `Unavailable` with the
-  detail `the handle is quarantined by its first fault:` and the fault." Now: one of four step texts, with `find the log's
-  first block as it was written`.
+  detail `the handle is quarantined by its first fault:` and the fault." Now: one of five step texts, with entry 588's
+  `find no whole commit behind a frame that fails` and with `find the log's first block as it was written`.
 - The same entry, line 393: "Where the fault's step is one of the block's three, a `get` of a compartment whose block has
-  not passed on the handle answers the quarantine and opens nothing." Now: one of the block's four.
+  not passed on the handle answers the quarantine and opens nothing." Now: one of the block's five.
 - `349-the-first-open-compares-the-log-with-the-engine-s-index.md`, lines 257 to 259, a clause: "a log header whose one
   salt differs and whose checksum holds, the first salt in one leg and the second in the other (each refused behind the
   header's one read; `first` alone)". Now: the first open is refused as landed. The made header also holds a page size of
   4,095 or 4,097, so the later open is refused by part (a), and both files keep their bytes.
 
-The tickets of the spool's walk (#587) and of a compartment's (#588) stood as drafts when this entry was written. The
-later of each pair to land joins the two rules and quotes the other's sentence on a block that holds the log's header.
+### Entry 588, on a compartment's first use
+
+Its lines are those at commit `fa3ad0722cd6`.
+
+- Lines 19 to 20: "`compare` walks under the block's `BEGIN IMMEDIATE`, behind the landed checks of the index header, of
+  the log's length and of the log header, and ahead of its first write of the log." Now: and behind this entry's test.
+- Lines 22 to 23: "At a count of 0 the block passes as landed where the log header's salts are not the index's, or where
+  its first word is neither `0x377f0682` nor `0x377f0683`, the two values of the engine's magic." Now: it passes there
+  where the test refuses nothing.
+- Lines 43 to 44, a clause: "under a fourth step text of `FIRST_USE`, `find no whole commit behind a frame that fails`."
+  Now: that text is the fifth of five, in the order in which a first use runs the steps.
+- Lines 96 to 98: "The block passes that log as landed, and a first use still empties it: the last row but one of the first
+  table below." "The refusal of a first block that is not the present filling's is a ticket of its own across the three
+  stores." Now: this entry is that ticket, and the test refuses that log at its first numbered frame.
+- Line 129, a row of the first table: "| the log's first 32, 512 or 4,096 bytes zero | opens with every blob of the log
+  gone, as the landed step does | 2 of 2 | 30 of 30 |". Line 130, the row behind it: "| an earlier filling's first 512 or
+  4,096 bytes back on a log that started anew, cut at its live end | opens with every blob of the filling gone, as the
+  landed step does | not laid | 10 of 10 |". Now: the test refuses each where a numbered whole frame of the present
+  filling stands behind the lost bytes.
+- Lines 162 to 163: "The refusal is the later ticket's on the log's first block." Now: the test refuses such a log, or the
+  engine's own read of the file answers `Damaged` ahead of it, by "The refusals".
+- Lines 164 to 165: "An earlier filling's first block on a log that keeps that filling behind its live end is refused, 10 of
+  10, since the earlier filling's marks chain." Now: the test refuses it first.
+- Lines 168 to 169: "Issue 598 takes the log's first block." Now: by part (a) the test refuses a header with the magic and
+  a page size that the engine ignores.
+- Line 204: "Now: the block has four step texts, and the fourth is `find no whole commit behind a frame that fails`." Now:
+  it has five.
+- Line 235: "one of the block's four." Now: one of the block's five.
+
+The ticket of the spool's walk (#587) stands as a draft. The later of that ticket and this one to land joins the two rules
+and quotes the other's sentence on a block that holds the log's header.

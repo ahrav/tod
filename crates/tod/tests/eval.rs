@@ -2,10 +2,24 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use tod_sim::eval::replay::{Memory, read_directory, summary};
-use tod_sim::eval::version::{DoNothing, Scripted, Version};
+use tod_sim::eval::version::{Scripted, Version};
+
+#[path = "p7/hosting.rs"]
+mod hosting;
+#[path = "p7/jobs.rs"]
+#[allow(dead_code, reason = "the version runs a part of the mounted world")]
+mod jobs;
+#[path = "p7/peer.rs"]
+#[allow(dead_code, reason = "the version runs a part of the mounted world")]
+mod peer;
+#[path = "p7/version.rs"]
+mod version;
+#[path = "p7/world.rs"]
+#[allow(dead_code, reason = "the version runs a part of the mounted world")]
+mod world;
 
 fn version() -> Box<dyn Version> {
-    Box::new(DoNothing)
+    Box::new(version::Agent { world: 0 })
 }
 
 fn cases_dir() -> PathBuf {
@@ -481,8 +495,15 @@ mod acceptance {
                 }
             }
 
+            const LANDED: [&str; 1] = [r#"tod-verdict {"case": "dev-q0", "verdict": "quiet"}"#];
+            const TYPED: [&str; 3] = [
+                r#"tod-verdict {"case": "p7-d0", "verdict": "new"}"#,
+                r#"tod-verdict {"case": "p7-q0", "verdict": "quiet"}"#,
+                r#"tod-verdict {"case": "p7-r0", "verdict": "repeat"}"#,
+            ];
+
             #[test]
-            fn eval_replay_ends_zero_with_its_summary_and_no_verdict_line() {
+            fn eval_replay_ends_zero_with_a_verdict_line_for_each_judged_case() {
                 let dir = dir();
                 let runs = [
                     (1, Some("reset")),
@@ -495,16 +516,27 @@ mod acceptance {
                 for (threads, word) in runs {
                     let summary = match word {
                         Some(word) => format!(
-                            "eval::replay: dir={dir:?} memory={word} cases=3 judged=0 unreplayable=0"
+                            "eval::replay: dir={dir:?} memory={word} cases=3 judged=1 unreplayable=0"
                         ),
-                        None => r#"eval::replay: dir="tests/eval_cases" memory=reset cases=3 judged=0 unreplayable=0"#.to_owned(),
+                        None => r#"eval::replay: dir="tests/eval_cases" memory=reset cases=3 judged=1 unreplayable=0"#.to_owned(),
                     };
                     let vars = Setting {
                         cases: word.map(|_| dir.as_path()),
                         memory: word,
                         cwd: None,
                     };
-                    ends_zero((REPLAY, threads), vars, &[], &summary);
+                    ends_zero((REPLAY, threads), vars, &LANDED, &summary);
+                    let dir = dir.with_file_name("eval_cases_p7");
+                    let summary = format!(
+                        "eval::replay: dir={dir:?} memory={} cases=3 judged=3 unreplayable=0",
+                        word.unwrap_or("reset")
+                    );
+                    let vars = Setting {
+                        cases: Some(&dir),
+                        memory: word,
+                        cwd: None,
+                    };
+                    ends_zero((REPLAY, threads), vars, &TYPED, &summary);
                 }
             }
 
