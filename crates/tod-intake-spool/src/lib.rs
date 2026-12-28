@@ -200,6 +200,7 @@ struct Indexed {
     index: Option<File>,
     lowered: bool,
     faulted: bool,
+    /// Handles that share `fault_flag` report faults recorded by `Indexed::mark` through `is_dead`.
     fault_flag: Arc<AtomicBool>,
     gate: Option<std::thread::ThreadId>,
     /// `queue` stores each waiting append's thread ID in `gate` request order.

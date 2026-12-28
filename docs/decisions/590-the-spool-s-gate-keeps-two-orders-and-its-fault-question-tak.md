@@ -149,6 +149,13 @@ a scratch copy.
 | none | `an_append_that_stands_back_takes_the_free_gate_at_its_timeout` | an append that stood back and answers busy at its timeout |
 | none | `two_waiting_acks_each_take_a_release` | a count of waiting acknowledgements that never passes 1 |
 | none | `an_append_whose_time_passed_at_the_gate_tries_the_engine_s_lock_once` | a second clock for the tries on the engine's lock |
+| none | `a_question_inside_the_close_of_a_handle_s_connection_reads_false_and_true_behind_the_call` | a handle's flag stored ahead of the close of its connection |
+| none | `a_question_inside_the_call_whose_fault_marks_the_file_reads_true_on_each_handle` | a file's flag stored at the end of the call that marks the file |
+| none | `a_waiting_ack_goes_on_where_the_gate_s_holder_unwinds_beside_a_waiting_append_and_alone` | a wake that reaches one waiter where the holder ends by a panic; a wake there only where an append waits |
+| none | `a_read_at_a_gate_that_no_thread_gives_back_answers_and_queues_nothing` | a read that takes the gate |
+| none | `an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_through_every_wake` | a timeout that a wake restarts |
+| none | `an_ack_that_answers_busy_at_a_held_gate_leaves_the_other_waiting_ack_counted` | a count of waiting acknowledgements that is taken down twice |
+| none | `a_last_close_whose_sync_fails_and_whose_restore_is_refused_leaves_the_file_s_flag_standing` | a file's flag that a later mark clears |
 
 A flag stored at a call's end alone is red in the two landed cases of a lowered handle and in the row `poll-first`
 below. A file's flag that is never set is red in the landed case
@@ -160,12 +167,14 @@ row `poll-first`. B1 has one append that asks ahead of the acknowledgement and t
 it, an acknowledgement in the order of asking takes the first release too, and a wake that reaches one waiter reaches
 it first.
 
-Six cases need a process in which no other case releases a gate, since every spool file of a process shares `RELEASED`.
-B5, the third scene of B3 and the case of the append that stands back until its timeout free the gate by hand with no
-wake. The red runs of G7, B1 and B2 need a waiter that no other release wakes. Nextest gives each case a process of its
-own, and the six are judged there. Under plain `cargo test` a sibling case's release can wake such a waiter early. B5
-can then fail on correct code, and each of the others can pass without the step that it holds. So a run of that form is
-no verdict on them. The system can also wake a waiter with no notification, and no case rules that out.
+Seven cases need a process in which no other case releases a gate, since every spool file of a process shares
+`RELEASED`. B5, the third scene of B3 and the case of the append that stands back until its timeout free the gate by
+hand with no wake. The red runs of G7, B1, B2 and
+`a_waiting_ack_goes_on_where_the_gate_s_holder_unwinds_beside_a_waiting_append_and_alone` need a waiter that no other
+release wakes. Nextest gives each case a process of its own, and the seven are judged there. Under plain `cargo test` a
+sibling case's release can wake such a waiter early. B5 can then fail on correct code, and each of the others can pass
+without the step that it holds. So a run of that form is no verdict on them. The system can also wake a waiter with no
+notification, and no case rules that out.
 
 Two landed cases change:
 
