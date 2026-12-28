@@ -32,14 +32,23 @@ any other count prints `usage: tod check <root>` at status 2, with nothing on st
    that the root names with the one that the lock holds. Then it reads the entry beside the path that the system gives for
    the locked directory: a root given through a link has its mark there. A mark that is laid behind these reads goes unseen.
 4. *The list.* It takes the main files that a start lists, from `setup::every_main_file`: the compartments', the record
-   store's and the spool's.
-5. *The first look.* It reads the inode, the length and the time of change of the record store's main file, of its log and
-   of its index file (`stores::stamps`).
+   store's and the spool's. Then it opens `records` once beneath the locked directory, with `READ_FLAGS`, and that entry
+   has to be a directory. From here on each file of the record store is named through that descriptor. An absent `records`
+   is no end yet.
+5. *The first look.* It reads the inode, the length and the time of change of the record store's main file, of its log, of
+   its index file and of its rollback journal (`stores::stamps`). Then it opens each present main file, log and index file
+   of each listed pair once, with `READ_FLAGS`, and closes it. An absent one is no fault here. The word keeps the first that
+   does not open as a regular file, and answers it in step 7. Beside each other listed main file it reads the journal's name
+   too, by metadata alone.
 6. *The four reads.* It runs `cover`, `index`, `tail` and `rows` over each pair of the list, through
    `HostFns::read_pairs`. Where one tells, the word ends there, ahead of the walk.
 7. *The walk.* It opens the record store's main file and its log for reading, with `READ_FLAGS`, which follow no link, and
-   hands both to `read_trees`. Each has to be a regular file. With no log it hands over the main file alone.
-8. *The second look.* It reads the three names of step 5 again. Where one moved, the root is not judged.
+   hands both to `read_trees`. Each has to be a regular file. With no log it hands over the main file alone. Where step 5
+   kept a failed open, or else found an entry at a journal's name, the word ends behind the open of the main file and walks
+   nothing.
+8. *The second look.* It reads the four names of step 5 again. It holds the stamps of the two files that step 7 opened
+   against the first look's, where a log that is absent on both sides counts as equal. And it reads that the name `records`
+   still gives the directory of step 4, by device and inode. Where one moved or differs, the root is not judged.
 
 Steps 1 to 3 are the five steps of `leased` and one read more, in a function of the word's own. The read more is the last of
 step 3. `leased` needs none there, since the stores' open behind it refuses a root that is a link. `leased` drops the logs'
@@ -53,6 +62,10 @@ descriptor. A directory that another program puts at that path for the time of t
 gives no path for the descriptor, as off Linux or with no procfs, the word ends with
 `the stores did not open: the root: <kind>`, with the kind of the failed lookup.
 
+Behind the list two names are left. The descriptor of the lock names `records` itself and the files of `blobs` and `spool`:
+a listed path has to be opened beneath the locked directory, whatever stands at the root's name by then. The descriptor of
+`records` names the record store's files, so that both looks, the reads and the walk reach one directory.
+
 A root given through a link is judged at the directory that the link names, since the lock holds that directory and every
 open goes beneath it. `tod status` refuses such a root.
 
@@ -60,6 +73,16 @@ The lock keeps a start and each other word off, and no other program. That is wh
 weighed was a sole write lease on each file, as the step of
 `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md` takes it. It stands in a build with the feature
 `host-os` alone and needs the host's lease setting. No other store's files are compared.
+
+What steps 4 to 8 tie, and to what:
+
+- The two files of the walk are tied to the first look by their own stamps, read from the opened handles.
+- The four reads open the files by name once more. For the record store each name goes through the descriptor of step 4, so
+  they read files of the directory that the walk reads, and the second look tells a file there that moved. The word reads
+  no stamp of the handles that they open.
+- The tie of a directory is claimed for `records` alone. The names of `blobs` and `spool` are followed anew at each open.
+
+None of this is a picture of the files at one moment.
 
 ## The ends
 
@@ -71,7 +94,7 @@ nothing on standard output. No line holds a key or a path.
 | whole | 0 | `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` |
 | torn | 1 | `tod check: records=torn tree=<tree> page=<n> class=<class> bounds=<n> order=<n> rowless=<n> unreached=<n> twice=<n> unread=<n>` |
 | a pair told | 1 | `tod check: <store>: ` and the text of `stores::Error::Told`, where `<store>` is `records`, `blobs` or `spool` |
-| not judged | 1 | `tod check: not judged: ` and one of `no record store`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |
+| not judged | 1 | `tod check: not judged: ` and one of `no record store`, `a rollback journal`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |
 | the mark stands, or the root no longer names the locked directory | 1 | `tod check: the stores did not open` |
 | the lock or the list fails | 1 | `tod check: the stores did not open: the root: <kind>` |
 | a held root | 3 | `tod check: the root is not stopped: another process holds its lease` |
@@ -91,10 +114,21 @@ add a member behind the last one. It changes none that stands.
 - A told pair names its store and no compartment. The text for `index` and `tail` is the longer one of
   `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`.
 
-A root whose walk is not judged never reads as whole. An absent main file is `no record store`, and an absent log is no
-fault. Any other failed open, a link at one of the two names among them, is `a read failed: <kind>`. So is a directory, a
-pipe or a device at one of them, as `invalid input parameter`: the four reads are silent on such a log, and the reader takes
-one that states no length for no log. A file that changed under the walk is told ahead of what the walk answered.
+A root whose walk is not judged never reads as whole. An absent main file is `no record store`, and an absent log or index
+file is no fault. Any other failed open, a link at one of the three names of a listed pair among them, is
+`a read failed: <kind>`. So is a directory, a pipe or a device at one of them, as `invalid input parameter`: the four reads
+are silent on such a pair, and the reader takes a log that states no length for no log. The opens of step 5 stand ahead of
+the four reads, and their answer stands behind them: a pair that is told, and `no record store`, come ahead of it. A file
+that changed under the walk is told ahead of what the walk answered.
+
+`a rollback journal` is any entry at the name of a listed main file with `-journal` behind it, of any kind and length: the
+open of each of the three stores refuses one, and the engine plays a hot one back into the main file at its first read. The
+word reads the entry's metadata, and neither plays nor removes it. A told pair and `no record store` come ahead of this end.
+A journal of the record store that appears between the two looks is a file that changed under the walk.
+
+A link at `records` behind the list is `a read failed: <kind>`. A directory that takes the place of `records` behind its
+open and stays is a file that changed under the walk. No line holds the descriptor's number: a told pair of the record store
+is named `records`.
 
 ## No other caller
 
@@ -110,22 +144,32 @@ condition stays with the decision panel.
 
 They stand in `crates/tod/tests/serve.rs`, in the module `the_word_check_on_a_stopped_root`, over the built binary. Each run
 of the word compares every entry of the case's directory ahead of it and behind it: its name, its mode, its length, its
-times of write and of change, and its bytes.
+times of write and of change, and its bytes. Two cases change entries while the word stands at one of its calls, under a
+tracer (`stepped`). Their comparison leaves out the lengths and the times of the directories, which the case itself moves.
 
 | Case | What it holds |
 |---|---|
 | `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` | a root at rest; one with a row that stands in the log alone, beside an index file; the rows and the indexes by the engine's count on a copy; a full device as standard output; no root and two roots |
-| `a_torn_root_ends_at_status_1_with_its_lowest_faulted_page_and_the_six_counts` | beside a log with frames: the later image of the one leaf of `record_delivery` under the earlier main file, and six edited pages, so that each class and the table lead a line once |
+| `a_torn_root_ends_at_status_1_with_its_lowest_faulted_page_and_the_six_counts` | beside a log with frames: the later image of the one leaf of `record_delivery` under the earlier main file, and six edited pages, so that each class and the table lead a line; in a root with no row and no log, a table page of 682 cells, which the class `unread` leads |
+| `a_root_torn_on_two_pages_ends_with_the_lower_page_and_its_tree` | an index leaf and a table leaf of a higher page number, each with two cells exchanged: the line names the lower page and its tree |
 | `a_told_pair_of_each_store_ends_with_the_landed_text_ahead_of_the_walk` | a later main file beside an earlier log that `rows` tells and in which the reader finds a fault; a compartment and the spool told by `cover` |
+| `told_pairs_of_three_stores_end_with_the_name_of_the_one_a_start_lists_first` | a compartment, the record store and the spool told at once: each line names the first in a start's order |
 | `a_held_a_marked_an_absent_and_a_linked_root_end_each_with_its_line` | the lock held; the mark beside the root, beside a link and beside a link's target; a whole root through a link, by the whole line; an absent root; a root that its group can write to; a link at `records` |
-| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, a link and a pipe with no writer at each of the two names and a directory at the log's among them, each beside a control that ends at status 0; a directory that holds no store |
-| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps; no use of the root as given behind the comparison of step 3, and none of the locked directory's own path behind the list; the walk's answer used behind the second look alone; the one caller; twelve wrong forms refused, each by the step or the name that it breaks |
+| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, a link and a pipe with no writer at each of the two names, a directory at the log's, a page count one above the file's beside no log, and a rollback journal among them, each beside a control that ends at status 0; a directory that holds no store |
+| `a_main_file_none_may_write_is_walked_and_a_pipe_at_the_log_s_name_is_a_failed_read` | a main file of mode 0400 reads as whole; a pipe at the log's name |
+| `the_word_reads_the_directory_it_opened_at_records_and_tells_what_took_its_place` | under the tracer: another store at `records` for the time of the two opens, which the word does not read; one that stays; a link behind the list; a log that stands for the time of its open alone; another store for the time of the four reads, which still tell the first; no `records`, with and without a told spool |
+| `an_entry_that_is_no_file_at_a_name_of_a_listed_store_is_a_failed_read` | a link and a directory at the name of the record store's index file; a directory at each of the three names of a compartment and of the spool, at the index file's beside a pair that `cover` tells without it; a told pair and an absent main file, each ahead of a directory at the record store's index; no index file, as the control |
+| `a_rollback_journal_beside_a_listed_main_file_is_not_judged` | an empty file and a link to nothing at the journal's name of the record store, of a compartment and of the spool; a journal that appears ahead of the second look, under the tracer; a told pair and an absent main file, each ahead of a journal |
+| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps; no use of the root as given behind the comparison of step 3, and none of the locked directory's own path behind the list; the walk's answer used behind the second look alone; the reader's bare name in every crate's sources, which stand for the word's call and the adapter's export alone, and inside `trees.rs` no second call by the reader's name; twelve wrong forms refused, each by the step or the name that it breaks |
 
-In `crates/tod/src/stores.rs`, `a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told` holds what a look
+In `crates/tod/src/stores.rs`, `a_moved_inode_length_or_time_of_change_of_each_of_the_four_names_is_told` holds what a look
 reads at each name, on files whose time of write is an old one, and that a longer and a replaced file read otherwise.
+`a_handle_opened_in_another_directory_reads_another_stamp_behind_equal_names` holds that a file opened while another
+directory stands at the name has a stamp of its own, where the names read equal ahead of the move and behind it, and what
+`stands_at` answers for each entry at the name.
 `a_locks_path_names_the_locked_directory_behind_a_rename` holds the path of the lock's descriptor. In
-`crates/tod/src/cli.rs`, `the_word_check_takes_one_root_and_is_no_command` holds the line of words. No case changes a file
-while the word walks: that the word compares its two looks, and what it answers then, stands by the sources alone.
+`crates/tod/src/cli.rs`, `the_word_check_takes_one_root_and_is_no_command` holds the line of words. No case writes into a
+file while the walk reads it: that the stamps of the main file, the log and the index file move then stands by the unit case.
 
 ## Limits
 
@@ -138,16 +182,26 @@ while the word walks: that the word compares its two looks, and what it answers 
   stands among the whole lines of the private sink. A copy taken under a running service can differ in each and pass. The
   two pages say so beside the word, until a later ticket adds those reads behind the walk.
 - A picture of a whole volume at one moment stays outside until a row on a device stands for it.
-- `read_pair` answers nothing where it cannot read, as at an index file that does not open or a directory at its name, and the
-  word does not tell that from silence.
+- `read_pair` answers nothing where it cannot judge, and the word does not tell that from silence. Behind step 5 what is left
+  of it is a file that opens and still gives the four reads nothing to judge, such as a read that fails behind a good open, a
+  first page that states no page size, an index file whose counts do not fit the log, or a log above their bound of 2^20
+  frames. An entry of the spool or of a compartment that changes between step 5 and the four reads goes unseen too, since
+  the second look reads the record store's names alone.
 - The comparison of steps 5 and 8 misses a write inside the clock's tick of a file's last change.
-- That comparison reads names and not the opened files, and the list alone reads that `records`, `blobs` and `spool` are
-  directories. A program that puts a link or another directory at one of them behind the list, and undoes it ahead of the
-  second look or has it stand from the first look on, goes unseen.
-- The word reads no rollback journal. The stores' open refuses each entry at the name `store.db-journal`, so a start or
-  `tod status` can refuse a root that the word called whole.
+- The list alone reads that `blobs` and `spool` are directories. A program that puts a link or another directory at one of
+  them behind the list goes unseen: step 5 and the four reads then read what stands there. A directory that takes the name
+  `records` between the list and its open in step 4 is the one that the word judges.
+- An entry that comes and goes between the two looks goes unseen where no open of the walk met it. So does a journal that is
+  laid beside the spool's or a compartment's main file behind step 5.
+- Of a rollback journal the word reads that its name holds an entry, and nothing that the journal holds.
+- It passes a record log with one changed frame. It walks the trees as the log's valid frames lay them over the main file, and
+  judges no frame behind the log's valid end. Where a later commit stands behind the changed frame, `tod status` refuses the
+  root. Where the changed frame is the last and no index file stands, `tod status` passes it too.
+- It passes a record log whose whole commits stand behind a frame that fails, for the same reason. The open of `tod status`
+  refuses it by `577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`. By an outside reading on kept roots,
+  42 of 60 faulted roots that `tod status` refuses read whole at status 0 of this word. So `tod status` is read behind it.
 - Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the opens of the four reads and of step 7 follow a link and can
-  wait on a pipe. No target that the repository checks is one.
+  wait on a pipe. No target that the repository checks is one. The opens of steps 4 and 5 do the same there.
 - The word prints nothing until it ends, and nothing bounds its time. It holds the lock for all of it, and a start waits
   for that lock by `LEASE_TRIES` pauses alone, so a start beside a long walk can be refused.
 - Its memory grows with the rows. For each pair of a row and an index that owes the row an entry, the walk holds one entry of
@@ -329,4 +383,6 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - The reads across the stores and the sink that "Limits" names, behind the walk.
 - A progress line, a walk under the mark and a root of another layout.
 - A change of what the service's own surface says of a stalled root.
+- A third answer of `read_pair`, told, silent or not judged, which a start and each other word would take too.
+- One descriptor each for `blobs` and `spool`, as step 4 has one for `records`.
 - A play of the runbook's lines on the word.

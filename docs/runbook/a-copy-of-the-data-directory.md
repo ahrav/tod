@@ -182,8 +182,9 @@ Good end: status 0. Where it answers `File exists`, an entry stands at that name
 and go on with the act that sent you here. Any other end: stop with the new unit held off, and take no further copy, since
 nothing shows that this root has its mark.
 
-- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Go on with "Which
-  root serves".
+- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Status 0 says that
+  the record store's trees are whole and does not say that a start admits the root: `tod status` is read behind this word. Go
+  on with "Which root serves".
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
   of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
