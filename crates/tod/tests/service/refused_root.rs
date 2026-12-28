@@ -243,6 +243,15 @@ fn k4_a_refused_sink_keeps_each_store_and_a_refused_root_keeps_the_sink_s_part_l
     case.finish();
 }
 
+#[test]
+fn k4_a_refused_root_is_named_ahead_of_a_sink_that_does_not_open() {
+    let case = two_lives("refused-ahead-of-sink", RECORDS);
+    let mut masked = laid(&case);
+    masked.masked = Some((data(&case).join(SINK), 0o400));
+    refused(&case, &masked, &above(&case));
+    case.finish();
+}
+
 fn level(case: &Case) -> i64 {
     let main = data(case).join(RECORDS).join(tod_store_sqlite::FILE_NAME);
     let store = rusqlite::Connection::open(main).expect("a connection of the case");

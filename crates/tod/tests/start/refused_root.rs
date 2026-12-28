@@ -180,3 +180,46 @@ fn k11_a_start_with_no_configuration_keeps_each_file_of_a_configured_root() {
     refused_by_the_cap(&case, "unconfigured");
     case.finish();
 }
+
+#[test]
+fn k11_a_start_with_no_configuration_is_refused_by_the_cap_ahead_of_a_sink_that_does_not_open() {
+    let case = killed("refused-cap-sink");
+    let sink = part(&case, SINK);
+    std::fs::write(&sink, br#"{"key":"torn"#).expect("a part line");
+    let line = format!(
+        "stores: {}: {OTHER_CAP}{CAP}",
+        part(&case, RECORDS).display()
+    );
+    let mut laid = laid(&case);
+    laid.masked = Some((sink, 0o400));
+    laid.refuses_two_starts(&case, &line, || child_start(&case, "unconfigured"));
+    case.finish();
+}
+
+#[test]
+fn k11_a_configured_start_keeps_each_file_of_a_root_of_intake_alone() {
+    let case = Case::new("refused-intake-alone");
+    assert!(started(&case, Names::default()), "a first start");
+    let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let lowered = run_keeping(&main, "UPDATE meta SET form_level = 2");
+    assert_eq!(lowered, 1, "the meta row");
+    std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
+    let found = "the root holds intake alone, and a configured service needs a fresh root";
+    let line = format!("stores: {}: {found}", part(&case, RECORDS).display());
+    let laid = Laid::of(&case);
+    laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
+    case.finish();
+}
+
+#[test]
+fn k5_a_start_that_the_sink_refuses_stores_no_connection_row() {
+    let case = without_connections("refused-sink-rows");
+    let sink = part(&case, SINK);
+    let found = "the destination file could not be opened: Permission denied (os error 13)";
+    let line = format!("sink: {}: {found}", sink.display());
+    let mut laid = laid(&case);
+    laid.masked = Some((sink, 0o400));
+    laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
+    assert_eq!(connections(&case), 0);
+    case.finish();
+}
