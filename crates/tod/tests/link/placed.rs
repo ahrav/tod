@@ -3,7 +3,7 @@ use std::net::TcpStream;
 
 use tod::link::{BODY_MAX, LinkFrame, TurnEnd, write_answer};
 
-use super::agent::{self, Act};
+use super::agent::{self, Act, STREAM_REQUEST as ASKED};
 use super::support::Case;
 use super::{
     DOCUMENT, Linked, REFUSED, TOO_LARGE, assert_answer, closed, expected_end, fifo, guarded,
@@ -11,7 +11,6 @@ use super::{
 };
 
 const LIMIT: [&str; 2] = ["--output-limit", "2000"];
-const ASKED: &str = r#"{"model":"other","max_tokens":2001,"stream":true,"messages":[]}"#;
 const SHAPED: &str =
     r#"{"max_tokens":2000,"messages":[],"anthropic_version":"bedrock-2023-05-31"}"#;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"é"}],"usage":{"output_tokens":3}}"#;
