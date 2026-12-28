@@ -1073,10 +1073,12 @@ fn a_child_pointer_that_leads_astray_ends_as_a_counted_fault() {
         ("page 0", 0, TreeFault::Unread),
         ("a page of another type", roots["meta"], TreeFault::Unread),
     ];
+    let mut counted = of(main, 1).to_vec();
+    counted[27] ^= 1;
     for (what, child, class) in shapes {
         for main in [main, &longer] {
             let laid = led(main, one, 0, child);
-            let log = log(last as usize, &[&[(one.page, &laid)]]);
+            let log = log(last as usize, &[&[(1, &counted), (one.page, &laid)]]);
             let read = Root::new(main, Some(log)).read().expect(what);
             let of_class = CLASSES.map(|one| u64::from(one == class));
             assert_eq!(counts(&read)[4..], of_class[4..], "{what}");
@@ -1691,16 +1693,25 @@ fn a_row_on_two_leaves_of_the_table_is_out_of_reach_once_for_each() {
     let moments = moments("trees-doubled");
     let (roots, main) = (roots(&moments.dir), &moments.later);
     let (table, primary) = (tree(main, roots[TABLE]), tree(main, roots[PRIMARY]));
-    let leaf = primary.values().find(|node| node.leaf).expect("a leaf");
-    let held = leaf_of(&table, &leaf.keys[1]);
-    let mut others = table.values().filter(|node| node.leaf && node.page != held);
-    let other = others.next().expect("another leaf").page;
+    let short = |node: &&Node| {
+        let image = of(main, node.page);
+        node.leaf && (0..node.keys.len()).all(|n| cell(image, n).2 <= 4_061)
+    };
+    let held = table.values().find(short).expect("a leaf with no chain");
+    let mut leaves = table.values().filter(|node| node.leaf);
+    let other = leaves.next_back().expect("another leaf").page;
+    let entries = primary.values().filter(|node| node.leaf);
+    let mut entries = entries.flat_map(|node| (1..node.keys.len()).map(move |n| (node, n)));
+    let (leaf, n) = entries
+        .find(|(node, n)| leaf_of(&table, &node.keys[*n]) == held.page)
+        .expect("an entry of the leaf's rows");
     let mut copied = of(main, leaf.page).to_vec();
-    copied.copy_within(leaf.pointers..leaf.pointers + 2, leaf.pointers + 2);
-    let laid = [(leaf.page, &copied[..]), (other, of(main, held))];
+    let at = leaf.pointers + 2 * n;
+    copied.copy_within(at - 2..at, at);
+    let laid = [(leaf.page, &copied[..]), (other, of(main, held.page))];
     let read = Root::laid(main, &laid).judged(PRIMARY, "a row on two leaves");
-    assert!(read.count(TreeFault::Unreached) >= 2, "{read:?}");
-    assert_eq!(first(&read).0, held.min(other).min(leaf.page), "{read:?}");
+    assert_eq!(read.count(TreeFault::Unreached), 2, "{read:?}");
+    assert_eq!(first(&read), (held.page, PRIMARY, TreeFault::Unreached));
     remove(&moments.dir);
 }
 
