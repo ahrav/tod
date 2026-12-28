@@ -670,6 +670,163 @@ mod tests {
 
     #[cfg(feature = "host-os")]
     #[test]
+    fn an_interrupted_scope_lookup_refuses_and_keeps_the_spool_s_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, SqliteStore, judge_with};
+        use crate::load;
+        use rusqlite::{Connection, config::DbConfig};
+
+        const COUNTING: i64 = i64::MAX / 2;
+        const OFF: i64 = -1;
+
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-interrupted-scope").expect("a new scratch directory");
+        let (run, opened) = load::open_on_host(case.path()).expect("a built root");
+        let cursor = load::cursor(&*opened.records).expect("the cursor");
+        drop(opened);
+        let data = run.path().join("var/tod/data");
+        let spool = data.join(SPOOL);
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let edit = Connection::open(&main).expect("the spool");
+        edit.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        let version: i64 = edit
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        edit.pragma_update(None, "user_version", version).unwrap();
+        drop(edit);
+        let log = spool.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the spool"));
+        let before = files();
+        assert!(before[1].len() > 32, "a log with frames");
+        let judged = judge_with(
+            &data,
+            fs::metadata(&data).unwrap().uid(),
+            &load::host_clock(),
+            stores::lock(&data).expect("the lease"),
+            HostFns::system(),
+            |data, clock| {
+                let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
+                drop(records);
+                let mut db =
+                    Connection::open(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME)).unwrap();
+                let left = Arc::new(AtomicI64::new(OFF));
+                let steps = left.clone();
+                db.progress_handler(1, Some(move || steps.fetch_sub(1, Ordering::Relaxed) == 0))
+                    .unwrap();
+                let records = SqliteStore::from_connection(db, clock).unwrap();
+                let cursor = load::cursor(&records).expect("the cursor");
+                let scope = Key::Scope(cursor.scope);
+                assert!(matches!(records.get(&scope), Ok(Some(_))), "the scope");
+                left.store(COUNTING, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_ok());
+                let first = COUNTING - left.swap(OFF, Ordering::Relaxed);
+                assert!(first > 0, "the cursor's lookup calls the handler");
+                left.store(first, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_ok(), "the first lookup passes");
+                assert!(records.get(&scope).is_err(), "the second lookup fails");
+                assert!(records.fault().is_none());
+                assert!(matches!(records.get(&scope), Ok(Some(_))), "the scope");
+                left.store(first, Ordering::Relaxed);
+                Ok(stores::Stores { records, blobs })
+            },
+            |_| Ok(()),
+        );
+        let result = judged.map(drop);
+        assert!(
+            files() == before,
+            "the interrupted lookup of the scope must keep the spool's main file and log"
+        );
+        let refused = result.expect_err("an interrupted lookup of the scope ahead of the open");
+        assert!(
+            refused.to_string().starts_with(&format!(
+                "stores: {}: unavailable:",
+                data.join(RECORDS).display()
+            )),
+            "{refused}"
+        );
+        load::removed(&run, cursor.compartment).expect("the root's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()]).unwrap();
+    }
+
+    #[cfg(feature = "host-os")]
+    type OpenStores = fn(&super::Path, super::HostClock) -> Result<stores::Stores, stores::Error>;
+
+    #[cfg(feature = "host-os")]
+    fn without_the_row(
+        data: &super::Path,
+        clock: super::HostClock,
+        key: fn(&super::SourceCursor) -> super::Key,
+    ) -> Result<stores::Stores, stores::Error> {
+        use super::{RECORDS, RecordStore, SqliteStore};
+        use rusqlite::Connection;
+
+        let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
+        let key = key(&crate::load::cursor(&records).expect("the cursor"));
+        drop(records);
+        let main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+        let db = Connection::open(&main).unwrap();
+        let sql = "DELETE FROM record WHERE kind = ?1 AND key = ?2";
+        let gone = db.execute(sql, rusqlite::params![key.kind().code(), key.to_bytes()]);
+        assert_eq!(gone.expect("the delete"), 1, "the row under the key");
+        drop(db);
+        let db = Connection::open(&main).unwrap();
+        let records = SqliteStore::from_connection(db, clock).unwrap();
+        assert!(matches!(records.get(&key), Ok(None)), "no record");
+        Ok(stores::Stores { records, blobs })
+    }
+
+    #[cfg(feature = "host-os")]
+    fn opens_as_unregistered(name: &str, open_stores: OpenStores) {
+        use super::{HostFns, judge_with};
+        use crate::load;
+
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, name).expect("a new scratch directory");
+        let (run, opened) = load::open_on_host(case.path()).expect("a built root");
+        let cursor = load::cursor(&*opened.records).expect("the cursor");
+        drop(opened);
+        let data = run.path().join("var/tod/data");
+        let judged = judge_with(
+            &data,
+            fs::metadata(&data).unwrap().uid(),
+            &load::host_clock(),
+            stores::lock(&data).expect("the lease"),
+            HostFns::system(),
+            open_stores,
+            |_| Ok(()),
+        );
+        judged
+            .map(drop)
+            .expect("a registration that reads as none is no failed read");
+        load::removed(&run, cursor.compartment).expect("the root's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()]).unwrap();
+    }
+
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn a_store_with_no_cursor_of_intake_reads_as_no_registration_and_the_set_up_opens() {
+        opens_as_unregistered("setup-no-cursor", |data, clock| {
+            without_the_row(data, clock, |cursor| {
+                super::Key::SourceCursor(cursor.source.clone())
+            })
+        });
+    }
+
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn a_cursor_whose_scope_has_no_record_reads_as_no_registration_and_the_set_up_opens() {
+        opens_as_unregistered("setup-no-scope", |data, clock| {
+            without_the_row(data, clock, |cursor| super::Key::Scope(cursor.scope))
+        });
+    }
+
+    #[cfg(feature = "host-os")]
+    #[test]
     fn the_repair_is_handed_the_admitted_descriptor_s_path() {
         use super::{HostFns, OpenError, SINK, judge_with};
         use crate::load;
