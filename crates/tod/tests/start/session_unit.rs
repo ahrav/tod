@@ -548,6 +548,90 @@ fn the_built_peer_refuses_an_inputs_file_with_no_unit_outside_a_test_ahead_of_it
     assert_eq!(read, usage, "a file that no task id names");
 }
 
+fn listed(root: &Path) -> Vec<(PathBuf, u64)> {
+    let (mut found, mut dirs) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("a directory lists") {
+            let path = entry.expect("an entry").path();
+            let data = fs::symlink_metadata(&path).expect("an entry's metadata");
+            if data.is_dir() {
+                dirs.push(path.clone());
+            }
+            found.push((path, data.len()));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn the_built_peer_that_refuses_a_units_settings_leaves_both_roots_as_the_launch_made_them() {
+    unread(|absent, _| {
+        for inputs in [&[][..], &["--inputs", absent]] {
+            let options = words(&[inputs, &UNSTARTED[..]].concat());
+            let (ran, before, after) = guarded("the built peer", move || {
+                let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
+                let sessions = Sessions::new("peer-unit-roots", &acts);
+                let mut line = sessions.words(task());
+                line.splice(3..3, options);
+                let roots = [&sessions.settings.sessions, &sessions.settings.working];
+                let before = roots.map(|root| listed(root));
+                let ran = Command::new(env!("CARGO_BIN_EXE_tod"))
+                    .args(line)
+                    .env_clear()
+                    .env(VARIABLE, "1")
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("the built peer runs");
+                let after = roots.map(|root| listed(root));
+                sessions.finish();
+                (ran, before, after)
+            });
+            let errors = String::from_utf8(ran.stderr).expect("a text");
+            let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+            let found = (ran.status.code(), ran.stdout, errors);
+            assert_eq!(found, refused, "{inputs:?}");
+            assert!(before.iter().all(|root| !root.is_empty()), "{before:?}");
+            assert_eq!(after, before, "{inputs:?}");
+        }
+    });
+}
+
+/// If `Writer::drop` opens the FIFO for reading and writing, a peer blocked in a read-only open can complete that open.
+struct Writer<'a>(&'a Path);
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let _ = fs::File::options().read(true).write(true).open(self.0);
+    }
+}
+
+#[test]
+fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_the_open_of_a_fifo() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let scratch = Scratch::new(root, "unit-inputs-unopened").expect("a scratch directory");
+    let fifo = scratch.path().join(NAME);
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("the program mkfifo").success());
+    let writer = Writer(&fifo);
+    let inputs = fifo.to_str().expect("a UTF-8 path");
+    let line = [&["--inputs", inputs], &UNSTARTED[..]].concat();
+    let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+    assert_eq!(built(&line, Some("1")), refused);
+    drop(writer);
+    fs::remove_dir_all(scratch.path()).expect("the scratch directory is removed");
+}
+
+#[test]
+fn the_built_peer_reads_a_value_with_a_byte_beside_the_1_as_outside_a_test() {
+    let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
+    let unit = format!("tod peer: task {} ended with no result: unit\n", task());
+    for value in [" 1", "1 ", "1\n", "1x", "11", "+1"] {
+        let expected = (Some(1), asked.clone(), unit.clone());
+        assert_eq!(built(&UNSTARTED, Some(value)), expected, "{value:?}");
+    }
+}
+
 #[test]
 fn a_wrapper_word_that_holds_the_test_variables_name_is_refused_in_each_place_and_form() {
     let session = format!("/srv/tod/agent/sessions/{NAME}");
