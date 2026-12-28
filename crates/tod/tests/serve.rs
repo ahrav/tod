@@ -12977,7 +12977,8 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
-        const STEPS: [&str; 20] = [
+        const STEPS: [&str; 21] = [
+            "if tod_store_sqlite::READ_FLAGS == 0 {\n        return Err(unopened(Some(ErrorKind::Unsupported)));\n    }",
             "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {\n        return Err(unopened(None));\n    }",
             "let lock = stores::lock(root)",
             "if marked(root) || !lock.stands(root) {\n        return Err(unopened(None));\n    }",
@@ -13091,14 +13092,20 @@ mod the_status_judges_a_root_as_a_start_does {
             let (head, word) = main.split_once("fn check(").expect("the function");
             let form =
                 |from: &str, to: &str| format!("{head}fn check({}", word.replacen(from, to, 1));
-            let [lock, second, target] =
-                ["let lock", "!lock.stands(root)", "marked(&named)"].map(step);
+            let [guard, lock, second, target] = [
+                "READ_FLAGS",
+                "let lock",
+                "!lock.stands(root)",
+                "marked(&named)",
+            ]
+            .map(step);
             let [listed, name] = ["mains.filter(", "let main = "].map(step);
             let [ahead, pairs] = ["let ahead", ".read_pairs("].map(step);
             let [file, walk] = ["let file", "let walked"].map(step);
             let (call, look) = walk.split_once("\n    ").expect("the walk, then the look");
             let unfiltered = listed.replace(".filter(|_| lock.stands(&named))", "");
             for (from, to, told) in [
+                (guard, String::new(), guard),
                 (second, second.replace("marked(root) || ", ""), second),
                 (second, format!("{second} let other = root;"), "root"),
                 (lock, format!("let given = root;\n    {lock}"), "root"),

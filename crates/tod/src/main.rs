@@ -351,6 +351,9 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let unread = |error: io::Error| read_failed(error.kind());
     let marked = |root: &Path| tod::serve::setup::restoring(root).is_some();
 
+    if tod_store_sqlite::READ_FLAGS == 0 {
+        return Err(unopened(Some(ErrorKind::Unsupported)));
+    }
     if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {
         return Err(unopened(None));
     }
