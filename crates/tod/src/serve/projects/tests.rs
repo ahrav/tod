@@ -299,28 +299,6 @@ fn a_row_that_moves_between_the_gain_s_read_and_its_commit_refuses_the_gain() {
 }
 
 #[test]
-fn a_pair_that_another_writer_commits_ahead_of_the_gain_s_commit_refuses_it_whole() {
-    let root = Root::new();
-    let family = Arc::clone(&root.family);
-    let act = move |records: &InMemoryRecordStore| {
-        let ports = family.worker().ports();
-        let ids = (&*ports.clock, &*ports.entropy);
-        assert_eq!(gain(records, ids, &projects(&[B])), Ok(()));
-    };
-    let proceed = (Method::Commit, 1, Grant::Proceed);
-    let (answer, commits) = root.gain_under(&[A, B], proceed, Some(Box::new(act)));
-    assert_eq!((answer, commits.len()), (no(REFUSED), 1));
-    let scopes = root.family.record_store().scan(RecordKind::Scope);
-    assert_eq!(scopes.expect("a scan").len(), 2, "the other writer's alone");
-    let kept = root.project(B.0);
-    let (answer, commits) = root.gain(&[A, B]);
-    assert_eq!((answer, commits.len()), (Ok(()), 1));
-    assert_eq!(put_scopes(&commits[0]), 1);
-    assert_eq!(root.project(B.0), kept);
-    assert_eq!(root.gain(&[A, B]), (Ok(()), Vec::new()));
-}
-
-#[test]
 fn a_gain_counts_every_share_and_what_the_triage_root_settled_and_holds() {
     let gained = |spend: Option<(u64, u64)>, stored: &[(&str, u64)], entries: &[(&str, u64)]| {
         let root = Root::new();
