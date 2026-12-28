@@ -26,6 +26,18 @@ fn start(case: &Case) -> u8 {
     support::entry(support::line(), case.root(), host)
 }
 
+#[test]
+fn a_rejected_agent_leaves_the_stop_signals_available() {
+    let case = Case::new("serve-rejected-agent");
+    let mut names = tod::serve::agent::Names::default();
+    names[0] = Some(OsString::from("relative"));
+    let status = tod::serve::start(support::line(), case.root(), Default::default(), names);
+    assert_eq!(status, 1);
+    assert!(!case.layout().tod().exists());
+    tod::serve::Host::system().expect("the stop signals remain available after rejection");
+    case.finish();
+}
+
 fn stderr(ran: &support::Ran) -> String {
     String::from_utf8_lossy(&ran.stderr).into_owned()
 }
@@ -524,7 +536,7 @@ fn child() {
     #[cfg(target_os = "linux")]
     let before = (role == "bind").then(stderr_handles);
     let _full = (role == "no user").then(filled);
-    let status = tod::serve::entry(words, &root, host, references, &client);
+    let status = tod::serve::entry(words, &root, host, references, &client, Default::default());
     #[cfg(target_os = "linux")]
     if before.is_some_and(|before| stderr_handles() != before) {
         std::process::exit(77);
@@ -894,7 +906,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 8] = [
+    const READS: [(&str, &str); 17] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -906,6 +918,15 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT_ENV\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_UNIT_WRAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_SPEND_CAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL_REGIONS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_REGION_UNITS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -1043,7 +1064,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -1925,8 +1946,13 @@ mod sv_16_the_peer_asks_twice {
             "runner_child",
         ];
         let module = ["descriptors::", "mod descriptors"];
-        assert_eq!(named(&found, &items), ["descriptors.rs", "peer/host.rs"]);
-        assert_eq!(named(&found, &module), ["lib.rs"]);
+        assert_eq!(
+            named(&found, &items),
+            ["descriptors.rs", "peer/host.rs", "serve/agent.rs"]
+        );
+        let types = ["ChildRunner", "child_runner"];
+        assert_eq!(named(&found, &types), ["descriptors.rs", "serve/agent.rs"]);
+        assert_eq!(named(&found, &module), ["lib.rs", "serve/agent.rs"]);
         let at = |file: &str| src.join(file).display().to_string();
         let moved = [
             (at("serve/descriptors.rs"), "ChildRunner".to_owned()),
@@ -1938,14 +1964,22 @@ mod sv_16_the_peer_asks_twice {
 
     #[test]
     fn the_entry_takes_no_runner_and_no_peer() {
-        let entry: fn(Vec<OsString>, &Path, tod::serve::Host, tod::serve::References, &Path) -> u8 =
-            tod::serve::entry;
+        type Entry = fn(
+            Vec<OsString>,
+            &Path,
+            tod::serve::Host,
+            tod::serve::References,
+            &Path,
+            tod::serve::agent::Names,
+        ) -> u8;
+        let entry: Entry = tod::serve::entry;
         let tod::serve::Host {
             store_clock: _,
             wait: _,
             wake: _,
             stop_asked: _,
             stops: _,
+            on_launch: _,
             fns: _,
             read_deadline,
             read_wait: _,
@@ -2877,6 +2911,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3135,6 +3170,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3233,6 +3269,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer,
@@ -3452,6 +3489,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             fixed,
             clock: host_clock,
             entropy,
+            agent: _,
             reader: _,
             listener: _,
             producer: intake,
@@ -7185,6 +7223,7 @@ mod sv_27_the_listeners_rows {
             host,
             references,
             program,
+            Default::default(),
         );
         (status, support::words_of(&written))
     }
@@ -7436,6 +7475,7 @@ mod sv_27_the_listeners_rows {
             host,
             support::references(),
             stand_in.program(),
+            Default::default(),
         );
         assert_eq!(
             (status, support::words_of(&written)),
@@ -10109,6 +10149,34 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn tod_status_on_a_store_that_is_no_service_root_raises_each_source_beside_triage() {
+        let case = Case::new("status-plain-triage");
+        let root = case.root().join("plain");
+        let made = tod::stores::create(&root).expect("both stores are made");
+        let at = Timestamp::from_millis(START);
+        let scope = ScopeId::mint(at, 1).expect("a scope's id");
+        for name in ["intake", "triage"] {
+            let name = SourceId::new(name).expect("a source's name");
+            let cursor = SourceCursor::new(name, 60_000, scope, CompartmentId::of(scope), at);
+            let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+            made.records.commit(put).expect("a source cursor");
+        }
+        drop(made);
+        let ran = word("status", &root, None);
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(0), String::new()));
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let alerts: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("alert "))
+            .collect();
+        let onset = START + 60_000;
+        let stale = ["intake", "triage"]
+            .map(|name| format!("alert kind=stale subject={name} onset_ms={onset} recorded=yes"));
+        assert_eq!(alerts, stale, "{out}");
+        case.finish();
+    }
+
+    #[test]
     fn tod_status_over_a_newer_record_store_prints_both_numbers_in_the_refusals_form() {
         let case = Case::new("status-judged-newer");
         assert_eq!(start(&case), 0);
@@ -11003,6 +11071,87 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn s10_each_word_and_a_start_refuse_a_log_with_commits_behind_a_failing_frame() {
+        use tod_core::records::{Subject, SubjectId, SubjectKind};
+        const FRAME: usize = 4_120;
+        let case = Case::new("status-judged-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let log = log_of(&main);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scope = support::registered(&records);
+        let at = records.now().expect("the store's time");
+        let subjects = (1..=20).map(|draw| {
+            let id = SubjectId::mint(at, draw).expect("an id");
+            let kind = SubjectKind::new("finding").expect("a label");
+            Subject::new(id, kind, scope, CompartmentId::of(scope), at)
+        });
+        let subjects: Vec<Record> = subjects.map(Record::Subject).collect();
+        for subject in &subjects {
+            let put = Transaction::new().put(subject.clone(), Expect::Absent);
+            records.commit(put).expect("a commit of the case");
+        }
+        let mut index = main.clone().into_os_string();
+        index.push("-shm");
+        let files = [&main, &log, Path::new(&index)];
+        let image = files.map(|file| {
+            let copy = case.root().join(file.file_name().expect("a file's name"));
+            let mut command = Command::new("/bin/cp");
+            let ran = command.arg("-p").arg(file).arg(&copy).status();
+            assert!(ran.expect("cp starts").success(), "{}", file.display());
+            copy
+        });
+        drop(records);
+        for (file, copy) in files.iter().zip(image) {
+            fs::rename(copy, file).expect("the image is laid");
+        }
+        let sound = fs::read(&log).expect("the log");
+        let frames = (sound.len() - 32) / FRAME;
+        assert!(frames >= 20, "{frames} frames");
+        let mut changed = sound.clone();
+        changed[32 + frames / 2 * FRAME + 124] ^= 1;
+        fs::write(&log, &changed).expect("the changed log");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&log);
+        let set = opened.and_then(|file| file.set_modified(time));
+        set.expect("set the log's time");
+        let laid = [&main, &log].map(|file| fs::read(file).expect("a laid file"));
+        let kept = || {
+            let found = fs::metadata(&log).and_then(|found| found.modified());
+            found.expect("the log's time") == time
+                && [&main, &log].map(|file| fs::read(file).expect("a file")) == laid
+        };
+        let clause = "the record store's adapter refused the store: whole commits stand in the store's log behind a \
+                      frame that fails; copy the data directory aside with the service stopped and run no word on this \
+                      root";
+        let judged = format!("stores: {}: {clause}", data.display());
+        let task = "0123456789abcdef0123456789abcdef";
+        for (name, id, text) in [
+            ("status", None, judged.as_str()),
+            ("pause", None, clause),
+            ("resume", None, clause),
+            ("cancel", Some(task), clause),
+        ] {
+            let ran = word(name, &data, id);
+            let line = format!("tod {name}: the stores did not open: {text}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}");
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            assert!(kept(), "{name} changed the log or the main file");
+        }
+        assert_eq!(refused(&case, "stores"), judged);
+        assert!(kept(), "a start changed the log or the main file");
+        fs::write(&log, &sound).expect("the sound log");
+        assert_eq!(status(&case).status.code(), Some(0), "the sound log");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let mut stored = support::rows(&records, RecordKind::Subject);
+        stored.retain(|row| subjects.contains(row));
+        assert_eq!(stored.len(), subjects.len(), "each commit of the sound log");
+        case.finish();
+    }
+
+    #[test]
     fn puts_behind_a_failing_frame_of_the_stores_compartment_refuse_a_pause_and_no_status() {
         use tod_core::ports::blob_store::BlobStore;
         let case = Case::new("status-judged-refused-pause");
@@ -11095,6 +11244,36 @@ mod the_status_judges_a_root_as_a_start_does {
         fs::write(&log, &sound).expect("the sound log");
         assert_eq!(status(&case).status.code(), Some(0), "the sound log");
         support::delivered(&case.layout(), &StoreClock::at(START), &FED.concat());
+        case.finish();
+    }
+
+    #[test]
+    fn s10_a_start_refuses_commits_behind_a_failing_frame_and_leaves_the_store_at_level_2() {
+        let case = Case::new("status-judged-two-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        for _ in 0..2 {
+            write_and_keep_the_log(&main, "UPDATE meta SET clock_mark = clock_mark + 1");
+        }
+        let log = log_of(&main);
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
+        let [_, mut changed] = files();
+        assert_eq!(changed.len(), 32 + 2 * 4_120, "two frames");
+        assert_ne!(changed[36..40], [0; 4], "the first commit's mark");
+        changed[32 + 124] ^= 1;
+        fs::write(&log, &changed).expect("the changed page byte");
+        let before = files();
+        let line = format!(
+            "stores: {}: the record store's adapter refused the store: whole commits stand in the store's log \
+             behind a frame that fails; copy the data directory aside with the service stopped and run no word \
+             on this root",
+            data.display()
+        );
+        assert_eq!(refused(&case, "stores"), line);
+        assert!(files() == before, "the store file and the log");
+        assert_eq!(level(&data), 2, "behind the word and two starts");
         case.finish();
     }
 

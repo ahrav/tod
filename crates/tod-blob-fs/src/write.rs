@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::fs::{self, File};
+use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
@@ -143,8 +143,7 @@ impl FsBlobStore {
         if unstored.is_empty() {
             return Ok(());
         }
-        let length = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
-            .map_or(0, |found| found.len());
+        let length = entry.share.as_ref().map_or(0, |share| share.log_length());
         if length >= bound {
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => {}

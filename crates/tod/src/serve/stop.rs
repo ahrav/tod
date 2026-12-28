@@ -17,6 +17,7 @@ pub enum Stop<'a> {
     Written(Status),
     Starting,
     Stepped(&'a Stepped),
-    /// The intake's handler stands between the append's return and its answer.
+    /// `intake::answer` calls `stops` with `Appended` ahead of its `Accepted` answer, and `hand_over` calls it ahead of
+    /// `jobs.sent(job)`.
     Appended,
 }

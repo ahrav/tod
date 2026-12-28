@@ -8,7 +8,7 @@ use tod_core::records::TaskId;
 use super::inputs::{Snapshot, snapshot};
 use crate::session::{self, Settings};
 
-const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
+pub const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlaunched {
@@ -22,8 +22,17 @@ pub fn launch(
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<(Vec<OsString>, Snapshot), Unlaunched> {
+    launch_with(session::launch, settings, (records, blobs), task)
+}
+
+pub fn launch_with(
+    launch: fn(&Settings, TaskId, &[u8]) -> session::Launched,
+    settings: &Settings,
+    (records, blobs): (&dyn RecordStore, &dyn BlobStore),
+    task: TaskId,
+) -> Result<(Vec<OsString>, Snapshot), Unlaunched> {
     let inputs = snapshot(records, blobs, task).map_err(Unlaunched::Read)?;
-    let words = session::launch(settings, task, GOAL).map_err(Unlaunched::Session)?;
+    let words = launch(settings, task, GOAL).map_err(Unlaunched::Session)?;
     Ok((words, inputs))
 }
 

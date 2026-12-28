@@ -654,7 +654,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 8] = [
+    const READS: [(&str, &str); 17] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -666,6 +666,15 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_AGENT_ENV\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_UNIT_WRAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_SPEND_CAP\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_MODEL_REGIONS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_REGION_UNITS\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -801,7 +810,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -5453,15 +5462,17 @@ mod the_set_ups_syncs {
             .chain((0..6).map(read))
             .collect();
         assert_eq!(seen, expected);
-        let held = own_files(&files);
+        let indexes = [0, 2, 4].map(|index| files[index].with_extension("db-shm"));
+        let held = own_files(&[files.as_slice(), &indexes].concat());
         let read_only: Vec<&PathBuf> = held
             .iter()
             .filter(|(_, info)| read_only(info))
             .map(|(file, _)| file)
             .collect();
-        assert!(
-            read_only.is_empty(),
-            "no read-only descriptor of a store's file: {read_only:?}"
+        assert_eq!(
+            read_only,
+            [&indexes[1], &files[3], &indexes[2], &files[5]],
+            "one read-only descriptor on each live store's index and log"
         );
         for main in [&files[2], &files[4]] {
             let locked = held

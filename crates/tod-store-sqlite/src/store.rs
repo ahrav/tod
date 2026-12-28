@@ -14,6 +14,7 @@
 //! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
 use std::collections::btree_map::Entry;
+use std::io::{Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 use rusqlite::ffi::{SQLITE_BUSY, SQLITE_INTERRUPT};
@@ -30,7 +31,7 @@ use tod_core::records::{
 };
 
 use crate::error::{ErrorClass, Fault, Phase, extended_code};
-use crate::{Counted, Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
+use crate::{Counted, Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
@@ -398,10 +399,10 @@ impl Inner {
         }
     }
 
+    /// `log_length` returns 0 where the handle holds no log or the seek fails.
     fn log_length(&self) -> u64 {
-        let main = self.main.as_deref();
-        let main = main.filter(|main| !main.as_os_str().is_empty());
-        main.and_then(|main| log_len(main).ok()).unwrap_or(0)
+        let end = self.log.as_ref().map(|mut log| log.seek(SeekFrom::End(0)));
+        end.and_then(Result::ok).unwrap_or(0)
     }
 
     fn room(&mut self) -> Result<(), CommitError> {
@@ -469,6 +470,7 @@ impl Inner {
         };
         if !connection.is_autocommit() {
             let closed = self.connection.take().map(Connection::close);
+            self.log = None;
             // If `Connection::close` returns `Err`, `_share` stays until `Inner` drops.
             if closed.is_some_and(|closed| closed.is_ok()) {
                 self._share = None;

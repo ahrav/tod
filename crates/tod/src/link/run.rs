@@ -8,14 +8,16 @@ use std::process::{self, Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use super::{DOCUMENT_MAX, TurnEnd, acp, http, write_end};
+use super::{DOCUMENT_MAX, TurnEnd, acp, http, names, read_answer, write_end, write_names};
 use crate::cli::Link;
 use crate::operator::Exit;
 use crate::serve::setup::SINK_FLAGS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unstarted {
-    OutsideTest,
+    Processes,
+    Capability,
+    Unadmitted,
     Prompt,
     Listener,
     Program,
@@ -25,7 +27,9 @@ impl Unstarted {
     #[must_use]
     pub const fn line(self) -> &'static str {
         match self {
-            Self::OutsideTest => "tod link: no session runs outside a test",
+            Self::Processes => "tod link: /proc did not read as the link's own process table",
+            Self::Capability => "tod link: the link holds a capability",
+            Self::Unadmitted => "tod link: the peer admitted no session",
             Self::Prompt => "tod link: the prompt did not read",
             Self::Listener => "tod link: the listener did not bind",
             Self::Program => "tod link: the program did not start",
@@ -35,11 +39,12 @@ impl Unstarted {
 
 pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     if !test {
-        return Err(Unstarted::OutsideTest);
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        admitted(&status, &mut io::stdout(), &mut io::stdin())?;
     }
     let prompt = fs::read_to_string(link.session.join("prompt.md"));
     let prompt = prompt.map_err(|_| Unstarted::Prompt)?;
-    let (listener, port) = http::link_listener().map_err(|_| Unstarted::Listener)?;
+    let (listener, port) = http::link_listener(link.port).map_err(|_| Unstarted::Listener)?;
     let output = io::stdout().as_fd().try_clone_to_owned();
     let output = output.map_err(|_| Unstarted::Program)?;
     let mut program = started(&link, port).map_err(|_| Unstarted::Program)?;
@@ -63,6 +68,20 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         acp::turn(&mut lines, &mut input, &session.place, &prompt)
     });
     session.end_by_turn(end, Some(input))
+}
+
+fn admitted(status: &str, output: &mut impl Write, input: &mut impl Read) -> Result<(), Unstarted> {
+    if !names::own_table(status) {
+        return Err(Unstarted::Processes);
+    }
+    if !names::no_capability(status) {
+        return Err(Unstarted::Capability);
+    }
+    let reported = names::own().and_then(|own| write_names(output, &own));
+    if reported.is_ok() && read_answer(input).is_ok_and(|answer| answer.is_empty()) {
+        return Ok(());
+    }
+    Err(Unstarted::Unadmitted)
 }
 
 fn started(link: &Link, port: u16) -> io::Result<Child> {
@@ -147,6 +166,10 @@ impl Session {
         process::exit(Exit::Failed as i32)
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "run/admission_tests.rs"]
+mod admission_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "run/terminal_tests.rs"]

@@ -1007,14 +1007,15 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
     let failed = [calls(32), end(TurnEnd::Failed)].concat();
     let ended = Event::Ended(TurnEnd::Failed, QUIET.into());
     let answers = vec![model(b"a"); 33];
-    let cut = hosts(triage(), calls(33), &answers, Ended::NoStep);
+    let over = unfinished(Cause::Cut);
+    let cut = hosts(triage(), calls(33), &answers, over);
     assert_eq!(cut, (vec![Event::Cut], turns(32)));
     let end = unfinished(Cause::Turn(TurnEnd::Failed));
     let judged = hosts(triage(), failed, &answers, end);
     assert_eq!(judged, (vec![ended], turns(32)));
     for ahead in [0, 31] {
         let busy = [&answers[..ahead], &[refused(RunRefusal::Busy)], &answers].concat();
-        let (behind, log) = hosts(triage(), calls(32), &busy, Ended::NoStep);
+        let (behind, log) = hosts(triage(), calls(32), &busy, over);
         assert_eq!(behind, [Event::Cut], "Busy behind {ahead} answers");
         let sends = log.iter().filter(|entry| **entry == asked(b"x"));
         assert_eq!(sends.count(), 32, "Busy behind {ahead} answers");

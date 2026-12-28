@@ -8,7 +8,12 @@ mod wire {
     use tod_core::run::{RunReply, RunRequest};
     use tod_runner_child::wire::{read_reply, request_frame};
 
-    use crate::peer::{self, Ended, HostSide, Hosting};
+    use crate::cli::{Inputs, UnitSettings};
+    use crate::peer::unit::SessionUnit;
+    use crate::peer::{Cause, Course, Ended, HostSide, LinkProcess, Plain, run_course};
+    use crate::serve::setup::sink;
+    use crate::triage::course::Triage;
+    use crate::triage::inputs::Snapshot;
 
     struct Wire<I, O> {
         input: I,
@@ -31,12 +36,40 @@ mod wire {
         Wire { input, output }
     }
 
-    pub fn run(hosting: Option<impl Hosting>) -> Ended {
-        peer::run(over(io::stdin().lock(), io::stdout().lock()), hosting)
+    pub fn run(
+        link: LinkProcess,
+        unit: Option<UnitSettings>,
+        inputs: Option<Inputs>,
+        test: bool,
+    ) -> Ended {
+        let task = inputs.as_ref().map(|inputs| inputs.task);
+        let mut course: Box<dyn Course> = match inputs {
+            None => Box::new(Plain::default()),
+            Some(Inputs { file, task }) => match Snapshot::read(&file) {
+                Ok(inputs) => Box::new(Triage::new(sink(), inputs)),
+                Err(_) => return Ended::NoResult(task, Cause::Host),
+            },
+        };
+        let host = over(io::stdin().lock(), io::stdout().lock());
+        let ended = if test {
+            run_course(host, Some(link), &mut *course)
+        } else {
+            let hosting = unit.map(|unit| SessionUnit::new(link.image, link.words, unit));
+            run_course(host, hosting, &mut *course)
+        };
+        match (ended, task) {
+            (Ended::NoStep, Some(task)) => Ended::NoResult(task, Cause::Host),
+            _ => ended,
+        }
     }
 }
 
 #[cfg(not(feature = "runner-child"))]
-pub fn run(_: Option<impl super::Hosting>) -> super::Ended {
+pub fn run(
+    _: super::LinkProcess,
+    _: Option<crate::cli::UnitSettings>,
+    _: Option<crate::cli::Inputs>,
+    _: bool,
+) -> super::Ended {
     super::Ended::NoRunner
 }
