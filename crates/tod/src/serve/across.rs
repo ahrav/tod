@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
 use tod_core::records::{CompartmentId, EventStatus, OperationState, Position, Receipt, SourceId};
-use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, Value, read_cells};
+use tod_store_sqlite::Value::{self, Blob, Integer, Null};
+use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
 
 use super::layout::{SINK, SPOOL};
 use super::run::POSITIONS;
@@ -59,14 +60,13 @@ pub struct Stored {
 
 impl Stored {
     pub fn row(&mut self, values: &[Value<'_>]) {
-        let named =
-            |kind: &Kind| values.get(KIND_COLUMN) == Some(&Value::Integer(kind.code().into()));
+        let named = |kind: &Kind| values.get(KIND_COLUMN) == Some(&Integer(kind.code().into()));
         let read = [Kind::Event, Kind::SourceCursor, Kind::Operation];
         let Some(kind) = read.into_iter().find(named) else {
             return;
         };
         let body = match values.get(BODY_COLUMN) {
-            Some(Value::Blob(body)) => *body,
+            Some(Blob(body)) => *body,
             _ => &[],
         };
         match tod_core::records::decode(kind, body) {
@@ -178,7 +178,7 @@ fn payloads(
         let main = blobs.join(format!("{}.db", compartment.scope()));
         let hashes = ["sqlite_autoindex_blob_1"];
         cells(&main, COMPARTMENT, &hashes, open, &mut |_, entry| {
-            let [Value::Blob(hash), Value::Integer(_)] = entry else {
+            let [Blob(hash), Integer(_)] = entry else {
                 return false;
             };
             owed.remove(*hash);
@@ -216,15 +216,11 @@ fn positions(
     let whole = |value: i64| u64::try_from(value).ok();
     let trees = ["base", "source"];
     cells(main, SPOOLED, &trees, open, &mut |tree, row| match row {
-        [Value::Null, Value::Integer(position)] if tree == 0 => {
+        [Null, Integer(position)] if tree == 0 => {
             base = whole(*position);
             base.is_some_and(|base| base > 0 && base.is_multiple_of(POSITIONS))
         }
-        [
-            Value::Blob(name),
-            Value::Integer(last),
-            Value::Integer(acked),
-        ] if tree == 1 => {
+        [Blob(name), Integer(last), Integer(acked)] if tree == 1 => {
             let row = whole(*last).zip(whole(*acked));
             row.is_some_and(|row| sources.insert(name.to_vec(), row).is_none())
         }

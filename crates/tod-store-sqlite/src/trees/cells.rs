@@ -1,7 +1,7 @@
 use std::fs::File;
 
 use super::{INDEX_INTERIOR, INDEX_LEAF, Judged, Laid, NotJudged, TABLE_INTERIOR, TABLE_LEAF};
-use super::{Value, fields, four, lay, pointers, varint};
+use super::{Value, fields, four, lay, packed, pointers, varint};
 
 const SCHEMA: u32 = 1;
 
@@ -80,7 +80,7 @@ fn read_page(
     let cells = pointers(image, at, image[at], array)?;
     // Page 1 can be an interior page with zero cells.
     let may_be_empty = page == SCHEMA || (page == root && !interior);
-    if cells.is_empty() && !may_be_empty {
+    if (cells.is_empty() && !may_be_empty) || cells.len() > (image.len() - 8) / 6 {
         return None;
     }
     let mut children = Vec::from_iter(four(image, at + 8).filter(|_| interior));
@@ -91,7 +91,7 @@ fn read_page(
         if interior && rows {
             continue;
         }
-        let (size, mut from) = varint(image, cell + ahead)?;
+        let (size, mut from) = packed(image, cell + ahead)?;
         if rows {
             from = varint(image, from)?.1;
         }

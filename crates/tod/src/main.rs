@@ -341,6 +341,7 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
+// A source-based test in `crates/tod/tests/serve.rs` enforces the order of `check`'s steps.
 fn check(root: &Path) -> Result<String, (Exit, String)> {
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
@@ -369,6 +370,9 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let data = lock.path();
     let unlisted = |error: io::Error| unopened(Some(error.kind()));
     let named = std::fs::read_link(&data).map_err(unlisted)?;
+    if marked(&named) {
+        return Err(unopened(None));
+    }
     let listed = tod::serve::setup::every_main_file(&named).map_err(unlisted)?;
     let beneath = |main: &PathBuf| Some(data.join(main.strip_prefix(&named).ok()?));
     let mains: Option<Vec<_>> = listed.iter().map(beneath).collect();
@@ -383,7 +387,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         let store = told_main.iter().nth_back(1).unwrap_or_default().display();
         return Err(failed(format!("{store}: {told}")));
     }
-    let open = |path: &Path| {
+    let open_file = |path: &Path| {
         let mut options = File::options();
         let options = options
             .read(true)
@@ -399,13 +403,13 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
             file => file.map(Some),
         }
     };
-    let file = open(&main).map_err(unread)?;
-    let file = file.ok_or_else(|| unjudged("no record store"))?;
-    let log = open(&stores::beside(&main, "-wal")).map_err(unread)?;
+    let open = |path: &Path| open_file(path).map_err(unread);
+    let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
+    let log = open(&stores::beside(&main, "-wal"))?;
     let mut stored = across::Stored::default();
     let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
     let across = match &walked {
-        Ok(Trees { first: None, .. }) => Some(across::read(&data, stored, &open)),
+        Ok(Trees { first: None, .. }) => Some(across::read(&data, stored, &open_file)),
         _ => None,
     };
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;
@@ -417,12 +421,12 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
-        return match across.refusal() {
-            None => Ok(format!(
-                "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
-            )),
-            Some(refusal) => Err(failed(refusal)),
-        };
+        if let Some(refusal) = across.refusal() {
+            return Err(failed(refusal));
+        }
+        return Ok(format!(
+            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
+        ));
     };
     let tree = match first.tree() {
         "record" => "table",

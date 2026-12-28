@@ -402,7 +402,7 @@ fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
         let engine = made.engine();
         let (id, layout) = NUMBERS;
         let sql = format!(
-            "PRAGMA page_size = 512; PRAGMA application_id = {id}; PRAGMA user_version = {layout};
+            "PRAGMA page_size = 512; PRAGMA journal_mode = WAL; PRAGMA application_id = {id}; PRAGMA user_version = {layout};
              CREATE TABLE bare (n INTEGER {}) STRICT; INSERT INTO bare VALUES (7);",
             " ".repeat(length)
         );

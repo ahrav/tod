@@ -9,6 +9,8 @@ The laying that the open does not tell is the later main file beside the earlier
 outside measurement on one host at `1336a6f62aa1` took 54 copies file by file while the service ran, the log first.
 `tod status` ended at status 0 on 34 of them. Each of the 34 held a leaf of the primary key's index whose keys lie outside
 the bounds that its parent gives it, and 278 to 3,058 events that no seek reached. All 34 started, and 2 of them stalled.
+That measurement ran `tod status` and starts. It ran no `tod check`, so it shows what this word is for and nothing of what
+it finds.
 
 The reads of `tod status` stay as built. At status 0 it says that the four reads of a pair were silent and that the stores
 opened. It walks no index, and its first run at status 0 folds the logs, so a laid copy is read by `tod check` first.
@@ -27,7 +29,8 @@ any other count prints `usage: tod check <root>` at status 2, with nothing on st
 1. *The mark.* It reads the entry `restoring` beside the root as given, and beside the root's resolved target.
 2. *The lock.* It takes the data directory's lock through `stores::lock` and holds it until step 8 has ended.
 3. *The mark and the directory again.* It reads the entry beside the root as given once more, and compares the directory
-   that the root names with the one that the lock holds.
+   that the root names with the one that the lock holds. Then it reads the entry beside the path that the system gives for
+   the locked directory: a root given through a link has its mark there. A mark that is laid behind these reads goes unseen.
 4. *The list.* It takes the main files that a start lists, from `setup::every_main_file`: the compartments', the record
    store's and the spool's.
 5. *The first look.* It reads the inode, the length and the time of change of the record store's main file, of its log and
@@ -38,15 +41,17 @@ any other count prints `usage: tod check <root>` at status 2, with nothing on st
    hands both to `read_trees`. Each has to be a regular file. With no log it hands over the main file alone.
 8. *The second look.* It reads the three names of step 5 again. Where one moved, the root is not judged.
 
-Steps 1 to 3 are the five steps of `leased`, in a function of the word's own. `leased` drops the logs' cached pages, opens
-the stores and folds their logs, and this word does none of these. `leased` keeps its bytes.
+Steps 1 to 3 are the five steps of `leased` and one read more, in a function of the word's own. The read more is the last of
+step 3. `leased` needs none there, since the stores' open behind it refuses a root that is a link. `leased` drops the logs'
+cached pages, opens the stores and folds their logs, and this word does none of these. `leased` keeps its bytes.
 
 From the lock on the word opens nothing by the root's name. `Lock::path` names the locked directory by this process's
 descriptor, `/proc/self/fd/<n>`, and each file is opened beneath that path. The list is the one exception in form.
 `main_files` refuses a root that is a link, as that path is one, so the word takes the list at the path that the system
 gives for the descriptor. It then compares that path with the locked directory, and opens each name of the list beneath the
-descriptor. A directory that another program puts at that path for the time of the list alone goes unseen. Off Linux no such
-path stands, and the word ends with `the stores did not open`.
+descriptor. A directory that another program puts at that path for the time of the list alone goes unseen. Where the system
+gives no path for the descriptor, as off Linux or with no procfs, the word ends with
+`the stores did not open: the root: <kind>`, with the kind of the failed lookup.
 
 A root given through a link is judged at the directory that the link names, since the lock holds that directory and every
 open goes beneath it. `tod status` refuses such a root.
@@ -112,13 +117,15 @@ times of write and of change, and its bytes.
 | `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` | a root at rest; one with a row that stands in the log alone, beside an index file; the rows and the indexes by the engine's count on a copy; a full device as standard output; no root and two roots |
 | `a_torn_root_ends_at_status_1_with_its_lowest_faulted_page_and_the_six_counts` | beside a log with frames: the later image of the one leaf of `record_delivery` under the earlier main file, and six edited pages, so that each class and the table lead a line once |
 | `a_told_pair_of_each_store_ends_with_the_landed_text_ahead_of_the_walk` | a later main file beside an earlier log that `rows` tells and in which the reader finds a fault; a compartment and the spool told by `cover` |
-| `a_held_a_marked_an_absent_and_a_linked_root_end_each_with_its_line` | the lock held; the mark beside the root, beside a link and beside a link's target; a whole root through a link; an absent root; a link at `records` |
-| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, a link at each of the two names and a directory at the log's among them, each beside a control that ends at status 0 |
-| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps, no use of the root's name behind the lock, and the one caller; two wrong forms refused |
+| `a_held_a_marked_an_absent_and_a_linked_root_end_each_with_its_line` | the lock held; the mark beside the root, beside a link and beside a link's target; a whole root through a link, by the whole line; an absent root; a root that its group can write to; a link at `records` |
+| `a_root_that_is_not_judged_ends_at_status_1_with_its_reason` | each reason but the change under the walk, a link and a pipe with no writer at each of the two names and a directory at the log's among them, each beside a control that ends at status 0; a directory that holds no store |
+| `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` | the order and the ends of the steps; no use of the root as given behind the comparison of step 3, and none of the locked directory's own path behind the list; the walk's answer used behind the second look alone; the one caller; twelve wrong forms refused, each by the step or the name that it breaks |
 
-`a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told` of `crates/tod/src/stores.rs` holds the
-comparison of steps 5 and 8 over made values, and `the_word_check_takes_one_root_and_is_no_command` of
-`crates/tod/src/cli.rs` the line of words. No case changes a file while the word walks.
+In `crates/tod/src/stores.rs`, `a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told` holds what a look
+reads at each name, on files whose time of write is an old one, and that a longer and a replaced file read otherwise.
+`a_locks_path_names_the_locked_directory_behind_a_rename` holds the path of the lock's descriptor. In
+`crates/tod/src/cli.rs`, `the_word_check_takes_one_root_and_is_no_command` holds the line of words. No case changes a file
+while the word walks: that the word compares its two looks, and what it answers then, stands by the sources alone.
 
 ## Limits
 
@@ -131,11 +138,21 @@ comparison of steps 5 and 8 over made values, and `the_word_check_takes_one_root
   stands among the whole lines of the private sink. A copy taken under a running service can differ in each and pass. The
   two pages say so beside the word, until a later ticket adds those reads behind the walk.
 - A picture of a whole volume at one moment stays outside until a row on a device stands for it.
-- `read_pair` answers nothing where it cannot read, as at an index file that does not open, and the word does not tell that
-  from silence.
+- `read_pair` answers nothing where it cannot read, as at an index file that does not open or a directory at its name, and the
+  word does not tell that from silence.
 - The comparison of steps 5 and 8 misses a write inside the clock's tick of a file's last change.
+- That comparison reads names and not the opened files, and the list alone reads that `records`, `blobs` and `spool` are
+  directories. A program that puts a link or another directory at one of them behind the list, and undoes it ahead of the
+  second look or has it stand from the first look on, goes unseen.
+- The word reads no rollback journal. The stores' open refuses each entry at the name `store.db-journal`, so a start or
+  `tod status` can refuse a root that the word called whole.
+- Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the opens of the four reads and of step 7 follow a link and can
+  wait on a pipe. No target that the repository checks is one.
 - The word prints nothing until it ends, and nothing bounds its time. It holds the lock for all of it, and a start waits
   for that lock by `LEASE_TRIES` pauses alone, so a start beside a long walk can be refused.
+- Its memory grows with the rows. For each pair of a row and an index that owes the row an entry, the walk holds one entry of
+  a map, 29 to 57 bytes by the reckoning of entry 609. That is no measurement and no bound on the process. A word that ends by
+  a signal or by a failed allocation has given no verdict on the root.
 - The page on a first start that raises the record store keeps its step 6 with no gate. Its row is another ticket's.
 - The runbook's lines on the word are not played.
 - On a mount that records access times, the word's reads can move those of the files and directories that it reads.
@@ -230,7 +247,7 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   above that name opens the stores of the directory it reaches." The word judges the directory that such a link names.
 - "The second read stands in `leased` ahead of the lease because a word on a held root goes from the lease's answer to
   `forward::held` and opens no store, so no read behind the lease reaches it." `check` holds the same read at the same place,
-  for a root given through a link.
+  for a root given through a link, and reads there once more behind the lock.
 - "Corrected: a script tries a command again at status 3 only on a root whose service is stopped, since beside a running
   service status 3 is a fault of the host or of the three names." For the word status 3 is the regular answer beside a running
   service.

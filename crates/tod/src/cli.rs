@@ -232,6 +232,7 @@ fn peer(args: &[OsString]) -> Option<Line> {
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
+/// Malformed `check` commands select `CHECK_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let mut args: Vec<OsString> = args.into_iter().collect();
@@ -409,7 +410,7 @@ mod tests {
 
     #[test]
     fn the_word_check_takes_one_root_and_is_no_command() {
-        use super::{CHECK_USAGE, Line, USAGE, line};
+        use super::{CHECK_USAGE, Line, line};
 
         let root = PathBuf::from("r");
         assert_eq!(line(args(&["check", "r"])), Ok(Line::Check(root)));
@@ -418,10 +419,6 @@ mod tests {
         }
         assert_eq!(CHECK_USAGE, "usage: tod check <root>");
         assert_eq!(parse(args(&["check", "r"])), Err(Usage));
-        assert_eq!(
-            USAGE,
-            "usage: tod status|pause|resume <root> | tod cancel <root> <task id of 32 lowercase hexadecimal digits>"
-        );
     }
 
     #[test]

@@ -390,6 +390,7 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     file.set_len(CUT)
 }
 
+/// `beside` appends `suffix` to the full path `main`: `store.db` with `-wal` yields `store.db-wal`.
 pub fn beside(main: &Path, suffix: &str) -> PathBuf {
     let mut path = main.as_os_str().to_owned();
     path.push(suffix);
@@ -543,7 +544,8 @@ impl Lock {
     }
 
     /// `path` names the locked directory through this process's descriptor in `/proc/self/fd`. It resolves to the
-    /// locked directory across renames while `self` lives.
+    /// locked directory across renames while `self` lives. The lookup needs a mounted procfs. Dropping `self` closes the
+    /// descriptor, and a later open can reuse its number for another file.
     #[must_use]
     pub fn path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
@@ -1544,6 +1546,27 @@ mod tests {
             .expect("the case's names are removed");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locks_path_names_the_locked_directory_behind_a_rename() {
+        let case = scratch("lock-path");
+        let (dir, moved) = (case.path().join("data"), case.path().join("moved"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(dir.join("file"), "locked").expect("its file");
+        let lease = super::lock(&dir).expect("the lock");
+        let path = lease.path();
+        fs::rename(&dir, &moved).expect("the locked directory moves");
+        fs::create_dir(&dir).expect("another directory at its name");
+        fs::write(dir.join("file"), "other").expect("its file");
+        let read = |at: PathBuf| fs::read_to_string(at.join("file")).expect("a file");
+        assert_eq!(read(path), "locked");
+        assert_eq!(read(dir.clone()), "other", "the control");
+        drop(lease);
+        let files = [&dir, &moved].map(|dir| dir.join("file"));
+        case.remove(&files, &[dir, moved, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
     #[test]
     fn holds_tells_two_devices_apart_where_their_inode_numbers_are_equal() {
         let roots = ["/proc", "/sys", "/dev/shm", "/dev", "/run"];
@@ -2526,28 +2549,32 @@ mod tests {
         let names = ["store.db", "store.db-wal", "store.db-shm"].map(|name| case.path().join(name));
         assert_eq!(stamps(&main).expect("three absent names"), [None; 3]);
         for (at, name) in names.iter().enumerate() {
-            fs::write(name, vec![0; at + 1]).expect("a file of the store");
+            let file = File::create(name).expect("a file of the store");
+            file.set_len(at as u64 + 1).expect("the file's length");
+            file.set_modified(std::time::UNIX_EPOCH)
+                .expect("an old time of write");
         }
         let made = names.each_ref().map(|name| {
             let found = fs::symlink_metadata(name).expect("the file's metadata");
             let [seconds, nanos] = [found.ctime(), found.ctime_nsec()];
+            assert_ne!(found.mtime(), seconds, "the two times differ");
             Some((found.ino(), found.size(), seconds, nanos))
         });
-        let read = stamps(&main).expect("three files");
-        assert_eq!(read, made);
-        for at in 0..names.len() {
-            let (inode, length, seconds, nanos) = made[at].expect("a made stamp");
-            for moved in [
-                None,
-                Some((inode + 1, length, seconds, nanos)),
-                Some((inode, length + 1, seconds, nanos)),
-                Some((inode, length, seconds + 1, nanos)),
-                Some((inode, length, seconds, nanos ^ 1)),
-            ] {
-                let mut behind = made;
-                behind[at] = moved;
-                assert_ne!(read, behind, "{moved:?}");
-            }
+        assert_eq!(stamps(&main).expect("three files"), made);
+        let other = case.path().join("other");
+        for (at, name) in names.iter().enumerate() {
+            let read = || stamps(&main).expect("three files")[at].expect("a stamp");
+            let first = read();
+            let file = File::options().append(true).open(name);
+            let longer = file.and_then(|mut file| file.write_all(b"x"));
+            longer.expect("a byte more");
+            let longer = read();
+            assert_eq!((longer.0, longer.1), (first.0, first.1 + 1), "{name:?}");
+            fs::copy(name, &other).expect("another file of the same length");
+            fs::rename(&other, name).expect("the file is replaced");
+            let replaced = read();
+            assert_ne!(replaced.0, longer.0, "{name:?}");
+            assert_eq!(replaced.1, longer.1, "{name:?}");
         }
         fs::remove_file(&names[1]).expect("the log goes");
         symlink("absent", &names[1]).expect("a link at the log's name");
@@ -2555,6 +2582,7 @@ mod tests {
         assert!(linked[1].is_some_and(|log| Some(log) != made[1]));
         let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
         assert_eq!(beneath, Err(ErrorKind::NotADirectory));
-        case.remove(&names, &[]).expect("the case's files go");
+        case.remove(&names, &[case.path().to_path_buf()])
+            .expect("the case's files and its directory go");
     }
 }
