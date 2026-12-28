@@ -236,7 +236,8 @@ pub(super) fn compared<'a>(
 }
 
 #[cfg(feature = "host-os")]
-/// Registers projects on a stopped data directory. Holds its lease through the commit.
+/// Registers projects in a stopped data directory that holds a triage registration. The list must include every
+/// stored project with its existing share. The directory lease covers comparison and commit.
 ///
 /// ```compile_fail,E0308
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};

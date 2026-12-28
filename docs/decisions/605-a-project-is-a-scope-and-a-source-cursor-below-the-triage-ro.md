@@ -41,7 +41,7 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    `tod serve: agent: TOD_PROJECTS: <found>`, where `<found>` is `outside its form`, `more than 8 entries`,
    `one name twice` or `the shares sum to more than TOD_SPEND_CAP`.
 2. At the registration's check, from stored rows alone, which `tod status` and `tod replace-spool` run too: more than 8
-   project cursors; the landed judgment of `triage`; a project whose scope or cursor differs from the triage root's; the
+   project cursors; the landed judgment of `triage`; a project whose scope or cursor differs from the triage root's or whose cap is zero; the
    landed spool checks of each project's cursor; the landed judgment of `intake`. A project cursor is a cursor beside the
    two whose scope is a child of the triage root. Any other cursor beside the two reads the landed line on the count.
    Where the triage scope does not read as a root, no cursor counts as a project's, so a root that holds a project reads
@@ -49,12 +49,14 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
 3. The landed refusals of the two admitted connections, of the client's home, of the listener's three reads, of the bind,
    of the launcher, of the descriptor check and of the stored cap.
 4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`: stored rows that do not read
-   or a cursor beside the two whose scope is no child of the triage root, another share, another label, and stored
+   or a triage scope that no longer reads as a root, an invalid project scope or cursor (including a zero cap), a cursor
+   beside the two whose scope is no child of the triage root, another share, another label, and stored
    projects that the name lacks. One line names every project that the name lacks as `name:cap`, the form of an entry. It
    reads the cursors again, so a configured start with the name absent also ends there where that read fails.
 5. The landed refusals of the agent's directories, of the worker, of the listener's workers and of the start line's
    writer.
-6. For a nonempty list, the gain repeats the comparison in step 4. If every project matches, it returns without a
+6. For a nonempty list, the gain checks the eight-entry bound and rejects duplicate names, then repeats the comparison
+   in step 4. If every project matches, it returns without a
    commit. Otherwise it checks the triage scope and spend, the sum against the cap, the store time and the minted scope
    ids before committing.
 7. The settled write of the health file, which no refusal of this ticket follows.
@@ -79,7 +81,8 @@ row as absent. It holds at most 16 puts and 2 checks. A fresh root is made as be
 commit.
 
 Every error of the gain's commit ends the start `unhealthy` with `stores`. The start attempts the gain's commit once;
-on a fresh root the separate `intake` and `triage` registration commits precede that attempt. For
+on a fresh root both source registrations and the commit of the admitted connections precede that attempt. A standing
+root also commits missing connections before the gain. For
 `CommitError::Unavailable` the line says that the outcome is unknown and that the root may hold the projects. A settled
 write that fails leaves the gain committed and whole.
 
@@ -108,7 +111,8 @@ No word of the binary takes a project out, changes a share or changes the cap of
 The way back is the copy of the data directory that is taken with the service stopped, ahead of the first start with the
 name set (SL10). A root restored from it holds nothing that was accepted, reported or spent since. An earlier build is no
 way back. `tod replace-spool` replaces a drained spool; it keeps the project registration. It refuses to replace a
-spool with an unacknowledged delivery under any registered source, including a project. No deployed root sets
+spool with an unacknowledged delivery under any registered source, including a project. No worker in this build
+acknowledges project deliveries, so restarting it cannot clear that refusal. No deployed root sets
 `TOD_PROJECTS` under this build.
 
 ## Limits
