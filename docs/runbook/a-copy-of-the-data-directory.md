@@ -113,7 +113,7 @@ If the record does not identify it, stop. Use that path in place of `tod` below:
 The copy is the one that step 6 asks for only where its own record holds the good ends of points 1 to 3 and, as the last
 end of this word, status 0.
 
-From that word on "no read of a copy tells one that stopped ahead of its logs" (step 6), and the record alone does.
+From that word on "no read of a copy is sure to tell one that stopped ahead of its logs" (step 6), and the record alone does.
 
 ## 4. A copy into a new root
 
@@ -184,11 +184,15 @@ asks for it, with status 0 as its good end:
 - **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
   Then lay the mark again, record the path as discarded, and stop.
 
-Step 6 of the first procedure says what the good end of this word tells. It walks the record store alone, and three reads
-behind the walk compare the stores and the sink of this root with each other: each stored event's payload, each stored
-cursor and each receipt of a confirmed operation (not played). The word is handed no record of a sender, so a root that
-lacks a whole acknowledged delivery in every store alike passes. Comparing the root with what each sender records as
-acknowledged is the operator's act (not played). Point 5 holds whatever this word reads.
+Step 6 of the first procedure says what the good end of this word tells. The word walks the record store alone. Behind the
+walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor and
+each receipt of an operation confirmed to `private` (not played). With `serves=0` on its line the root holds neither a spool
+nor a sink: take that as any other end.
+
+The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
+Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played): compare
+the root with the deliveries that each sender records as acknowledged ahead of the copy, and stop where one is missing.
+Point 5 holds whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as
 discarded, leave its mark standing or lay it again where it is gone, and take this point again with another `<new>`.
@@ -233,8 +237,8 @@ nor the size of the store bounds what they miss. A refusal seen on one try is no
 
 Where a line holds `are not of one life` and the first procedure leads to step 6, the act is the whole directory of one
 copy: step 6 as it stands, behind the stop of point 3. No file of a store is moved or removed by hand. No file of a copy
-is laid into a data directory that stands. Status 0 behind a put-back says nothing of the blob store where single files
-were laid.
+is laid into a data directory that stands. Status 0 of `tod status` behind a put-back says nothing of the blob store where
+single files were laid.
 
 ## Cleanup
 

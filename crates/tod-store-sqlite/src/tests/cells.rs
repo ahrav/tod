@@ -162,6 +162,7 @@ fn the_cells_of_each_tree_are_the_engine_s_rows_at_each_page_size_at_rest_and_be
         let agree = |what: &str| {
             let read = made.read(&TREES).expect("a known file");
             for ((tree, sql), cells) in TREES.iter().zip(ENGINE).zip(read) {
+                assert_eq!(cells.is_empty(), *tree == "bare", "{tree} holds rows");
                 let engine = sorted(made.rows(sql));
                 assert_eq!(sorted(cells), engine, "{tree} of {size} bytes {what}");
             }
@@ -174,7 +175,7 @@ fn the_cells_of_each_tree_are_the_engine_s_rows_at_each_page_size_at_rest_and_be
         assert_eq!(made.read(&TREES[3..]), Ok(vec![Vec::new()]), "no row");
         let later = [
             filled(rows + 1, rows + 60),
-            "UPDATE plain SET name = 'later' WHERE n % 9 = 0; DELETE FROM keyed WHERE last % 7 = 0;"
+            "UPDATE plain SET name = 'later' WHERE n % 9 = 0; DELETE FROM keyed WHERE last / 70000 % 7 = 0;"
                 .to_owned(),
         ];
         made.write_and_keep_the_log(&later.concat());
@@ -384,4 +385,35 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
             made.finish();
         }
     }
+}
+
+#[test]
+fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
+    let mut met = 0;
+    for length in 300..420 {
+        let dir = fresh("cells-schema");
+        fs::create_dir(&dir).expect("the case's directory");
+        let main = dir.join("made.db");
+        let made = Made {
+            dir,
+            main,
+            size: 512,
+        };
+        let engine = made.engine();
+        let (id, layout) = NUMBERS;
+        let sql = format!(
+            "PRAGMA page_size = 512; PRAGMA application_id = {id}; PRAGMA user_version = {layout};
+             CREATE TABLE bare (n INTEGER {}) STRICT; INSERT INTO bare VALUES (7);",
+            " ".repeat(length)
+        );
+        engine.execute_batch(&sql).expect("the made file");
+        engine.close().expect("a clean close");
+        let file = fs::read(&made.main).expect("the main file");
+        let (kind, cells) = (file[100], two(&file, 103));
+        met += usize::from((kind, cells) == (5, 0));
+        let row = vec![vec![Cell::Integer(7)]];
+        assert_eq!(made.read(&["bare"]), Ok(vec![row]), "{length} spaces");
+        made.finish();
+    }
+    assert!(met > 0, "no length left page 1 with no cell");
 }

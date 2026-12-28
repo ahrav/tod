@@ -12841,6 +12841,9 @@ mod the_status_judges_a_root_as_a_start_does {
                 root.event(2, root.own, b"two");
                 root.logged()
                     .refused(&format!("events=5 unheld=1 pending=1 {rest}"), "payload");
+                root.event(3, root.own, b"two");
+                root.logged()
+                    .refused(&format!("events=6 unheld=2 pending=2 {rest}"), "payload");
                 root.case.finish();
             }
 
@@ -12887,6 +12890,18 @@ mod the_status_judges_a_root_as_a_start_does {
                 root.lay("spool", &unnamed);
                 let [members, class] = apart(4, 1, [base + 4, base, base]);
                 root.refused(&members, &class);
+
+                root.lay("records", &records);
+                root.lay("spool", &spool);
+                support::append(&root.case.layout(), &["d", "e"]);
+                root.logged().passes(&sound(3));
+                let taken = base + 4;
+                let acknowledge = format!(
+                    "DELETE FROM delivery WHERE position <= {taken}; UPDATE source SET acked = {taken}"
+                );
+                held(&root.spooled(), &acknowledge);
+                let [members, class] = apart(3, 1, [base + 3, base + 4, base + 5]);
+                root.refused(&members, &class);
                 root.case.finish();
             }
 
@@ -12896,7 +12911,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let sound =
                     |events: usize| format!("events={events} {HELD} cursors=1 apart=0 {UNSENT}");
                 support::append(&root.case.layout(), &["d", "e"]);
-                root.logged();
+                root.logged().passes(&sound(3));
                 let spool = root.kept("spool");
                 assert_eq!(start(&root.case), 0, "both are taken in");
                 root.lay("spool", &spool);
@@ -12924,7 +12939,7 @@ mod the_status_judges_a_root_as_a_start_does {
             #[test]
             fn each_stored_cursor_is_read_against_the_positions_of_its_own_source() {
                 let root = Root::new("across-sources");
-                let other = SourceId::new("other").expect("a source");
+                let other = SourceId::new("alpha").expect("a source");
                 let spool = root.spool();
                 for id in ["x", "y"] {
                     let append = spool.append(&other, &support::arrival(id));
@@ -12988,6 +13003,14 @@ mod the_status_judges_a_root_as_a_start_does {
                 root.publish([4]);
                 let members = format!("{rest} lines=3 part=0 receipt=3 lineless=0 shared=1");
                 root.logged().refused(&members, "shared");
+                let third = || Some(Receipt::new("line-3").expect("a receipt"));
+                root.operation(5, OperationState::Confirmed, third());
+                root.operation(6, OperationState::Unknown, third());
+                let members = format!("{rest} lines=3 part=0 receipt=3 lineless=0 shared=2");
+                root.logged().refused(&members, "shared");
+                fs::write(root.sink(), &sink[..ends[0]]).expect("one line");
+                let members = format!("{rest} lines=1 part=0 receipt=3 lineless=4 shared=2");
+                root.refused(&members, "receipt");
                 root.case.finish();
             }
 
@@ -13065,7 +13088,12 @@ mod the_status_judges_a_root_as_a_start_does {
                 let sink = root.sink();
                 let spool = "the spool or the sink";
                 let unread = "a read failed";
-                let rows: [(&str, &dyn Fn()); 20] = [
+                let unspooled = || {
+                    fs::remove_file(root.spooled()).unwrap();
+                    fs::remove_file(log_of(&root.spooled())).unwrap();
+                };
+                let sunken = "UPDATE base SET position = -1";
+                let rows: [(&str, &dyn Fn()); 26] = [
                     ("a stored body", &|| body(RecordKind::Event)),
                     ("a stored body", &|| body(RecordKind::SourceCursor)),
                     ("a stored body", &|| {
@@ -13076,9 +13104,28 @@ mod the_status_judges_a_root_as_a_start_does {
                     (spool, &|| {
                         fs::remove_dir_all(root.data.join("spool")).unwrap()
                     }),
+                    (spool, &unspooled),
                     (spool, &|| {
-                        fs::remove_file(root.spooled()).unwrap();
-                        fs::remove_file(log_of(&root.spooled())).unwrap();
+                        unspooled();
+                        fs::remove_file(&sink).unwrap();
+                    }),
+                    ("blobs: layout 2", &|| {
+                        change(&root.blobs(), "PRAGMA user_version = 2");
+                        unchecked(&root.spooled(), sunken);
+                    }),
+                    (&format!("spool: page {base}"), &|| {
+                        fs::remove_file(root.blobs()).unwrap();
+                        fs::remove_file(log_of(&root.blobs())).unwrap();
+                        unchecked(&root.spooled(), sunken);
+                    }),
+                    (&format!("spool: page {source}"), &|| {
+                        unchecked(&root.spooled(), "UPDATE source SET last = -1");
+                    }),
+                    (&format!("spool: {unread}: invalid data"), &|| {
+                        change(&root.spooled(), "UPDATE source SET acked = 1");
+                    }),
+                    (&format!("spool: {unread}: invalid data"), &|| {
+                        change(&root.spooled(), "UPDATE source SET last = last + 2000000");
                     }),
                     ("blobs: layout 2", &|| {
                         change(&root.blobs(), "PRAGMA user_version = 2")
@@ -13093,7 +13140,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         unchecked(&root.blobs(), short);
                     }),
                     (&format!("spool: page {base}"), &|| {
-                        unchecked(&root.spooled(), "UPDATE base SET position = -1");
+                        unchecked(&root.spooled(), sunken);
                     }),
                     (&format!("spool: page {source}"), &|| {
                         unchecked(&root.spooled(), "UPDATE source SET acked = -1");
@@ -13130,6 +13177,15 @@ mod the_status_judges_a_root_as_a_start_does {
                     assert_eq!(said(&root.case, &root.data), line);
                 }
                 let _ = fs::remove_dir(&sink);
+                root.lay("", &sound);
+                let primary = page(&root.main, PRIMARY);
+                change(&root.main, "PRAGMA wal_checkpoint(TRUNCATE)");
+                lay(&root.main, u64::from(primary - 1) * PAGE as u64, &[0]);
+                fs::remove_file(&sink).expect("the sink goes");
+                let (status, out, line) = said(&root.case, &root.data);
+                let torn = line.starts_with("tod check: records=torn tree=");
+                assert!(torn, "a torn walk ends the word: {line}");
+                assert_eq!((status, out), (Some(1), String::new()));
                 root.lay("", &sound);
                 given(None);
                 fs::remove_file(&sink).expect("the sink goes");
@@ -13171,7 +13227,15 @@ mod the_status_judges_a_root_as_a_start_does {
                 let main = fs::read_to_string(crates.join("src/main.rs")).expect("the source");
                 let word = main.split_once("fn check(").expect("the word's function").1;
                 let word = word.split_once("\n}").expect("the function's end").0;
-                assert!(word.contains("across::read(&data, stored, &open)"));
+                let at = |text: &str| word.find(text).unwrap_or_else(|| panic!("no {text}"));
+                assert!(at("across::read(&data, stored, &open)") < at("if stamps()? != ahead"));
+                assert!(at("across::stamps(own, &data, &mains)") < at("let ahead = stamps()?;"));
+                at("stores::stamps(&main).and_then(others)");
+                assert_eq!(
+                    calls("= counted("),
+                    [one("serve/across.rs")],
+                    "one read of the sink"
+                );
             }
         }
     }

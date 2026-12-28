@@ -19,6 +19,7 @@ use tod_core::records::{
 
 use super::{clock, connect, fresh, remove, subject};
 use crate::trees::seam::{READS, Read};
+use crate::{BODY_COLUMN, KIND_COLUMN, Value};
 use crate::{FILE_NAME, NotJudged, SqliteStore, TreeFault, Trees, checksum, frame_sum, read_trees};
 
 const PAGE: usize = 4_096;
@@ -1743,5 +1744,28 @@ fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
         assert_eq!(found, (rowless, unread), "{what}");
         assert!(read.count(TreeFault::Unreached) > 0, "{what}");
     }
+    remove(&moments.dir);
+}
+
+#[test]
+fn each_counted_row_is_handed_over_with_its_kind_and_its_body() {
+    let moments = moments("trees-handed");
+    let engine = connect(&moments.dir);
+    let mut rows = engine
+        .prepare("SELECT kind, body FROM record ORDER BY rowid")
+        .expect("the engine's rows");
+    let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let rows: Result<Vec<(i64, Vec<u8>)>, _> = rows.expect("the engine's rows").collect();
+    let rows = rows.expect("each row");
+    let mut handed = Vec::new();
+    let main = File::open(moments.dir.join(FILE_NAME)).expect("the main file");
+    let read = read_trees(&main, None, &mut |row| {
+        let (Value::Integer(kind), Value::Blob(body)) = (row[KIND_COLUMN], row[BODY_COLUMN]) else {
+            panic!("a kind and a body: {row:?}")
+        };
+        handed.push((kind, body.to_vec()));
+    });
+    assert_eq!(read.expect("a judged store").rows, rows.len() as u64);
+    assert!(handed == rows, "the rows in the table's order");
     remove(&moments.dir);
 }

@@ -405,10 +405,10 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let mut stored = across::Stored::default();
     let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
     let across = match &walked {
-        Ok(Trees { first: None, .. }) => across::read(&data, stored, &open),
-        _ => Ok(across::Found::default()),
+        Ok(Trees { first: None, .. }) => Some(across::read(&data, stored, &open)),
+        _ => None,
     };
-    let across = across.map_err(|reason| unjudged(&reason))?;
+    let across = across.transpose().map_err(|reason| unjudged(&reason))?;
     if stamps()? != ahead {
         return Err(unjudged("a file changed under the walk"));
     }
@@ -416,6 +416,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let trees = walked.map_err(|found| unjudged(&across::reason(found)))?;
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
+        let across = across.expect("the reads ran behind a whole walk");
         return match across.refusal() {
             None => Ok(format!(
                 "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"

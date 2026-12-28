@@ -251,15 +251,16 @@ and run the same command again. Any other end goes to whoever owns the deploymen
 This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
-since no read of a copy tells one that stopped ahead of its logs. Take the copy by `a-copy-of-the-data-directory.md` and
+since no read of a copy is sure to tell one that stopped ahead of its logs. Take the copy by
+`a-copy-of-the-data-directory.md` and
 stop here unless its record shows that nothing in it was added, changed or removed since the successful read back at point 3.
 A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
 
 No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
-into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
-of the blob store where single files were laid (`a-copy-of-the-data-directory.md`, point 6).
+into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 of `tod status` behind a put-back
+says nothing of the blob store where single files were laid (`a-copy-of-the-data-directory.md`, point 6).
 
     copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
 
@@ -356,17 +357,21 @@ as hung.
 - **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
   Then lay the mark again by the command of act 1, and stop, with every directory kept.
 
-The good end says that the record store's rows and indexes agree. It walks the record store alone. Behind the walk, three
-reads compare the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`; not played).
-Their good end says three things:
+The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
+compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`; not played). With
+`serves=1` on its line, the good end also says three things:
 
 - The blob store holds the hash of each stored event's payload, in the file of the event's own compartment.
-- Each stored cursor stands against the spool's positions as a start takes it.
-- No receipt of a confirmed operation stands above the whole lines of the sink or on two operations.
+- Each stored cursor stands against the spool's positions as a start takes it. The word does not read the deliveries between
+  the acknowledged position and the cursor, and `tod status` does.
+- No receipt of an operation confirmed to `private` stands above the whole lines of the sink or on two operations.
+
+With `serves=0` the root holds neither a spool nor a sink. Take that as any other end.
 
 The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
-so does a whole copy of an earlier moment. Until a word makes that comparison, comparing the root with what each sender
-records as acknowledged is the operator's act (not played).
+so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
+gives a command for it (not played): compare the root with the deliveries that each sender records as acknowledged ahead of
+the copy, and stop where one is missing. The arrivals since the copy are the loss that this step states.
 
 Then run `tod status`:
 
@@ -388,7 +393,7 @@ of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Wher
 you cannot tell, that line counts as any other end.
 
 At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. A copy that lacks keys passes all three reads.
+stop, with every directory kept. A copy that lacks keys can pass `tod check`, `tod status` and check 1.
 
 The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run

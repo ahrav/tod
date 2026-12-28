@@ -38,6 +38,10 @@ values of each cell of those trees, and the caller answers whether they are its 
 - `walk` gives the log's valid frames, which are laid over the main file. Each page image is fetched at most once.
 - It judges no bound and no order.
 - It reads the schema as a tree from page 1. A table is read as one of rowids unless its text ends with `WITHOUT ROWID`.
+  Page 1 can be an interior page with no cell, where its one child does not fit beside the file's header.
+
+The caller's `false` is a refusal of the cell and ends the read, and cells can have been handed over ahead of any end. A
+rowid column reads as null. A row holds at most 19 values, the bound of the walk. The order of the cells is no key order.
 
 It ends as not judged, with the reasons of `NotJudged`: `Layout` with the number at another layout; `Header` at another
 application id; `PageSize` at a size that the engine does not take; `Log` where `walk` answers nothing; `Schema` where a
@@ -67,7 +71,8 @@ hash in another compartment's file holds nothing. Every stored event is read, a 
 *Positions.* The word takes each stored cursor by its own source's name, with no fixed list. A source with no row in the
 spool takes the position of the table `base` for its last and its acknowledged position. The word calls `covered` itself, the
 function by which a start compares them, so the exception for a spool that acknowledged nothing holds here too. What the
-source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row is `a read failed: invalid data`.
+source has left is computed as `IntakeSpool::left` computes it. A table `base` with no row, and a source whose two positions
+stand outside the ranges that `IntakeSpool::range` admits, are `a read failed: invalid data`.
 
 *Receipts.* The word reads the sink once, in pieces. A receipt is the `<n>` of `line-<n>`, the line's ordinal from 1 in
 digits with no leading 0, compared as a number. An operation stored `Confirmed` to `private` with no receipt, or with one of
@@ -122,18 +127,20 @@ members that a pass holds at 0 equal the counts that the case takes on the copy 
 |---|---|
 | `an_event_whose_payload_its_compartment_s_file_lacks_is_refused_as_payload` | an earlier compartment beside a later record store; a payload in the log alone; that log cut short of its last commit, with a handled event; no file of the compartment |
 | `a_payload_in_the_file_of_another_compartment_alone_is_not_held` | two compartments |
-| `a_cursor_apart_from_the_spool_s_positions_is_refused_as_position` | an earlier record store beside a later spool; an earlier spool, once with no row of the source |
-| `a_cursor_that_a_start_takes_passes` | a cursor above the acknowledged position with its deliveries stored; a root behind `tod replace-spool`; a start takes both |
+| `a_cursor_apart_from_the_spool_s_positions_is_refused_as_position` | an earlier record store beside a later spool; an earlier spool, once with no row of the source; an acknowledgement that stands in the spool's log alone |
+| `a_cursor_that_a_start_takes_passes` | a spool with unread deliveries; a cursor above the acknowledged position with its deliveries stored; a root behind `tod replace-spool`; a start takes both |
 | `each_stored_cursor_is_read_against_the_positions_of_its_own_source` | a second source under another name |
 | `a_receipt_above_the_sink_s_whole_lines_or_on_two_operations_is_refused` | the sink cut at a line's end and inside its last line; a lost line behind a later publish |
 | `receipts_are_numbers_a_part_line_alone_passes_and_the_first_class_is_named` | ten receipts over nine lines; a part line of no confirmed operation; three classes on one root |
-| `a_root_that_a_read_across_does_not_judge_ends_with_its_reason` | each reason but a changed file, each beside a control; a root that does not serve |
-| `the_reads_across_have_one_caller_by_the_sources` | the one call of each function |
+| `a_root_that_a_read_across_does_not_judge_ends_with_its_reason` | a stored body, the spool or the sink, a receipt, a failed read of each store and of the sink, another layout, a page that does not read; each beside a control. A reason ahead of a class, a torn walk ahead of the reads, and a root that does not serve |
+| `the_reads_across_have_one_caller_by_the_sources` | the one call of each function, and the reads ahead of the second look |
 
 The unit cases of `across.rs` hold the sink's count over a reader that hands out small pieces, the forms of a receipt, a full
 and drained spool, and the comparison of the two looks. Those of `crates/tod-store-sqlite/src/tests/cells.rs` hold
-`read_cells` against the engine's rows at four page sizes, each reason, and the reads: one walk of a log and each page
-fetched at most once. No case changes a file while the word reads.
+`read_cells` against the engine's rows at four page sizes, each reason, the most bytes that a cell keeps, and the reads: one
+walk of a log and each page fetched at most once. `each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what
+`read_trees` hands over. The word's own lines for `the first page`, `the schema page`, `the log` and `page size <n>` of a
+compartment or the spool have no case, and neither has a file that changes while the word reads.
 
 ## Limits
 
@@ -142,6 +149,8 @@ fetched at most once. No case changes a file while the word reads.
   operator's act.
 - They tell no payload of a record other than an event. A hash that stands is no proof that a read answers its bytes.
 - Behind a start that published on, the highest receipt is silent and `shared` alone tells the root.
+- A sink of a later moment than the record store passes. `lines` above `receipt` is its one sign, and an operation that was
+  sent and not yet confirmed shows the same.
 - A destination outside the root is not read, and neither are the deliveries between a cursor and the acknowledged position.
 - A copy of a stopped root gains no refusal by these reads.
 - A start does not make the third read. Whether it does is a ticket of its own, behind the decision panel's ruling.
@@ -161,6 +170,12 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - "It reads the three names of step 5 again. Where one moved, the root is not judged." It reads all of them again, behind the
   last of the three reads.
 - "No other store's files are compared." They are.
+- "The word opens the two files for reading, with no engine." It opens the main file and the log of the spool and of each
+  compartment that an event names, and the sink, in the same way.
+- "It holds the lock for the four reads and the walk." It holds it for the three reads as well.
+- "It passes a whole copy of an earlier moment and a root that lacks whole files." It refuses a root that lacks the file of an
+  event's compartment, and does not judge one that lacks the spool or the sink alone. The rest holds.
+- The row "| not judged | 1 | `tod check: not judged: ` and one of `no record store`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |". The forms under "The lines" join it.
 - "The line of a whole root goes to standard output, and every other line goes to standard error with nothing on standard
   output." That holds. The row of a whole root, "`check records=whole pages=<n> frames=<n> rows=<n> indexes=14`", has eleven
   members more, and a refusal by one of the three reads is a further end at status 1.
@@ -184,10 +199,17 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md`:
 
+- "The function takes the open main file and, where one stands, the open log." It also takes the function that each counted
+  row is handed to.
 - "Six functions of `rows.rs` serve both readers: `page_at`, `pointers`, `leaf`, `integer`, `varint` and `four`." Five do:
-  `page_at` serves the landed `rows` read alone. `pointers`, `varint` and `four` serve `read_cells` too.
+  `page_at` serves the landed `rows` read alone. `pointers`, `integer`, `varint` and `four` serve `read_cells` too.
 - "A third reader of pages, or a layout step that changes both, brings one shared reader." `read_cells` is the third, and it
   shares `Laid` with the walk. The `rows` read stays apart.
+
+`583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`:
+
+- "So status 0 behind a put-back says nothing of the blob store where single files were laid." That holds for `tod status`.
+  Status 0 of `tod check` says that the hash of each stored event's payload stands in its compartment's file.
 
 ## What waits
 

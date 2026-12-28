@@ -56,7 +56,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `KIND_COLUMN` and `BODY_COLUMN`"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;
@@ -125,7 +125,6 @@ impl Trees {
     }
 }
 
-/// `NotJudged` explains why `read_trees` could not judge any trees.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotJudged {
     PageSize(u32),
@@ -137,7 +136,7 @@ pub enum NotJudged {
     /// The log's length in bytes.
     Log(u64),
     Read(ErrorKind),
-    /// `known` counts `TREES` entries with a nonzero root from page 1.
+    /// `known` counts the expected trees with a nonzero root in the schema.
     Schema {
         known: usize,
         other: usize,
@@ -162,7 +161,10 @@ fn lay<'f>(
 ) -> Judged<(Laid<'f>, Vec<u8>)> {
     let mut word = [0; 2];
     main.read_exact_at(&mut word, 16)?;
-    let size = page_size(word, takes)?;
+    let size = page_size(word);
+    if !takes(size) {
+        return Err(NotJudged::PageSize(size as u32));
+    }
     let main_count = main.metadata()?.len() / size as u64;
     let mut reader = Laid {
         main,
@@ -187,7 +189,10 @@ fn lay<'f>(
     }
     let first = reader.image(1)?;
     let first = first.map_err(|_| NotJudged::Read(ErrorKind::UnexpectedEof))?;
-    page_size([first[16], first[17]], takes)?;
+    let stated = page_size([first[16], first[17]]);
+    if stated != size {
+        return Err(NotJudged::PageSize(stated as u32));
+    }
     let number = |at: usize| four(&first, at).unwrap_or(0);
     for (at, wanted) in HEADER.into_iter().chain([(68, application_id as u32)]) {
         let found = number(at.into());
@@ -237,13 +242,11 @@ fn framed(log: &File, size: usize) -> Option<Walked> {
     walk(log, size as u64, PAIR_FRAMES)
 }
 
-fn page_size(word: [u8; 2], takes: fn(usize) -> bool) -> Judged<usize> {
-    let size = match u16::from_be_bytes(word) {
+fn page_size(word: [u8; 2]) -> usize {
+    match u16::from_be_bytes(word) {
         1 => 65_536,
         size => size.into(),
-    };
-    let taken = takes(size).then_some(size);
-    taken.ok_or(NotJudged::PageSize(size as u32))
+    }
 }
 
 fn roots(first: &[u8]) -> Judged<[u32; TREES.len()]> {
@@ -446,15 +449,8 @@ impl Laid<'_> {
             Some(_) => seam::Read::Frame(page),
             None => seam::Read::Main(page),
         });
-        let (file, at, count) = match frame {
-            Some((log, at)) => (log, at, &mut self.counts[1]),
-            None => (
-                self.main,
-                (number - 1) * self.size as u64,
-                &mut self.counts[0],
-            ),
-        };
-        *count += 1;
+        let (file, at) = frame.unwrap_or((self.main, (number - 1) * self.size as u64));
+        self.counts[usize::from(frame.is_some())] += 1;
         let mut image = vec![0; self.size];
         file.read_exact_at(&mut image, at)?;
         Ok(Ok(image))

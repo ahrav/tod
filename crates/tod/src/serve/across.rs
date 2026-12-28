@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -90,9 +90,8 @@ impl Stored {
 }
 
 fn ordinal(receipt: &Receipt) -> Option<u64> {
-    let digits = receipt.as_str().strip_prefix("line-")?;
-    let plain = !digits.starts_with('0') && digits.bytes().all(|digit| digit.is_ascii_digit());
-    digits.parse().ok().filter(|_| plain)
+    let ordinal = receipt.as_str().strip_prefix("line-")?.parse().ok()?;
+    (ordinal > 0 && receipt.as_str() == format!("line-{ordinal}")).then_some(ordinal)
 }
 
 #[derive(Default)]
@@ -145,8 +144,8 @@ pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String
     }
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let main = spool.join(tod_intake_spool::FILE_NAME);
-    let stands = |path: &Path| fs::symlink_metadata(path).is_ok();
-    let serves = match (stands(&spool), stands(&main), stands(&sink)) {
+    let stands = |path: &Path| stores::stands(path).map_err(|error| reason(error.into()));
+    let serves = match (stands(&spool)?, stands(&main)?, stands(&sink)?) {
         (true, true, true) => true,
         (false, _, false) => false,
         _ => return Err("the spool or the sink".to_owned()),
@@ -162,8 +161,7 @@ pub fn read(data: &Path, stored: Stored, open: Open<'_>) -> Result<Found, String
         let read = positions(&main, &stored.cursors, open, &mut found);
         read.map_err(|why| format!("spool: {}", reason(why)))?;
         let receipts: Option<Vec<_>> = stored.receipts.into_iter().collect();
-        let receipts = receipts.ok_or("a receipt")?;
-        let read = lines(&sink, &receipts, open, &mut found);
+        let read = lined(&sink, &receipts.ok_or("a receipt")?, open, &mut found);
         read.map_err(|why| format!("sink: {}", reason(why.into())))?;
     }
     Ok(found)
@@ -233,13 +231,17 @@ fn positions(
         _ => false,
     })?;
     let base = base.ok_or(NotJudged::Read(ErrorKind::InvalidData))?;
+    let end = base.saturating_add(POSITIONS);
+    let ranged =
+        |(last, acked): &(u64, u64)| (base..=*last).contains(acked) && base < *last && *last <= end;
+    if !sources.values().all(ranged) {
+        return Err(NotJudged::Read(ErrorKind::InvalidData));
+    }
     for (source, position) in cursors {
         let row = sources.get(source.as_str().as_bytes());
         let (last, acked) = row.copied().unwrap_or((base, base));
-        let (cursor, left) = (
-            position.get(),
-            base.saturating_add(POSITIONS).abs_diff(last),
-        );
+        let cursor = position.get();
+        let left = end - last;
         if cursor > last || !wire::covered(cursor, acked, last, left) {
             if found.apart == 0 {
                 found.first_apart = format!(" cursor={cursor} acked={acked} last={last}");
@@ -250,7 +252,7 @@ fn positions(
     Ok(())
 }
 
-fn lines(sink: &Path, receipts: &[u64], open: Open<'_>, found: &mut Found) -> io::Result<()> {
+fn lined(sink: &Path, receipts: &[u64], open: Open<'_>, found: &mut Found) -> io::Result<()> {
     let file = open(sink)?.ok_or(ErrorKind::NotFound)?;
     (found.lines, found.part) = counted(file)?;
     let mut earlier = HashSet::new();
@@ -286,8 +288,9 @@ mod tests {
     use crate::stores::Scratch;
 
     fn scratch(name: &str) -> Scratch {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        Scratch::new(&root, name).expect("a directory of the case")
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        Scratch::new(root, name).expect("a directory of the case")
     }
 
     struct Pieces<'a> {
@@ -353,11 +356,10 @@ mod tests {
         let dir = case.path().join("spool");
         let source = SourceId::new("intake").expect("a source");
         let spool = IntakeSpool::create(&dir, Timestamp::from_millis(1 << 40));
-        let base = spool
-            .expect("a spool")
-            .last(&source)
-            .expect("the base")
-            .get();
+        let spool = spool.expect("a spool");
+        let base = spool.last(&source).expect("the base").get();
+        assert_eq!(spool.left(&source), Ok(POSITIONS), "the count of positions");
+        drop(spool);
         let main = dir.join(tod_intake_spool::FILE_NAME);
         let full = base + POSITIONS;
         for (last, apart) in [(full - 1, 0), (full, 1)] {
@@ -387,7 +389,8 @@ mod tests {
             );
         }
         fs::remove_dir_all(&dir).expect("the spool goes");
-        case.remove(&[], &[]).expect("the case's directory goes");
+        let made = [case.path().to_path_buf()];
+        case.remove(&[], &made).expect("the case's directory goes");
     }
 
     #[test]
@@ -427,6 +430,7 @@ mod tests {
             "the record store's"
         );
         fs::remove_dir_all(&data).expect("the root goes");
-        case.remove(&[], &[]).expect("the case's directory goes");
+        let made = [case.path().to_path_buf()];
+        case.remove(&[], &made).expect("the case's directory goes");
     }
 }

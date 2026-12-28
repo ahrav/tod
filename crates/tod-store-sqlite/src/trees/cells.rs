@@ -15,7 +15,7 @@ pub fn read_cells(
     let takes = |size: usize| size.is_power_of_two() && size >= 512;
     let (mut laid, first) = lay(main, log, application_id_and_layout, takes)?;
     let mut roots = vec![(0, false); trees.len()];
-    let mut root = |row: &[Value<'_>]| {
+    let mut schema_row = |row: &[Value<'_>]| {
         let [
             Value::Text(kind),
             Value::Text(name),
@@ -33,7 +33,7 @@ pub fn read_cells(
         }
         true
     };
-    read_tree(&mut laid, (SCHEMA, true), Some(first), &mut root)?;
+    read_tree(&mut laid, (SCHEMA, true), Some(first), &mut schema_row)?;
     let known = roots.iter().filter(|(root, _)| *root > 0).count();
     if known < trees.len() {
         return Err(NotJudged::Schema { known, other: 0 });
@@ -78,11 +78,12 @@ fn read_page(
     };
     let (array, ahead) = if interior { (12, 4) } else { (8, 0) };
     let cells = pointers(image, at, image[at], array)?;
+    // Page 1 can be an interior page with zero cells.
     let may_be_empty = page == SCHEMA || (page == root && !interior);
     if cells.is_empty() && !may_be_empty {
         return None;
     }
-    let mut children = Vec::new();
+    let mut children = Vec::from_iter(four(image, at + 8).filter(|_| interior));
     for cell in cells {
         if interior {
             children.push(four(image, cell)?);
@@ -97,9 +98,6 @@ fn read_page(
         let size = usize::try_from(size).ok().filter(|size| *size <= most)?;
         let values = fields(image.get(from..from + size)?)?;
         each(&values).then_some(())?;
-    }
-    if interior {
-        children.push(four(image, at + 8)?);
     }
     Some(children)
 }
