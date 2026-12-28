@@ -7,7 +7,7 @@ use tod_core::records::{
     EventKind, EventStatus, Operation, OperationId, OperationState, Position, ScopeId, Serves,
     Task, TaskId, TaskState, WorkerId,
 };
-use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Step, StepEnd};
+use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, rest_ms};
 use tod_kernel::{EndCause, Kernel, PassKind, WorkerPass};
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
 };
 use crate::engine::{Run, STORE_START, after, most_claims};
 use crate::liveness::{PASS_CREDIT, PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
-use crate::plan_tasks::TaskPlan;
+use crate::plan_tasks::{self, PlanTask, RowPlan, TaskPlan};
 use crate::ports::{Engine, Grant, Method, PassMark, SlotId, hold};
 use crate::report::{FailureId, Oracle, Report};
 use crate::roles::worker::{Stepper, witness as worker};
@@ -136,8 +136,16 @@ impl Stage<'_> {
     }
 
     fn lose(&self, nth: u128) {
+        self.leave_sent(nth, OperationState::Unknown);
+    }
+
+    fn reopen(&self, nth: u128) {
+        self.leave_sent(nth, OperationState::Intended);
+    }
+
+    fn leave_sent(&self, nth: u128, state: OperationState) {
         let mut sent = self.ctx.world().task_operations(task(nth)).remove(0);
-        sent.state = OperationState::Unknown;
+        sent.state = state;
         let record = Record::Operation(sent);
         let row = self.ctx.world().stored(&record.key());
         let version = row.expect("the operation").version();
@@ -165,6 +173,18 @@ impl Stage<'_> {
             && self.pass(PassKind::Ended(EndCause::PeerGone), || {
                 self.calls(1) && ends()
             })
+    }
+
+    fn late_at_its_start(&self, nth: u128) {
+        assert!(self.grant(nth));
+        self.lose(nth);
+        assert!(self.start() && self.end());
+    }
+
+    fn late_at_its_end(&self, nth: u128) {
+        assert!(self.grant(nth) && self.start());
+        self.lose(nth);
+        assert!(self.end());
     }
 
     fn claims(&self, nth: u128, count: u32) {
@@ -196,6 +216,11 @@ impl Stage<'_> {
 
     fn guarded(&self) -> [Option<TaskId>; 2] {
         self.run.core().guarded
+    }
+
+    fn over(&self) -> Option<u64> {
+        let core = self.run.core();
+        core.report.witnesses.get(witness::GUARD_OVER).copied()
     }
 
     fn under_the_slot_s_id(&self) -> Self {
@@ -243,9 +268,20 @@ const UNSENT: &[OperationState] = &[OperationState::Intended];
 
 fn stop(phase: &str, task: TaskId) -> String {
     let most = most_claims();
+    let next = if phase == "liveness" {
+        "; the round in progress"
+    } else {
+        ""
+    };
     format!(
-        "; the credit outside the ceiling of the {phase} phase stopped at claim {} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest",
+        "; the credit outside the ceiling of the {phase} phase stopped at claim {} of the passed task {task:?}, where the restart rule grants a task that makes no step {most} claims inside one rest{next}",
         most + 1
+    )
+}
+
+fn stop_a_place_later(phase: &str, task: TaskId) -> String {
+    format!(
+        "; the credit outside the ceiling of the {phase} phase stopped at claim 15 of the passed task {task:?}, where the restart rule grants a task that makes no step 13 claims inside one rest and the guard admits one more where the task's first counted claim of the phase was counted behind its claiming pass"
     )
 }
 
@@ -640,15 +676,196 @@ fn a_claim_of_an_open_task_takes_its_place_in_the_count_at_the_first_mark_that_r
             (stage.sums(), stage.counted(0)),
             ([LANDED, PER_END], Some(1))
         );
-        stage.claims(0, most_claims() - 1);
+        stage.claims(0, most_claims());
         assert_eq!(stage.guarded(), [None; 2]);
         stage.claims(0, 1);
         assert_eq!(stage.guarded(), [None, Some(task(0))]);
-        let outside = PER_END + (most_claims() - 1) * SENT;
+        let outside = PER_END + most_claims() * SENT;
         assert_eq!(stage.sums(), [2 * LANDED, outside]);
     });
     passed(&report);
-    assert_eq!(report.liveness_calls, 2 + (most_claims() + 1) * SENT);
+    assert_eq!(report.liveness_calls, 2 + (most_claims() + 2) * SENT);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+}
+
+#[test]
+fn a_first_claim_counted_behind_its_claiming_pass_has_a_place_more_in_that_phase_alone() {
+    let report = staged(3, &[Phase::Fault, Phase::Liveness], |stage| {
+        let most = most_claims();
+        if stage.ctx.phase() == Phase::Fault {
+            (0..3).for_each(|nth| stage.store(nth, UNSENT));
+            stage.late_at_its_end(0);
+            stage.late_at_its_start(2);
+            [0, 2].into_iter().for_each(|nth| stage.claims(nth, most));
+            assert_eq!(stage.guarded(), [None; 2]);
+            assert_eq!(
+                [0, 2].map(|nth| stage.counts_of(nth)[0]),
+                [Some(most + 1); 2]
+            );
+        } else {
+            stage.late_at_its_end(1);
+            stage.claims(1, most);
+            assert_eq!(stage.guarded(), [None; 2]);
+            stage.claims(1, 1);
+            assert_eq!(stage.guarded(), [None, Some(task(1))]);
+            stage.reopen(2);
+            stage.late_at_its_start(2);
+            stage.claims(2, most);
+            stage.claims(0, 1);
+            stage.reopen(0);
+            stage.late_at_its_end(0);
+            stage.claims(0, most - 2);
+            assert_eq!(stage.over(), Some(1));
+            stage.claims(0, 1);
+            assert_eq!([0, 2].map(|nth| stage.counted(nth)), [Some(most + 1); 2]);
+            while stage.calls(1) {}
+        }
+    });
+    let failure = report.failure.as_ref().expect("the calls reach the bound");
+    let detail = &failure.detail;
+    assert_eq!(failure.id, FailureId::LivenessBound, "{detail}");
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&2));
+    let text = stop_a_place_later("liveness", task(1)) + ";";
+    assert!(detail.contains(&text), "{detail}");
+}
+
+#[test]
+fn a_claim_that_an_ending_pass_makes_brings_no_place_and_one_counted_at_an_end_with_no_start_does()
+{
+    let report = staged(2, LIVENESS, |stage| {
+        let most = most_claims();
+        stage.store(0, LOST);
+        stage.store(1, UNSENT);
+        let ended = PassKind::Ended(EndCause::NotStarted);
+        assert!(stage.pass(ended, || stage.read() && stage.raise(0)));
+        assert_eq!(stage.counted(0), Some(1));
+        stage.claims(0, most - 1);
+        assert_eq!(stage.over(), None);
+        stage.claims(0, 1);
+        assert_eq!(stage.over(), Some(1));
+        assert!(stage.grant(1));
+        stage.lose(1);
+        assert_eq!(stage.counted(1), None);
+        assert!(stage.end());
+        assert_eq!(stage.counted(1), Some(1));
+        stage.reopen(1);
+        stage.late_at_its_end(1);
+        stage.claims(1, most - 1);
+        assert_eq!((stage.counted(1), stage.over()), (Some(most + 1), Some(1)));
+        stage.claims(1, 1);
+        assert_eq!(stage.over(), Some(2));
+    });
+    passed(&report);
+}
+
+#[test]
+fn a_place_of_the_fault_phase_ends_at_its_fourteenth_claim_and_the_run_s_cap_names_the_next() {
+    let report = staged(1, &[Phase::Fault], |stage| {
+        stage.store(0, UNSENT);
+        stage.late_at_its_start(0);
+        stage.claims(0, most_claims() - 1);
+        let before = stage.sums_of(0);
+        stage.claims(0, 1);
+        assert_eq!(stage.sums_of(0), [before[0], before[1] + SENT]);
+        assert_eq!(stage.guarded(), [None; 2]);
+        let [_, outside] = stage.sums_of(0);
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [Some(task(0)), None]);
+        assert_eq!(stage.sums_of(0)[1], outside);
+        while stage.calls(1) {}
+    });
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+    let failure = report.failure.as_ref().expect("the calls reach the cap");
+    let detail = &failure.detail;
+    assert!(detail.starts_with("the run reached its cap"), "{detail}");
+    let text = stop_a_place_later("fault", task(0));
+    assert!(detail.ends_with(&text), "{detail}");
+}
+
+#[test]
+fn the_text_of_the_run_s_cap_names_a_place_more_in_the_phase_that_counted_the_first_claim() {
+    let report = staged(2, &[Phase::Fault, Phase::Liveness], |stage| {
+        let most = most_claims();
+        if stage.ctx.phase() == Phase::Fault {
+            stage.store(0, UNSENT);
+            stage.store(1, LOST);
+            stage.late_at_its_end(0);
+            stage.claims(1, most + 1);
+            assert_eq!(stage.guarded(), [Some(task(1)), None]);
+            stage.reopen(1);
+            assert!(stage.grant(1));
+            assert!(stage.calls(1_900 - stage.run.spent()));
+        } else {
+            assert!(stage.start());
+            stage.lose(1);
+            assert!(stage.end());
+            stage.claims(1, most);
+            assert_eq!(stage.guarded(), [Some(task(1)), None]);
+            stage.claims(1, 1);
+            while stage.calls(1) {}
+        }
+    });
+    let failure = report.failure.as_ref().expect("the calls reach the cap");
+    let detail = &failure.detail;
+    assert!(detail.starts_with("the run reached its cap"), "{detail}");
+    let text = stop("fault", task(1)) + &stop_a_place_later("liveness", task(1));
+    assert!(detail.contains(&text), "{detail}");
+}
+
+#[test]
+fn a_task_opened_again_in_the_phase_of_its_late_first_claim_keeps_its_place_there() {
+    let report = staged(1, LIVENESS, |stage| {
+        let most = most_claims();
+        stage.store(0, UNSENT);
+        stage.late_at_its_end(0);
+        stage.reopen(0);
+        stage.late_at_its_end(0);
+        stage.claims(0, most - 1);
+        assert_eq!(stage.guarded(), [None; 2]);
+        assert_eq!(stage.counted(0), Some(most + 1));
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+    });
+    passed(&report);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
+}
+
+#[test]
+fn the_text_of_the_run_s_cap_names_a_place_more_of_the_fault_phase_behind_the_liveness_start() {
+    let report = staged(1, &[Phase::Fault, Phase::Liveness], |stage| {
+        if stage.ctx.phase() == Phase::Fault {
+            stage.store(0, UNSENT);
+            stage.late_at_its_end(0);
+            stage.claims(0, most_claims() + 1);
+            assert_eq!(stage.guarded(), [Some(task(0)), None]);
+            assert!(stage.calls(1_940 - stage.run.spent()));
+        } else {
+            while stage.calls(1) {}
+        }
+    });
+    let failure = report.failure.as_ref().expect("the calls reach the cap");
+    let detail = &failure.detail;
+    assert!(detail.starts_with("the run reached its cap"), "{detail}");
+    let text = stop_a_place_later("fault", task(0)) + ";";
+    assert!(detail.contains(&text), "{detail}");
+}
+
+#[test]
+fn a_place_of_one_run_gives_the_same_task_of_the_next_run_none() {
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, UNSENT);
+        stage.late_at_its_end(0);
+        assert_eq!(stage.counted(0), Some(1));
+    });
+    passed(&report);
+    let report = staged(1, LIVENESS, |stage| {
+        stage.store(0, LOST);
+        stage.claims(0, most_claims());
+        assert_eq!(stage.guarded(), [None; 2]);
+        stage.claims(0, 1);
+        assert_eq!(stage.guarded(), [None, Some(task(0))]);
+    });
+    passed(&report);
     assert_eq!(report.witnesses.get(witness::GUARD_OVER), Some(&1));
 }
 
@@ -914,4 +1131,96 @@ fn a_claim_of_the_kernel_s_worker_earns_its_run_s_calls_and_one_under_the_slot_s
     let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
     passed(&report);
     assert!(report.liveness_calls > 3 * SENT, "the role acted");
+}
+
+#[test]
+fn thirteen_claims_of_the_kernel_s_worker_behind_a_step_of_a_late_first_claim_meet_no_guard() {
+    let (hooks, handle) = run_handle();
+    let hooks = Hooks {
+        forced: Some(Box::new(|_, call| {
+            (call.method == Method::Deliver).then_some(Grant::FailBefore)
+        })),
+        ..hooks
+    };
+    let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+    let effect = PlanTask {
+        finding: None,
+        rows: vec![RowPlan::Effect(0)],
+        cancelled: false,
+    };
+    plan.tasks = vec![effect; 2];
+    let planned = [0, 1].map(|nth| {
+        let row = Row::new(plan_tasks::delivery(nth, 0), RowKind::Effect(to(0)));
+        PlannedTask::new(vec![row], false)
+    });
+    plan.expected = ExpectedWork::new(planned.to_vec());
+    let expected = plan.expected.clone();
+    let arrivals = plan.arrivals().into_iter().take(1).collect();
+    let mut stepper = Stepper::new(Arc::new(plan));
+    let (mut entered, mut bound) = (None, None);
+    let role = script(move |ctx| {
+        let phase = ctx.phase();
+        if entered.replace(phase) == Some(phase) {
+            return Ok(Did::Idle);
+        }
+        let run = hold(&handle, "run").upgrade().expect("a live run");
+        if phase == Phase::Fault {
+            let host = Kernel::new(ctx.ports(), WorkerId::mint(STORE_START, 98).expect("an id"));
+            let event = host.intake(&source(0), 1).expect("an intake").stored[0];
+            bound = host.bind(event).expect("a bind");
+        }
+        let task = bound.expect("a new task");
+        let held = || run.world.task(task).expect("the task");
+        let counted = || {
+            let core = run.core();
+            let counts = core.passed_claims.each_ref();
+            counts.map(|claims| claims.get(&task).copied())
+        };
+        let mut until = |kind, count, steps| {
+            for _ in 0..steps {
+                if ctx.counters().get(kind) == Some(&u64::from(count)) {
+                    break;
+                }
+                stepper.step(ctx)?;
+            }
+            assert_eq!(
+                ctx.counters().get(kind),
+                Some(&u64::from(count)),
+                "{kind} after {steps} steps"
+            );
+            Ok(())
+        };
+        if phase == Phase::Fault {
+            until(worker::STARTED, 1, 2)?;
+            assert_eq!((held().grants_since_step, counted()), (1, [None; 2]));
+            return Ok(Did::Acted);
+        }
+        until(worker::ENDED, 1, 8)?;
+        let sent = run.world.task_operations(task).remove(0);
+        assert_eq!(sent.state, OperationState::Unknown);
+        assert_eq!((held().grants_since_step, counted()), (0, [None, Some(1)]));
+        for nth in 1..=most_claims() {
+            let expiry = held().lease_expires_at.expect("a lease");
+            let grants = held().grants_since_step;
+            let rest = if grants < RESTART_BOUND {
+                0
+            } else {
+                rest_ms(grants)
+            };
+            run.move_store(after(expiry, rest + 1));
+            until(worker::ENDED, nth + 1, 8)?;
+            let counts = (held().grants_since_step, counted());
+            assert_eq!(counts, (nth, [None, Some(nth + 1)]));
+        }
+        assert_eq!(run.core().guarded, [None; 2]);
+        Ok(Did::Acted)
+    });
+    let case = Scenario {
+        expected,
+        ..scenario(vec![vec![role]], arrivals)
+    };
+    let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    assert!(report.liveness_calls > most_claims() * SENT);
+    assert_eq!(report.witnesses.get(witness::GUARD_OVER), None);
 }
