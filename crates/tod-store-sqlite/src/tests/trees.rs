@@ -882,6 +882,75 @@ fn a_cell_out_of_order_is_told_on_a_leaf_and_on_an_interior_page() {
     remove(&moments.dir);
 }
 
+fn placed(image: &mut [u8], entry: &[u8]) -> [u8; 2] {
+    let at = two(image, 5) - entry.len();
+    assert!(at >= 10 + 2 * two(image, 3), "room on the leaf");
+    image[at..at + entry.len()].copy_from_slice(entry);
+    let at = u16::try_from(at).expect("a place on the page");
+    image[5..7].copy_from_slice(&at.to_be_bytes());
+    at.to_be_bytes()
+}
+
+#[test]
+fn two_entries_of_equal_columns_stand_in_order_by_their_rowids() {
+    let moments = moments("trees-rowids");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let tree = tree(main, roots["record_wait_task"]);
+    let mut leaves = tree.values().filter(|node| node.leaf);
+    let found = leaves.find_map(|node| {
+        let image = of(main, node.page);
+        let end = node.pointers + 2 * node.keys.len();
+        let mut cells = (1..node.keys.len()).map(|n| (n, two(image, node.pointers + 2 * n)));
+        let whole = |at: usize| image[at..at + 6] == [40, 5, 44, 1, 44, 2] && image[at + 40] > 0;
+        let (n, at) = cells.find(|one| whole(one.1))?;
+        (two(image, 5) >= end + 43).then_some((node, n, at, end))
+    });
+    let (node, n, at, end) = found.expect("a leaf with room for an entry of 41 bytes");
+    let mut image = of(main, node.page).to_vec();
+    let mut entry = image[at..at + 41].to_vec();
+    entry[40] -= 1;
+    let place = placed(&mut image, &entry);
+    let array = node.pointers + 2 * n;
+    image.copy_within(array..end, array + 2);
+    image[array..array + 2].copy_from_slice(&place);
+    let count = u16::try_from(node.keys.len() + 1).expect("a count of cells");
+    image[3..5].copy_from_slice(&count.to_be_bytes());
+    let index = "record_wait_task";
+    let read = Root::laid(main, &[(node.page, &image)]).judged(index, "an entry more");
+    assert_eq!(
+        counts(&read),
+        [0, 0, 1, 0, 0, 0],
+        "a row's columns under the rowid before its own"
+    );
+    assert_eq!(first(&read), (node.page, index, TreeFault::Rowless));
+    remove(&moments.dir);
+}
+
+#[test]
+fn an_entry_whose_kind_is_below_zero_stands_ahead_of_every_other() {
+    let moments = moments("trees-signed");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let tree = tree(main, roots[PRIMARY]);
+    let ahead = |node: &&Node| node.leaf && node.low.is_none() && node.high.is_some();
+    let node = tree.values().find(ahead);
+    let node = node.expect("the first leaf of several");
+    let mut image = of(main, node.page).to_vec();
+    let at = two(&image, node.pointers);
+    let size = image[at];
+    assert_eq!(image[at + 1..at + 4], [4, 9, 44], "a kind of no byte");
+    let head = [size + 1, 4, 1, 44, image[at + 4], 0xff];
+    let entry = [&head[..], &image[at + 5..at + 1 + usize::from(size)]].concat();
+    let place = placed(&mut image, &entry);
+    image[node.pointers..node.pointers + 2].copy_from_slice(&place);
+    let read = Root::laid(main, &[(node.page, &image)]).judged(PRIMARY, "a kind of -1");
+    assert_eq!(
+        counts(&read),
+        [0, 0, 1, 1, 0, 0],
+        "an entry in its place with no row"
+    );
+    remove(&moments.dir);
+}
+
 #[test]
 fn a_rowid_out_of_order_or_outside_its_bounds_is_told_on_the_table() {
     let moments = moments("trees-table");
@@ -1139,6 +1208,28 @@ fn a_store_raised_from_layout_3_passes_with_its_rows_of_18_values() {
     let read = whole(&Root::new(&main, None), "at rest");
     assert_eq!(read.rows, beside.rows);
     remove(&dir);
+    remove(&moments.dir);
+}
+
+#[test]
+fn a_row_whose_kind_is_null_owes_the_primary_key_s_index_an_entry() {
+    let moments = moments("trees-null-kind");
+    let (roots, main) = (roots(&moments.dir), &moments.later);
+    let table = tree(main, roots[TABLE]);
+    let mut leaves = table.values().filter(|node| node.leaf);
+    let found = leaves.find_map(|node| {
+        let image = of(main, node.page);
+        let mut rows = (0..node.keys.len()).map(|n| cell(image, n).1);
+        let at = rows.find(|at| image[*at] < 0x80 && image[at + 1] == 9)?;
+        Some((node.page, at))
+    });
+    let (page, at) = found.expect("a scope's row");
+    let mut image = of(main, page).to_vec();
+    image[at + 1] = 0;
+    let read = Root::laid(main, &[(page, &image)]).read();
+    let read = read.expect("a known root");
+    assert_eq!(counts(&read), [0, 0, 1, 1, 0, 0], "{read:?}");
+    assert_eq!(first(&read).1, PRIMARY, "{read:?}");
     remove(&moments.dir);
 }
 
