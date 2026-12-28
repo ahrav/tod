@@ -11045,6 +11045,117 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn s10_each_word_and_a_start_refuse_a_log_with_commits_behind_a_failing_frame() {
+        use tod_core::records::{Subject, SubjectId, SubjectKind};
+        const FRAME: usize = 4_120;
+        let case = Case::new("status-judged-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let log = log_of(&main);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scope = support::registered(&records);
+        let at = records.now().expect("the store's time");
+        let subjects = (1..=20).map(|draw| {
+            let id = SubjectId::mint(at, draw).expect("an id");
+            let kind = SubjectKind::new("finding").expect("a label");
+            Subject::new(id, kind, scope, CompartmentId::of(scope), at)
+        });
+        let subjects: Vec<Record> = subjects.map(Record::Subject).collect();
+        for subject in &subjects {
+            let put = Transaction::new().put(subject.clone(), Expect::Absent);
+            records.commit(put).expect("a commit of the case");
+        }
+        let mut index = main.clone().into_os_string();
+        index.push("-shm");
+        let files = [&main, &log, Path::new(&index)];
+        let image = files.map(|file| {
+            let copy = case.root().join(file.file_name().expect("a file's name"));
+            let mut command = Command::new("/bin/cp");
+            let ran = command.arg("-p").arg(file).arg(&copy).status();
+            assert!(ran.expect("cp starts").success(), "{}", file.display());
+            copy
+        });
+        drop(records);
+        for (file, copy) in files.iter().zip(image) {
+            fs::rename(copy, file).expect("the image is laid");
+        }
+        let sound = fs::read(&log).expect("the log");
+        let frames = (sound.len() - 32) / FRAME;
+        assert!(frames >= 20, "{frames} frames");
+        let mut changed = sound.clone();
+        changed[32 + frames / 2 * FRAME + 124] ^= 1;
+        fs::write(&log, &changed).expect("the changed log");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let opened = fs::File::options().write(true).open(&log);
+        let set = opened.and_then(|file| file.set_modified(time));
+        set.expect("set the log's time");
+        let laid = [&main, &log].map(|file| fs::read(file).expect("a laid file"));
+        let kept = || {
+            let found = fs::metadata(&log).and_then(|found| found.modified());
+            found.expect("the log's time") == time
+                && [&main, &log].map(|file| fs::read(file).expect("a file")) == laid
+        };
+        let clause = "the record store's adapter refused the store: whole commits stand in the store's log behind a \
+                      frame that fails; copy the data directory aside with the service stopped and run no word on this \
+                      root";
+        let judged = format!("stores: {}: {clause}", data.display());
+        let task = "0123456789abcdef0123456789abcdef";
+        for (name, id, text) in [
+            ("status", None, judged.as_str()),
+            ("pause", None, clause),
+            ("resume", None, clause),
+            ("cancel", Some(task), clause),
+        ] {
+            let ran = word(name, &data, id);
+            let line = format!("tod {name}: the stores did not open: {text}\n");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line), "{name}");
+            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+            assert!(kept(), "{name} changed the log or the main file");
+        }
+        assert_eq!(refused(&case, "stores"), judged);
+        assert!(kept(), "a start changed the log or the main file");
+        fs::write(&log, &sound).expect("the sound log");
+        assert_eq!(status(&case).status.code(), Some(0), "the sound log");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let mut stored = support::rows(&records, RecordKind::Subject);
+        stored.retain(|row| subjects.contains(row));
+        assert_eq!(stored.len(), subjects.len(), "each commit of the sound log");
+        case.finish();
+    }
+
+    #[test]
+    fn s10_a_start_refuses_commits_behind_a_failing_frame_and_leaves_the_store_at_level_2() {
+        let case = Case::new("status-judged-two-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        lower_to(&data, 2);
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        for _ in 0..2 {
+            write_and_keep_the_log(&main, "UPDATE meta SET clock_mark = clock_mark + 1");
+        }
+        let log = log_of(&main);
+        let files = || [&main, &log].map(|file| fs::read(file).expect("a file of the store"));
+        let [_, mut changed] = files();
+        assert_eq!(changed.len(), 32 + 2 * 4_120, "two frames");
+        assert_ne!(changed[36..40], [0; 4], "the first commit's mark");
+        changed[32 + 124] ^= 1;
+        fs::write(&log, &changed).expect("the changed page byte");
+        let before = files();
+        let line = format!(
+            "stores: {}: the record store's adapter refused the store: whole commits stand in the store's log \
+             behind a frame that fails; copy the data directory aside with the service stopped and run no word \
+             on this root",
+            data.display()
+        );
+        assert_eq!(refused(&case, "stores"), line);
+        assert!(files() == before, "the store file and the log");
+        assert_eq!(level(&data), 2, "behind the word and two starts");
+        case.finish();
+    }
+
+    #[test]
     fn the_pair_list_requires_a_directory_at_the_spools_name_when_present() {
         let case = Case::new("pair-list-spool-directory");
         let data = case.root();
