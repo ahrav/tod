@@ -570,14 +570,13 @@ fn judge_with(
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
     // `open_sole` empties the spool's log, so this check runs first and its refusal keeps the log's bytes.
-    if let Some((cursor, _)) = read_root_of(&opened.records, &source()).map_err(refused_at(
-        Reason::Stores,
-        data,
-        RECORDS,
-    ))? {
-        let last = IntakeSpool::last_as_found(&spool, &source())
-            .map_err(refused(Reason::Spool, spool.display()))?;
-        check_cursor(&spool, cursor.position, last)?;
+    for source in [Source::Held.id(), Source::Triage.id()] {
+        let root = read_root_of(&opened.records, &source);
+        if let Some((cursor, _)) = root.map_err(refused_at(Reason::Stores, data, RECORDS))? {
+            let last = IntakeSpool::last_as_found(&spool, &source)
+                .map_err(refused(Reason::Spool, spool.display()))?;
+            check_cursor(&spool, cursor.position, last)?;
+        }
     }
     let spool = IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let at = || refused(Reason::Sink, sink.display());

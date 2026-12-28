@@ -487,6 +487,77 @@ fn a_triage_cursor_past_the_spool_s_last_position_ends_the_start() {
     case.finish();
 }
 
+fn moved(case: &Case, source: &str, position: Position) {
+    let records = opened(case);
+    let (mut cursor, _) = configured::registered(&records, source);
+    let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+    let version = row.expect("a read").expect("the cursor").version();
+    cursor.position = position;
+    let planted = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+    records.commit(planted).expect("the planted cursor");
+}
+
+#[test]
+fn a_cursor_of_either_source_past_its_last_position_keeps_the_spool_s_log() {
+    let case = Case::new("start-cursor-log-kept");
+    wired(&case);
+    let dir = case.layout().data().join(SPOOL);
+    let main = dir.join(tod_intake_spool::FILE_NAME);
+    let log = dir.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let [held, triage] = ["intake", "triage"].map(|name| SourceId::new(name).expect("a source"));
+    let append = |id| spool.append(&triage, &support::arrival(id));
+    let base = spool.last(&held).expect("the last position");
+    let last = append("a").expect("a triage delivery");
+    let admitted = std::fs::read(&log).expect("the log").len();
+    let lost = append("b").expect("a second triage delivery");
+    let [file, mut bytes] = [&main, &log].map(|path| std::fs::read(path).expect("a file"));
+    drop(spool);
+    bytes.pop();
+    assert!(bytes.len() > admitted, "bytes behind the admitted frames");
+    std::fs::write(&main, &file).expect("the spool's file");
+    std::fs::write(&log, &bytes).expect("the log short of its last byte");
+    let found = IntakeSpool::last_as_found(&dir, &triage).expect("a sound log");
+    assert_eq!(
+        found, last,
+        "the second append is behind the admitted frames"
+    );
+
+    let files = || {
+        let mut names = Vec::new();
+        support::files_under(&dir, &mut names);
+        names.retain(|name| !name.to_string_lossy().ends_with("-shm"));
+        names.sort();
+        let read = |name: PathBuf| (std::fs::read(&name).expect("a file"), name);
+        names.into_iter().map(read).collect::<Vec<_>>()
+    };
+    let laid = files();
+    let refused = |stored: Position, last: Position| {
+        let (stored, last) = (stored.get(), last.get());
+        let found = format!("the stored cursor {stored} stands past the last position {last}");
+        refuses_at(&case, "configured", ("spool", SPOOL), &found);
+        assert!(files() == laid, "the spool's files behind a start: {found}");
+        for name in ["status", "replace-spool"] {
+            let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
+            word.arg(name).arg(case.layout().data());
+            let ran = support::ran_with(word, name, "");
+            let at = dir.display();
+            let line = format!("tod {name}: the stores did not open: spool: {at}: {found}\n");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            assert_eq!(ran.status.code(), Some(1), "{name}: {found}");
+            assert!(files() == laid, "the spool's files behind {name}: {found}");
+        }
+    };
+    moved(&case, "triage", lost);
+    refused(lost, last);
+    moved(&case, "intake", last);
+    refused(last, base);
+    moved(&case, "intake", Position::START);
+    moved(&case, "triage", Position::START);
+    assert_eq!(judged(&case), Ok(()), "the cursors alone were refused");
+    case.finish();
+}
+
 #[test]
 fn a_triage_acknowledgement_above_the_stored_cursor_ends_the_start() {
     use tod_core::ports::intake::Intake;

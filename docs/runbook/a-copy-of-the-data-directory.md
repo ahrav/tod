@@ -38,10 +38,11 @@ it before then. These lines give no other way to take a copy:
 - Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` an earlier build had emptied
   the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
   A copy taken then holds less than one taken ahead of the first word. A build that judges the cursor ahead of the
-  spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line, and a word or a start
-  of an earlier build on that root empties the spool's log all the same. A later refusal of the build that keeps them,
-  such as one of a blob compartment's log, comes behind the spool's open: by then the spool's log is empty, the frames of a
-  sound one stand in `spool.db`, and the compartment's own log and file keep their bytes.
+  spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line, for the cursor of
+  `intake` and for that of `triage`. The line names no source, and the act is the same for both: the copy aside, then the
+  stop. A word or a start of an earlier build on that root empties the spool's log all the same. A later refusal of the
+  build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by then the spool's log
+  is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file keep their bytes.
 
 ## 2. The copy
 

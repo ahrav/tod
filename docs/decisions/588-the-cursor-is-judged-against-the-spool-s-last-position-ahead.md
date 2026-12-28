@@ -1,10 +1,11 @@
 # The cursor is judged against the spool's last position ahead of the spool's open
 Area: Intake spool
 
-A start, `tod status` and `tod replace-spool` judge the stored cursor of `intake` against the spool's last position
-before they open the spool. This check leaves `spool.db`, its log and its index as it finds them, and a word that it
-refuses opens no spool. This entry adds one public function to the spool's adapter and one step to `judge_with` of
-`crates/tod/src/serve/setup.rs`. It widens entries `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`
+A start, `tod status` and `tod replace-spool` judge the stored cursor of each source, `intake` and then `triage`, against
+that source's last position in the spool before they open the spool. This check leaves `spool.db`, its log and its index
+as it finds them, and a word that it refuses opens no spool. This entry adds one public function to the spool's adapter
+and one step to `judge_with` of `crates/tod/src/serve/setup.rs`. It widens entries
+`367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`
 and `369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md`, and one limit of
 `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`, each sentence quoted under "The landed
 sentences".
@@ -35,13 +36,17 @@ these two sentences in the function's rustdoc, so they stand here in its place, 
 
 `judge_with` runs the step behind the stores' open and the check of the blob root's handle, and ahead of the spool's open:
 
-1. It reads the cursor of `intake` and its scope. An error on either lookup refuses the word with the reason `stores`,
-   the records directory and the error's text before the spool opens. If either record is absent or the pair does not
-   identify a well-formed root, the registration check behind the opens answers.
+1. It reads the cursor of `intake` and its scope and takes steps 2 and 3 on them, and then does the same for `triage`. An
+   error on a lookup refuses the word with the reason `stores`, the records directory and the error's text before the
+   spool opens. Where a source's cursor or scope is absent, or the pair does not identify a well-formed root, that source
+   passes here, and the registration check behind the opens answers.
 2. It reads the last position by `last_as_found`. A failed read refuses the word with the reason `spool`, the spool's
    directory and the error's text, the form of a failed open of the spool.
 3. Where the cursor stands past that position it refuses the word with the reason `spool`, the spool's directory and the
-   landed line, `the stored cursor <n> stands past the last position <m>`. The spool is not opened.
+   landed line, `the stored cursor <n> stands past the last position <m>`, which names no source. The spool is not opened.
+
+The forward step of this ticket found by reading that the check covered `intake` alone, and the step behind it built the
+check of `triage`.
 
 `judge_with` in `setup.rs` and `registered_in` in `wire.rs` use `check_cursor` for the comparison and refusal.
 The check in `registered_in` stays behind the opens. A build without that check still refused such a cursor behind the opens
@@ -90,10 +95,11 @@ issue 588, outside the repository, and the second is of this build.
   the opens, as landed.
 - **The index ahead of this step.** The step of issue 386 runs ahead of the stores' opens and can cut a store's index to
   three bytes where the cached pages and the volume differ (issue 564). This entry changes nothing there.
-- **What it costs.** One more read of `spool.db` and of the log at each start and each `tod status` or `tod
-  replace-spool` on a stopped root: 0.10 ms beside an empty log, 0.14 ms beside one of 123,632 bytes and 0.72 ms beside
-  one of 2,537,952, medians of 25 in a release build on one aarch64 host with the files cached. The two reads of the
-  record store by `intake_root` stand beside it, untimed. No bench of the workspace times a start.
+- **What it costs.** One more read of `spool.db` and of the log for each stored source, at each start and each `tod
+  status` or `tod replace-spool` on a stopped root. One such read took 0.10 ms beside an empty log, 0.14 ms beside one of
+  123,632 bytes and 0.72 ms beside one of 2,537,952, medians of 25 in a release build on one aarch64 host with the files
+  cached. The reads of the record store by `read_root_of` stand beside it, up to two for each source, untimed. No bench of
+  the workspace times a start.
 - The spool's own walk (issue 587), its log kept behind every refusal and a repair are no part of this step.
 
 ## The landed sentences

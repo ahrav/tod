@@ -35,7 +35,8 @@ until the copy is laid.
   (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
   than that of the intake's root scope.
 - A start, `tod status` or `tod replace-spool` ends with
-  `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`.
+  `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
+  for the cursor of `intake` or for that of `triage`. The act is the same for both, the copy aside and then the stop.
 
 At each of them set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
@@ -649,8 +650,9 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
 volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
 of a store's index, none of which a play of these lines met
 (`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); "Three lines end at the copy aside", whose
-first and third lines rest on cases of `the_status_judges_a_root_as_a_start_does` (`crates/tod/tests/serve.rs`) and
-whose second line is read in the code; the text with code 5 in step 5, which rests on a case of the spool's adapter
+first and third lines rest on cases of `the_status_judges_a_root_as_a_start_does` (`crates/tod/tests/serve.rs`), the
+third for the cursor of `triage` on a case of `crates/tod/tests/start/root.rs`, and whose second line is read in the
+code; the text with code 5 in step 5, which rests on a case of the spool's adapter
 beside a holder, and the operand `spool.db` of the `fuser` command there; any read of the
 holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
