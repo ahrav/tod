@@ -9,8 +9,8 @@ stands under the record store's area as that entry does. It ends two sentences o
 landed sentences". Every other line of the two entries stands. Issue 598 holds the rule as a defect of the first
 milestone under package 1, "Records and store" (#19).
 
-The code is `not_as_written`, one private function that each adapter holds as a copy, since an adapter depends on no
-adapter: in `crates/tod-store-sqlite/src/lib.rs`, called by `inspect`; in `crates/tod-intake-spool/src/lib.rs` and in
+The code is `not_as_written` with `past_zeros`, two private functions that each adapter holds as copies, since an adapter
+depends on no adapter: in `crates/tod-store-sqlite/src/lib.rs`, called by `inspect`; in `crates/tod-intake-spool/src/lib.rs` and in
 `crates/tod-blob-fs/src/write.rs`, called by `compare`.
 
 ## The rule

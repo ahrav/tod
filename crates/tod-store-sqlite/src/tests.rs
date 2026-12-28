@@ -12960,12 +12960,22 @@ mod directory_sync {
                             false,
                             vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
                         ),
- (536, 300 * 536, (0..300).map(|n| n * 536 + 11).collect(), false, vec![heads(536, 0..300)]),
+                        (
+                            536,
+                            300 * 536,
+                            (0..300).map(|n| n * 536 + 11).collect(),
+                            false,
+                            vec![heads(536, 0..300)],
+                        ),
                     ];
                     for (frame, length, bytes, refused, reads) in rows {
                         let (answer, found) = judged(frame, length, &bytes);
                         assert_eq!(answer, Ok(refused), "{} bytes of {length}", bytes.len());
-                        assert!(found == reads.concat(), "the reads: {} bytes of {length}", bytes.len());
+                        assert!(
+                            found == reads.concat(),
+                            "the reads: {} bytes of {length}",
+                            bytes.len()
+                        );
                     }
                     let log = Firsts {
                         log: vec![0; 32 + 300 * 536],
