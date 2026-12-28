@@ -33,6 +33,8 @@ const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 /// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
+/// `copy` defers a due pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
+const PUT_OFF: Duration = Duration::from_millis(250);
 /// The page size in whose frames a handle counts its threshold.
 const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
@@ -112,7 +114,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         rows: &[(ContentHash, &[u8])],
     ) -> Result<(), Failure> {
-        let (threshold, bound) = (state.threshold, state.bound);
+        let (threshold, bound, noted) = (state.threshold, state.bound, state.noted);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
         }
@@ -193,7 +195,9 @@ impl FsBlobStore {
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
-            let copied = copy(connection, pass_at, entry.wait);
+            let put_off =
+                noted.is_some_and(|at| (self.clock)().saturating_duration_since(at) < PUT_OFF);
+            let copied = copy(connection, pass_at, entry.wait, put_off);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
@@ -241,6 +245,7 @@ impl Compartment {
     /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
     /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
     /// row is not busy and the log holds at least this many frames and more frames than the mark.
+    /// A `noted` instant younger than `PUT_OFF` defers that pass.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
     }
@@ -296,9 +301,10 @@ fn copy(
     connection: &mut Connection,
     threshold: u64,
     own: Option<Duration>,
+    put_off: bool,
 ) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
+        Ok((0, frames, mark)) if due(frames, mark, threshold) && !put_off => {
             pass(connection, FULL, false, own).map(drop)
         }
         reading => reading.map(drop),

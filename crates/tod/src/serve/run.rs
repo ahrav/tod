@@ -383,11 +383,15 @@ pub fn run(
 ) -> u8 {
     let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
+    let mut seen: Option<Position> = None;
     loop {
         if stop_asked() {
             return 0;
         }
         let before = position(&stepper);
+        if moved(&mut seen, before) {
+            faults.blobs.arrivals();
+        }
         let stepped = stepper.step();
         faults.counted(&stepped);
         if let Ok(now) = store.now()
@@ -420,6 +424,11 @@ fn position(stepper: &Stepper) -> Option<Position> {
     root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
 }
 
+fn moved(seen: &mut Option<Position>, now: Option<Position>) -> bool {
+    let Some(now) = now else { return false };
+    seen.replace(now).is_some_and(|before| before != now)
+}
+
 /// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
 fn behind(before: Option<Position>, stepper: &Stepper, spool: &IntakeSpool) -> bool {
     let now = position(stepper);
@@ -446,10 +455,10 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, Wait, Woke, due, wait_on, waking};
+    use super::{ALERTS_MS, Wait, Woke, due, moved, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
-    use tod_core::records::Timestamp;
+    use tod_core::records::{Position, Timestamp};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -477,6 +486,25 @@ mod tests {
         let (wait, wake) = waking();
         drop(wake);
         assert_eq!(answered(wait).recv(), Ok([Woke::Again]));
+    }
+
+    #[test]
+    fn the_position_moved_where_a_reading_differs_from_the_last_one_that_answered() {
+        let mut seen = None;
+        for (row, now, answer) in [
+            ("the first reading", Some(3), false),
+            ("the same position", Some(3), false),
+            ("another", Some(5), true),
+            ("the same behind a move", Some(5), false),
+            ("a failed reading", None, false),
+            ("another behind a failed reading", Some(6), true),
+        ] {
+            assert_eq!(
+                moved(&mut seen, now.and_then(Position::new)),
+                answer,
+                "{row}"
+            );
+        }
     }
 
     #[test]

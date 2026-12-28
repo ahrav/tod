@@ -146,6 +146,8 @@
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
+//! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old, and the open log can then
+//! grow to `LOG_BOUND` (256 MiB), the threshold for requesting a `TRUNCATE` checkpoint.
 //! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
@@ -256,7 +258,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tod_core::records::CompartmentId;
@@ -294,6 +296,8 @@ pub struct FsBlobStore {
     /// its failed open.
     root_handle: Result<File, Fault>,
     puts: AtomicU64,
+    notes: AtomicU64,
+    clock: fn() -> Instant,
     state: Mutex<State>,
 }
 
@@ -304,9 +308,12 @@ struct State {
     /// The count in frames of 1,024-byte pages from which the handle's pass is due; a file of other pages counts
     /// the same bytes in its own pages, as [`Compartment::pass_at`] gives. The reading behind a commit that opens
     /// the byte gate runs a `FULL` pass where its row is not busy and the log holds more frames than the mark.
+    /// A `noted` instant younger than `PUT_OFF` defers that pass.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
+    /// `noted` anchors the `PUT_OFF` window.
+    noted: Option<Instant>,
 }
 
 struct Compartment {
@@ -347,11 +354,14 @@ impl FsBlobStore {
             remove: |path| fs::remove_file(path),
             root_handle,
             puts: AtomicU64::new(0),
+            notes: AtomicU64::new(0),
+            clock: Instant::now,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
                 threshold: write::THRESHOLD,
                 bound: write::LOG_BOUND,
+                noted: None,
             }),
         }
     }
@@ -380,6 +390,21 @@ impl FsBlobStore {
     #[must_use]
     pub fn puts(&self) -> u64 {
         self.puts.load(Ordering::Relaxed)
+    }
+
+    /// `arrivals` notes the reading of `clock`. While that note is under 250 ms old, a put or a batch into any
+    /// compartment of this handle defers the `FULL` pass that its commit finds due. The first due reading at
+    /// 250 ms or more runs it. A put at `bound` runs `TRUNCATE` before writing, even during the 250 ms.
+    pub fn arrivals(&self) {
+        self.notes.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.lock();
+        state.noted = Some((self.clock)());
+    }
+
+    /// This handle counts each `arrivals` call once.
+    #[must_use]
+    pub fn notes(&self) -> u64 {
+        self.notes.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

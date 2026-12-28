@@ -12187,6 +12187,44 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     }
 }
 
+mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
+    use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire::{self, Wired};
+
+    #[test]
+    fn one_delivery_is_one_note_in_a_run_of_three_steps_or_more() {
+        let case = Case::new("serve-arrivals-note");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        support::append(&wired.layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let log = Log::default();
+        let wait = log.wait(|waits| if waits < 2 { Woke::Again } else { Woke::Done });
+        let (wait, stops) = support::guarded(wait, log.stops());
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let steps = log.steps();
+        assert_eq!((status, opened.blobs.notes()), (0, 1), "{steps:?}");
+        assert!(steps.len() >= 3, "{steps:?}");
+        drop((health, faults, stops, opened));
+        support::delivered(&case.layout(), &clock, &["a"]);
+        case.finish();
+    }
+}
+
 mod the_state_directories_at_the_entry {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -15182,6 +15182,219 @@ mod admission {
     }
 }
 
+mod put_off {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn planted() -> Instant {
+        NOW.get().expect("the case sets the clock")
+    }
+
+    struct Burst {
+        dir: Scratch,
+        root: PathBuf,
+        store: FsBlobStore,
+        base: Instant,
+        rows: Vec<Vec<u8>>,
+    }
+
+    const FRAMES: i64 = 4;
+
+    impl Burst {
+        fn noted(name: &str, durability: Durability, note: u64, now: u64) -> Self {
+            let dir = fresh(name);
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at()]);
+            let mut store = created(&dir, &root, durability);
+            store.clock = planted;
+            store.lock().threshold = 2;
+            let base = Instant::now();
+            let rows = Vec::new();
+            let mut burst = Self {
+                dir,
+                root,
+                store,
+                base,
+                rows,
+            };
+            burst.set(note);
+            burst.store.arrivals();
+            burst.set(now);
+            burst.put();
+            burst.put();
+            let (frames, mark) = burst.log();
+            assert!(frames >= FRAMES && mark == 0, "{name}: {frames}, {mark}");
+            burst
+        }
+
+        fn set(&self, millis: u64) {
+            NOW.set(Some(self.base + Duration::from_millis(millis)));
+        }
+
+        fn put(&mut self) {
+            let bytes = numbered(self.rows.len(), 100);
+            assert_eq!(self.store.put(at(), &bytes), Ok(ContentHash::of(&bytes)));
+            self.rows.push(bytes);
+        }
+
+        fn log(&self) -> (i64, i64) {
+            open_file(&self.store.path(at()))
+                .expect("open a third connection")
+                .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+                    assert_eq!(row.get(0), Ok(0), "the reading is not busy");
+                    Ok((row.get(1)?, row.get(2)?))
+                })
+                .expect("read the log's frame count and mark")
+        }
+
+        fn length(&self) -> Option<u64> {
+            let log = crate::file::sidecar(&self.store.path(at()), "-wal");
+            fs::symlink_metadata(log).ok().map(|found| found.len())
+        }
+
+        fn read_back(&self) {
+            for bytes in &self.rows {
+                let read = self.store.get(at(), &ContentHash::of(bytes));
+                assert_eq!(read.as_ref(), Ok(&Some(bytes.clone())));
+            }
+        }
+    }
+
+    fn at() -> CompartmentId {
+        compartment(600)
+    }
+
+    #[test]
+    fn a_put_inside_the_window_runs_no_pass_and_a_close_copies_its_rows() {
+        for (name, durability, note, now) in [
+            ("put_off_full", Durability::Full, 0, 249),
+            ("put_off_nosync", Durability::NoSync, 0, 249),
+            ("put_off_note_ahead", Durability::Full, 1, 0),
+        ] {
+            let mut burst = Burst::noted(name, durability, note, now);
+            let length = burst.length().expect("the log stands");
+            burst.store.lock().bound = length + 1;
+            let batch: Vec<_> = (2..202).map(|n| numbered(n, 100)).collect();
+            let rows: Vec<_> = batch.iter().map(Vec::as_slice).collect();
+            let hashes = burst.store.put_batch(at(), &rows);
+            assert_eq!(hashes.map(|hashes| hashes.len()), Ok(200), "{name}");
+            burst.rows.extend(batch);
+            let (frames, mark) = burst.log();
+            assert!(
+                frames >= 16 * FRAMES && mark == 0,
+                "{name}: a log past its bound ends no window: {frames}, {mark}"
+            );
+            burst.read_back();
+            burst.store = open(&burst.root);
+            assert_eq!(burst.length(), None, "{name}: the close removes the log");
+            burst.read_back();
+            drop(burst.store);
+            burst.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_due_reading_at_the_windows_end_runs_the_full_pass_and_a_later_note_holds_again() {
+        let mut burst = Burst::noted("put_off_end", Durability::Full, 0, 249);
+        let length = burst.length().expect("the log stands");
+        burst.set(250);
+        burst.put();
+        let (frames, mark) = burst.log();
+        assert!(
+            frames >= FRAMES && mark == frames,
+            "the pass is whole: {frames}, {mark}"
+        );
+        assert!(
+            burst.length() >= Some(length),
+            "the log's file keeps its length: {length}"
+        );
+        burst.store.arrivals();
+        burst.set(300);
+        burst.store.arrivals();
+        burst.set(549);
+        burst.put();
+        burst.put();
+        let (frames, mark) = burst.log();
+        assert!(
+            frames >= FRAMES && mark == 0,
+            "the last note holds: {frames}, {mark}"
+        );
+        let end = burst.base + Duration::from_millis(550);
+        let hook = move || {
+            NOW.set(Some(end));
+            false
+        };
+        let mut state = burst.store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.commit_hook(Some(hook)).expect("the hook");
+        drop(state);
+        burst.put();
+        let (frames, mark) = burst.log();
+        assert!(
+            frames >= FRAMES && mark == frames,
+            "the clock is read behind the commit: {frames}, {mark}"
+        );
+        burst.read_back();
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn the_pass_at_the_bound_runs_inside_the_window() {
+        let mut burst = Burst::noted("put_off_bound", Durability::Full, 0, 1);
+        let (ahead, _) = burst.log();
+        let length = burst.length().expect("the log stands");
+        burst.store.lock().bound = 1;
+        burst.put();
+        let (behind, _) = burst.log();
+        assert!(
+            behind < ahead,
+            "the pass at the bound empties the log: {ahead}, {behind}"
+        );
+        assert!(
+            burst.length() < Some(length),
+            "the pass truncates: {length}"
+        );
+        burst.read_back();
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn a_failed_reading_inside_the_window_quarantines_and_the_notes_count_on() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let burst = Burst::noted("put_off_reading", Durability::Full, 0, 1);
+        assert_eq!(burst.store.notes(), 1, "the note ahead of the puts");
+        let hook = |context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma {
+                pragma_name: "wal_checkpoint",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        let mut state = burst.store.lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        drop(state);
+        let error = burst.store.put(at(), &numbered(2, 100));
+        let error = error.expect_err("the denied reading fails its put");
+        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown);
+        let fault = burst.store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "copy the compartment's log");
+        burst.store.arrivals();
+        assert_eq!(burst.store.notes(), 2, "a note on a quarantined handle");
+        drop(burst.store);
+        burst.dir.finish();
+    }
+}
+
 type Ran = std::sync::Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;
 
 fn traced(path: &Path) -> (rusqlite::Connection, Ran) {
