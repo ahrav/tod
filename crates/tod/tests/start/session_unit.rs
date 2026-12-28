@@ -525,8 +525,8 @@ fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_i
 #[test]
 fn the_built_peer_reads_a_line_out_of_its_form_as_its_usage_ahead_of_the_refusal_inside_a_test() {
     let usage = (Some(2), Vec::new(), format!("{}\n", cli::PEER_USAGE));
-    let repeated = [&UNSTARTED[..], &UNSTARTED[2..4]].concat();
-    for options in [&UNSTARTED[2..], &repeated] {
+    let trailed = [&UNSTARTED[..], &["word"]].concat();
+    for options in [&UNSTARTED[2..], &trailed] {
         assert_eq!(built(options, Some("1")), usage, "{options:?}");
     }
 }

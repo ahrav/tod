@@ -564,14 +564,16 @@ mod tests {
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
         ];
-        let shown = ["--show", "p"];
+        let [wrap, hide, cover] = [&unit[..2], &unit[2..4], &unit[4..]];
+        let show = ["--show", "p"];
         for part in [
-            &unit[..2],
-            &unit[2..4],
-            &unit[4..],
-            &unit[..4],
-            &unit[2..],
-            &shown,
+            wrap,
+            hide,
+            cover,
+            &show,
+            &[wrap, hide].concat(),
+            &[wrap, cover].concat(),
+            &[hide, cover].concat(),
         ] {
             refused.extend([part.to_vec(), [&good[..2], part].concat()]);
         }

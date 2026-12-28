@@ -25,7 +25,7 @@ of the environment and no word of the refused line.
 
 - *Unit settings inside a test.* The line tells its reader that the peer's environment holds the test variable beside a
   line that asks for a unit, and one of the two has to go. It reaches a caller that starts `tod peer` itself with the
-  variable set, such as a case or a hand at a shell. A service's own environment does not reach its peers.
+  variable set, such as a case or a hand at a shell.
 - *`--inputs` with no unit settings outside a test.* The line tells its reader that such a line runs inside a test
   alone. It is the landed line of a peer with no unit settings, given ahead of the first request in place of behind it.
   A line with no option keeps the landed place: the peer asks for its wake context first.
@@ -119,6 +119,6 @@ The crossing case of ticket 552 is not at this ticket's base. Its sessions run t
 - *The variable is no credential.* A process that can start `tod peer` can set it and leave the unit settings out. The
   peer then hosts a session with no unit, as before this ticket.
 - *An option asks for a unit as two words alone.* `--wrap=/w` is a pair of the program's environment, as before, and
-  asks for no unit. So `--wrap=/w --hide=/h --cover=/c` inside a test is hosted with no unit. Beside `--inputs` such a
-  line read the usage text before. It parses now: inside a test it runs the triage course with no unit, and outside one
-  it is refused. The service's launch writes each option as two words.
+  asks for no unit. So `--wrap=/w --hide=/h --cover=/c` inside a test is hosted with no unit. Behind `--inputs <file>`
+  these words read the usage text before. They parse now: inside a test such a line runs the triage course with no unit,
+  and outside one it is refused. The service's launch writes each option as two words.
