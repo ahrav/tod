@@ -1161,6 +1161,51 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
 }
 
 #[test]
+fn disjoint_public_gains_share_the_data_directory_lease() {
+    configured::close_inherited();
+    let case = Case::new("disjoint-gains");
+    let layout = case.layout();
+    let mut names = configured::names();
+    names[4] = Some("100".into());
+    let service = configured::wired(&case, names, Arc::new(std::convert::identity))
+        .expect("the configured root");
+    let ports = InMemoryPorts::new(612).worker().ports();
+    let ids = (&*ports.clock, &*ports.entropy);
+    let list = |text: &str| {
+        judged(Some(text.as_ref()), Cost::from_billionths(100)).expect("a list in its form")
+    };
+    let run = |text: &str| gain(layout.data(), ids, &list(text));
+    let alpha = "acme/alpha:60";
+    let beta = "acme/beta:60";
+    assert_eq!(
+        run(alpha),
+        Err("the project's data directory could not be locked".into())
+    );
+    drop(service);
+    assert_eq!(run(beta), Ok(()));
+    let mut duplicate = list(beta);
+    duplicate.extend(list("acme/beta:1"));
+    for _ in 0..2 {
+        assert_eq!(
+            gain(layout.data(), ids, &duplicate),
+            Err("TOD_PROJECTS: one name twice".into())
+        );
+        duplicate.reverse();
+    }
+    assert_eq!(
+        run(alpha),
+        Err("TOD_PROJECTS lacks acme/beta:60, which the root holds".into())
+    );
+    let store = opened(&case);
+    for (name, present) in [(ALPHA, false), (BETA, true)] {
+        let key = Key::SourceCursor(SourceId::new(&label(name)).expect("a source"));
+        assert_eq!(store.get(&key).expect("a read").is_some(), present);
+    }
+    drop(store);
+    case.finish();
+}
+
+#[test]
 fn a_project_whose_alias_holds_a_space_ends_a_start_and_both_words() {
     let case = standing("projects-spaced", &both());
     let (_, mut scope) = pair(&case, ALPHA);
