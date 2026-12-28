@@ -14556,4 +14556,86 @@ mod a_first_block_not_as_written {
         assert_eq!(failed, Err(error), "a refused read of a piece");
         case.remove();
     }
+
+    #[test]
+    fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
+        const PIECE: usize = 1 << 20;
+        let mut case = case("first-block-piece-end");
+        let path = case.file(case.path().join("log"));
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert_eq!(edge + 1, over, "the frame's first byte ends a piece");
+        let mut log = vec![0; 32 + 1_300 * 1_025];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + edge] = 8;
+        log[32 + edge + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        std::fs::write(&path, &log).expect("write the made log");
+        let file = File::open(&path).expect("open the made log");
+        drop(positioned());
+        let answer = super::super::not_as_written(&file, 32..end, 1_025, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(
+            answer,
+            Ok(true),
+            "a newer frame whose first byte ends a piece"
+        );
+        let reads = positioned();
+        let behind = [
+            ("read", (32 + 256 * 1_025) as u64, PIECE),
+            ("read", (32 + edge) as u64, 12),
+        ];
+        assert_eq!(reads[256..], behind, "one piece, then the frame's 12 bytes");
+        case.remove();
+    }
+
+    #[test]
+    fn a_frame_that_holds_a_byte_starts_the_count_of_zero_frames_anew() {
+        let mut case = case("first-block-run-anew");
+        let path = case.file(case.path().join("log"));
+        let mut log = vec![0; 32 + 400 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 100 * 536 + 11] = 7;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        std::fs::write(&path, &log).expect("write the made log");
+        let file = File::open(&path).expect("open the made log");
+        drop(positioned());
+        let answer = super::super::not_as_written(&file, 32..end, 536, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(answer, Ok(false), "a salt and no page number");
+        let heads = (0..357).map(|n| ("read", (32 + n * 536) as u64, 12));
+        let piece = ("read", (32 + 357 * 536) as u64, 43 * 536);
+        let reads: Vec<_> = heads.chain([piece]).collect();
+        assert!(
+            positioned() == reads,
+            "256 zero frames behind the frame that holds a byte"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn the_refusal_leaves_the_spool_files_time_as_it_was() {
+        let mut case = case("first-block-file-time");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, present) = &fillings[2].last;
+        let mut log = present[..place(live(present))].to_vec();
+        log[..4_096].copy_from_slice(&fillings[1].last.1[..4_096]);
+        lay(&dir, main, &log);
+        let path = dir.join(FILE_NAME);
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = File::options().write(true).open(&path);
+        let file = file.expect("open the spool file");
+        file.set_modified(past).expect("set the file's time");
+        drop(file);
+        assert_eq!(IntakeSpool::open(&dir).map(drop), Err(REFUSED), "refused");
+        let kept = files(&dir);
+        assert!(kept.0 == *main, "the spool file keeps its bytes");
+        assert!(kept.1 == log, "the log keeps its bytes");
+        let time = std::fs::metadata(&path).and_then(|found| found.modified());
+        assert_eq!(time.ok(), Some(past), "the spool file's time");
+        case.remove();
+    }
 }

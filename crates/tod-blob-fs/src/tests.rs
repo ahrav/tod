@@ -16003,4 +16003,83 @@ mod a_first_block_not_as_written {
             not_as_written(&log, 32..past, 536, &[0; 32]).map_err(|error| error.raw_os_error());
         assert_eq!(short, Err(Some(5)), "a refused read of a piece");
     }
+
+    #[test]
+    fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
+        const PIECE: usize = 1 << 20;
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert_eq!(edge + 1, over, "the frame's first byte ends a piece");
+        let mut log = vec![0; 32 + 1_300 * 1_025];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + edge] = 8;
+        log[32 + edge + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let log = Firsts {
+            log,
+            reads: RefCell::default(),
+        };
+        let answer = not_as_written(&log, 32..end, 1_025, &header).map_err(|error| error.kind());
+        assert_eq!(
+            answer,
+            Ok(true),
+            "a newer frame whose first byte ends a piece"
+        );
+        let reads = log.reads.into_inner();
+        let behind = [((32 + 256 * 1_025) as u64, PIECE), ((32 + edge) as u64, 12)];
+        assert_eq!(reads[256..], behind, "one piece, then the frame's 12 bytes");
+    }
+
+    #[test]
+    fn a_frame_that_holds_a_byte_starts_the_count_of_zero_frames_anew() {
+        let mut log = vec![0; 32 + 400 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 100 * 536 + 11] = 7;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let log = Firsts {
+            log,
+            reads: RefCell::default(),
+        };
+        let answer = not_as_written(&log, 32..end, 536, &header).map_err(|error| error.kind());
+        assert_eq!(answer, Ok(false), "a salt and no page number");
+        let heads = (0..357).map(|n| ((32 + n * 536) as u64, 12));
+        let piece = ((32 + 357 * 536) as u64, 43 * 536);
+        let reads: Vec<_> = heads.chain([piece]).collect();
+        assert!(
+            log.reads.into_inner() == reads,
+            "256 zero frames behind the frame that holds a byte"
+        );
+    }
+
+    #[test]
+    fn a_read_that_hands_back_a_part_of_the_12_bytes_is_read_on() {
+        struct Parts(Vec<u8>);
+
+        impl FileExt for Parts {
+            fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                let at = usize::try_from(at).expect("an offset");
+                let part = into.len().min(5);
+                into[..part].copy_from_slice(&self.0[at..at + part]);
+                Ok(part)
+            }
+
+            fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                unreachable!("the test writes nothing")
+            }
+        }
+
+        let mut log = vec![0; 32 + 2 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 536 + 3] = 1;
+        log[32 + 536 + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let answer = not_as_written(&Parts(log), 32..end, 536, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(answer, Ok(true), "a newer frame behind reads of 5 bytes");
+    }
 }
