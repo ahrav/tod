@@ -38,7 +38,9 @@ pub fn handler(endpoints: Endpoints) -> Handler {
     handler_for(endpoints, Vec::new())
 }
 
-/// Callers must place each project at the index carried by its `Action::ProjectIntake`.
+/// `projects` must follow the order of the `words` that built the gate, since `Action::ProjectIntake(place)` selects
+/// `projects[place]`. For a `place` outside `projects`, the handler reads the declared body and returns
+/// `unavailable()`.
 pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
     Box::new(move |admission, body| match admission.action() {
         Action::Intake | Action::ProjectIntake(_) | Action::Operator
@@ -48,9 +50,13 @@ pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
             unavailable()
         }
         Action::Intake => intake::answer(&endpoints, None, admission, body),
-        Action::ProjectIntake(place) => {
-            intake::answer(&endpoints, Some(&projects[place]), admission, body)
-        }
+        Action::ProjectIntake(place) => match projects.get(place) {
+            Some(project) => intake::answer(&endpoints, Some(project), admission, body),
+            None => {
+                let _ = read(admission, body);
+                unavailable()
+            }
+        },
         Action::Operator => {
             let answer = operator::answer(&endpoints, admission, body);
             (endpoints.wake)();

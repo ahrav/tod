@@ -162,7 +162,11 @@ fn naming(other: &str) -> Vec<Row> {
         ("build", build, "triage", found(other)),
         ("longest", longest, "triage", found("build-7")),
     ];
+    use tod_core::records::{CorrelationId, TaskId};
+    let id = format!("{:032x}", 7);
+    assert!(id.parse::<TaskId>().is_ok() && id.parse::<CorrelationId>().is_ok());
     let members = [
+        ("ids", format!(r#""task":"{id}","correlation_id":"{id}","#)),
         ("project", format!(r#""project":"{other}","#)),
         (
             "source",

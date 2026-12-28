@@ -7,6 +7,7 @@ use tod::serve::agent::Names;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SINK, SPOOL};
 use tod::serve::projects::label;
+use tod::serve::replace::replace;
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
 use tod_core::ports::record_store::{
@@ -417,11 +418,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
     let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
     let mut alone = Names::default();
     alone[9] = Some(A.into());
-    let bare = |projects: &str| {
-        let mut names = configured::names();
-        names[9] = Some(projects.into());
-        names
-    };
+    let bare = crate::intake_paths::names;
     let rows = [
         (names("acme/alpha:1:Word"), "TOD_PROJECTS: outside its form"),
         (names(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
@@ -621,6 +618,101 @@ fn a_ninth_and_a_tenth_project_end_a_start_and_both_words() {
     case.finish();
 }
 
+fn judged_with_intake_used(case: &Case) -> tod::serve::setup::Opened {
+    use tod_core::ports::intake::Intake;
+    let layout = case.layout();
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let (mut cursor, _) = configured::registered(&opened(case), "intake");
+    let at = spool.append(&cursor.source, &support::arrival("a"));
+    cursor.position = at.expect("a delivery");
+    spool.ack(&cursor.source, cursor.position).expect("the ack");
+    put(&opened(case), Record::SourceCursor(cursor));
+    drop(spool);
+    let lease = tod::stores::lock(layout.data()).expect("the root's lease");
+    wire::judged(layout.data(), lease).unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+const ODD: &str = "p-\nodd";
+
+fn odd(case: &Case) {
+    planted(case, 1, &label("acme/odd"), "acme/odd");
+    let (mut cursor, _) = pair(case, "acme/odd");
+    cursor.source = SourceId::new(ODD).expect("a source");
+    put(&opened(case), Record::SourceCursor(cursor));
+}
+
+#[test]
+fn replace_refuses_projects_that_it_cannot_read_whole_and_makes_nothing() {
+    type Plant = fn(&Case);
+    let unread = format!("the positions of {} did not read: ", label(ALPHA));
+    let ninth = format!("{CROWDED} found=-");
+    let rows: [(&str, Plant, &str); 4] = [
+        (
+            "a cursor of no project",
+            |case| {
+                let (mut cursor, _) = configured::registered(&opened(case), "triage");
+                cursor.source = SourceId::new("zeta").expect("a source");
+                put(&opened(case), Record::SourceCursor(cursor));
+            },
+            "the stored projects did not read found=-",
+        ),
+        ("a ninth project", |case| crowded(case, 0..7), &ninth),
+        (
+            "a delivery with no source row",
+            |case| {
+                let sql = "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                           VALUES (?1, 1, x'6b', x'6b', x'', x'')";
+                let own = support::spool_file(&case.layout());
+                assert_eq!(own.execute(sql, [label(ALPHA).as_bytes()]), Ok(1));
+            },
+            &unread,
+        ),
+        (
+            "a source that holds a line end",
+            |case| {
+                odd(case);
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let source = SourceId::new(ODD).expect("a source");
+                let appended = spool.append(&source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
+            },
+            r"deliveries of the spool's source p-\x0aodd are not acknowledged (acknowledged=",
+        ),
+    ];
+    for (fault, plant, opens) in rows {
+        let case = standing("projects-replace-direct", &both());
+        let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+        plant(&case);
+        let before = support::listing(layout.data());
+        let now = Timestamp::from_millis(START + 2);
+        let said = replace(layout.data(), opened, now, |_, _| panic!("an exchange"));
+        let said = said.expect_err(fault);
+        assert!(said.starts_with(opens), "{fault}: {said}");
+        assert!(said.ends_with(" found=-"), "{fault}: {said}");
+        assert!(!said.contains('\n'), "{fault}: {said}");
+        assert_eq!(support::listing(layout.data()), before, "{fault}");
+        case.finish();
+    }
+}
+
+#[test]
+fn replace_reports_one_line_a_project_where_a_stored_source_holds_a_line_end() {
+    let case = standing("projects-replace-odd", A);
+    let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+    odd(&case);
+    let now = Timestamp::from_millis(START + 2);
+    let said = replace(layout.data(), opened, now, tod_host_os::exchange::names);
+    let said = said.expect("a replacement");
+    let sources = said.lines().map(|line| line.split(' ').nth(1));
+    let sources: BTreeSet<_> = sources.map(|own| own.expect("a source")).collect();
+    let labels = [ALPHA, "acme/odd"].map(|name| format!("source={}", label(name)));
+    let expected = ["source=intake", &labels[0], &labels[1], r"source=p-\x0aodd"];
+    assert_eq!(sources, expected.into(), "{said}");
+    assert_eq!(said.lines().count(), 4, "{said}");
+    case.finish();
+}
+
 #[test]
 fn a_third_cursor_whose_scope_is_no_child_of_the_triage_root_reads_the_landed_count_line() {
     type Parent = fn(&Case) -> ScopeId;
@@ -667,7 +759,14 @@ fn a_stored_project_that_the_configuration_lacks_or_gives_another_share_ends_a_s
     let entries = entries.unwrap_or_else(|| panic!("{line}"));
     assert_eq!(entries.split(' ').collect::<BTreeSet<_>>(), [A, B].into());
     let before = stood(&case).rows;
-    assert_eq!(served(&case, names(entries)), before, "the printed entries");
+    let bare = tod::serve::projects::judged(Some(entries.as_ref()), Cost::from_billionths(CAP));
+    let found = "agent: TOD_PROJECTS: two entries with no path word";
+    assert_eq!(bare, Err(found.to_owned()), "the printed entries");
+    let worded = served(&case, names(entries));
+    assert_eq!(
+        worded, before,
+        "the printed entries, the second with a word"
+    );
     case.finish();
     let case = standing("projects-compared", A);
     admitted(&case);

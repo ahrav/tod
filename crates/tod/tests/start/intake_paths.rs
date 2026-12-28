@@ -38,7 +38,7 @@ const SECOND: &str = "/v1/intake/second";
 const LANDED: &str = "/v1/intake";
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted";
 
-fn names(projects: &str) -> Names {
+pub fn names(projects: &str) -> Names {
     let mut names = configured::names();
     names[9] = Some(projects.into());
     names
@@ -62,12 +62,8 @@ fn source(name: &str) -> SourceId {
     SourceId::new(name).expect("a source")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 pub fn held_key(name: &str, id: &str) -> String {
-    let digits = hex(ContentHash::of(id.as_bytes()).as_bytes());
+    let digits = support::hex(ContentHash::of(id.as_bytes()).as_bytes());
     format!("{}/{digits}", label(name))
 }
 
@@ -848,6 +844,67 @@ fn posts_of_both() -> Phase<'static> {
     posts(&[(FIRST, empty.clone()), (SECOND, empty)])
 }
 
+#[test]
+fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
+    use tod::serve::endpoints::{Endpoints, Sink, handler_for};
+    use tod::serve::{projects::judged, run::Stepper, wire::service_ports};
+    use tod_listener_https::{Gate, Listener};
+    configured::close_inherited();
+    let (service, keys) = (Service::new("paths-short-list"), support::keys());
+    let launch = configured::child("fixed");
+    let wired = configured::wired(&service.case, configured::names(), launch);
+    let wired = wired.expect("the configured root wires");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let stepper = Stepper::new(ports.clone(), wired.fixed.runner.clone()).expect("a stepper");
+    let endpoints = Endpoints {
+        producer: wired.producer.clone(),
+        spool: wired.opened.spool.clone(),
+        wake: Arc::new(|| {}),
+        stops: support::no_stops(),
+        shown: support::board(&stepper, &wired.health, &wired.opened.spool).shown,
+        ports,
+        root: service.case.root().to_path_buf(),
+        sink: Sink::new(&wired.layout, &wired.opened),
+        settled: Arc::new(true.into()),
+    };
+    let one = judged(
+        Some("acme/alpha:5:first".as_ref()),
+        Cost::from_billionths(CAP),
+    );
+    let handler = handler_for(endpoints, one.expect("one project"));
+    let words = [Some("first"), Some("second")];
+    let gate = Gate::for_projects(&keys.front_pem, &words).expect("the front's anchor");
+    let listener = Listener::new(&keys.key_pem, &keys.chain_pem, gate).expect("a listener");
+    let bound = listener.bind(std::net::Ipv4Addr::LOCALHOST.into(), 0);
+    let bound = bound.expect("a bind on loopback");
+    let (address, client) = (bound.address(), support::client(&keys, true));
+    let serving = bound.serve(handler).expect("the workers start");
+    let post = |path: &str, feed: &str| {
+        let sent = support::post(path, envelope(feed, "k", "null").as_bytes());
+        support::exchange(address, &client, &sent)
+    };
+    let ends = || {
+        lasts(
+            &wired.producer,
+            &[&label(ALPHA), &label(BETA), "triage", "intake"],
+        )
+    };
+    let before = ends();
+    for feed in ["dst", "mail"] {
+        assert_eq!(post(SECOND, feed), support::UNAVAILABLE, "{feed}");
+    }
+    assert_eq!(ends(), before);
+    assert_eq!(
+        support::parts(&post(FIRST, "dst")).0,
+        ACCEPTED,
+        "the control"
+    );
+    assert_eq!(ends(), [before[0] + 1, before[1], before[2], before[3]]);
+    drop((serving, stepper, wired));
+    service.finish();
+}
+
 fn status_lines(door: &Door) -> Vec<String> {
     let answer = support::document(&door.post("/v1/operator", STATUS));
     assert_eq!(answer["exit"], 0, "{answer}");
@@ -1015,11 +1072,16 @@ fn the_word_status_shows_a_sound_root_with_no_stale_line_and_a_planted_stale_cur
         cursor.checked_at = Some(Timestamp::from_millis(stale));
         put(&records, Record::SourceCursor(cursor));
     }
+    let raised = alerts(&records, AlertKind::StaleIntake);
+    assert_eq!(raised, Vec::<Vec<Key>>::new(), "ahead of the word");
     drop(records);
     let (code, lines, _) = word_lines(&service, "status");
     assert_eq!(code, Some(0));
     let stale = [&label(BETA), "triage"];
     assert_eq!(subjects(&lines, "stale"), stale, "{lines:?}");
+    let keys = stale.map(|own| vec![Key::SourceCursor(source(own))]);
+    let raised = alerts(&service.records(), AlertKind::StaleIntake);
+    assert_eq!(raised, keys, "the word's own raise");
     service.finish();
 }
 
@@ -1206,7 +1268,7 @@ fn landed_line(event: &Event) -> String {
     format!(
         r#"{{"verdict":"new","v":1,"delivery":{{"key":"{key}","event":"{}","payload":"{}"}},"finding":"{finding}","observed":{{"build":"b","seed":{seed},"invariant":"i"}},"reproduction":null,"suspected_cause":"a guess"}}"#,
         event.id,
-        hex(event.payload_hash.as_bytes()),
+        support::hex(event.payload_hash.as_bytes()),
     )
 }
 

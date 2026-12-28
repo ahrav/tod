@@ -21,6 +21,7 @@ pub enum Action {
     Health,
     Reports,
     Operator,
+    /// The first index in the `words` of [`Gate::for_projects`] whose path matches the request's target.
     ProjectIntake(usize),
 }
 
@@ -267,8 +268,12 @@ impl Gate {
         })
     }
 
-    /// When `words` contains duplicates, `select` uses the first matching entry's index for `Action::ProjectIntake` on
-    /// `POST`.
+    /// `for_projects` anchors the gate as [`Gate::anchored`] does and builds one intake path for each entry of `words`.
+    /// `Some(word)` maps to `/v1/intake/<word>` with `word` inserted verbatim, and `None` maps to `/v1/intake`.
+    ///
+    /// For a `POST` whose target matches an intake path byte for byte, the gate selects [`Action::ProjectIntake`] with
+    /// the first matching index in `words`. When `words` is empty, the gate selects by [`Action::select`]. When `words`
+    /// contains one or more entries, the gate suppresses [`Action::Intake`] results from [`Action::select`].
     ///
     /// # Errors
     ///

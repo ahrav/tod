@@ -116,6 +116,7 @@ fn a_text_of_the_name_is_admitted_exactly_in_its_form() {
     let bare = "two entries with no path word";
     refused("a/b:1 a/c:1", CAP, bare);
     refused("a/b:1:w a/c:1 a/d:1:v a/e:1", CAP, bare);
+    refused("a/b:1:w a/c:1 a/d:1:w a/e:1", CAP, bare);
     let twice = "one path word twice";
     refused("a/b:1:w a/c:1:w", CAP, twice);
     refused("a/b:1:w a/c:1 a/d:1:v a/e:1:w", CAP, twice);

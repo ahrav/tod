@@ -32,7 +32,10 @@ their form. The order of the gate's judgments and its one refusal stand, so the 
 
 ## The door
 
-`serve` hands the door the same list in the same order, so the place in the action is the place in the list.
+`serve` hands the door the same list in the same order, so the place in the action is the place in the list. A place that
+the door's list does not hold reads 503 with 0 bytes behind the read of the body, and the door appends nothing. That
+lookup cannot tell a list of the same length in another order. The service holds one configured list, from which it builds
+both the gate's words and the door's projects.
 
 | Body on a project's path | Source | Key |
 |---|---|---|
@@ -61,6 +64,9 @@ keeps its signature and lists no project. A job's result still arrives under `tr
 since both stand in one compartment. Bind and spend change no line: a task takes its event's scope, and a call reads that
 scope's own cap.
 
+The loop itself takes in `intake` ahead of the worker's pass where a policy or a project stands. With neither, the worker
+lists `intake` alone and the loop takes in nothing itself.
+
 ## The readers of a source
 
 | Reader | What it does for each project |
@@ -81,6 +87,19 @@ word has three, each ahead of
 - `deliveries of the spool's source <label> are not acknowledged (acknowledged=<acked> last=<last> project=<name>); run the
   configured service to acknowledge the deliveries, stop it, and retry replace-spool`
 
+A caller of `serve::replace::replace` that skips the registration's check can meet a fourth, the text of file 605's check
+ahead of ` found=<list>`: `the store holds more than 8 projects, the most that TOD_PROJECTS names`. The binary's word
+prints that text from the check itself, behind `the stores did not open: `.
+
+`replace` returns the landed report line, which alone holds ` retired=` and ` found=`, and behind it one line for each stored
+project, each opened by a line feed. A root with no project returns the landed line alone. A source's text is escaped in
+each line and refusal as `status` escapes it.
+
+`operator::run_over` takes the projects with the readings of their sources. `None` says that the stored projects did not
+read, and an empty list says that the root holds none. `status` alone reads that argument, and it prints a project's line
+only where `Beside::spooled` is set. `run_with` passes the empty list, so on a root with projects it prints no project's
+line and leaves out the projects' alerts.
+
 The landed lines that name `intake` or `triage` keep their bytes. The health document's `sources` still lists `triage` and
 `intake` alone; a member for the projects is the next milestone's.
 
@@ -88,6 +107,7 @@ The landed lines that name `intake` or `triage` keep their bytes. The health doc
 
 At the handover the launch reads the task's scope row once. It refuses unless the publish set is exactly the private
 sink's id, as ticket 551 built it, and unless the read set is exactly the task's own compartment (`Unlaunched::ReadGrant`).
+A task with no row and a scope with no row read as `Unlaunched::Publish`, as they did.
 The check runs for every task. The registration's check judges a project's scope at a start and at the two words over a
 stopped root, and never while the service runs, so this one meets a scope that changed behind the start.
 
@@ -144,6 +164,13 @@ issue #533.
   `gate-fail-closed`, `anonymous-refused`: unchanged by this increment | the deployment's exposure check, as #223 reads
   it; DH-1 |". The three rules stay. The endpoints are the three landed pairs of operator, health and reports and one
   intake path a project.
+- `217-every-refusal-is-one-answer-and-the-gate-decides-before-a-bo.md`: "The gate decides on the request head before a
+  handler runs or the listener consumes any body bytes from the TLS plaintext stream, in D5's order of issue #209: an
+  unwired gate refuses; the connection is verified; the framing holds; the method and the target equal, byte for byte, one
+  of `POST /v1/intake`, `GET /v1/health`, `GET /v1/reports`, `POST /v1/operator`; the principal holds; the declared length
+  is within the action's bound." A gate with no project admits exactly those four pairs. A gate built with words compares
+  the target with each project's path first, and `Action::select` gives the other three pairs. There `POST /v1/intake` is a
+  pair only where one entry has no word. The order of the judgments and the one refusal stand.
 - `217-the-seam-between-the-listener-and-the-package-tod.md`: "The listener's crate knows the four actions and no
   endpoint's behaviour; the endpoints' code stands in `tod`." The crate knows a fifth action, a project's intake, which
   carries the place of the admitted path.
@@ -167,6 +194,16 @@ issue #533.
 - The same file: "`tod replace-spool` refuses while a `triage` delivery stands unacknowledged, and it finds nothing to
   replace only where both sources have their whole range left." It refuses over a project's delivery too, and a range that
   a project alone used is replaced.
+- The same file, three rows of the table of the two modes, for a configured service: "The door", "asks
+  `triage::route::route`: a bundle or an empty delivery of the feed `dst` goes under `triage`, every other accepted body
+  under `intake`"; "The worker lists", "`triage`"; and "The loop raises alerts for", "`triage` alone". On a root with
+  projects a bundle or an empty delivery goes under the source of the path's project, and the worker's list and the loop's
+  alerts hold each project's source beside `triage`.
+- `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`: "It goes on only where that scope publishes to the
+  private sink's id alone and that id is not the owner's destination." It also asks that the scope read the task's own
+  compartment alone.
+- `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`: "Narrowed: the word names the service's one source,
+  `intake`, and reads no other." The word reads and names each stored project's source as well.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`: "`status` on a service's data directory, and the
   answer of the operator's endpoint to `status`, print two lines behind the fleet's lines and ahead of the `service` line:"
   One further `spool` line for each stored project stands between those two.
@@ -199,10 +236,20 @@ as the one of `triage` does.
   that later held body as a repeat.
 - **SL8.** The projects share one worker, which runs one session at a time, one spool with one size budget and one held
   source. A backlog of one project delays the other's sessions by the passes of its runs. A task whose calls are denied
-  rests at the restart bound. A burst on one path can bring the other's posts to 503. The held source grows by one event
-  for each held body of either project. The projects also share the units of each region's window (`TOD_REGION_UNITS`) and
-  the listener's eight workers, so one project's sessions can make the other's calls read `Overloaded`, and a burst can
-  hold the other's posts until the front's deadline.
+  rests at the restart bound. Its session ends with no committed step, so a bundle of a project whose cap is spent takes up
+  to 8 grants at the pace of the leases and then one behind each rest, by
+  `337-claim-grants-a-task-at-the-restart-bound-behind-a-rest.md`, and each session it starts holds the one worker for its
+  length. A spent cap reserves no time of the worker for the other project. A burst on one path can bring the other's posts
+  to 503. The held source grows by one event for each held body of either project. The projects also share the units of each
+  region's window (`TOD_REGION_UNITS`) and the listener's eight workers, so one project's sessions can make the other's
+  calls read `Overloaded`, and a burst can hold the other's posts until the front's deadline.
+  The worker times out a due wait that no completion matches, and cancels a gone call, only behind the unread deliveries of
+  each source that it lists (files 480, 492 and 501), and its list now holds each project's source. A listed source that
+  does not read holds a cancel and no timeout. The service's own producers append no completion under a project's source, so
+  a backlog on one path also delays the timeouts and the cancels of the other project's tasks. The sources drain side by
+  side, so the longest backlog of one source sets that delay. The positions read at a wait's first due sight hold its
+  timeout, and no later delivery does. The waking pass reads the newest positions at each wake, so a steady feed on one
+  path can hold a cancel at each wake.
 - What waited under `triage` at the first gain ends under the triage root, with a report line of the landed bytes, and
   spends under that root's own cap (SL6 of file 605).
 

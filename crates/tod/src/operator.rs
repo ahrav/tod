@@ -76,7 +76,7 @@ pub struct Beside {
     pub service: Option<LastWord>,
     /// A caller sets `spooled` for a judged service root alone. Where it is set and the fleet lists the source
     /// `triage`, `status` raises and prints the stale-intake and old-work alerts of that source and of the sources in
-    /// `projects` alone.
+    /// the `projects` argument of [`run_over`] alone.
     pub spooled: Option<Spooled>,
 }
 
@@ -95,6 +95,7 @@ pub struct Spooled {
     pub records_layout: i64,
 }
 
+/// Each entry pairs a project name with its source reading. `status` fails with `the status read failed` for `None`.
 pub type Projects = Option<Vec<(String, Spooled)>>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

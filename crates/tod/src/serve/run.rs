@@ -156,6 +156,10 @@ impl Stepper {
         self.figures_of(&Source::Held.id(), spool, refused)
     }
 
+    fn projects(&self) -> &[SourceId] {
+        &self.worker_sources[1..]
+    }
+
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
         let read = |source: &Source| (*source, self.figures_of(&source.id(), spool, refused));
         self.sources.iter().map(read).collect()
@@ -266,7 +270,7 @@ impl Board {
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
         let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
-        for project in &stepper.worker_sources[1..] {
+        for project in stepper.projects() {
             self.shown.sample(project, listed[0].1.at_ms);
         }
         self.shown.show(health.listing(&listed));

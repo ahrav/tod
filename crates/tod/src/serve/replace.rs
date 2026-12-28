@@ -93,7 +93,7 @@ fn replaced(
     }
     let (mut whole, mut read_ahead) = (left == POSITIONS, Vec::new());
     for (source, project) in &others {
-        let name = source.as_str();
+        let name = escape(source.as_str());
         let unread = |error| format!("the positions of {name} did not read: {error}");
         let end = spool.last(source).map_err(unread)?.get();
         let taken = spool.acked(source).map_err(unread)?.get();
@@ -144,7 +144,7 @@ fn figures((left, last): (u64, u64), behind: &Spooled) -> Option<String> {
     Some(format!(
         "spool source={} left_ahead={left} left_behind={left_behind} range_ahead={} range_behind={} \
          last_ahead={last} last_behind={last_behind}",
-        behind.source,
+        escape(&behind.source),
         range(left),
         range(left_behind),
     ))
