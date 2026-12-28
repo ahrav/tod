@@ -25,6 +25,7 @@ use tod::serve::agent::Names;
 use tod::serve::host::HostFns;
 use tod::serve::run::{Wait, Wake, Woke};
 use tod::stores;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordKind};
 
 use agent::Act;
@@ -415,6 +416,21 @@ fn rows() -> i32 {
                 scope.id,
                 scope.parent.map_or_else(dash, |parent| parent.to_string()),
                 scope.budget.cap().billionths()
+            );
+        }
+    }
+    for record in support::rows(&opened.records, RecordKind::Note) {
+        if let Record::Note(note) = record {
+            let body = opened.blobs.get(note.compartment, &note.body);
+            let text = body
+                .ok()
+                .flatten()
+                .map_or_else(dash, |bytes| String::from_utf8_lossy(&bytes).into_owned());
+            println!(
+                "note id={:?} scope={} created_at_ms={} text={text}",
+                note.id,
+                note.scope,
+                note.created_at.as_millis()
             );
         }
     }
