@@ -444,3 +444,44 @@ fn a_laid_page_1_of_another_page_size_ends_as_not_judged_with_its_size() {
     }
     made.finish();
 }
+
+#[test]
+fn a_size_in_a_needless_byte_and_a_cell_past_the_engine_s_most_do_not_read() {
+    let made = Made::new(1_024, 1);
+    let sound = fs::read(&made.main).expect("the main file");
+    let root = made.pages("keyed", "leaf")[0];
+    let most = (1_024 - 8) / 6;
+    let moved = |ahead: &'static [u8]| {
+        move |image: &mut [u8]| {
+            let at = two(image, 8);
+            let cell = [ahead, &image[at..]].concat();
+            image[500..500 + cell.len()].copy_from_slice(&cell);
+            image[8..10].copy_from_slice(&500_u16.to_be_bytes());
+        }
+    };
+    let repeated = |count: usize| {
+        move |image: &mut [u8]| {
+            let pointer = [image[8], image[9]].repeat(count);
+            let stated = u16::try_from(count).expect("a small count");
+            image[3..5].copy_from_slice(&stated.to_be_bytes());
+            image[8..8 + pointer.len()].copy_from_slice(&pointer);
+        }
+    };
+    let rows: [(&str, Edit<'_>, Option<usize>); 4] = [
+        ("a cell in another place", &moved(&[]), Some(1)),
+        ("its size in a needless byte", &moved(&[0x80]), None),
+        (
+            "as many cells as the engine admits",
+            &repeated(most),
+            Some(most),
+        ),
+        ("one cell more", &repeated(most + 1), None),
+    ];
+    for (what, edit, cells) in rows {
+        fs::write(&made.main, &sound).expect("the sound file");
+        made.page(root, edit);
+        let read = made.read(&["keyed"]).map(|read| read[0].len());
+        assert_eq!(read, cells.ok_or(NotJudged::Page(root)), "{what}");
+    }
+    made.finish();
+}

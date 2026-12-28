@@ -44,10 +44,12 @@ The caller's `false` is a refusal of the cell and ends the read, and cells can h
 rowid column reads as null. A row holds at most 19 values, the bound of the walk. The order of the cells is no key order.
 
 It ends as not judged, with the reasons of `NotJudged`: `Layout` with the number at another layout; `Header` at another
-application id; `PageSize` at a size that the engine does not take, or where the laid-over page 1 states another size than
-the main file; `Log` where `walk` answers nothing; `Schema` where a named tree is absent; `Read` for a failed read; and the
-new reason `Page` with the page's number. A page ends so where it does not read as its tree's, is reached twice, or holds a
-cell that passes into another page or that the caller refuses.
+application id, or where another word that the walk of the record store holds page 1 to differs (the versions of the file
+format, the schema format, the encoding, the count of pages); `PageSize` at a size that the engine does not take, or where
+the laid-over page 1 states another size than the main file; `Log` where `walk` answers nothing; `Schema` where a named tree
+is absent; `Read` for a failed read; and the new reason `Page` with the page's number. A page ends so where it does not read
+as its tree's, states more cells than the engine admits, is reached twice, or holds a cell that passes into another page or
+that the caller refuses. A size that the engine would write in fewer bytes does not read, as in the walk.
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` says that a third reader of pages brings one shared
 reader. `Laid` is that reader for the walk and for `read_cells`: it opens the laid-over file, checks page 1 and fetches each
