@@ -33,34 +33,36 @@ pub mod session;
 pub mod stores;
 pub mod triage;
 
-/// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 1] = [("cost_per_accepted_report", 15.54)];
+use tod_core::records::Cost;
+
+/// The bench target `cost_per_accepted_report` and its measure share this name.
+const COST_MEASURE: &str = "cost_per_accepted_report";
 
 /// `MEASURED` lists footprint measures whose bench targets print measurements through `measured_line`;
 /// `burst::MEASURES` lists burst measures.
 pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
-/// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
-/// whose name equals `measure` exactly, and `None` for any other input. The line ends at its closing brace, and
-/// a whole budget prints as an integer, as `32`.
-#[must_use]
-pub fn budget_line(measure: &str) -> Option<String> {
-    let (name, budget) = BUDGETS.iter().find(|(name, _)| *name == measure)?;
-    Some(format!(
-        r#"tod-measure {{"measure": "{name}", "value": {budget}}}"#
-    ))
+fn decimal(value: u64, places: usize) -> String {
+    let digits = format!("{value:0width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    format!("{whole}{point}{fraction}")
 }
 
-/// Each bench target writes one `tod-measure` record to standard output.
-///
-/// # Panics
-///
-/// Panics when `measure` is absent from `BUDGETS`.
-pub fn print_budget_line(measure: &str) {
-    let line = budget_line(measure).unwrap_or_else(|| {
-        panic!("the bench target {measure} names no measure of the budget table")
-    });
-    println!("{line}");
+/// Returns `tod-measure {"measure": "cost_per_accepted_report", "value": <value>}`, where the value is `settled`
+/// over `reports` in dollars, rounded up to a whole billionth. `cost_line` returns `None` when `settled` or
+/// `reports` is 0.
+#[must_use]
+pub fn cost_line(settled: Cost, reports: u64) -> Option<String> {
+    let settled = settled.billionths();
+    if settled == 0 || reports == 0 {
+        return None;
+    }
+    let value = decimal(settled.div_ceil(reports), 9);
+    Some(format!(
+        r#"tod-measure {{"measure": "{COST_MEASURE}", "value": {value}}}"#
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,14 +88,7 @@ pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
         && footprint.bytes >= footprint.distinct_bytes;
     let value = match measure {
         "hot_bytes" => footprint.bytes.to_string(),
-        "bytes_per_event" => {
-            let (units, part) = (footprint.bytes / mix::EVENTS, footprint.bytes % mix::EVENTS);
-            let fraction = format!(".{part:05}");
-            format!(
-                "{units}{}",
-                fraction.trim_end_matches('0').trim_end_matches('.')
-            )
-        }
+        "bytes_per_event" => decimal(footprint.bytes, 5),
         _ => return None,
     };
     whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
@@ -126,36 +121,10 @@ mod tests {
     use std::time::Duration;
 
     use super::recovery::{self, Drained};
-    use super::{BUDGETS, MEASURED, budget_line, burst, drained_line};
+    use super::{COST_MEASURE, Cost, MEASURED, burst, cost_line, drained_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
-        let lines = BUDGETS.map(|(name, _)| budget_line(name));
-        assert_eq!(
-            lines,
-            [r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#]
-                .map(|line| Some(line.to_owned()))
-        );
-        for near_miss in [
-            "unknown_measure",
-            "",
-            "recovery",
-            "recovery_throughputs",
-            "Recovery_Throughput",
-            "recovery-throughput",
-            "cost",
-            "cost_per_accepted_reports",
-            "Cost_Per_Accepted_Report",
-            "cost-per-accepted-report",
-            "bytes_per_event",
-            "hot_bytes",
-            "recovery_throughput",
-            "burst_intake",
-            "oldest_pending_age",
-        ] {
-            assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
-        }
-
         let drained = Drained {
             polls: 6,
             claims: 384,
@@ -194,6 +163,49 @@ mod tests {
             drained_line(&slower).as_deref(),
             Some(r#"tod-measure {"measure": "recovery_throughput", "value": 96}"#)
         );
+    }
+
+    #[test]
+    fn a_cost_line_rounds_up_to_a_whole_billionth_and_refuses_a_zero() {
+        for (settled, reports, value) in [
+            (451_000, 1, "0.000451"),
+            (1_000_000, 3, "0.000333334"),
+            (1, 3, "0.000000001"),
+            (1_500_000_000, 1, "1.5"),
+            (2_000_000_000, 1, "2"),
+            (10_000_000_000, 1, "10"),
+        ] {
+            let line = cost_line(Cost::from_billionths(settled), reports);
+            let expected = format!(
+                r#"tod-measure {{"measure": "cost_per_accepted_report", "value": {value}}}"#
+            );
+            assert_eq!(line, Some(expected), "{settled} over {reports}");
+        }
+        for (settled, reports) in [(0, 1), (1, 0)] {
+            let line = cost_line(Cost::from_billionths(settled), reports);
+            assert_eq!(line, None, "{settled} over {reports}");
+        }
+        for micros in (1..1_000).filter(|micros| micros % 10 != 0) {
+            let settled = Cost::from_billionths(micros * 1_000);
+            let expected = format!(
+                r#"tod-measure {{"measure": "cost_per_accepted_report", "value": 0.000{micros:03}}}"#
+            );
+            assert_eq!(cost_line(settled, 1), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_cost_line_divides_in_whole_billionths_up_to_the_widest_spend() {
+        for (settled, reports, value) in [
+            (9_007_199_254_740_993, 1, "9007199.254740993"),
+            (u64::MAX, 2, "9223372036.854775808"),
+        ] {
+            let line = cost_line(Cost::from_billionths(settled), reports);
+            let expected = format!(
+                r#"tod-measure {{"measure": "cost_per_accepted_report", "value": {value}}}"#
+            );
+            assert_eq!(line, Some(expected), "{settled} over {reports}");
+        }
     }
 
     #[test]
@@ -528,7 +540,7 @@ default = ["store-sqlite", "blob-fs", "intake-spool"]
             defaults.contains("intake-spool"),
             "the default features hold intake-spool"
         );
-        let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
+        let mut expected: Vec<&str> = vec![COST_MEASURE];
         expected.extend(MEASURED);
         expected.push(recovery::MEASURE);
         expected.extend(burst::MEASURES);
