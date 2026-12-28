@@ -35,10 +35,10 @@ connection.
    connection the root page of `source`, the spool's base and the admitted count of appends; `rewrite` hands `compare` that
    read as a closure. At each chained frame of that root page from the count on, the walk takes the frame's told count and
    keeps *told more*: the greatest told count less the admitted one, never under 0.
-6. **What tells nothing:** a failing frame; a failed read of the three values; a page whose first byte is not 10; a page
-   in which a first column's serial type is under 12, a second column's is not 1 to 6, a cell's stated payload passes
-   what the page holds of it, a length takes more than 3 bytes, or a pointer, a header or a field ends past the page; and
-   a page whose sum passes 64 bits. No such page fails the step.
+6. **What tells nothing:** a failing frame; a page whose first byte is not 10; a page in which a first column's serial
+   type is under 12, a second column's is not 1 to 6, a cell's stated payload passes what the page holds of it, a length
+   takes more than 3 bytes, or a pointer, a header or a field ends past the page; and a page whose sum passes 64 bits. No
+   such page fails the step.
 7. **The refusal's condition.** The walk refuses the open at a mark behind a failing frame, the failing frame's own mark
    field among them, where told more is above 1. It refuses at its end where it met a failing frame and told more is
    above 1. It also keeps one flag, *answered*: a commit that has ended told an append beyond the admitted ones. At a
@@ -48,6 +48,11 @@ connection.
 A failed read of a frame answers the system's error at "sync the spool's log", as the step's other failed reads of the
 log do. A failed read of the three values that ends the step's transaction, as an I/O error does, answers the engine's
 code at "empty the spool's log": the step no longer holds the write lock, and it writes nothing without it.
+
+A failed read of the three values that leaves the transaction open refuses the open behind the comparison. The step walks
+and compares the log, writes none of it back and syncs nothing. Each refusal of the comparison answers first. Where the
+comparison passes, the open answers the engine's code of that read at "empty the spool's log" and runs no checkpoint, so
+both files keep their bytes. The step empties no log whose appends it could not count.
 
 A piece of zeros is judged by one comparison and no checksum. Each frame in it has page number 0 and no mark, and behind
 three such frames every sum that the walk holds is 0, so the answer is that of the frames read one by one.
@@ -117,7 +122,7 @@ changed frame of this build has one page byte or one stored-sum byte changed.
 | the same block between an append and a last acknowledgement | opens without that append | not laid | 26 of 26 |
 | a changed frame in the log's first commit, a checkpoint having copied every commit but the last one, an append, into `spool.db` | opens without the last append | not laid | 12 of 12 |
 | the same frame, a kill inside that checkpoint having left the positions' page copied and the deliveries not | opens, and the deliveries read as damage | not laid | 12 of 12 |
-| a changed frame in the log's first commit, and the type or the row count damaged in the positions' page of `spool.db` | opens without every commit of the log | not laid | 4 of 4 |
+| a changed frame in the log's first commit, and the type or the row count damaged in the positions' page of `spool.db` | refused, by the engine's code at "empty the spool's log" | not laid | 4 of 4 |
 | the log's first 4,096 bytes zero | opens without every commit of the log, as the landed step does | read, not laid | 2 of 2 |
 | a log cut inside a frame | opens with each commit whole ahead of the cut | read, not laid | 18 of 18 |
 | a failing frame among acknowledgements that no append follows | opens with every answered append, the acknowledgements from that frame on gone | 50 of 50 | 36 of 36 |
@@ -145,8 +150,8 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   of two appends: where the later append's frame of the positions' page fails too, the frames tell one append at most. The
   rows of the lost block between the last two commits and of the positions' page of each of the last 3 appends show it.
 - **A failed read of the three values that leaves the transaction open.** Damage in the positions' page of `spool.db` can
-  cause it. The frames then tell nothing, and the open empties a log that it refuses beside a sound `spool.db`: answered
-  appends are lost there. The question is with the lead.
+  cause it where the engine admitted no frame of the log, and the open is then refused by the engine's code. Where every
+  frame of the log is sound the engine reads that page from the log, and the open passed 4 of 4.
 - **A checkpoint that ran ahead.** Where the log's first commit holds the failing frame, the count is 0 and the engine
   reads `spool.db` alone, so the admitted count of appends is what an earlier checkpoint copied there. A commit that the
   checkpoint had passed then tells nothing more, and a last append alone behind them passes as one in flight. With one
@@ -187,13 +192,15 @@ alone; for the record store and the blob store each sentence stands as their own
   kept connection, calls the new function `compare`, and runs `ROLLBACK` on every path behind the `BEGIN IMMEDIATE`."
   Now: where the walk is due, `compare` also calls the closure of `rewrite` that reads the root page of `source`, the base
   and the admitted count of appends, by one statement. Where that read fails and ends the transaction, `compare` returns
-  the engine's error ahead of its first write.
+  the engine's error ahead of its first write. Where it fails and leaves the transaction open, `compare` writes and syncs
+  nothing, and `rewrite` returns that error behind the `ROLLBACK` where `compare` passes.
 - Lines 29 to 30: "Where every comparison held, the step runs its truncating checkpoint and syncs the emptied log, as
-  entries 278 and 295 have them." Now: that holds where the walk refuses nothing as well.
+  entries 278 and 295 have them." Now: that holds where the read of the three values passes and the walk refuses nothing
+  as well.
 - Lines 36 to 39: "A busy `BEGIN IMMEDIATE` answers `Failed` at "empty the spool's log" with code 5, with the spool usable
   and no byte written; an engine error of the page size, of a `BEGIN IMMEDIATE` that is not busy or of the `ROLLBACK`
-  answers `Failed` there with the engine's code." Now: so does an engine error of the read of the three values that ends
-  the transaction.
+  answers `Failed` there with the engine's code." Now: so does an engine error of the read of the three values, at once
+  where it ended the transaction and otherwise behind a comparison that passes.
 - Line 34: "No variant, field or public item is added." Now: `OpenError` has one variant more, with no field.
 - Lines 183 to 184: "No frame is checked against the log's chain beside the comparison: no run showed a log that such a
   check would refuse and the comparison pass." Now: the walk checks each frame behind the admitted ones against the
@@ -240,7 +247,8 @@ alone; for the record store and the blob store each sentence stands as their own
 
 - Lines 25 to 27: "A log of fewer than 32 bytes passes with no read. Of a longer log the step reads 32 bytes at offset 0
   by one `read_exact_at`: a header that is not whole answers the refusal, and a whole header passes." Now: a whole header
-  whose salts are the index's passes where the walk of the frames behind it refuses nothing.
+  whose salts are the index's passes where the read of the three values passes and the walk of the frames behind it
+  refuses nothing.
 - Line 28: "A failed read of the length or of the header, an early end among them, answers the system's error." Now: so
   does a failed read of a frame behind the count.
 - Lines 41 to 42: "Counted from the code, the cost is a checksum of 24 bytes and, at a count of 0, a read of the log's
@@ -255,7 +263,7 @@ alone; for the record store and the blob store each sentence stands as their own
   salts are equal, `compare` returns `CommitsBehindFailingFrame` before `write_all_at` if `walk` returns `true`.
 - Lines 87 to 88: "A first use beside a whole header, or beside a log of fewer than 32 bytes at a count of 0, answers as
   it did." Now: a first use beside a whole header is refused where the walk tells an answered append behind a failing
-  frame.
+  frame, and where the read of the three values fails.
 - Lines 88 to 89: "No public item, port, error value or step text changes." Now: the spool has one error value more.
 - Lines 93 to 94: "At a refusal at a count of 0 the operator removes no log by hand, since the store wrote nothing and the
   log holds its frames." It stands. The advice behind it, to start the service again, is for the refusal of a header: at
@@ -275,7 +283,7 @@ alone; for the record store and the blob store each sentence stands as their own
   bytes or more, its header, requires it whole and writes nothing; at a count above 0 it writes the header back only
   where it is whole; no step writes the stored checksum." Now: at each count, where the log header's salts are the
   index's, the step also walks the frames behind the count, and at a count above 0 it writes the header back only where
-  the walk refuses nothing.
+  the read of the three values passes and the walk refuses nothing.
 - Lines 244 to 246, on lines 17 to 18 of entry 349: "Now: where that count is 0, it reads the log's length and, of a log
   of 32 bytes or more, its header, refuses a header that is not whole and writes nothing of the log." Now: it also reads
   the log's frames where the header's salts are the index's, and refuses an answered append behind a failing frame.
@@ -296,4 +304,4 @@ alone; for the record store and the blob store each sentence stands as their own
   header's salts, the step also walks the log's frames from the first one and can refuse.
 - Lines 276 to 277, on lines 21 to 22 of entry 349: "Now: where they are equal and the header is whole it writes the
   header back and starts that checksum; where the header is not whole it refuses and writes nothing." Now: it writes the
-  header back where the walk refuses nothing as well.
+  header back where the read of the three values passes and the walk refuses nothing as well.

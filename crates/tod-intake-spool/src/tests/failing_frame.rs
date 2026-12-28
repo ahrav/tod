@@ -22,7 +22,13 @@ use crate::{
 
 impl From<u64> for Source<'_> {
     fn from(frame: u64) -> Self {
-        let read = &|| Ok(None);
+        let read = &|| {
+            Ok(Some(Positions {
+                root: 0,
+                base: 0,
+                admitted: 0,
+            }))
+        };
         Self { frame, read }
     }
 }
@@ -163,10 +169,16 @@ impl Kill {
 
     #[track_caller]
     fn refuses(&self, log: &[u8], what: &str) {
+        self.answers(log, &REFUSED, what);
+    }
+
+    #[track_caller]
+    fn answers(&self, log: &[u8], refusal: &OpenError, what: &str) {
         self.lay(log);
         for open in [IntakeSpool::open, IntakeSpool::open_sole] {
             drop(positioned());
-            assert_eq!(open(&self.dir).map(drop), Err(REFUSED), "{what}");
+            let answer = open(&self.dir).map(drop);
+            assert_eq!(answer.as_ref(), Err(refusal), "{what}");
             let wrote = positioned().iter().any(|call| call.0 == "write");
             assert!(!wrote, "no write of the log ahead of the refusal: {what}");
             let (main, kept) = files(&self.dir);
@@ -866,6 +878,9 @@ fn the_walk_reads_whole_frames_across_its_pieces_and_answers_a_failed_read() {
         let short = Err(std::io::ErrorKind::UnexpectedEof);
         assert_eq!(failed, short, "a frame past the {frames} of the file");
     }
+    let log = made(false, &format!("p2f!{}", "f".repeat(PIECE - 3)));
+    let answer = walked(&log, log.len() + 536, 0);
+    assert_eq!(answer.ok(), Some(true), "two told ahead of a failed read");
     for (behind, refused) in [("f!", false), ("f!f!", true), ("ff!", false)] {
         let lost = "f".repeat(2 * PIECE - 1);
         let mut log = made(false, &format!("1{lost}{behind}"));
@@ -975,24 +990,49 @@ fn the_refusals_text_is_whole() {
     assert_eq!(REFUSED.to_string(), text);
 }
 
+fn emptying(code: i32) -> OpenError {
+    OpenError::Failed {
+        step: "empty the spool's log",
+        code,
+    }
+}
+
 #[test]
-fn a_failed_read_of_the_positions_tells_nothing_and_refuses_where_it_ends_the_transaction() {
+fn a_positions_page_of_the_spool_file_that_does_not_read_refuses_an_open_at_a_count_of_0() {
+    for (byte, what) in [(0, "the page's type"), (3, "the row count")] {
+        for anew in [false, true] {
+            let what = format!("{what}; anew: {anew}");
+            let mut kill = Kill::of(anew, "aaa");
+            let log = kill.changed(place(0) + PAGE_BYTE);
+            kill.refuses(&log, &format!("beside the sound file: {what}"));
+            let page = (kill.root as usize - 1) * 4_096;
+            kill.main[page + byte] ^= 0xff;
+            kill.answers(&log, &emptying(rusqlite::ffi::SQLITE_CORRUPT), &what);
+            let index = fs::read(index_of(&kill.dir)).expect("read the index");
+            assert_eq!(index[16..20], [0; 4], "an admitted count of 0: {what}");
+            kill.opens(&kill.log, 3, &format!("the page from the log: {what}"));
+            kill.case.remove();
+        }
+    }
+}
+
+#[test]
+fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
     let kill = Kill::of(false, "aaa");
-    let log = kill.changed(place(kill.span(1).start) + PAGE_BYTE);
+    let changed = kill.changed(place(kill.span(1).start) + PAGE_BYTE);
     let main = kill.dir.join(FILE_NAME);
-    for (row, answer, writes) in [
-        ("a read that passes", Err(REFUSED), false),
-        ("a denied read", Ok(()), true),
+    let denied = emptying(rusqlite::ffi::SQLITE_AUTH);
+    for (row, log, answer) in [
+        ("a read that passes", &changed, REFUSED),
+        ("a denied read", &changed, denied.clone()),
+        ("a denied read", &kill.log, denied),
         (
             "a read that ends the transaction",
-            Err(OpenError::Failed {
-                step: "empty the spool's log",
-                code: rusqlite::ffi::SQLITE_IOERR_READ,
-            }),
-            false,
+            &changed,
+            emptying(rusqlite::ffi::SQLITE_IOERR_READ),
         ),
     ] {
-        kill.lay(&log);
+        kill.lay(log);
         let mut connection = other(&kill.dir, Duration::ZERO);
         let held = connection.set_db_config(HOLD, true);
         held.expect("keep the log at close");
@@ -1027,11 +1067,7 @@ fn a_failed_read_of_the_positions_tells_nothing_and_refuses_where_it_ends_the_tr
         let found = rewrite(&connection, share.as_ref(), &main, &file, &sync);
         let wrote = positioned().iter().any(|call| call.0 == "write");
         let acts = (wrote, syncs.get());
-        assert_eq!(
-            (found, acts),
-            (answer, (writes, i32::from(writes))),
-            "{row}"
-        );
+        assert_eq!((found, acts), (Err(answer), (false, 0)), "{row}");
         assert!(connection.is_autocommit(), "{row}: no transaction stands");
         drop((connection, share));
         assert!(

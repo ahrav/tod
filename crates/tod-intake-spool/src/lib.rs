@@ -1593,14 +1593,18 @@ fn rewrite(
             admitted: row.get(2)?,
         })
     };
+    let unread = std::cell::Cell::new(Ok(()));
     let read = &|| match connection.query_row(sql, [], positions) {
         Ok(positions) => Ok(Some(positions)),
         Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
-        Err(_) => Ok(None),
+        Err(error) => {
+            unread.set(Err(OpenError::engine(EMPTY)(error)));
+            Ok(None)
+        }
     };
     let written = compare(share, path, log, Source { frame, read }, sync);
     let ended = connection.execute_batch("ROLLBACK");
-    written?;
+    written.and(unread.into_inner())?;
     ended.map_err(OpenError::engine(EMPTY))
 }
 
@@ -1665,13 +1669,16 @@ fn compare<'a>(
     let last = (word(24), word(28));
     let from = if frames == 0 { sum } else { last };
     let positions = read()?;
+    let unread = positions.is_none();
     if walk(log, end..length, &header, from, frame, positions).map_err(&io)? {
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     if frames == 0 {
         return Ok(());
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
+    if !unread {
+        log.write_all_at(&header, 0).map_err(&io)?;
+    }
     let size = piece_size(frame);
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
     let mut at = 32;
@@ -1681,11 +1688,16 @@ fn compare<'a>(
         for one in bytes.chunks(each) {
             sum = continued(big, sum, one);
         }
-        log.write_all_at(bytes, at).map_err(&io)?;
+        if !unread {
+            log.write_all_at(bytes, at).map_err(&io)?;
+        }
         at += bytes.len() as u64;
     }
     if sum != last {
         return Err(MISMATCH);
+    }
+    if unread {
+        return Ok(());
     }
     sync(log).map_err(&io)
 }
