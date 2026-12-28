@@ -18,7 +18,9 @@ root's `range` reading above to identify exhausted positions.
 
 In the measured size-limit case, a known read transaction held the record log. What tells such a hold:
 `<data>/records/store.db-wal` stands at 256 MiB (268,435,456 bytes, or a little above) from look to look, while `pending`
-of the health document (`GET /v1/health`) stands still and its `host_ms` ages. If the same transaction is confirmed
+of the health document (`GET /v1/health`) stands still and its `host_ms` ages. The health document covers the sources
+`triage` and `intake` alone, and a project's figures are read from its line of the operator's `status`. If the same
+transaction is confirmed
 in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
 engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including

@@ -214,6 +214,19 @@ a project's source, so that `tod status` shows it stale 60 seconds behind the ga
 `tod replace-spool` over a project's delivery. A start of this build takes the delivery in, so that refusal's text now ends
 as the one of `triage` does.
 
+## Three texts of `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` that leave the word
+
+File 605 keeps its bytes. From this change on `tod replace-spool` no longer ends with these three texts of it:
+
+- `the source cursors did not read: <error>`
+- `the source index held another kind of record`
+- the ending `keep this spool until the project's deliveries are acknowledged`
+
+The first two leave because this ticket's read of the stored projects refuses ahead of them, with
+`the stored projects did not read`. The third leaves because this ticket's worker takes a project's source in, so the text
+over an unacknowledged delivery holds ` project=<name>` behind `last=<last>` and ends with `run the configured service to
+acknowledge the deliveries, stop it, and retry replace-spool`.
+
 ## Limits
 
 - **SL2.** The sessions of two projects run under one word list, one policy and one compiled goal. They differ by task and
@@ -252,6 +265,14 @@ as the one of `triage` does.
   path can hold a cancel at each wake.
 - What waited under `triage` at the first gain ends under the triage root, with a report line of the landed bytes, and
   spends under that root's own cap (SL6 of file 605).
+- **The door's list and the gate.** The service builds both from one configured list inside the package's `serve`, and no
+  type pairs the two. Two cases are red where their order differs:
+  `door::each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_project` and
+  `intake_paths::the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word`. A handler of a gate
+  with no project answers 503 on a project's path and appends nothing. A type that pairs the two comes with the ticket
+  that builds the readers of a project's source.
+- **Two equal words.** `Gate::for_projects` takes the first of two equal words. A start refuses both forms of a repeated
+  path ahead of it, with `two entries with no path word` and with `one path word twice`.
 
 ## The ruling
 
