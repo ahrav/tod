@@ -5,8 +5,10 @@ use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
+
+use super::run::Wake;
 #[cfg(feature = "agent")]
-pub use {tod_model_cli::Values, tod_runner_child::Launch};
+pub use {tod_model_cli::Values, tod_runner_child::Launch, tod_sandbox_unit::UnitDirectory};
 
 pub const DEADLINE_MS: u64 = 45_000;
 pub const MAX_OUTPUT: u32 = 2_000;
@@ -28,7 +30,7 @@ pub type Names = [Option<OsString>; 9];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
-pub use std::convert::{Infallible as Launch, Infallible as Values};
+pub use std::convert::{Infallible as Launch, Infallible as UnitDirectory, Infallible as Values};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Agent {
@@ -44,6 +46,8 @@ pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
     pub model_access: Arc<dyn ModelAccess>,
+    pub on_ready: Box<dyn FnOnce(Wake) + Send>,
+    pub jobs: Option<Arc<UnitDirectory>>,
 }
 
 pub fn version(goal: &[u8], max_output: u32) -> InstructionVersion {
@@ -156,8 +160,9 @@ mod configured {
             clock: Arc<dyn Clock>,
         ) -> Result<Made, Refusal> {
             let starts_no_program = Launch::new("");
-            let runner = child_runner(starts_no_program)?;
+            let runner = Arc::new(child_runner(starts_no_program)?);
             runner.on_submit(launch);
+            let hooked = Arc::clone(&runner);
             let client = Box::new(ChildClient {
                 path: client,
                 home: home.to_path_buf(),
@@ -167,9 +172,11 @@ mod configured {
             });
             let version = version(GOAL, MAX_OUTPUT);
             Ok(Made {
-                runner: Arc::new(runner),
+                runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
                 model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
+                on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
+                jobs: None,
             })
         }
     }
