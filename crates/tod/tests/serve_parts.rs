@@ -4380,7 +4380,15 @@ mod the_host_reads {
         fs::write(&path, vec![7; (1 << 20) + 5_000]).expect("a file of the case");
         let file = fs::File::open(&path).expect("the file opens");
         let read = |offset, length| {
-            let read = (HostFns::system().read_range)(&file, offset, length);
+            let file = file.try_clone().expect("the thread's descriptor");
+            let (answer, answers) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                answer.send((HostFns::system().read_range)(&file, offset, length))
+            });
+            let read = answers.recv_timeout(std::time::Duration::from_secs(60));
+            let read = read.unwrap_or_else(|error| {
+                panic!("the range read of {length} bytes at {offset} did not end: {error}")
+            });
             read.map_err(|error| error.kind())
         };
         let length = (1 << 20) + 5_000;
