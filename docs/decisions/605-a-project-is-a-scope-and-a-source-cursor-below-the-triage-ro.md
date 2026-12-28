@@ -45,7 +45,8 @@ that holds a project, at `serve`, at `tod status` and at `tod replace-spool`.
    landed spool checks of each project's cursor; the landed judgment of `intake`. A project cursor is a cursor beside the
    two whose scope is a child of the triage root. Any other cursor beside the two reads the landed line on the count.
    Where the triage scope does not read as a root, no cursor counts as a project's, so a root that holds a project reads
-   that line too.
+   that line too; the landed early check compares the stored cursors of `intake` and `triage` with the spool ahead of
+   this row, and a project's stored cursor is compared behind the opens.
 3. The landed refusals of the two admitted connections, of the client's home, of the listener's three reads, of the bind,
    of the launcher, of the descriptor check and of the stored cap.
 4. On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`, in this order:

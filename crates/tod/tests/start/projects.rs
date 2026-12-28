@@ -1260,8 +1260,15 @@ fn past_the_spool(case: &Case, source: &str, at: usize) -> String {
 #[test]
 fn a_triage_cursor_past_the_spool_ends_a_start_and_both_words_ahead_of_a_project_that_differs() {
     let case = standing("projects-triage-first", &both());
+    let (cursor, mut scope) = configured::registered(&opened(&case), "triage");
     let found = past_the_spool(&case, "triage", 1);
     refused_at_spool(&case, &found);
+    let another = DestinationId::new("another").expect("a destination");
+    scope.authority = scope.authority.clone().with_publish(another);
+    put(&opened(&case), Record::SourceCursor(cursor));
+    put(&opened(&case), Record::Scope(scope));
+    let found = "the registration names another compartment, grant or publish set";
+    refused_everywhere(&case, &both(), found);
     case.finish();
 }
 
