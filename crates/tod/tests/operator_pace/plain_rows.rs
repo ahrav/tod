@@ -117,6 +117,38 @@ fn posts(side: &Side, prefix: &str, count: u64, fed: &mut Vec<String>) -> (u64, 
     (taken, other)
 }
 
+fn posts_by(
+    side: &Side,
+    prefix: &str,
+    count: u64,
+    senders: u64,
+    fed: &mut Vec<String>,
+) -> (u64, u64) {
+    if senders <= 1 {
+        return posts(side, prefix, count, fed);
+    }
+    let (mut taken, mut other) = (0, 0);
+    std::thread::scope(|scope| {
+        let sent: Vec<_> = (0..senders)
+            .map(|nth| {
+                let share = count / senders + u64::from(nth < count % senders);
+                scope.spawn(move || {
+                    let mut ids = Vec::new();
+                    let counts = posts(side, &format!("{prefix}-s{nth}"), share, &mut ids);
+                    (counts, ids)
+                })
+            })
+            .collect();
+        for sender in sent {
+            let ((took, not), ids) = sender.join().expect("the sender ends");
+            taken += took;
+            other += not;
+            fed.extend(ids);
+        }
+    });
+    (taken, other)
+}
+
 fn rested(side: &Side, limit: Duration) -> (bool, u128) {
     std::thread::sleep(Duration::from_millis(400));
     let from = Instant::now();
@@ -4004,7 +4036,24 @@ fn lay_back(label: &str, kept: Option<&Path>) {
         hooked(root, held.root(), "stopped")
     );
     println!("{label}: lay-back: start 2: {}", back.start(wait).line());
-    let keys = posts(&side, "back-m", m, &mut fed_m);
+    let (senders, each) = (
+        knob("TOD_PLAIN_BACK_SENDERS", 1),
+        knob("TOD_PLAIN_BACK_EACH_MS", 0),
+    );
+    let keys = if each > 0 {
+        let (mut taken, mut other) = (0, 0);
+        for nth in 0..m {
+            if nth > 0 {
+                std::thread::sleep(Duration::from_millis(each));
+            }
+            let (took, not) = posts(&side, &format!("back-m{nth}"), 1, &mut fed_m);
+            taken += took;
+            other += not;
+        }
+        (taken, other)
+    } else {
+        posts_by(&side, "back-m", m, senders, &mut fed_m)
+    };
     let last_post = Instant::now();
     let early = knob("TOD_PLAIN_BACK_NO_REST", 0) == 1;
     let (rested_m, mut killed) = ((false, 0), None);
@@ -4021,7 +4070,8 @@ fn lay_back(label: &str, kept: Option<&Path>) {
         rested(&side, rest)
     };
     println!(
-        "{label}: lay-back: M keys {keys:?}; at rest {rested_m:?}; the document: {}; the mark: {}",
+        "{label}: lay-back: M keys {keys:?} from {senders} senders, {each} ms between two keys; at rest \
+         {rested_m:?}; the document: {}; the mark: {}",
         whole_document(&side),
         mark_text(root)
     );
@@ -4244,35 +4294,53 @@ fn passes_of(side: &Side) -> Option<u64> {
 
 fn pass_times(label: &str, kept: Option<&Path>) {
     let chunks = knob("TOD_PLAIN_TIMES_CHUNKS", 101);
+    let (each, senders) = (
+        knob("TOD_PLAIN_TIMES_KEYS", 100),
+        knob("TOD_PLAIN_TIMES_SENDERS", 1),
+    );
+    let (pause, poll) = (
+        knob("TOD_PLAIN_TIMES_PAUSE_MS", 0),
+        knob("TOD_PLAIN_TIMES_POLL_US", 2_000),
+    );
     let (case, held) = (Case::new("plain-root"), Case::new("plain-side"));
     let root = case.root();
     laid(root, kept);
     let side = Side::new(held.root(), root);
     let mut back = Back::new(root, &side, &held.root().join("ends"));
     println!(
-        "{label}: pass-times: start: {}",
+        "{label}: pass-times: {chunks} chunks of {each} keys from {senders} senders, {pause} ms between two \
+         chunks, a read of the rest each {poll} us; start: {}",
         back.start(Duration::from_secs(60)).line()
     );
     let mut fed = Vec::new();
+    let (mut all_posted, mut all_whole) = (Vec::new(), Vec::new());
     let began = Instant::now();
     for nth in 0..chunks {
         let ahead = passes_of(&side).unwrap_or(0);
         let from = Instant::now();
-        let keys = posts(&side, &format!("t{nth}"), 100, &mut fed);
+        let keys = posts_by(&side, &format!("t{nth}"), each, senders, &mut fed);
         let posted = from.elapsed().as_micros();
         let until = Instant::now() + Duration::from_secs(120);
         while !at_rest(&side) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_micros(poll));
         }
         let whole = from.elapsed().as_micros();
         let passes = passes_of(&side).unwrap_or(0).saturating_sub(ahead);
+        all_posted.push(posted);
+        all_whole.push(whole);
         println!(
             "{label}: pass-times: chunk {nth} ahead of it {} keys: {keys:?}; posts {posted} us; to rest {whole} \
              us; passes {passes}; us for each pass {}",
-            nth * 100,
+            nth * each,
             whole / u128::from(passes.max(1))
         );
+        std::thread::sleep(Duration::from_millis(pause));
     }
+    println!(
+        "{label}: pass-times: us of the posts of a chunk: {}; us to rest of a chunk: {}",
+        spread(all_posted),
+        spread(all_whole)
+    );
     println!(
         "{label}: pass-times: {} keys inside {} ms; the document: {}; the mark: {}; the stop: {}; rows: {}",
         fed.len(),
