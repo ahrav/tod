@@ -338,29 +338,51 @@ again, the read of the holders among them, with `$data-answered-$at` in both pla
 prints that path to record: the keys that this start answered stand in that directory, so keep it. Where the mark stands,
 it refused the start and no such start came: go on by the statuses of the acts.
 
-**Behind act 5, and ahead of step 7, read the laid root.** Run the word first:
+**Behind act 5, and ahead of step 7, read the laid root,** by three reads in this order: `tod check`, `tod status` and
+check 1 of step 5. `tod check` comes first, since the first run of `tod status` at status 0 folds the logs, and the root
+is then no longer as laid (the lines on `tod check` are not played):
+
+    tod check "$data"
+
+It takes the lease, compares each main file with its log as a start does, walks the table and the 14 indexes of the record
+store, and changes no file (`check`, `crates/tod/src/main.rs`).
+
+- **Good end:** status 0 with one line that opens with `check records=whole`. Go on with `tod status`.
+- **Status 3:** a start came first, and the root is no longer as laid. End that start and lay the copy again: act as the
+  paragraph above says for a start that came inside a laying.
+- **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
+  opens with `usage: tod status`: this read is no gate for the root. Go on with `tod status`.
+- **Any other end:** lay the mark again by the command of act 1, and stop, with every directory kept.
+
+The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
+that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its
+log, and it reads nothing across the stores and the sink: whether the blob store holds every stored event's payload,
+whether the spool's acknowledged position agrees with the stored cursor, or whether the highest receipt of a confirmed
+operation stands in the sink. A copy taken under a running service can differ in each and pass.
+
+Then run `tod status`:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0. The word compares each main file with its log (`judge_as_found` and `judge_with`,
+Good end: status 0. This word compares each main file with its log too (`judge_as_found` and `judge_with`,
 `crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end.
 
-Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
-of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
-pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
-service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
+Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
+ahead of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes
+the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
+service once and read it as started healthy (step 7), stop it by step 1, run `tod status` again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
 the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
 store was not paused at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead
 of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
 you cannot tell, that line counts as any other end.
 
-At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. A copy that lacks keys passes both.
+At any other end of `tod status` or of check 1, stop the unit by step 1, lay the mark again by the command of act 1, and
+stop, with every directory kept. A copy that lacks keys passes all three reads.
 
-The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
+The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
 `env -u TOD_FRONT_FOR tod pause "$data"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and the
 store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`.
@@ -372,8 +394,8 @@ the copy can hold the original arrival without its task. On restart `bind_event`
 Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
 At any other cancel error, lay the mark again and stop. A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
-could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of the word and of check 1, the
-pause, and the cancel that finds no task are measured; `tod resume` and a cancel that finds its task are not.
+could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of check 1, the
+pause, and the cancel that finds no task are measured; `tod check`, `tod resume` and a cancel that finds its task are not.
 
 ## 7. The start
 
@@ -410,7 +432,8 @@ id together, in this order:
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
-  `healthy` shows no sound store: check 1 of step 5 alone looks for a damaged page.
+  `healthy` shows no sound store: `tod check`, on a root as laid (step 6), and check 1 of step 5 alone look for a damaged
+  page.
 - **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
   with no trust anchor (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`, with the unit left as it runs.
 
@@ -613,8 +636,9 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   branch's code the service clears its dumpable flag at its start (`forbid`, `crates/tod-host-os/src/dumps.rs`), so the
   descriptors of its process are root's to read. The default branch holds no such code yet.
 
-**Not measured:** the longer texts of `index` and `tail`, a refusal that says that a store's log does not stand on the
-volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
+**Not measured:** the word `tod check` and its ends; the longer texts of `index` and `tail`, a refusal that says that a
+store's log does not stand on the volume, a refusal for a failed cut of an index, the rule on an older build in "The
+state", and a refusal behind the cut
 of a store's index, none of which a play of these lines met
 (`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the
 holders with root's rights, which the host of the play at the head does not grant; in
