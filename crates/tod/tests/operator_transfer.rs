@@ -52,6 +52,7 @@ const PRICE_IN: u64 = 3;
 const PRICE_OUT: u64 = 7;
 const UNITS: u64 = 100_000_000;
 const REGION_UNITS: &str = "TOD_TRANSFER_UNITS";
+const SPEND_CAP: &str = "TOD_TRANSFER_CAP";
 const CALLS: usize = 2;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -200,7 +201,7 @@ fn configured(side: &Path) -> Names {
         text(agent::pairs().join(" ")),
         text("/usr/bin/wrap --user".to_owned()),
         text(MODEL.to_owned()),
-        text(CAP.to_string()),
+        text(std::env::var(SPEND_CAP).unwrap_or_else(|_| CAP.to_string())),
         text("region-b region-a".to_owned()),
         text(std::env::var(REGION_UNITS).unwrap_or_else(|_| UNITS.to_string())),
         text(PRICE_IN.to_string()),
