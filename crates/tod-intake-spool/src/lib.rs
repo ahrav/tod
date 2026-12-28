@@ -1737,14 +1737,14 @@ fn walk(
                 (failed, own_ended) = (true, false);
             }
             if mark && failed {
-                if own_ended && (answered || more > 1) {
+                if more > 1 || (own_ended && answered) {
                     return Ok(true);
                 }
                 (answered, own_ended) = (answered || more > 0, true);
             }
         }
     }
-    Ok(false)
+    Ok(failed && more > 1)
 }
 
 /// `told` subtracts `base` from each decoded second-column value and sums the differences. Subtraction or sum overflow

@@ -255,6 +255,70 @@ fn a_stored_sum_byte_in_the_append_ahead_of_the_last_is_refused() {
 }
 
 #[test]
+fn two_appends_told_behind_a_failing_frame_are_refused_and_fewer_are_a_stated_limit() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaaa");
+        let last = |act: usize| kill.span(act).end - 1;
+        let root = |act: usize| {
+            let root = kill.span(act).find(|frame| kill.holds_root(*frame));
+            root.expect("the positions' frame")
+        };
+        let mut unmarked = kill.log.clone();
+        unmarked[place(last(2)) + 4..place(last(2)) + 8].fill(0);
+        kill.refuses(&unmarked, &format!("a mark field of zero; anew: {anew}"));
+        let changed = |frame: &dyn Fn(usize) -> usize| {
+            let mut log = kill.log.clone();
+            for act in 1..4 {
+                log[place(frame(act)) + PAGE_BYTE] ^= 1;
+            }
+            log
+        };
+        kill.refuses(
+            &changed(&last),
+            &format!("three marked frames; anew: {anew}"),
+        );
+        let what = format!("three frames of the positions' page; anew: {anew}");
+        kill.opens(&changed(&root), 1, &what);
+        let mut stood = kill.earlier.clone();
+        stood.resize(kill.log.len(), 0);
+        let block = place(kill.span(3).start) / 4_096 * 4_096;
+        for lost in [&[0; 4_096][..], &stood[block..block + 4_096]] {
+            let mut log = kill.log.clone();
+            log[block..block + 4_096].copy_from_slice(lost);
+            let what = format!("a lost block between the last two; anew: {anew}");
+            kill.opens(&log, 2, &what);
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
+fn a_page_byte_in_an_append_ahead_of_a_part_of_the_next_one_is_refused() {
+    for anew in [false, true] {
+        let kill = Kill::of(anew, "aaaA");
+        let next = kill.span(3);
+        let root = next.clone().find(|frame| kill.holds_root(*frame));
+        let told = root.expect("the positions' frame") + 1;
+        assert!(told < next.end - 1, "frames behind the positions' frame");
+        for written in next.start..next.end {
+            let mut part = kill.ahead(3);
+            kill.lay_over(&mut part, place(next.start)..place(written));
+            for frame in kill.span(2) {
+                let mut log = part.clone();
+                log[place(frame) + PAGE_BYTE] ^= 1;
+                let what = format!("{written} frames, frame {frame}; anew: {anew}");
+                if written < told {
+                    kill.opens(&log, 2, &format!("a stated limit: {what}"));
+                } else {
+                    kill.refuses(&log, &what);
+                }
+            }
+        }
+        kill.case.remove();
+    }
+}
+
+#[test]
 fn a_page_byte_in_an_append_ahead_of_one_acknowledgement_is_refused() {
     for anew in [false, true] {
         let kill = Kill::of(anew, "aak");
@@ -731,7 +795,7 @@ fn walked(log: &[u8], end: usize, admitted: i64) -> std::io::Result<bool> {
 }
 
 #[test]
-fn the_walk_refuses_at_a_later_mark_behind_an_answered_append_alone() {
+fn the_walk_refuses_behind_an_answered_append_or_two_told_ones_alone() {
     for (letters, refused) in [
         ("1f!2f!3f!", false),
         ("p!f!f!f!", false),
@@ -739,10 +803,16 @@ fn the_walk_refuses_at_a_later_mark_behind_an_answered_append_alone() {
         ("p!1f!f!", true),
         ("p!1!f!", true),
         ("p!2f!", true),
-        ("p!2f", false),
+        ("p!2f", true),
+        ("p!1f", false),
+        ("p2", true),
+        ("2fp", true),
         ("pf!1f!", false),
         ("pf!1f!f!", true),
-        ("p2f!", false),
+        ("p2f!", true),
+        ("p1f!", false),
+        ("p20f!", true),
+        ("p2p!", true),
         ("1pf!", false),
         ("1pf!f!", true),
         ("1p!", false),
@@ -985,7 +1055,13 @@ fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
         index[44..48].copy_from_slice(&sum.1.to_ne_bytes());
         let index = [index.clone(), index, vec![0; 40]].concat();
         let changed = kill.changed(place(0) + PAGE_BYTE);
-        for (log, answer) in [(&kill.log, Ok(())), (&changed, Err(REFUSED))] {
+        let whole = kill.log[..place(kill.ends[2])].to_vec();
+        let behind = if anew { Err(REFUSED) } else { Ok(()) };
+        for (log, answer, what) in [
+            (&whole, Ok(()), "the three appends"),
+            (&kill.log, behind, "an earlier filling behind them"),
+            (&changed, Err(REFUSED), "a page byte in the first"),
+        ] {
             kill.lay(log);
             let share = Share::take(&main);
             fs::write(index_of(&kill.dir), &index).expect("write the index");
@@ -998,7 +1074,7 @@ fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
                 Ok(Some(Positions {
                     root: kill.root,
                     base: BASE.cast_signed(),
-                    admitted: 0,
+                    admitted: kill.drained.cast_signed(),
                 }))
             };
             let source = Source {
@@ -1008,7 +1084,7 @@ fn at_a_count_of_0_the_walk_starts_from_the_log_headers_own_sum() {
             let found = compare(share.as_ref(), &main, &file, source, &File::sync_all);
             assert_eq!(
                 found, answer,
-                "an index sum of another filling; anew: {anew}"
+                "an index sum of another filling: {what}; anew: {anew}"
             );
             drop(share);
             let kept = files(&kill.dir) == (kill.main.clone(), log.clone());
