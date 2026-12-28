@@ -140,9 +140,8 @@ file, those read from the log, and the table's rows that read.
   full, so 29 to 57 bytes a pair. Every pair stands when the table's walk ends. An index's pairs go when its walk ends.
   While one map doubles, its old and its new table both stand.
 - A set of the pages read, a map of the pages that the log names, the interior pages of one path and one row's payload
-  stand beside it, and `walk` holds its list of frames while it runs. A row's values are decoded ahead of the check of
-  their count, at 24 bytes a value, so a row of the largest body whose damaged header claims a value for each byte takes
-  about 50 MB for that moment.
+  stand beside it, and `walk` holds its list of frames while it runs. A row's decoded values stay at 19, so a damaged
+  header that claims a value for each byte of a body adds nothing to them.
 
 ## Why the walk stands beside the landed `rows` read
 

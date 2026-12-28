@@ -25,6 +25,7 @@ const ROW_MOST: usize = PAGE - 35;
 const ROW_LEAST: usize = (PAGE - 12) * 32 / 255 - 23;
 const OVERFLOW_BYTES: usize = PAGE - 4;
 const ENTRY_MOST: usize = (PAGE - 12) * 64 / 255 - 23;
+/// `COLUMNS` bounds per-record decoding memory; `fields` treats records with more values as unread.
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
 const PRIMARY: usize = 1;
@@ -259,6 +260,9 @@ fn fields(record: &[u8]) -> Option<Vec<Value<'_>>> {
     let types = record.get(..from)?;
     let mut values = Vec::new();
     while next < types.len() {
+        if values.len() == COLUMNS {
+            return None;
+        }
         let (kind, behind) = varint(types, next)?;
         let length = match kind {
             0 | 8 | 9 => 0,
@@ -486,10 +490,7 @@ impl Reader<'_> {
     fn row(&mut self, page: u32, image: &[u8], cell: &Cell<'_>) -> Judged<()> {
         let payload = self.payload(image, cell.row)?;
         let values = payload.as_deref().and_then(fields);
-        let ([Value::Integer(rowid)], Some(values)) = (
-            &cell.key[..],
-            values.filter(|values| values.len() <= COLUMNS),
-        ) else {
+        let ([Value::Integer(rowid)], Some(values)) = (&cell.key[..], values) else {
             self.fault(TABLE, page, TreeFault::Unread, 1);
             return Ok(());
         };
