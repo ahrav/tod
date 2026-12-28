@@ -2,7 +2,7 @@
 Area: Intake spool
 
 This entry builds ticket 590, an addition under the specification of durable intake (issue 53). It narrows
-sentences of four entries of this directory, which keep their bytes. "The sentences of landed files" quotes each one
+sentences of five entries of this directory, which keep their bytes. "The sentences of landed files" quotes each one
 with what holds now.
 
 *The gate* is the mark of one holding thread that a process keeps for each spool file, the field `gate` of the
@@ -28,15 +28,16 @@ a second, where it finishes 95 with no post. Every post was answered 202 and not
    places: in `lock`, where a call's entry finds the handle lowered or the file marked, and at the end of `run`, where
    the call closed the connection. A call closes it by a fault, by a failed copy behind a commit, or because its
    rollback left the transaction open. Nothing clears the flag.
-2. **The file's flag, `marked`.** `Indexed::meets` sets it where it sets the mark. Every handle of the file holds a
+2. **The file's flag, `fault_flag`.** `Indexed::meets` sets it where it sets the mark. Every handle of the file holds a
    clone of it.
 3. **`is_dead`** answers `true` where either flag stands. It takes no lock and closes no connection.
 
 What a caller reads:
 
-- A question during a call answers at once and reads `false`, also where the handle dies inside that call. The next
-  question behind the call's return reads `true`. The loop asks once a pass, so it reads a death one pass late at
-  most, with no wait.
+- A question during a call answers at once and reads `false`, also where the handle dies inside that call, unless the
+  file is marked. From the mark on it reads `true`, also ahead of the call's return. The next question behind the
+  return of a call in which the handle died reads `true`. The loop asks behind each step and each wait, so it reads a
+  death one pass late at most, with no wait.
 - A handle whose file is marked reads `true` with no call before it, as before. Its connection closes at its next
   call and no longer at the question.
 - A handle that an unwound call left lowered reads `false` until its next call. That call closes the connection and
@@ -60,7 +61,7 @@ queue of the threads of waiting appends and the count of waiting acknowledgement
   front of the queue stands back for it. So under appends without pause a waiting acknowledgement takes the gate at
   each release. Of two waiting acknowledgements either takes a free gate, and the other takes the next.
 - **The wake.** `Gate` gives the gate back where the call ends, on a return and on an unwind, and then wakes every
-  waiter. No thread sleeps or polls while a thread of the process holds the gate.
+  waiter. No thread that waits for the gate sleeps on a timer or polls.
 - **A nested call.** A thread that already holds the gate passes with no queue entry.
 - **The timeout.** One clock from the write's begin bounds the wait at the gate and the tries on the engine's lock
   together. An append whose time has passed, and which stands behind an earlier append or at a held gate, leaves the
@@ -128,10 +129,17 @@ a scratch copy.
 | B4 | `an_ack_waits_at_no_gate_that_it_finds_free` | an acknowledgement that waits at a free gate for a wake, and one that waits 1 ms there |
 | B5 | `an_append_that_finds_the_gate_free_stands_back_for_a_waiting_ack` | an append that does not stand back |
 | none | `an_append_that_stands_back_takes_the_free_gate_at_its_timeout` | an append that stood back and answers busy at its timeout |
+| none | `two_waiting_acks_each_take_a_release` | a count of waiting acknowledgements that never passes 1 |
+| none | `an_append_whose_time_passed_at_the_gate_tries_the_engine_s_lock_once` | a second clock for the tries on the engine's lock |
 
 A flag stored at a call's end alone is red in the two landed cases of a lowered handle and in the row `poll-first`
-below. B5 and the last case free the gate by hand with no wake, so they rest on no other wake of `RELEASED` in the
-process. They are judged under nextest, which gives each case a process of its own.
+below. A file's flag that is never set is red in the landed case
+`handles_that_joined_ahead_of_the_mark_close_at_their_next_call`. A question that closes a lowered handle is red in the
+row `poll-first`. B1 has one append that asks ahead of the acknowledgement and three behind it. With no append ahead of
+it, an acknowledgement in the order of asking takes the first release too, and a wake that reaches one waiter reaches
+it first. B5 and the case of the append that stands back until its timeout free the gate by hand with no wake, so they
+rest on no other wake of `RELEASED` in the process. They are judged under nextest, which gives each case a process of
+its own.
 
 Two landed cases change:
 
@@ -139,7 +147,8 @@ Two landed cases change:
   question waits until the call gives the handle back and then reads `true`. Now the question answers inside the call
   and reads `false` there, and `true` behind the call.
 - `a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored`, in its row `poll-first` alone.
-  The row sets the handle's lowered mark by hand and asks with no call. It read `true`. Now it reads `false`, and
+  The row sets the handle's lowered mark by hand and asks with no call. It read `true`. Now it reads `false` with the
+  connection kept, and
   `true` behind the handle's next call, which answers the closed handle's text.
 
 ## The sentences of landed files
@@ -190,6 +199,31 @@ Now the first sentence holds for producers in several processes. In one process 
 joins the queue behind the appends that wait. The second sentence holds across processes. No upper bound on a
 producer's tail latency is added.
 
+The same file, on a write's own tries:
+
+> An `append` and an advancing `ack` read their connection's busy timeout immediately ahead of `BEGIN IMMEDIATE`, so an
+> acknowledgement that returns ahead of its write transaction reads no timeout; they set it to 0 and run
+> `BEGIN IMMEDIATE`, and while the answer's primary code is busy and less than that timeout has passed since the first
+> try, they wait one step of 100 microseconds and try again.
+
+Now the take of the gate stands between the read of the timeout and the first `BEGIN IMMEDIATE`, and the clock starts
+ahead of the gate. The tries and their step stand.
+
+`67-append-read-and-ack.md`, on a held lock:
+
+> Every connection waits on a held lock through the engine's default busy handler, which sleeps with a growing backoff
+> and keeps no queue, so under producer load an `ack` can wait its whole busy timeout and answer `Unavailable`; the
+> kernel's next chunk acknowledges again.
+
+Now this holds against the writers of another process, with the crate's own tries in the place of the engine's handler,
+as entry 161 has them. Against the appends of its own process a waiting acknowledgement takes the next release.
+
+> Calls on one handle run one at a time behind its mutex, and the busy timeout bounds each call's wait for the engine's
+> lock alone, so each producer thread takes a handle of its own.
+
+Now the timeout bounds the wait at the gate and the wait for the engine's lock together, and still not the wait at the
+handle's mutex. Entry 219 ended the last clause for the service's intake.
+
 `420-the-spool-s-acknowledgement-commits-with-no-sync-of-its-own.md`, on the gate:
 
 > At each try of the busy loop `begin` takes the gate for the calling thread, or finds it its own, and reads the mark,
@@ -201,12 +235,19 @@ Now `begin` takes the gate once, through `Share::turn`, and reads the mark as it
 `BEGIN IMMEDIATE`. The thread then holds the gate through every try. At a held gate the call waits for a wake instead
 of a try each `STEP`, up to the same timeout and with the same answer.
 
+The same file, on the handle's own marks:
+
+> *Two marks.* `IntakeSpool` holds two `AtomicBool` fields, each `false` from `admit_as`, the one constructor, also for
+> the handle that `create` returns.
+
+Now the handle holds a third, `dead`, and a share of the file's `fault_flag`. The two marks keep their meaning.
+
 The same file, each sentence that has `is_dead` take the handle's lock or close a connection:
 
 > A handle whose level does not read back as `FULL` is closed inside the lock, and a handle that a call left lowered is
 > closed at its next call or at `is_dead`.
 
-Now such a handle is closed at its next call alone.
+Now such a handle is closed at its next call or at its drop.
 
 > Narrows it: `is_dead` takes `lock`, which closes a connection whose file is marked or whose lowered section is open,
 > so such a poll closes the connection.
@@ -247,7 +288,7 @@ connection to the handle's next call.
 > The handle's next call, or `is_dead`, reads the mark in `lock`, drops the connection inside the lock, and the call
 > answers `Unavailable`, "the spool handle closed after an engine error"; so does every later call.
 
-Now the handle's next call alone does so.
+Now the handle's next call does so, or its drop, and no question does.
 
 > An ordinary call on a live handle takes the process-wide `INDEXES` mutex three times for a read, four for an `append`,
 > five for an advancing acknowledgement and six where its handle has synced and `ack` reads the mode, and once more for
@@ -263,8 +304,9 @@ wake. The other counts stand.
 - A lowered acknowledgement holds its handle and its lowered level while it waits for the gate, as it held them
   through the sleeps.
 - One wake at a gate's release wakes every waiter of the process. Each looks and waits again.
-- The workers' order among themselves is unchanged. They share one producer handle, so the wait may move to its mutex,
-  which keeps no order.
+- The workers' order among themselves is unchanged. In the service a worker takes the mutex `appending` of the health
+  state ahead of its append, and that mutex admits one append at a time in no order of arrival. So the wait may move
+  there. Callers that share one handle wait at the handle's mutex, which keeps no order either.
 - Under appends without pause a waiting acknowledgement takes the gate at each release, and one that finds the gate
   free takes it ahead of the appends that wait. A thread that acknowledges again and again with no work between two
   calls can so keep an append waiting up to the append's timeout. The service's loop does the work of a step between
@@ -272,11 +314,13 @@ wake. The other counts stand.
 - An acknowledgement whose timeout is shorter than the hold it meets reads busy. The service's timeout is 5 s.
 - The listener's tail is the price of a loop that takes the spool while posts arrive. No call holds the gate long: over
   156,400 posts of the outside search one hold reached 50 ms. In the slow seconds the loop's syncs of the blob
-  compartment's main file share the volume with the appends' syncs of the spool's log. The posts then wait at the
-  mutex `appending` of the service's health state, which admits one append at a time in no order of arrival.
+  compartment's main file share the volume with the appends' syncs of the spool's log. The posts then wait at
+  `appending`.
 - The last close can mark the file where its open or its sync of the emptied log fails. That mark sets no flag. A
   handle that joined inside that close reads `false` until its next call, which answers the closed handle's text.
 - No case plants a holder that ends without a return or an unwind. Such a gate answers each asker busy at its timeout.
+- B4 reads the entry again and again beside twenty acknowledgements. A build that waits a moment at a free gate and
+  counts itself nowhere passes it.
 - No case tells the wake that an append gives where it leaves the queue at its timeout. From the code, no waiter rests
   on it: an append leaves only a held gate, whose release wakes every waiter, or a place behind an earlier append.
 - Untested, each a later row: a second process at the spool; `appending` handed on in the order of arrival; fewer than

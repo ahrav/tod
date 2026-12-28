@@ -2,7 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -10,18 +10,18 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Intake;
 
 use super::unsynced::owned;
-use super::{AFTER_METADATA, BASE, arrival, at, case, short, source};
+use super::{AFTER_METADATA, BASE, arrival, at, case, counted, other, short, source};
 use crate::{FILE_NAME, Indexed, IntakeSpool, RELEASED, Share, sidecar};
 
 const GUARD: Duration = Duration::from_secs(10);
 
-struct Call<T> {
+pub(super) struct Call<T> {
     answer: Receiver<T>,
     thread: JoinHandle<()>,
 }
 
 impl<T> Call<T> {
-    fn within(self) -> T {
+    pub(super) fn within(self) -> T {
         let answer = self.answer.recv_timeout(GUARD);
         let answer = answer.expect("the call answers within the hang guard");
         self.thread.join().expect("the call's thread ends");
@@ -29,7 +29,7 @@ impl<T> Call<T> {
     }
 }
 
-fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> Call<T> {
+pub(super) fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> Call<T> {
     let (send, answer) = channel();
     let thread = std::thread::spawn(move || {
         let _ = send.send(body());
@@ -37,7 +37,8 @@ fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> Call<T>
     Call { answer, thread }
 }
 
-fn waits(handle: IntakeSpool, timeout: Duration) -> Arc<IntakeSpool> {
+fn joined(dir: &Path, timeout: Duration) -> Arc<IntakeSpool> {
+    let handle = IntakeSpool::open(dir).expect("a handle joins");
     handle
         .lock()
         .as_ref()
@@ -45,10 +46,6 @@ fn waits(handle: IntakeSpool, timeout: Duration) -> Arc<IntakeSpool> {
         .busy_timeout(timeout)
         .expect("set the busy timeout");
     Arc::new(handle)
-}
-
-fn joined(dir: &Path, timeout: Duration) -> Arc<IntakeSpool> {
-    waits(IntakeSpool::open(dir).expect("a handle joins"), timeout)
 }
 
 fn patient(dir: &Path) -> Arc<IntakeSpool> {
@@ -80,11 +77,10 @@ fn on_commit(handle: &IntakeSpool, mut hook: impl FnMut() + Send + 'static) {
 fn park(handle: &IntakeSpool, order: &Order) -> (Receiver<()>, Sender<()>) {
     let (inside, held) = channel();
     let (release, go) = channel::<()>();
-    let (go, order) = (Mutex::new(go), Arc::clone(order));
+    let order = Arc::clone(order);
     on_commit(handle, move || {
         order.lock().expect("the order's lock").push("parked");
         inside.send(()).expect("the case waits for the commit");
-        let go = go.lock().unwrap_or_else(PoisonError::into_inner);
         go.recv().expect("the case releases the commit");
     });
     (held, release)
@@ -113,20 +109,14 @@ fn share(dir: &Path) -> Share {
 }
 
 fn state(share: &Share) -> (Option<ThreadId>, Vec<ThreadId>, usize) {
-    share.with(|entry| {
-        (
-            entry.gate,
-            entry.queue.iter().copied().collect(),
-            entry.acks,
-        )
-    })
+    share.with(|entry| (entry.gate, entry.queue.clone(), entry.acks))
 }
 
 const IDLE: (Option<ThreadId>, Vec<ThreadId>, usize) = (None, Vec::new(), 0);
 
-fn seen(share: &Share, read: impl Fn(&Indexed) -> bool) {
+fn seen(share: &Share, read: impl Fn(&mut Indexed) -> bool) {
     let started = Instant::now();
-    while !share.with(|entry| read(entry)) {
+    while !share.with(&read) {
         assert!(started.elapsed() < GUARD, "no read within the hang guard");
         std::thread::yield_now();
     }
@@ -148,7 +138,7 @@ fn an_append_behind_an_earlier_asker_answers_busy_at_its_timeout_and_leaves_the_
     let (dir, owner) = owned(&mut case);
     let handle = Arc::new(short(&dir));
     let (share, planted) = (share(&dir), elsewhere());
-    share.with(|entry| entry.queue.push_back(planted));
+    share.with(|entry| entry.queue.push(planted));
     assert_eq!(
         (
             append(&handle, "a").within(),
@@ -305,7 +295,7 @@ fn an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one
         joined(&dir, Duration::from_secs(1)),
     );
     let (share, planted) = (share(&dir), elsewhere());
-    share.with(|entry| entry.queue.push_back(planted));
+    share.with(|entry| entry.queue.push(planted));
     assert_eq!(
         (ack(&zero, 1).within(), state(&share)),
         (Ok(()), (None, vec![planted], 0)),
@@ -321,8 +311,9 @@ fn an_ack_whose_time_has_passed_takes_a_free_gate_and_answers_busy_at_a_held_one
         "a zero timeout at a held gate keeps its handle and leaves no waiter"
     );
     let waiting = ack(&second, 2);
-    seen(&share, |entry| entry.acks == 1);
-    share.with(|entry| entry.gate = None);
+    seen(&share, |entry| {
+        entry.acks == 1 && entry.gate.take().is_some()
+    });
     assert_eq!(
         (waiting.within(), state(&share)),
         (Ok(()), IDLE),
@@ -339,13 +330,16 @@ fn an_ack_waits_at_no_gate_that_it_finds_free() {
     let (producer, kernel) = (patient(&dir), patient(&dir));
     let ended = Arc::new(AtomicBool::new(false));
     let (entry, stop) = (share(&dir), Arc::clone(&ended));
+    let (began, first) = channel();
     let reading = call(move || {
-        let mut waited = false;
+        let mut waited = entry.with(|entry| entry.acks > 0);
+        began.send(()).expect("the case waits for the first read");
         while !stop.load(Ordering::Relaxed) {
             waited |= entry.with(|entry| entry.acks > 0);
         }
         waited
     });
+    first.recv_timeout(GUARD).expect("a first read");
     let writing = call(move || {
         let name = source("producer");
         (1..=20).try_for_each(|count| {
@@ -375,8 +369,9 @@ fn an_append_that_finds_the_gate_free_stands_back_for_a_waiting_ack() {
     let holder = elsewhere();
     share.with(|entry| entry.gate = Some(holder));
     let acked = ack(&acking, 1);
-    seen(&share, |entry| entry.acks == 1);
-    share.with(|entry| entry.gate = None);
+    seen(&share, |entry| {
+        entry.acks == 1 && entry.gate.take().is_some()
+    });
     let appended = append(&producer, "b");
     seen(&share, |entry| {
         entry.gate.is_none() && entry.queue.len() == 1 && entry.acks == 1
@@ -407,8 +402,9 @@ fn an_append_that_stands_back_takes_the_free_gate_at_its_timeout() {
     let holder = elsewhere();
     share.with(|entry| entry.gate = Some(holder));
     let acked = ack(&acking, 1);
-    seen(&share, |entry| entry.acks == 1);
-    share.with(|entry| entry.gate = None);
+    seen(&share, |entry| {
+        entry.acks == 1 && entry.gate.take().is_some()
+    });
     assert_eq!(
         (
             append(&producer, "b").within(),
@@ -419,5 +415,49 @@ fn an_append_that_stands_back_takes_the_free_gate_at_its_timeout() {
         "the append takes the gate at its timeout, and its release wakes the acknowledgement"
     );
     drop((share, acking, producer, owner));
+    case.remove();
+}
+
+#[test]
+fn two_waiting_acks_each_take_a_release() {
+    let mut case = case("gate-two-acks");
+    let (dir, owner) = owned(&mut case);
+    let share = share(&dir);
+    let [holder, first, second] = [(); 3].map(|()| patient(&dir));
+    let (held, release) = park(&holder, &Order::default());
+    let parked = append(&holder, "parked");
+    held.recv_timeout(GUARD)
+        .expect("the holder is inside its commit");
+    let acked = [ack(&first, 1), ack(&second, 1)];
+    seen(&share, |entry| entry.acks == 2);
+    release.send(()).expect("the holder goes on");
+    assert_eq!(
+        (parked.within(), acked.map(Call::within), state(&share)),
+        (Ok(1), [Ok(()), Ok(())], IDLE),
+        "one acknowledgement takes the holder's release and the other the next"
+    );
+    drop((share, holder, first, second, owner));
+    case.remove();
+}
+
+#[test]
+fn an_append_whose_time_passed_at_the_gate_tries_the_engine_s_lock_once() {
+    let mut case = case("gate-one-clock");
+    let (dir, owner) = owned(&mut case);
+    let (handle, statements) = counted(&dir, Duration::from_millis(20));
+    let (handle, share) = (Arc::new(handle), share(&dir));
+    share.with(|entry| entry.acks = 1);
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let answer = append(&handle, "a").within();
+    let begins = statements.begins.load(Ordering::Relaxed);
+    assert_eq!(
+        (answer, begins, handle.is_dead(), state(&share)),
+        (busy(), 1, false, (None, Vec::new(), 1)),
+        "the wait at the gate and the tries on the engine's lock share one timeout"
+    );
+    lock.execute_batch("ROLLBACK").expect("release the lock");
+    drop((lock, share, handle, owner));
     case.remove();
 }

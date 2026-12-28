@@ -13,7 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -151,8 +151,8 @@ impl Kept for Connection {}
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     dead: AtomicBool,
-    // Handles with the same `Indexed` entry share its `marked` flag.
-    marked: Arc<AtomicBool>,
+    // Handles with the same `Indexed` entry share its `fault_flag`.
+    fault_flag: Arc<AtomicBool>,
     base: i64,
     // The native path of `spool.db`, through which `room` finds the log.
     path: PathBuf,
@@ -197,10 +197,10 @@ struct Indexed {
     index: Option<File>,
     lowered: bool,
     faulted: bool,
-    marked: Arc<AtomicBool>,
+    fault_flag: Arc<AtomicBool>,
     gate: Option<std::thread::ThreadId>,
     /// `queue` stores each waiting append's thread ID in `gate` request order.
-    queue: VecDeque<std::thread::ThreadId>,
+    queue: Vec<std::thread::ThreadId>,
     /// `acks` counts the acknowledgements that wait for `gate`.
     acks: usize,
     sole: Option<File>,
@@ -212,7 +212,7 @@ struct Indexed {
 impl Indexed {
     fn meets(&mut self, error: &rusqlite::Error) -> bool {
         self.faulted |= self.lowered && code(error) & 0xff == rusqlite::ffi::SQLITE_IOERR;
-        self.marked.fetch_or(self.faulted, Ordering::Relaxed);
+        self.fault_flag.fetch_or(self.faulted, Ordering::Relaxed);
         self.faulted
     }
 
@@ -252,38 +252,35 @@ impl Share {
     /// expired.
     fn turn(&self, ack: bool, started: std::time::Instant, timeout: Duration) -> Option<bool> {
         let me = std::thread::current().id();
-        let mut waits = false;
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = list.entry(self.0).or_default();
+        if entry.gate == Some(me) {
+            return Some(entry.faulted);
+        }
+        if ack {
+            entry.acks += 1;
+        } else {
+            entry.queue.push(me);
+        }
         loop {
             let entry = list.entry(self.0).or_default();
-            if entry.gate == Some(me) {
-                return Some(entry.faulted);
-            }
-            let first = ack || entry.queue.front().is_none_or(|first| *first == me);
-            let free = entry.gate.is_none() && first;
-            let left = if free && (ack || entry.acks == 0) {
+            let may_take = entry.gate.is_none() && (ack || entry.queue.first() == Some(&me));
+            let stands_back = !ack && entry.acks > 0;
+            let left = if may_take && !stands_back {
                 Duration::ZERO
             } else {
                 timeout.saturating_sub(started.elapsed())
             };
             if left.is_zero() {
-                entry.acks -= usize::from(ack && waits);
+                entry.acks -= usize::from(ack);
                 entry.queue.retain(|asked| *asked != me);
-                if free {
+                if may_take {
                     entry.gate = Some(me);
                     return Some(entry.faulted);
                 }
                 drop(list);
                 RELEASED.notify_all();
                 return None;
-            }
-            if !waits {
-                waits = true;
-                if ack {
-                    entry.acks += 1;
-                } else {
-                    entry.queue.push_back(me);
-                }
             }
             let woken = RELEASED.wait_timeout(list, left);
             list = woken.unwrap_or_else(PoisonError::into_inner).0;
@@ -966,11 +963,11 @@ impl IntakeSpool {
                 .map_err(OpenError::engine(HOLD_STEP))?;
         }
         connection.live = connection.live.or(held.take());
-        let marked = connection.file(|entry| Arc::clone(&entry.marked));
+        let fault_flag = connection.file(|entry| Arc::clone(&entry.fault_flag));
         Ok(Self {
             base,
             dead: AtomicBool::new(false),
-            marked: marked.unwrap_or_default(),
+            fault_flag: fault_flag.unwrap_or_default(),
             connection: Mutex::new(Some(connection)),
             path: path.to_owned(),
             frames: MAX_FRAMES,
@@ -1154,13 +1151,12 @@ impl IntakeSpool {
         })
     }
 
-    /// `is_dead` returns `true` once the handle closes its connection. Later calls that use the connection
-    /// return `Unavailable`; [`IntakeSpool`] lists the causes.
-    /// `run` sets `dead` before returning with the connection closed, and `Indexed::meets` sets `marked` where it
-    /// sets `faulted`. `is_dead` can return while another call holds the handle's lock.
+    /// `is_dead` returns `true` after a call returns with the handle's connection closed, or after `Indexed::meets`
+    /// marks the handle's file. Later calls that use the connection return `Unavailable`; [`IntakeSpool`] lists the
+    /// causes.
     #[must_use]
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Relaxed) || self.marked.load(Ordering::Relaxed)
+        self.dead.load(Ordering::Relaxed) || self.fault_flag.load(Ordering::Relaxed)
     }
 
     /// `run` answers `Unavailable` on a failed handle before `body` runs, and settles `body`'s fault.
@@ -1785,7 +1781,7 @@ fn begin(connection: &LiveConnection, ack: bool) -> Result<Transaction<'_>, Faul
     let begun = match share.map(|share| share.turn(ack, started, timeout)) {
         Some(Some(true)) => return Err(Fault::Closed),
         Some(None) => Err(held()),
-        _ => loop {
+        None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
                 Err(error) if busy(&error) && started.elapsed() < timeout => {
                     std::thread::sleep(STEP);

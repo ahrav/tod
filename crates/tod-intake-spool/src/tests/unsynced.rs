@@ -342,9 +342,10 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
             "append-first" => handle.append(&name, &arrival("b")).map(drop),
             "ack-first" => handle.ack(&name, at(BASE + 1)),
             _ => {
-                assert!(
-                    !handle.is_dead(),
-                    "{row}: the handle reads as open ahead of its next call"
+                assert_eq!(
+                    (handle.is_dead(), kept(&handle)),
+                    (false, Some(2)),
+                    "{row}: ahead of the next call the question reads false and closes no connection"
                 );
                 handle.last(&name).map(drop)
             }

@@ -12220,18 +12220,11 @@ fn is_dead_answers_during_a_call_in_flight_and_reads_the_call_s_end_behind_it() 
     let call = std::thread::spawn(move || calling.append(&refused, &arrival("in flight")));
     held.recv_timeout(Duration::from_secs(10))
         .expect("the call holds the handle inside its commit");
-    let (answered, asked) = mpsc::channel();
     let reading = Arc::clone(&handle);
-    let read = std::thread::spawn(move || answered.send(reading.is_dead()));
-    let during = asked
-        .recv_timeout(Duration::from_secs(10))
-        .expect("is_dead answers while the call holds the handle");
+    let during = turns::call(move || reading.is_dead()).within();
     release.send(()).expect("the call goes on");
     let answer = call.join().expect("the call returns");
     let behind = handle.is_dead();
-    read.join()
-        .expect("the read returns")
-        .expect("the case takes the read's answer");
     assert_eq!(
         answer.map_err(|error| error.kind()),
         Err(PortErrorKind::OutcomeUnknown),
