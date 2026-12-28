@@ -356,11 +356,17 @@ as hung.
 - **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word.
   Then lay the mark again by the command of act 1, and stop, with every directory kept.
 
-The good end says that the record store's rows and indexes agree. It passes a whole copy of an earlier moment and a copy
-that lacks whole files. It reads no page of the spool or of the blob store beyond the comparison of each main file with its
-log, and it reads nothing across the stores and the sink: whether the blob store holds every stored event's payload,
-whether the spool's acknowledged position agrees with the stored cursor, or whether the highest receipt of a confirmed
-operation stands in the sink. A copy taken under a running service can differ in each and pass.
+The good end says that the record store's rows and indexes agree. It walks the record store alone. Behind the walk, three
+reads compare the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`; not played).
+Their good end says three things:
+
+- The blob store holds the hash of each stored event's payload, in the file of the event's own compartment.
+- Each stored cursor stands against the spool's positions as a start takes it.
+- No receipt of a confirmed operation stands above the whole lines of the sink or on two operations.
+
+The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
+so does a whole copy of an earlier moment. Until a word makes that comparison, comparing the root with what each sender
+records as acknowledged is the operator's act (not played).
 
 Then run `tod status`:
 

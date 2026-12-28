@@ -184,9 +184,11 @@ asks for it, with status 0 as its good end:
 - **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word.
   Then lay the mark again, record the path as discarded, and stop.
 
-Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
-nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
-whatever this word reads.
+Step 6 of the first procedure says what the good end of this word tells. It walks the record store alone, and three reads
+behind the walk compare the stores and the sink of this root with each other: each stored event's payload, each stored
+cursor and each receipt of a confirmed operation (not played). The word is handed no record of a sender, so a root that
+lacks a whole acknowledged delivery in every store alike passes. Comparing the root with what each sender records as
+acknowledged is the operator's act (not played). Point 5 holds whatever this word reads.
 
 The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as
 discarded, leave its mark standing or lay it again where it is gone, and take this point again with another `<new>`.
