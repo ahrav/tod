@@ -51,6 +51,7 @@ const CAP: u64 = 9_000_000_000;
 const PRICE_IN: u64 = 3;
 const PRICE_OUT: u64 = 7;
 const UNITS: u64 = 100_000_000;
+const REGION_UNITS: &str = "TOD_TRANSFER_UNITS";
 const CALLS: usize = 2;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -201,7 +202,7 @@ fn configured(side: &Path) -> Names {
         text(MODEL.to_owned()),
         text(CAP.to_string()),
         text("region-b region-a".to_owned()),
-        text(UNITS.to_string()),
+        text(std::env::var(REGION_UNITS).unwrap_or_else(|_| UNITS.to_string())),
         text(PRICE_IN.to_string()),
         text(PRICE_OUT.to_string()),
     ]
