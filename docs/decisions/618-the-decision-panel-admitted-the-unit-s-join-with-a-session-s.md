@@ -17,8 +17,9 @@ bytes it has at the join's merge, `1736f40c`.
 
 **What changed that source file after that head.** `git log 1736f40c..a61af22a -- crates/tod/src/peer/mod.rs` names one
 commit, `1182c261` of #551's launch, where `a61af22a` is the base of this record. By `git diff` over the same range it
-adds the cause `Cut`, which a session that its cap of calls ends now leaves in the place of an ending with no step. The
-change returned to the decision panel as built, and #551's decision files record it.
+adds the cause `Cut`: a session that its cap of calls ends now ends as `Ended::NoResult` with that cause, which leaves
+the line with the word `cut`, in the place of `Ended::NoStep`, which left no line. The change returned to the decision
+panel as built, and #551's decision files record it.
 `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md` states the cause under "The word `cut`".
 `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` states under "The ruling" that the panel admitted
 the form as built at `09b26c14` and as changed at `67bf7880`. At both heads the source file has the bytes of `1182c261`.
