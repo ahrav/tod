@@ -249,13 +249,18 @@ fn child() {
             PassKind::Relayed(_) => kinds[4] += 1,
         }
     });
-    let wake_at_stop = wake.clone();
-    let stop_asked = tod_host_os::signals::on_stop(move || wake_at_stop());
+    let stop_asked = if std::env::var_os("TOD_WALK_STOP_CAUGHT").is_some() {
+        let wake_at_stop = wake.clone();
+        let caught = tod_host_os::signals::on_stop(move || wake_at_stop());
+        Arc::new(caught.expect("the stop signals are caught"))
+    } else {
+        support::unstopped()
+    };
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
         wake,
-        stop_asked: Arc::new(stop_asked.expect("the stop signals are caught")),
+        stop_asked,
         stops,
         on_launch: Arc::new(|launch| launch),
         fns: HostFns::system(),

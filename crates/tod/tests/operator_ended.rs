@@ -147,12 +147,11 @@ fn child() {
             *steps.counts.entry(name).or_default() += 1;
         }
     });
-    let stop_asked = tod_host_os::signals::on_stop(|| {});
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
         wake: Arc::new(|| {}),
-        stop_asked: Arc::new(stop_asked.expect("the stop signals are caught")),
+        stop_asked: support::unstopped(),
         stops,
         on_launch: Arc::new(|launch| launch),
         fns: tod::serve::host::HostFns::system(),
