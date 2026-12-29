@@ -18,10 +18,12 @@ root's `range` reading above to identify exhausted positions.
 
 In the measured size-limit case, a known read transaction held the record log. What tells such a hold:
 `<data>/records/store.db-wal` stands at 256 MiB (268,435,456 bytes, or a little above) from look to look, while `pending`
-of the health document (`GET /v1/health`) stands still and its `host_ms` ages. The health document lists `intake` alone,
-and on a configured service `triage` and `intake`. A project's figures stand in two lines of the operator's `status`,
-which its label joins: `pending` in the line that opens with `source=<label>` and names no project, and `unread`, `range`
-and the failed append in the line `spool source=<label> ... project=<name>`. If the same transaction is confirmed
+of the health document (`GET /v1/health`) stands still and its `host_ms` ages. The document's `sources` lists `intake`
+alone, and on a configured service `triage` and `intake`. On a root that holds projects a last member, `projects`, holds
+one entry for each, with its `pending`, `unread` and failed append. The operator's `status` holds these figures in two
+lines, which the project's label joins: `pending` in the line that opens with `source=<label>` and names no project, and
+`unread`, `range` and the failed append in the line `spool source=<label> ... project=<name>`. `range` stands in that
+`spool` line alone. If the same transaction is confirmed
 in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
 engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
