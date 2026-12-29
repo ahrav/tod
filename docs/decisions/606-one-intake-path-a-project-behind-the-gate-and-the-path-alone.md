@@ -37,6 +37,9 @@ list, in the pass that takes the gate's words, and the door alone takes it. So t
 list. A place that the door's list does not hold reads 503 with 0 bytes behind the read of the body, and the door appends
 nothing. `endpoints::handler` passes the empty value, so behind a gate that was built with words it answers 503 on each
 project's path. Beside an unwired gate the service makes the list and leaves it full, and that gate admits no request.
+`args::parse` gives `wire` an empty project list. Only `served` installs a configured list in `Args`; it passes the
+resulting `Gated` to the handler of the same listener and returns an exit status. The public `wire` and `handler_for`
+functions therefore do not give an external caller a nonempty list from one service to attach to another listener.
 
 | Body on a project's path | Source | Key |
 |---|---|---|
@@ -311,4 +314,9 @@ acknowledge the deliveries, stop it, and retry replace-spool`.
 
 As built: the form in this pull request goes to the decision panel at the draft. It holds the path's rule with its
 endpoint and the widened sentences above, the held body's key, the launch's check and the lines that show a project's
-source. Its ruling is open. The pull request stays a draft until this file holds the ruling with its date.
+source.
+
+Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `582b894642ad`. One passed it as built,
+at the lead's default on each of the ten named points. The other voted for one change: the six measures of base and head
+stand in the pull request before it lands. They stand in its description, read on the bench host at `10f9c96b6b51` and
+`582b894642ad`, each the same or better. The lead ruled the form admitted as built, with that change made.

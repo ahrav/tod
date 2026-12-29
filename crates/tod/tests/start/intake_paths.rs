@@ -168,8 +168,6 @@ fn part() {
     });
 }
 
-/// The peer finishes its task only on `RunRefusal::Denied` after exactly the initial `self.1` number of
-/// `RunReply::Model` replies.
 struct Denied(Vec<EventId>, usize);
 
 impl ScriptedPeer for Denied {
@@ -347,6 +345,7 @@ fn a_bundle_on_each_path_runs_to_one_report_line_under_its_own_project() {
         let task = task.expect("the event's task");
         assert_eq!((task.scope, task.compartment), place);
         assert_eq!(task.state, TaskState::Done);
+        let before = traced;
         for row in &trace {
             if let Record::TraceEntry(entry) = row
                 && entry.task == task.id
@@ -355,6 +354,7 @@ fn a_bundle_on_each_path_runs_to_one_report_line_under_its_own_project() {
                 traced += 1;
             }
         }
+        assert!(traced > before, "no trace for {name}, task {}", task.id);
         let spend = service.spend(&label).expect("the project's spend");
         assert_eq!((spend.scope, spend.compartment), place);
         assert_eq!(
@@ -601,14 +601,8 @@ fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
 #[test]
 fn a_spent_cap_of_each_project_denies_its_own_calls_alone_under_the_root_s_cap() {
     let service = Service::new("paths-cap");
-    service.sessions(None, |_, own| own, Vec::new());
-    let root = service.scope("triage");
-    // A session's shaped body is a few bytes longer than `BODY`, and `CHARGE` passes the room behind its hold.
     let shares = [HOLD, HOLD + CHARGE / 2];
-    let mut spent = Spend::new(root.id, root.compartment, Timestamp::from_millis(START));
-    spent.settled = Cost::from_billionths(CAP - shares[0] - shares[1]);
-    put(&service.records(), Record::Spend(spent.clone()));
-    let projects = format!("{ALPHA}:{}:first {BETA}:{}:second", shares[0], shares[1]);
+    let (spent, projects) = project_caps(&service, shares);
     let own = |name| Key::Scope(service.scope(&label(name)).id);
     let first = vec![posts(&[(FIRST, bundle("one", 1))])];
     let counts = service.sessions(Some(&projects), |_, _| denied(1), first);
@@ -647,14 +641,91 @@ fn a_spent_cap_of_each_project_denies_its_own_calls_alone_under_the_root_s_cap()
     let mut total = spent.settled.billionths();
     for (name, share) in [ALPHA, BETA].into_iter().zip(shares) {
         let spend = service.spend(&label(name)).expect("a spend row");
-        assert_eq!((spend.settled.billionths(), spend.holds), (CHARGE, vec![]));
+        let settled = spend.settled.billionths();
+        assert_eq!((settled, spend.holds), (CHARGE, vec![]));
         assert!(
-            (CHARGE..CHARGE + HOLD).contains(&share),
-            "{name} at its cap"
+            settled < share && share - settled < HOLD,
+            "{name}: insufficient room for a hold"
         );
-        total += CHARGE;
+        total += settled;
     }
     assert!(total <= CAP, "{total}");
+    service.finish();
+}
+
+fn project_caps(service: &Service, shares: [u64; 2]) -> (Spend, String) {
+    service.sessions(None, |_, own| own, Vec::new());
+    let root = service.scope("triage");
+    let mut spent = Spend::new(root.id, root.compartment, Timestamp::from_millis(START));
+    spent.settled = Cost::from_billionths(CAP - shares[0] - shares[1]);
+    put(&service.records(), Record::Spend(spent.clone()));
+    let projects = format!("{ALPHA}:{}:first {BETA}:{}:second", shares[0], shares[1]);
+    (spent, projects)
+}
+
+#[test]
+fn denial_at_each_projects_exact_cap_preserves_its_versioned_spend_row() {
+    let service = Service::new("paths-exact-cap");
+    let shares = [2 * HOLD, 3 * HOLD];
+    let (spent, projects) = project_caps(&service, shares);
+    let mut expected_alerts = Vec::new();
+    let mut exhausted = Vec::new();
+    for ((name, path, id, seed), share) in [(ALPHA, FIRST, "one", 1), (BETA, SECOND, "two", 2)]
+        .into_iter()
+        .zip(shares)
+    {
+        let (layout, clock) = (service.case.layout(), service.clock.clone());
+        let (send, snapshot) = std::sync::mpsc::channel();
+        let exhaust = Box::new(move |door: &Door| {
+            let records = support::open_records(&layout, &clock);
+            let (_, scope) = configured::registered(&records, &label(name));
+            let key = Key::Spend(scope.id);
+            let read = || records.get(&key).expect("a read").expect("the spend row");
+            let Record::Spend(mut spend) = read().into_record() else {
+                panic!("expected spend for {name}");
+            };
+            assert_eq!(spend.settled.billionths(), CHARGE);
+            spend.settled = Cost::from_billionths(share);
+            put(&records, Record::Spend(spend));
+            let before = read();
+            let Record::Spend(spend) = before.record() else {
+                panic!("{before:?}");
+            };
+            assert_eq!(scope.budget.cap().billionths(), share);
+            assert_eq!(spend.settled, scope.budget.cap(), "{name} before denial");
+            assert!(spend.holds.is_empty());
+            send.send((key, before)).expect("the snapshot");
+            accept(door, path, &bundle("denied", seed + 2));
+        });
+        let phases = vec![posts(&[(path, bundle(id, seed))]), exhaust];
+        let counts = service.sessions(
+            Some(&projects),
+            |at, own| if at == 0 { own } else { denied(0) },
+            phases,
+        );
+        assert_eq!(counts, [2, 1, 1]);
+        exhausted.push(snapshot.try_recv().expect("the row before denial"));
+        for (key, before) in &exhausted {
+            assert_eq!(
+                service.records().get(key).expect("a read").as_ref(),
+                Some(before)
+            );
+        }
+        expected_alerts.push(vec![Key::Scope(service.scope(&label(name)).id)]);
+        expected_alerts.sort_unstable();
+        assert_eq!(
+            alerts(&service.records(), AlertKind::Budget),
+            expected_alerts
+        );
+    }
+    assert_eq!(
+        verdicts(&service.lines()),
+        pairs(&[("new", "one"), ("new", "two")])
+    );
+    assert_eq!(service.spend("triage"), Some(spent));
+    let tasks = support::tasks(&service.records());
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, [TaskState::Done; 4]);
     service.finish();
 }
 
@@ -747,6 +818,8 @@ fn holding(dir: &Path, text: &str) -> Vec<std::path::PathBuf> {
 #[test]
 fn the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word() {
     const PROJECTS: &str = "acme/alpha:5000000000:marker-9z acme/beta:4000000000:marker-9z-b";
+    let sender_bundle = bundle("sender", 73) + "\n";
+    let posted = sender_bundle.clone();
     let paths = ["/v1/intake/marker-9z", "/v1/intake/marker-9z-b"];
     let service = Service::new("paths-gate");
     let layout = service.case.layout();
@@ -775,11 +848,13 @@ fn the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_
                 accept(door, path, &body);
                 accept(door, path, &envelope("mail", "k", "null"));
             }
-            let body = envelope("dst", "sender", "null");
+            let mut expected = ends();
             let sender = format!("x-tod-principal: arn:case:{}\r\n", label(BETA));
-            let lines = format!("{sender}Content-Length: {}\r\n", body.len());
-            let answer = sent(&verified, &(head("POST", paths[0], &lines) + &body));
+            let lines = format!("{sender}Content-Length: {}\r\n", posted.len());
+            let answer = sent(&verified, &(head("POST", paths[0], &lines) + &posted));
             assert_eq!(support::parts(&answer).0, ACCEPTED);
+            expected[0] += 1;
+            assert_eq!(ends(), expected, "only the addressed path advances");
         });
         let read = Box::new(|door: &Door| {
             let health = door.health();
@@ -795,10 +870,29 @@ fn the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_
     };
     let launch = configured::child("fixed");
     service.hosted(PROJECTS, launch, support::no_stops(), phases);
-    for (name, count) in [(ALPHA, 2), (BETA, 1)] {
-        let (events, own) = (service.events(&label(name)), service.scope(&label(name)).id);
-        assert_eq!(events.len(), count, "the path alone picks the project");
-        assert!(events.iter().all(|event| event.scope == own), "{events:?}");
+    let tasks = support::tasks(&service.records());
+    assert_eq!(tasks.len(), 3);
+    for (name, keys) in [(ALPHA, &["k", "sender"][..]), (BETA, &["k"][..])] {
+        let own = service.scope(&label(name));
+        let mut events = service.events(&label(name));
+        events.sort_by(|a, b| a.delivery_id.key().cmp(b.delivery_id.key()));
+        assert_eq!(events.len(), keys.len(), "{name}");
+        for (event, key) in events.iter().zip(keys) {
+            assert_eq!(event.delivery_id.key().as_str(), *key);
+            let place = (own.id, own.compartment);
+            assert_eq!((event.scope, event.compartment), place);
+            let task = tasks.iter().find(|task| Some(task.id) == event.task);
+            let task = task.expect("the event's bound task");
+            assert_eq!((task.scope, task.compartment), place);
+            if *key == "sender" {
+                let ports = support::operator_ports(&service.case.layout(), &service.clock);
+                let stored = ports.blob_store.get(event.compartment, &event.payload_hash);
+                assert_eq!(
+                    stored.expect("a blob read").as_deref(),
+                    Some(sender_bundle.as_bytes())
+                );
+            }
+        }
     }
     let root = service.case.root();
     assert_eq!(holding(root, "marker-9z"), Vec::<std::path::PathBuf>::new());
@@ -1058,14 +1152,15 @@ fn old_work_of_each_project_raises_its_alert_from_the_loop_and_from_the_status_w
     let mut both = [label(ALPHA), label(BETA)];
     both.sort_unstable();
     let shown = both.clone();
+    let pending = |door: &Door| {
+        door.post("/v1/operator", br#"{"v":1,"command":"pause"}"#);
+        for path in [FIRST, SECOND] {
+            accept(door, path, &envelope("dst", "old", "null"));
+            accept(door, path, &envelope("mail", "old", "null"));
+        }
+    };
     let phases: Vec<Phase<'static>> = vec![
-        Box::new(|door| {
-            door.post("/v1/operator", br#"{"v":1,"command":"pause"}"#);
-            for path in [FIRST, SECOND] {
-                accept(door, path, &envelope("dst", "old", "null"));
-                accept(door, path, &envelope("mail", "old", "null"));
-            }
-        }),
+        Box::new(pending),
         Box::new(move |_| stepped.advance(60_001)),
         Box::new(move |door| {
             let records = support::open_records(&records, &clock);
@@ -1078,9 +1173,35 @@ fn old_work_of_each_project_raises_its_alert_from_the_loop_and_from_the_status_w
         }),
     ];
     service.served("fixed", BOTH, phases);
+    service.finish();
+
+    let mut service = Service::new("paths-old-stopped");
+    service.clock = StoreClock::at(LATER);
+    service.served("fixed", BOTH, vec![Box::new(pending)]);
+    let (code, lines, err) = word_lines(&service, "status");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(
+        subjects(&lines, "pending").is_empty(),
+        "fresh work: {lines:?}"
+    );
+    service.clock.advance(60_001);
+    let records = service.records();
+    assert_eq!(
+        records.now().expect("store time").as_millis(),
+        LATER + 60_001
+    );
+    put(&records, Record::Scope(service.scope("triage")));
+    assert!(alerts(&records, AlertKind::OldWork).is_empty());
+    drop(records);
     let (code, lines, err) = word_lines(&service, "status");
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert_eq!(subjects(&lines, "pending"), both, "{lines:?}");
+    let keys = both.map(|own| vec![Key::SourceCursor(source(&own))]);
+    assert_eq!(
+        alerts(&service.records(), AlertKind::OldWork),
+        keys,
+        "the stopped word's own raise"
+    );
     service.finish();
 }
 
