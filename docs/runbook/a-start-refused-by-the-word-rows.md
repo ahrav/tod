@@ -93,9 +93,9 @@ this stop takes "The hand-over of a stop" of that step too. A `sync` said behind
 
 Read the manager's state first: a unit with a restart policy can stand between two starts. Good end: the stop ends at
 status 0, and the second reading holds `MainPID=0` with `ActiveState=inactive` or `ActiveState=failed`. The restart policy
-starts nothing behind this stop (measured). Hold off everything else that starts the unit until step 7, such as a timer
-or a deployment: at `ActiveState=activating` one of these started it, so hold that off, and take this step again. Any
-other end: stop.
+starts nothing behind this stop (measured). Hold off everything else that starts the unit until step 7, such as a timer,
+a deployment or, where the unit is enabled, a boot of the host: at `ActiveState=activating` one of these started it, so
+hold that off, and take this step again. Any other end: stop.
 
 ## 2. The one question
 
@@ -503,7 +503,8 @@ refused by the same line (`a_word_over_a_store_one_layout_step_short_is_refused_
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
 of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
-pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
+pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then, only where the conditions at the
+end of this paragraph hold, take the act of that row: start the
 service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
 the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
@@ -570,7 +571,8 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
 Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
 could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of the word and of check 1, the
-pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured. The read of the arrival's
+pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; for a configured root
+see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The read of the arrival's
 time was not played.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
@@ -901,7 +903,8 @@ was the play's test program over the service's entry, with no root's rights.
   line for an id that was never a task, for a task bound behind the copy and for a task whose arrival came behind the
   copy. The order of the ids alone told the tasks apart. Played at `a61af22a016d` on a configured service, in units of the
   user's manager with no root's rights: a cancel that found its task on a laid root ended at status 0 and the task did not
-  run behind the start, 8 of 8, and `tod resume` on a laid root ended at status 0 with `paused=no`, once. The rule of the
+  run behind the start, 8 of 8, and `tod resume` on a laid root ended at status 0 with `paused=no`, once; for a
+  configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The rule of the
   arrival's time was not played.
 - **Faults laid into a stopped root (the state and step 5).** Read at `c3beb43abe59` on one host (aarch64, XFS), where a
   test program of the measurement ran the service's library entry. The measurement laid each fault once, into a copy of

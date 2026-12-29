@@ -98,7 +98,8 @@ configured for the agent, a session's unit hides `<data>` and no copy beside it 
 `crates/tod-sandbox-unit/src/unit.rs`). Before an unpaused start or `tod resume`, check that each kept copy is below
 `/home` or `/root` where the unit hides it, or where the service's user cannot read it. If you cannot establish that,
 leave the unit stopped or the store paused. Keep the copies out of reach for as long as sessions can run
-(`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played). A deployment can
+(`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played): point 10 of
+`a-first-configured-start-on-a-fresh-root.md` says what is asked of each ahead of the resume. A deployment can
 name another place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3)
 the copy can hold the very blocks of `<data>`:
 
