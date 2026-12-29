@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::wiring::Ports;
 use tod_core::predicates::Tally;
-use tod_core::records::{Key, OperationState, ScopeId};
+use tod_core::records::{Key, OperationState};
 use tod_kernel::{PassKind, WorkerPass};
 
 use super::{
@@ -413,10 +413,7 @@ fn rungs(ctx: &SlotContext) -> Vec<Key> {
 
 fn read_row(ports: &Ports, key: &Key) {
     let held = ports.record_store.get(key).expect("a read");
-    assert!(
-        held.is_some() || *key == Key::Scope(ScopeId::STORE),
-        "{key:?}"
-    );
+    held.expect("a stored row");
 }
 
 fn read_rows(ctx: &mut SlotContext, ports: &Ports, keys: &[Key]) {
@@ -456,11 +453,7 @@ fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
         (&[&[0, 0]], 1, "a rung twice in one verb"),
         (&[&[0, 1, 2, 0, 1, 2]], 3, "the rungs twice in one verb"),
         (&[&[0, 0], &[0]], 2, "the rung in the slot's next verb"),
-        (
-            &[&[3, 4, 5, 6]],
-            0,
-            "the root, the sources' and the store's",
-        ),
+        (&[&[3, 4, 5]], 0, "the sources' scopes and the root"),
     ];
     for (verbs, credited, row) in rows {
         let (hooks, cell) = run_handle();
@@ -473,7 +466,6 @@ fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
             let others: Vec<Key> = keys.filter(|key| !scopes.contains(key)).collect();
             assert_eq!(others.len(), 3, "the root and a scope for each source");
             scopes.extend(others);
-            scopes.push(Key::Scope(ScopeId::STORE));
             for verb in verbs {
                 let read: Vec<Key> = verb.iter().map(|at| scopes[*at].clone()).collect();
                 read_rows(ctx, &ports, &read);
