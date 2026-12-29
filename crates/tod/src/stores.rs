@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tod_blob_fs::{Durability, FsBlobStore};
+use tod_blob_fs::{Durability, FsBlobStore, SyncRange};
 use tod_core::records::CompartmentId;
 use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_clock};
 
@@ -31,6 +31,10 @@ pub const BLOBS: &str = "blobs";
 pub(crate) const PIECE: usize = 1 << 20;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
+#[cfg(all(feature = "host-os", target_os = "linux"))]
+const SYNC_RANGE: Option<SyncRange> = Some(tod_host_os::cache::sync_range);
+#[cfg(not(all(feature = "host-os", target_os = "linux")))]
+const SYNC_RANGE: Option<SyncRange> = None;
 
 #[derive(Debug)]
 pub struct Stores {
@@ -187,6 +191,7 @@ fn create_with(
     let records = SqliteStore::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -243,6 +248,7 @@ fn open_by(
     }
     let records = open_records(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -1842,6 +1848,22 @@ mod tests {
         let stands = |path: &Path| fs::symlink_metadata(path).is_ok_and(|one| entry(one) == held);
         let found = named.iter().find(|(_, path)| stands(path));
         found.expect("a file of the two stores").0
+    }
+
+    #[cfg(all(feature = "host-os", target_os = "linux"))]
+    #[test]
+    fn each_road_hands_the_blob_store_the_host_s_sync_of_a_range() {
+        let case = scratch("ranged");
+        let data = case.path().join("data");
+        for road in [super::create, super::open, super::open_as_found] {
+            let stores = road(&data).expect("the stores");
+            let shown = format!("{:?}", stores.blobs);
+            assert!(shown.contains("ranges: true"), "{shown}");
+        }
+        case.remove_stores(&data, &[])
+            .expect("the stores are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
     }
 
     #[test]

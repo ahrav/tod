@@ -5,7 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tod_host_os::cache::{drop_cached, leased, lock_index, sole};
+use tod_host_os::cache::{drop_cached, leased, lock_index, sole, sync_range};
 
 const CHILD: &str = "cache-open-child";
 const LEASE: &str =
@@ -248,4 +248,42 @@ fn drop_cached_leaves_no_page_of_a_synced_file_resident() {
     drop(file);
     fs::remove_file(&path).expect("the file is removed");
     fs::remove_dir(&dir).expect("the case's directory is removed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_range_leaves_no_dirty_page_in_its_range_and_answers_the_systems_error() {
+    const LEN: usize = 16 * 65_536;
+    let dir = scratch("range");
+    let path = dir.join("file");
+    let mut writer = File::create(&path).expect("a regular file of the case");
+    writer
+        .write_all(&vec![0xa5_u8; LEN])
+        .expect("the file's bytes");
+    let file = File::open(&path).expect("the file opens");
+    assert_ne!(resident(&file, LEN / 2), 0, "the control: resident pages");
+    let half = u64::try_from(LEN / 2).expect("a length");
+    assert_eq!(sync_range(&file, 0, half).ok(), Some(()), "the range");
+    assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
+    let left = resident(&file, LEN / 2);
+    assert_eq!(left, 0, "the advice drops clean pages alone");
+    let (read, write) = std::io::pipe().expect("a pipe");
+    let pipe = File::from(OwnedFd::from(read));
+    let refused = sync_range(&pipe, 0, half).map_err(|error| error.raw_os_error());
+    assert_eq!(refused, Err(Some(libc::ESPIPE)), "the read end of a pipe");
+    for (at, length) in [(u64::MAX, 1), (0, u64::MAX)] {
+        let refused = sync_range(&file, at, length).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::InvalidInput), "{at}, {length}");
+    }
+    drop((file, writer, pipe, write));
+    fs::remove_file(&path).expect("the file is removed");
+    fs::remove_dir(&dir).expect("the case's directory is removed");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn sync_range_answers_unsupported_off_linux() {
+    let file = File::open(".").expect("a directory opens");
+    let refused = sync_range(&file, 0, 1).map_err(|error| error.kind());
+    assert_eq!(refused, Err(ErrorKind::Unsupported));
 }

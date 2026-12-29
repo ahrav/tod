@@ -13,6 +13,8 @@ mod held_log;
 #[path = "../tests/support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
+#[cfg(target_os = "linux")]
+mod slices;
 
 use scratch::Scratch;
 
@@ -10822,6 +10824,8 @@ mod first_use {
             ] {
                 assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
                 let entry = crate::Compartment {
+                    slices: None,
+                    path: std::path::PathBuf::new(),
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,
                     used: false,
@@ -13499,14 +13503,19 @@ mod batch {
         );
         assert_eq!(
             ran(),
-            [2, 2, 1],
-            "at the bound the batch runs one truncating pass ahead of its write and one full pass behind its commit"
+            [2, 1, 2],
+            "at the bound the batch runs one truncating pass ahead of its write and one behind its commit"
         );
         let (busy, frames, mark) = log_reading(&path);
-        assert!(
-            busy == 0 && frames >= 2 && mark == frames,
-            "the pass behind the second batch's commit copies every frame: {frames} frames, the mark at {mark}"
+        assert_eq!(
+            (busy, frames, mark),
+            (0, 0, 0),
+            "the pass behind the second batch's commit copies every frame and cuts the log"
         );
+        let between = numbered(11, 400);
+        assert_eq!(store.put(at, &between), Ok(ContentHash::of(&between)));
+        assert_eq!(ran(), [2, 1, 2], "a put under the gate reads no log");
+        written();
 
         let unwritten = whole(&path);
         let held = fs::symlink_metadata(&log).map_or(0, |found| found.len());
@@ -13526,7 +13535,7 @@ mod batch {
         );
         assert_eq!(
             ran(),
-            [3, 3, 1],
+            [3, 2, 2],
             "the failed batch read the log once and ran the denied pass once"
         );
         let fault = store
@@ -13552,7 +13561,11 @@ mod batch {
                 "each payload of the failed batch stands behind its commit"
             );
         }
-        assert_eq!(rows(&root, at), 10, "the three batches stored nine rows");
+        assert_eq!(
+            rows(&root, at),
+            11,
+            "the three batches and the put stored ten rows"
+        );
         let refused = store
             .put_batch(at, &[b"later"])
             .expect_err("the quarantined handle refuses the next batch");
@@ -13585,7 +13598,7 @@ mod batch {
             0,
             "the new handle's first use empties the log ahead of the batch's probes"
         );
-        assert_eq!(rows(&root, at), 10, "the repeated batch stores no row");
+        assert_eq!(rows(&root, at), 11, "the repeated batch stores no row");
         for bytes in &new {
             assert_eq!(
                 next.get(at, &ContentHash::of(bytes)),
@@ -13650,7 +13663,7 @@ mod batch {
             !whole(&log).is_empty(),
             "the retried batch writes the changed row into the emptied log"
         );
-        assert_eq!(rows(&root, at), 12, "the retried batch stores no row");
+        assert_eq!(rows(&root, at), 13, "the retried batch stores no row");
         for bytes in fourth {
             assert_eq!(
                 retry.get(at, &ContentHash::of(bytes)),
@@ -15371,7 +15384,7 @@ mod put_off {
             ("put_off_note_ahead", Durability::Full, 250, 0),
         ] {
             let mut burst = Burst::noted(name, durability, note, now);
-            let bound = burst.length().expect("the log stands") + 1;
+            let bound = 2 * burst.length().expect("the log stands") + 2;
             burst.store.lock().bound = bound;
             let batch: Vec<_> = (2..202).map(|n| numbered(n, 100)).collect();
             let rows: Vec<_> = batch.iter().map(Vec::as_slice).collect();
@@ -15539,22 +15552,36 @@ mod put_off {
 
     #[test]
     fn the_pass_at_the_bound_runs_inside_the_window() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let mut burst = Burst::noted("put_off_bound", Durability::Full, 0, 1);
-        let (ahead, _) = burst.log();
         let length = burst.length().expect("the log stands");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let hook = move |context: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "wal_checkpoint",
+                pragma_value: Some("TRUNCATE"),
+            } = context.action
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        };
         let mut state = burst.store.lock();
         (state.bound, state.threshold) = (1, 1);
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
         drop(state);
         burst.put();
-        let (behind, mark) = burst.log();
-        assert!(
-            behind < ahead,
-            "the pass at the bound empties the log: {ahead}, {behind}"
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "inside the window a pass cuts the log at the bound, and from half the bound one more behind the commit"
         );
-        assert!(
-            behind >= FRAMES / 2 && mark == 0,
-            "the window holds the reading behind that put: {behind}, {mark}"
-        );
+        assert_eq!(burst.log(), (0, 0), "each pass is whole");
         assert!(
             burst.length().expect("the log stands") < length,
             "the pass truncates: {length}"
@@ -15615,6 +15642,7 @@ mod put_off {
                         let _ = release.send(());
                         let _ = ended.recv();
                     }
+                    2 => {}
                     _ => return Authorization::Deny,
                 }
             }
@@ -15638,8 +15666,8 @@ mod put_off {
         );
         assert_eq!(
             (answer, ran),
-            (Ok(ContentHash::of(&bytes)), 2),
-            "inside the window the pass at the bound runs again behind the peer's checkpoint"
+            (Ok(ContentHash::of(&bytes)), 3),
+            "inside the window the pass at the bound runs again behind the peer's checkpoint, and one more behind the commit"
         );
         burst.rows.push(bytes);
         assert!(

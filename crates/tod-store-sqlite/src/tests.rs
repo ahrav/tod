@@ -15998,6 +15998,60 @@ mod directory_sync {
             }
 
             #[test]
+            fn a26_the_word_of_an_unsynced_copy_leaves_index_no_frame_and_needs_every_counted_one()
+            {
+                use crate::HeldRead::{Mismatch, ShortIndex, Silent};
+
+                let (first, passed) = lives(3, Second::Passes);
+                let (older, grown) = older_main();
+                let (before, anew) = lives(4, Second::PassesAndCommits);
+                let beside = |main: &[u8], of: &Files, frames: usize| {
+                    let mut files = of.clone();
+                    files.main = main.to_vec();
+                    files.log.truncate(files.frame(frames).0.min(of.log.len()));
+                    files
+                };
+                let mut other = beside(&passed.main, &passed, 2);
+                for at in [32, 80] {
+                    other.index[at] ^= 1;
+                }
+                let mut apart = beside(&passed.main, &passed, 2);
+                apart.index[48] ^= 1;
+                let mut more = passed.clone();
+                more.count(4);
+                let [index, cover, tail] =
+                    ["index", "cover", "tail"].map(|word| Some(Mismatch(word)));
+                let (silent, short) = (Some(Silent), Some(ShortIndex));
+                let rows = [
+                    (beside(&first.main, &passed, 3), index, silent),
+                    (beside(&passed.main, &passed, 3), silent, silent),
+                    (beside(&passed.main, &passed, 2), short, short),
+                    (more, None, short),
+                    (beside(&first.main, &passed, 2), short, short),
+                    (beside(&older, &grown, 99), cover, cover),
+                    (beside(&before.main, &anew, 99), tail, tail),
+                    (other, silent, silent),
+                    (apart, silent, silent),
+                ];
+                for (at, (files, unset, set)) in rows.into_iter().enumerate() {
+                    for (word, answer) in [(0, unset), (1, set), (u32::MAX, set)] {
+                        let mut index = files.index.clone();
+                        index[132..136].copy_from_slice(&word.to_ne_bytes());
+                        let dir = image(&files.main, &files.log, &index);
+                        let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                        let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                        let read = read_held(&held[0], &held[1], &main);
+                        assert_eq!(read, answer, "row {at} at the word {word}");
+                        let named = answer.and_then(crate::HeldRead::word);
+                        assert_eq!(read_pair(&main), named, "row {at} at the word {word}");
+                        fs::remove_file(&log).expect("take the log away");
+                        assert_eq!(read_pair(&main), None, "row {at}: beside no log");
+                        remove(&dir);
+                    }
+                }
+            }
+
+            #[test]
             fn a_partial_checkpoint_needs_the_uncopied_commit_in_the_held_log() {
                 let (mut files, _) = lives(3, Second::Passes);
                 files.count(2);

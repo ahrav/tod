@@ -113,3 +113,28 @@ pub fn lock_index(index: &File) -> io::Result<()> {
 pub fn lock_index(_: &File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
+
+/// # Errors
+///
+/// `sync_range` returns the OS error of a failed `sync_file_range` call, and `InvalidInput` where `at` or `length` is
+/// above `i64::MAX`.
+#[cfg(target_os = "linux")]
+pub fn sync_range(file: &File, at: u64, length: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let whole = |value: u64| i64::try_from(value).map_err(|_| io::ErrorKind::InvalidInput);
+    let (at, length) = (whole(at)?, whole(length)?);
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: `sync_file_range` takes the descriptor and three integers and reads no memory of the caller; the
+    // descriptor stays open across the call, since `file` is borrowed for it.
+    match unsafe { libc::sync_file_range(file.as_raw_fd(), at, length, flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sync_range(_: &File, _: u64, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
