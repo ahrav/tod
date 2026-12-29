@@ -192,7 +192,9 @@ front's relay. This section takes that ruling with its date before the pull requ
 - **Two tables stand for the length of a scan** and of the reads that hold the older one: an entry for each task with a
   trace entry.
 - **The front admits an answer of 4 MiB.** A page of 1,024 lines stands under it where they average under 3,900 bytes. A
-  reader of longer lines names a smaller `limit`. One line that is longer than that bound does not pass the front.
+  reader of longer lines names a smaller `limit`. A reader whose page is well formed and still reads 502 asks again with a
+  smaller `limit`: 63 lines of the longest that a judgment gives pass. One line that is longer than that bound does not
+  pass the front.
 - **The host bounds a page by its lines and not by its bytes.** A page of 1,024 lines of 66 KB, the longest that a judgment
   gives, is 68 MB, which the handler holds twice while it writes the body.
 - **A host clock that steps back holds new lines at `null`.** The store's time then stands still until the clock has caught
@@ -293,10 +295,11 @@ Of `217-tod-listener-https-joins-the-workspace-twelve-crates.md`, in the role of
 Of `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`:
 
 - "Under `v` 1 the service may add a member to any answer and a value to `status`, `reason` and a source's `state`, and a
-  reader ignores a member it does not know." It holds with one exception: a reader of `GET /v1/reports` reads `next`, since
-  one answer holds the whole list only where its walk began at 0 and `next` is `null`. The copy in
+  reader ignores a member it does not know." It holds with two exceptions on `GET /v1/reports`. A reader reads `next`, since
+  one answer holds the whole list only where its walk began at 0 and `next` is `null`. And `cost_billionths` takes a value
+  that it did not take: `null` beside a number in `at_ms`, which says that no scan covers the line yet. The copy in
   `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`, "The same entry lets the service add a member under
-  `v` 1, and a reader ignores a member it does not know.", holds with the same exception.
+  `v` 1, and a reader ignores a member it does not know.", holds with the same two.
 - "From the start of the listener's workers until the settled write of the health file succeeds, each of the two posts is
   read to its declared length and answered 503 with 0 bytes, with no append and no command run, while the two reads answer
   in that time too, `GET /v1/health` with the document of the status `starting` and `GET /v1/reports` with the sink's
