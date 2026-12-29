@@ -42,6 +42,7 @@ mod wire {
         inputs: Option<Inputs>,
         test: bool,
     ) -> Ended {
+        let test = cfg!(feature = "test-no-unit") && test;
         match (test, &unit, &inputs) {
             (true, Some(_), _) => return Ended::UnitInTest,
             (false, None, Some(_)) => return Ended::OutsideTest,

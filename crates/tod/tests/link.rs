@@ -527,6 +527,7 @@ fn agent() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_link_runs_one_prompt_with_a_program_that_holds_its_pairs_and_pipes_alone() {
     let posts = [("one", "1"), ("two", "22"), ("three", "333")];
     let post = |(body, answer): (&str, &str)| Act::Post {
@@ -622,6 +623,7 @@ fn the_result_file_is_a_regular_file_inside_its_bound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_failed_turn_ends_the_program_and_hands_no_document() {
     let acts = [
         Act::Result(DOCUMENT.to_owned()),
@@ -639,6 +641,7 @@ fn a_failed_turn_ends_the_program_and_hands_no_document() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn each_stop_reason_hands_the_document_or_none_where_no_file_stands() {
     for (reason, end, document) in [
         ("max_tokens", TurnEnd::MaxTokens, DOCUMENT),
@@ -663,6 +666,7 @@ fn each_stop_reason_hands_the_document_or_none_where_no_file_stands() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_pairs_name_and_the_programs_path_keep_a_literal_port() {
     let case = Case::new("link-literal-port");
     let dir = case.root().join("{port}");
@@ -700,6 +704,7 @@ fn opened(gate: PathBuf) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_stop_reason_ends_the_session_while_a_connection_is_held_open() {
     for (name, act) in [
         ("link-held-body", Act::Withhold),
@@ -726,6 +731,7 @@ fn a_stop_reason_ends_the_session_while_a_connection_is_held_open() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_inputs_end_ends_the_program_and_the_link_in_a_call_and_in_a_bodys_read() {
     let post = Act::Post {
         body: "one".to_owned(),
@@ -751,6 +757,7 @@ fn the_inputs_end_ends_the_program_and_the_link_in_a_call_and_in_a_bodys_read() 
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_frame_of_another_kind_ends_the_link_from_outside_while_a_call_waits() {
     let mut linked = Linked::new("link-outside-kind", &[Act::Ask(1), Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
@@ -768,6 +775,7 @@ fn a_frame_of_another_kind_ends_the_link_from_outside_while_a_call_waits() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_inputs_end_ends_the_link_while_its_killed_program_is_held_by_a_tracer() {
     let case = Case::new("link-outside-traced");
     let acts = [Act::Traced, Act::Wait, Act::End("end_turn".to_owned())];
@@ -833,6 +841,7 @@ fn wait_for_queued_bytes(output: &PipeReader, needed: usize) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_inputs_end_ends_the_link_while_its_end_frame_waits_on_a_full_output() {
     for long_document in [false, true] {
         let case = Case::new("link-outside-end");
@@ -875,6 +884,7 @@ fn the_inputs_end_ends_the_link_while_its_end_frame_waits_on_a_full_output() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_end_frame_with_no_reader_ends_the_link_with_the_failed_status() {
     let case = Case::new("link-closed-output");
     let acts = [Act::Wait, Act::End("end_turn".to_owned())];
@@ -888,6 +898,7 @@ fn an_end_frame_with_no_reader_ends_the_link_with_the_failed_status() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_inputs_end_ends_the_link_while_a_call_frame_waits_on_a_full_output() {
     let case = Case::new("link-outside-full");
     let Launched {
@@ -907,6 +918,7 @@ fn the_inputs_end_ends_the_link_while_a_call_frame_waits_on_a_full_output() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_body_cut_short_of_its_stated_length_ends_the_link_as_a_failed_turn() {
     let linked = Linked::new("link-cut", &[Act::Cut, Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
@@ -989,6 +1001,7 @@ fn unkilled(name: &str, acts: &[Act]) -> Linked {
     )),
     ignore = "the case knows the number of kill on aarch64, arm, riscv64, x86 and x86_64"
 )]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_refused_kill_keeps_an_ended_programs_reason_and_holds_no_end_from_outside() {
     let acts = [
         Act::Result(DOCUMENT.to_owned()),
@@ -1032,6 +1045,7 @@ fn assert_zombie(case: &Case) {
     )),
     ignore = "the case knows the number of kill on aarch64, arm, riscv64, x86 and x86_64"
 )]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_program_that_the_link_may_not_kill_ends_the_session_as_a_failed_turn() {
     let acts = [
         Act::Result(DOCUMENT.to_owned()),
@@ -1077,6 +1091,7 @@ fn ignore_sigchld(link: &mut Command) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_stop_reason_hands_the_document_where_the_link_inherits_an_ignored_sigchld() {
     let reason = || "end_turn".to_owned();
     for (name, last) in [
@@ -1153,6 +1168,59 @@ fn the_link_starts_nothing_where_the_test_variable_does_not_hold_1() {
     }
 }
 
+#[cfg(not(feature = "test-no-unit"))]
+#[test]
+fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none() {
+    #[cfg(feature = "runner-child")]
+    let reply = {
+        use tod_core::records::{CompartmentId, ScopeId, Serves, Task, TaskId, Timestamp};
+        use tod_core::run::RunReply;
+        use tod_core::verbs::WakeContext;
+
+        let at = Timestamp::from_millis(5);
+        let (scope, task) = (ScopeId::STORE, TaskId::mint(at, 1).expect("an id"));
+        let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
+        let context = WakeContext::new(row, vec![], vec![], vec![], vec![]);
+        let reply = RunReply::WakeContext(context);
+        tod_runner_child::wire::reply_frame(&reply).expect("the context encodes")
+    };
+    #[cfg(not(feature = "runner-child"))]
+    let reply: Vec<u8> = Vec::new();
+    let case = Case::new("link-no-switch");
+    let dirs = ["session", "place"].map(|name| case.root().join(name));
+    for dir in &dirs {
+        fs::create_dir(dir).expect("a directory of the line");
+    }
+    let absent = case.root().join("0123456789abcdef0123456789abcdef");
+    let inputs = [Path::new("--inputs"), &absent];
+    let lines = [("link", &[][..]), ("peer", &[]), ("peer", &inputs)];
+    let answered = |value: Option<&str>| {
+        lines.map(|(word, options)| {
+            let (given, mut input) = io::pipe().expect("a pipe");
+            input.write_all(&reply).expect("the pipe holds the reply");
+            let mut tod = Command::new(env!("CARGO_BIN_EXE_tod"));
+            tod.arg(word).args(&dirs).args(options);
+            tod.args(["--", "/bin/true"]).env_remove(VARIABLE);
+            tod.envs(value.map(|value| (VARIABLE, value))).stdin(given);
+            tod.stdout(Stdio::piped()).stderr(Stdio::piped());
+            drop(input);
+            let ran = Child::grouped(tod, word).ended();
+            let errors = String::from_utf8(ran.stderr).expect("a text");
+            (errors, ran.stdout, ran.status.code())
+        })
+    };
+    let none = answered(None);
+    assert_eq!(answered(Some("1")), none);
+    let peer = if cfg!(feature = "runner-child") {
+        "tod peer: no session runs outside a test\n"
+    } else {
+        "tod peer: this build holds no child-process runner\n"
+    };
+    let link = "tod link: the peer admitted no session\n";
+    assert_eq!(none.map(|(errors, ..)| errors), [link, peer, peer]);
+    case.finish();
+}
+
 #[test]
 fn a_refused_link_opens_no_prompt_that_would_block_it() {
     let case = Case::new("link-refused-prompt");
@@ -1163,6 +1231,7 @@ fn a_refused_link_opens_no_prompt_that_would_block_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_unread_prompt_and_an_absent_program_each_write_their_line_and_no_frame() {
     let case = Case::new("link-no-prompt");
     let mut link = session(&case, &ended());

@@ -31,7 +31,7 @@ required-features = ["intake-spool", "host-os", "destination-file", "listener-ht
 
 [[test]]
 name = "start"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "agent"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "agent", "test-no-unit"]
 
 [[test]]
 name = "serve_parts"
@@ -111,6 +111,7 @@ host-os = ["dep:tod-host-os"]
 destination-file = ["dep:tod-destination-file"]
 listener-https = ["dep:tod-listener-https", "reference-reader"]
 reference-reader = ["dep:tod-reference-reader"]
+test-no-unit = []
 
 [dependencies]
 tod-core = { path = "../tod-core" }

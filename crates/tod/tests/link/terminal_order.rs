@@ -25,6 +25,7 @@ const WAIT4: u32 = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")
     target_arch = "x86_64"
 ))]
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_status_error_after_either_kill_outcome_suppresses_the_reason_and_document() {
     let observed = [false, true].map(|kill_refused| {
         let case = Case::new("link-status-error");
@@ -58,6 +59,7 @@ fn a_status_error_after_either_kill_outcome_suppresses_the_reason_and_document()
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn closing_input_immediately_after_the_end_preserves_status_zero() {
     let case = Case::new("link-close-after-end");
     let mut launched = launched(&case, session(&case, &ended()));
@@ -122,6 +124,7 @@ fn refuse_status_probe(link: &mut Command) {
     target_arch = "x86_64"
 ))]
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_runs() {
     let case = Case::new("link-probe-refused");
     let acts = [
@@ -157,6 +160,7 @@ const OPEN_FILES: i32 = if cfg!(any(
 };
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_refused_wait_for_the_write_end_ends_the_link_failed_with_its_end_frame_cut() {
     unsafe extern "C" {
         fn prlimit(process: i32, resource: i32, new: *const [u64; 2], old: *mut [u64; 2]) -> i32;
@@ -205,6 +209,7 @@ fn awaiting(name: &str, document: &str) -> (Case, Child, PipeWriter, PipeReader,
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_inputs_end_finds_an_end_frame_that_awaits_its_write_end_short_of_its_last_byte() {
     for document in ["", DOCUMENT] {
         let (case, child, input, output, fifo, left) = awaiting("link-await-input", document);
@@ -217,6 +222,7 @@ fn the_inputs_end_finds_an_end_frame_that_awaits_its_write_end_short_of_its_last
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_output_closed_ahead_of_the_last_byte_ends_the_link_with_the_failed_status() {
     let (case, child, _input, output, fifo, _) = awaiting("link-await-closed", DOCUMENT);
     drop(output);
@@ -226,6 +232,7 @@ fn an_output_closed_ahead_of_the_last_byte_ends_the_link_with_the_failed_status(
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_reader_that_takes_the_rest_of_an_awaited_end_frame_reads_its_last_byte_and_status_zero() {
     let (case, child, _input, output, fifo, left) = awaiting("link-await-read", DOCUMENT);
     assert_eq!(rest(output), left + 1, "the end frame with its last byte");
@@ -235,6 +242,7 @@ fn a_reader_that_takes_the_rest_of_an_awaited_end_frame_reads_its_last_byte_and_
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_output_that_is_a_regular_file_takes_the_whole_end_frame_and_status_zero() {
     let case = Case::new("link-file-output");
     let acts = [

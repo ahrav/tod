@@ -1,0 +1,137 @@
+# No build that ships holds the test switch of a session
+Area: Sessions
+
+Ticket 652. *The variable* is `TOD_SESSION_TEST_NO_UNIT`. *The switch* is what the variable at `1` turns on: `tod link`
+passes over its admission, and `tod peer` hosts a link with no unit. *The feature* is `test-no-unit` of the package
+`tod`. *A build that ships* is a build without debug assertions.
+
+**The rule.** No build that ships holds the switch. A build without the feature behaves, with the variable at any value,
+as the landed binary does with the variable unset: each line and each status is the same to the byte.
+
+**The ruling.** The form as built goes to the decision panel at the draft of this ticket's pull request. The recorded
+ruling and its date enter this paragraph before the pull request leaves draft. Four points stand before the panel:
+
+- *The feature.* `test-no-unit` lists no item, and no feature names it, `default` and `agent` among them. The parameter
+  `test` stays in every build and reads a constant `false` without the feature.
+- *The refusal of a release build.* The library holds a `compile_error!` under the feature with debug assertions off.
+- *The conduct without the feature.* The variable changes nothing.
+- *The assertions that do not come back.* There is none: each of the nine below is back.
+
+**What compiles under the feature.**
+
+| Place | With the feature | Without it |
+|---|---|---|
+| `in_test` of `src/main.rs` | reads the variable | is `false` |
+| `link::run::run` | passes over `admitted` where its parameter `test` holds | runs `admitted` under every parameter |
+| `peer::host::run` | refuses unit settings and hosts the link itself where its parameter `test` holds | does neither under every parameter |
+| `LinkProcess::start` of `src/peer/mod.rs` | sets the variable on the started link | sets nothing |
+
+Either of `in_test` and the gate in a word's run holds that word's conduct alone. Both stand, so a later caller of a
+word's run that passes `true` changes nothing in a build that ships. The variants of `Ended` and their lines stay in
+every build.
+
+**What stays in every build.** The three refusals of the variable's name in a line that would reach a session: a wrapper
+word in `cli.rs`, a pair of the agent's environment in `session.rs`, and a value of the agent's names in
+`serve/agent.rs`. The closed list of environment reads in `tests/serve.rs` and `tests/serve_parts.rs` keeps its entry for
+the variable. Those cases read the source text, where the read stands once under the feature's `cfg`.
+
+**What a test that needs the switch does.** Its target names the feature, and it builds with debug assertions.
+
+- The target `start` requires the feature beside `agent`.
+- The target `link` stays in the default run. Each of its 31 cases that starts the link at `1` shows as ignored without
+  the feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section
+  "Checks" of `AGENTS.md` runs them on a line of its own.
+- `a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none` in `tests/link.rs` holds the rule on the
+  built binary. It stands in builds without the feature. In the default run the peer's two lines answer by the line of a
+  build with no runner. The line of `AGENTS.md` that builds with `agent` names the target `link`, so they reach the
+  runner there.
+- `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` holds the manifest.
+
+**What was weighed.** The parameter `test` and its arms could stand under the feature too. That form needs two call forms
+in `main.rs` for each word, a gated parameter in both forms of `peer::host::run`, and gated variants of `Ended` with
+their arms: about 30 lines by reading, against the 16 of this form. Both leave no arm that a `true` reaches in a build
+without the feature.
+
+**The sentences this decision ends or narrows.** Each landed file keeps its bytes. "Under the feature" below means in a
+build that holds it.
+
+- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`, its heading "**No session runs outside a
+  test.**" In a build that ships no session runs inside one either: a session there runs in a unit alone.
+- The same paragraph: "`TOD_SESSION_TEST_NO_UNIT` is on for the value `1` and off for every other value and where it is
+  absent." So it is under the feature. In every other build it is off for every value.
+- The same paragraph: "`main` reads it once, on one line, and hands the word's run whether it holds `1`." It reads it
+  under the feature, and hands `false` in every other build.
+- The same paragraph: "It authenticates no caller, and a process that can start `tod link` can set it." In a build that
+  ships, setting it changes nothing.
+- The same paragraph: "Under it alone the peer hosts a link, and it hands the link the variable as the one pair of its
+  environment." Under the feature it does. In every other build the peer hosts a link in a unit alone.
+- The same file: "The peer hosts the link from its own image, with an environment of one pair, two fresh pipes and its
+  error stream dropped." Under the feature it does.
+- The same file, on `main`: "Narrowed: `main` also reads the name `TOD_SESSION_TEST_NO_UNIT`, for the words of a session."
+  It reads that name under the feature.
+- The same file, on the cases of a refused kill: "They run on aarch64, arm, riscv64, x86 and x86_64 and show as ignored
+  elsewhere." They also show as ignored in a build without the feature.
+- `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`: "By the third the listener stands only where
+  `TOD_SESSION_TEST_NO_UNIT` holds `1`." The bypass stands under the feature alone. In every other build the listener
+  stands only behind the peer's empty answer.
+- The same file: "The binary opens the link's listener for the word `link` alone, on `127.0.0.1` alone, at a port the
+  system chooses, under the test variable alone." The same holds of it.
+- `512-the-front-speaks-the-agent-client-protocol-in-shapes-of-the.md`: "`tod link` itself binds nothing and starts
+  nothing without the test variable." In a build without the feature the variable is no ground for either act.
+- `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "**The test variable belongs to the caller.** A
+  caller that needs `TOD_SESSION_TEST_NO_UNIT` on the peer sets it in the peer's environment." Such a caller also builds
+  the peer with the feature. The launch refuses the name in a pair in every build, as before.
+- `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "The real hosting, `LinkProcess`, hands the link
+  the variable at `1` with no read of its own, so the link admits every session that it starts." It hands it under the
+  feature.
+- The same file: "The gate's command keeps its words, and the guide's sentence on it changes." The guide's command for
+  the target `start` now names the features `agent` and `test-no-unit`.
+- `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`, the row "| the test variable at `1` | #513's
+  hosting, whatever unit settings its words hold; no `names` frame is written or expected |". It holds under the feature
+  for words with no unit settings. In every other build the variable at `1` reads as the next row, "any other value or
+  none".
+- The same file, on the peer that hosts the link from its own image: "That holds under the test variable." It holds there
+  under the feature.
+- The same file: "The link under the test variable reads no such file." In a build without the feature it reads
+  `/proc/self/status` under every value.
+- `545-one-function-spells-the-unit-and-a-names-frame-opens-a-live.md`: "`main` now hands a `LinkProcess` and what
+  `in_test` read to `peer::host::run`, which starts it only where that is `true`." It starts it under the feature alone.
+- `545-the-unit-s-network-namespace-authenticates-the-caller-of-the.md`: "**Under the test variable** nothing changes. No
+  unit stands, the listener has no caller check, and the test bypass of
+  `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md` is its one ground." It holds under the feature.
+  In a build that ships the variable leaves the unit and its caller check in place.
+- The same file, on a wrapper that starts the link itself: "A wrapper that does not run those words could itself start the
+  link with that variable set, which would switch the check off inside the unit." Under the feature it could. In every
+  other build the variable switches no check off. Such a wrapper can still write the link's empty answer itself, so it
+  stays trusted configuration.
+- `602-a-line-with-unit-settings-runs-no-session-inside-a-test.md`: "*Inside a test* means that the peer's environment
+  holds `TOD_SESSION_TEST_NO_UNIT` at `1`." It now also means that the build holds the feature.
+- The same file, its table "**What the peer does with a line that parsed.**" The three rows read as they did:
+  "| whole | with or without | refused: `tod peer: no session with unit settings runs inside a test` | the session runs in a unit, as before |",
+  "| none | with | the triage course, the link started by the peer itself | refused: `tod peer: no session runs outside a test` |" and
+  "| none | without | the plain course, the link started by the peer itself, as before | the same refusal behind the wake context, as before |".
+  In a build without the feature the column "Outside a test" holds under every value of the variable.
+- The same file: "A line with none gets the link itself where the variable holds `1`, and no hosting elsewhere." In a
+  build without the feature it gets no hosting.
+- The same file: "`main` holds the one read of the variable, and `LinkProcess::start` is the one production line that sets
+  it." Each stands under the feature.
+- The same file, a limit: "A process that can start `tod peer` can set it and leave the unit settings out. The peer then
+  hosts a session with no unit, as before this ticket." The limit ends in a build that ships.
+
+**The nine assertions.** Earlier changes removed them from cases that the reads of packages 7 and 9 judge. The count is
+five assertions of package 7, rows 1 to 5, and four lines of package 9, row 6. Each is back as it stood, in the names of
+the tree. Rows 1 to 5 stand in `crates/tod/tests/acceptance_p7.rs`, and row 6 in
+`crates/tod-kernel/tests/acceptance_p9_recursion.rs`.
+
+| # | Case | Removed by | What is back |
+|---|---|---|---|
+| 1 | `acceptance::p7::replay::two_tasks_of_one_finding_leave_one_report` | `1bbcddabb` | the one operation at the report's id belongs to the task that reported |
+| 2 | `acceptance::p7::replay::a_kill_at_each_commit_ends_in_the_unkilled_runs_records` | `1bbcddabb` | of the two submits around the kill inside the submit, the first did not reach the sandbox and the second did |
+| 3 | the same case | `1bbcddabb` | the unkilled run's outcome equals the one that `unkilled` builds from the drawn values |
+| 4 | `launched::a_task_with_a_stored_judgment_and_a_completed_replay_is_launched_with_the_prompt_alone` | `1bbcddabb` | the whole case with its three assertions: the stored judgment by its id and its payload's hash, the replay's exit of 1, and the delivered inputs |
+| 5 | `versioned::a_bundle_whose_build_admits_no_replay_gets_its_word` | `8c04a01e2` | one input alone gets the word `new` and leaves no wait |
+| 6 | `acceptance::p9::recursive_inference_finds_more_evidence` | `9a741179d` | the cap admits the quote of a call one item past a slice |
+
+In row 3 the tree's `Outcome` holds less than the one the assertion was written for. It names a write by its operation
+and a submission by its command, and `Run::outcome` itself compares the events, the report's bytes and the job's id. So
+`unkilled` states the task, the wait, the operation, its write and the command.

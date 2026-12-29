@@ -38,6 +38,7 @@ impl Unstarted {
 }
 
 pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
+    let test = cfg!(feature = "test-no-unit") && test;
     if !test {
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
         admitted(&status, &mut io::stdout(), &mut io::stdin())?;
