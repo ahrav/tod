@@ -6,13 +6,15 @@ use serde_json::Value;
 use tod::serve::agent::Names;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{GateCounts, Stepper};
+use tod::serve::run::{Faults, GateCounts, Stepped, Stepper, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::service_ports;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
-use tod_core::records::{Alert, Event, EventStatus, Key, SourceId, Timestamp, WorkerId};
+use tod_core::records::{
+    Alert, Event, EventStatus, Key, Position, ScopeId, ScopeName, SourceId, Timestamp, WorkerId,
+};
 use tod_intake_spool::IntakeSpool;
-use tod_kernel::Kernel;
+use tod_kernel::{Kernel, PassKind};
 
 use crate::configured::{self, Client, Door, Phase};
 use crate::support::{self, Case, START, StoreClock};
@@ -448,5 +450,252 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     ];
     let names = configured::names();
     configured::served(&case, &clock, "fixed", names, phases).finish();
+    case.finish();
+}
+
+type Sent = (&'static str, &'static str);
+
+fn sent(spool: &IntakeSpool, rows: &[Sent]) {
+    for (source, id) in rows {
+        let source = SourceId::new(source).expect("a source");
+        let appended = spool.append(&source, &support::arrival(id));
+        appended.expect("a delivery");
+    }
+}
+
+/// `notes_at_waits` appends `ahead` before the loop starts, `then` after sampling the first wait's note count, and
+/// `late` after the first `PassKind::Claimed` pass.
+fn notes_at_waits(
+    name: &str,
+    ahead: &[Sent],
+    then: &'static [Sent],
+    late: &'static [Sent],
+) -> [u64; 3] {
+    notes_with(name, &[], ahead, then, late)
+}
+
+fn gained(records: &dyn RecordStore, project: &str) {
+    let (mut cursor, mut scope) = configured::registered(records, "triage");
+    let id = ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id");
+    (scope.parent, scope.id, scope.scope) = (Some(scope.id), id, id);
+    scope.name = ScopeName::new(project).expect("a scope's name");
+    cursor.source = SourceId::new(project).expect("a source");
+    (cursor.scope, cursor.position) = (id, Position::START);
+    let rows = Transaction::new()
+        .put(Record::Scope(scope), Expect::Absent)
+        .put(Record::SourceCursor(cursor), Expect::Absent);
+    records.commit(rows).expect("the project's rows");
+}
+
+fn notes_with(
+    name: &str,
+    projects: &[&str],
+    ahead: &[Sent],
+    then: &'static [Sent],
+    late: &'static [Sent],
+) -> [u64; 3] {
+    configured::close_inherited();
+    let case = Case::new(name);
+    let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
+    let mut wired = wired.expect("the configured root wires");
+    for project in projects {
+        gained(&*wired.opened.records, project);
+    }
+    sent(&wired.producer, ahead);
+    let settled = wired.health.write(Status::Healthy);
+    settled.expect("the settled line");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let made = wired.agent.as_ref().expect("the site's three values");
+    let runner = wired.fixed.runner.clone();
+    let policy = Some(made.policy.clone());
+    let listed = projects
+        .iter()
+        .map(|one| SourceId::new(one).expect("a source"));
+    let stepper = Stepper::for_projects(ports, runner, policy, listed.collect());
+    let stepper = stepper.expect("a stepper");
+    let faults = Faults::of(&wired.opened, &wired.producer);
+    let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (notes, blobs) = (Arc::clone(&read), wired.opened.blobs.clone());
+    let spool = wired.producer.clone();
+    let wait = Box::new(move |_| {
+        let mut notes = notes.lock().expect("the notes");
+        notes.push(blobs.notes());
+        if notes.len() == 1 {
+            sent(&spool, then);
+        }
+        if notes.len() < 3 {
+            Woke::Again
+        } else {
+            Woke::Done
+        }
+    });
+    let spool = wired.producer.clone();
+    let unsent = Arc::new(Mutex::new(late));
+    let late = Arc::clone(&unsent);
+    let stops = support::stops(move |stop| {
+        if let Stop::Stepped(Stepped::Passed(pass)) = stop
+            && pass.did == PassKind::Claimed
+        {
+            sent(&spool, std::mem::take(&mut *late.lock().expect("the rows")));
+        }
+    });
+    let (wait, stops) = support::guarded(wait, stops);
+    let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+    assert_eq!(status, 0, "{name}");
+    let unsent = *unsent.lock().expect("the rows");
+    assert!(unsent.is_empty(), "{name}: never sent: {unsent:?}");
+    for source in ["triage", "intake"].iter().chain(projects) {
+        let (cursor, _) = configured::registered(&*wired.opened.records, source);
+        let last = wired.opened.spool.last(&cursor.source);
+        let last = last.expect("the spool's last position");
+        assert_eq!(cursor.position, last, "{name}: {source} is taken in");
+    }
+    let read = read.lock().expect("the notes").clone();
+    drop((stops, board, faults, wired));
+    case.finish();
+    read.try_into().expect("three waits")
+}
+
+#[test]
+fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources() {
+    type Row = (
+        &'static str,
+        &'static [Sent],
+        &'static [Sent],
+        &'static [Sent],
+        u64,
+    );
+    const FULL_PAGE: [Sent; 64] = [("intake", "a"); 64];
+    let rows: [Row; 7] = [
+        ("start-note-held", &[], &[("intake", "a")], &[], 1),
+        ("start-note-triage", &[], &[("triage", "a")], &[], 1),
+        (
+            "start-note-repeat",
+            &[("intake", "a")],
+            &[("intake", "a")],
+            &[],
+            1,
+        ),
+        ("start-note-full-page", &[], &FULL_PAGE, &[], 1),
+        (
+            "start-note-claiming-step",
+            &[],
+            &[("triage", "a"), ("intake", "b")],
+            &[],
+            2,
+        ),
+        (
+            "start-note-one-idle-step",
+            &[("triage", "a")],
+            &[("triage", "a"), ("intake", "b")],
+            &[],
+            1,
+        ),
+        (
+            "start-note-one-pass",
+            &[],
+            &[("triage", "a")],
+            &[("intake", "b")],
+            2,
+        ),
+    ];
+    for (name, ahead, then, late, notes) in rows {
+        let [settled, taken, rested] = notes_at_waits(name, ahead, then, late);
+        assert_eq!(
+            (taken - settled, rested - settled),
+            (notes, notes),
+            "{name}: the notes by the next wait and none behind it"
+        );
+    }
+}
+
+#[test]
+fn a_reading_that_finds_one_or_both_sources_of_the_worker_moved_makes_one_note() {
+    const PROJECT: &str = "p-e34aecf15fe84f1e11c304b7";
+    const OWN: [Sent; 1] = [(PROJECT, "a")];
+    const BOTH: [Sent; 2] = [("triage", "a"), (PROJECT, "a")];
+    let rows: [(&str, &[Sent], &'static [Sent]); 3] = [
+        ("start-note-project", &[], &OWN),
+        ("start-note-both-claiming-step", &[], &BOTH),
+        ("start-note-both-idle-step", &BOTH, &BOTH),
+    ];
+    for (name, ahead, then) in rows {
+        let [settled, taken, rested] = notes_with(name, &[PROJECT], ahead, then, &[]);
+        assert_eq!(
+            (taken - settled, rested - settled),
+            (1, 1),
+            "{name}: one note by the next wait and none behind it"
+        );
+    }
+}
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::records::{CompartmentId, ContentHash};
+
+struct Refusing(Arc<AtomicUsize>);
+
+impl tod_core::ports::blob_store::BlobStore for Refusing {
+    fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let refusal = "the case refuses each put";
+        Err(PortError::new(PortErrorKind::Unavailable, refusal))
+    }
+
+    fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_held_take_in_that_fails_at_its_first_put_makes_no_note() {
+    configured::close_inherited();
+    let case = Case::new("start-note-failed-take-in");
+    let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
+    let mut wired = wired.expect("the configured root wires");
+    sent(&wired.producer, &[("intake", "a")]);
+    let settled = wired.health.write(Status::Healthy);
+    settled.expect("the settled line");
+    let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+    let mut ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
+    let refused = Arc::new(AtomicUsize::new(0));
+    ports.blob_store = Arc::new(Refusing(Arc::clone(&refused)));
+    let made = wired.agent.as_ref().expect("the site's three values");
+    let runner = wired.fixed.runner.clone();
+    let stepper = Stepper::under(ports, runner, Some(made.policy.clone())).expect("a stepper");
+    let faults = Faults::of(&wired.opened, &wired.producer);
+    let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (notes, blobs) = (Arc::clone(&read), wired.opened.blobs.clone());
+    let wait = Box::new(move |_| {
+        let mut notes = notes.lock().expect("the notes");
+        notes.push((blobs.notes(), refused.load(Ordering::SeqCst)));
+        if notes.len() < 3 {
+            Woke::Again
+        } else {
+            Woke::Done
+        }
+    });
+    let (wait, stops) = support::guarded(wait, support::no_stops());
+    let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+    assert_eq!(status, 0);
+    let events = support::events(&*wired.opened.records);
+    assert!(events.is_empty(), "the take-in stored nothing: {events:?}");
+    let read = read.lock().expect("the notes").clone();
+    let [(settled, first), (taken, second), (rested, third)] = read[..] else {
+        panic!("three waits: {read:?}");
+    };
+    assert!(
+        0 < first && first < second && second < third,
+        "each step's take-in fails at its put: {read:?}"
+    );
+    assert_eq!(
+        (taken - settled, rested - settled),
+        (0, 0),
+        "no note behind a failed take-in: {read:?}"
+    );
+    drop((stops, board, faults, wired));
     case.finish();
 }

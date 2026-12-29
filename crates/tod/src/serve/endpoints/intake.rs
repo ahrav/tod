@@ -3,10 +3,11 @@ use std::io::Read;
 use serde::Deserialize;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Arrival;
-use tod_core::records::{DeliveryKey, EventKind, Position};
+use tod_core::records::{DeliveryKey, EventKind, Position, SourceId};
 use tod_listener_https::{Admission, Answer, Code};
 
 use super::{Endpoints, read, refused, unavailable};
+use crate::serve::projects::Project;
 use crate::serve::stop::Stop;
 use crate::triage::route::{Routed, Source, route};
 
@@ -19,21 +20,27 @@ struct Event {
     id: String,
 }
 
-pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read) -> Answer {
+pub(crate) fn answer(
+    endpoints: &Endpoints,
+    project: Option<&Project>,
+    admission: &Admission,
+    body: &mut dyn Read,
+) -> Answer {
     let bytes = match read(admission, body) {
         Ok(bytes) => bytes,
         Err(answer) => return answer,
     };
-    let routed = match endpoints.shown.routed {
-        true => route(&bytes).map(|Routed { source, arrival }| (source, arrival)),
-        false => arrival(bytes).map(|arrival| (Source::Held, arrival)),
+    let routed = match (project, endpoints.shown.routed) {
+        (Some(project), _) => route(&bytes).map(|routed| placed(project, routed, bytes)),
+        (None, true) => route(&bytes).map(|routed| (routed.source.id(), routed.arrival)),
+        (None, false) => arrival(bytes).map(|arrival| (Source::Held.id(), arrival)),
     };
     let Some((source, arrival)) = routed else {
         return refused();
     };
     let order = endpoints.shown.appending();
-    let appended = endpoints.producer.append(&source.id(), &arrival);
-    endpoints.shown.fail(source, failed(&appended));
+    let appended = endpoints.producer.append(&source, &arrival);
+    endpoints.shown.fail(&source, failed(&appended));
     drop(order);
     (endpoints.wake)();
     if let Err(error) = appended {
@@ -43,6 +50,18 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     Answer {
         code: Code::Accepted,
         body: br#"{"v":1}"#.to_vec(),
+    }
+}
+
+fn placed(project: &Project, routed: Routed, body: Vec<u8>) -> (SourceId, Arrival) {
+    let Routed { source, arrival } = routed;
+    match source {
+        Source::Triage => (project.source(), arrival),
+        Source::Held => {
+            let key = project.held_key(arrival.key());
+            let arrival = Arrival::new(key, arrival.kind().clone(), Vec::new(), body);
+            (source.id(), arrival)
+        }
     }
 }
 

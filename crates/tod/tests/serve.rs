@@ -2915,6 +2915,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             agent: _,
             reader: _,
             listener: _,
+            projects: _,
             producer,
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the settled line");
@@ -3165,6 +3166,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let clock = StoreClock::at(START);
         let Wired {
             lock: _lock,
+            projects: _,
             layout,
             mut health,
             opened,
@@ -3264,6 +3266,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let clock = StoreClock::at(START);
         let Wired {
             lock: _lock,
+            projects: _,
             layout,
             mut health,
             opened,
@@ -3493,6 +3496,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             agent: _,
             reader: _,
             listener: _,
+            projects: _,
             producer: intake,
         } = support::wired(&case, &clock);
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
@@ -13905,6 +13909,229 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
             }
         }
         drop(stores);
+        case.finish();
+    }
+}
+
+mod the_loop_notes_arrivals_at_the_blob_store_s_handle {
+    use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire::{self, Wired};
+    use tod_blob_fs::FsBlobStore;
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
+    use tod_core::records::{CompartmentId, ContentHash};
+    use tod_core::run::RunReply;
+
+    #[test]
+    fn an_empty_first_pass_makes_no_note_and_the_first_delivery_makes_one() {
+        one_delivery("serve-arrivals-empty", false);
+    }
+
+    #[test]
+    fn one_delivery_is_one_note_in_a_run_of_three_steps_or_more() {
+        one_delivery("serve-arrivals-note", true);
+    }
+
+    fn one_delivery(name: &str, preloaded: bool) {
+        let case = Case::new(name);
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        if preloaded {
+            support::append(&layout, &["a"]);
+        }
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let log = Log::default();
+        let blobs = opened.blobs.clone();
+        let wait = log.wait(move |waits| {
+            if waits == 1 {
+                assert_eq!(blobs.notes(), u64::from(preloaded), "at the first wait");
+                if !preloaded {
+                    support::append(&layout, &["a"]);
+                }
+                Woke::Again
+            } else {
+                Woke::Done
+            }
+        });
+        let (wait, stops) = support::guarded(wait, log.stops());
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let steps = log.steps();
+        assert_eq!((status, opened.blobs.notes()), (0, 1), "{steps:?}");
+        assert!(steps.len() >= 3, "{steps:?}");
+        drop((health, faults, stops, opened));
+        support::delivered(&case.layout(), &clock, &["a"]);
+        case.finish();
+    }
+
+    struct Noting(Arc<FsBlobStore>, Arc<Mutex<Vec<u64>>>);
+
+    impl BlobStore for Noting {
+        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            let mut read = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            read.push(self.0.notes());
+            drop(read);
+            self.0.put(compartment, bytes)
+        }
+
+        fn get(
+            &self,
+            compartment: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.0.get(compartment, hash)
+        }
+    }
+
+    #[test]
+    fn the_note_of_a_moved_cursor_stands_ahead_of_the_next_step_s_put() {
+        let case = Case::new("serve-arrivals-order");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        support::pause(&layout, &clock);
+        support::append(&layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        ports.blob_store = Arc::new(Noting(Arc::clone(&opened.blobs), Arc::clone(&read)));
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let second = Mutex::new(Some("b"));
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop
+                && let Some(id) = second.lock().unwrap_or_else(PoisonError::into_inner).take()
+            {
+                support::append(&layout, &[id]);
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!((status, read), (0, vec![0, 1]), "the notes at each put");
+        drop((health, faults, stops, opened));
+        case.finish();
+    }
+
+    struct Hanging;
+
+    impl ScriptedPeer for Hanging {
+        fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+            PeerMove::Hang
+        }
+    }
+
+    #[test]
+    fn a_take_in_of_an_idle_step_is_one_note_ahead_of_the_wait() {
+        let case = Case::new("serve-arrivals-idle");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        support::append(&layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let runner = InMemoryRunner::default();
+        runner.on_submit(Box::new(|_| Box::new(Hanging)));
+        let stepper = Stepper::new(ports, Arc::new(runner)).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let log = Log::default();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (notes, blobs, later) = (Arc::clone(&read), opened.blobs.clone(), clock.clone());
+        let wait = log.wait(move |waits| {
+            let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
+            notes.push(blobs.notes());
+            if waits == 1 {
+                support::append(&layout, &["b"]);
+                later.advance(1_000);
+            }
+            if waits < 3 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, log.stops());
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let steps = log.steps();
+        let idle: Vec<_> = steps.iter().map(support::idle).collect();
+        assert_eq!(idle, [false, false, true, true, true], "{steps:?}");
+        let read = read.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!((status, read), (0, vec![1, 2, 2]), "the notes at each wait");
+        assert_eq!(support::events(&*opened.records).len(), 2, "both taken in");
+        drop((health, faults, stops, opened));
+        case.finish();
+    }
+
+    #[test]
+    fn a_step_that_reads_no_store_row_makes_no_note() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::{Budget, Cost, Scope, Timestamp};
+
+        let case = Case::new("serve-arrivals-unread");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        support::append(&wired.layout, &["a"]);
+        let Wired {
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = wired;
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        let planted = Transaction::new().put(Record::Scope(row), Expect::Absent);
+        opened.records.commit(planted).expect("the planted row");
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let log = Log::default();
+        let wait = log.wait(|waits| if waits < 2 { Woke::Again } else { Woke::Done });
+        let (wait, stops) = support::guarded(wait, log.stops());
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        let steps = log.steps();
+        assert_eq!(steps, [Stepped::Unread, Stepped::Unread], "{steps:?}");
+        assert_eq!((status, opened.blobs.notes()), (0, 0), "{steps:?}");
+        assert!(
+            support::events(&*opened.records).is_empty(),
+            "none taken in"
+        );
+        drop((health, faults, stops, opened));
         case.finish();
     }
 }

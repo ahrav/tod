@@ -54,13 +54,14 @@ the variable. Those cases read the source text, where the read stands once under
 of its rows that needs the switch where another row needs none, and it builds with debug assertions. No target requires
 the feature, so the cases that need no switch go on running on the features of the build that ships.
 
-- The target `start` requires `agent` alone of the two. Each of its 16 cases that needs the switch as a whole shows as
-  ignored without the feature: 1 in `tests/start/bodies.rs`, 2 in `crossing.rs`, 1 in `no_result.rs`, 2 in
-  `peer_loop.rs`, 2 in `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`. The other 179 run under `agent`
+- The target `start` requires `agent` alone of the two. Each of its 23 cases that needs the switch as a whole shows as
+  ignored without the feature: 1 in `tests/start/bodies.rs`, 2 in `crossing.rs`, 6 in `intake_paths.rs`, 1 in
+  `members.rs`, 1 in `no_result.rs`, 2 in `peer_loop.rs`, 2 in `session_unit.rs`, 4 in `triage_arm.rs` and 4 in
+  `wired.rs`. The other 210 run under `agent`
   alone, the set that a deployment ships. Two cases in `triage_arm.rs` and two in `session_unit.rs` leave out the rows
   that need the switch there. The null-delivery row keeps its unit settings without the switch and runs in both builds.
   The section "Checks" of `AGENTS.md` runs the target on two lines, one for each set of features. A run under `agent`
-  alone is a part of the check of `start` and no evidence for the 16 cases that show as ignored there, so the check needs
+  alone is a part of the check of `start` and no evidence for the 23 cases that show as ignored there, so the check needs
   both lines.
 - The target `link` stays in the default run. Each of its 31 cases that needs the switch shows as ignored without the
   feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section

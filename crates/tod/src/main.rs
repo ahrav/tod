@@ -261,12 +261,14 @@ fn main() -> ExitCode {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
                 let mut spooled = status::read(&opened.spool, None, None);
                 spooled.form_level = opened.records.form_level();
+                let unfailed = |_: &_| (None, None);
+                let projects = status::projects(&*opened.records, &opened.spool, unfailed);
                 let beside = operator::Beside {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
                     spooled: Some(spooled),
                 };
-                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
+                operator::run_over(&command, &ports, &beside, &projects, &mut out, &mut err)
             }
         },
     };

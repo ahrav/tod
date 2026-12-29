@@ -1186,7 +1186,13 @@ impl IntakeSpool {
         })
     }
 
-    /// `last` returns the source's last position, B for a source with no append.
+    /// Returns the position before the first delivery of every source in this spool.
+    #[must_use]
+    pub const fn base_position(&self) -> Position {
+        Position::new(self.base.unsigned_abs()).expect("the spool base is positive")
+    }
+
+    /// `last` returns the source's last position, or [`Self::base_position`] if the source has never appended.
     ///
     /// # Errors
     ///
