@@ -23,3 +23,14 @@ This command, run from the workspace's root, prints nothing while the rule holds
 
 The one port of the core that `src` implements is `ModelAccess`, by `ModelCli` in `src/lib.rs`. A new double of a port
 in this crate goes to `tests/support/` in the same way.
+
+**Each writer of `each_end_of_an_operator_child_reads_as_its_status_or_its_fault` has a pipe that no earlier child has
+open.** The case of `crates/tod-reference-reader/tests/reads.rs` plays six rows and one later answer through the pipe
+`pipes/operator`. In the fifth row the output passes `OPERATOR_BOUND`, so the reader takes the bound and one byte and
+kills the shell that it started. The shell's `cat` is a child of the shell, which the reader does not reap. It can live
+on for a moment with the pipe open and take bytes of the sixth row's writer. The sixth row then reads fewer bytes than
+its writer sent, and its verdict `Fault::Long` is lost.
+
+The case unlinks the name `pipes/operator` and makes a new pipe there ahead of each writer. An earlier `cat` keeps the
+pipe that it opened, and the name gives the new one. The stand-in's text, `OPERATOR_BOUND` and every expected value stay
+as they were.

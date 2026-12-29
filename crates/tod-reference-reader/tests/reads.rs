@@ -1575,7 +1575,10 @@ fn fault_of(read: Result<Operated, Fault>, due: Fault) {
 fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
     let scratch = Scratch::new("operator-ends");
     let home = scratch.home();
-    let pipe = scratch.pipe("operator");
+    let fresh = || {
+        let _ = fs::remove_file(scratch.path("pipes/operator"));
+        scratch.pipe("operator")
+    };
     let exits = |status: u8| {
         let body = format!("{PID}{CALL}exit {status}\n");
         scratch.client(&format!("client-{status}"), &body)
@@ -1594,7 +1597,7 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
     for (status, output, due) in rows {
         let client = exits(status);
         let length = output.len();
-        let writer = answer(&pipe, output);
+        let writer = answer(&fresh(), output);
         let read = guarded(&client, &home).operate(FRONT, REQUEST);
         let _ = writer.ended();
         assert!(read == due, "status {status} behind {length} bytes");
@@ -1636,7 +1639,7 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
 
     let kept = "/bin/mkdir -p \"$HOME/.aws/cli/cache\" \"$HOME/own\"\n";
     let keeps = scratch.client("client-keeps", &[kept, CALL].concat());
-    let writer = answer(&pipe, b"kept".to_vec());
+    let writer = answer(&fresh(), b"kept".to_vec());
     let read = guarded(&keeps, &home).operate(FRONT, REQUEST);
     written(writer);
     assert!(
