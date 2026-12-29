@@ -99,7 +99,8 @@ configured for the agent, a session's unit hides `<data>` and no copy beside it 
 `crates/tod-sandbox-unit/src/unit.rs`). Before an unpaused start or `tod resume`, check that each kept copy is below
 `/home` or `/root` where the unit hides it, or where the service's user cannot read it. If you cannot establish that,
 leave the unit stopped or the store paused. Keep the copies out of reach for as long as sessions can run
-(`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played). A deployment can
+(`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played): point 10 of
+`a-first-configured-start-on-a-fresh-root.md` says what is asked of each ahead of the resume. A deployment can
 name another place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3)
 the copy can hold the very blocks of `<data>`:
 
@@ -186,6 +187,9 @@ end of this word, status 0.
 From that word on "no read of a copy is sure to tell one that stopped ahead of its logs" (step 6), and the record alone does.
 
 ## 4. A copy into a new root
+
+A copy into a new root makes no configured root of one that holds the source `intake` alone, and a first configured start
+takes `a-first-configured-start-on-a-fresh-root.md`.
 
 `<new>` is a directory that stands, holds no `var` and is on XFS, since a start refuses another file system (`on_xfs`,
 `crates/tod/src/serve/setup.rs`). It belongs to the user that the service runs as, and each directory above it to that
@@ -363,6 +367,9 @@ at any time, or the record shows a start or does not say, a start can have run o
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
+A receipt is `line-<n>`, the number of a report's line in `sink.jsonl`. That of a report which `<root>` writes behind the
+copy's moment names nothing on `<new>`, until a later report there takes that number: from then on it names that other
+report. That of a report whose whole line the copy holds names it on both roots, whenever the receipt was given.
 
 - **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. Ahead of that start make the
   comparison with the senders above, whichever end of `tod check` led here (not played). No line of that start uses the
