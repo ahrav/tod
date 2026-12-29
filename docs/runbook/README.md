@@ -5,7 +5,8 @@ one procedure:
 
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
-  `behind a frame that fails` or `stands past the last position`: read "Three lines end at the copy aside" there.
+  `behind a frame that fails`, `stands past the last position` or `does not stand as it was written`: read "Three lines
+  end at the copy aside" there.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`

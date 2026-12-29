@@ -54,7 +54,7 @@ figure is a bound.
   no row stands for a further start on it. So a later try takes another fresh root, from the page's first command on and
   with the root kept aside serving again. Before the first start the directory checks of point 1 are repeated: a missing
   data directory alone does not establish that `var` is absent. A start with none of the nine names reads healthy too, so the word's line
-  `source=triage` is read on the stopped root ahead of the first sender's turn (not played).
+  `source=triage` is read on the stopped root ahead of the first sender's turn.
 - **The cap comes from the deployment's record, ahead of the start (points 1 and 8, rows 3 and 4 of the refusal
   lines).** The first configured start stores `TOD_SPEND_CAP` for the life of the root, and the word prints no cap. So
   what the unit's start will receive is compared with the record ahead of it. The cap that a refusal prints gives no
@@ -103,7 +103,7 @@ one session" (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.
 
 - The compare waits for a word that accounts for a sender's record of ids. Until it lands an operator with no compare
   of their own stops ahead of point 2.
-- The page was not played as worded.
+- The page was played at `6df62ae314a5` with no session's unit, no root's rights and no real provider, agent or sender.
 - At the line of the pending layout steps a configured root cannot be paused. `tod pause`, `tod resume` and `tod cancel`
   end at status 1 with that line ahead of any change, as the landed case
   `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` of `crates/tod/tests/serve.rs`

@@ -533,11 +533,9 @@ a stand-in provider.
 binary as the standing service; the system's manager; a read of the holders with root's rights; a boot. Of this page's
 own acts the rows of neither play name these, and the list names the main ones alone:
 
-- the stops of points 1, 2 and 4 to 8, and the checks of `new` against `<root>` and for `var`;
-- each hold of a unit or of a sender, with its read and its lift, and the read of what a start will receive;
-- the reads of `health.json` and of the start lines in points 1, 3 and 8;
+- the stops of points 1, 2 and 4 to 8;
 - the way back to `<root>` behind a refused first start, and a later try;
-- a held id kept out of what a sender sends;
+- a held id kept out by a sender's own filter;
 - the user or the place of a copy or of a directory beside `<data>`, changed or taken back;
 - the entry at the refusal lines with no name set, and their cures;
 - the cleanup as another user.
