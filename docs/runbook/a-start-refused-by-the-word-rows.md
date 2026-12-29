@@ -48,8 +48,9 @@ word and no start of any build on this root, with the copy taken too:
   healthy without the blobs behind the frame and empties the compartment's log. Behind the line on the cursor it is
   refused by the same line, and it has emptied the spool's log by then. `tod version` can print the same line for two
   builds.
-- Both `tod status` and a start read the intake compartment and, on a paired root, the triage compartment. Status 0 or
-  healthy startup tells you nothing about a compartment that neither check visited. Keep the copy and stop.
+- A successful local `tod status` or a healthy start reads the empty blob in the intake compartment and, on a paired
+  root, in the triage compartment. Success does not rule out a first-use fault in another compartment. Keep the copy
+  and stop.
 
 What the copy holds: behind the first line the compartment's log and file keep their bytes. From ticket 623 on, a start,
 `tod status` and `tod replace-spool` keep the spool's log at that line too, and an index can change
