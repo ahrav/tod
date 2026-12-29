@@ -4610,6 +4610,33 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn an_event_file_is_opened_once_a_pass_for_its_digest_and_its_copy() {
+            use support::watch::{CLOSE_NOWRITE, Event, OPEN, Queue};
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            let mut queue = Queue::new(vec![sender.events.clone()], OPEN | CLOSE_NOWRITE);
+            let mut opens = || {
+                let opened = |(_, mask, name): &Event| mask & OPEN != 0 && name == "a.json";
+                queue.drain().iter().filter(|event| opened(event)).count()
+            };
+            assert_eq!(sender.pass(1, taken), ran([1, 0, 1, 1, 0, 0], None));
+            assert_eq!(
+                opens(),
+                1,
+                "the digest and the copy are of one open of the file"
+            );
+            for _ in 0..2 {
+                drop(File::open(sender.events.join("a.json")).expect("the file"));
+            }
+            assert_eq!(
+                opens(),
+                2,
+                "the control: the queue counts each open by the case"
+            );
+            sender.finish();
+        }
+
+        #[test]
         fn a_400_of_the_door_retires_its_file_as_refused() {
             let (sender, case) = (Sender::new(), Case::new("carry-refused"));
             let served = Served::new(&case, &StoreClock::at(START), quiet());
@@ -4771,6 +4798,34 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn a_door_line_that_differs_by_white_space_leaves_its_file() {
+            fn spaced(end: &str) -> Told {
+                let line = String::from_utf8(coded("400")?.2).expect("UTF-8");
+                Some(("254", Vec::new(), line.replace(":\n", end).into_bytes()))
+            }
+            let rows = [
+                ("a space", ": \n"),
+                ("a tab", ":\t\n"),
+                ("a carriage return", ":\r\n"),
+            ];
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            for (name, end) in rows {
+                let found = sender.ran(sender.client(move |_| spaced(end)));
+                let due = ran([1, 0, 1, 0, 0, 1], Some(REFUSED_TEXT));
+                assert_eq!(found, due, "{name} ahead of the line's end");
+                assert_eq!(sender.recorded(), HEAD, "{name}: no line for the file left");
+            }
+            let door = sender.pass(1, |_| coded("400"));
+            assert_eq!(
+                door,
+                ran([1, 0, 1, 0, 1, 0], None),
+                "the control: the door's own line retires the file"
+            );
+            sender.finish();
+        }
+
+        #[test]
         fn the_clients_text_stands_in_no_stream_of_the_process() {
             let (_, module) = module_path!().split_once("::").expect("the module's path");
             for case in [
@@ -4858,6 +4913,36 @@ mod held_words_go_through_the_front {
             assert_eq!(sender.front.starts(), 1);
             let record = HEAD.to_owned() + &line("202", b"a", "a.json");
             assert_eq!(sender.recorded(), record);
+            sender.finish();
+        }
+
+        #[test]
+        fn a_copy_that_the_home_does_not_take_sends_nothing_and_ends_the_pass() {
+            const LIMITED: &str = "TOD_CARRY_COPY_LIMITED";
+            let Some(big) = std::env::var_os(LIMITED) else {
+                let place = Case::new("carry-copy");
+                let big = place.root().join("big.json");
+                fs::write(&big, vec![b'x'; 8 * 1024 + 1]).expect("a file above the limit");
+                let (_, module) = module_path!().split_once("::").expect("the module's path");
+                let name = "a_copy_that_the_home_does_not_take_sends_nothing_and_ends_the_pass";
+                let limit = "trap '' XFSZ && ulimit -f 8 && exec \"$0\" \"$@\"";
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args(["-c", limit]);
+                command.arg(std::env::current_exe().expect("the test binary"));
+                command.args(["--exact", &format!("{module}::{name}"), "--nocapture"]);
+                command.env(LIMITED, &big);
+                let ran = support::ran(command, "limited");
+                let out = String::from_utf8_lossy(&ran.stdout);
+                assert!(out.contains("test result: ok. 1 passed"), "{ran:?}");
+                place.finish();
+                return;
+            };
+            let sender = Sender::new();
+            fs::rename(&big, sender.events.join("a.json")).expect("the file above the limit");
+            sender.file("b.json", b"b");
+            let nothing = ran([2, 0, 0, 0, 0, 2], Some(NOTHING));
+            assert_eq!(sender.pass(0, taken), nothing, "a copy that is not written");
+            assert_eq!(sender.recorded(), HEAD, "no line behind the end");
             sender.finish();
         }
 
@@ -5174,6 +5259,38 @@ mod held_words_go_through_the_front {
             });
             assert_eq!(sender.ran(client), ran([1, 0, 1, 1, 0, 0], None));
             assert_eq!(entries(), before, "every file of the root as before");
+            drop(locks);
+            sender.finish();
+        }
+
+        #[test]
+        fn a_pass_beside_a_locked_root_opens_no_directory_of_it() {
+            use support::watch::{OPEN, Queue};
+            let sender = Sender::new();
+            settle(&sender.place);
+            let layout = sender.place.layout();
+            let dirs = [layout.tod(), layout.data()].map(Path::to_path_buf);
+            let locks = dirs
+                .each_ref()
+                .map(|dir| tod::stores::lock(dir).expect("a lock"));
+            sender.file("a.json", b"a");
+            let mut queue = Queue::new(dirs.to_vec(), OPEN);
+            assert_eq!(sender.pass(1, taken), ran([1, 0, 1, 1, 0, 0], None));
+            assert_eq!(
+                queue.drain(),
+                Vec::new(),
+                "the pass opens neither directory, so it asks no lease"
+            );
+            let asked = tod::stores::lock(&dirs[0]).err();
+            assert_eq!(
+                asked,
+                Some(tod::stores::Unlocked::Held),
+                "the control: the lease is held"
+            );
+            assert!(
+                !queue.drain().is_empty(),
+                "the control: the queue sees an ask of the lease"
+            );
             drop(locks);
             sender.finish();
         }

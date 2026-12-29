@@ -1836,3 +1836,18 @@ fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
         "no child in a home that holds an entry"
     );
 }
+
+#[test]
+fn the_error_text_of_an_intake_child_is_held_by_a_type_that_zeroes_it_on_drop() {
+    let scratch = Scratch::new("intake-zeroed");
+    let client = scratch.client("client", "echo told >&2\nexit 254\n");
+    let ended = guarded(&client, &scratch.home()).post(FRONT, EVENT_BYTES);
+    let Ok(posted) = ended else {
+        panic!("the intake child's end: {:?}", ended.err());
+    };
+    zeroed(&posted.error);
+    assert_eq!(
+        (posted.status, posted.error.as_slice()),
+        (Some(254), &b"told\n"[..])
+    );
+}
