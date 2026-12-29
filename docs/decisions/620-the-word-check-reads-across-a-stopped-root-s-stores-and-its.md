@@ -226,6 +226,16 @@ file that changes while the word reads.
   for each entry. These entries stand beside the walk's own from the table's walk until the first read takes their
   compartment. That is no measurement and no bound on the process.
 - The three reads lengthen the time that the word holds the lock. No time and no memory of theirs is measured here.
+- The word calls a root whole that a start and `tod status` refuse by the test of a log's first block (issue 598) in two
+  states: newer frames of the record store's log behind an earlier filling's admitted commit, and the spool's log under an
+  older header with the cursor at the main file's last position. The word of issue 610 calls both whole too. `tod status`
+  behind the word tells them, as both runbook pages have it.
+- One mutant of the cell reader is an equal build: in `source_payload` of `crates/tod-store-sqlite/src/trees/cells.rs`, the
+  line that extends the copy of the kept bytes with `-` read as `+` copies more bytes, and the `truncate` below drops them.
+  The line runs at pages of 512 and 1,024 bytes alone, where the longest record of 277 bytes ends the copy inside the page.
+  Both copies were compared over the 222 pairs of page and record size that reach the line, with none that differed. At
+  `db4032d022b1` `cargo mutants --list` prints it as
+  `crates/tod-store-sqlite/src/trees/cells.rs:147:37: replace - with + in source_payload`.
 
 ## The sentences of landed entries that this change ends
 
