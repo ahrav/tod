@@ -78,14 +78,16 @@ service.
 
 The probes now read the link `/proc/self/fd/<number>` of each number below `TABLE`, which takes no descriptor.
 
-- `full` is true where at most `tod_listener_https::WORKERS` numbers, which is 8, show no link. A number that a waiting
-  worker holds shows none. On Linux 6.18 with a table filled beside 8 threads in `accept`, each open was refused and 8
+- `full` takes the count of waiting workers as its threshold and is true where no more numbers than that show no link.
+  A number that a waiting worker holds shows none. A case with a listener passes `tod_listener_https::WORKERS`, 8. The
+  role `fault ahead of the listener` is refused before a listener runs and passes 0, so one free number there reads as
+  a table that is not full. On Linux 6.18 with a table filled beside 8 threads in `accept`, each open was refused and 8
   numbers showed no link. Behind one connection the number of its thread showed a link.
 - `free` is the count of links to anything but a socket at the mark `cleared`, less the same count at the mark behind the
   write. A file that the service closes in between reads as 1, also where a worker takes its number at once.
 - `filled` still opens files, since that is how it fills the table. The role `limited at the clear` still opens
   `/dev/null` to read its limit of 0: that limit refuses every open, and the files that stand open keep their links.
 
-The limit of this reading: up to eight free numbers read as full, since a free number and a number that a waiting worker
-holds look the same. A worker that waits for a readable socket ahead of `accept` would hold no number while it waits.
-That is a change of the listener, and this ticket makes none.
+The limit of this reading holds for the cases with a listener alone: up to eight free numbers read as full there, since
+a free number and a number that a waiting worker holds look the same. A worker that waits for a readable socket ahead of
+`accept` would hold no number while it waits. That is a change of the listener, and this ticket makes none.

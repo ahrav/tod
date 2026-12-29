@@ -246,13 +246,17 @@ fn child() {
                 if let Stop::Cleared = stop
                     && cleared.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    println!("\n@cleared full={}", full());
+                    println!("\n@cleared full={}", full(tod_listener_https::WORKERS));
                 }
             });
             (dir.clone(), stops)
         }
         #[cfg(target_os = "linux")]
-        "fault behind a full settle" => {
+        "fault behind a full settle" | "fault ahead of the listener" => {
+            let waiting = match role.as_str() {
+                "fault ahead of the listener" => 0,
+                _ => tod_listener_https::WORKERS,
+            };
             let held = Mutex::new((0_u8, None, Vec::new(), 0_isize));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -274,7 +278,7 @@ fn child() {
                             *filling = filled();
                         }
                         if *clears >= 2 {
-                            println!("\n@cleared full={}", full());
+                            println!("\n@cleared full={}", full(waiting));
                             *at_clear = open_non_sockets();
                         }
                     }
@@ -296,14 +300,14 @@ fn child() {
                 let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
                     Stop::Cleared if filled == Some(false) => {
-                        println!("\n@cleared full={}", full())
+                        println!("\n@cleared full={}", full(tod_listener_https::WORKERS))
                     }
                     Stop::Written(Status::Healthy) => {
                         let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());
                         println!("\n@freed {count}");
                     }
                     Stop::Stepped(_) if filled == Some(true) => {
-                        println!("\n@stepped full={}", full())
+                        println!("\n@stepped full={}", full(tod_listener_https::WORKERS))
                     }
                     _ => {}
                 }
@@ -575,11 +579,12 @@ fn links() -> Vec<std::path::PathBuf> {
     (0..TABLE).filter_map(link).collect()
 }
 
-/// `full` allows one unreadable descriptor link per listener worker in its exhaustion test. At the descriptor limit
-/// `TABLE`, which `capped` sets, it can return true with up to `WORKERS` free descriptor slots.
+/// `full` allows one unreadable descriptor link per idle listener worker counted by `waiting`. The
+/// `"fault ahead of the listener"` role passes 0. At the descriptor limit `TABLE`, which `capped` sets, `full` can
+/// return true with up to `waiting` free descriptor slots.
 #[cfg(target_os = "linux")]
-fn full() -> bool {
-    TABLE - links().len() <= tod_listener_https::WORKERS
+fn full(waiting: usize) -> bool {
+    TABLE - links().len() <= waiting
 }
 
 /// A listener worker that accepts a connection gains a socket, so `open_non_sockets` stays independent of the
@@ -3703,7 +3708,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let sink = case.layout().data().join(tod::serve::layout::SINK);
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
-        let role = "fault behind a full settle";
+        let role = "fault ahead of the listener";
         let command = support::rerun("child", role, case.root(), &LINE);
         let output = support::ran(capped(&command), role);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
