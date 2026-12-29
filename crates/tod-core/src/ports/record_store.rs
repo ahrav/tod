@@ -3581,9 +3581,12 @@ fn land_paged(
     let mut order: Vec<&Record> = others.iter().chain(matching.iter().rev()).collect();
     let third = order.len() / 3;
     order.rotate_left(third);
-    let (start, end) = (order[0], order[order.len() - 1]);
+    let ends = (order.first(), order.last());
     let rule = "the nonmatching records are written between two runs of matches";
-    assert!(matching.contains(start) && matching.contains(end), "{rule}");
+    assert!(
+        matches!(ends, (Some(start), Some(end)) if matching.contains(start) && matching.contains(end)),
+        "{rule}"
+    );
     for batch in order.chunks(TRANSACTION_BOUND) {
         lands(
             store,
@@ -6543,7 +6546,7 @@ fn due_read_holds_its_rules(
         .iter()
         .find(|record| time(record) == Timestamp::from_millis(u64::MAX));
     let largest = Versioned::new(largest.expect("a match at the largest time").clone(), 1);
-    let rule = "the match past the store's clock is due at the largest time";
+    let rule = "the selected match is due at the largest time";
     assert_eq!(due_pair(index, &largest).0.as_millis(), u64::MAX, "{rule}");
     let rule = "a due read returns a record past the store's clock that `through` reaches";
     let every = walk_due(

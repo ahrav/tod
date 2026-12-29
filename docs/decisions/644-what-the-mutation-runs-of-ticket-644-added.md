@@ -9,8 +9,8 @@ base. The ticket adds test lines and this entry. Places are those of `c68eefe9b6
 
 **The tool and its counts.** The tool is cargo-mutants 27.1.0 with `.cargo/mutants.toml`, each mutant judged by the
 tests of `tod-core`. It generates 846 mutants of the file at `c68eefe9b67e`, of which 58 are missed and 6 time out,
-and 863 with this ticket's lines. The pull request's text takes the caught and unviable counts of that run from the
-lane's record, and the four counts at the head from the lane's probe, a run by a session that built none of the cases.
+and 861 with this ticket's lines. The baseline caught and unviable counts and all four counts for the independent
+run at the head remain unreported. Listing the generated mutants gives no verdict on them.
 The cases below were each seen red over their mutants laid by hand.
 
 **The cases, by function.** An assertion on a fixture stands inside the suite's helper and reads values that the
@@ -96,7 +96,7 @@ for ticket 63.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 generates no mutant inside the arguments of a macro.
 An operator inside `assert!`, `assert_eq!` or `matches!` is one that no run changes, in the suites and in the
-assertions added here. This ticket's suite lines add 17 mutants, on `let` lines and on one match arm. Laid by hand,
-16 of them fail a case and the deleted match arm does not compile.
+assertions added here. This ticket's suite lines add 15 mutants, on `let` lines and on one match arm. In the manual
+checks, 14 of those mutants failed a case and the deleted match arm did not compile.
 
 The files `.cargo/mutants.toml` and `.config/nextest.toml` keep their bytes, and no skip attribute is written.
