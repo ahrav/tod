@@ -1360,6 +1360,11 @@ mod tests {
             json!({ "limit": 1 }),
             json!({ "limit": null }),
             json!({ "limit": ["1"] }),
+            json!({ "limit": " 1" }),
+            json!({ "limit": "1 " }),
+            json!({ "cursor": "0\n" }),
+            json!({ "limit": "1\r\nx-tod-principal: b" }),
+            json!({ "cursor": "0&limit=1" }),
         ] {
             let event = event("GET", "/v1/reports", form);
             assert_eq!(asked(&event), Err(refused.to_owned()), "{event}");

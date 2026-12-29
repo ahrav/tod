@@ -184,6 +184,7 @@ impl RecordStore for Counted<dyn RecordStore> {
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
         if self.calls.scan.swap(false, Ordering::SeqCst) {
+            run(&self.calls.scanned);
             return Err(Calls::planted());
         }
         let rows = self.inner.scan(kind);

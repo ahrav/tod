@@ -3,6 +3,7 @@ use std::fmt::{self, Debug, Display};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -108,7 +109,7 @@ fn read_chunk(file: &File, at: u64, end: u64, into: &mut Vec<u8>) -> Option<()> 
 fn counted(sink: &Sink, file: &File) -> Option<Cutoff> {
     let mut counted = lock(&sink.counted);
     let length = file.metadata().ok()?.len();
-    if length < counted.bytes {
+    if !boundary(file, counted.bytes, length)? {
         *counted = Cutoff::default();
     }
     let mut bytes = Vec::new();
@@ -161,11 +162,10 @@ fn scan_if_due(sink: &Sink, store: &dyn RecordStore) -> Option<()> {
     if due.is_some_and(|due| start < due) {
         return Some(());
     }
-    *due = Some(start + REST);
-    let costs = summed(store);
+    let costs = catch_unwind(AssertUnwindSafe(|| summed(store)));
     let end = (sink.clock)();
     *due = Some(end + REST.max((end - start) * SHARE));
-    *lock(&sink.costs) = Some(costs?);
+    *lock(&sink.costs) = Some(costs.unwrap_or_else(|panic| resume_unwind(panic))?);
     Some(())
 }
 
@@ -225,6 +225,8 @@ fn render(list: &mut Vec<u8>, key: Option<&str>, figures: [Option<u64>; 2]) -> i
     )
 }
 
+/// For `Some(value)`, `value`'s `Debug` output matches JSON for a `u64` or a string containing only `0` to `9`, `.`, and
+/// `a` to `f`.
 fn or_null(held: Option<impl Debug>) -> impl Display {
     fmt::from_fn(move |to| match &held {
         Some(held) => held.fmt(to),

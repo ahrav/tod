@@ -1,4 +1,4 @@
-use super::ep_13_reports_complete_lines::{listed, unheld};
+use super::ep_13_reports_complete_lines::{listed, page, unheld};
 use super::*;
 use std::alloc::{GlobalAlloc, Layout as Block, System};
 use std::cell::Cell;
@@ -20,6 +20,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 enum Refuses {
     Bytes(usize),
+    Above(usize),
     Next,
     Second,
 }
@@ -44,6 +45,7 @@ impl RefusesOne {
                 false
             }
             Some(Refuses::Bytes(asked)) => (block.size(), block.align()) == (asked, 1),
+            Some(Refuses::Above(most)) => block.size() > most,
         };
         if refuses {
             REFUSES.set(None);
@@ -232,6 +234,23 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     put(&**records, fill.chain([duplicate]));
     let next = refused("a repeated task in a full table", scanned, Refuses::Second);
     assert_eq!(next, body, "updating a sum leaves the body allocation next");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn the_first_count_reads_a_sink_of_many_chunks_with_no_block_above_one_chunk() {
+    const CHUNK: usize = 64 * 1024;
+    let case = Case::new("ep-13-facts-counted");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let (count, sink) = (CHUNK, "{}\n".repeat(CHUNK));
+    std::fs::write(served.layout.data().join(SINK), &sink).expect("the sink, in place");
+    let arms: CommitStop = Box::new(|| REFUSES.set(Some(Refuses::Above(CHUNK))));
+    *served.calls.entered.lock().expect("the hook") = Some(arms);
+    let answer = served.exchange(&get(&format!("/v1/reports?cursor={}", sink.len())));
+    let idle = page(&[], &[], (count, sink.len()), "null");
+    assert_eq!(support::parts(&answer).2, idle);
+    assert_eq!(REFUSED.swap(0, Ordering::SeqCst), 0, "no larger block");
     served.close();
     case.finish();
 }

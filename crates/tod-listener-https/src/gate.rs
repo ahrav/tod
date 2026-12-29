@@ -21,7 +21,8 @@ pub enum Action {
     Health,
     Reports,
     Operator,
-    /// The first index in the `words` of [`Gate::for_projects`] whose path matches the request's target.
+    /// The first index in the `words` of [`Gate::for_projects`] whose path matches the request's path, which is the target
+    /// up to its first `?`.
     ProjectIntake(usize),
 }
 
@@ -157,6 +158,7 @@ pub struct Query {
     pub cutoff: Option<Cutoff>,
 }
 
+/// In `cursor=offset.bytes.lines`, the caller supplies both [`Cutoff`] fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cutoff {
     pub bytes: u64,
@@ -218,6 +220,8 @@ impl Admission {
         self.action
     }
 
+    /// `query` returns the parsed `limit` and `cursor` parameters for `GET /v1/reports`. It returns `Query::default()` for
+    /// a target with no query.
     #[must_use]
     pub fn query(&self) -> Query {
         self.query
@@ -315,9 +319,11 @@ impl Gate {
     /// `for_projects` anchors the gate as [`Gate::anchored`] does and builds one intake path for each entry of `words`.
     /// `Some(word)` maps to `/v1/intake/<word>` with `word` inserted verbatim, and `None` maps to `/v1/intake`.
     ///
-    /// For a `POST` whose target matches an intake path byte for byte, the gate selects [`Action::ProjectIntake`] with
-    /// the first matching index in `words`. When `words` is empty, the gate selects by [`Action::select`]. When `words`
-    /// contains one or more entries, the gate suppresses [`Action::Intake`] results from [`Action::select`].
+    /// For a `POST` whose target, up to its first `?`, matches an intake path byte for byte, the gate selects
+    /// [`Action::ProjectIntake`] with the first matching index in `words`, and it refuses the request where the target holds
+    /// a `?`. A `?` in `word` makes the corresponding intake path unreachable. When `words` is empty, the gate selects by
+    /// [`Action::select`]. When `words` contains one or more entries, the gate suppresses [`Action::Intake`] results from
+    /// [`Action::select`].
     ///
     /// # Errors
     ///

@@ -5516,6 +5516,14 @@ mod project_intakes {
     }
 
     #[test]
+    fn a_word_with_a_question_mark_admits_no_target_and_the_word_ahead_of_it_admits_its_own() {
+        let targets = [("POST", "/v1/intake/a?limit=1"), ("POST", "/v1/intake/a")];
+        let (marked, own) = (Some("a?limit=1"), Action::ProjectIntake(1));
+        assert_eq!(admitted(&[marked], &targets), []);
+        assert_eq!(admitted(&[marked, Some("a")], &targets), [(1, own)]);
+    }
+
+    #[test]
     fn a_bundle_that_anchors_no_gate_anchors_none_for_projects() {
         let refused = Gate::for_projects("no certificate", &WORDS).err();
         assert_eq!(refused, Some(ListenerError::Anchor));

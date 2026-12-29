@@ -2,10 +2,11 @@
 Area: Service
 
 `GET /v1/reports` answers at most 1,024 lines of the sink at a time, so the body of one answer does not grow with the
-reports behind it. Its time does not either, with the exceptions that "Limits" names: a walk's first page counts what came
-since the last count, one read in each interval scans the costs, and the rows of a read beside it wait for that scan.
-This file states the query, the page, the reads that a page makes, the table of costs, the front's relay and the
-refusals.
+reports behind it. The bytes that a page reads of the sink and its calls at the store do not either, while the count and
+the table of costs stand. "Limits" names what grows with the service: a walk's first page counts what came since the last
+count, one read in each interval scans the costs, the rows of a read beside it wait for that scan, and one row can take
+longer to read on a larger store. This file states the query, the page, the reads that a page makes, the table of costs,
+the front's relay and the refusals.
 
 - **A complete line** ends in a line end.
 - **A boundary** is 0 or the place behind a line end.
@@ -52,8 +53,8 @@ The handler opens and admits the sink at each request, as landed. It then reads 
 judges, and the page's lines in chunks of 64 KiB until the last of them ends. It reads one operation row a line.
 
 The count of complete lines stands in memory with the length that it covers. A walk's first page counts from there. The
-first count behind a start reads the sink once, one chunk in memory at a time. A sink that is shorter than the counted
-length is counted anew.
+first count behind a start reads the sink once, one chunk in memory at a time. A sink with no boundary at the counted
+length is counted anew. A sink that is shorter than that length is such a sink.
 
 ## The table of costs
 
@@ -69,14 +70,14 @@ ahead of the scan. `Sink` in `crates/tod/src/serve/endpoints/reports.rs` holds t
   the standing table. A page with no line scans nothing.
 - **A failed scan** answers 503 to the read that made it, leaves the standing table and counts as the last scan. A
   failed read of the store's time and a refused reservation of the sums are such failures. A scan that panics closes its
-  reader's connection and counts from its start.
+  reader's connection, leaves the standing table and counts as the last scan by the same rule, from its own end.
 
 The factor of twenty holds the scans under a twentieth of the time, whatever the store's size. The 10 s hold them apart
 while a scan is short.
 
 An index of trace entries by task was the other road, and decision 539 names it. It needs an index entry of the port, a
-layout step of the SQLite store and a fill of the stored rows, and it adds bytes to each stored entry. It waits for a
-counted run in which the scanning read holds a post or the loop past a bar.
+layout step of the SQLite store and a fill of the stored rows, and it adds bytes to each stored entry. "The ruling" names
+the readings that bring it back.
 
 ## The front
 
@@ -88,7 +89,8 @@ member stays unread.
 
 The form stands in the front as a copy, since the crate depends on no crate of the workspace. The file
 `fixtures/listener/queries.txt` lists query texts with their verdicts, and a case of each crate reads it, so the two
-copies stay equal.
+copies read each listed text alike. The gate's reading is `Query::read` in `crates/tod-listener-https/src/gate.rs`, and
+the front's is `query` in `crates/tod-front/src/main.rs`. A new form changes both and brings its rows to the file.
 
 Through a deployment a repeated name reaches the front as its last value and an escape as its character, so the front
 serves such a query where the value that arrives has the form above, while the gate refuses the same text when it is sent
@@ -98,6 +100,10 @@ to the host directly.
 drops the query. Behind it a host of this build answers each request with the first page, so a walk by `next` never ends
 and a poll reads the oldest lines again. In the stated order the host of the earlier build refuses a query with 403 and
 answers a request with no query as before.
+
+**The order of the way back.** Replace the host ahead of the front. A front that goes back first, or goes back alone,
+drops the query in front of a host of this build, and the same walks and polls repeat. Where that order cannot be held,
+stop the readers that walk or poll ahead of it, and start them again behind both.
 
 ## The refusals
 
@@ -120,6 +126,11 @@ What a reader does next:
 - **400:** name a `limit` in its range. Where it is, drop the cursor and start at `cursor=0`.
 - **A root that was laid back from an older copy:** drop every kept cursor, since the sink can be shorter than it and grow
   past it again.
+- **A page that is not the one asked for:** a page asked with three numbers states the `bytes` and the `lines` of its
+  cursor in `cutoff`, and its `next` is `null` or begins with a number above the offset asked. A walk that meets another
+  page stops there and counts none of its lines: the query was lost on the way. This ends a walk that would repeat. It
+  does not show each lost query. A poll with one number opens a walk, so it can take a first page for its own, and so can a
+  walk whose pages are smaller than the page that comes back.
 - **502 of the front:** it stands for a query of another form too, beside a host that does not answer and a page over the
   front's bound. Check the form, send the request again, and name a smaller `limit` where the 502 stays. Through the front
   a query on another pair is dropped.
@@ -133,13 +144,18 @@ role:
 - a deployment's measure of spend over the report lines walks by `next`;
 - a poller of a rehearsal or of a capacity run keeps the last page's `cutoff.bytes` and asks for what came behind it.
 
-A reader that asks as before and meets a longer sink gets its oldest 256 lines, and `cutoff.lines` tells it so. An answer
-with no `next` is an earlier build's and holds the whole list. `v` is 1 in both.
+**One answer is no longer the whole list.** A reader that asks as before and meets a longer sink gets its oldest 256 lines
+with status 200, under the same `v` 1. `cutoff.lines` and `next` tell a reader so that reads them. A reader that ignores
+them, as the rule on unknown members lets it, takes a part for the whole and reads no error. So each reader outside the
+repository reads `next` ahead of the first host of this build whose sink passes 256 lines. An answer with no `next` is an
+earlier build's and holds the whole list. A page with `next` at `null` is the whole list only where its walk began at 0.
 
 **A cost can be missing.** `"cost_billionths":null` beside a number in `at_ms` says that no scan covers the line yet, and
 never a cost of 0. A reader that needs the figure asks again behind 10 s or more, until no such `null` stands. It asks
-with three numbers, the page's own offset and the cutoff that the page stated, so that it gets those lines alone. The
-wait grows with the length of a scan. A measure of spend that takes `null` as 0 reads too low.
+with `cursor=<offset>.<bytes>.<lines>`: the offset that it asked this page with, or 0 where it named no cursor, and then
+`cutoff.bytes` and `cutoff.lines` as the page stated them. It names the `limit` that it named for this page, and none
+where it named none. So it gets those lines alone. The wait grows with the length of a scan. A measure of spend that takes
+`null` as 0 reads too low.
 
 ## The ruling
 
@@ -165,7 +181,14 @@ front's relay. This section takes that ruling with its date before the pull requ
   loop's store handle for it. The other reads wait for no scan at the table. The store behind them has one handle, so
   their row reads, and a call of the loop, still wait for that handle while a scan holds it.
 - **A page's rows are read one call at a time.** A page of 1,024 lines makes 1,024 calls at the handle.
-- **A charge behind a scan shows at the next one.** A reader that wants the last figure of a line reads its page again.
+- **A row can take longer to read on a larger store.** On one host, with the count and the table standing, the handler's
+  median for a page of 256 lines was 1.48 ms over 9,000 reports and 1.71 ms over 45,565. No run took the row reads apart
+  from the rest of the page.
+- **The count holds while the sink grows by appends alone.** A sink that was cut under a running service and grew past the
+  counted length again is counted anew where that place is no boundary now. Where a line ends there again, the lines
+  ahead of it keep their old count. So a root is laid back while no service runs on it.
+- **A charge behind a scan shows at the next one.** A reader that wants the last figure of a line reads its page again. No
+  member of the answer states the time of the table, so an answer does not tell how old a figure is.
 - **Two tables stand for the length of a scan** and of the reads that hold the older one: an entry for each task with a
   trace entry.
 - **The front admits an answer of 4 MiB.** A page of 1,024 lines stands under it where they average under 3,900 bytes. A
@@ -208,10 +231,11 @@ Of `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
 - "**One read scans every trace entry of the store.**" One read in each interval does. Each other read scans nothing.
 - "Both grow with the store's count of trace entries, whatever the count of report lines." This holds for the read that
   scans.
-- "An index of trace entries by task waits for a deployment whose reports read passes a stated time." It waits for a
-  counted run whose scanning read holds a post or the loop past a bar.
-- "No time is stated yet: the deployment's stress stage reads it (limit L13)." No bar is stated for the index yet. "The
-  ruling" names the two readings that bring it back.
+- "An index of trace entries by task waits for a deployment whose reports read passes a stated time." It waits for
+  one of the two readings that "The ruling" names for it: a worse wait of an ending session, or a worse resident memory.
+- "No time is stated yet: the deployment's stress stage reads it (limit L13)." No bar is stated for either reading yet. A
+  post that waits behind a scan brings the worker kept for posts back to the panel, which can take up the table's interval
+  or the index with it.
 - "**Up to eight reads at a time contend with the loop for the handle,** one for each worker of the listener, and the
   handle's lock keeps no order among them." They still do, by their row reads. One of them at most scans.
 - "Damage in an old trace entry is such a fault: a start does not read it, and each reports read over a sink with a line
@@ -252,6 +276,9 @@ Of `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`:
 
 Of `217-the-seam-between-the-listener-and-the-package-tod.md`:
 
+- "The listener's crate knows the four actions and no endpoint's behaviour; the endpoints' code stands in `tod`." The crate
+  knows the fifth action of decision 606 too, and from this change on it reads the form of the query of `GET /v1/reports`.
+  The bounds of the query's numbers and the page stand in `tod`.
 - "A handler is called with the gate's `Admission`, which shows the action and the declared length, and with a reader of
   the body that yields at most that length, under the body's deadline: a body that ends short of the length reads
   `UnexpectedEof`, and a passed deadline reads `TimedOut` or `WouldBlock`, after which the connection closes with no HTTP
@@ -265,6 +292,11 @@ Of `217-tod-listener-https-joins-the-workspace-twelve-crates.md`, in the role of
 
 Of `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`:
 
+- "Under `v` 1 the service may add a member to any answer and a value to `status`, `reason` and a source's `state`, and a
+  reader ignores a member it does not know." It holds with one exception: a reader of `GET /v1/reports` reads `next`, since
+  one answer holds the whole list only where its walk began at 0 and `next` is `null`. The copy in
+  `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`, "The same entry lets the service add a member under
+  `v` 1, and a reader ignores a member it does not know.", holds with the same exception.
 - "From the start of the listener's workers until the settled write of the health file succeeds, each of the two posts is
   read to its declared length and answered 503 with 0 bytes, with no append and no command run, while the two reads answer
   in that time too, `GET /v1/health` with the document of the status `starting` and `GET /v1/reports` with the sink's
