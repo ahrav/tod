@@ -1249,6 +1249,157 @@ fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
 }
 
 #[test]
+fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_absent_parent() {
+    use std::os::unix::fs::FileExt;
+    let mut case = case("last-as-found-unread");
+    let (dir, handle) = spool(&mut case);
+    let fed = source("producer");
+    assert_eq!(handle.append(&fed, &arrival("a")), Ok(at(BASE + 1)));
+    drop(handle);
+    let edit = other(&dir, Duration::from_secs(5));
+    let number = |sql| {
+        let read = edit.query_row(sql, [], |row| row.get::<_, u32>(0));
+        u64::from(read.expect("a number of the file"))
+    };
+    assert_eq!(number("PRAGMA wal_checkpoint(TRUNCATE)"), 0, "not busy");
+    let root = number("SELECT rootpage FROM sqlite_schema WHERE name = 'source'");
+    let page = (root - 1) * number("PRAGMA page_size");
+    drop(edit);
+    let main = dir.join(FILE_NAME);
+    let file = std::fs::File::options().write(true).open(&main);
+    let zeroed = file.and_then(|file| file.write_all_at(&[0; 8], page));
+    zeroed.expect("zero the page's header");
+    let paths = [main.clone(), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let laid = bytes();
+    let user = super::run_user().expect("the user");
+    let checked = super::check_quiescent(&main, user).map(|(base, _)| base);
+    assert_eq!(checked, Ok(BASE.cast_signed()), "the open's own check");
+    let failed = |step, code| Err(OpenError::Failed { step, code });
+    let found = IntakeSpool::last_as_found(&dir, &fed);
+    assert_eq!(found, failed(super::RANGE, 11), "the damaged page");
+    assert_eq!(bytes(), laid, "the three files");
+    let absent = case.path().join("absent").join("spool");
+    let found = IntakeSpool::last_as_found(&absent, &fed);
+    assert_eq!(found, failed(super::RESOLVE, 2), "an absent parent");
+    case.remove();
+}
+
+#[test]
+fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
+    let mut case = case("last-as-found");
+    let (dir, handle) = spool(&mut case);
+    let (fed, unfed) = (source("producer"), source("unfed"));
+    let paths = [dir.join(FILE_NAME), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let link = case.file(case.path().join("link"));
+    std::os::unix::fs::symlink(case.path(), &link).expect("a link to the parent");
+    let linked = link.join("spool");
+    let found = || [&fed, &unfed].map(|source| IntakeSpool::last_as_found(&linked, source));
+    for (key, position) in [("a", 1), ("b", 2)] {
+        assert_eq!(handle.append(&fed, &arrival(key)), Ok(at(BASE + position)));
+    }
+    let killed = bytes();
+    assert!(
+        killed.iter().all(Option::is_some),
+        "the live handle's files"
+    );
+    let busy = OpenError::Failed {
+        step: super::CHECK,
+        code: 5,
+    };
+    assert_eq!(found(), [Err(busy.clone()), Err(busy)], "beside a holder");
+    assert_eq!(bytes(), killed, "the holder's files");
+    drop(handle);
+    drop(IntakeSpool::open_sole(&dir).expect("a sole owner"));
+    let emptied = bytes();
+    assert_eq!(emptied[1], Some(Vec::new()), "the sole owner's empty log");
+    assert_ne!(
+        emptied[0], killed[0],
+        "the two appends stood in the log alone"
+    );
+    for (laid, what) in [(emptied, "an empty log"), (killed, "a log of two appends")] {
+        for (path, bytes) in paths.iter().zip(&laid) {
+            let Some(bytes) = bytes else { continue };
+            std::fs::write(path, bytes).expect("lay the file");
+            set_mode(path, 0o600);
+        }
+        assert_eq!(found(), [Ok(at(BASE + 2)), Ok(at(BASE))], "beside {what}");
+        assert_eq!(bytes(), laid, "the three files beside {what}");
+        let handle = IntakeSpool::open(&dir).expect("a later open");
+        let read = [&fed, &unfed].map(|source| handle.last(source));
+        assert_eq!(
+            read,
+            [Ok(at(BASE + 2)), Ok(at(BASE))],
+            "an open beside {what}"
+        );
+    }
+    other(&dir, Duration::from_secs(5))
+        .execute_batch("PRAGMA application_id = 7")
+        .expect("another application's file");
+    let foreign = OpenError::ApplicationId { found: 7 };
+    assert_eq!(found(), [Err(foreign.clone()), Err(foreign)], "the check");
+    case.remove();
+}
+
+#[test]
+fn the_last_position_as_found_refuses_a_log_past_the_frame_bound_and_keeps_its_bytes() {
+    let mut case = case("last-as-found-frame-bound");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frames = std::fs::read(&log).expect("read the log");
+    let frame = 1_024 + 24;
+    let admitted = 32 + super::MAX_FRAMES * frame + frame - 1;
+    let found = || IntakeSpool::last_as_found(&dir, &source("producer"));
+    set_len(&log, admitted + 1);
+    let before = entries(&dir);
+    let past = OpenError::Failed {
+        step: super::CHECK,
+        code: 0,
+    };
+    assert_eq!(found(), Err(past), "a frame past the bound");
+    assert_eq!(entries(&dir), before, "every name and length");
+    assert_eq!(prefix(&log, frames.len()), frames, "the log's bytes");
+    set_len(&log, admitted);
+    let read = found();
+    assert_eq!(prefix(&log, frames.len()), frames, "the log at the bound");
+    let handle = IntakeSpool::open(&dir).expect("a log at the bound opens");
+    let last = handle.last(&source("producer")).expect("the last position");
+    assert_eq!(read, Ok(last), "the read at the bound");
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_last_position_as_found_refuses_a_stored_position_under_1_and_keeps_the_files() {
+    let mut case = case("last-as-found-under-1");
+    let (dir, handle) = spool(&mut case);
+    let (fed, unfed) = (source("producer"), source("unfed"));
+    assert_eq!(handle.append(&fed, &arrival("a")), Ok(at(BASE + 1)));
+    drop(handle);
+    let found = |source| IntakeSpool::last_as_found(&dir, source);
+    assert_eq!(found(&fed), Ok(at(BASE + 1)), "the row as appended");
+    let paths = [dir.join(FILE_NAME), log_of(&dir), index_of(&dir)];
+    let bytes = || paths.each_ref().map(|path| std::fs::read(path).ok());
+    let damage = OpenError::Failed {
+        step: super::RANGE,
+        code: 0,
+    };
+    for last in [0_i64, -1] {
+        let edit = other(&dir, Duration::from_secs(5));
+        edit.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .expect("lay any value");
+        edit.execute("UPDATE source SET last = ?1, acked = ?1", [last])
+            .expect("a position under 1");
+        drop(edit);
+        let laid = bytes();
+        assert_eq!(found(&fed), Err(damage.clone()), "a row at {last}");
+        assert_eq!(found(&unfed), Ok(at(BASE)), "no row, beside {last}");
+        assert_eq!(bytes(), laid, "the three files beside {last}");
+    }
+    case.remove();
+}
+
+#[test]
 fn a_busy_lock_in_a_read_is_unavailable_and_the_handle_goes_on() {
     let mut case = case("busy-read");
     let (dir, created) = spool(&mut case);

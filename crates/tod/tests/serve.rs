@@ -17,6 +17,9 @@ use tod_kernel::{EndCause, PassKind};
 
 use support::{Case, LINE, Log, START, Seen, StoreClock};
 
+/// The keys that the child role `fed` appends at its first waits, one group a wait.
+const FED: [&[&str]; 4] = [&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"], &["j"]];
+
 fn start(case: &Case) -> u8 {
     let clock = StoreClock::at(START);
     let host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
@@ -441,6 +444,27 @@ fn child() {
         // role opens with a line end.
         "hold" => {
             wait = Box::new(|_| {
+                println!("\n@waiting");
+                held();
+                Woke::Done
+            });
+            (dir.clone(), support::no_stops())
+        }
+        "fed" => {
+            let log = layout.data().join("spool").join("spool.db-wal");
+            let mut waits = 0;
+            wait = Box::new(move |_| {
+                waits += 1;
+                if waits == FED.len() {
+                    let found = std::fs::metadata(&log).expect("the spool's log");
+                    println!("\n@cut {}", found.len());
+                }
+                if let Some(ids) = FED.get(waits - 1) {
+                    support::append(&layout, ids);
+                }
+                if waits < 10 {
+                    return Woke::Again;
+                }
                 println!("\n@waiting");
                 held();
                 Woke::Done
@@ -11133,6 +11157,102 @@ mod the_status_judges_a_root_as_a_start_does {
     }
 
     #[test]
+    fn puts_behind_a_failing_frame_of_the_stores_compartment_refuse_a_pause_and_no_status() {
+        use tod_core::ports::blob_store::BlobStore;
+        let case = Case::new("status-judged-refused-pause");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let blobs = data.join("blobs");
+        let at = CompartmentId::of(ScopeId::STORE);
+        let main = blobs.join(format!("{}.db", support::hex(&at.scope().to_bytes())));
+        let paths = [main.clone(), log_of(&main)];
+        let read = || paths.each_ref().map(|path| fs::read(path).ok());
+        let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("the blob store");
+        for byte in 1..=3 {
+            store.put(at, &[byte; 700]).expect("a put of the case");
+        }
+        let mut laid = read();
+        drop(store);
+        laid[1].as_mut().expect("the log")[32 + 124] ^= 1;
+        for (path, bytes) in paths.iter().zip(&laid) {
+            fs::write(path, bytes.as_ref().expect("a file")).expect("lay the file");
+            mode(path, 0o600);
+        }
+        let running = |what: &str| {
+            let ran = status(&case);
+            assert_eq!(ran.status.code(), Some(0), "{what}: {ran:?}");
+            let text = String::from_utf8_lossy(&ran.stdout).into_owned();
+            assert!(text.contains(" paused=no"), "{what}: {text}");
+            assert!(read() == laid, "the compartment's files behind {what}");
+        };
+        running("the status ahead of the pause");
+        let ran = word("pause", &data, None);
+        let line = "tod pause: a store is unavailable: unavailable: whole commits stand in this compartment's log \
+                    behind a frame that fails; copy the data directory aside with the service stopped and run no \
+                    word on this root\n";
+        assert_eq!((ran.status.code(), stderr(&ran).as_str()), (Some(1), line));
+        running("the refused pause");
+        case.finish();
+    }
+
+    /// `fed` returns the case after its holder accepts all ten deliveries and receives SIGKILL. The second value is the
+    /// spool log's byte length before the final append.
+    fn fed(name: &str) -> (Case, usize) {
+        use std::os::unix::process::ExitStatusExt;
+        let case = Case::new(name);
+        assert_eq!(start(&case), 0);
+        let mut holder = cq_17_a_root_has_one_owning_process::holder(&case, "fed");
+        let cut = holder.line(support::OUT, "@cut ");
+        let cut = cut["@cut ".len()..].parse().expect("the log's length");
+        holder.line(support::OUT, "@waiting");
+        let killed = holder.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        (case, cut)
+    }
+
+    #[track_caller]
+    fn keeps_its_files_behind_each_word(
+        case: Case,
+        main: &Path,
+        changed: &[u8],
+        reason: &str,
+        line: &str,
+    ) {
+        let log = log_of(main);
+        let sound = fs::read(&log).expect("the log as the kill left it");
+        fs::write(&log, changed).expect("the changed log");
+        let index = beside(main, "-shm");
+        let index = (reason == "spool").then_some(index.as_path());
+        let read = |file: &Path| fs::read(file).expect("a file");
+        let files = || [Some(main), Some(&log), index].map(|file| file.map(read));
+        let laid = files();
+        let kept = |behind: &str| {
+            let now = files();
+            let lengths = now.each_ref().map(|file| file.as_ref().map(Vec::len));
+            assert!(
+                now == laid,
+                "the file and its log behind {behind}: {lengths:?}"
+            );
+        };
+        let ran = status(&case);
+        let answer = (Some(1), format!("{FAILED}{line}\n"));
+        assert_eq!((ran.status.code(), stderr(&ran)), answer);
+        kept("the status");
+        let ran = word("replace-spool", case.layout().data(), None);
+        let answer = format!("tod replace-spool: the stores did not open: {line}\n");
+        assert_eq!((ran.status.code(), stderr(&ran)), (Some(1), answer));
+        kept("the replacement word");
+        assert_eq!(start(&case), 1);
+        kept("a start");
+        assert_eq!(refused(&case, reason), line);
+        kept("the later words");
+        fs::write(&log, &sound).expect("the sound log");
+        assert_eq!(status(&case).status.code(), Some(0), "the sound log");
+        support::delivered(&case.layout(), &StoreClock::at(START), &FED.concat());
+        case.finish();
+    }
+
+    #[test]
     fn s10_a_start_refuses_commits_behind_a_failing_frame_and_leaves_the_store_at_level_2() {
         let case = Case::new("status-judged-two-failing-frame");
         assert_eq!(start(&case), 0);
@@ -11159,6 +11279,71 @@ mod the_status_judges_a_root_as_a_start_does {
         assert_eq!(refused(&case, "stores"), line);
         assert!(files() == before, "the store file and the log");
         assert_eq!(level(&data), 2, "behind the word and two starts");
+        case.finish();
+    }
+
+    #[test]
+    fn puts_behind_a_failing_frame_of_a_compartments_log_refuse_the_status_and_a_start() {
+        const FRAME: usize = 536;
+        let (case, _) = fed("status-judged-failing-put");
+        let main = compartment(&case);
+        let mut log = fs::read(log_of(&main)).expect("the compartment's log");
+        let frames = (log.len() - 32) / FRAME;
+        let mark = |frame: usize| log[32 + frame * FRAME + 4..][..4] != [0; 4];
+        let later = (frames / 2 + 1..frames).filter(|frame| mark(*frame));
+        let later = later.count();
+        assert!(later > 1, "{later} marks behind the middle of {frames}");
+        log[32 + frames / 2 * FRAME + 124] ^= 1;
+        let line = format!(
+            "stores: {}: the blob of no bytes does not read back: unavailable: whole commits stand in this \
+             compartment's log behind a frame that fails; copy the data directory aside with the service stopped and \
+             run no word on this root",
+            case.layout().data().join("blobs").display()
+        );
+        keeps_its_files_behind_each_word(case, &main, &log, "stores", &line);
+    }
+
+    #[test]
+    fn a_spool_whose_log_lost_its_last_append_keeps_its_files_behind_the_status_and_a_start() {
+        let (case, cut) = fed("status-judged-lost-append");
+        let spool = case.layout().data().join("spool");
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let log = fs::read(log_of(&main)).expect("the spool's log");
+        assert!((33..log.len()).contains(&cut), "{cut} of {}", log.len());
+        let last = (START << 20) + 9;
+        let line = format!(
+            "spool: {}: the stored cursor {} stands past the last position {last}",
+            spool.display(),
+            last + 1
+        );
+        keeps_its_files_behind_each_word(case, &main, &log[..cut], "spool", &line);
+    }
+
+    #[test]
+    fn a_last_position_that_does_not_read_refuses_the_status_and_a_start_and_keeps_the_spool() {
+        use rusqlite::config::DbConfig;
+        let (case, _) = fed("status-judged-unread-last");
+        let spool = case.layout().data().join("spool");
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let edit = rusqlite::Connection::open(&main).expect("the spool's file");
+        edit.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at the close");
+        let sql = "PRAGMA ignore_check_constraints = ON; UPDATE source SET last = 0, acked = 0";
+        edit.execute_batch(sql).expect("a last position under 1");
+        drop(edit);
+        let files = || [main.clone(), log_of(&main)].map(|file| fs::read(file).ok());
+        let laid = files();
+        assert!(laid[1].as_ref().is_some_and(|log| log.len() > 32), "a log");
+        let line = format!(
+            "spool: {}: read the source's positions failed with code 0",
+            spool.display()
+        );
+        let ran = status(&case);
+        let answer = (Some(1), format!("{FAILED}{line}\n"));
+        assert_eq!((ran.status.code(), stderr(&ran)), answer);
+        assert!(files() == laid, "the spool's files behind the status");
+        assert_eq!(refused(&case, "spool"), line);
+        assert!(files() == laid, "the spool's files behind a start");
         case.finish();
     }
 

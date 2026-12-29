@@ -933,9 +933,12 @@ fn refused_at_spool(case: &Case, found: &str) {
     let before = stood(case);
     let spool = case.layout().data().join(SPOOL);
     let line = format!("spool: {}: {found}", spool.display());
-    for (code, said) in words(case) {
+    for ((code, said), word) in words(case).into_iter().zip(["status", "replace-spool"]) {
         assert_eq!(code, Some(1), "{said}");
-        assert!(said.ends_with(&format!("{line}\n")), "{said}");
+        assert_eq!(
+            said,
+            format!("tod {word}: the stores did not open: {line}\n")
+        );
     }
     let refused = refused(case, &format!("none|{}", both()), &LINE);
     assert_eq!(refused, format!("tod serve: {line}"));
@@ -1421,15 +1424,28 @@ fn past_the_spool(case: &Case, source: &str, at: usize) -> String {
 #[test]
 fn a_triage_cursor_past_the_spool_ends_a_start_and_both_words_ahead_of_a_project_that_differs() {
     let case = standing("projects-triage-first", &both());
+    let (cursor, mut scope) = configured::registered(&opened(&case), "triage");
     let found = past_the_spool(&case, "triage", 1);
     refused_at_spool(&case, &found);
+    let another = DestinationId::new("another").expect("a destination");
+    scope.authority = scope.authority.clone().with_publish(another);
+    put(&opened(&case), Record::SourceCursor(cursor));
+    put(&opened(&case), Record::Scope(scope));
+    let found = "the registration names another compartment, grant or publish set";
+    refused_everywhere(&case, &both(), found);
     case.finish();
 }
 
 #[test]
-fn a_project_that_differs_ends_a_start_and_both_words_ahead_of_an_intake_cursor_past_the_spool() {
+fn a_project_that_differs_ends_a_start_and_both_words_between_intake_s_cursor_and_its_grant() {
     let case = standing("projects-intake-last", &both());
-    past_the_spool(&case, "intake", 0);
+    let (cursor, mut scope) = configured::registered(&opened(&case), "intake");
+    let found = past_the_spool(&case, "intake", 0);
+    refused_at_spool(&case, &found);
+    let another = DestinationId::new("another").expect("a destination");
+    scope.authority = scope.authority.clone().with_publish(another);
+    put(&opened(&case), Record::SourceCursor(cursor));
+    put(&opened(&case), Record::Scope(scope));
     refused_everywhere(&case, &both(), UNSOUND);
     case.finish();
 }
