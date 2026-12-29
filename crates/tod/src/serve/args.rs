@@ -37,6 +37,12 @@ impl Reference {
     }
 }
 
+/// ```compile_fail,E0616
+/// use tod::serve::{args::Args, projects::Project};
+/// fn configure(args: &mut Args, project: Project) {
+///     args.projects.push(project);
+/// }
+/// ```
 pub struct Args {
     bind: Ipv4Addr,
     port: u16,

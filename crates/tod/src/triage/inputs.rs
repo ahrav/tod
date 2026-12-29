@@ -17,6 +17,7 @@ use tod_core::records::{
 
 use super::envelope::{Typed, decode};
 use super::judgment::{Delivery, Observed, Replay, own_ids};
+use super::projects::{MOST, NAME_MAX, Projects, scopes, tabled};
 use super::replay::{RESULT_LINE_MAX, exit};
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
@@ -61,6 +62,7 @@ pub struct Snapshot {
     pub delivered: Inputs,
     pub(super) intended: Option<(OperationId, Vec<u8>)>,
     pub(super) replay: Option<Outcome>,
+    pub(super) projects: Projects,
 }
 
 impl Snapshot {
@@ -81,20 +83,28 @@ impl From<Inputs> for Snapshot {
             delivered,
             intended: None,
             replay: None,
+            projects: Projects::new(),
         }
     }
 }
 
 /// The judgment contains at most `JUDGMENT_BYTES_MAX` bytes; the build, invariant, and delivery key together contain at
-/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte.
+/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte. It adds
+/// `PROJECTS_BYTES_MAX` for up to `MOST` pairs of a scope id and a name, plus 1,024 bytes.
 pub const INPUTS_MAX: u64 = 164_368;
 const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
-const _: () = assert!(4 * JUDGMENT_BYTES_MAX + 6 * TEXTS_MAX as u64 + 1_024 <= INPUTS_MAX);
+const SCOPE_ID_BYTES_MAX: usize = "[]".len() + 16 * "255,".len();
+const PAIR_MARKS: usize = r#"[,""],"#.len();
+const PROJECTS_BYTES_MAX: usize = MOST * (6 * NAME_MAX + SCOPE_ID_BYTES_MAX + PAIR_MARKS);
+const SNAPSHOT_BYTES_MAX: u64 =
+    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024;
+const _: () = assert!(SNAPSHOT_BYTES_MAX <= INPUTS_MAX);
 
 type Handed = (
     Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,
     Option<(OperationId, Vec<u8>)>,
     Option<(CorrelationId, Option<(EventId, u8)>)>,
+    Projects,
 );
 
 impl Snapshot {
@@ -107,7 +117,7 @@ impl Snapshot {
             Outcome::Exited(Replay { job, event, exit }) => (job, Some((event, exit))),
             Outcome::Untyped(job) => (job, None),
         });
-        let handed: Handed = (delivered, self.intended, replay);
+        let handed: Handed = (delivered, self.intended, replay, self.projects);
         serde_json::to_vec(&handed).expect("each part of the inputs has a JSON form")
     }
 
@@ -119,7 +129,10 @@ impl Snapshot {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
-        let (delivered, intended, replay) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        let (delivered, intended, replay, projects) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        if !tabled(&projects) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
             delivery: Delivery {
                 key,
@@ -136,6 +149,7 @@ impl Snapshot {
             delivered,
             intended,
             replay,
+            projects,
         })
     }
 }
@@ -155,6 +169,7 @@ pub(super) fn snapshot(
         delivered: arrived(records, blobs, &task)?,
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
+        projects: scopes(records, task.compartment)?,
     })
 }
 
@@ -305,13 +320,18 @@ mod tests {
 
     use super::doubles::{Away, Bounded, Bounds, Down, Unscanned, away};
     use super::{Outcome, intended, judgment, replayed, snapshot};
+    use crate::peer::{Course, Event as Woken, Move};
+    use crate::triage::course::Triage;
     use crate::triage::judgment::{Replay, operation_id, report, verdict};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tod_core::message::OWNER;
+    use tod_core::records::{Alias, AliasSet, Authority, Budget, Cost, Scope, SourceCursor};
     use tod_core::records::{
         CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
         Trigger, Wait, WaitState,
     };
+    use tod_core::run::RunRequest;
+    use tod_core::verbs::WakeContext;
 
     const AT: Timestamp = Timestamp::from_millis(5);
     const BUNDLE: &str =
@@ -860,13 +880,136 @@ mod tests {
         assert_eq!(records.gets.load(Ordering::Relaxed), 1);
     }
 
+    fn stored_project(stores: &Stores, label: &str, own: ScopeId, scope: Option<Scope>) {
+        let (source, home) = (SourceId::new(label).unwrap(), stores.task.compartment);
+        let cursor = SourceCursor::new(source, 60_000, own, home, AT);
+        keep(stores, Record::SourceCursor(cursor));
+        if let Some(scope) = scope {
+            keep(stores, Record::Scope(scope));
+        }
+    }
+
+    fn project_snapshot(
+        scope_home: u128,
+        cursor_home: u128,
+        name: &str,
+    ) -> Result<super::Snapshot, PortError> {
+        let stores = Stores::new(Serves::Goal);
+        let parent = scope(2);
+        stored_project(&stores, "triage", parent, None);
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut project = Scope::new(
+            scope(3),
+            Authority::empty(),
+            budget,
+            CompartmentId::of(scope(scope_home)),
+            AT,
+        );
+        project.parent = Some(parent);
+        let label = "p-e34aecf15fe84f1e11c304b7";
+        project.name = tod_core::records::ScopeName::new(label).unwrap();
+        project.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        let source = SourceId::new(label).unwrap();
+        let cursor = SourceCursor::new(
+            source,
+            60_000,
+            project.id,
+            CompartmentId::of(scope(cursor_home)),
+            AT,
+        );
+        keep(&stores, Record::Scope(project));
+        keep(&stores, Record::SourceCursor(cursor));
+        snapshot(&stores.records, &stores.blobs, stores.task.id)
+    }
+
+    #[test]
+    fn project_metadata_requires_the_task_compartment_on_both_rows() {
+        let name = "acme/alpha";
+        let read = project_snapshot(1, 1, name).unwrap();
+        assert_eq!(read.projects, [(scope(3), name.to_owned())]);
+        for (scope_home, cursor_home) in [(2, 1), (1, 2), (2, 2)] {
+            let error = project_snapshot(scope_home, cursor_home, name).unwrap_err();
+            assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn project_metadata_requires_the_cursor_label_of_its_single_alias() {
+        let error = project_snapshot(1, 1, "acme/beta").unwrap_err();
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn a_project_s_cursor_whose_scope_no_store_holds_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        stores.pend(stores.event(1, BUNDLE.as_bytes()));
+        stored_project(&stores, "p-1", scope(2), None);
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        let error = read.expect_err("a table that lacks a project");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_project_s_scope_with_no_parent_is_the_snapshot_s_error_where_no_triage_cursor_stands() {
+        let stores = Stores::new(found());
+        let (home, no) = (stores.task.compartment, Authority::empty());
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut own = Scope::new(scope(2), no, budget, home, AT);
+        let name = "acme/alpha";
+        own.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        stored_project(
+            &stores,
+            &crate::triage::projects::label(name),
+            own.id,
+            Some(own),
+        );
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        let error = read.expect_err("a project under no triage root");
+        assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_task_of_a_stored_project_is_judged_with_its_members_in_every_build() {
+        let stores = Stores::new(Serves::Goal);
+        let event = stores.event(1, EMPTY.as_bytes());
+        stores.pend(event.clone());
+        let (home, no) = (stores.task.compartment, Authority::empty());
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let root = Scope::new(scope(2), no.clone(), budget, home, AT);
+        let mut own = Scope::new(stores.task.scope, no, budget, home, AT);
+        own.parent = Some(root.id);
+        own.aliases = AliasSet::new([Alias::new("acme/alpha").unwrap()]).unwrap();
+        stored_project(&stores, "triage", root.id, Some(root));
+        stored_project(
+            &stores,
+            &crate::triage::projects::label("acme/alpha"),
+            own.id,
+            Some(own),
+        );
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id).unwrap();
+        let to = DestinationId::new("reports").unwrap();
+        let task = stores.task.clone();
+        let woken = WakeContext::new(task, vec![], vec![], vec![], vec![event.id]);
+        let step = Triage::new(to, read).next(Woken::Context(woken));
+        let Move::Ask(RunRequest::RequestEffect(effect)) = step else {
+            panic!("a judgment: {step:?}");
+        };
+        let judgment = String::from_utf8(effect.payload).unwrap();
+        let members = r#","home":"acme/alpha","cited":["acme/alpha"]}"#;
+        assert!(judgment.ends_with(members), "{judgment}");
+    }
+
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod file {
+        use std::io::ErrorKind;
+        use std::slice::from_ref;
         use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 
         use super::*;
         use crate::stores::Scratch;
         use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Snapshot};
+        use crate::triage::projects::{MOST, NAME_MAX};
 
         fn round(name: &str, inputs: Snapshot) -> (usize, Snapshot) {
             let binary = std::env::current_exe().unwrap();
@@ -876,6 +1019,73 @@ mod tests {
             let read = Snapshot::read(&file).unwrap();
             case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
             (bytes.len(), read)
+        }
+
+        #[test]
+        fn a_table_past_its_bounds_does_not_read_and_one_at_them_does() {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-bounds").unwrap();
+            let file = case.path().join("inputs");
+            let read = |pairs: &[(ScopeId, String)]| {
+                let mut inputs = Snapshot::from(None);
+                inputs.projects = pairs.to_vec();
+                let bytes = inputs.clone().into_bytes();
+                assert!(bytes.len() as u64 <= INPUTS_MAX);
+                std::fs::write(&file, bytes).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                read.map(|read| read == inputs)
+            };
+            let own = |draw: u128, name: &str| (scope(draw), name.to_owned());
+            let (most, short) = (longest_names(), own(9, "a/b"));
+            let longer = own(1, &format!("{}n", most[0].1));
+            assert_eq!([most[0].1.len(), longer.1.len()], [201, 202]);
+            for pairs in [&[][..], from_ref(&short), &most] {
+                assert_eq!(read(pairs), Ok(true), "{pairs:?}");
+            }
+            let ninth = [&most[..], from_ref(&short)].concat();
+            let empty = own(1, "");
+            for pairs in [
+                &[empty][..],
+                from_ref(&longer),
+                &[short, longer.clone()],
+                &ninth,
+            ] {
+                assert_eq!(read(pairs), Err(ErrorKind::InvalidData), "{pairs:?}");
+            }
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
+        }
+
+        fn longest_names() -> Vec<(ScopeId, String)> {
+            let (owner, rest) = ("o".repeat(100), "n".repeat(99));
+            let pair = |at: u128| (scope(at), format!("{owner}/{at}{rest}"));
+            (1..9).map(pair).collect()
+        }
+
+        #[test]
+        fn a_table_with_a_name_outside_the_form_or_a_scope_or_a_name_twice_does_not_read() {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-form").unwrap();
+            let file = case.path().join("inputs");
+            let read = |second: (u128, &str)| {
+                let mut inputs = Snapshot::from(None);
+                let own = |(draw, name): (u128, &str)| (scope(draw), name.to_owned());
+                inputs.projects = [(1, "acme/alpha"), second].map(own).into();
+                std::fs::write(&file, inputs.clone().into_bytes()).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                read.map(|read| read == inputs)
+            };
+            for name in ["acme/beta", "acme/Alpha"] {
+                assert_eq!(read((2, name)), Ok(true), "{name}");
+            }
+            for name in ["x", "acme/", "acme/al pha", "acme/alpha/beta", "acme/\u{1}"] {
+                let found = read((2, name));
+                assert_eq!(found, Err(ErrorKind::InvalidData), "{name:?}");
+            }
+            let twice = read((1, "acme/beta"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one scope, two names");
+            let twice = read((2, "acme/alpha"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one name, two scopes");
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
         }
 
         #[test]
@@ -913,13 +1123,34 @@ mod tests {
                     event,
                     exit: 255,
                 })),
+                projects: longest_names(),
             };
+            let names: Vec<_> = whole.projects.iter().map(|(_, name)| name.len()).collect();
+            assert_eq!(names, [NAME_MAX; MOST]);
             let (len, read) = round("inputs-most", whole.clone());
             assert_eq!(read, whole);
             assert!(len as u64 <= INPUTS_MAX, "{len} bytes");
+            let charge = crate::triage::inputs::SNAPSHOT_BYTES_MAX;
+            assert!(
+                len as u64 <= charge,
+                "{len} bytes exceed the {charge}-byte charge"
+            );
             let mut untyped = Snapshot::from(None);
             untyped.replay = Some(Outcome::Untyped(job(2)));
             assert_eq!(round("inputs-untyped", untyped.clone()).1, untyped);
+        }
+
+        #[test]
+        fn the_table_stands_as_the_fourth_part_behind_the_three_landed_parts() {
+            let mut inputs = Snapshot::from(None);
+            inputs.projects = vec![(scope(2), "acme/alpha".to_owned())];
+            let id = serde_json::to_string(&scope(2)).unwrap();
+            let written = String::from_utf8(inputs.clone().into_bytes()).unwrap();
+            assert_eq!(
+                written,
+                format!(r#"[null,null,null,[[{id},"acme/alpha"]]]"#)
+            );
+            assert_eq!(round("inputs-table", inputs.clone()).1, inputs);
         }
     }
 }

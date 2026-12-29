@@ -4,7 +4,7 @@ use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
     ContentHash, DestinationId, EffectKind, EventId, Key, Operation, OperationId, OperationState,
-    Serves, Task, Wait, WaitState,
+    ScopeId, Serves, Task, Wait, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest, WakeContext};
@@ -14,6 +14,7 @@ use super::judgment::{
     Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, operation_id, own_ids, report,
     verdict,
 };
+use super::projects::Projects;
 use super::replay::command;
 use crate::peer::document::{Act, Refusal, check};
 use crate::peer::{Course, Event, Move, finish};
@@ -25,6 +26,7 @@ pub const SESSION_CALLS_MAX: u32 = 32;
 /// An unexpected pair of state and event makes `next` enter `State::Over` and return `Move::Exit`.
 pub struct Triage {
     destination: DestinationId,
+    projects: Projects,
     state: State,
 }
 
@@ -94,10 +96,17 @@ fn park() -> Move {
 impl Triage {
     #[must_use]
     pub fn new(destination: DestinationId, inputs: impl Into<Snapshot>) -> Self {
+        let mut inputs = inputs.into();
         Self {
             destination,
-            state: State::Waking(inputs.into()),
+            projects: mem::take(&mut inputs.projects),
+            state: State::Waking(inputs),
         }
+    }
+
+    fn project(&self, scope: ScopeId) -> Option<&str> {
+        let mut projects = self.projects.iter();
+        projects.find_map(|(of, name)| (*of == scope).then_some(name.as_str()))
     }
 
     fn wake(&self, context: WakeContext, inputs: Snapshot) -> (State, Move) {
@@ -187,7 +196,7 @@ impl Triage {
                 if row.id == asked && row.state == OperationState::Confirmed =>
             {
                 let operation = row.id;
-                self.judge(case, |delivery| Judgment::Repeat {
+                self.judge(case, Some(row.scope), |delivery| Judgment::Repeat {
                     v: FORM,
                     delivery,
                     ground: Ground::SameKey,
@@ -215,7 +224,7 @@ impl Triage {
                 (State::Calling, Move::Ask(call))
             }
             (Ok(Act::New(suspected_cause)), standing) => {
-                self.judge(case, |delivery| Judgment::New {
+                self.judge(case, None, |delivery| Judgment::New {
                     v: FORM,
                     delivery,
                     finding: bundle.finding,
@@ -232,20 +241,32 @@ impl Triage {
     }
 
     fn quiet(&self, case: Case, ground: Ground) -> (State, Move) {
-        self.judge(case, |delivery| Judgment::Quiet {
+        self.judge(case, None, |delivery| Judgment::Quiet {
             v: FORM,
             delivery,
             ground,
         })
     }
 
-    fn judge(&self, case: Case, judgment: impl FnOnce(Delivery) -> Judgment) -> (State, Move) {
+    fn judge(
+        &self,
+        case: Case,
+        repeated: Option<ScopeId>,
+        judgment: impl FnOnce(Delivery) -> Judgment,
+    ) -> (State, Move) {
         let Case { task, delivery } = case;
         let pending = vec![delivery.event];
         let judgment = judgment(delivery);
         let kind = judgment.kind(task.id);
         let id = operation_id(&task, &kind, &self.destination);
-        self.request(id, kind, judgment.payload(), pending)
+        let payload = match self.project(task.scope) {
+            Some(home) => {
+                let repeated = repeated.and_then(|scope| self.project(scope));
+                judgment.payload_of(home, repeated)
+            }
+            None => judgment.payload(),
+        };
+        self.request(id, kind, payload, pending)
     }
 
     fn request(

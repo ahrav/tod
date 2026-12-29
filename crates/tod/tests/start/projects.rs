@@ -8,6 +8,7 @@ use tod::serve::agent::Names;
 use tod::serve::health::Status;
 use tod::serve::layout::{Layout, SINK, SPOOL};
 use tod::serve::projects::{gain, judged, label};
+use tod::serve::replace::replace;
 use tod::serve::stop::Stop;
 use tod::serve::{Stops, wire};
 use tod_core::ports::record_store::{
@@ -42,8 +43,18 @@ const B: &str = "acme/beta:4000000000";
 
 fn names(projects: &str) -> Names {
     let mut names = configured::names();
-    names[9] = Some(projects.into());
+    names[9] = Some(worded(projects).into());
     names
+}
+
+/// Each entry behind the first gains a path word of its own, since a start admits one entry with none.
+fn worded(projects: &str) -> String {
+    let entries = projects.split(' ').enumerate();
+    let entries = entries.map(|(at, entry)| match at {
+        0 => entry.to_owned(),
+        _ => format!("{entry}:w{at}"),
+    });
+    entries.collect::<Vec<_>>().join(" ")
 }
 
 fn both() -> String {
@@ -124,7 +135,7 @@ fn child() {
     let layout = Layout::new(&dir).expect("the case root resolves");
     let (mut references, client) = support::given();
     let mut names = configured::names();
-    names[9] = (!projects.is_empty()).then(|| projects.into());
+    names[9] = (!projects.is_empty()).then(|| worded(projects).into());
     let null = std::fs::File::open("/dev/null").expect("the null device");
     let mut stops = support::no_stops();
     let mut behind: Option<fn(&Layout) -> Option<rusqlite::Connection>> = None;
@@ -409,43 +420,52 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
     let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
     let mut alone = Names::default();
     alone[9] = Some(A.into());
+    let bare = crate::intake_paths::names;
     let rows = [
-        (names("acme/alpha:1:word"), "TOD_PROJECTS: outside its form"),
-        (names(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
+        (names("acme/alpha:1:Word"), "TOD_PROJECTS: outside its form"),
+        (bare(&nine.join(" ")), "TOD_PROJECTS: more than 8 entries"),
         (
-            names("acme/alpha:1 acme/alpha:2"),
+            bare("acme/alpha:1 acme/alpha:2"),
             "TOD_PROJECTS: one name twice",
         ),
         (
-            names("acme/alpha:5000000000 acme/beta:4000000001"),
+            bare("acme/alpha:5000000000 acme/beta:4000000001"),
             "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
+        ),
+        (
+            bare("acme/alpha:1:a acme/beta:1:b acme/gamma:1:a"),
+            "TOD_PROJECTS: one path word twice",
+        ),
+        (
+            bare("acme/alpha:1 acme/beta:1:b acme/gamma:1"),
+            "TOD_PROJECTS: two entries with no path word",
         ),
         (alone, "TOD_AGENT: absent"),
     ];
+    let standing = standing("projects-form-standing", A);
+    let health = || std::fs::read(standing.layout().health()).expect("the health file");
+    let before = (stood(&standing), health());
     for (names, found) in rows {
         let case = Case::new("projects-form");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("serve").args(LINE).current_dir(case.root());
-        for (key, value) in KEYS.into_iter().zip(names) {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
+        for root in [case.root(), standing.root()] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("serve").args(LINE).current_dir(root);
+            for (key, value) in KEYS.into_iter().zip(names.clone()) {
+                match value {
+                    Some(value) => command.env(key, value),
+                    None => command.env_remove(key),
+                };
+            }
+            let ran = support::ran_with(command, "tod", "");
+            let line = format!("tod serve: agent: {found}\n");
+            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         }
-        let ran = support::ran_with(command, "tod", "");
-        let line = format!("tod serve: agent: {found}\n");
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert_eq!(support::listing(case.root()), [], "{found}");
         case.finish();
+        assert_eq!((stood(&standing), health()), before, "{found}");
     }
-    let case = standing("projects-form-standing", A);
-    let health = || std::fs::read(case.layout().health()).expect("the health file");
-    let before = (stood(&case), health());
-    let line = refused(&case, &format!("none|{A} {A}"), &LINE);
-    assert_eq!(line, "tod serve: agent: TOD_PROJECTS: one name twice");
-    assert_eq!((stood(&case), health()), before, "a standing root");
-    case.finish();
+    standing.finish();
 }
 
 fn put(records: &SqliteStore, record: Record) {
@@ -600,6 +620,132 @@ fn a_ninth_and_a_tenth_project_end_a_start_and_both_words() {
     case.finish();
 }
 
+fn judged_with_intake_used(case: &Case) -> tod::serve::setup::Opened {
+    use tod_core::ports::intake::Intake;
+    let layout = case.layout();
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's handle");
+    let (mut cursor, _) = configured::registered(&opened(case), "intake");
+    let at = spool.append(&cursor.source, &support::arrival("a"));
+    cursor.position = at.expect("a delivery");
+    spool.ack(&cursor.source, cursor.position).expect("the ack");
+    put(&opened(case), Record::SourceCursor(cursor));
+    drop(spool);
+    let lease = tod::stores::lock(layout.data()).expect("the root's lease");
+    wire::judged(layout.data(), lease).unwrap_or_else(|refusal| panic!("{refusal}"))
+}
+
+const ODD: &str = "p-\nodd";
+
+fn odd(case: &Case) {
+    planted(case, 1, &label("acme/odd"), "acme/odd");
+    let (mut cursor, _) = pair(case, "acme/odd");
+    cursor.source = SourceId::new(ODD).expect("a source");
+    put(&opened(case), Record::SourceCursor(cursor));
+}
+
+#[test]
+fn replace_refuses_projects_that_it_cannot_read_whole_and_makes_nothing() {
+    type Plant = fn(&Case);
+    let unread = format!("the positions of {} did not read: ", label(ALPHA));
+    let ninth = format!("{CROWDED} found=-");
+    let rows: [(&str, Plant, &str); 5] = [
+        (
+            "a project with two aliases",
+            |case| {
+                let (cursor, mut scope) = pair(case, ALPHA);
+                scope.aliases = aliases(&[ALPHA, BETA]);
+                put(&opened(case), Record::Scope(scope));
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let appended = spool.append(&cursor.source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
+            },
+            "the stored projects did not read found=-",
+        ),
+        ("a ninth project", |case| crowded(case, 0..7), &ninth),
+        (
+            "a delivery of no project",
+            |case| {
+                let (mut cursor, _) = configured::registered(&opened(case), "triage");
+                cursor.source = SourceId::new("zeta").expect("a source");
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let appended = spool.append(&cursor.source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
+                put(&opened(case), Record::SourceCursor(cursor));
+            },
+            "the stored projects did not read found=-",
+        ),
+        (
+            "a delivery with no source row",
+            |case| {
+                let sql = "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                           VALUES (?1, 1, x'6b', x'6b', x'', x'')";
+                let own = support::spool_file(&case.layout());
+                assert_eq!(own.execute(sql, [label(ALPHA).as_bytes()]), Ok(1));
+            },
+            &unread,
+        ),
+        (
+            "a source that holds a line end",
+            |case| {
+                odd(case);
+                let spool = case.layout().data().join(SPOOL);
+                let spool = IntakeSpool::open(&spool).expect("the case's handle");
+                let source = SourceId::new(ODD).expect("a source");
+                let appended = spool.append(&source, &support::arrival("b"));
+                appended.expect("an unacknowledged delivery");
+            },
+            r"deliveries of the spool's source p-\x0aodd are not acknowledged (acknowledged=",
+        ),
+    ];
+    for (fault, plant, opens) in rows {
+        let case = standing("projects-replace-direct", &both());
+        let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+        plant(&case);
+        let before = support::listing(layout.data());
+        let now = Timestamp::from_millis(START + 2);
+        let said = replace(layout.data(), opened, now, |_, _| panic!("an exchange"));
+        let said = said.expect_err(fault);
+        assert!(said.starts_with(opens), "{fault}: {said}");
+        assert!(said.ends_with(" found=-"), "{fault}: {said}");
+        assert!(!said.contains('\n'), "{fault}: {said}");
+        assert_eq!(support::listing(layout.data()), before, "{fault}");
+        case.finish();
+    }
+}
+
+#[test]
+fn replace_reports_one_line_a_project_where_a_stored_source_holds_a_line_end() {
+    let case = standing("projects-replace-odd", A);
+    let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+    odd(&case);
+    let now = Timestamp::from_millis(START + 2);
+    let said = replace(layout.data(), opened, now, tod_host_os::exchange::names);
+    let said = said.expect("a replacement");
+    let sources = said.lines().map(|line| line.split(' ').nth(1));
+    let sources: BTreeSet<_> = sources.map(|own| own.expect("a source")).collect();
+    let labels = [ALPHA, "acme/odd"].map(|name| format!("source={}", label(name)));
+    let expected = ["source=intake", &labels[0], &labels[1], r"source=p-\x0aodd"];
+    assert_eq!(sources, expected.into(), "{said}");
+    assert_eq!(said.lines().count(), 4, "{said}");
+    case.finish();
+}
+
+#[test]
+fn replace_exchanges_the_spool_of_a_root_with_eight_projects() {
+    let case = standing("projects-replace-eight", A);
+    crowded(&case, 0..7);
+    let (opened, layout) = (judged_with_intake_used(&case), case.layout());
+    let inode = support::inode(&layout.data().join(SPOOL));
+    let now = Timestamp::from_millis(START + 2);
+    let said = replace(layout.data(), opened, now, tod_host_os::exchange::names);
+    let said = said.expect("a replacement");
+    assert_eq!(said.lines().count(), 9, "{said}");
+    assert_ne!(support::inode(&layout.data().join(SPOOL)), inode);
+    case.finish();
+}
+
 #[test]
 fn a_third_cursor_whose_scope_is_no_child_of_the_triage_root_reads_the_landed_count_line() {
     type Parent = fn(&Case) -> ScopeId;
@@ -646,7 +792,14 @@ fn a_stored_project_that_the_configuration_lacks_or_gives_another_share_ends_a_s
     let entries = entries.unwrap_or_else(|| panic!("{line}"));
     assert_eq!(entries.split(' ').collect::<BTreeSet<_>>(), [A, B].into());
     let before = stood(&case).rows;
-    assert_eq!(served(&case, names(entries)), before, "the printed entries");
+    let bare = tod::serve::projects::judged(Some(entries.as_ref()), Cost::from_billionths(CAP));
+    let found = "agent: TOD_PROJECTS: two entries with no path word";
+    assert_eq!(bare, Err(found.to_owned()), "the printed entries");
+    let worded = served(&case, names(entries));
+    assert_eq!(
+        worded, before,
+        "the printed entries, the second with a word"
+    );
     case.finish();
     let case = standing("projects-compared", A);
     admitted(&case);
@@ -702,7 +855,7 @@ fn a_listing_that_fails_behind_the_check_ends_a_configured_start_alone() {
 }
 
 #[test]
-fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_it() {
+fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_its_alert() {
     let case = standing("projects-status", &both());
     let notes = || support::rows(&opened(&case), RecordKind::Note);
     assert_eq!(notes(), [], "no alert stands ahead of the word");
@@ -714,8 +867,14 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_
     for name in [ALPHA, BETA] {
         let label = label(name);
         let lines: Vec<_> = out.lines().filter(|line| line.contains(&label)).collect();
-        let opens = format!("source={label} state=stale ");
-        assert!(lines.len() == 1 && lines[0].starts_with(&opens), "{out}");
+        let opens = [
+            format!("source={label} state=stale "),
+            format!("alert kind=stale subject={label} "),
+            format!("spool source={label} "),
+        ];
+        let mut pairs = lines.iter().zip(&opens);
+        let opened = pairs.all(|(line, opens)| line.starts_with(opens));
+        assert!(lines.len() == 3 && opened, "{out}");
     }
     let control = "alert kind=stale subject=triage ";
     assert!(out.lines().any(|line| line.starts_with(control)), "{out}");
@@ -723,8 +882,12 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_no_alert_for_
         Record::Note(note) => note.sources,
         other => panic!("{other:?} under a note's key"),
     });
-    let triage = Key::SourceCursor(SourceId::new("triage").expect("a source"));
-    assert_eq!(sources.collect::<Vec<_>>(), [[triage]], "one alert note");
+    let mut sources: Vec<_> = sources.collect();
+    sources.sort_unstable();
+    let mut keys = [&label(ALPHA), &label(BETA), "triage"]
+        .map(|own| [Key::SourceCursor(SourceId::new(own).expect("a source"))]);
+    keys.sort_unstable();
+    assert_eq!(sources, keys, "one alert note a source");
     case.finish();
 }
 
@@ -1117,7 +1280,8 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
     let data = layout.data();
     std::os::unix::fs::symlink(data, &link).expect("a link to data");
     let ports = InMemoryPorts::new(605).worker().ports();
-    let list = judged(Some(both().as_ref()), Cost::from_billionths(CAP)).expect("both projects");
+    let list =
+        judged(Some(worded(&both()).as_ref()), Cost::from_billionths(CAP)).expect("both projects");
     let gain = |data: &Path| gain(data, (&*ports.clock, &*ports.entropy), &list);
     let refuses = |data: &Path, found: String| {
         let before = stood(&case);

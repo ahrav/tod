@@ -348,3 +348,54 @@ fn the_reader_names_each_target_that_requires_the_runner() {
         assert!(gated(&planted).is_err(), "{unread}");
     }
 }
+
+fn sources(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("a directory of the package") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|end| end == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            found.push((path.display().to_string(), text));
+        }
+    }
+}
+
+#[test]
+fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
+    let manifest = include_str!("../Cargo.toml");
+    let features = features(manifest).expect("the features read");
+    let targets = targets(manifest).expect("the targets read");
+    let own = targets.iter().find(|(name, _)| name == "measures");
+    let (_, required) = own.expect("the target's table");
+    let default = closure(&features, vec!["default".to_owned()]).expect("the default features");
+    let held = required.iter().all(|item| default.contains(item));
+    assert!(held, "a default build holds it: {required:?}");
+    assert!(!manifest.contains("measures.rs"), "no table names the file");
+    let (package, mut files) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")), Vec::new());
+    for dir in ["src", "tests", "benches", "examples"] {
+        sources(&package.join(dir), &mut files);
+    }
+    let holding = |text: &str| -> Vec<&String> {
+        let holds = files.iter().filter(|(_, own)| own.contains(text));
+        holds.map(|(path, _)| path).collect()
+    };
+    let target = package.join("tests/measures.rs").display().to_string();
+    let text = include_str!("measures.rs");
+    let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
+    let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
+    for name in [
+        "projects_onboarded",
+        "projects_spanned",
+        "cross_project_changes",
+    ] {
+        assert_eq!(holding(&format!("fn {name}(")), [&target], "{name}");
+        assert!(
+            inside.contains(&format!("    #[test]\n    fn {name}()")),
+            "{name}"
+        );
+    }
+    let cases = inside.matches("    #[test]\n    fn ").count();
+    let hidden = ["[cfg", "#[ignore"].map(|word| text.matches(word).count());
+    assert_eq!((cases, hidden), (3, [0, 0]));
+}

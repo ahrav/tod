@@ -52,7 +52,32 @@ until the copy is laid.
   `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`). `tod pause`, `tod resume` and
   `tod cancel` end with the same line without `stores: <data>: `. The log is `records/store.db-wal`.
 
-At each of the five set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
+**Four more lines end there.** The forms of the record store and of a compartment were each played once on a copy, by an
+operator session that built none of these lines, and the form of the spool and the last entry were read in the code
+alone. Each names a log that the refusal kept
+(`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`):
+
+- A start, `tod status` or `tod replace-spool` ends with
+  `stores: <data>: the record store's adapter refused the store: the first block of the store's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
+  (`FirstBlockNotAsWritten`, `crates/tod-store-sqlite/src/error.rs`). `tod pause`, `tod resume` and `tod cancel` end with
+  the same line without `stores: <data>: `. The log is `records/store.db-wal`.
+- A start, `tod status` or `tod replace-spool` ends with
+  `spool: <data>/spool: the first block of the spool's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
+  (`FirstBlockNotAsWritten`, `crates/tod-intake-spool/src/error.rs`). The log is `spool/spool.db-wal`.
+- A start, `tod status` or `tod replace-spool` ends with
+  `stores: <data>/blobs: the blob of no bytes does not read back: unavailable: the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
+  (`NOT_AS_WRITTEN`, `crates/tod-blob-fs/src/write.rs`). The log is that of a registered source's compartment,
+  `blobs/<compartment>.db-wal`, and the line does not name the compartment.
+- A service that came up ends with
+  `tod serve: stores: <data>/blobs: find the log's first block as it was written failed: other error, code 0`
+  (`FIRST_BLOCK`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment,
+  which the line does not name. Over such a log of the store's own compartment, a `tod pause` of a store that is not
+  paused ends with
+  `tod pause: a store is unavailable: unavailable: the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
+  (`NOT_AS_WRITTEN`, the same file; `unavailable`, `crates/tod/src/operator.rs`). This entry was read in the code alone
+  and played on no host.
+
+At each of the nine set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
 they were refused, so it is not the deployment's own copy that step 6 asks for. Say no closing `tod status`, and run no
 word and no start of any build on this root, with the copy taken too:
@@ -93,9 +118,9 @@ this stop takes "The hand-over of a stop" of that step too. A `sync` said behind
 
 Read the manager's state first: a unit with a restart policy can stand between two starts. Good end: the stop ends at
 status 0, and the second reading holds `MainPID=0` with `ActiveState=inactive` or `ActiveState=failed`. The restart policy
-starts nothing behind this stop (measured). Hold off everything else that starts the unit until step 7, such as a timer
-or a deployment: at `ActiveState=activating` one of these started it, so hold that off, and take this step again. Any
-other end: stop.
+starts nothing behind this stop (measured). Hold off everything else that starts the unit until step 7, such as a timer,
+a deployment or, where the unit is enabled, a boot of the host: at `ActiveState=activating` one of these started it, so
+hold that off, and take this step again. Any other end: stop.
 
 ## 2. The one question
 
@@ -145,7 +170,9 @@ This question is the only guard. After a laying by hand, the statement of step 4
 a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
 main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
 most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
-`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds.
+`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root an unfinished
+task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
+step 6 says where both stand.
 
 ## 3. The copy aside
 
@@ -326,10 +353,16 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
   `crates/tod-blob-fs/src/write.rs`), `whole commits stand in the spool's log behind a frame that fails` (`compare`,
-  `crates/tod-intake-spool/src/lib.rs`) or `whole commits stand in the store's log behind a frame that fails` (`inspect`,
-  `crates/tod-store-sqlite/src/lib.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
-  the health file reads `unhealthy`, with the reason `spool` for the first and the third line and `stores` for the second
-  and the fourth.
+  `crates/tod-intake-spool/src/lib.rs`), `whole commits stand in the store's log behind a frame that fails` (`inspect`,
+  `crates/tod-store-sqlite/src/lib.rs`), `does not stand as it was written` (`inspect`,
+  `crates/tod-store-sqlite/src/lib.rs`; `compare`, `crates/tod-intake-spool/src/lib.rs`; `compare`,
+  `crates/tod-blob-fs/src/write.rs`) or `find the log's first block as it was written` (`compare`,
+  `crates/tod-blob-fs/src/write.rs`; `Faults::named`, `crates/tod/src/serve/run.rs`): take "Three lines end at the copy
+  aside" of "The state". Behind a start so refused the health file reads `unhealthy`, with the reason `spool` for the
+  first and the third line and `stores` for the second and the fourth. For the lines on a log's first block the reason is
+  `spool` where the log is the spool's, and `stores` where it is the record store's or a compartment's
+  (`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`, "The refusals"; and
+  `unhealthy`, `crates/tod/src/serve/run.rs`, behind a service that came up).
 - It ends with one of these eight lines, each read at a refused start behind a fault that the measurement laid (measured
   at `c3beb43abe59`): stop, and name first the files that stand behind it here.
   - `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
@@ -380,6 +413,13 @@ stop here unless its record shows that nothing in it was added, changed or remov
 A copy taken then by the command of step 3, under the lease, is one form of it. The copy aside of this recovery is
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
+
+On a configured root (`a-first-configured-start-on-a-fresh-root.md`) this step loses more. If the restored task runs
+another session after a resume, its calls can incur a second charge. The root's spend record falls back to the copy's, and the reports since the copy
+are absent. The directory that act 2 moved aside holds that spend and those reports. A receipt is `line-<n>`, the number
+of a report's line in `sink.jsonl`. That of a report written since the copy names nothing on the laid root, until a later
+report there takes that number: from then on it names that other report, and the moved directory holds the one that it was
+given for. That of a report whose whole line the copy holds still names it, whenever the receipt was given.
 
 No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
 into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
@@ -522,15 +562,33 @@ Good end: status 0. This word compares each main file with its log too (`judge_a
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end.
 
+**A configured root is paused ahead of step 7.** Where `tod status` prints a line that opens with `source=triage`
+(`fleet`, `crates/tod/src/render.rs`; no landed case asserts it on a service's root), run the `tod pause` below behind
+check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the cancels only behind
+its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again by
+the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
+meant to hold across a restore. No operator's word prints a root's spend or carries it onto a laid root. `tod resume` lifts
+the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record, which lacks what was
+spent since. Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
+data beside `<data>` before the resume. Say so to whoever owns the
+deployment.
+
+Where `tod status` ends at the line that names the pending layout steps, a configured root goes no further: that line
+counts as any other end. `tod status` prints no source there, so the deployment's record alone tells such a root.
+`tod pause` is refused by the same line (`a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step`,
+`crates/tod/tests/serve.rs`), and the one start below would stand ahead of any pause (not played).
+
 Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
 ahead of any start. `tod status` has compared the files with their logs ahead of that line (`judge_with`), and a start writes
-the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
-service once and read it as started healthy (step 7), stop it by step 1, run `tod status` again and go on from its result.
+the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then, only where the conditions at the
+end of this paragraph hold, take the act of that row: start the service once and read it as started healthy (step 7), stop
+it by step 1, run `tod status` again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
 the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
-store was not paused at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead
-of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
-you cannot tell, that line counts as any other end.
+deployment's record shows that the root is not configured, the store was not paused at the refusal and no `tod cancel` was
+said since the copy, since the start can claim a task ahead of the pause and the cancels below (`step`,
+`crates/tod/src/serve/run.rs`). Where the root is configured, the store was paused, a cancel was said, or you cannot tell,
+that line counts as any other end.
 
 At any other end of `tod status` or of check 1, stop the unit by step 1, write down the first reading of that step, lay the
 mark again by the command of act 1, and stop, with every directory kept and with "The hand-over of a stop" below. That
@@ -538,15 +596,17 @@ reading shows one instant and is no proof that no start ran, so record this dire
 as at any other end of `tod check` above. A copy that lacks keys passes all three reads.
 
 The line of `tod status` that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
-`crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
-`env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`.
+`crates/tod/src/render.rs`), as the copy held it. Where `tod status` printed a line that opens with `source=triage`, the
+store was paused at the refusal, or you cannot tell, run `env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0
+with `paused=yes`.
 
 The list of the cancels since the copy is complete only where the deployment's record says that it holds each of them, one
 that the running service took too, or that none was said (`a-copy-of-the-data-directory.md`, point 3). Where the record
 does not say so, the list is incomplete. With an incomplete list run no `tod resume`. Where it is complete, the line reads
-`paused=yes` and the store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end:
-status 0 with `paused=no`. At any other end of either command, lay the mark again and stop, with "The hand-over of a stop"
-below (not played).
+`paused=yes`, the store was not paused at the refusal and `tod status` printed no line that opens with `source=triage`, run
+`env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end of either command, or
+one that you did not read, stop the unit by step 1, lay the mark again by the command of act 1, and stop, with every
+directory kept, no cancel and no step 7, and with "The hand-over of a stop" below (not played).
 
 Then replay each recorded cancel since the copy, those of an incomplete list too:
 `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end (`cancel`, `crates/tod/src/operator.rs`):
@@ -590,8 +650,9 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
 Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
 could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of check 1, the
-pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; `tod check` is not. The
-read of the arrival's time was not played.
+pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; `tod check` is not; for a
+configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The read of the arrival's
+time was not played.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
@@ -923,7 +984,8 @@ was the play's test program over the service's entry, with no root's rights.
   line for an id that was never a task, for a task bound behind the copy and for a task whose arrival came behind the
   copy. The order of the ids alone told the tasks apart. Played at `a61af22a016d` on a configured service, in units of the
   user's manager with no root's rights: a cancel that found its task on a laid root ended at status 0 and the task did not
-  run behind the start, 8 of 8, and `tod resume` on a laid root ended at status 0 with `paused=no`, once. The rule of the
+  run behind the start, 8 of 8, and `tod resume` on a laid root ended at status 0 with `paused=no`, once; for a
+  configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The rule of the
   arrival's time was not played.
 - **Faults laid into a stopped root (the state and step 5).** Read at `c3beb43abe59` on one host (aarch64, XFS), where a
   test program of the measurement ran the service's library entry. The measurement laid each fault once, into a copy of
