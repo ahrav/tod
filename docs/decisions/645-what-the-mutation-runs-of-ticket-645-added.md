@@ -45,6 +45,8 @@ port file's `mod tests`, including the case that sets the private call counter a
   The case count is bounded, but the number of steps per case is not. At call `2^32 + 1` the unchanged suite
   reuses the first request ID of case 1. The ignored test
   `playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32` reproduces that separate defect.
+  By scope item 8 of the ticket, the reuse, at line 1052 of `crates/tod-core/src/ports/retrieval.rs`, is a defect of
+  landed code and becomes a ticket of its own, and the test stays ignored until that ticket makes it a case that runs.
 - `freshness_view`, `1493:5` as `None`, and `cover_view`, `1514:5` as `None`:
   `suite_refuses_a_view_that_holds_a_fixtures_token` plants the token in a `Behind` view and in a `Current` view, once in
   the cover of a Find and once in the content of a Read; the `Current` view of the Find stands under a `Part` cover.
@@ -99,12 +101,21 @@ counts it. nextest bounds no case of `tod-core`, so a case that waits runs to th
 - `race`, `452:59: replace < with ==`: a worker that reads 8 in `released` stays in the same `while` loop.
 - `awaited` of `runner.rs`, `1037:22: replace += with *=`: `idle` stays 0, so the `loop` polls an idle run without
   reaching `idle_bound`. `the_poll_suite_panics_at_its_idle_bound` fails at once, and
-  `the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant` waits.
+  `the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant` waits. This row timed out at the tool's
+  bound in the run at `f62dd2515637`, where nextest waits behind a failure for the cases that still run, and it reads as
+  caught in the run at `87aa8cf28bca`, which ends at the first failure, where `the_poll_suite_panics_at_its_idle_bound`
+  fails it. The three rows of `race` timed out in both runs.
 
 **The counts.** The tool lists 693 mutants of the twelve files at the base and 697 at this change. Of the 693, 53 were
-missed, 4 timed out, and the other 636 were caught or did not compile. The split of the 636 and the four counts at this
-change are owed: each comes from the tool's own output, in a run that a session with no case of this change makes behind
-it.
+missed, 4 timed out, and the other 636 were caught or did not compile. The run at the base is recorded
+for these files by its 53 missed and 4 timed-out mutants alone, so the split of the other 636 is not stated. A session
+that built none of the cases ran the tool at `87aa8cf28bca`, in a form where a mutant's cases end at the first failure:
+of 697 mutants, 486 were caught, 21 were missed, 3 timed out and 187 did not compile. An earlier run, by another such
+session at the draft's head `f62dd2515637`, took nextest's default form, which starts no further case behind a failure
+and waits for those that still run: of 697 mutants, 484 were caught, 22 were missed, 4 timed out and 187 did not
+compile. In the run at `87aa8cf28bca` the missed mutants are the 19 equal builds and the 2 limits of this entry and no
+other, and each of the 32 rows with a case is caught; the earlier run read 20 equal builds and 31 cases, since the row
+`1052:51` as `^` of `Play::call` took its case between the two runs.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 generates no mutant of a number written in the code or of
 an expression among a macro's arguments. The draws of a suite are such numbers. The comparison in `memory.rs` stands
