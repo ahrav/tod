@@ -53,8 +53,9 @@ Beneath the lock's descriptor it reads:
   the line's own, and the line's ordinal as its receipt. A part line at the end is left out;
 - by metadata, the lengths of the record store's main file and log, and of each compartment's.
 
-It opens no store and no engine connection, makes no file, and a link at `records`, `blobs` or one of the files that it opens
-is a failed read. Each case makes all of these reads, so a root that does not read refuses all seven alike.
+It opens no store and no engine connection and makes no file. A link at `records`, at `blobs` or at one of the files
+that it reads is a failed read, and so is an entry of another kind than the name asks. Each case makes all of these
+reads, so a root that does not read refuses all seven alike.
 
 ## The values
 
@@ -80,7 +81,10 @@ entry, and a task that was cancelled ahead of a run.
 run's checkpoint entry ahead of the submit. So a wait reads a little above the true wait to the claim, and it ends at a first
 wake whose submit was refused.
 
-**A pause and a stop count as waits.** No stored row times either, so a wait that spans one holds it whole.
+**A pause and a stop count as waits, once they have ended.** No stored row times either, so a wait that spans one
+holds it whole. A pause that still stands when the service stops is not read. An event with no correlation that is taken in
+under it is bound to no task until the pause ends (`Kernel::bind_plan`), and an event with no task gives no wait. A root
+whose only events came in under a standing pause reads 0 for both values of the waits.
 
 **A task is late** from 60,000 ms behind its arrival up to its first run. 60 s is the plan's contention figure. A second in
 which three tasks are late counts once.
@@ -99,9 +103,11 @@ claims brings the count.
 **A later package that stores change sets** may change `cross_project_changes` by a ruling of its own. Today the value is the
 reading of ticket 607, a repeat whose report stands under another project.
 
-**What the values leave out:** an event bound to no task; a delivery's time in the spool; a task's later waits behind a park;
-the time behind the last stored event, for `runs_over_host`; a part line of the sink; a payload that is no JSON or holds
-neither member, which names no project; and allocated blocks, since a copy keeps lengths alone.
+**What the values leave out:** an event bound to no task; a delivery's time in the spool; a task's later waits
+behind a park; the time behind the last stored event, for `runs_over_host` and, where a task has no first run, for
+`contention_delay_s`, so ten bundles that arrive in one commit at a service that then claims none read 0; a part
+line of the sink; a payload that is no JSON or holds neither member, which names no project; and allocated blocks,
+since a copy keeps lengths alone.
 
 ## The two limits
 
@@ -128,20 +134,20 @@ as a child, with the variable naming a made root, stopped, or unset.
 | Case | What it holds |
 |---|---|
 | `a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error` | 2, 2 and 1 from the health document and the sink's lines, and the same from three children, with the streams apart and joined |
-| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task; a later event, a later run and an entry of another kind; an arrival 1 ms ahead of the window and one at its first bound; three tasks left out; an unclaimed task |
-| `the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds` | the rank and the rounding |
-| `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, and two tasks from ahead of the window whose waits pass its end |
-| `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s |
+| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task; one with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task |
+| `the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds` | the rank at eleven and at twenty tasks, and the rounding |
+| `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, a second span; two tasks from ahead of the window that never ran, and two whose first runs stand behind its end |
+| `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s; 0 while the pause stands |
 | `a_root_with_no_project_reads_0_for_each_measure_and_names_the_absent_kind` | the seven lines of such a root, and a root with no `triage` cursor |
-| `a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts` | a project's scope under another parent; a payload that is no JSON, one with neither member, and a part line |
-| `a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log` | each limit, one byte past it, and both stores above |
+| `a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts` | a project's scope under another parent and a scope below `triage` with no cursor; a payload that is no JSON, one with neither member, one with three names, and a part line |
+| `a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log` | each limit and one byte past it; the record store and two compartments above; a further file of `blobs` that is no compartment's |
 | `a_case_with_the_variable_unset_passes_and_prints_no_line` | the seven names |
-| `no_case_changes_a_byte_beneath_the_root_it_reads` | the names and bytes of every file ahead of the first child and behind each; no index file made; a commit in the log alone |
+| `no_case_changes_a_byte_beneath_the_root_it_reads` | the names and bytes of every file ahead of the first child and behind each, on a store at rest with no log and on one whose log holds a commit; no index file made; that commit is read |
 | `a_held_root_refuses_each_case_with_the_word_s_line` | the seven names, and `tod check` of the built binary |
-| `a_root_under_the_mark_of_a_restore_refuses_each_case` | a mark beside the root, beside a link and beside a link's target; an absent root |
+| `a_root_under_the_mark_of_a_restore_refuses_each_case` | a mark beside the root, beside a link and beside a link's target; an absent root; the word's own line on each |
 | `a_store_cut_short_and_a_sink_line_outside_its_form_refuse_each_case` | the seven names on both |
 | `a_stored_claim_refuses_the_case_of_the_relationships_alone` | the refusal, and six lines |
-| `a_root_that_does_not_read_is_refused_with_its_reason` | an undecoded row, a fault, eight lines outside the form beside one of the form, an absent sink, and an absent and a linked `blobs` and `records` |
+| `a_root_that_does_not_read_is_refused_with_its_reason` | a body and a kind that do not decode, a fault, an absent main file, nine lines outside the sink's form beside one of the form, an absent sink, an absent `blobs` and `records`, and a link at each of them, at the log and at a compartment |
 
 ## The sentences of landed entries that this change ends
 
@@ -177,17 +183,21 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 ## Limits
 
 - A case holds every decoded row and the sink's bytes in memory, and nothing bounds its time.
+- It runs neither the four reads of a pair nor the refusal of a rollback journal, which `tod check` makes. A root that the
+  word refuses by one of them can give a value here.
 - It compares no file with an earlier look at it. The lock keeps a start and each word off, and no other program.
 - It reads nothing across the stores and the sink. `tod check` does, so a copy is read by that word first.
 - A copy that an operator took under a running service can read and give a value.
 - The host needs procfs, as `tod check` does.
+- No case holds that the lock lasts to the last read, or that a mark laid behind the lock is read. `Stopped::read` borrows the
+  lock, and its paths go through the lock's descriptor, so a build that drops the lock ahead of the reads does not compile or
+  fails its opens.
 
 ## The ruling
 
-As built: the form goes to the decision panel at the draft, by the lead. It holds what each of the seven values reads and
-leaves out; the 0 with the member `absent`; the first run in the place of a claim's time, with a pause and a stop counted as
-waits and what an ordinary first burst reaches; the line and the refusals; the changed landed lines; and the two limits. The
-other form of the limits is 409,600,000 bytes, the budget of the bench measure `hot_bytes` for both stores together. The fixed
-mix's 100,000 events fill 382,185,472 of it, and no reading of a store stands behind it.
+As built: the form goes to the decision panel at the draft, by the lead. Its named points are the member `absent`, the
+first run in the place of a claim's time, the pauses and stops, what a first burst reaches, the refusals, the changed
+landed lines and the two limits. The other form of the limits is 409,600,000 bytes, the budget of the bench measure
+`hot_bytes` for both stores together. The fixed mix fills 382,185,472 of it, and no reading of a store stands behind it.
 
 The ruling with its date is added here ahead of the ready mark.

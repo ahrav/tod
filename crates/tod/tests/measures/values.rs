@@ -7,16 +7,17 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
     CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId,
-    EventKind, FencingToken, OperationId, PayloadRef, RunId, Scope, Serves, Task, TaskId,
+    EventKind, FencingToken, OperationId, PayloadRef, RunId, Scope, ScopeId, Serves, Task, TaskId,
     TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
 };
 use tod_destination_file::FileDestination;
 use tod_store_sqlite::FILE_NAME;
 
-use crate::reader::{COMPARTMENT_LIMIT, RECORDS_LIMIT};
-use crate::root::{BETA, NEW, Root, START, bundle, made, private, source};
+use crate::root::{ALPHA, BETA, NEW, Root, START, bundle, made, private, source};
 use crate::{of_two_projects, prints};
 
+const RECORDS_LIMIT: u64 = 58_277_888;
+const COMPARTMENT_LIMIT: u64 = 82_993_664;
 const DAY: u64 = 86_400_000;
 const AT: u64 = START + 2 * DAY;
 
@@ -90,7 +91,7 @@ impl<'r> Load<'r> {
     }
 
     fn ran(&mut self, arrival: u64, run: u64) -> TaskId {
-        let id = self.task(arrival, TaskState::Done, 2);
+        let id = self.task(arrival, TaskState::Done, 1);
         self.entry(id, "checkpoint", run);
         id
     }
@@ -112,17 +113,23 @@ fn the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run() {
     let delay = |value| prints(&data, "contention_delay_s", value);
     delay("0");
     let mut load = Load::new(&root);
-    let own = load.ran(AT, AT + 90_000);
+    load.ran(AT, AT + 90_000);
     load.plant();
     delay("90");
-    load.event(Some(own), AT + 30_000);
-    load.entry(own, "checkpoint", AT + 200_000);
+    let own = load.ran(AT + 30_000, AT + 200_000);
+    load.event(Some(own), AT);
+    load.event(Some(own), AT + 20_000);
+    load.entry(own, "checkpoint", AT + 90_000);
+    load.entry(own, "checkpoint", AT + 150_000);
     load.entry(own, "request", AT + 10_000);
     let start = AT + 30_000 - DAY;
-    load.ran(start - 1, AT);
-    load.task(AT - 500_000, TaskState::Cancelled, 1);
-    load.task(AT - 500_000, TaskState::Running, 2);
-    load.task(AT - 500_000, TaskState::Pending, 2);
+    let early = load.ran(start - 1, AT);
+    load.event(Some(early), start);
+    let (cancelled, running, pending) =
+        (TaskState::Cancelled, TaskState::Running, TaskState::Pending);
+    for (state, token) in [(cancelled, 0), (cancelled, 1), (running, 1), (pending, 1)] {
+        load.task(AT - 500_000, state, token);
+    }
     load.plant();
     delay("90");
     load.unclaimed(AT - 65_999);
@@ -138,14 +145,18 @@ fn the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run() {
 fn the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds() {
     let root = Root::new("values-rank");
     let mut load = Load::new(&root);
-    for wait in [91_000, 90_999]
-        .into_iter()
-        .chain((1..=18).map(|n| n * 1_000))
-    {
-        load.ran(AT, AT + wait);
-    }
-    load.plant();
-    prints(&root.data(), "contention_delay_s", "90");
+    let mut delay = |waits: &[u64], value| {
+        for wait in waits {
+            load.ran(AT, AT + wait);
+        }
+        load.plant();
+        prints(&root.data(), "contention_delay_s", value);
+    };
+    let seconds = |of: std::ops::RangeInclusive<u64>| of.map(|n| n * 1_000);
+    let eleven: Vec<_> = [91_000].into_iter().chain(seconds(1..=10)).collect();
+    delay(&eleven, "91");
+    let nine: Vec<_> = [90_999].into_iter().chain(seconds(11..=18)).collect();
+    delay(&nine, "90");
     root.finish();
 }
 
@@ -169,14 +180,26 @@ fn the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late() {
     load.ran(second, second + 130_999);
     load.plant();
     shared("70");
-    load.unclaimed(AT - 3 * DAY);
-    load.ran(AT - 2 * DAY, AT + 100_000);
+    let (first, second) = (first - 3_600_000, second - 3_600_000);
+    load.ran(first, first + 200_999);
+    load.ran(second, second + 130_999);
     load.plant();
-    shared("86400");
-    load.unclaimed(AT - 2 * DAY);
-    load.plant();
-    shared("86400");
+    shared("141");
     root.finish();
+    for (name, run) in [("values-unrun", None), ("values-past", Some(AT + 100_000))] {
+        let root = Root::new(name);
+        let mut load = Load::new(&root);
+        load.event(None, AT);
+        for arrival in [AT - 3 * DAY, AT - 2 * DAY] {
+            match run {
+                Some(run) => _ = load.ran(arrival, run),
+                None => load.unclaimed(arrival),
+            }
+        }
+        load.plant();
+        prints(&root.data(), "runs_over_host", "86400");
+        root.finish();
+    }
 }
 
 #[test]
@@ -192,12 +215,13 @@ fn each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_w
     root.append("triage", &bundle("2", 8));
     root.service(&[], Some(NEW)).idle();
     assert_eq!(root.rows(RecordKind::Event).len(), 2, "both are taken in");
+    let data = root.data();
+    prints(&data, "contention_delay_s", "0");
     root.clock.advance(90_000);
     pause(None);
     root.append("triage", &bundle("3", 9));
     root.run(&[], Some(NEW));
     assert_eq!(root.lines().len(), 3, "each bundle is judged");
-    let data = root.data();
     prints(&data, "contention_delay_s", "90");
     prints(&data, "runs_over_host", "30");
     root.finish();
@@ -247,16 +271,20 @@ fn deliver(root: &Root, kind: &str, payload: &str) {
 fn a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts() {
     let (root, _) = of_two_projects("values-projects");
     let data = root.data();
-    projects(&data, ["2", "2", "1"]);
+    let mut below = root.scope(ALPHA);
+    below.id = Load::new(&root).mint(ScopeId::mint);
+    below.scope = below.id;
+    root.put(Record::Scope(below));
     let mut moved = root.scope(BETA);
     moved.parent = Some(root.scope("intake").id);
     root.put(Record::Scope(moved));
     deliver(&root, "text", "no JSON");
     deliver(&root, "object", "{}");
+    deliver(&root, "three", r#"{"home":"a","cited":["b","c"]}"#);
     let sink = data.join(SINK);
     let part = fs::read_to_string(&sink).expect("the sink's lines") + "{\"key\":\"";
     fs::write(&sink, part).expect("a part line");
-    projects(&data, ["1", "2", "1"]);
+    projects(&data, ["1", "3", "2"]);
     root.finish();
 }
 
@@ -268,18 +296,23 @@ fn a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log() {
     let compartment = data.join(BLOBS).join(format!("{own}.db"));
     let records = data.join(RECORDS).join(FILE_NAME);
     let stores = [(compartment, COMPARTMENT_LIMIT), (records, RECORDS_LIMIT)];
-    let past = |(main, limit): &(PathBuf, u64), bytes: u64| {
+    let lay = |(main, limit): &(PathBuf, u64), bytes: u64| {
         let main = File::options().append(true).open(main).expect("the file");
         main.set_len(limit - 9 + bytes).expect("a store's length");
     };
     for store in &stores {
         fs::write(beside(&store.0, "-wal"), [0; 9]).expect("a log of 9 bytes");
         for (bytes, count) in [(0, "0"), (1, "1"), (0, "0")] {
-            past(store, bytes);
+            lay(store, bytes);
             prints(&data, "hot_bytes_over_limit", count);
         }
     }
-    stores.iter().for_each(|store| past(store, 1));
-    prints(&data, "hot_bytes_over_limit", "2");
+    stores.iter().for_each(|store| lay(store, 1));
+    for (name, count) in [("0a", "3"), ("LAYOUT-", "3")] {
+        let other = data.join(BLOBS).join(format!("{}.db", name.repeat(16)));
+        let other = File::create(other).expect("a further file");
+        other.set_len(COMPARTMENT_LIMIT + 1).expect("its length");
+        prints(&data, "hot_bytes_over_limit", count);
+    }
     root.finish();
 }

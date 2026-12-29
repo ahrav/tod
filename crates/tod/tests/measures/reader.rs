@@ -18,31 +18,32 @@ use crate::projects;
 
 const WINDOW_MS: u64 = 86_400_000;
 const LATE_MS: u64 = 60_000;
-pub const RECORDS_LIMIT: u64 = 58_277_888;
-pub const COMPARTMENT_LIMIT: u64 = 82_993_664;
+const RECORDS_LIMIT: u64 = 58_277_888;
+const COMPARTMENT_LIMIT: u64 = 82_993_664;
 const HELD: &str = "tod check: the root is not stopped: another process holds its lease";
 const UNOPENED: &str = "tod check: the stores did not open";
 
 struct Stopped {
     rows: Vec<Record>,
-    names: Vec<u64>,
+    project_counts: Vec<u64>,
     over_limit: u64,
 }
 
 pub fn line(measure: &str, root: &Path) -> Result<String, String> {
     let lock = lock(root)?;
-    let unread = |reason: String| format!("the root did not read: {reason}");
-    let stopped = Stopped::read(&lock.path()).map_err(unread)?;
-    let claimed = |row: &Record| matches!(row, Record::Claim(_));
+    let refused = |reason: String| format!("the root did not read: {reason}");
+    let stopped = Stopped::read(&lock).map_err(refused)?;
+    let counts = stopped.project_counts.iter();
     let mut absent = "";
     let value = match measure {
         "projects_onboarded" => stopped.onboarded(),
-        "projects_spanned" => stopped.names.iter().copied().max().unwrap_or(0),
-        "cross_project_changes" => stopped.names.iter().filter(|names| **names > 1).count() as u64,
-        "relationship_rediscoveries" if stopped.rows.iter().any(claimed) => {
-            return Err(unread("a stored claim".to_owned()));
-        }
+        "projects_spanned" => counts.copied().max().unwrap_or(0),
+        "cross_project_changes" => counts.filter(|count| **count > 1).count() as u64,
         "relationship_rediscoveries" => {
+            let mut rows = stopped.rows.iter();
+            if rows.any(|row| matches!(row, Record::Claim(_))) {
+                return Err(refused("a stored claim".to_owned()));
+            }
             absent = r#", "absent": "claim""#;
             0
         }
@@ -133,7 +134,7 @@ fn bytes(hex: &str) -> Option<Vec<u8>> {
     hex.as_bytes().chunks(2).map(byte).collect()
 }
 
-fn named(line: &str, ordinal: usize) -> Option<u64> {
+fn payload(line: &str, ordinal: usize) -> Option<Vec<u8>> {
     let (key, line) = line
         .strip_prefix(r#"{"key":""#)?
         .split_once(r#"","destination":""#)?;
@@ -144,32 +145,32 @@ fn named(line: &str, ordinal: usize) -> Option<u64> {
     let formed = bytes(key)?.len() == 32
         && bytes(hash)? == ContentHash::of(&payload).as_bytes()
         && receipt == format!("line-{ordinal}\"}}\n");
-    let judgment = serde_json::from_slice(&payload).unwrap_or_default();
-    formed.then_some(projects(&judgment) as u64)
+    formed.then_some(payload)
 }
 
-fn names(sink: &Path) -> Result<Vec<u64>, String> {
+fn project_counts(sink: &Path) -> Result<Vec<u64>, String> {
     let mut held = Vec::new();
     let read = open(sink, Metadata::is_file).and_then(|mut file| file.read_to_end(&mut held));
     read.map_err(|error| format!("the sink: {}", unread(error)))?;
-    let whole = held.iter().rposition(|byte| *byte == b'\n');
-    let whole = &held[..whole.map_or(0, |end| end + 1)];
-    let lines = whole.split_inclusive(|byte| *byte == b'\n').zip(1..);
-    let names = lines.map(|(line, ordinal)| {
+    let lines = held.split_inclusive(|byte| *byte == b'\n');
+    let whole = lines.filter(|line| line.ends_with(b"\n")).zip(1..);
+    let counts = whole.map(|(line, ordinal)| {
         let line = str::from_utf8(line).ok();
-        let names = line.and_then(|line| named(line, ordinal));
-        names.ok_or_else(|| format!("line {ordinal} of the sink stands outside its form"))
+        let payload = line.and_then(|line| payload(line, ordinal));
+        let judgment = payload.map(|bytes| serde_json::from_slice(&bytes).unwrap_or_default());
+        let count = judgment.map(|judgment| projects(&judgment) as u64);
+        count.ok_or_else(|| format!("line {ordinal} of the sink stands outside its form"))
     });
-    names.collect()
+    counts.collect()
 }
 
 fn length(main: &Path) -> Result<u64, String> {
-    let mut length = 0;
-    for path in [main, &stores::beside(main, "-wal")] {
-        let found = present(fs::symlink_metadata(path))?;
-        length += found.map_or(0, |found| found.len());
-    }
-    Ok(length)
+    let read = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(found) if !found.is_file() => Err(ErrorKind::InvalidInput.into()),
+        found => found.map(|found| found.len()),
+    };
+    let log = present(read(&stores::beside(main, "-wal")))?;
+    Ok(read(main).map_err(unread)? + log.unwrap_or(0))
 }
 
 fn over_limit(records: &Path, blobs: &Path) -> Result<u64, String> {
@@ -189,7 +190,8 @@ fn least(times: &mut BTreeMap<TaskId, u64>, task: TaskId, at: u64) {
 }
 
 impl Stopped {
-    fn read(data: &Path) -> Result<Self, String> {
+    fn read(lock: &Lock) -> Result<Self, String> {
+        let data = lock.path();
         let dir = |name| open(&data.join(name), Metadata::is_dir);
         let records = present(dir(RECORDS))?.ok_or("no record store")?;
         let main = stores::path_of(&records).join(FILE_NAME);
@@ -197,7 +199,7 @@ impl Stopped {
         let blobs = dir(BLOBS).map_err(unread)?;
         Ok(Self {
             rows,
-            names: names(&data.join(SINK))?,
+            project_counts: project_counts(&data.join(SINK))?,
             over_limit: over_limit(&main, &stores::path_of(&blobs))?,
         })
     }
@@ -218,8 +220,7 @@ impl Stopped {
         cursors.values().filter(below).count() as u64
     }
 
-    /// `waits` returns the greatest time of a stored event, then the span of each wait that the measures read.
-    fn waits(&self) -> (u64, Vec<Range<u64>>) {
+    fn window_and_waits(&self) -> (Range<u64>, Vec<Range<u64>>) {
         let (mut arrivals, mut runs) = (BTreeMap::new(), BTreeMap::new());
         let (mut unclaimed, mut end) = (BTreeSet::new(), 0);
         let checkpoint = TraceLabel::Checkpoint.kind();
@@ -229,8 +230,9 @@ impl Stopped {
                 Record::Event(event) => {
                     let at = event.created_at.as_millis();
                     end = end.max(at);
-                    let task = event.task.into_iter();
-                    task.for_each(|task| least(&mut arrivals, task, at));
+                    if let Some(task) = event.task {
+                        least(&mut arrivals, task, at);
+                    }
                 }
                 Record::TraceEntry(entry) if entry.kind == checkpoint => {
                     least(&mut runs, entry.task, entry.created_at.as_millis());
@@ -246,12 +248,13 @@ impl Stopped {
             let until = run.or_else(|| unclaimed.contains(&task).then_some(end));
             until.map(|until| arrival..until)
         };
-        (end, arrivals.into_iter().filter_map(wait).collect())
+        let waits = arrivals.into_iter().filter_map(wait).collect();
+        (end.saturating_sub(WINDOW_MS)..end, waits)
     }
 
     fn contention_delay_ms(&self) -> u64 {
-        let (end, mut waits) = self.waits();
-        waits.retain(|wait| wait.start >= end.saturating_sub(WINDOW_MS));
+        let (window, mut waits) = self.window_and_waits();
+        waits.retain(|wait| wait.start >= window.start);
         let delays = waits.iter().map(|wait| wait.end.saturating_sub(wait.start));
         let mut delays: Vec<_> = delays.collect();
         delays.sort_unstable();
@@ -260,22 +263,21 @@ impl Stopped {
     }
 
     fn shared_late_ms(&self) -> u64 {
-        let (end, waits) = self.waits();
-        let start = end.saturating_sub(WINDOW_MS);
+        let (window, waits) = self.window_and_waits();
         let mut edges = Vec::new();
         for wait in waits {
-            let late = start.max(wait.start + LATE_MS)..end.min(wait.end);
-            if !late.is_empty() {
-                edges.extend([(late.start, 1), (late.end, -1)]);
+            let span = window.start.max(wait.start + LATE_MS)..window.end.min(wait.end);
+            if !span.is_empty() {
+                edges.extend([(span.start, 1), (span.end, -1)]);
             }
         }
         edges.sort_unstable();
-        let (mut late, mut since, mut shared) = (0, 0, 0);
+        let (mut tasks_late, mut since, mut shared) = (0, 0, 0);
         for (at, step) in edges {
-            if late > 1 {
+            if tasks_late > 1 {
                 shared += at - since;
             }
-            (late, since) = (late + step, at);
+            (tasks_late, since) = (tasks_late + step, at);
         }
         shared
     }

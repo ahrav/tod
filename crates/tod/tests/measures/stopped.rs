@@ -17,6 +17,7 @@ use crate::{NAMES, of_two_projects, prints, ran, refuses};
 const HELD: &str = "tod check: the root is not stopped: another process holds its lease";
 const UNOPENED: &str = "tod check: the stores did not open";
 const UNREAD: &str = "the root did not read: ";
+const LINKED: &str = "a read failed: filesystem loop or indirection limit (e.g. symlink loop)";
 
 fn main_file(data: &Path) -> PathBuf {
     data.join(RECORDS).join(FILE_NAME)
@@ -34,6 +35,17 @@ fn logged(data: &Path, commit: impl FnOnce()) {
     let read = engine.query_row("SELECT count(*) FROM record", [], |_| Ok(()));
     read.expect("a read that attaches the connection");
     commit();
+}
+
+#[cfg(feature = "listener-https")]
+fn word_ends(root: &Path, status: i32, line: &str) {
+    let mut word = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+    let ran = word.arg("check").arg(root).output().expect("the word runs");
+    let told = String::from_utf8(ran.stderr).expect("a text");
+    assert_eq!(
+        (ran.status.code(), told),
+        (Some(status), format!("{line}\n"))
+    );
 }
 
 fn beneath(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -63,20 +75,25 @@ fn no_case_changes_a_byte_beneath_the_root_it_reads() {
     let root = Root::new("stopped-bytes");
     let data = root.data();
     root.gain(&BOTH);
+    let unchanged = || {
+        let ahead = beneath(&data);
+        for measure in NAMES {
+            assert!(ran(measure, Some(&data)).0, "{measure}");
+            assert!(beneath(&data) == ahead, "{measure} changed the root");
+        }
+        ahead
+    };
     change(&data, "PRAGMA wal_checkpoint(TRUNCATE)");
-    prints(&data, "projects_onboarded", "2");
-    let main = fs::read(main_file(&data)).expect("the main file");
+    let rested = unchanged();
+    let [log, index] = ["-wal", "-shm"].map(|suffix| beside(&main_file(&data), suffix));
+    assert!(!rested.contains_key(&log), "a store at rest has no log");
     let mut moved = root.scope(BETA);
     moved.parent = None;
     logged(&data, || root.put(Record::Scope(moved)));
-    let index = beside(&main_file(&data), "-shm");
     fs::remove_file(&index).expect("the index file goes");
-    let ahead = beneath(&data);
-    assert_eq!(ahead[&main_file(&data)], main, "the commit is in the log");
-    for measure in NAMES {
-        assert!(ran(measure, Some(&data)).0, "{measure}");
-        assert!(beneath(&data) == ahead, "{measure} changed the root");
-    }
+    let logged = unchanged();
+    let main = main_file(&data);
+    assert!(logged[&main] == rested[&main], "the commit is in the log");
     assert!(!index.exists(), "no index file is made");
     prints(&data, "projects_onboarded", "1");
     root.finish();
@@ -91,16 +108,7 @@ fn a_held_root_refuses_each_case_with_the_word_s_line() {
         assert_eq!(refuses(&data, measure), HELD, "{measure}");
     }
     #[cfg(feature = "listener-https")]
-    {
-        let mut word = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
-        let word = word
-            .arg("check")
-            .arg(&data)
-            .output()
-            .expect("the word runs");
-        let told = String::from_utf8(word.stderr).expect("a text");
-        assert_eq!((word.status.code(), told), (Some(3), format!("{HELD}\n")));
-    }
+    word_ends(&data, 3, HELD);
     drop(lock);
     prints(&data, "projects_onboarded", "0");
     root.finish();
@@ -121,11 +129,15 @@ fn a_root_under_the_mark_of_a_restore_refuses_each_case() {
         for measure in NAMES {
             assert_eq!(refuses(named, measure), UNOPENED, "{measure}");
         }
+        #[cfg(feature = "listener-https")]
+        word_ends(named, 1, UNOPENED);
         fs::remove_file(mark).expect("the mark goes");
     }
     let absent = root.place().join("absent");
     let told = format!("{UNOPENED}: the root: entity not found");
     assert_eq!(refuses(&absent, "projects_onboarded"), told);
+    #[cfg(feature = "listener-https")]
+    word_ends(&absent, 1, &told);
     root.finish();
 }
 
@@ -197,6 +209,10 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
             "an undecoded row",
         ),
         (
+            "UPDATE record SET kind = 99 WHERE kind = 2",
+            "an undecoded row",
+        ),
+        (
             "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema
              WHERE name = 'record_delivery') WHERE name = 'record_wait_task'",
             "a fault of the walk: tree=record_wait_task page=2",
@@ -206,6 +222,13 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
         told(reason);
         fs::write(&main, &whole).expect("the main file");
     }
+    let log = beside(&main, "-wal");
+    symlink("store.db", &log).expect("a link at the log's name");
+    told(LINKED);
+    fs::remove_file(&log).expect("the link goes");
+    fs::remove_file(&main).expect("the main file goes");
+    told("no record store");
+    fs::write(&main, &whole).expect("the main file");
     let sink = data.join(SINK);
     let lines = fs::read_to_string(&sink).expect("the sink's lines");
     let last = lines.lines().last().expect("a line");
@@ -218,6 +241,7 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
         last.to_owned(),
         third.replace(r#""key""#, r#""kei""#),
         third.replace(r#""key":""#, r#""key":"00"#),
+        third.replace(r#""destination":""#, r#""destination":"0"#),
         third.replace(payload, &format!("{payload}0")),
         third.replace(payload, &format!("{payload}00")),
         third.replace(payload, &format!("{payload}7B")),
@@ -226,6 +250,11 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
         fs::write(&sink, format!("{lines}{line}\n")).expect("a further line");
         told("line 3 of the sink stands outside its form");
     }
+    let linked = data.join(BLOBS).join(format!("{}.db", "0a".repeat(16)));
+    symlink("LAYOUT", &linked).expect("a link at a compartment's name");
+    fs::write(&sink, &lines).expect("the sink's own lines");
+    told("a read failed: invalid input parameter");
+    fs::remove_file(&linked).expect("the link goes");
     fs::remove_file(&sink).expect("the sink goes");
     told("the sink: a read failed: entity not found");
     fs::write(&sink, lines).expect("the sink");
@@ -236,7 +265,7 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
         fs::rename(data.join(part), data.join("aside")).expect("a part goes");
         told(reason);
         symlink("aside", data.join(part)).expect("a link at its name");
-        told("a read failed: filesystem loop or indirection limit (e.g. symlink loop)");
+        told(LINKED);
         fs::remove_file(data.join(part)).expect("the link goes");
         fs::rename(data.join("aside"), data.join(part)).expect("the part is back");
     }
