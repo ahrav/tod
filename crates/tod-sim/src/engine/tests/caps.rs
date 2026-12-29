@@ -1,14 +1,17 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::Tally;
+use tod_core::records::Key;
 
 use super::{
-    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, RecordStore, SlotId, arrival, execute,
-    hold, one_arrival, run_handle, scenario, script, source, violation, wrappers,
+    CASE, Did, FailureId, Hooks, Oracle, Phase, Push, RecordKind, RecordStore, Role, SlotContext,
+    SlotId, arrival, execute, hold, one_arrival, run_handle, scenario, script, source, violation,
+    wrappers,
 };
-use crate::liveness::{LOCAL_BOUND, RUN_BOUND};
-use crate::ports::Verb;
+use crate::liveness::{LOCAL_BOUND, PASS_CREDIT, RUN_BOUND};
+use crate::ports::{Grant, Verb};
 use crate::report::Failure;
 
 #[test]
@@ -399,4 +402,148 @@ fn a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied() {
             );
         }
     }
+}
+
+fn rungs(ctx: &SlotContext) -> Vec<Key> {
+    let ladders = ctx.world().ladders().iter().flatten();
+    ladders.copied().map(Key::Scope).collect()
+}
+
+fn read_rows(ctx: &mut SlotContext, ports: &Ports, keys: &[Key]) {
+    let read = ctx.call(Verb::Intake(source(0)), None, |_| {
+        for key in keys {
+            let held = ports.record_store.get(key).expect("a read");
+            held.expect("a stored row");
+        }
+        Ok(())
+    });
+    read.expect("the verb returns");
+}
+
+fn scan_to_the_cap(ports: &Ports) {
+    let mut scans = 0..3 * RUN_BOUND;
+    let end = scans.find(|_| ports.record_store.scan(RecordKind::Task).is_err());
+    assert!(end.is_some(), "the cap ends the scans");
+}
+
+fn credit(slots: Vec<Vec<Box<dyn Role>>>, seed: u64, hooks: Hooks) -> u32 {
+    let mut setup = scenario(slots, vec![]);
+    setup.fixture.ladders = vec![2, 1];
+    setup.profile.drawn_crashes = false;
+    let (report, _) = execute(setup, CASE, seed, Oracle::Off, hooks);
+    let calls = report.fault_calls + report.liveness_calls;
+    let detail = report.failure.expect("the cap ends the run").detail;
+    let cap = format!("the run reached its cap of {calls} port calls across both phases");
+    assert!(detail.starts_with(&cap), "{calls} calls: {detail}");
+    assert!(!detail.contains("pass credit"), "{detail}");
+    calls - RUN_BOUND
+}
+
+#[test]
+fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
+    let rows: [(&[&[usize]], u32, &str); 4] = [
+        (&[&[0, 1, 2]], 3, "each rung once"),
+        (&[&[0, 0]], 1, "a rung twice in one verb"),
+        (&[&[0, 0], &[0]], 2, "the rung in the slot's next verb"),
+        (&[&[3, 4, 5]], 0, "the sources' scopes and the root"),
+    ];
+    for (verbs, credited, row) in rows {
+        let (hooks, cell) = run_handle();
+        let role = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let mut scopes = rungs(ctx);
+            let store = ctx.world().host().record_store();
+            let stored = store.scan(RecordKind::Scope).expect("a scan");
+            let keys = stored.iter().map(|row| row.record().key());
+            let others: Vec<Key> = keys.filter(|key| !scopes.contains(key)).collect();
+            assert_eq!(others.len(), 3, "the root and a scope for each source");
+            scopes.extend(others);
+            for verb in verbs {
+                let read: Vec<Key> = verb.iter().map(|at| scopes[*at].clone()).collect();
+                read_rows(ctx, &ports, &read);
+            }
+            scan_to_the_cap(&ports);
+            Ok(Did::Acted)
+        });
+        assert_eq!(credit(vec![vec![role]], 0, hooks), credited, "{row}");
+    }
+}
+
+#[test]
+fn a_nested_verb_of_another_slot_leaves_the_outer_verb_s_second_read_of_a_rung_uncredited() {
+    const OUTER_READ: u8 = 1;
+    const INNER_ENDED: u8 = 2;
+    for (seed, inner_reads) in [(1, 0), (1, 1), (6, 0), (6, 1)] {
+        let (mut hooks, cell) = run_handle();
+        hooks.forced = Some(Box::new(|_, _| Some(Grant::Proceed)));
+        let stage = Arc::new(AtomicU8::new(0));
+        let (inner_cell, seen) = (Arc::clone(&cell), Arc::clone(&stage));
+        let outer = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let rung = rungs(ctx).remove(0);
+            let read = ctx.call(Verb::Intake(source(0)), None, |_| {
+                ports.record_store.get(&rung).expect("the first read");
+                stage.store(OUTER_READ, Ordering::Relaxed);
+                while stage.load(Ordering::Relaxed) != INNER_ENDED {
+                    let scanned = ports.record_store.scan(RecordKind::Task);
+                    scanned.expect("slot 1 nests ahead of the cap");
+                }
+                ports.record_store.get(&rung).expect("the second read");
+                Ok(())
+            });
+            read.expect("the outer verb returns");
+            scan_to_the_cap(&ports);
+            Ok(Did::Acted)
+        });
+        let inner = script(move |ctx| {
+            if seen.load(Ordering::Relaxed) != OUTER_READ {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&inner_cell, ctx, SlotId(1));
+            let rungs = rungs(ctx);
+            read_rows(ctx, &ports, &rungs[..inner_reads]);
+            seen.store(INNER_ENDED, Ordering::Relaxed);
+            Ok(Did::Acted)
+        });
+        let credited = credit(vec![vec![outer], vec![inner]], seed, hooks);
+        let reads = u32::try_from(inner_reads).expect("a count") + 1;
+        assert_eq!(credited, reads, "seed {seed}, {inner_reads} nested reads");
+    }
+}
+
+fn credit_across_the_phases(verbs: u32, fault_calls: u32) -> u32 {
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        let run = hold(&cell, "run").upgrade().expect("a live run");
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let rungs = rungs(ctx);
+        if ctx.phase() == Phase::Fault {
+            for _ in 0..verbs {
+                read_rows(ctx, &ports, &rungs);
+            }
+            for _ in run.spent()..fault_calls {
+                let scanned = ports.record_store.scan(RecordKind::Task);
+                scanned.expect("a scan below the cap");
+            }
+            return Ok(Did::Idle);
+        }
+        let bound = run.liveness_bound();
+        read_rows(ctx, &ports, &rungs[..1]);
+        assert_eq!(run.liveness_bound(), bound, "the liveness phase's bound");
+        scan_to_the_cap(&ports);
+        Ok(Did::Idle)
+    });
+    credit(vec![vec![role]], 0, hooks)
+}
+
+#[test]
+fn a_rung_read_in_the_liveness_phase_raises_the_cap_and_leaves_the_phase_s_bound() {
+    assert_eq!(credit_across_the_phases(0, RUN_BOUND - 1), 1);
+}
+
+#[test]
+fn the_credit_of_a_run_s_rungs_stops_at_the_ceiling_across_both_phases() {
+    let verbs = PASS_CREDIT / 3 + 1;
+    let below = RUN_BOUND + PASS_CREDIT - 1;
+    assert_eq!(credit_across_the_phases(verbs, below), PASS_CREDIT);
 }

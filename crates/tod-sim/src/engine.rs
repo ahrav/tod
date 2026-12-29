@@ -91,6 +91,8 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
+    /// `rungs` records each ladder `ScopeId` that this flight reads as the sole row key of a `Reading`.
+    rungs: BTreeSet<ScopeId>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -278,6 +280,8 @@ struct Core {
     /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
+    /// `rung_credit` counts the inserts into each flight's `rungs`, up to `PASS_CREDIT`.
+    rung_credit: u32,
     passed_claims: [BTreeMap<TaskId, u32>; 2],
     /// `late_first[phase]` holds each task whose first claim in `passed_claims[phase]` was counted with `claiming_pass` false.
     late_first: [BTreeSet<TaskId>; 2],
@@ -634,6 +638,7 @@ fn launch(
         credit: [0; 2],
         landed_credit: [0; 2],
         passed_credit: [0; 2],
+        rung_credit: 0,
         passed_claims: Default::default(),
         late_first: Default::default(),
         guarded: [None; 2],
@@ -778,7 +783,10 @@ impl Run {
             return true;
         }
         let [fault, liveness] = core.credit;
-        let cap = RUN_BOUND.saturating_add(fault).saturating_add(liveness);
+        let cap = RUN_BOUND
+            .saturating_add(fault)
+            .saturating_add(liveness)
+            .saturating_add(core.rung_credit);
         let mut clipped = core.landed_credit.map(|landed| landed > PASS_CREDIT);
         let mut guarded = core.guarded;
         let mut detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
@@ -1716,16 +1724,23 @@ impl Engine for Run {
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         let core = &mut *self.core();
-        if !core.flights.contains_key(&slot) {
+        let Some(flight) = core.flights.get_mut(&slot) else {
             return;
-        }
+        };
+        let ladders = self.world.ladders();
         let mut held = core.windows.get_mut(&slot).into_iter().flatten();
         let held = held.find(|held| held.ground.stage() == Stage::Size);
         let sought = core.sought.get_mut(&slot);
-        if held.is_none() && sought.is_none() {
+        if held.is_none() && sought.is_none() && ladders.is_empty() {
             return;
         }
         let reading = read();
+        if let [(Key::Scope(scope), _)] = reading.rows.as_slice()
+            && ladders.iter().any(|rungs| rungs.contains(scope))
+            && flight.rungs.insert(*scope)
+        {
+            core.rung_credit = PASS_CREDIT.min(core.rung_credit + 1);
+        }
         if let Some(held) = held {
             held.read(&reading);
         }
@@ -2328,6 +2343,7 @@ impl Engine for Run {
             backlog: 0,
             marked: None,
             completion_pending,
+            rungs: BTreeSet::new(),
         };
         core.flights.insert(slot, flight);
     }
