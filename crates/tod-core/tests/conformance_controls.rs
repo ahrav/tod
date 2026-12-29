@@ -1169,6 +1169,16 @@ mod conformance {
         }
 
         #[test]
+        fn suite_states_the_broken_rules_sentence_in_its_refusal() {
+            let set = only(FILES[1], Some("find-source-in-part"));
+            let factory = wrong(part_as_whole, reads);
+            refuses(
+                "a part is never handed on as the whole: cases/outcomes.json find-source-in-part f2",
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        #[test]
         fn suite_refuses_a_view_that_holds_a_fixtures_token() {
             const TOKEN: &str = "vexaqu7z";
             fn token() -> tod_core::ports::retrieval::View {

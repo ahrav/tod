@@ -45,8 +45,8 @@ stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, t
   `suite_refuses_a_view_that_holds_a_fixtures_token` plants the token in a `Behind` view and in a `Current` view, once in
   the cover of a Find and once in the content of a Read; the `Current` view of the Find stands under a `Part` cover.
 - `Rule::sentence`, `1872:13` as `""` and as `"xyzzy"`: `each_row_of_the_contracts_rule_table_gives_its_rules_sentence`
-  compares the sentence of each of the 24 rule words with the table in `fixtures/retrieval/v1/README.md`. The controls
-  that ask `sentence` for their expected text show that the suite prints it.
+  compares the sentence of each of the 24 rule words with the table in `fixtures/retrieval/v1/README.md`, and
+  `suite_states_the_broken_rules_sentence_in_its_refusal` spells one sentence as a literal in the suite's refusal.
 - `conformance` of `search.rs`, `61:32` as `>>`: `suite_indexes_each_text_under_ids_drawn_from_its_run`.
 - `conformance` of `task_engine.rs`, `53:32` as `>>`: `suite_leaves_each_task_held_by_a_worker_drawn_from_its_run`.
 
