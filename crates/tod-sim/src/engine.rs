@@ -280,7 +280,8 @@ struct Core {
     /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
-    /// `rung_credit` counts the inserts into each flight's `rungs`, up to `PASS_CREDIT`.
+    /// `rung_credit` counts the inserts into each flight's `rungs`, up to `PASS_CREDIT`. `Run::fail_at_bound` adds
+    /// `rung_credit` to the run's cap; the liveness phase retains its own bound.
     rung_credit: u32,
     passed_claims: [BTreeMap<TaskId, u32>; 2],
     /// `late_first[phase]` holds each task whose first claim in `passed_claims[phase]` was counted with `claiming_pass` false.
@@ -1735,6 +1736,7 @@ impl Engine for Run {
             return;
         }
         let reading = read();
+        // A `Reading` with a single `Key::Scope` row identifies a `get` on that scope.
         if let [(Key::Scope(scope), _)] = reading.rows.as_slice()
             && ladders.iter().any(|rungs| rungs.contains(scope))
             && flight.rungs.insert(*scope)
