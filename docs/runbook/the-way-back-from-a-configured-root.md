@@ -21,7 +21,11 @@ be two builds. A `tod` of a build ahead of issue 587's change does not refuse a 
 that point 1 names, where the spool alone holds the append: at act 4 behind the compare it empties that log, and
 `unread=0` can then read as the good end over an answered append that it left out
 (`docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; read in the code at
-`1fd9b06ac0a4` and in that entry, not played).
+`1fd9b06ac0a4` and in that entry, not played). A `tod` of a build ahead of issue 577's change does not refuse a root
+whose record store's log holds a later commit behind a frame that fails: it serves the root without the commits behind
+that frame and empties that log at its first word, and this page did not read what the word of act 4 behind the compare
+prints on such a root (`docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`; read in the
+code at `b33dc966758e` and in that entry, not played).
 
 `systemctl show -p WorkingDirectory <unit>` prints `<root>` for the standing unit and another directory, `<new>`, for the
 new unit. At anything else, stop. Step 1's last command on the standing unit prints `MainPID=0` with
@@ -386,7 +390,8 @@ XFS, each of the three roots once.
 **Not played:** the page as worded; the current process's journal on entry with the unit running; the stop without a
 live zero for `triage.unread`; an occupied destination key; a start on a root whose spool's log is in the state that
 point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change; a start on a root
-whose record store's log is in the state that point 1 names;
+whose record store's log is in the state that point 1 names, and act 4 behind the compare on such a root by a build
+ahead of issue 577's change;
 the reads of the deployment's record and of the two health
 files; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root; a pause said through the running service; a
 pause that someone else set or that was lifted; a configured root that serves on behind a refused start; a drain that did
