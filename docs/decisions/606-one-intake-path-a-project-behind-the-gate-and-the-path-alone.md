@@ -314,4 +314,9 @@ acknowledge the deliveries, stop it, and retry replace-spool`.
 
 As built: the form in this pull request goes to the decision panel at the draft. It holds the path's rule with its
 endpoint and the widened sentences above, the held body's key, the launch's check and the lines that show a project's
-source. Its ruling is open. The pull request stays a draft until this file holds the ruling with its date.
+source.
+
+Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `582b894642ad`. One passed it as built,
+at the lead's default on each of the ten named points. The other voted for one change: the six measures of base and head
+stand in the pull request before it lands. They stand in its description, read on the bench host at `10f9c96b6b51` and
+`582b894642ad`, each the same or better. The lead ruled the form admitted as built, with that change made.
