@@ -27,10 +27,11 @@ reach the made root ahead of the first post, and a wrong front costs one `tod st
 **3. The rows of a source are read in the health document.** The ticket's text says "health file" for the list of the
 sources and for `accepted`, `pending` and `unread`. By `crates/tod/src/serve/health.rs` the file `health.json` holds
 none of them (`HealthFile::line`), and the answer of `GET /v1/health` holds all (`HealthFile::listing`). The page reads
-the document, compares its `pid` with the unit's, and asks in condition 4 that the front hands its health path to the
-made root's unit too. The ticket names the intake and operator paths alone. No landed line gives a command for that
-signed read, and the page says so. `tod status` prints `pending` of each source and stands as a second read of that one
-figure.
+the document and compares its `pid` with the unit's. For this read and for the forwarded `tod status`, condition 4 also
+asks that the host's identity may call the front's operator and health paths, and that the front hands its health path to
+the made root's unit. The ticket names the intake path for the identity and the intake and operator paths for the unit.
+No landed line gives a command for that signed read, and the page says so. `tod status` prints `pending` of each source
+and stands as a second read of that one figure.
 
 **4. The failing run is seed 59079 at the commit that the seed list names.** The copy takes the port's file from the
 default branch whole, since `finding` is absent at that commit. It takes the producer's lines as a change. The fallback,

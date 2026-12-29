@@ -34,7 +34,7 @@ page's lines were read on.
 
 On the lane's host, in a clone of the repository:
 
-    at=0507a1da1332dfeee5667a48c8eb2a883de16310 && work=$(mktemp -d "${TMPDIR:-/var/tmp}/failure-XXXXXX") && echo "$at $work"
+    commit=0507a1da1332dfeee5667a48c8eb2a883de16310 && work=$(mktemp -d "${TMPDIR:-/var/tmp}/failure-XXXXXX") && echo "$commit $work"
 
 On the host of each made root, behind its first start:
 
@@ -54,17 +54,17 @@ last column. All but condition 3 stand ahead of act 4, and condition 3 stands be
 | 1 | A directory that a sender reads stands, and the bundle file of act 2 can be laid into it. The runs of the simulation whose failures the deployment is to hold pass `--bundles` with it and `--build` with their commit's id. | not read |
 | 2 | The sender writes one event file for each bundle file it reads and says a line where it read none. A file it cannot parse fails no other file's send. | not read |
 | 3 | The sender's record tells an event file that was written from an event that a region took, the second by the `202` line of the carry word's record in that region. | not read |
-| 4 | On a host of each region the event files stand in a local directory, copied there under the identity that the host runs under. That identity may call the front's intake path. The front hands its intake, operator and health paths to the made root's unit alone while the play runs. `TOD_FRONT` and `TOD_FRONT_REGION` are set where the word runs, and `TOD_FRONT_FOR` names the made root's `<data>` where a word on that root runs. | not read |
+| 4 | On a host of each region the event files stand in a local directory, copied there under the identity that the host runs under. That identity may call the front's intake, operator and health paths. The front hands its intake, operator and health paths to the made root's unit alone while the play runs. `TOD_FRONT` and `TOD_FRONT_REGION` are set where the word runs, and `TOD_FRONT_FOR` names the made root's `<data>` where a word on that root runs. | not read |
 | 5 | The deployment states who may write an event file where the hosts copy from. That party sends under the feed word `dst`, and "which sender may use the feed word `dst` is a deployment's condition" (`docs/decisions/521-a-bundle-s-finding-is-an-id-of-its-build-seed-and-invariant.md`). | not read |
 
 ## Act 1. The failing run (the lane)
 
 *Not played.* The seed list records seed 59079 of the case `sim::i2::one_action_one_write_across_workers` as failed with
-`end_work(I6.i)` at the commit that `at` names, and as passing behind a later change (`sim/seeds.txt`). So the run is
+`end_work(I6.i)` at the commit that `commit` names, and as passing behind a later change (`sim/seeds.txt`). So the run is
 taken on a scratch copy of that commit, with the port's file of the default branch and the producer's own lines over it:
 
     git fetch origin main && producer=$(git log -1 --first-parent --diff-filter=A --format=%H origin/main -- crates/tod-sim/src/bundle.rs) && git show -s --format='%H %s' "${producer:?}"
-    git worktree add --detach "${work:?}/copy" "${at:?}"
+    git worktree add --detach "${work:?}/copy" "${commit:?}"
     port=crates/tod-core/src/ports/failure_bundles.rs && git show "origin/main:$port" > "$work/copy/$port"
     git diff "$producer^1" "$producer" -- crates/tod-sim/src | git -C "$work/copy" apply
     cd "$work/copy" && cargo build --release --locked --bin tod-sim
@@ -74,7 +74,7 @@ is copied whole, since `lib.rs` and `report.rs` of the simulation differ between
 Good end: each command ends at status 0. Then the run:
 
     mkdir "$work/bundles"
-    cargo run --release --locked --bin tod-sim -- --seed 59079 --case sim::i2::one_action_one_write_across_workers --build "$at" --bundles "$work/bundles"; echo $?
+    cargo run --release --locked --bin tod-sim -- --seed 59079 --case sim::i2::one_action_one_write_across_workers --build "$commit" --bundles "$work/bundles"; echo $?
 
 - **Good end:** status 1. The report line opens with
   `tod-sim case=sim::i2::one_action_one_write_across_workers seed=59079 ` and holds `verdict=fail:end_work(I6.i)`, and
@@ -108,11 +108,11 @@ file, so it was run ahead of the play. It gave
 
 ## Act 3. The control (the lane)
 
-*Not played.* Seed 177 is the first of the seed list at that commit, and that commit's checks replay each listed seed for
-every case:
+*Not played.* In `$work/copy`. Seed 177 is the first of the seed list at that commit, and that commit's checks replay
+each listed seed for every case:
 
     ls -lA --full-time "${work:?}/bundles"
-    cargo run --release --locked --bin tod-sim -- --seed 177 --case sim::i2::one_action_one_write_across_workers --build "$at" --bundles "$work/bundles"; echo $?
+    cargo run --release --locked --bin tod-sim -- --seed 177 --case sim::i2::one_action_one_write_across_workers --build "$commit" --bundles "$work/bundles"; echo $?
     ls -lA --full-time "$work/bundles"
 
 Good end: status 0 with `verdict=pass`, and the two listings are equal. At any other end the play stops.
@@ -175,7 +175,7 @@ the command of `the-carry-word.md`, which prints the front and its region too. T
     cat "$events.carried"
     b3sum --no-names "<event file>"
 
-- `sha256sum` prints one line, with the sum of act 4. At another sum or a second line stop ahead of the word.
+- `sha256sum` prints one line, with the sum of act 4. At another sum or a second line the play stops ahead of the word.
 - The word ends at status 0 with `carry files=1 retired=0 posted=1 accepted=1 refused=0 left=0`.
 - The record holds two lines: `tod-carry 1 <address> <region>`, and `202 <digest> <path>` with the digest that `b3sum`
   prints. Write the digest down.
@@ -183,9 +183,9 @@ the command of `the-carry-word.md`, which prints the front and its region too. T
   is of the loop's last pass, so where it reads 0, read it once more.
 
 This is the first call of the word over the network to a deployment's front. Write down the client's version and each
-end that was not the good one. At another end read the cause in the table of step 1 of `the-carry-word.md`, and stop: at
-`no answer was read` the event may stand at the service, and a second post takes a second position of the spool, which
-act 6 counts.
+end that was not the good one. At another end read the cause in the table of step 1 of `the-carry-word.md`, and the play
+stops: at `no answer was read` the event may stand at the service, and a second post takes a second position of the
+spool, which act 6 counts.
 
 ## Act 7. The route, while the unit runs (the operator)
 
@@ -218,7 +218,8 @@ write to it, so from here on it is a copy to read and none to lay. Never read th
 
     copy="$data-aside-${at:?}" && test -f "$copy/records/store.db" && test -f "$copy/spool/spool.db" && test -d "$copy/blobs" && echo "$copy"
 
-Here `at` is the time that the page of a copy sets. Take the first command of step 4 to its good end, and then:
+Here `at` is the time that the page of a copy sets. Take the first command of step 4 to its good end, and then the four
+reads:
 
 1. The event:
 
@@ -247,9 +248,9 @@ Here `at` is the time that the page of a copy sets. Take the first command of st
    Good end: a length under one file alone, and `cmp` at status 0 with no line. The stored payload is then the event
    file to its last byte, and by act 4 the triple of its `body` is the bundle's, whose finding is the name of act 2.
    This read comes from the code alone: the intake stores a payload under the BLAKE3 digest of its bytes. Where it gives
-   no row, say so here, and claim the payload's equality no further than rows 1 to 3 and the digests of act 5 carry it.
+   no row, say so here, and claim the payload's equality no further than reads 1 to 3 and the digests of act 5 carry it.
 
-At another end of rows 1 to 3 the play stops. The counts are read behind both sends and both carries.
+At another end of reads 1 to 3 the play stops. The counts are read behind both sends and both carries.
 
 ## The one id
 
@@ -263,8 +264,8 @@ The play fills this table. All its cells are equal at the good end.
 
 ## What the play does not show
 
-- Bytes that are no UTF-8, through a front. A body sent with no content type is part of the play: act 5's `202`, act 7's
-  row and row 4 of act 6 show what the front handed on.
+- Bytes that are no UTF-8, through a front. A body sent with no content type is part of the play: act 5's `202`, the row
+  of act 7 and read 4 of act 6 show what the front handed on.
 - A session, a judgment or a report for the event. A paused store claims no task: that is the reason, and no measured
   row.
 - The subject of the stored event, which no word of the binary prints.
@@ -283,7 +284,7 @@ else. Each path is typed out as it was recorded.
 
    Good end: status 0. Status 1 with no line: the path is another one, or a process holds the root. Remove nothing then.
 3. **The local directories of act 5 and their records (the operator):** the directory, `<directory>.carried` and the
-   file that row 4 of act 6 wrote. What a killed pass left under `/var/tmp` goes by "Cleanup" of `the-carry-word.md`.
+   file that read 4 of act 6 wrote. What a killed pass left under `/var/tmp` goes by "Cleanup" of `the-carry-word.md`.
 4. **The scratch copy (the lane):** in the clone, `git worktree remove --force "${work:?}/copy"`, and then
    `rm -r -- "$work"`.
 
@@ -293,7 +294,7 @@ The bundle file in the sender's directory, the event file at the sender and the 
 
 Nothing of the play. *Read ahead of it,* on 29 December 2026 on one host (aarch64, `sqlite3` 3.40.0, `b3sum` 1.8.9):
 
-- **The lines of act 1:** `git apply --check` took the producer's four files on the tree of the commit that `at` names.
+- **The lines of act 1:** `git apply --check` took the producer's four files on the tree of the commit that `commit` names.
   The copy was not built.
 - **The digest of act 2:** the same bytes for three other triples gave the ids that the entry on the finding pins,
   `00000000000054f99d4d7da291ef1360`, `000000000000be7d2180a04044e4c087` and `00000000000075f6373749e7fc345f0f`.
