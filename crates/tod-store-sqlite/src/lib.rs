@@ -31,6 +31,7 @@ mod rows;
 mod store;
 #[cfg(test)]
 mod tests;
+mod trees;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -54,6 +55,7 @@ use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
+pub use trees::{FirstFault, NotJudged, TreeFault, Trees, read_trees};
 
 /// Each handle's `now` readings stay nondecreasing when this clock steps back. `now` calls the clock before
 /// it takes the handle's lock.

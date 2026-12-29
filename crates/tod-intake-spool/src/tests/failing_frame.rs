@@ -1700,3 +1700,172 @@ fn a_payload_past_its_bound_tells_nothing_where_the_page_holds_that_many_bytes_b
     let expected = [Some(100 + (1 << 60)), None];
     assert_eq!(answers, expected, "a second row at and past the bound");
 }
+
+const WALK_PIECE: usize = (1 << 20) / FRAME * FRAME;
+
+fn summed_from_zeros(kill: &Kill, frames: Range<usize>) -> Vec<u8> {
+    let big = kill.log[3] & 1 == 1;
+    let mut bytes = kill.log[place(frames.start)..place(frames.end)].to_vec();
+    let mut sum = (0, 0);
+    for one in bytes.chunks_mut(FRAME) {
+        sum = summed(big, summed(big, sum, &one[..8]), &one[24..]);
+        one[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        one[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    bytes
+}
+
+struct Gap {
+    written: usize,
+    end: usize,
+    behind: Vec<u8>,
+}
+
+impl Gap {
+    fn length(&self) -> usize {
+        self.end + self.behind.len()
+    }
+
+    fn lay(&self, kill: &Kill, start: usize) {
+        use std::os::unix::fs::MetadataExt;
+        kill.lay(&kill.log[..start]);
+        let file = kill.log_file();
+        file.set_len(self.length() as u64).expect("set the length");
+        let zeros = vec![0; self.written];
+        for (bytes, at) in [(&zeros, start), (&self.behind, self.end)] {
+            file.write_all_at(bytes, at as u64).expect("write the log");
+        }
+        let found = file.metadata().expect("the log's metadata");
+        assert_eq!(
+            found.blocks() * 512 < found.len(),
+            start + self.written < self.end,
+            "fewer blocks than the length asks where the log holds a hole"
+        );
+    }
+}
+
+type Opened = Result<(Position, Position, Vec<Arrival>), OpenError>;
+type Reads = Vec<(u64, usize)>;
+
+fn opened_over(
+    kill: &Kill,
+    open: fn(&std::path::Path) -> Result<IntakeSpool, OpenError>,
+) -> (Opened, [Option<Vec<u8>>; 2], Reads) {
+    use recorded::unnoted::WALKED;
+    WALKED.set(Some(Vec::new()));
+    let handle = open(&kill.dir);
+    let walked = WALKED.take().expect("the armed list");
+    let opened = handle.map(|handle| {
+        let name = source("producer");
+        let batch = handle.read(&name, Position::START, 10).expect("read");
+        let (last, acked) = (handle.last(&name), handle.acked(&name));
+        let arrivals = batch.arrivals().to_vec();
+        (last.expect("the last"), acked.expect("the acked"), arrivals)
+    });
+    let reads = walked.into_iter().map(|call| (call.1, call.2)).collect();
+    let paths = [kill.dir.join(FILE_NAME), log_of(&kill.dir)];
+    (opened, paths.map(|path| fs::read(path).ok()), reads)
+}
+
+fn four_gaps(kill: &Kill, start: usize) -> [(Gap, bool, &'static str); 4] {
+    let whole = summed_from_zeros(kill, kill.span(2).start..kill.span(3).end);
+    let unchained = kill.log[start..start + FRAME].to_vec();
+    let edge = start + 3 * WALK_PIECE;
+    let gap = |end, behind| Gap {
+        written: 0,
+        end,
+        behind,
+    };
+    [
+        (gap(edge + 5 * FRAME + 7, Vec::new()), false, "nothing"),
+        (gap(edge, whole.clone()), true, "commits that chain"),
+        (gap(edge, unchained), false, "a frame that does not chain"),
+        (
+            gap(edge + 100 * FRAME, whole),
+            true,
+            "commits from inside a piece",
+        ),
+    ]
+}
+
+#[test]
+fn a_hole_behind_the_admitted_frames_opens_or_refuses_as_the_same_range_of_written_zeros() {
+    let kill = Kill::of(false, "aaaa");
+    let start = place(kill.span(2).start);
+    for (mut gap, refused, what) in four_gaps(&kill, start) {
+        for open in [IntakeSpool::open, IntakeSpool::open_sole] {
+            let answers = [0, gap.end - start].map(|written| {
+                gap.written = written;
+                gap.lay(&kill, start);
+                opened_over(&kill, open)
+            });
+            let [(hole, hole_files, _), (zeros, zeros_files, _)] = answers;
+            assert_eq!(hole, zeros, "{what} behind a hole and behind zeros");
+            let same = hole_files == zeros_files;
+            assert!(same, "both files behind the open: {what}");
+            let last = hole.map(|(last, _, arrivals)| (last, arrivals.len()));
+            let expected = if refused {
+                Err(REFUSED)
+            } else {
+                Ok((at(BASE + 2), 2))
+            };
+            assert_eq!(last, expected, "{what} behind the range");
+        }
+    }
+    kill.case.remove();
+}
+
+#[test]
+fn a_hole_of_64_pieces_costs_the_walk_no_read_behind_the_piece_that_leads_to_it() {
+    const READS: usize = 2;
+    let kill = Kill::of(false, "aaaa");
+    let start = place(kill.span(2).start);
+    let behind = summed_from_zeros(&kill, kill.span(2).start..kill.span(3).end);
+    let data = start + 65 * WALK_PIECE;
+    let last = 100 * FRAME + behind.len();
+    let reads: [_; READS] = [(start as u64, WALK_PIECE), (data as u64, last)];
+    for (behind, refused, expected) in
+        [(behind, true, &reads[..]), (Vec::new(), false, &reads[..1])]
+    {
+        let gap = Gap {
+            written: WALK_PIECE - (1 << 17),
+            end: data + 100 * FRAME,
+            behind,
+        };
+        gap.lay(&kill, start);
+        let (opened, _, walked) = opened_over(&kill, IntakeSpool::open);
+        assert_eq!(opened.err(), refused.then_some(REFUSED), "the open");
+        assert_eq!(walked, expected, "each read's offset and length");
+    }
+    kill.case.remove();
+}
+
+#[test]
+fn a_seek_that_fails_leaves_the_walk_to_read_every_piece_of_a_hole() {
+    use recorded::unnoted::SEEK_FAULT;
+    use rustix::io::Errno;
+    let kill = Kill::of(false, "aaaa");
+    let start = place(kill.span(2).start);
+    for (mut gap, refused, what) in four_gaps(&kill, start) {
+        gap.written = gap.end - start;
+        gap.lay(&kill, start);
+        let zeros = opened_over(&kill, IntakeSpool::open);
+        let end = gap.length() - (gap.length() - start) % FRAME;
+        let every: Reads = (start..end)
+            .step_by(WALK_PIECE)
+            .map(|at| (at as u64, WALK_PIECE.min(end - at)))
+            .collect();
+        assert_eq!(every.len(), 4, "the pieces of the range: {what}");
+        for code in [Errno::INVAL, Errno::IO] {
+            gap.written = 0;
+            gap.lay(&kill, start);
+            SEEK_FAULT.set(Some(code));
+            let hole = opened_over(&kill, IntakeSpool::open);
+            SEEK_FAULT.set(None);
+            assert_eq!(hole.0.as_ref().err(), refused.then_some(&REFUSED), "{what}");
+            assert_eq!(hole.2, every, "every piece is read: {what}; {code}");
+            assert!(hole == zeros, "as beside written zeros: {what}; {code}");
+        }
+    }
+    kill.case.remove();
+}

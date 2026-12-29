@@ -21,7 +21,8 @@ connection.
 
 1. **The walk.** Under the step's `BEGIN IMMEDIATE`, behind the landed checks of the index header, the log's length and
    the log's header, and ahead of the step's first write of the log, the step reads the log's whole frames from the count
-   to the file's end, in pieces of whole frames of at most 1 MiB. Where a piece decides the refusal of point 7, the walk
+   to the file's end, in pieces of whole frames of at most 1 MiB. It passes the pieces of a hole of the file with no read,
+   by "The walk passes a hole of the log". Where a piece decides the refusal of point 7, the walk
    ends with that piece. It reads none where the log header's salts are not the index's: at a count of 0 the step then
    passes as landed, and above 0 it refuses as landed.
 2. **A chained frame.** A frame chains where its salts are the index's, its page number is above 0 and its stored sum,
@@ -71,6 +72,36 @@ other frames.
 A piece of zeros is judged by one comparison and no checksum. Each frame in it has page number 0 and no mark, and behind
 three such frames every sum that the walk holds is 0, so the answer is that of the frames read one by one.
 
+## The walk passes a hole of the log
+
+Three cases of the package lay a sparse log at the engine's frame bound, 268,402,654 frames, and open it. The walk read
+that hole of about 281 GB piece by piece. In the gate of the tree joined with the default branch each case stood near 10
+minutes, against under 0.4 seconds on the default branch, by the lead's reading of 29 December 2026.
+
+- **The rule.** Behind a piece that reads as zeros, `walk` asks the file system for the next offset at or behind the
+  piece's end that holds data, by a seek of the kind `SEEK_DATA`. It goes on at the last piece boundary at or below that
+  offset. Where the file system answers that no data stands to the file's end, the walk ends as it does behind a last
+  piece of zeros. The piece boundaries stay those of point 1, so each piece that holds data is read at the offset and
+  with the length it had.
+- **The invariant.** A range that the walk passes reads as zeros, since a hole reads as zeros. The walk's state behind
+  one piece of zeros and behind any count of them is one value: the one sum of 0 and 0, a failing frame met, no state of
+  a last mark, and told more as it stood. So the answer is that of the walk that reads every piece.
+- **The way back.** Where the seek fails for another reason, as on a file system that gives no such answer, the walk
+  reads the next piece as it did, and asks again behind the next piece of zeros. No failed seek fails the open, and none
+  moves a judgment.
+- **The descriptor's position.** The seek moves the position of the descriptor that `empty_log` opens for the step. No
+  later call reads that position: the step's reads and writes name their offsets, and the rest are the length and the
+  sync. The seek in `room` counts from the file's end, on the descriptor that `held_log` opens.
+- **The dependency.** The crate `rustix`, version 1.1, joins the spool's crate with its default features off and the
+  features `fs` and `std`. Its reason: `rustix::fs::seek` asks for data by a safe call, so the crate keeps
+  `#![forbid(unsafe_code)]`. The feature `std` is needed, since without it the crate's own `AsFd` has no form for
+  `std::fs::File`. By `cargo tree` it adds two crates to the spool's build on Linux, `rustix` and `linux-raw-sys`; the
+  lock file also gains `errno`, which other targets build. `cargo deny check` passes with it: no advisory, and each of the
+  three offers Apache-2.0 or MIT.
+- **The earlier word.** On 28 December 2026 the lead spoke against a skip by the map of holes, for the first-block test of
+  issue 598, since it needs a dependency or an `unsafe` block. For the walk the measurement above replaces that word. The
+  first-block test follows by a change of its own.
+
 ## The refusal
 
 `OpenError::CommitsBehindFailingFrame` has no field. Its text:
@@ -101,7 +132,8 @@ Until then these sentences stand in their place, for `open` and `open_sole` alik
   where it ended the transaction, and behind a comparison that passes where it left the transaction open.
 - The refusal's text says that whole commits stand behind the frame. Issue 587 fixes that text. The open also gives it
   where a part of the next append alone stands behind the damaged one, or a part of the next acknowledgement.
-- `walk` and `Source` have no doc. Points 1 to 7 say what the walk answers and which three values `Source` reads.
+- `Source` has no doc, and that of `walk` says which pieces it skips. Points 1 to 7 say what the walk answers and which
+  three values `Source` reads.
 
 ## What answers as landed
 
@@ -269,9 +301,9 @@ changed frame of this build has one page byte or one stored-sum byte changed.
   out two appends in 12 of 44 logs, and the open refused the other 32.
 - A log cut short is a shorter log, and frames that someone forged to the log's salts are refused. The second is read,
   not laid.
-- A piece of the log that is a hole of the file is read like any other where no refusal is decided ahead of it. An open
-  beside a sparse log at the frame bound reads that whole length: 144 GB at a page of 512 bytes, in 17 seconds in a debug
-  build, and 1.1 TB at the spool's own
+- A range of written zeros is read like any other where no refusal is decided ahead of it, and so is a hole on a file
+  system that does not answer the seek for data. At the frame bound that is the log's whole length: 144 GB at a page of
+  512 bytes, which took 17 seconds in a debug build of the walk without the seek, and 1.1 TB at the spool's own
   page of 4,096 bytes, not laid. The read runs under the step's write lock and the directory's locks. Another open that
   waits for them gives up after 5 seconds with an error at "hold the live spool", and the read goes on. The spool's writes
   start the log anew near 1,000 frames where no reader holds the checkpoint back.
