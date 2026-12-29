@@ -346,7 +346,7 @@ fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
     };
     let dir = killed("held-behind-an-index");
     let sound = fs::read(file(&dir, "-wal")).expect("the log");
-    let refused = |what: &str, log: &[u8]| {
+    let refused = |what: &str, log: &[u8], refusal: &OpenError| {
         fs::write(file(&dir, "-wal"), log).expect("the changed log");
         let before = main_and_log(&dir);
         for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
@@ -362,7 +362,9 @@ fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
     other[0] ^= 1;
     let sum = crate::checksum([0, 0], &other[..24], other[3] & 1 == 1);
     other[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
-    refused("another first word ahead of numbered frames", &other);
+    let first_block = OpenError::FirstBlockNotAsWritten;
+    let what = "another first word ahead of numbered frames";
+    refused(what, &other, &first_block);
     fs::write(file(&dir, "-wal"), &sound).expect("the sound log");
     let reader = connect(&dir);
     let kept = reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
@@ -371,8 +373,9 @@ fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
     counted.expect("the reader's index counts the log's frames");
     let mut marked = sound.clone();
     marked[32 + 7] ^= 1;
-    refused("another mark in the first frame", &marked);
-    refused("a log without its last byte", &sound[..sound.len() - 1]);
+    refused("another mark in the first frame", &marked, &refusal);
+    let shorter = &sound[..sound.len() - 1];
+    refused("a log without its last byte", shorter, &refusal);
     drop(reader);
     remove(&dir);
 }
