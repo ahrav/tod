@@ -90,8 +90,9 @@ unit: see that its process has ended and that nothing starts it again. The start
 the record has them. No landed line sets a unit's names, so hand the line over to whoever owns the deployment, who
 decides which root is to serve. Then, once the new unit's names and its cap are as the record has them:
 
-- *The configured root serves on:* step 7 on the new unit, until it has started healthy. This page ends there. The
-  standing unit stays stopped, and nothing is sent again.
+- *The configured root serves on:* read "What a session can read" of "The state" in the record, and stop where it is not
+  so. Then take step 7 on the new unit, until it has started healthy. This page ends there. The standing unit stays
+  stopped, and nothing is sent again.
 - *The way back:* the reads of "The state", and then point 2. A start that was refused ahead of any copy does not bar
   the copy of point 2 (not played).
 
@@ -197,10 +198,11 @@ none of them before the deployment's owner decides.
   (`docs/decisions/219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`, *the endpoints' file*). A body
   answered 400 is refused for good.
 - A body whose task was cancelled there.
-- The bodies of an id that stands there under both `triage` and `intake`. "A key is unique inside its source" (the
-  entry), so a done task under `triage` tells nothing of the body held under `intake`. Two feeds can share an id, and a
-  `dst` id can come first with a body that is held and then with a bundle. The standing root keeps one event for an id
-  across all feeds, so of two bodies with one id it drops the second.
+- The bodies of an id that two different bodies were posted under, such as one that stands there under both `triage` and
+  `intake`. "A key is unique inside its source" (the entry), and a done task of one body tells nothing of the other,
+  which the root can hold, have dropped or never have stored. Two feeds can share an id, and a `dst` id can come first
+  with a body that is held and then with a bundle. The standing root keeps one event for an id across all feeds, so it
+  drops the second of the two.
 
 The word's line `source=intake` holds the count of the bodies held under `intake`, `pending=5` for five of them
 (played). No word prints their ids. The compare does not tell a bundle that no session touched from one whose session

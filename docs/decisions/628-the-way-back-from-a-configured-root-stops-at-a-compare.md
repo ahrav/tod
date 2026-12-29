@@ -28,8 +28,8 @@ their setting under "What was measured". A row is one run where it gives no coun
   and no other. Played: without it 5 of 5 bodies held under `intake` had a task on neither root, in four rows, and 3 of
   3 bundles whose answer the sender had not read were handled twice, in two rows. With it both counts were 0. No row
   tells of three kinds: a body for which its sender read neither 202 nor 400 and whose id holds no done task, a
-  cancelled task, and the bodies of an id that stands under both sources of the configured root. Their ids go to whoever
-  owns the deployment, who decides on them.
+  cancelled task, and the bodies of an id that two different bodies were posted under. Their ids go to whoever owns the
+  deployment, who decides on them.
 - **The configured root ends paused, with its unit stopped (point 5).** Played, in two plays each: with the root not
   paused one start by hand ran 3 of 3 bundles that had gone to the standing root and charged each, and with the root
   paused the unit ran none in about 54 s. The unit stays off at a boot too. What kept the standing unit off is lifted
