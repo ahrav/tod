@@ -385,11 +385,14 @@ fn rows() -> i32 {
     }
     for task in &tasks {
         println!(
-            "task id={} state={:?} scope={} grants={}",
+            "task id={} state={:?} scope={} grants={} count={} expires_ms={}",
             task.id,
             task.state,
             task.scope,
-            task.fencing_token.get()
+            task.fencing_token.get(),
+            task.grants_since_step,
+            task.lease_expires_at
+                .map_or_else(dash, |at| at.as_millis().to_string())
         );
     }
     for record in support::rows(&opened.records, RecordKind::Spend) {
