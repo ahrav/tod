@@ -8,15 +8,24 @@ passes over its admission, and `tod peer` hosts a link with no unit. *The featur
 **The rule.** No build that ships holds the switch. A build without the feature behaves, with the variable at any value,
 as the landed binary does with the variable unset: each line and each status is the same to the byte.
 
-**The ruling.** The form as built goes to the decision panel at the draft of this ticket's pull request. The recorded
-ruling and its date enter this paragraph before the pull request leaves draft. Four points stand before the panel:
+**The ruling.** On 29 December 2026 the project's decision panel admitted the form as built at `ff39963c600e`, two seats
+of two, on six points:
 
 - *The feature.* `test-no-unit` lists no item, and no feature names it, `default` and `agent` among them. The parameter
   `test` stays in every build and reads a constant `false` without the feature.
 - *The refusal of a release build.* The library holds a `compile_error!` under the feature with debug assertions off, and
   a case of `tests/features.rs` pins its text.
 - *The conduct without the feature.* The variable changes nothing.
-- *The assertions that do not come back.* There is none: each of the nine below is back.
+- *The assertions.* All nine below are back, and none is left out.
+- *The target `start`.* It keeps the requirement that it had at the base, which holds `agent` and not `test-no-unit`. Its
+  cases that need the switch stand under an attribute or a `cfg` of their own. This form stands in the place of what Scope
+  items 5 and 6 of the ticket ask for: the feature in the target's requirement, and one line of `start` in `AGENTS.md`
+  under both features. The reason: with the feature required, the cases that need no switch would run on no build that
+  ships.
+- *The peer's module.* Four lines of `crates/tod/src/peer/mod.rs` change by hand.
+
+A change of a production line behind that head returns to the panel. A fix in test lines or in this file does not. At that
+head 20 cases of `start` held the attribute. Four of them hold a `cfg` on their rows since, a change of test lines alone.
 
 **What compiles under the feature.**
 
@@ -46,8 +55,9 @@ the feature, so the cases that need no switch go on running on the features of t
   `peer_loop.rs`, 2 in `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`. The other 179 run under `agent`
   alone, the set that a deployment ships. Two cases in `triage_arm.rs` and two in `session_unit.rs` leave out the rows
   that need the switch there. The null-delivery row keeps its unit settings without the switch and runs in both builds.
-  The section "Checks" of `AGENTS.md` runs the target on two lines, one for each set of features, and a check of `start`
-  needs both.
+  The section "Checks" of `AGENTS.md` runs the target on two lines, one for each set of features. A run under `agent`
+  alone is a part of the check of `start` and no evidence for the 16 cases that show as ignored there, so the check needs
+  both lines.
 - The target `link` stays in the default run. Each of its 31 cases that needs the switch shows as ignored without the
   feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section
   "Checks" of `AGENTS.md` runs them on a line of its own.
