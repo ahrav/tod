@@ -17,7 +17,11 @@ it. Where `unread` stands in the place of the cap, take step 1 on the unit that 
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status* and *stop*. *The first procedure* is
 `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. *The copy page* is `a-copy-of-the-data-directory.md`.
 *The document* is the answer of `GET /v1/health`. Run on each root the `tod` that its own unit starts, since the two can
-be two builds.
+be two builds. A `tod` of a build ahead of issue 587's change does not refuse a root whose spool's log is in the state
+that point 1 names, where the spool alone holds the append: at act 4 behind the compare it empties that log, and
+`unread=0` can then read as the good end over an answered append that it left out
+(`docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; read in the code at
+`1fd9b06ac0a4` and in that entry, not played).
 
 `systemctl show -p WorkingDirectory <unit>` prints `<root>` for the standing unit and another directory, `<new>`, for the
 new unit. At anything else, stop. Step 1's last command on the standing unit prints `MainPID=0` with
@@ -104,9 +108,18 @@ needs it.
 
 - *What the start does.* It ends at status 1 with the line of "The state", and it changed `spool/spool.db-shm` (played).
   Where the log of the record store or of the spool still holds bytes it empties that log too (`validate`,
-  `crates/tod-store-sqlite/src/lib.rs`; `empty_log`, `crates/tod-intake-spool/src/lib.rs`; read in the code). A read
-  back against a copy taken ahead of that start then ends at status 1. For a start that ran between the copy and the
-  read back, point 3 of the copy page says: stop, and keep the copy.
+  `crates/tod-store-sqlite/src/lib.rs`; `empty_log`, `crates/tod-intake-spool/src/lib.rs`; read in the code). A spool's
+  log in which the open tells an answered append behind a frame that fails is not emptied: the start then ends at
+  status 1 with the line below in the place of the line of "The state" (with the line on the stored cursor where that
+  check, which comes first, refuses), and the way on is the first procedure's paragraph on the lines that end at the
+  copy aside (`docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; `compare`,
+  `crates/tod-intake-spool/src/lib.rs`; `judge_with`, `crates/tod/src/serve/setup.rs`; read in the code at
+  `bafeda5c614d`).
+
+      tod serve: spool: <data>/spool: whole commits stand in the spool's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root
+
+  A read back against a copy taken ahead of that start then ends at status 1. For a start that ran between the copy and
+  the read back, point 3 of the copy page says: stop, and keep the copy.
 - *What it leaves.* `health.json` reads `unhealthy` with the reason `stores`, and the next `tod status` prints
   `service status=unhealthy reason=stores ...` at status 0 on a root whose stores are sound (played, 26 of 26). In a
   unit with a restart policy `systemctl start` ended at status 0, the journal held the line five times and the unit
@@ -365,7 +378,9 @@ XFS, each of the three roots once.
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
 **Not played:** the page as worded; the current process's journal on entry with the unit running; the stop without a
-live zero for `triage.unread`; an occupied destination key; the reads of the deployment's record and of the two health
+live zero for `triage.unread`; an occupied destination key; a start on a root whose spool's log is in the state that
+point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change;
+the reads of the deployment's record and of the two health
 files; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root; a pause said through the running service; a
 pause that someone else set or that was lifted; a configured root that serves on behind a refused start; a drain that did
 not end in the longest wait; a start that the lines of the copy page ask for; a root that holds a project's source; a
