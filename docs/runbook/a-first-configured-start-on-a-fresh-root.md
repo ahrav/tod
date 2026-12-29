@@ -83,7 +83,9 @@ tenth name and its refusals stand in
 receives, whatever file or drop-in sets them, and as the manager holds them: stop where it does not. Take that read on the
 new unit now, also where nothing was changed, again at point 8, and on a unit behind each change of its lines in "The
 refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` digit for digit, and see that
-`TOD_PROJECTS` is absent. The unit of `<root>` is to receive none of the ten. Stop where one differs. A start compares its
+`TOD_PROJECTS` is absent for this first start. On a root that has served configured, keep the deployment's recorded `TOD_PROJECTS`
+and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
+The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
 cap with the root's stored one alone, and a first configured start stores it for the life of the root. The read says that
 the values were equal at its time, and no more.
 
@@ -163,8 +165,11 @@ Run the word by the path of `tod` that the copy page's point 3 asks for:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0, with `pending=0` on the line that opens with `source=intake` and `unread=0` on the line that opens
-with `spool source=intake`. Write the status and both counts down.
+At status 0, read `paused` on the `status at_ms=` line first. At `paused=yes`, stop even if both counts are zero:
+a paused store claims no task (`claim`, `crates/tod-kernel/src/leases/mod.rs`), and a fresh root does not inherit the pause.
+Stop also where the pause state does not read. Good end: `paused=no`, with `pending=0` on the line that opens with
+`source=intake` and `unread=0` on the line that opens with `spool source=intake`. Write the status, pause state and both
+counts down.
 
 - **Status 0 with `unread=-`,** at any `pending`: no count. A read of the spool failed, or the word lists no source
   `intake` (`docs/decisions/370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`). Stop, and take no cure.
@@ -172,8 +177,7 @@ with `spool source=intake`. Write the status and both counts down.
   Behind a stop ahead of the drain the word ended at status 0 while its counts summed to the acknowledged ids with no done
   task, 3, 2, 2 and 3 (played, 4 of 4). The transfer waits for 0 and 0.
 
-  Where the line that opens with `status at_ms=` holds `paused=yes`, stop: a paused store claims no task (`claim`,
-  `crates/tod-kernel/src/leases/mod.rs`). Otherwise take the cure, with each sender read as stopped and held off still:
+  Take the cure, with each sender read as stopped and held off still:
   start the standing unit by step 7, to its second `healthy`; take points 3 and 4 again, and read this word again. Repeat
   it until the word reads 0 and 0, and stop where a repeat lowers neither count. That is a bound of this page's choice,
   since a task can rest longer than a repeat takes.
@@ -223,8 +227,10 @@ became of its task, and *absent* where none does. The spool drops a delivery's r
 `crates/tod-intake-spool/src/lib.rs`), so a read of the spool alone is no compare, and neither are the two counts. An
 engine that opens a store can write into its directory.
 
-The compare has passed where each of these ids is read as held or as absent. A read that fails or leaves one open is a
-stop. Write down, for each sender, the ids read as held: point 9 keeps them from `<new>`. No landed line prints a key or
+If an id acknowledged with 202 is absent, stop: the sender retired it, but the drained root has no event for it. Reconcile
+that discrepancy before a transfer. The compare passes only when every 202 is held and every id still queued for retry is
+classified as held or absent. A read that fails or leaves one open is a stop. Record the held ids and the absent ids still
+queued at each sender: point 9 uses both lists. No landed line prints a key or
 reads a sender's record. Stop here: send nothing again, and take no first configured start.
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
@@ -256,7 +262,9 @@ passed. It opens with five acts, in this order, with `data` still the recorded p
    value, a newer line, an order that you cannot tell, a file that does not read, or a restart of the host since that
    stop, the drain and the compare count no longer: stop. These reads tell nothing of a word of `tod` said on `<root>`,
    and they hold no later start off. This act writes no new `at` and no new pair.
-2. **`<new>` is fresh still.** Run the command below that sets the names for `<new>` once, with the path that point 1
+2. **`<new>` is fresh still.** Repeat point 1's directory checks, including the listing for `var`, on the recorded path.
+   If the path changed, any check fails, or `var` exists, stop. A failed start can leave `var/tod` without `data`.
+   Run the command below that sets the names for `<new>` once, with the path that point 1
    printed. Good end: status 1 with the line `realpath: <new>/var/tod/data: No such file or directory`, that path in it
    (played). Any other end is a stop: at status 0 a root stands there, at status 1 with no line a data directory with no
    `records`, and a line such as `Permission denied` read nothing. The command leaves `data` empty, or on `<new>`.
@@ -338,8 +346,8 @@ page of its own, where the list of `README.md` holds it.
   (played, 60 of 60 in four rows). A sender sends again by itself what no 202 or 400 retired. So ahead of its start keep
   each id that point 7 read as held out of what it sends, by what the record names, and read it as kept out. A filter or a
   chosen batch will do, and the sender's record of its ids stays as it is. Keep the sender off where an id does not read
-  as kept out. An id read as absent stays with its sender.
-- **A sender's own bounded set** of ids that point 7 read as absent may go to `<new>` more than once, since a repeat is
+  as kept out.
+- **A sender's own bounded set** of ids still queued for retry and read as absent at point 7 may go to `<new>` more than once, since a repeat is
   folded inside one root (played, 120 of 120, with the first sending at rest). An id made since the compare may go too,
   where the record shows that no sender ever sent it to `<root>`. Where it does not show that, keep the sender off.
 - **The units of a region.** A set sent again met about 32 calls a region in one window of 105 s (`WINDOW_MS`,
@@ -355,8 +363,10 @@ page of its own, where the list of `README.md` holds it.
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
   older than that cursor's bound, and keeps it, since the event stays pending. No old-work alert is raised for `intake`
-  there." The document's `status` does not follow `old_work` (2,234 of 2,234 documents of one outside measurement at
-  `c68eefe9b67e`, which is no row of the play).
+  there." A `healthy` status can coexist with `old_work` true: issue 629, Scope 4, item 2 reports that pairing in
+  2,234 of 2,234 health documents. The measurement scripts ran the service without a unit on one aarch64 XFS host at
+  `c68eefe9b67e`. Two of the four runs used a build with changes outside `crates/tod/src/serve` only. These runs are
+  separate from the play below.
 - **What the service starts:** "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
@@ -371,10 +381,11 @@ page of its own, where the list of `README.md` holds it.
 
 - **Alerts** are read beside a running service at the operator's endpoint. Its command: no line. The deployment's
   record names what calls it.
-- **A directory beside a configured `<data>`** can be read by each session: a unit hides the data directory and the
-  agent's directory there, and nothing beside them (the launch's file). Such are each copy of the copy page and of step 3,
-  and the directories that step 6 moves aside. Ahead of a start or a `tod resume` that lets a session run, this page asks
-  of each what point 6 asks of a copy, with its stop where the record does not say or the act does not read as done. What
+- **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
+  user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
+  Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
+  (`make_client` and `make_agent`, `crates/tod/src/serve/layout.rs`). Stop where the record does not say how to protect a copy,
+  or where the act does not read as done. What
   moves one or changes its user: no line. The record then holds its place and its user. For a copy that step 6 may lay,
   point 6 says what is left as it is.
 
@@ -397,7 +408,7 @@ taken out starts unconfigured and needs none of it.
 - Where the cure changed the unit's file, or `TOD_UNIT_WRAP` in another one, DH-2 to DH-5 are passed on this host since
   that change: the stop of "The host's readings" of point 1 stands again.
 - On a root that served as configured before, the deployment's record of today names this unit as configured for this
-  root, and names the cap under which it starts. Each directory beside `<data>` reads as point 10 asks.
+  root, and names the cap and project configuration under which it starts. Each retained copy or moved-aside data directory reads as point 10 asks.
 
 **The unit of a refused `<new>`** is held off as point 1 has it, at a boot too, until point 8 lifts the hold again.
 
@@ -456,7 +467,8 @@ taken out starts unconfigured and needs none of it.
   `a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path` (`crates/tod/tests/start/projects.rs`) by
   the binary with the feature, and `the_name_on_a_service_with_no_agent_reads_the_landed_refusal`
   (`crates/tod/tests/projects.rs`) by the function `judged` alone, in a build without it. Neither line names
-  `TOD_PROJECTS`, so take it out too. A line that names it is of the file on that name (point 1). A start refused so
+  `TOD_PROJECTS`. Take it out on the standing unconfigured unit or a first start by this page; on a previously configured
+  root keep its recorded project configuration. A line that names it is of the file on that name (point 1). A start refused so
   touches no path of its root (`start_under`, `crates/tod/src/serve.rs`), so a `health.json` that stands is of an earlier
   start.
 

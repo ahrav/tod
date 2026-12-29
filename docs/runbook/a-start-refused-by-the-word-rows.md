@@ -128,8 +128,8 @@ This question is the only guard. After a laying by hand, the statement of step 4
 a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
 main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
 most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
-`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root each session that
-the copy held undone also runs again with a second charge, and the spend record and the reports fall back to the copy's:
+`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root an unfinished
+task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
 step 6 says where both stand.
 
 ## 3. The copy aside
@@ -292,8 +292,8 @@ A copy taken then by the command of step 3, under the lease, is one form of it. 
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
 
-On a configured root (`a-first-configured-start-on-a-fresh-root.md`) this step loses more. Each session that the copy held
-undone runs again with a second charge, the root's spend record falls back to the copy's, and the reports since the copy
+On a configured root (`a-first-configured-start-on-a-fresh-root.md`) this step loses more. If the restored task runs
+another session after a resume, its calls can incur a second charge. The root's spend record falls back to the copy's, and the reports since the copy
 are absent. The directory that act 2 moved aside holds that spend and those reports. A receipt is `line-<n>`, the number
 of a report's line in `sink.jsonl`. That of a report written since the copy names nothing on the laid root, until a later
 report there takes that number: from then on it names that other report, and the moved directory holds the one that it was
@@ -396,8 +396,8 @@ end. At any other end of that pause, or one that you did not read, stop the unit
 command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
 meant to hold across a restore. No operator's word prints a root's spend or carries it onto a laid root. `tod resume` lifts
 the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record, which lacks what was
-spent since. Each session can then also read every directory beside `<data>`: point 10 of
-`a-first-configured-start-on-a-fresh-root.md` says what is asked of each ahead of the resume. Say so to whoever owns the
+spent since. Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
+data beside `<data>` before the resume. Say so to whoever owns the
 deployment.
 
 Where the word ends at the line that names the pending layout steps, a configured root goes no further: that line counts

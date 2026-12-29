@@ -24,7 +24,8 @@ figure is a bound.
 - **The operator stops at the compare (point 7).** No landed line prints a key or reads a sender's record, so at the
   compare of the senders' ids an operator stops and sends nothing again. No first configured start is taken ahead of it.
   The compare takes in the acknowledged ids and each id that a sender still holds to send, whatever answer it read or
-  missed, since only 202 and 400 retire an event at its sender
+  missed. Every id retired with 202 must be held; an absent one stops the transfer for reconciliation. Only an absent id
+  still queued for retry can pass as eligible to send again, since only 202 and 400 retire an event at its sender
   (`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`). A key is the decoded `id`, and on a drained
   root an id is held where an event of the record store stands under its key. The spool drops a delivery's row at its
   acknowledgement, so a read of the spool is no compare. Played: without the compare 3 answers that a sender had not
@@ -38,7 +39,8 @@ figure is a bound.
   off where that does not read so (point 9, not played). No line changes the root's user or keeps its unit off at a
   boot: the deployment's record says what does, and the operator stops where it does not. Each copy of the data
   directory that the service's user can read holds the same bytes and falls under the same rule, at any place, and so
-  does a directory that stands beside a configured root's data directory. A copy that step 6 may lay keeps its place and
+  does moved-aside data beside a configured root's data directory. The live client and agent directories keep their service
+  owner. A copy that step 6 may lay keeps its place and
   changes its user alone, since a copy written to another volume has no flush and no read back. Both acts wait for point
   8, behind its reads that the root was not started since, that the fresh root is fresh still, and that each sender is
   stopped and held off still, since a start refuses a root of another user and the standing unit can have to serve at
@@ -50,20 +52,21 @@ figure is a bound.
   of it the command that sets the names ended at status 1 with `realpath: <new>/var/tod/data: No such file or
   directory`, and behind it at status 0. A start refused behind the making leaves a configured root with its cap, and
   no row stands for a further start on it. So a later try takes another fresh root, from the page's first command on and
-  with the root kept aside serving again. A start with none of the nine names reads healthy too, so the word's line
+  with the root kept aside serving again. Before the first start the directory checks of point 1 are repeated: a missing
+  data directory alone does not establish that `var` is absent. A start with none of the nine names reads healthy too, so the word's line
   `source=triage` is read on the stopped root ahead of the first sender's turn (not played).
 - **The cap comes from the deployment's record, ahead of the start (points 1 and 8, rows 3 and 4 of the refusal
   lines).** The first configured start stores `TOD_SPEND_CAP` for the life of the root, and the word prints no cap. So
   what the unit's start will receive is compared with the record ahead of it. The cap that a refusal prints gives no
   leave to spend: it is what the root stored. At a first configured start that line shows a root that is not fresh, and
   another is taken. A root that served as configured starts again only where the record of today names its unit as
-  configured under that cap. At another cap, at names taken out on purpose, at `unread` and at a silent record the
+  configured under that cap, with its recorded project configuration. At another cap, at names taken out on purpose, at `unread` and at a silent record the
   operator stops. Played: the refusal alone, 8 of 8 and 26 of 26.
 - **The controls are read on the host ahead of a configured start (point 1).** The deployment shows the lines DH-2 to
   DH-7 of #533 as passed, and DH-2 to DH-5 again behind a change of the configured unit's file. A cure that changes that
   file meets the same stop.
-- **A laying by step 6 loses more on a configured root, and the laid root is paused ahead of step 7.** Each session that
-  the copy held undone runs again with a second charge, the root's spend record falls back to the copy's, and the
+- **A laying by step 6 loses more on a configured root, and the laid root is paused ahead of step 7.** After a resume,
+  a task the copy held unfinished can run another session and incur another charge. The root's spend record falls back to the copy's, and the
   reports since the copy are absent. The moved directory holds that spend and those reports. The receipt of a report
   written since the copy names nothing on the laid root until a later report there takes its number, and from then on it
   names that other report (played below, 4 of 4 numbers). That of a report whose whole line the copy holds still names
