@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use tod::serve::projects::label;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::failure_bundles::finding;
@@ -128,7 +129,7 @@ fn texts_that_hold_another_project_s_name_change_no_member() {
         root.run(&[ALPHA, BETA], Some(session));
     }
     let lines = root.lines();
-    let read: Vec<serde_json::Value> = lines
+    let read: Vec<Value> = lines
         .iter()
         .map(|line| serde_json::from_str(line).expect("a judgment"))
         .collect();
@@ -281,32 +282,33 @@ fn a_listing_that_stops_reading_leaves_the_projects_that_the_last_one_read() {
     root.finish();
 }
 
+fn rows(document: &str, members: &[&str]) -> Value {
+    let document: Value = serde_json::from_str(document).expect("a document");
+    let entries = document["projects"].as_array().expect("the entries").iter();
+    let row = |entry: &Value| members.iter().map(|name| entry[name].clone()).collect();
+    entries.map(row).collect::<Vec<Value>>().into()
+}
+
 #[test]
 fn an_entry_whose_scope_or_triage_root_has_another_parent_reads_unreadable_with_no_bound() {
     let root = Root::new("members-parents");
     root.gain(&[ALPHA, BETA]);
     let service = root.service(&[ALPHA, BETA], None);
     let other = root.scope("intake").id;
-    let read = || -> Vec<[serde_json::Value; 3]> {
-        let document: serde_json::Value = serde_json::from_str(&service.posted()).expect("JSON");
-        let entries = document["projects"].as_array().expect("the entries").iter();
-        let row = |entry: &serde_json::Value| {
-            ["state", "pending_after_ms", "old_work"].map(|name| entry[name].clone())
-        };
-        entries.map(row).collect()
+    let read = || {
+        rows(
+            &service.posted(),
+            &["state", "pending_after_ms", "old_work"],
+        )
     };
-    let sound = || ["quiet".into(), 60_000.into(), false.into()];
-    let unread = || {
-        [
-            "unreadable".into(),
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-        ]
-    };
+    let (sound, unread) = (
+        json!(["quiet", 60_000, false]),
+        json!(["unreadable", null, null]),
+    );
     for (of, expected) in [
-        (ALPHA, [unread(), sound()]),
-        (BETA, [sound(), unread()]),
-        ("triage", [unread(), unread()]),
+        (ALPHA, json!([unread, sound])),
+        (BETA, json!([sound, unread])),
+        ("triage", json!([unread, unread])),
     ] {
         let kept = root.scope(of);
         let mut moved = kept.clone();
@@ -315,7 +317,7 @@ fn an_entry_whose_scope_or_triage_root_has_another_parent_reads_unreadable_with_
         assert_eq!(read(), expected, "{of}");
         root.put(Record::Scope(kept));
     }
-    assert_eq!(read(), [sound(), sound()]);
+    assert_eq!(read(), json!([sound, sound]));
     drop(service);
     root.finish();
 }
@@ -329,41 +331,22 @@ fn an_entry_s_figures_are_those_of_its_own_source() {
     root.put(Record::Scope(paused));
     root.append(&[(BETA, envelope("b", "null"))]);
     let mut service = root.service(&[ALPHA, BETA], None);
-    let read = |document: String| {
-        let document: serde_json::Value = serde_json::from_str(&document).expect("JSON");
-        let row = |at: usize| {
-            [
-                "accepted",
-                "unread",
-                "pending",
-                "oldest_pending_age_ms",
-                "old_work",
-            ]
-            .map(|name| document["projects"][at][name].clone())
-        };
-        [row(0), row(1)]
-    };
-    let rests = [
-        0.into(),
-        0.into(),
-        0.into(),
-        serde_json::Value::Null,
-        false.into(),
+    let members = [
+        "accepted",
+        "unread",
+        "pending",
+        "oldest_pending_age_ms",
+        "old_work",
     ];
-    let taken = [
-        1.into(),
-        1.into(),
-        0.into(),
-        serde_json::Value::Null,
-        false.into(),
-    ];
-    assert_eq!(read(service.shown()), [rests.clone(), taken]);
+    let rests = json!([0, 0, 0, null, false]);
+    let taken = json!([rests, [1, 1, 0, null, false]]);
+    assert_eq!(rows(&service.shown(), &members), taken);
     service.idle();
-    let stored = [1.into(), 0.into(), 1.into(), 0.into(), false.into()];
-    assert_eq!(read(service.posted()), [rests.clone(), stored]);
+    let stored = json!([rests, [1, 0, 1, 0, false]]);
+    assert_eq!(rows(&service.posted(), &members), stored);
     root.clock.advance(60_001);
-    let old = [1.into(), 0.into(), 1.into(), 60_001.into(), true.into()];
-    assert_eq!(read(service.posted()), [rests, old]);
+    let old = json!([rests, [1, 0, 1, 60_001, true]]);
+    assert_eq!(rows(&service.posted(), &members), old);
     drop(service);
     root.finish();
 }

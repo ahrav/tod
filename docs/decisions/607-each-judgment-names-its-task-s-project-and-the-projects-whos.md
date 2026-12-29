@@ -42,7 +42,8 @@ costs the page alone.
 
 - A failed read, a Scope row that is absent and a project with no one name each fail the snapshot, so no session starts. A
   table that lacked the project would leave the two members out of a judgment for good.
-- A cursor whose scope has no parent is no project and is passed over.
+- A cursor whose scope has no parent is no project and is passed over. The read asks no more of a parent than that one
+  stands: a start admits no further cursor whose scope is no child of the triage root.
 - `listed` of file 605 is not used here. It reads the triage root by two further reads. It also takes a Scope row that did
   not read for one that is no project's, and the launch must tell the two apart.
 

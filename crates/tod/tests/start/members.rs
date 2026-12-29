@@ -78,6 +78,7 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
 
 #[test]
 fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held() {
+    const TURNED: &str = "acme/beta:4000000000:second acme/alpha:5000000000:first";
     let service = Service::new("members-gain");
     service.served("fixed", "acme/beta:4000000000:second", Vec::new());
     let (ahead, keys) = (Arc::new(Mutex::new(Value::Null)), support::keys());
@@ -94,7 +95,7 @@ fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held()
     let mut host = support::host(&service.clock, wait, stops);
     host.on_launch = configured::child("fixed");
     let root = service.case.root();
-    let status = configured::entry(root, host, &client.program(), names(BOTH));
+    let status = configured::entry(root, host, &client.program(), names(TURNED));
     assert_eq!(status, 0);
     client.finish();
     assert_eq!(named(&ahead.lock().expect("the document")), [BETA]);
