@@ -3279,6 +3279,95 @@ mod renewal_left_due {
             }
         }
     }
+
+    const UNAVAILABLE: [Result<(), CommitError>; 1] = [Err(CommitError::Unavailable)];
+
+    fn started(hand: &mut Hand, asked: Vec<RunRequest>) {
+        hand.play(tod_seed(), move |_| {
+            Role::once(asked.iter().cloned().map(Step::Ask).collect())
+        });
+        hand.start();
+        turn(hand.did(), RequestKind::WakeContext);
+    }
+
+    #[test]
+    fn an_ended_run_ends_in_the_pass_of_a_refused_renewal() {
+        let world = World::new();
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        started(&mut hand, vec![RunRequest::WakeContext]);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        let did = renewing(&mut hand, &UNAVAILABLE);
+        assert_eq!(did, PassKind::Ended(EndCause::PeerGone));
+    }
+
+    #[test]
+    fn a_held_call_ends_at_the_deadline_while_the_store_refuses() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        world.at(START + LONG - 1);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        world.at(START + LONG);
+        refuse_renewal(&hand);
+        let pass = hand.worker.pass();
+        assert_eq!(pass.did, PassKind::Ended(EndCause::Deadline));
+        assert!(!pass.renewed, "the deadline is judged ahead of the renewal");
+        assert_eq!((calls(&world), hand.stops()), (0, 1));
+    }
+
+    #[test]
+    fn a_held_call_stores_no_body_and_is_the_run_s_first_request() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        let puts = hand.puts();
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        assert_eq!(hand.puts(), puts, "the held pass stores no body");
+        assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+        let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+        let requests = rows.into_iter().filter_map(|row| match row.into_record() {
+            Record::TraceEntry(entry) if entry.kind == TraceLabel::Request.kind() => Some(entry),
+            _ => None,
+        });
+        let requests: Vec<_> = requests.map(|entry| (entry.id, entry.run)).collect();
+        let [(id, run)] = requests[..] else {
+            panic!("one `request` entry stands: {requests:?}");
+        };
+        assert_eq!(id, run_entry_id(run, TraceLabel::Request, 0));
+    }
+
+    #[test]
+    fn a_held_call_leaves_the_run_s_wait_rule_as_it_stood() {
+        let name = "a_held_call_leaves_the_run_s_wait_rule_as_it_stood";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = policy(&mut draws);
+        let world = World::new();
+        world.set_cap(ROOMY);
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        let policy = ProviderPolicy::new(policy.model, policy.instructions, 64);
+        hand.worker = hand.worker.with_provider(policy, Cost::from_billionths(0));
+        let effect = EffectKind::new("report").unwrap();
+        let effect = EffectRequest::new(effect, tracker(), b"body".to_vec());
+        let asked = vec![
+            RunRequest::WakeContext,
+            RunRequest::RegisterWait(wait_on(world.rig.correlation(), START + LONG)),
+            RunRequest::ProviderCall(drawn_bytes(&mut draws, 1, 400)),
+            RunRequest::RequestEffect(effect),
+        ];
+        started(&mut hand, asked);
+        turn(hand.did(), RequestKind::RegisterWait);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        turn(hand.did(), RequestKind::ProviderCall);
+        let quiet = RunReply::Refused(RunRefusal::Quiet);
+        assert_eq!(hand.answered(3), quiet, "no budget under an open wait");
+        assert_eq!(calls(&world), 0);
+        turn(hand.did(), RequestKind::RequestEffect);
+        let effect = hand.answered(4);
+        assert!(matches!(effect, RunReply::Effect(..)), "{effect:?}");
+    }
 }
 
 mod acceptance {
