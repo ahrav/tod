@@ -18,20 +18,19 @@ use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::record_store::{
     Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
-use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
+use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, InstructionVersion, Key, ModelVersion,
     Scope, ScopeId, SourceCursor, SourceId, TaskId, Timestamp,
 };
-use tod_core::run::RunReply;
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
 
 use crate::case::{Case, LINE, StoreClock, fns, service_root};
 use crate::hosting::Script;
-use crate::peer::{Looped, Sessions};
+use crate::peer::{Ended, Looped, Sessions};
 
 pub const ALPHA: &str = "acme/alpha";
 pub const BETA: &str = "acme/beta";
@@ -60,14 +59,6 @@ pub fn source(of: &str) -> SourceId {
 
 pub fn private() -> DestinationId {
     DestinationId::new("private").expect("a destination")
-}
-
-struct Exits;
-
-impl ScriptedPeer for Exits {
-    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
-        PeerMove::Exit
-    }
 }
 
 pub struct Root {
@@ -143,12 +134,10 @@ impl Root {
             document: document.to_owned(),
         });
         let (sessions, own): (_, Ports) = (Sessions::new(), ports.clone());
-        runner.on_submit(Box::new(move |task: TaskId| match &script {
-            Some(script) => {
-                let script = Some(script.clone());
-                Box::new(Looped::new(&sessions, &own, private(), task, script))
-            }
-            None => Box::new(Exits),
+        runner.on_submit(Box::new(move |task: TaskId| {
+            let ends = script.is_some().then_some(Ended::Stepped);
+            let looped = Looped::new(&sessions, &own, private(), task, script.clone());
+            Box::new(looped.ending(ends, ""))
         }));
         let policy = ProviderPolicy::new(
             ModelVersion::new("model-1").expect("a model"),
@@ -173,13 +162,10 @@ impl Root {
 
     pub fn run(&self, listed: &[&str], session: Option<&str>) -> String {
         let mut service = self.service(listed, session);
-        let last = |stepped: Stepped| match stepped {
-            Stepped::Passed(pass) if session.is_none() => matches!(pass.did, PassKind::Ended(_)),
-            Stepped::Passed(pass) => pass.did == PassKind::Idle,
-            Stepped::Paused(_) | Stepped::Unread => false,
-        };
-        let rests = (0..STEPS).any(|_| last(service.stepper.step()));
-        assert!(rests, "no last step in {STEPS}");
+        match session {
+            Some(_) => service.idle(),
+            None => service.until(|did| matches!(did, PassKind::Ended(_))),
+        }
         service.posted()
     }
 
@@ -236,6 +222,16 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn idle(&mut self) {
+        self.until(|did| *did == PassKind::Idle);
+    }
+
+    fn until(&mut self, last: impl Fn(&PassKind) -> bool) {
+        let mut steps = (0..STEPS).map(|_| self.stepper.step());
+        let found = steps.any(|step| matches!(step, Stepped::Passed(pass) if last(&pass.did)));
+        assert!(found, "no such step in {STEPS}");
+    }
+
     pub fn shown(&self) -> String {
         String::from_utf8(self.board.shown.bytes().to_vec()).expect("a text")
     }
@@ -246,15 +242,18 @@ impl Service {
     }
 }
 
-pub fn made(name: &str, gained: &[&str], posts: &[(&str, String)]) -> (Root, String) {
-    let root = Root::new(name);
+pub fn made(
+    name: &str,
+    [gained, listed]: [&[&str]; 2],
+    posts: &[(&str, String)],
+) -> (Root, String) {
+    let (root, mut document) = (Root::new(name), String::new());
     if !gained.is_empty() {
         root.gain(gained);
     }
-    let mut document = root.service(gained, None).shown();
     for post in posts {
         root.append(std::slice::from_ref(post));
-        document = root.run(gained, Some(NEW));
+        document = root.run(listed, Some(NEW));
     }
     (root, document)
 }

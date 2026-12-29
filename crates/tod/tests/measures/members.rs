@@ -91,7 +91,7 @@ fn each_verdict_of_a_project_ends_with_its_members_and_the_triage_root_writes_th
         ("triage", envelope("triage-empty", "null")),
         (ALPHA, bundle("alpha-9", 9)),
     ];
-    let (root, _) = made("members-forms", &[ALPHA, BETA], &posts);
+    let (root, _) = made("members-forms", [&[ALPHA, BETA]; 2], &posts);
     let both = [ALPHA, BETA];
     let expected = [
         placed(&new(&root, "beta-7", 7), BETA, &[BETA]),
@@ -277,6 +277,93 @@ fn a_listing_that_stops_reading_leaves_the_projects_that_the_last_one_read() {
         &service.posted(),
         &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],
     );
+    drop(service);
+    root.finish();
+}
+
+#[test]
+fn an_entry_whose_scope_or_triage_root_has_another_parent_reads_unreadable_with_no_bound() {
+    let root = Root::new("members-parents");
+    root.gain(&[ALPHA, BETA]);
+    let service = root.service(&[ALPHA, BETA], None);
+    let other = root.scope("intake").id;
+    let read = || -> Vec<[serde_json::Value; 3]> {
+        let document: serde_json::Value = serde_json::from_str(&service.posted()).expect("JSON");
+        let entries = document["projects"].as_array().expect("the entries").iter();
+        let row = |entry: &serde_json::Value| {
+            ["state", "pending_after_ms", "old_work"].map(|name| entry[name].clone())
+        };
+        entries.map(row).collect()
+    };
+    let sound = || ["quiet".into(), 60_000.into(), false.into()];
+    let unread = || {
+        [
+            "unreadable".into(),
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ]
+    };
+    for (of, expected) in [
+        (ALPHA, [unread(), sound()]),
+        (BETA, [sound(), unread()]),
+        ("triage", [unread(), unread()]),
+    ] {
+        let kept = root.scope(of);
+        let mut moved = kept.clone();
+        moved.parent = Some(other);
+        root.put(Record::Scope(moved));
+        assert_eq!(read(), expected, "{of}");
+        root.put(Record::Scope(kept));
+    }
+    assert_eq!(read(), [sound(), sound()]);
+    drop(service);
+    root.finish();
+}
+
+#[test]
+fn an_entry_s_figures_are_those_of_its_own_source() {
+    let root = Root::new("members-figures");
+    root.gain(&[ALPHA, BETA]);
+    let mut paused = root.scope("triage");
+    paused.paused_at = Some(Timestamp::from_millis(START));
+    root.put(Record::Scope(paused));
+    root.append(&[(BETA, envelope("b", "null"))]);
+    let mut service = root.service(&[ALPHA, BETA], None);
+    let read = |document: String| {
+        let document: serde_json::Value = serde_json::from_str(&document).expect("JSON");
+        let row = |at: usize| {
+            [
+                "accepted",
+                "unread",
+                "pending",
+                "oldest_pending_age_ms",
+                "old_work",
+            ]
+            .map(|name| document["projects"][at][name].clone())
+        };
+        [row(0), row(1)]
+    };
+    let rests = [
+        0.into(),
+        0.into(),
+        0.into(),
+        serde_json::Value::Null,
+        false.into(),
+    ];
+    let taken = [
+        1.into(),
+        1.into(),
+        0.into(),
+        serde_json::Value::Null,
+        false.into(),
+    ];
+    assert_eq!(read(service.shown()), [rests.clone(), taken]);
+    service.idle();
+    let stored = [1.into(), 0.into(), 1.into(), 0.into(), false.into()];
+    assert_eq!(read(service.posted()), [rests.clone(), stored]);
+    root.clock.advance(60_001);
+    let old = [1.into(), 0.into(), 1.into(), 60_001.into(), true.into()];
+    assert_eq!(read(service.posted()), [rests, old]);
     drop(service);
     root.finish();
 }

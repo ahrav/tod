@@ -273,7 +273,7 @@ pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Vec<(ScopeId, String)>
             _ => None,
         };
         let name = name.ok_or_else(|| {
-            let found = "the scope of a stored project did not read";
+            let found = "a stored project's scope or its one name did not read";
             PortError::new(PortErrorKind::Unavailable, found)
         })?;
         scopes.push((cursor.scope, name.to_owned()));

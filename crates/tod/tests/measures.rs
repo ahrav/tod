@@ -30,8 +30,10 @@ fn projects(judgment: &Value) -> usize {
     names.len()
 }
 
+const BOTH: [&str; 2] = [ALPHA, BETA];
+
 fn readings(name: &str, gained: &[&str], posts: &[(&str, String)]) -> [usize; 3] {
-    let (root, document) = made(name, gained, posts);
+    let (root, document) = made(name, [gained, &BOTH], posts);
     let document: Value = serde_json::from_str(&document).expect("a document");
     let lines = root.lines();
     root.finish();
@@ -46,7 +48,7 @@ fn readings(name: &str, gained: &[&str], posts: &[(&str, String)]) -> [usize; 3]
 
 fn of_two_projects() -> [usize; 3] {
     let posts = [(BETA, bundle("b-1", 7)), (ALPHA, bundle("a-1", 7))];
-    readings("measures-two", &[ALPHA, BETA], &posts)
+    readings("measures-two", &BOTH, &posts)
 }
 
 fn line(measure: &str, value: usize) -> String {
@@ -56,23 +58,25 @@ fn line(measure: &str, value: usize) -> String {
 mod measure {
     use super::{NAMES, line, of_two_projects};
 
-    fn print(at: usize) {
-        eprintln!("{}", line(NAMES[at], of_two_projects()[at]));
+    fn print(measure: &str) {
+        let at = NAMES.iter().position(|name| *name == measure);
+        let at = at.expect("a measure of this target");
+        eprintln!("\n{}", line(measure, of_two_projects()[at]));
     }
 
     #[test]
     fn projects_onboarded() {
-        print(0);
+        print("projects_onboarded");
     }
 
     #[test]
     fn projects_spanned() {
-        print(1);
+        print("projects_spanned");
     }
 
     #[test]
     fn cross_project_changes() {
-        print(2);
+        print("cross_project_changes");
     }
 }
 
@@ -103,6 +107,7 @@ fn a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on
     for (measure, value) in NAMES.into_iter().zip([2, 2, 1]) {
         let [output, error] = printed(measure);
         assert_eq!(output.matches("tod-measure").count(), 0, "{output}");
+        assert_eq!(error.matches("\ntod-measure {").count(), 1, "{error}");
         assert_eq!(error.matches("tod-measure").count(), 1, "{error}");
         let form = serde_json::json!({"measure": measure, "value": value, "made": true});
         assert_eq!(read(&error), [form], "{error}");
@@ -110,10 +115,15 @@ fn a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on
 }
 
 #[test]
-fn a_root_with_no_project_reads_0_0_and_0_and_equal_bundles_of_one_project_leave_the_third_at_0() {
+fn unlinked_bundles_read_the_stored_projects_and_one_project_a_line() {
     let posts = |source| [(source, bundle("1", 7)), (source, bundle("2", 7))];
     let none = readings("measures-none", &[], &posts("triage"));
-    assert_eq!(none, [0, 0, 0]);
-    let one = readings("measures-one", &[ALPHA, BETA], &posts(ALPHA));
-    assert_eq!(one, [2, 1, 0]);
+    assert_eq!(
+        none,
+        [0, 0, 0],
+        "the worker lists two projects that no row holds"
+    );
+    let [first, equal] = posts(ALPHA);
+    let apart = [first, equal, (BETA, bundle("3", 8))];
+    assert_eq!(readings("measures-apart", &BOTH, &apart), [2, 1, 0]);
 }

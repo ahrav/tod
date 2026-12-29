@@ -158,49 +158,58 @@ impl Stepper {
     /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
-        self.figures_of(&Source::Held.id(), spool, refused)
+        self.figures_of(&Source::Held.id(), None, spool, refused)
+    }
+
+    fn stored(&self) -> Option<Vec<(String, SourceId)>> {
+        let mut stored = project_sources(&*self.store)?;
+        stored.sort_unstable();
+        Some(stored)
     }
 
     fn projects(
         &self,
-        known: &mut Vec<(String, SourceId)>,
+        known: &[(String, SourceId)],
         spool: &IntakeSpool,
     ) -> Vec<(String, SourceId, Figures)> {
-        if let Some(stored) = project_sources(&*self.store) {
-            *known = stored;
-            known.sort_unstable();
+        if known.is_empty() {
+            return Vec::new();
         }
+        let root = root_of(&*self.store, &Source::Triage.id()).map(|(_, root)| root);
         let read = |(name, source): &(String, SourceId)| {
-            let figures = self.figures_of(source, spool, GateCounts::default());
+            let figures = self.figures_of(source, root.as_ref(), spool, GateCounts::default());
             (name.clone(), source.clone(), figures)
         };
         known.iter().map(read).collect()
     }
 
-    fn paused_above(&self, scope: &Scope) -> Option<bool> {
-        let Some(parent) = scope.parent else {
-            return Some(false);
-        };
-        let (_, root) = root_of(&*self.store, &Source::Triage.id())?;
-        (root.id == parent).then_some(root.paused_at.is_some())
-    }
-
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
-        let read = |source: &Source| (*source, self.figures_of(&source.id(), spool, refused));
+        let read = |source: &Source| {
+            let figures = self.figures_of(&source.id(), None, spool, refused);
+            (*source, figures)
+        };
         self.sources.iter().map(read).collect()
     }
 
-    fn figures_of(&self, source: &SourceId, spool: &IntakeSpool, refused: GateCounts) -> Figures {
+    fn figures_of(
+        &self,
+        source: &SourceId,
+        parent: Option<&Scope>,
+        spool: &IntakeSpool,
+        refused: GateCounts,
+    ) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let own = scope_of(&*self.store, source).and_then(|(cursor, scope)| {
-            let above = self.paused_above(&scope)?;
-            Some((cursor, above || scope.paused_at.is_some()))
+        let own = scope_of(&*self.store, source)
+            .filter(|(_, scope)| scope.parent == parent.map(|parent| parent.id));
+        let own = own.map(|(cursor, scope)| {
+            let above = parent.is_some_and(|parent| parent.paused_at.is_some());
+            (cursor.pending_after_ms, above || scope.paused_at.is_some())
         });
-        let pending_after_ms = own.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
-        let chain = paused.zip(own);
-        let chain = chain.map(|(store, (_, own))| store || own);
+        let (pending_after_ms, scopes_paused) = own.unzip();
+        let chain = paused.zip(scopes_paused);
+        let chain = chain.map(|(store, scopes)| store || scopes);
         let health = self.reader.intake_health(source).ok();
         let (accepted, last) = accepted(spool, source).unzip();
         let acked = spool.acked(source).ok().map(Position::get);
@@ -286,8 +295,8 @@ impl Board {
         refused: Refused,
     ) -> Self {
         let listed = stepper.listed(&spool, refused());
-        let mut known = Vec::new();
-        let projects = stepper.projects(&mut known, &spool);
+        let known = stepper.stored().unwrap_or_default();
+        let projects = stepper.projects(&known, &spool);
         let mut shown = Shown::new(health.listing(&listed, &projects));
         shown.routed = listed.len() > 1;
         Self {
@@ -304,7 +313,10 @@ impl Board {
         for (source, figures) in &mut listed {
             self.failing(&source.id(), figures);
         }
-        let mut projects = stepper.projects(&mut self.known.borrow_mut(), &self.spool);
+        if let Some(stored) = stepper.stored() {
+            self.known.replace(stored);
+        }
+        let mut projects = stepper.projects(&self.known.borrow(), &self.spool);
         for (_, source, figures) in &mut projects {
             self.failing(source, figures);
         }

@@ -19,6 +19,8 @@ use tod_core::records::{
 use super::envelope::{Typed, decode};
 use super::judgment::{Delivery, Observed, Replay, own_ids};
 use super::replay::{RESULT_LINE_MAX, exit};
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+use crate::serve::projects::scopes;
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
 pub const JUDGMENT_BYTES_MAX: u64 = 32_768;
@@ -167,15 +169,12 @@ pub(super) fn snapshot(
         delivered: arrived(records, blobs, &task)?,
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
-        projects: projects(records)?,
+        projects: scopes(records)?,
     })
 }
 
-#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
-use crate::serve::projects::scopes as projects;
-
 #[cfg(not(all(feature = "intake-spool", feature = "destination-file")))]
-fn projects(_: &dyn RecordStore) -> Result<Projects, PortError> {
+fn scopes(_: &dyn RecordStore) -> Result<Projects, PortError> {
     Ok(Projects::new())
 }
 
@@ -1086,6 +1085,22 @@ mod tests {
         assert_eq!(arrived, Some(delivery(&event)));
         assert_eq!(read.intended, Some((row.id, b"judged".to_vec())));
         assert_eq!(records.gets.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn a_project_s_cursor_whose_scope_no_store_holds_is_the_snapshot_s_error() {
+        use tod_core::records::SourceCursor;
+        let stores = Stores::new(found());
+        stores.pend(stores.event(1, BUNDLE.as_bytes()));
+        let (source, home) = (SourceId::new("p-1").unwrap(), stores.task.compartment);
+        let cursor = SourceCursor::new(source, 60_000, scope(2), home, AT);
+        keep(&stores, Record::SourceCursor(cursor));
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        assert_eq!(
+            read.map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]

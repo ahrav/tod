@@ -43,8 +43,8 @@ costs the page alone.
 - A failed read, a Scope row that is absent and a project with no one name each fail the snapshot, so no session starts. A
   table that lacked the project would leave the two members out of a judgment for good.
 - A cursor whose scope has no parent is no project and is passed over.
-- `listed` of file 605 is not used here. It reads the triage root by two further reads, and it takes a Scope row that did
-  not read for one that is no project's. The launch must tell the two apart.
+- `listed` of file 605 is not used here. It reads the triage root by two further reads. It also takes a Scope row that did
+  not read for one that is no project's, and the launch must tell the two apart.
 
 **The inputs file.** The table is a fourth part of the one inputs file, behind the delivery, the stored judgment and the
 replay's outcome. The service writes the file for the peer that it starts from its own image, so no file of three parts
@@ -75,9 +75,9 @@ of `sources`, where `source` is the project's label.
 - Where the stored projects do not read at a pass, the document keeps the list of the last pass that read them, since no
   word of the binary takes a project out. Where the read for the first document fails, the member is absent until a later
   pass reads the list.
-- The read of a source's figures takes a scope whose parent is the triage root as well as a root scope. A scope with any
-  other parent still reads `unreadable`. An entry's `state` is `paused` where the store, the triage root or the project's
-  own scope is paused.
+- The read of a source's figures takes a project's scope only where its parent is the triage root, and a scope of `triage`
+  or `intake` only where it has none. Any other scope reads `unreadable`. A `quiet` or `busy` entry reads `paused` where
+  the store, the triage root or the project's own scope is paused.
 - A failed append under a project's source shows in that project's entry, as one of `triage` shows in its row.
 - `sources`, `Figures`, the health file and `v` 1 keep their form.
 
@@ -94,8 +94,12 @@ line on standard error, `tod-measure {"measure":"<name>","value":<n>,"made":true
 | `cross_project_changes` | the count of judgments with two or more such names |
 
 They read the document that the health module builds, through `serve::run::Board`, and the lines of the sink's file. They
-assert no threshold. One further case asserts 2, 2 and 1 through the same function.
+assert no threshold. One further case asserts 2, 2 and 1 through the same function, starts each measure case by its name
+and reads the case's two streams apart.
 
+- **The line's place.** The line stands on standard error behind a line end. With one test thread the harness writes the
+  case's name to standard output with no line end, so a reader that joins the two streams would otherwise find the line
+  behind that text and not at a line's start.
 - **The wiring (OQ-S9).** The first choice of the specification holds, and no fallback was taken: a scripted runner drives
   the landed course over the on-disk stores in a default build. The runner is that of `crates/tod/tests/p7/peer.rs`,
   mounted by its path.
@@ -113,15 +117,17 @@ issue #533.
 - The companion, section 2.11: "Its member `sources` lists `triage` and `intake` on a configured service and `intake`
   alone on the other, in the file's landed form, so no member and no line is added." On a root with projects one member,
   `projects`, is added. The sentence holds on every other root.
-- The companion, section 2.11, the second of two sentences: "Where a sent bundle went is read from the two `accepted`
-  figures; the figure of `triage` counts each appended job result as well." On a root with projects a sent bundle is read
-  from the `accepted` of its project's entry. The `accepted` of `triage` counts what `triage` took ahead of the first gain
-  and each job's result since.
+- The companion, section 2.11, the last sentence of its entry on the health document: "Where a sent bundle went is read
+  from the two `accepted` figures; the figure of `triage` counts each appended job result as well." On a root with projects
+  a sent bundle is read from the `accepted` of its project's entry. The `accepted` of `triage` counts what `triage` took
+  ahead of the first gain and each job's result since.
 - `570-the-source-of-the-health-document-states-the-bound-on-pendin.md`: "`pending_after_ms` is null where the cursor of
   `intake` or its scope does not read as a root scope: a read that fails, an absent row, a row of another kind, or a scope
   that `setup::intake_root` does not take, such as one with a parent." It holds for `intake` and `triage`. A project's
   entry is read through a scope whose parent is the triage root, and there the bound is null where that scope or the
   triage root does not read.
+- The file of ticket 570 above: "The top level keeps its fifteen members and the gate its two, and no landed member moves
+  or changes its value." On a root with projects the top level holds sixteen. The rest holds.
 - The companion, section 2.13: "The launch writes them as one file under `inputs/`, mode 0600, in the package's own
   serialized form (private to one build, no version), at most the sum of the typed bundle's bounds and of #517's bounds
   for reads (c) and (d), 164,368 bytes." The file holds the table of the stored projects too, inside the same figure.
@@ -129,8 +135,17 @@ issue #533.
   delivery, the stored judgment and the replay's outcome." It is JSON of four parts, the table last.
 - The same file: "`Snapshot::read` reads the file once, ahead of the loop, and at most `INPUTS_MAX`, 164,368 bytes." It
   holds as it stands.
+- The same file: "The file is JSON and holds no locator, so its longest form is another sum: at most 4 bytes for a byte of
+  the judgment, 6 for a byte of the build, the invariant and the delivery's key, and 1,024 for the ids, the names and the
+  marks." The sum gains the table's 10,224 bytes.
+- The same file: "The three host reads are made in the service, and the course runs in the peer, which holds no store
+  handle." The service makes a fourth read, of the stored projects.
+- `523-a-killed-run-is-finished-from-the-task-s-own-rows.md`: "**`Snapshot` holds the three reads.**" It holds the table
+  of the stored projects too, which is no row of the task's own.
 - `522-a-judgment-is-one-operation-of-two-kinds-with-one-payload-fo.md`: "The members stand in this order." The order
   holds, and the two members stand behind each verdict's last one.
+- `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: "The health document and report lines keep their
+  existing forms." That was so under its build. On a root with projects both gain members with this one.
 - `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "The health document's `sources` still lists
   `triage` and `intake` alone; a member for the projects is the next milestone's." The first half holds, and the member
   stands from this change on.
@@ -149,14 +164,17 @@ No record body changes and no form level rises. Reader and writer land together,
 serves the landed bytes and no build from before ticket 605 serves a root that holds a project. The way back from a gain
 is the copy of the stores of file 605 (SL10).
 
+The builds of tickets 605 and 606 do serve such a root. They write neither member of a judgment and no `projects`, and a
+resend keeps what they wrote. So no served root sets `TOD_PROJECTS` under a build ahead of this one.
+
 ## Limits
 
 - **SL3.** A finding holds no project. One finding has one `report` operation across both projects, and the later bundle
   ends as a `repeat` with no session. So the two measures across projects count such repeats and no change of code. Where
   two projects' tasks judge one finding at once, one `new` line stands, and its `home` is the project of the task whose
   request the ledger stored.
-- A line composed ahead of a gain, and the line of a task that `triage` bound ahead of one, hold neither member. A reader
-  counts each as naming no project.
+- A line composed ahead of a gain, the line of a task that `triage` bound ahead of one, and a line that a build of ticket
+  605 or 606 composed hold neither member. A reader counts each as naming no project.
 
 ## The ruling
 

@@ -652,3 +652,15 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
     root.family.record_store().commit(twice).expect("a commit");
     assert!(read(gets).0.is_err(), "a project with two names");
 }
+
+#[test]
+fn the_launch_s_table_holds_all_of_eight_projects() {
+    let root = Root::new();
+    let named: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
+    let eight: Vec<_> = named.iter().map(|name| (name.as_str(), 1)).collect();
+    assert_eq!(root.gain(&eight).0, Ok(()));
+    let scopes = super::scopes(root.family.record_store()).expect("a table");
+    let mut names: Vec<_> = scopes.into_iter().map(|(_, name)| name).collect();
+    names.sort_unstable();
+    assert_eq!(names, named);
+}

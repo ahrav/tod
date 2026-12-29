@@ -364,43 +364,39 @@ fn sources(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
 #[test]
 fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
     let manifest = include_str!("../Cargo.toml");
-    let features = features(manifest).expect("the manifest reads");
-    let own = targets(manifest).expect("the targets read").into_iter();
-    let own: Vec<_> = own.filter(|(name, _)| name == "measures").collect();
-    let [(_, required)] = &own[..] else {
-        panic!("one table of the target: {own:?}");
-    };
-    let default = closure(&features, vec!["default".to_owned()]).expect("the features read");
-    let further: Vec<_> = required
-        .iter()
-        .filter(|item| !default.contains(*item))
-        .collect();
-    assert_eq!(further, Vec::<&String>::new(), "a default build holds it");
+    let features = features(manifest).expect("the features read");
+    let targets = targets(manifest).expect("the targets read");
+    let own = targets.iter().find(|(name, _)| name == "measures");
+    let (_, required) = own.expect("the target's table");
+    let default = closure(&features, vec!["default".to_owned()]).expect("the default features");
+    let held = required.iter().all(|item| default.contains(item));
+    assert!(held, "a default build holds it: {required:?}");
+    assert!(!manifest.contains("measures.rs"), "no table names the file");
     let (package, mut files) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")), Vec::new());
     for dir in ["src", "tests", "benches", "examples"] {
         sources(&package.join(dir), &mut files);
     }
+    let holding = |text: &str| -> Vec<&String> {
+        let holds = files.iter().filter(|(_, own)| own.contains(text));
+        holds.map(|(path, _)| path).collect()
+    };
     let target = package.join("tests/measures.rs").display().to_string();
     for name in [
         "projects_onboarded",
         "projects_spanned",
         "cross_project_changes",
     ] {
-        let case = format!("fn {name}(");
-        let holds = files.iter().filter(|(_, text)| text.contains(&case));
-        let holds: Vec<_> = holds.map(|(path, _)| path).collect();
-        assert_eq!(holds, [&target], "{name}");
+        assert_eq!(holding(&format!("fn {name}(")), [&target], "{name}");
     }
-    let (_, text) = files
-        .iter()
-        .find(|(path, _)| *path == target)
-        .expect("the target");
+    assert_eq!(
+        holding("measures.rs\"]"),
+        Vec::<&String>::new(),
+        "no other target mounts it"
+    );
+    let text = include_str!("measures.rs");
     let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
     let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
     let cases = inside.matches("    #[test]\n    fn ").count();
-    assert_eq!((cases, text.matches("#![cfg").count()), (3, 0));
-    let mounts = files
-        .iter()
-        .filter(|(_, text)| text.contains("measures.rs\"]"));
-    assert_eq!(mounts.count(), 0, "no other target mounts it");
+    let hidden = ["[cfg", "#[ignore"].map(|word| text.matches(word).count());
+    assert_eq!((cases, hidden), (3, [0, 0]));
 }

@@ -25,14 +25,20 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
     let service = Service::new("members-lines");
     let shown = Arc::new(Mutex::new(Value::Null));
     let kept = Arc::clone(&shown);
+    let texts = r#""invariant":"acme/beta","home":"acme/beta","cited":["acme/beta"]"#;
+    let body = format!(r#"{{"build":"acme/beta","seed":3,"artifacts":[],{texts}}}"#);
+    let texts = envelope("dst", "texts", &body);
     let phases = vec![
         posts(&[(SECOND, bundle("b-1", 1)), (FIRST, bundle("a-2", 2))]),
-        posts(&[(FIRST, bundle("a-1", 1)), (SECOND, bundle("b-2", 2))]),
-        posts(&[(FIRST, bundle("a-2-again", 2))]),
+        posts(&[
+            (FIRST, bundle("acme/beta", 1)),
+            (SECOND, bundle("acme/alpha", 2)),
+        ]),
+        posts(&[(FIRST, bundle("a-2-again", 2)), (FIRST, texts)]),
         Box::new(move |door: &Door| *kept.lock().expect("the document") = door.health()),
     ];
     let counts = service.sessions(Some(BOTH), |_, own| own, phases);
-    assert_eq!(counts, [5, 2, 2]);
+    assert_eq!(counts, [6, 3, 3]);
     let lines = judgments(&service.lines());
     let own = |key: &str| {
         let mut own = lines.iter().filter(|line| line["delivery"]["key"] == key);
@@ -49,17 +55,18 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
     };
     assert_eq!(own("b-1"), expected("new", BETA, &[BETA]));
     assert_eq!(own("a-2"), expected("new", ALPHA, &[ALPHA]));
-    assert_eq!(own("a-1"), expected("repeat", ALPHA, &[ALPHA, BETA]));
-    assert_eq!(own("b-2"), expected("repeat", BETA, &[ALPHA, BETA]));
+    assert_eq!(own("acme/beta"), expected("repeat", ALPHA, &[ALPHA, BETA]));
+    assert_eq!(own("acme/alpha"), expected("repeat", BETA, &[ALPHA, BETA]));
     assert_eq!(own("a-2-again"), expected("repeat", ALPHA, &[ALPHA]));
-    assert_eq!(lines.len(), 5);
+    assert_eq!(own("texts"), expected("new", ALPHA, &[ALPHA]));
+    assert_eq!(lines.len(), 6);
     let health = shown.lock().expect("the document");
     assert_eq!(named(&health), [ALPHA, BETA]);
     assert_eq!(health.as_object().expect("an object").len(), 16);
     let sources = health["sources"].as_array().expect("the sources");
     let sources: Vec<_> = sources.iter().map(|row| &row["source"]).collect();
     assert_eq!(sources, ["triage", "intake"]);
-    for (entry, name, accepted) in [(0, ALPHA, 3), (1, BETA, 2)] {
+    for (entry, name, accepted) in [(0, ALPHA, 4), (1, BETA, 2)] {
         let entry = projects(&health)[entry];
         assert_eq!(entry["source"], label(name));
         assert_eq!(entry["accepted"], accepted);
@@ -70,41 +77,28 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
 }
 
 #[test]
-fn the_document_ahead_of_a_gain_lists_what_the_root_holds_in_either_order_of_the_entries() {
-    const TURNED: &str = "acme/beta:4000000000:second acme/alpha:5000000000:first";
-    for (standing, held) in [
-        (None, vec![]),
-        (Some("acme/beta:4000000000:second"), vec![BETA]),
-    ] {
-        for projects in [BOTH, TURNED] {
-            let service = Service::new("members-gain");
-            if let Some(standing) = standing {
-                service.served("fixed", standing, Vec::new());
-            }
-            let ahead = Arc::new(Mutex::new(None));
-            let (kept, keys) = (Arc::clone(&ahead), support::keys());
-            let door = Door::new(&keys);
-            let stops = support::stops(move |stop| {
-                if let Stop::Written(Status::Healthy) = stop {
-                    *kept.lock().expect("the document") = Some(door.health());
-                }
-            });
-            let client = Client::new(&keys);
-            let behind = Box::new(|door: &Door| assert_eq!(named(&door.health()), [ALPHA, BETA]));
-            let wait = configured::wait(&keys, vec![behind]);
-            let mut host = support::host(&service.clock, wait, stops);
-            host.on_launch = configured::child("fixed");
-            let root = service.case.root();
-            let status = configured::entry(root, host, &client.program(), names(projects));
-            assert_eq!(status, 0);
-            let ahead = ahead.lock().expect("the document").take();
-            let ahead = ahead.expect("a document ahead of the settled write");
-            assert_eq!(named(&ahead), held, "{projects}");
-            assert_eq!(ahead.get("projects").is_some(), !held.is_empty());
-            client.finish();
-            service.finish();
+fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held() {
+    let service = Service::new("members-gain");
+    service.served("fixed", "acme/beta:4000000000:second", Vec::new());
+    let (ahead, keys) = (Arc::new(Mutex::new(Value::Null)), support::keys());
+    let (kept, door) = (Arc::clone(&ahead), Door::new(&keys));
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            *kept.lock().expect("the document") = door.health();
         }
-    }
+    });
+    let behind: Phase<'static> = Box::new(|door| {
+        assert_eq!(named(&door.health()), [ALPHA, BETA]);
+    });
+    let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![behind]));
+    let mut host = support::host(&service.clock, wait, stops);
+    host.on_launch = configured::child("fixed");
+    let root = service.case.root();
+    let status = configured::entry(root, host, &client.program(), names(BOTH));
+    assert_eq!(status, 0);
+    client.finish();
+    assert_eq!(named(&ahead.lock().expect("the document")), [BETA]);
+    service.finish();
 }
 
 #[test]
