@@ -55,6 +55,7 @@ mod held;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
+mod trees;
 
 /// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned.
 static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =

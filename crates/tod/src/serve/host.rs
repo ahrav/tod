@@ -1,9 +1,9 @@
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use crate::stores;
+use crate::stores::{self, PIECE};
 
 pub const XFS: &str = "xfs";
 
@@ -21,6 +21,8 @@ pub struct HostFns {
     pub pause: fn(std::time::Duration),
     pub sole: fn(&Path) -> io::Result<Option<File>>,
     pub advise: fn(&File) -> io::Result<bool>,
+    /// `read_range` takes an offset and a length and returns the number of bytes it read.
+    pub read_range: fn(&File, u64, u64) -> io::Result<u64>,
     pub leased: fn(&File) -> io::Result<bool>,
     pub read_pair: fn(&Path) -> Option<&'static str>,
 }
@@ -48,6 +50,7 @@ impl HostFns {
             advise: |_| Ok(false),
             #[cfg(not(feature = "host-os"))]
             leased: |_| Ok(false),
+            read_range,
             read_pair: tod_store_sqlite::read_pair,
         }
     }
@@ -55,12 +58,18 @@ impl HostFns {
     /// The caller must close all connections to files in `mains` across all threads in its process before calling
     /// `drop_logs`: closing a descriptor drops the process's record locks on that file.
     pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
+        self.drop_logs_advised(mains).map(drop)
+    }
+
+    /// Before calling `drop_logs_advised`, the caller must close all connections to files in `mains` across all threads
+    /// in its process. Closing a descriptor drops the process's record locks on that file.
+    pub fn drop_logs_advised(&self, mains: &[PathBuf]) -> Result<Vec<PathBuf>, stores::Error> {
         let read = tod_store_sqlite::read_held;
         #[cfg(feature = "host-os")]
         let lock = tod_host_os::cache::lock_index;
         #[cfg(not(feature = "host-os"))]
         let lock = |_: &File| Err(io::ErrorKind::Unsupported.into());
-        stores::drop_logs(mains, self.sole, self.advise, self.leased, read, lock)
+        stores::drop_logs_advised(mains, self.sole, self.advise, self.leased, read, lock)
     }
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns
@@ -77,6 +86,19 @@ impl HostFns {
             Some((main, told.to_string()))
         })
     }
+}
+
+fn read_range(file: &File, offset: u64, length: u64) -> io::Result<u64> {
+    let mut piece = vec![0; usize::try_from(length).map_or(PIECE, |length| length.min(PIECE))];
+    let mut read = 0;
+    while read < length {
+        piece.truncate(usize::try_from(length - read).unwrap_or(PIECE));
+        match file.read_at(&mut piece, offset + read)? {
+            0 => break,
+            some => read += some as u64,
+        }
+    }
+    Ok(read)
 }
 
 /// `file_system` answers the file system type that `mount_type` finds for the directory's device in
