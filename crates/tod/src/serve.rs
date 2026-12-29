@@ -1,3 +1,5 @@
+#[cfg(feature = "host-os")]
+pub mod across;
 pub mod agent;
 pub mod args;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]

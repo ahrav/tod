@@ -17,11 +17,11 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{replace, status, wire};
+use tod::serve::{across, replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_store_sqlite::{NotJudged, TreeFault};
+use tod_store_sqlite::{TreeFault, Trees};
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -387,7 +387,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let Some(mains) = mains.filter(|_| lock.stands(&named)) else {
         return Err(unopened(None));
     };
-    let open_as = |path: &Path, kind: fn(&Metadata) -> bool| {
+    let try_open = |path: &Path, kind: fn(&Metadata) -> bool| {
         let mut options = File::options();
         let options = options
             .read(true)
@@ -400,9 +400,11 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         });
         match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            file => file.map(Some).map_err(unread),
+            file => file.map(Some),
         }
     };
+    let open_as = |path: &Path, kind| try_open(path, kind).map_err(unread);
+    let open_file = |path: &Path| try_open(path, Metadata::is_file);
     let open = |path: &Path| open_as(path, Metadata::is_file);
     let records = data.join(stores::RECORDS);
     let pinned = open_as(&records, Metadata::is_dir)?;
@@ -413,7 +415,8 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     };
     let mains: Vec<_> = mains.into_iter().map(pin).collect();
     let main = store.join(tod_store_sqlite::FILE_NAME);
-    let stamps = || stores::stamps(&main).map_err(unread);
+    let others = |own| across::stamps(own, &data, &mains);
+    let stamps = || stores::stamps(&main).and_then(others).map_err(unread);
     let ahead = stamps()?;
     let mut journal = ahead[3].is_some();
     let mut opened = Ok(());
@@ -439,7 +442,13 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         return Err(unjudged("a rollback journal"));
     }
     let log = open(&stores::beside(&main, "-wal"))?;
-    let walked = tod_store_sqlite::read_trees(&file, log.as_ref());
+    let mut stored = across::Stored::default();
+    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
+    let across = match &walked {
+        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
+        _ => None,
+    };
+    let across = across.transpose().map_err(|reason| unjudged(&reason))?;
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
     let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
     let stands = |dir: &File| stores::stands_at(dir, &records);
@@ -447,18 +456,15 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         return Err(unjudged("a file changed under the walk"));
     }
 
-    let trees = walked.map_err(|reason| match reason {
-        NotJudged::PageSize(size) => unjudged(&format!("page size {size}")),
-        NotJudged::Layout(layout) => unjudged(&format!("layout {layout}")),
-        NotJudged::Header { .. } => unjudged("the first page"),
-        NotJudged::Schema { .. } => unjudged("the schema page"),
-        NotJudged::Log(_) => unjudged("the log"),
-        NotJudged::Read(kind) => read_failed(kind),
-    })?;
+    let trees = walked.map_err(|found| unjudged(&across::reason(found)))?;
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
+        let across = across.expect("the reads ran behind a whole walk");
+        if let Some(refusal) = across.refusal() {
+            return Err(failed(refusal));
+        }
         return Ok(format!(
-            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14"
+            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
         ));
     };
     let tree = match first.tree() {

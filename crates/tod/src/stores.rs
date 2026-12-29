@@ -658,14 +658,18 @@ pub fn stamp(at: &Metadata) -> Stamp {
     (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
 }
 
+pub(crate) fn stamp_of(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(|at| Some(stamp(&at))),
+    }
+}
+
 /// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
 /// When a metadata read fails with a kind other than `NotFound`, `stamps` returns that error.
 pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
-    let read = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(|at| Some(stamp(&at))),
-    };
+    let read = |suffix| stamp_of(&beside(main, suffix));
     Ok([read("")?, read("-wal")?, read("-shm")?, read("-journal")?])
 }
 
