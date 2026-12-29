@@ -29,8 +29,9 @@ spend source=<label> scope=<scope id> settled_billionths=<n> reserved_billionths
 
 - `<scope id>` is the text of 32 hexadecimal digits that a budget alert's line prints as its subject.
 - A root with no `triage` pair prints none of them, and so does a root that no service made. Every landed line keeps its
-  bytes and its place. A damaged store whose `triage` cursor names no sound root scope, and which holds no project, counts as
-  a root with no pair.
+  bytes and its place. At the operator endpoint a damaged store whose `triage` cursor names no sound root scope, and which
+  holds no project, counts as a root with no pair. On a stopped root the judgment of the root refuses such a store, and the
+  word prints nothing.
 - A read of a row that fails, and a row whose spend and holds sum past the range of an unsigned 64-bit integer, end the word
   with `tod status: the status read failed` at status 1 and nothing on standard output. A project that does not read, or a
   failed read of the root's cursor or scope, ends it in the same way.
@@ -168,9 +169,18 @@ In `71-the-operator-s-value-types-stand-in-the-kernel.md`:
 
 - "`alerts` holds the pause's alert first, then each source's stale-intake and old-work alerts in name order." Behind a
   source's own alerts stands the budget alert of its scope, where the note stands and no earlier source gave it.
-- "then, for each condition that holds, a read of the note at its id, where an id out of range reads as not recorded." The note
-  of a budget alert is read for the scope of each cursor with no condition ahead of it. An alert of that kind with no note, or
-  with an id out of range, is left out.
+- "The read, in order: the store's clock once, which is `at` and judges every age and alert condition; the store's scope once,
+  through the gate's `load_store_scope`, for `paused_at` and the pause's alert, built with `expected` set to the stored
+  record's version less one, where a row out of `Scope::store`'s shape answers `Unavailable`; every page of
+  `IndexEntry::Source`; then for each cursor in name order `intake_health` as it stands, the chain's pause through
+  `judged_chain`, the helper `bind` uses, with the store's scope as read once (the chain walk stops at the store's id before it
+  loads that row, so a cursor whose scope is the store's own, or a chain that reaches it, takes its pause from that one read),
+  and the two cursor conditions through `conditions`, the function `raise_alerts` uses, from the health answer's last good
+  check and oldest pending time and the page's row for the cursor's creation, its two bounds and its stored old-work onset, so
+  the alert and the printed check age rest on one check; then, for each condition that holds, a read of the note at its id,
+  where an id out of range reads as not recorded." Its last clause is narrowed. The note of a budget alert is read for the
+  scope of each cursor with no condition ahead of it. An alert of that kind with no note, or with an id out of range, is left
+  out.
 
 In `79-the-budget-alert-and-the-refusal-denied-budget.md`:
 
