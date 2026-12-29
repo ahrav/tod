@@ -53,7 +53,9 @@ passes over an absent task and one stored `Cancelled`. Of each other task it rea
 where its operation is settled or its task is cancelled, with no wait for the event's retiring.
 
 `Kernel::status` makes the same read over the cursors that it has read, behind the restart alerts. A status still makes one
-read of the source index and none of the claimable index. A failed read ends the status as a failed walk does.
+read of the source index and none of the claimable index. A failed read ends the status as a failed walk does. So does a page
+of pending events that holds more than 64 rows or whose ids do not rise, and a row of a task's operations that names another
+task: each ends the read with `Unavailable`.
 
 ## The line of `tod status`
 
@@ -101,6 +103,10 @@ whose payload is not held". The kind of the line is `unheld`. The words are one 
   refused for an event's payload raises nothing here.
 - The put of the text and the commit of the note are two acts. Where the commit fails, the text can stand in the blob store
   with no note that names it. The next refusal puts the same bytes again.
+- A task stored `Done` is read as any other that is not `Cancelled`. The kernel's verbs store no task `Done` while one of its
+  operations is not `Confirmed`, and they request no effect for a task that is `Done`. A store that holds such a row was
+  changed by other means. The operation is listed, and the cancel that its line names is refused, since a `Done` task takes no
+  other state.
 
 ## The sentences this ends or narrows
 
@@ -204,5 +210,6 @@ under `v` 1, so the document stays at `v` 1. The runbook's pages keep their byte
 - `an_unheld_operation_degrades_the_document_of_a_healthy_file_alone` of `crates/tod/src/serve/health.rs`: the file's reasons
   ahead of the word, and every other member's bytes.
 - `a_failed_read_of_the_unheld_operations_keeps_the_documents_last_word` of `crates/tod/tests/endpoints.rs`.
-- `crates/tod-kernel/tests/unheld_operations.rs`: the read's bounds, and a failed commit of the note under the relay.
+- `crates/tod-kernel/tests/unheld_operations.rs`: the read's bounds, the pages and rows that end it, and each failed act of the
+  raise under the relay: the look for the note, the clock's read, the put of the text and the commit.
 - Two cases of `crates/tod-core/src/records/alert/tests.rs`: the code, the text, the known answer, the note and the frame.

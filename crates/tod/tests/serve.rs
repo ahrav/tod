@@ -2986,6 +2986,12 @@ mod an_effect_refused_for_a_missing_payload {
         let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
             assert_eq!(watch.unheld(), [], "no alert ahead of the first claim");
             assert_eq!(watch.notes(), 0, "no note ahead of the first claim");
+            let text = tod_core::records::ContentHash::of(b"tod alert v1: operation unheld");
+            let text = watch
+                .opened
+                .blobs
+                .get(watch.made.operation.compartment, &text);
+            assert_eq!(text, Ok(None), "no text ahead of the first claim");
             let row = watch.made.row(&*watch.opened.records);
             let standing = [StandingAlert::new(watch.made.alert(), true)];
             let [first, second, third, last] = [(); 4].map(|()| Arc::clone(watch));
@@ -3029,8 +3035,9 @@ mod an_effect_refused_for_a_missing_payload {
                     let old = lines[2].as_str().expect("a line");
                     assert!(old.starts_with("alert kind=pending "), "{old}");
                     assert_eq!(lines.remove(3), third.made.line());
-                    let line = format!("task id={} state=cancelled", third.made.task);
-                    assert_eq!(third.ran("cancel", Some(third.made.task)), [line]);
+                    let task = third.made.operation.task;
+                    let line = format!("task id={task} state=cancelled");
+                    assert_eq!(third.ran("cancel", Some(task)), [line]);
                     assert_eq!(third.unheld(), [], "with no pass between");
                     assert_eq!(third.ran("status", None), lines, "every other line");
                     third.clock.advance(29_999);

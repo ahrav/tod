@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore,
+    CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Versioned,
 };
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
     Alert, CompartmentId, ContentHash, DeliveryId, DeliveryKey, EffectKind, Event, EventId,
-    EventKind, EventStatus, Key, Operation, OperationId, OperationState, Serves, SourceCursor,
-    SourceId, Task, TaskId, TaskState,
+    EventKind, EventStatus, Key, Operation, OperationId, OperationState, ScopeId, Serves,
+    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND};
@@ -17,32 +17,46 @@ use tod_kernel::{
     Worker,
 };
 
+#[path = "support/p5_model.rs"]
+#[allow(
+    dead_code,
+    reason = "the model path's support serves its own cases too"
+)]
+mod p5_model;
 mod support;
 
+use p5_model::Blobs;
 use support::*;
+
+const NO_ID_AT: Timestamp = Timestamp::from_millis(1 << 48);
 
 struct World {
     rig: Rig,
     store: Arc<Hooked>,
+    home: CompartmentId,
 }
 
 impl World {
     fn new() -> Self {
         let (rig, store) = Rig::over(Hooked::over);
-        Self { rig, store }
+        let apart = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let scope = rig.scope_record(rig.scope, None, &[rig.scope, apart]);
+        rig.put(Record::Scope(scope));
+        let home = CompartmentId::of(apart);
+        Self { rig, store, home }
     }
 
     fn task(&self, change: impl FnOnce(&mut Task)) -> TaskId {
-        let (at, home) = (self.rig.at(), CompartmentId::of(self.rig.scope));
+        let at = self.rig.at();
         let id = TaskId::mint(at, self.rig.draw()).unwrap();
-        let mut task = Task::new(id, Serves::Goal, self.rig.scope, home, at);
+        let mut task = Task::new(id, Serves::Goal, self.rig.scope, self.home, at);
         change(&mut task);
         self.rig.put(Record::Task(task));
         id
     }
 
     fn event(&self, source: &SourceId, task: Option<TaskId>) -> EventId {
-        let (at, home) = (self.rig.at(), CompartmentId::of(self.rig.scope));
+        let (at, home) = (self.rig.at(), self.home);
         let id = EventId::mint(at, self.rig.draw() << 64).unwrap();
         let key = DeliveryKey::new(&format!("{id:?}")).unwrap();
         let (delivery, kind) = (
@@ -57,7 +71,7 @@ impl World {
     }
 
     fn operation(&self, task: TaskId, kind: &str, state: OperationState) -> Alert {
-        let (at, home) = (self.rig.at(), CompartmentId::of(self.rig.scope));
+        let (at, home) = (self.rig.at(), self.home);
         let kind = EffectKind::new(kind).unwrap();
         let id = OperationId::derive(home, task, Serves::Goal, &kind, &tracker());
         let hash = ContentHash::of(b"an absent payload");
@@ -73,10 +87,28 @@ impl World {
 
     fn noted(&self, task: TaskId, kind: &str, state: OperationState) -> StandingAlert {
         let alert = self.operation(task, kind, state);
-        let home = CompartmentId::of(self.rig.scope);
-        let note = alert.note(self.rig.scope, home, self.rig.at()).unwrap();
-        self.rig.put(Record::Note(note));
+        let note = alert.note(self.rig.scope, self.home, self.rig.at());
+        self.rig.put(Record::Note(note.unwrap()));
         StandingAlert::new(alert, true)
+    }
+
+    fn row(&self, key: &Key) -> Versioned {
+        self.rig.observer().get(key).unwrap().expect("a stored row")
+    }
+
+    fn operation_row(&self, alert: &Alert) -> Versioned {
+        let Alert::OperationUnheld { operation, .. } = alert else {
+            panic!("{alert:?}");
+        };
+        self.row(&Key::Operation(*operation))
+    }
+
+    fn date(&self, alert: &Alert, at: Timestamp) {
+        let Record::Operation(mut operation) = self.operation_row(alert).into_record() else {
+            panic!("an operation under its key");
+        };
+        operation.created_at = at;
+        self.rig.put(Record::Operation(operation));
     }
 
     fn sources_read(&self) -> usize {
@@ -116,6 +148,9 @@ fn the_read_lists_each_noted_operation_of_a_pending_task_that_no_outcome_settled
     world.event(&source, Some(twice));
     world.event(&source, Some(twice));
     listed.extend(pair);
+    let late = world.task(|_| {});
+    world.date(&world.operation(late, "comment", Dispatched), NO_ID_AT);
+    world.event(&source, Some(late));
 
     let bound = world.task(|task| task.grants_since_step = RESTART_BOUND);
     let reads = world.sources_read();
@@ -127,12 +162,53 @@ fn the_read_lists_each_noted_operation_of_a_pending_task_that_no_outcome_settled
     assert_eq!(alerts, listed);
     assert_eq!(world.sources_read(), reads + 1, "one read of the sources");
     assert_eq!(world.rig.kernel.unheld_alerts(), Ok(listed));
-    let pending = IndexEntry::PendingSource(source);
-    world
-        .store
-        .fail_read_of(pending, PortErrorKind::Unavailable);
+    let kind = PortErrorKind::Unavailable;
+    for entry in [
+        IndexEntry::PendingSource(source),
+        IndexEntry::OperationTask(twice),
+    ] {
+        world.store.fail_read_of(entry.clone(), kind);
+        let failed = world.rig.kernel.status();
+        assert_eq!(failed, Err(KernelError::Unavailable), "{entry:?}");
+    }
+    world.store.fail_get_of(Key::Task(twice), kind);
     let failed = world.rig.kernel.status();
-    assert_eq!(failed, Err(KernelError::Unavailable));
+    assert_eq!(failed, Err(KernelError::Unavailable), "the task's read");
+}
+
+#[test]
+fn a_page_outside_the_port_s_contract_ends_both_reads() {
+    let world = World::new();
+    let source = world.rig.source.clone();
+    let [task, other] = [(); 2].map(|()| world.task(|_| {}));
+    let [listed, strange] =
+        [task, other].map(|task| world.noted(task, "comment", OperationState::Dispatched));
+    let bound = [Some(task)].into_iter().chain([None; 64]);
+    let rows: Vec<_> = bound
+        .map(|task| world.row(&Key::Event(world.event(&source, task))))
+        .collect();
+    let (first, second) = (rows[0].clone(), rows[1].clone());
+    let pending = IndexEntry::PendingSource(source);
+    let pages = [
+        (pending.clone(), rows),
+        (pending.clone(), vec![second, first.clone()]),
+        (pending, vec![first.clone(), first]),
+        (
+            IndexEntry::OperationTask(task),
+            vec![world.operation_row(&strange.alert)],
+        ),
+    ];
+    for (entry, page) in pages {
+        let told = format!("{} rows of {entry:?}", page.len());
+        world.store.answer_read_of(entry.clone(), page.clone());
+        let read = world.rig.kernel.unheld_alerts();
+        assert_eq!(read, Err(KernelError::Unavailable), "{told}");
+        world.store.answer_read_of(entry, page);
+        let read = world.rig.kernel.status();
+        assert_eq!(read, Err(KernelError::Unavailable), "{told}");
+    }
+    let full = world.rig.kernel.unheld_alerts();
+    assert_eq!(full, Ok(vec![listed]), "a page of 64 rows");
 }
 
 #[test]
@@ -182,8 +258,8 @@ impl ScriptedPeer for Asking {
 #[test]
 fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it() {
     let world = World::new();
-    let event = world.rig.take_in(arrival("goal"));
-    let task = world.rig.kernel.bind(event).unwrap().expect("a new task");
+    let task = world.task(|_| {});
+    world.event(&world.rig.source, Some(task));
     let alert = world.operation(task, "comment", OperationState::Dispatched);
     let note = Key::Note(alert.id().unwrap());
     let (runner, asking) = (InMemoryRunner::default(), Asking::default());
@@ -191,12 +267,14 @@ fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it(
     runner.on_submit(Box::new(move |_| Box::new(peer.clone())));
     let (mut ports, _) = world.rig.worker_ports();
     ports.record_store = world.store.clone();
+    let faults = Blobs::over(ports.blob_store.clone());
+    ports.blob_store = faults.clone();
     let blobs = Counted::under(&mut ports);
     let limits = RunLimits::new(200, 600_000, PageLimit::MAX);
     let sources = vec![world.rig.source.clone()];
     let mut worker = Worker::new(ports, Arc::new(runner), sources, limits).unwrap();
     let missing = (KernelError::PayloadMissing, RunRefusal::Invalid);
-    let mut run = |(error, told), refuse: bool| {
+    let mut run = |(error, told), arm: &dyn Fn(usize)| {
         assert_eq!(worker.pass().did, PassKind::Claimed);
         assert_eq!(worker.pass().did, PassKind::Started);
         let (made, put) = (
@@ -208,13 +286,7 @@ fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it(
             refused: Some(error),
             dispatched: true,
         };
-        if refused.refused != Some(KernelError::PayloadMissing) {
-            world.rig.pause();
-        }
-        if refuse {
-            let lost = CommitError::Unavailable;
-            world.store.refuse_attempt_after(made, lost);
-        }
+        arm(made);
         assert_eq!(worker.pass().did, PassKind::Relayed(refused));
         let commits = world.store.commit_attempts().split_off(made);
         let puts = blobs.puts_since(put);
@@ -223,14 +295,39 @@ fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it(
         assert_eq!(replies, [RunReply::Refused(told)]);
         world.rig.resume();
         world.rig.observer().advance(LEASE_TERM_MS + 1);
-        (commits, puts.len())
+        (commits, puts)
     };
+    let (kind, home) = (PortErrorKind::Unavailable, world.home);
     let paused = (KernelError::Denied(DenialKind::Publish), RunRefusal::Denied);
-    assert_eq!(run(paused, false), (vec![], 0), "a denied send");
-    assert_eq!(
-        run(missing.clone(), true),
-        (vec![Err(CommitError::Unavailable)], 1)
-    );
+    let denied = run(paused, &|_| world.rig.pause());
+    assert_eq!(denied, (vec![], vec![]), "a denied send");
+    world.date(&alert, NO_ID_AT);
+    let no_id = run(missing.clone(), &|_| {});
+    assert_eq!(no_id, (vec![], vec![]), "an alert with no id");
+    world.date(&alert, world.rig.at());
+    let unread = run(missing.clone(), &|_| {
+        world.store.fail_get_of(note.clone(), kind);
+    });
+    assert_eq!(unread, (vec![], vec![]), "a failed look for the note");
+    let undated = run(missing.clone(), &|_| {
+        let store = world.store.clone();
+        let fail = move || store.fail_next_clock(kind);
+        world.store.after_get(note.clone(), fail);
+    });
+    assert_eq!(undated, (vec![], vec![]), "a failed read of the clock");
+    let text = alert.text().as_bytes();
+    let unput = run(missing.clone(), &|_| {
+        faults.fail_put_of(text, PortError::new(kind, "a refused put"));
+    });
+    assert_eq!(unput, (vec![], vec![home]), "a refused put of the text");
+    assert_eq!(faults.refused(), [ContentHash::of(text)]);
+    assert_eq!(world.rig.observer().get(&note), Ok(None));
+    assert_eq!(world.rig.kernel.unheld_alerts(), Ok(vec![]));
+    let lost = CommitError::Unavailable;
+    let uncommitted = run(missing.clone(), &|made| {
+        world.store.refuse_attempt_after(made, lost.clone());
+    });
+    assert_eq!(uncommitted, (vec![Err(lost.clone())], vec![home]));
     let lost = world.store.take_refused_transaction().expect("the commit");
     let puts: Vec<_> = lost
         .puts()
@@ -238,16 +335,18 @@ fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it(
         .map(|put| (put.key(), put.expect()))
         .collect();
     assert_eq!(puts, [(note.clone(), Expect::Absent)], "the note alone");
+    let Record::Note(put) = lost.puts()[0].record() else {
+        panic!("a note under its key");
+    };
+    assert_eq!((put.scope, put.compartment), (world.rig.scope, home));
     assert!(lost.guards().is_empty(), "no fence and no check");
     assert_eq!(world.rig.observer().get(&note), Ok(None));
     assert_eq!(world.rig.kernel.unheld_alerts(), Ok(vec![]));
-    assert_eq!(run(missing.clone(), false), (vec![Ok(())], 1));
+    let raised = run(missing.clone(), &|_| {});
+    assert_eq!(raised, (vec![Ok(())], vec![home]));
     let standing = Ok(vec![StandingAlert::new(alert, true)]);
     assert_eq!(world.rig.kernel.unheld_alerts(), standing);
-    assert_eq!(
-        run(missing, false),
-        (vec![], 0),
-        "a standing note is written once"
-    );
+    let again = run(missing, &|_| {});
+    assert_eq!(again, (vec![], vec![]), "a standing note is written once");
     assert_eq!(world.rig.kernel.unheld_alerts(), standing);
 }

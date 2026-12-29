@@ -34,14 +34,13 @@ fn effect() -> EffectRequest {
 }
 
 pub struct Made {
-    pub task: TaskId,
     pub operation: Operation,
 }
 
 impl Made {
     pub fn alert(&self) -> Alert {
         Alert::OperationUnheld {
-            task: self.task,
+            task: self.operation.task,
             onset: at(OPERATION_AT),
             operation: self.operation.id,
         }
@@ -52,7 +51,7 @@ impl Made {
             "alert kind=unheld subject={} onset_ms={OPERATION_AT} recorded=yes \
              reason=operations_unheld \
              cancel=tod_cancel_through_the_front_or_with_service_stopped",
-            self.task
+            self.operation.task
         )
     }
 
@@ -73,13 +72,14 @@ impl Made {
 
 pub fn plant(opened: &Opened) -> Made {
     let id = ScopeId::mint(at(EVENT_AT), 0x5c0).expect("a scope id");
-    let home = CompartmentId::of(id);
+    let apart = ScopeId::mint(at(EVENT_AT), 0x5c1).expect("a second scope id");
+    let (own, home) = (CompartmentId::of(id), CompartmentId::of(apart));
     let effect = effect();
     let authority = Authority::empty()
         .with_read(home)
         .with_publish(effect.destination.clone());
     let budget = Budget::capped_at(Cost::from_billionths(1));
-    let scope = Scope::new(id, authority, budget, home, at(EVENT_AT));
+    let scope = Scope::new(id, authority, budget, own, at(EVENT_AT));
 
     let task = TaskId::mint(at(EVENT_AT), 0x7a5).expect("a task id");
     let held = Task::new(task, Serves::Goal, id, home, at(EVENT_AT));
@@ -109,7 +109,7 @@ pub fn plant(opened: &Opened) -> Made {
         planted.put(row, Expect::Absent)
     });
     opened.records.commit(planted).expect("the made root");
-    Made { task, operation }
+    Made { operation }
 }
 
 struct Asking;

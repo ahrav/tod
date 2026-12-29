@@ -209,6 +209,11 @@ impl Kernel {
         for source in sources {
             let first_page = store.pending_of(source, None, PageLimit::MAX);
             let first_page = first_page.map_err(unavailable)?;
+            if first_page.len() > PageLimit::MAX.get()
+                || first_page.windows(2).any(|pair| pair[0].id >= pair[1].id)
+            {
+                return Err(KernelError::Unavailable);
+            }
             for task in first_page.iter().filter_map(|event| event.task) {
                 if read.insert(task) {
                     standing.extend(self.unheld_of_task(task)?);
@@ -223,28 +228,33 @@ impl Kernel {
         if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
             return Ok(Vec::new());
         }
-        let open = [OperationState::Intended, OperationState::Dispatched];
         self.select_indexed(&IndexEntry::OperationTask(id), |row| {
             let (operation, _) = unpack::<Operation>(row)?;
-            let alert = unheld_alert(&operation);
-            match alert.id().filter(|_| open.contains(&operation.state)) {
-                Some(note) => {
-                    let note = self.load::<Note>(&Key::Note(note))?;
-                    Ok(note.map(|_| StandingAlert::new(alert, true)))
-                }
-                None => Ok(None),
+            if operation.task != id {
+                return Err(KernelError::Unavailable);
             }
+            let alert = unheld_alert(&operation);
+            let note = match operation.state {
+                OperationState::Intended | OperationState::Dispatched => alert.id(),
+                OperationState::Unknown | OperationState::Confirmed | OperationState::Failed => {
+                    None
+                }
+            };
+            let Some(note) = note else { return Ok(None) };
+            let note = self.load::<Note>(&Key::Note(note))?;
+            Ok(note.map(|_| StandingAlert::new(alert, true)))
         })
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
-        let (alert, now) = (unheld_alert(operation), self.now()?);
-        let note = alert
-            .note(operation.scope, operation.compartment, now)
-            .ok_or(KernelError::OutOfRange)?;
-        if self.load::<Note>(&Key::Note(note.id))?.is_some() {
+        let alert = unheld_alert(operation);
+        let id = alert.id().ok_or(KernelError::OutOfRange)?;
+        if self.load::<Note>(&Key::Note(id))?.is_some() {
             return Ok(());
         }
+        let note = alert
+            .note(operation.scope, operation.compartment, self.now()?)
+            .ok_or(KernelError::OutOfRange)?;
         self.ports
             .blob_store
             .put(operation.compartment, alert.text().as_bytes())
