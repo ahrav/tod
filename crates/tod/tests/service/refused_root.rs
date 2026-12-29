@@ -324,6 +324,13 @@ fn k7_a_word_and_a_start_that_pass_empty_each_log() {
     emptied(&case, "tod status");
     case.finish();
 
+    let case = killed("passed-replacement");
+    laid(&case);
+    let ran = word("replace-spool", &data(&case));
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    emptied(&case, "tod replace-spool");
+    case.finish();
+
     let case = killed("passed-start");
     laid(&case);
     assert_eq!(crate::start(&case), 0);

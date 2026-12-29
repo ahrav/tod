@@ -106,6 +106,8 @@ pub(super) struct Held {
     lease: Lock,
 }
 
+type Repair = fn(&Path) -> Result<(), OpenError>;
+
 #[derive(Clone, Copy)]
 pub(super) struct Handles<'a> {
     pub records: &'a SqliteStore,
@@ -127,29 +129,24 @@ impl Held {
         folded.map_err(refused(Reason::Stores, data.display()))
     }
 
-    pub(super) fn written(
-        self,
-        data: &Path,
-        repair: fn(&Path) -> Result<(), OpenError>,
-    ) -> Result<Opened, Refusal> {
-        let destination = self.write(data, repair)?;
+    pub(super) fn written(self, data: &Path, repair: Repair) -> Result<Opened, Refusal> {
+        let destination = self.sink(data, repair)?;
+        self.write(data)?;
         Ok(self.opened(destination))
     }
 
-    pub(super) fn write(
-        &self,
-        data: &Path,
-        repair: fn(&Path) -> Result<(), OpenError>,
-    ) -> Result<FileDestination, Refusal> {
+    pub(super) fn sink(&self, data: &Path, repair: Repair) -> Result<FileDestination, Refusal> {
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", self.pin.as_raw_fd()));
         let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
-        let destination = destination.map_err(refused_at(Reason::Sink, data, SINK))?;
+        destination.map_err(refused_at(Reason::Sink, data, SINK))
+    }
+
+    pub(super) fn write(&self, data: &Path) -> Result<(), Refusal> {
         self.fold(data)?;
         let released = self.stores.blobs.release();
         released.map_err(|error| unread_blob(data, error))?;
         let folded = self.spool.fold();
-        folded.map_err(refused_at(Reason::Spool, data, SPOOL))?;
-        Ok(destination)
+        folded.map_err(refused_at(Reason::Spool, data, SPOOL))
     }
 
     pub(super) fn opened(self, destination: FileDestination) -> Opened {
@@ -540,7 +537,7 @@ fn judge_with(
     lease: Lock,
     fns: HostFns,
     open_stores: fn(&Path, HostClock) -> Result<Stores, stores::Error>,
-    repair: fn(&Path) -> Result<(), OpenError>,
+    repair: Repair,
 ) -> Result<Opened, Refusal> {
     first_steps(data, uid, store_clock, lease, fns, open_stores)?.written(data, repair)
 }

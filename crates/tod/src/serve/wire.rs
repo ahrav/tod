@@ -321,7 +321,8 @@ fn open(
     }
     let scope = registered_in(data, held.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
-    let destination = held.write(data, FileDestination::repair)?;
+    let destination = held.sink(data, FileDestination::repair)?;
+    held.write(data)?;
     store_admitted(records, &held.stores.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, data.display()))?;
     Ok((held.opened(destination), entropy, producer))
@@ -349,6 +350,14 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
 const SOURCES: PageLimit = PageLimit::new(3).expect("3 lies inside the page bound");
 
 pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
+    judged_where(data, lease, |_| true)
+}
+
+pub fn judged_where(
+    data: &Path,
+    lease: crate::stores::Lock,
+    writes: fn(&tod_intake_spool::IntakeSpool) -> bool,
+) -> Result<Opened, super::health::Refusal> {
     use super::health::{Reason, refused};
     let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
     let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
@@ -357,7 +366,11 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
     let open_stores = crate::stores::open_held_as_found_on;
     let held = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
     registered_in(&data, held.handles(), &Publish::new(), None)?;
-    held.written(&data, |_| Ok(()))
+    let destination = held.sink(&data, |_| Ok(()))?;
+    if writes(&held.spool) {
+        held.write(&data)?;
+    }
+    Ok(held.opened(destination))
 }
 
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;

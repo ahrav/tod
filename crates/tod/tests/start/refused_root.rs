@@ -13,7 +13,7 @@ use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, CAP};
 use crate::support::{self, Case, LINE, Ran, START, StoreClock};
-use kept_files::{Laid, files, killed_at_its_first_wait, lay, run_keeping};
+use kept_files::{Laid, close_keeping, files, killed_at_its_first_wait, lay, run_keeping, word};
 
 /// The base of the spool that a first start at the store time `START` makes.
 const BASE: u64 = START << 20;
@@ -106,6 +106,34 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
         let start = || started(&case, configured::names());
         laid.refuses_in_process(&case, &line, start);
         laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
+        case.finish();
+    }
+}
+
+#[test]
+fn replace_spool_refused_by_an_unacknowledged_source_keeps_each_file() {
+    let positions = format!("(acknowledged={} last={})", BASE + 1, BASE + 2);
+    let triage = format!(
+        "deliveries of the spool's source triage are not acknowledged {positions}; run the configured \
+         service to acknowledge the deliveries, stop it, and retry replace-spool found=-"
+    );
+    let intake = format!(
+        "1 deliveries of the spool are not acknowledged {positions}; start the service, stop it once it \
+         has taken the spool in and tod status reads unread=0, and say the word again found=-"
+    );
+    for (source, line) in [("triage", triage), ("intake", intake)] {
+        let case = killed("refused-replacement");
+        let dir = part(&case, SPOOL);
+        let spool = IntakeSpool::open(&dir).expect("the case's handle");
+        let source = SourceId::new(source).expect("a source");
+        let last = spool.append(&source, &support::arrival("b"));
+        last.expect("a delivery");
+        close_keeping(&dir, spool);
+        let ran = laid(&case).around(&line, || word("replace-spool", case.layout().data()));
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let line = format!("tod replace-spool: {line}\n");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
         case.finish();
     }
 }

@@ -19,6 +19,7 @@ use tod::serve::{replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
+use tod_intake_spool::IntakeSpool;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -152,7 +153,7 @@ fn main() -> ExitCode {
         Ok(Line::ReplaceSpool(root)) => {
             let command = Command::Status { root };
             let failed = |text: String| (Exit::Failed, text);
-            let answer = match leased(&command) {
+            let answer = match leased(&command, replace::drained) {
                 Ok(Leased::Served(opened)) => {
                     let now = tod_store_sqlite::system_clock();
                     let exchange = tod_host_os::exchange::names;
@@ -188,7 +189,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Operator(command)) => match leased(&command) {
+        Ok(Line::Operator(command)) => match leased(&command, |_| true) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),
             Err(Unopened::Refused(refusal)) => {
                 let word = command.word();
@@ -261,7 +262,7 @@ enum Unopened {
     Refused(Refusal),
 }
 
-fn leased(command: &Command) -> Result<Leased, Unopened> {
+fn leased(command: &Command, writes: fn(&IntakeSpool) -> bool) -> Result<Leased, Unopened> {
     let root = command.root();
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));
@@ -283,7 +284,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         return Err(Unopened::Failed(None));
     }
     if matches!(command, Command::Status { .. }) && layout::serves(root) {
-        return wire::judged(root, lease)
+        return wire::judged_where(root, lease, writes)
             .map(Leased::Served)
             .map_err(Unopened::Refused);
     }

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tod_core::records::Timestamp;
-use tod_intake_spool::{FILE_NAME, LOCK_FILE};
+use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
 
 use super::layout::SPOOL;
 use super::run::POSITIONS;
@@ -49,6 +49,13 @@ pub fn replace(
     replaced(root, opened, now, exchange)
         .map(ended)
         .map_err(ended)
+}
+
+pub fn drained(spool: &IntakeSpool) -> bool {
+    [Source::Held, Source::Triage].iter().all(|source| {
+        let (last, acked) = (spool.last(&source.id()), spool.acked(&source.id()));
+        last.is_ok_and(|last| acked.is_ok_and(|acked| acked == last))
+    })
 }
 
 fn replaced(

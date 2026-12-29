@@ -63,7 +63,9 @@ and nothing is left to remove. Spool replacement creates no recovery copies and 
 instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
-(`crates/tod/src/serve/replace.rs`) end with ` found=<list>`.
+(`crates/tod/src/serve/replace.rs`) end with ` found=<list>`. At status 1 by the line
+`<n> deliveries of the spool are not acknowledged ...` or `deliveries of the spool's source triage are not acknowledged ...`
+the word has changed no main file and no log that holds bytes, so the root is as found.
 
 | Status | Text behind `tod replace-spool: ` | Place | Act |
 |---|---|---|---|
