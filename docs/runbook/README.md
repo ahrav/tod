@@ -5,13 +5,19 @@ one procedure:
 
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
-  `behind a frame that fails` or `stands past the last position`: read "Three lines end at the copy aside" there.
+  `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
+  `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
+  one with none. Or a start ends with a line that holds
+  `the root holds intake alone, and a configured service needs a fresh root` or
+  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
+  there.
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
