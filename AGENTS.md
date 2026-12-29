@@ -20,9 +20,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   hard limit of core files is above 1 byte, `/proc` is mounted without `hidepid`, `/proc/sys/fs/leases-enable` reads 1
   and the process holds no capability: the cases of `tod load concurrent` run the service's set-up on the host's own
   reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, the cases of the target `measures` of `tod` that
-  gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, so
-  `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where that directory stands on XFS, one
-  case runs the set-up under `/dev/shm` to read the
+  gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, while
+  `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where `TOD_MEASURE_ROOT` names a stopped
+  root, one case runs the set-up under `/dev/shm` to read the
   refusal of a directory off XFS, two cases read the core limit that a start lowers, one case reads the state of a child
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with

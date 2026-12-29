@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -70,14 +71,18 @@ pub struct Root {
 
 impl Root {
     pub fn new(name: &str) -> Self {
+        let root = Self::bare(name);
+        root.plant_triage(Timestamp::from_millis(START));
+        root
+    }
+
+    pub fn bare(name: &str) -> Self {
         let (case, clock) = (Case::new(name), StoreClock::at(START));
         drop(service_root(&case, &clock));
         let at = Timestamp::from_millis(START);
         let ids = (InMemoryClock::new(at), InMemoryEntropy::new(607));
         let ids = (Arc::new(ids.0), Arc::new(ids.1));
-        let root = Self { case, clock, ids };
-        root.plant_triage(at);
-        root
+        Self { case, clock, ids }
     }
 
     fn plant_triage(&self, at: Timestamp) {
@@ -92,6 +97,14 @@ impl Root {
             .put(Record::Scope(scope), Expect::Absent)
             .put(Record::SourceCursor(cursor), Expect::Absent);
         stores.records.commit(pair).expect("the triage pair");
+    }
+
+    pub fn place(&self) -> &Path {
+        self.case.root()
+    }
+
+    pub fn data(&self) -> PathBuf {
+        self.case.layout().data().to_path_buf()
     }
 
     pub fn stores(&self) -> Stores {

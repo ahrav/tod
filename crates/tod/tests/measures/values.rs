@@ -1,0 +1,285 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use tod::serve::layout::SINK;
+use tod::stores::{BLOBS, RECORDS, beside};
+use tod_core::ports::destination::Destination;
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::records::{
+    CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId,
+    EventKind, FencingToken, OperationId, PayloadRef, RunId, Scope, Serves, Task, TaskId,
+    TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
+};
+use tod_destination_file::FileDestination;
+use tod_store_sqlite::FILE_NAME;
+
+use crate::reader::{COMPARTMENT_LIMIT, RECORDS_LIMIT};
+use crate::root::{BETA, NEW, Root, START, bundle, made, private, source};
+use crate::{of_two_projects, prints};
+
+const DAY: u64 = 86_400_000;
+const AT: u64 = START + 2 * DAY;
+
+struct Load<'r> {
+    root: &'r Root,
+    scope: Scope,
+    drawn: u128,
+    rows: Vec<Record>,
+}
+
+impl<'r> Load<'r> {
+    fn new(root: &'r Root) -> Self {
+        let (scope, rows) = (root.scope("triage"), Vec::new());
+        Self {
+            root,
+            scope,
+            drawn: 0,
+            rows,
+        }
+    }
+
+    fn mint<T>(&mut self, mint: fn(Timestamp, u128) -> Option<T>) -> T {
+        self.drawn += 1;
+        mint(Timestamp::from_millis(START), self.drawn).expect("an id")
+    }
+
+    fn event(&mut self, task: Option<TaskId>, at: u64) {
+        let id = self.mint(EventId::mint);
+        let key = DeliveryKey::new(&id.to_string()).expect("a key");
+        let mut event = Event::new(
+            id,
+            DeliveryId::new(source("triage"), key),
+            EventKind::new("feed.dst").expect("a kind"),
+            ContentHash::of(b""),
+            self.scope.id,
+            self.scope.compartment,
+            Timestamp::from_millis(at),
+        );
+        event.task = task;
+        self.rows.push(Record::Event(event));
+    }
+
+    fn entry(&mut self, task: TaskId, kind: &str, at: u64) {
+        let (id, run) = (self.mint(TraceId::mint), self.mint(RunId::mint));
+        self.rows.push(Record::TraceEntry(TraceEntry::new(
+            id,
+            task,
+            run,
+            TraceKind::new(kind).expect("a kind"),
+            PayloadRef::Stored(ContentHash::of(b"")),
+            Cost::from_billionths(0),
+            self.scope.id,
+            self.scope.compartment,
+            Timestamp::from_millis(at),
+        )));
+    }
+
+    fn task(&mut self, arrival: u64, state: TaskState, token: u64) -> TaskId {
+        let id = self.mint(TaskId::mint);
+        let (scope, at) = (&self.scope, Timestamp::from_millis(arrival));
+        let mut task = Task::new(id, Serves::Goal, scope.id, scope.compartment, at);
+        task.state = state;
+        task.fencing_token = FencingToken::new(token).expect("a token");
+        self.rows.push(Record::Task(task));
+        self.event(Some(id), arrival);
+        id
+    }
+
+    fn unclaimed(&mut self, arrival: u64) {
+        self.task(arrival, TaskState::Pending, FencingToken::INITIAL.get());
+    }
+
+    fn ran(&mut self, arrival: u64, run: u64) -> TaskId {
+        let id = self.task(arrival, TaskState::Done, 2);
+        self.entry(id, "checkpoint", run);
+        id
+    }
+
+    fn plant(&mut self) {
+        let rows = self.rows.drain(..);
+        let planted = rows.fold(Transaction::new(), |rows, row| {
+            rows.put(row, Expect::Absent)
+        });
+        let stores = self.root.stores();
+        stores.records.commit(planted).expect("the planted rows");
+    }
+}
+
+#[test]
+fn the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run() {
+    let root = Root::new("values-delay");
+    let data = root.data();
+    let delay = |value| prints(&data, "contention_delay_s", value);
+    delay("0");
+    let mut load = Load::new(&root);
+    let own = load.ran(AT, AT + 90_000);
+    load.plant();
+    delay("90");
+    load.event(Some(own), AT + 30_000);
+    load.entry(own, "checkpoint", AT + 200_000);
+    load.entry(own, "request", AT + 10_000);
+    let start = AT + 30_000 - DAY;
+    load.ran(start - 1, AT);
+    load.task(AT - 500_000, TaskState::Cancelled, 1);
+    load.task(AT - 500_000, TaskState::Running, 2);
+    load.task(AT - 500_000, TaskState::Pending, 2);
+    load.plant();
+    delay("90");
+    load.unclaimed(AT - 65_999);
+    load.plant();
+    delay("95");
+    load.ran(start, start + 100_000);
+    load.plant();
+    delay("100");
+    root.finish();
+}
+
+#[test]
+fn the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds() {
+    let root = Root::new("values-rank");
+    let mut load = Load::new(&root);
+    for wait in [91_000, 90_999]
+        .into_iter()
+        .chain((1..=18).map(|n| n * 1_000))
+    {
+        load.ran(AT, AT + wait);
+    }
+    load.plant();
+    prints(&root.data(), "contention_delay_s", "90");
+    root.finish();
+}
+
+#[test]
+fn the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late() {
+    let root = Root::new("values-shared");
+    let data = root.data();
+    let shared = |value| prints(&data, "runs_over_host", value);
+    let mut load = Load::new(&root);
+    load.event(None, AT);
+    let (first, second) = (AT - 500_000, AT - 430_000);
+    load.ran(first, first + 200_999);
+    load.plant();
+    shared("0");
+    load.ran(second, second + 60_000);
+    load.plant();
+    shared("0");
+    load.ran(second, second + 130_999);
+    load.plant();
+    shared("70");
+    load.ran(second, second + 130_999);
+    load.plant();
+    shared("70");
+    load.unclaimed(AT - 3 * DAY);
+    load.ran(AT - 2 * DAY, AT + 100_000);
+    load.plant();
+    shared("86400");
+    load.unclaimed(AT - 2 * DAY);
+    load.plant();
+    shared("86400");
+    root.finish();
+}
+
+#[test]
+fn each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait() {
+    let root = Root::new("values-service");
+    let pause = |at| {
+        let mut scope = root.scope("triage");
+        scope.paused_at = at;
+        root.put(Record::Scope(scope));
+    };
+    pause(Some(Timestamp::from_millis(START)));
+    root.append("triage", &bundle("1", 7));
+    root.append("triage", &bundle("2", 8));
+    root.service(&[], Some(NEW)).idle();
+    assert_eq!(root.rows(RecordKind::Event).len(), 2, "both are taken in");
+    root.clock.advance(90_000);
+    pause(None);
+    root.append("triage", &bundle("3", 9));
+    root.run(&[], Some(NEW));
+    assert_eq!(root.lines().len(), 3, "each bundle is judged");
+    let data = root.data();
+    prints(&data, "contention_delay_s", "90");
+    prints(&data, "runs_over_host", "30");
+    root.finish();
+}
+
+fn projects(data: &Path, [onboarded, spanned, changes]: [&str; 3]) {
+    prints(data, "projects_onboarded", onboarded);
+    prints(data, "projects_spanned", spanned);
+    prints(data, "cross_project_changes", changes);
+}
+
+#[test]
+fn a_root_with_no_project_reads_0_for_each_measure_and_names_the_absent_kind() {
+    let (root, _) = made("values-none", &[], &[("triage", bundle("1", 7))]);
+    let data = root.data();
+    projects(&data, ["0", "0", "0"]);
+    let absent = r#"0, "absent": "claim""#;
+    prints(&data, "relationship_rediscoveries", absent);
+    for measure in [
+        "contention_delay_s",
+        "hot_bytes_over_limit",
+        "runs_over_host",
+    ] {
+        prints(&data, measure, "0");
+    }
+    let bare = Root::bare("values-bare");
+    prints(&bare.data(), "projects_onboarded", "0");
+    bare.finish();
+    root.finish();
+}
+
+fn deliver(root: &Root, kind: &str, payload: &str) {
+    let rows = root.rows(RecordKind::Operation);
+    let Some(Record::Operation(mut row)) = rows.into_iter().next() else {
+        panic!("a root with a sent report");
+    };
+    let kind = EffectKind::new(kind).expect("a kind");
+    let task = (row.compartment, row.task, Serves::Goal);
+    row.id = OperationId::derive(task.0, task.1, task.2, &kind, &private());
+    row.payload_hash = ContentHash::of(payload.as_bytes());
+    let sink = FileDestination::open(&root.data().join(SINK)).expect("the sink");
+    let sent = sink.deliver(&row, payload.as_bytes());
+    sent.expect("a line of the sink");
+}
+
+#[test]
+fn a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts() {
+    let (root, _) = of_two_projects("values-projects");
+    let data = root.data();
+    projects(&data, ["2", "2", "1"]);
+    let mut moved = root.scope(BETA);
+    moved.parent = Some(root.scope("intake").id);
+    root.put(Record::Scope(moved));
+    deliver(&root, "text", "no JSON");
+    deliver(&root, "object", "{}");
+    let sink = data.join(SINK);
+    let part = fs::read_to_string(&sink).expect("the sink's lines") + "{\"key\":\"";
+    fs::write(&sink, part).expect("a part line");
+    projects(&data, ["1", "2", "1"]);
+    root.finish();
+}
+
+#[test]
+fn a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log() {
+    let root = Root::new("values-limits");
+    let data = root.data();
+    let own = CompartmentId::of(root.scope("triage").id).scope();
+    let compartment = data.join(BLOBS).join(format!("{own}.db"));
+    let records = data.join(RECORDS).join(FILE_NAME);
+    let stores = [(compartment, COMPARTMENT_LIMIT), (records, RECORDS_LIMIT)];
+    let past = |(main, limit): &(PathBuf, u64), bytes: u64| {
+        let main = File::options().append(true).open(main).expect("the file");
+        main.set_len(limit - 9 + bytes).expect("a store's length");
+    };
+    for store in &stores {
+        fs::write(beside(&store.0, "-wal"), [0; 9]).expect("a log of 9 bytes");
+        for (bytes, count) in [(0, "0"), (1, "1"), (0, "0")] {
+            past(store, bytes);
+            prints(&data, "hot_bytes_over_limit", count);
+        }
+    }
+    stores.iter().for_each(|store| past(store, 1));
+    prints(&data, "hot_bytes_over_limit", "2");
+    root.finish();
+}
