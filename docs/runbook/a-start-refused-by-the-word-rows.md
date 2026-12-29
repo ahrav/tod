@@ -388,10 +388,14 @@ run check 1 of step 5, to its good end.
 
 **A configured root is paused ahead of step 7.** Where the word prints a line that opens with `source=triage`, run the
 `tod pause` below behind check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the
-cancels. The cap is the deployment's bound on money and is meant to hold across a restore. No operator's word prints a
-root's spend or carries it onto a laid root, and `tod resume` lifts the bound again: say so to whoever owns the deployment.
+cancels only behind its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay
+the mark again by the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound
+on money and is meant to hold across a restore. No operator's word prints a root's spend or carries it onto a laid root.
+`tod resume` lifts the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record,
+which lacks what was spent since. Say so to whoever owns the deployment.
 Where the word ends at the line of the next paragraph it prints no source. On a root that the deployment's record names as
-configured, or where you cannot tell, that line counts as any other end, since its one start would stand ahead of the pause.
+configured, or where you cannot tell, that line counts as any other end, since its one start would stand ahead of the pause
+(read in this step and in the code, not played).
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
 of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the

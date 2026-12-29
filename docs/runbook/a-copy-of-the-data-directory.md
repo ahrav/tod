@@ -178,7 +178,8 @@ mark standing or lay it again where it is gone, and take this point again with a
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
-A receipt given behind the copy's moment names nothing on the laid root, until a later report there takes its number.
+A receipt is `line-<n>`, the number of a report's line in `sink.jsonl`. One that `<root>` gives behind the copy's moment
+names nothing on `<new>`, until a later report there takes that number: from then on it names that other report.
 
 - **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped.
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
