@@ -6486,6 +6486,13 @@ fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
     calls
 }
 
+/// `firsts` returns the expected 12-byte read of each whole frame between `from` and `to`.
+fn firsts(from: u64, to: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
+    let whole = (to - from) / (page + 24);
+    let each = |frame| ("read", from + frame * (page + 24), 12);
+    (0..whole).map(each).collect()
+}
+
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
     stand_in(path, || std::fs::symlink_metadata(path))
 }
@@ -10088,12 +10095,14 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         "the directory's sync, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
     );
     let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
+    let mut calls = pieces(frames, 4_096);
+    calls.splice(1..1, firsts(frames, found, 4_096));
     assert_eq!(
         written,
-        [vec![("BEGIN", 0, 0)], under_lock(pieces(frames, 4_096))].concat(),
-        "from the directory's sync to the log's sync: BEGIN, then the header's read and write and each piece of \
-         whole frames read and written back at its own offset with the write lock held ahead of each call, and \
-         nothing of the zeros past them"
+        [vec![("BEGIN", 0, 0)], under_lock(calls)].concat(),
+        "from the directory's sync to the log's sync: BEGIN, then the header's read, the first 12 bytes of each \
+         whole frame of the zeros behind the count, the header's write and each piece of whole frames read and \
+         written back at its own offset, with the write lock held ahead of each call"
     );
     let (_, acked, mut deliveries) = second_commit(false);
     deliveries.extend(std::iter::repeat_n(large, 5));
@@ -10279,13 +10288,16 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         code: 0,
     };
     let one_frame = File::options().read(true).write(true).open(&single_log);
+    let behind = firsts(extent, extent + 65_536 + 24, 8_192);
+    let mut calls_of_a_pass = pieces(extent, 8_192);
+    calls_of_a_pass.splice(1..1, behind.clone());
     for (on, file, descriptor, answer, synced, after, leg) in [
         (
             &connection,
             &spool,
             opened(true, true),
             Ok(()),
-            vec![pieces(extent, 8_192)],
+            vec![calls_of_a_pass],
             vec![],
             "a descriptor that reads and writes",
         ),
@@ -10295,7 +10307,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             opened(true, false),
             Err(failed.clone()),
             vec![],
-            vec![("read", 0, 32)],
+            [vec![("read", 0, 32)], behind].concat(),
             "a descriptor that refuses writes",
         ),
         (
@@ -12552,13 +12564,18 @@ fn producer_reads(handle: &IntakeSpool) -> Vec<Arrival> {
     batch.expect("read").arrivals().to_vec()
 }
 
-fn refused_open(
-    dir: &Path,
-    open: Stepped,
-    (main, log): (&[u8], &[u8]),
-    read: &[Arrival],
-    leg: &str,
-) {
+fn refused_open(dir: &Path, open: Stepped, files: (&[u8], &[u8]), read: &[Arrival], leg: &str) {
+    kept_open(dir, open, files, leg);
+    let later = IntakeSpool::open(dir).expect("the later open");
+    assert_eq!(
+        producer_reads(&later),
+        read,
+        "{leg}: the later open's deliveries"
+    );
+    drop(later);
+}
+
+fn kept_open(dir: &Path, open: Stepped, (main, log): (&[u8], &[u8]), leg: &str) {
     assert_eq!(
         (open.opened.map(drop), open.record),
         (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
@@ -12574,13 +12591,6 @@ fn refused_open(
         (main.to_vec(), log.to_vec()),
         "{leg}: the spool file keeps its bytes and the log holds the bytes that the step read"
     );
-    let later = IntakeSpool::open(dir).expect("the later open");
-    assert_eq!(
-        producer_reads(&later),
-        read,
-        "{leg}: the later open's deliveries"
-    );
-    drop(later);
 }
 
 fn passed_open(dir: &Path, open: Stepped, length: u64, read: &[Arrival], leg: &str) -> IntakeSpool {
@@ -12802,6 +12812,17 @@ fn summed(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32,
     (first, second)
 }
 
+/// `made_log` builds one frame under a checksummed log header with the engine's magic and a page size of 4,096.
+fn made_log() -> Vec<u8> {
+    let mut log = vec![5; 32 + 4_120];
+    log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+    log[8..12].copy_from_slice(&4_096_u32.to_be_bytes());
+    let (first, second) = summed(false, (0, 0), &log[..24]);
+    log[24..28].copy_from_slice(&first.to_be_bytes());
+    log[28..32].copy_from_slice(&second.to_be_bytes());
+    log
+}
+
 fn chained(log: &[u8], page: usize) -> bool {
     let big = log[3] & 1 == 1;
     let stored = |at: usize| u32::from_be_bytes([log[at], log[at + 1], log[at + 2], log[at + 3]]);
@@ -12941,9 +12962,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_a
     let file = case.database(case.path().join("made.db"));
     std::fs::write(&file, b"made").expect("write the made file");
     let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
-    let mut planted = vec![5; 32 + 4_120];
-    planted[24..28].fill(0x3c);
-    planted[28..32].fill(0x64);
+    let planted = made_log();
     std::fs::write(&log, &planted).expect("write a log of one frame");
     let share = super::Share::take(&file).expect("a share of the made file");
     let descriptor = File::options().read(true).write(true).open(&log);
@@ -13039,7 +13058,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_a
         std::fs::write(&index, &header).expect("write the made index");
         drop(positioned());
         let read = if answer.is_ok() {
-            vec![("read", 0, 32)]
+            vec![("read", 0, 32), ("read", 32, 12)]
         } else {
             vec![]
         };
@@ -13051,8 +13070,8 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_a
                 std::fs::read(&log).expect("read the log")
             ),
             (answer, 0, read, planted.clone()),
-            "{leg}: the answer, with no sync, the header's read alone of the log where the comparison passes and the \
-             log's bytes unchanged"
+            "{leg}: the answer, with no sync, the reads of the header and of the frame's first 12 bytes where the \
+             comparison passes and the log's bytes unchanged"
         );
     }
     let equal = [made(0), made(0), vec![0; 40]].concat();
@@ -13078,7 +13097,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_the_header_a
             syncs.replace(0),
             positioned()
         ),
-        (Ok(()), 0, vec![("read", 0, 32)]),
+        (Ok(()), 0, vec![("read", 0, 32), ("read", 32, 12)]),
         "a new file at the index's name answers by its own header, where the held descriptor reads copies that differ"
     );
     drop((descriptor, share));
@@ -13094,9 +13113,7 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
     let (index, log) = (super::sidecar(&file, "-shm"), super::sidecar(&file, "-wal"));
     let equal = [made(0), made(0), vec![0; 40]].concat();
     std::fs::write(&index, &equal).expect("write the made index");
-    let mut planted = vec![5; 32 + 4_120];
-    planted[24..28].fill(0x3c);
-    planted[28..32].fill(0x64);
+    let planted = made_log();
     let mut changed = planted.clone();
     changed[24] ^= 1;
     let mut zeroed = planted.clone();
@@ -13143,10 +13160,10 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
              bytes unchanged"
         );
     }
-    for (bytes, answer, leg) in [
-        (planted, Ok(()), "a whole header"),
-        (changed, Err(REFUSAL), "byte 24 changed"),
-        (zeroed, Err(REFUSAL), "a stored checksum of zeros"),
+    for (bytes, answer, behind, leg) in [
+        (planted, Ok(()), &[("read", 32, 12)][..], "a whole header"),
+        (changed, Err(REFUSAL), &[], "byte 24 changed"),
+        (zeroed, Err(REFUSAL), &[], "a stored checksum of zeros"),
     ] {
         std::fs::write(&log, &bytes).expect("write the log");
         drop(positioned());
@@ -13157,9 +13174,9 @@ fn at_a_count_of_0_the_comparison_reads_a_made_log_header_and_refuses_it_where_i
                 positioned(),
                 std::fs::read(&log).expect("read the log")
             ),
-            (answer, 0, vec![("read", 0, 32)], bytes),
-            "{leg} at a count of 0: the answer, with no sync, the header's read alone of the log and the log's bytes \
-             unchanged"
+            (answer, 0, [&[("read", 0, 32)], behind].concat(), bytes),
+            "{leg} at a count of 0: the answer, with no sync, the reads of the header and, behind a whole one, of the \
+             frame's first 12 bytes, and the log's bytes unchanged"
         );
     }
     drop((descriptor, share));
@@ -13252,7 +13269,7 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_reads_the
     use std::sync::Mutex;
     let mut case = case("restarted-index");
     let (dir, _) = two_commits(&mut case, false);
-    let old = files(&dir).1;
+    let (old, length) = (files(&dir).1, log_length(&dir));
     let kept = Arc::new(Mutex::new(None));
     let (held, at_dir) = (Arc::clone(&kept), dir.clone());
     let stop = once(move || {
@@ -13290,9 +13307,10 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_reads_the
         (
             vec![("BEGIN", 0), ("ROLLBACK", 0), ("checkpoint", 0), ("log", 0)],
             0,
-            vec![("read", 0, 32)]
+            [vec![("read", 0, 32)], firsts(32, length, 4_096)].concat()
         ),
-        "no sync of the log under the write lock and the header's read alone of the log; the checkpoint empties the log"
+        "no sync of the log under the write lock, and of the log the reads of the header and of each frame's first \
+         12 bytes; the checkpoint empties the log"
     );
     let read = [arrival("first"), arrival("a"), arrival("b")];
     assert_eq!(producer_reads(&handle), read, "the handle's deliveries");
@@ -13875,7 +13893,12 @@ fn a_first_open_refuses_a_log_header_whose_one_salt_differs_and_whose_checksum_h
             [("read", 0, 32)],
             "{leg}: the step reads the log's header alone and writes nothing ahead of the refusal"
         );
-        refused_open(&dir, open, (&main, &copy), &[arrival("first")], leg);
+        kept_open(&dir, open, (&main, &copy), leg);
+        let later = IntakeSpool::open(&dir).map(drop);
+        let refused = Err(OpenError::FirstBlockNotAsWritten);
+        assert_eq!(later, refused, "{leg}: the later open");
+        let kept = files(&dir) == (main, copy);
+        assert!(kept, "{leg}: both files behind the later open");
         case.remove();
     }
 }
@@ -14190,4 +14213,634 @@ fn a_refused_append_runs_no_write_statement_whatever_its_rollback_does() {
     );
     drop(handle);
     case.remove();
+}
+
+mod a_first_block_not_as_written {
+    use std::ops::Range;
+
+    use super::*;
+
+    const REFUSED: OpenError = OpenError::FirstBlockNotAsWritten;
+    const FRAME: usize = 4_120;
+
+    type Image = (Vec<u8>, Vec<u8>);
+
+    struct Filling {
+        first: Image,
+        last: Image,
+        appended: u64,
+        acked: u64,
+    }
+
+    fn place(frame: usize) -> usize {
+        32 + frame * FRAME
+    }
+
+    fn live(log: &[u8]) -> usize {
+        let frames = log[32..].as_chunks::<FRAME>().0.iter();
+        frames
+            .take_while(|frame| frame[8..16] == log[16..24])
+            .count()
+    }
+
+    mod salts {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sqlite/fillings.rs"
+        ));
+    }
+
+    fn fillings(case: &mut Scratch, acks: bool) -> (PathBuf, Vec<Filling>) {
+        let dir = case.spool("spool");
+        let handle = IntakeSpool::create_sole(&dir, Timestamp::from_millis(NOW));
+        let mut handle = handle.expect("create");
+        salts::before_three_fillings(handle.lock().as_ref().unwrap(), &log_of(&dir));
+        let name = source("producer");
+        let append = |handle: &IntakeSpool, count: &mut u64| {
+            *count += 1;
+            let appended = handle.append(&name, &arrival("a"));
+            assert_eq!(appended, Ok(at(BASE + *count)), "an append of the case");
+        };
+        let (mut appended, mut acked) = (0, 0);
+        let mut fillings: Vec<Filling> = Vec::new();
+        for (filling, more) in [8, 6, 2].into_iter().enumerate() {
+            handle.threshold = u64::MAX;
+            if acks && filling > 0 {
+                for _ in 0..3 {
+                    acked += 1;
+                    handle.ack(&name, at(BASE + acked)).expect("acknowledge");
+                }
+            } else {
+                append(&handle, &mut appended);
+            }
+            let first = files(&dir);
+            if let Some(earlier) = fillings.last() {
+                let salt =
+                    |log: &[u8]| u32::from_be_bytes(*log[16..].first_chunk().expect("a salt"));
+                let next = salt(&earlier.last.1).wrapping_add(1);
+                assert_eq!(salt(&first.1), next, "the log started anew");
+            }
+            for left in (0..more).rev() {
+                if left == 0 && filling < 2 {
+                    handle.threshold = 1;
+                }
+                append(&handle, &mut appended);
+            }
+            let last = files(&dir);
+            fillings.push(Filling {
+                first,
+                last,
+                appended,
+                acked,
+            });
+        }
+        drop(handle);
+        (dir, fillings)
+    }
+
+    fn lay(dir: &Path, main: &[u8], log: &[u8]) {
+        for (path, bytes) in [(dir.join(FILE_NAME), main), (log_of(dir), log)] {
+            std::fs::write(path, bytes).expect("lay a file of the image");
+        }
+    }
+
+    type Read = (&'static str, u64, usize);
+    type Open<'a> = &'a dyn Fn(&Path) -> Result<IntakeSpool, OpenError>;
+
+    #[track_caller]
+    fn refuses(dir: &Path, main: &[u8], log: &[u8], what: &str) -> Vec<Read> {
+        let syncs = Calls::default();
+        let sync = recording(&syncs, dir);
+        let recorded = |dir: &Path| IntakeSpool::enter(dir, connect, |at| File::open(at), &sync);
+        let opens: [Open<'_>; 3] = [&IntakeSpool::open, &IntakeSpool::open_sole, &recorded];
+        let calls = opens.map(|open| {
+            lay(dir, main, log);
+            drop(positioned());
+            assert_eq!(open(dir).map(drop), Err(REFUSED), "{what}");
+            let kept = files(dir);
+            assert!(kept.0 == main, "the spool file keeps its bytes: {what}");
+            assert!(kept.1 == log, "the log keeps its bytes: {what}");
+            positioned()
+        });
+        let synced = [("directory", log.len() as u64)];
+        assert_eq!(syncs.take(), synced, "no sync of the log: {what}");
+        let [open, sole, recorded] = calls;
+        assert!(
+            open == sole && open == recorded,
+            "each open's calls: {what}"
+        );
+        assert_eq!(open[0], ("read", 0, 32), "the header: {what}");
+        let frame = |call: &Read| (call.0, call.2) == ("read", 12);
+        assert!(
+            open.len() > 1 && open[1..].iter().all(frame),
+            "{open:?}: {what}"
+        );
+        open
+    }
+
+    #[test]
+    fn a_header_of_zeros_ahead_of_numbered_frames_is_refused() {
+        let text = "the first block of the spool's log does not stand as it was written; copy the data directory aside \
+                    with the service stopped and run no word on this root";
+        assert_eq!(REFUSED.to_string(), text, "the whole text");
+        let mut case = case("first-block-zeros");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, log) = &fillings[2].last;
+        for lost in [32, 4_096] {
+            let mut log = log.clone();
+            log[..lost].fill(0);
+            refuses(&dir, main, &log, &format!("{lost} zero bytes"));
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn the_header_of_an_earlier_filling_is_refused() {
+        let mut case = case("first-block-earlier");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, present) = &fillings[2].last;
+        let (cut, left) = (place(live(present)), present.len());
+        assert!(cut < left, "an earlier filling behind the live end");
+        for (age, length) in [(1, cut), (1, left), (2, cut)] {
+            let mut log = present[..length].to_vec();
+            log[..4_096].copy_from_slice(&fillings[2 - age].last.1[..4_096]);
+            let what = format!("{age} old, {length} of {left} bytes");
+            refuses(&dir, main, &log, &what);
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn earlier_frames_admitted_under_their_header_are_refused_with_no_write_ahead() {
+        let mut case = case("first-block-admitted");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, present) = &fillings[2].last;
+        for age in [1, 2] {
+            let earlier = &fillings[2 - age].first.1;
+            let own = place(live(earlier));
+            let mut log = present[..place(live(present))].to_vec();
+            assert!(own < log.len(), "frames of the present filling behind");
+            log[..own].copy_from_slice(&earlier[..own]);
+            let calls = refuses(&dir, main, &log, &format!("{age} old"));
+            let first = ("read", own as u64, 12);
+            assert_eq!(calls[1..], [first], "the frame behind the count, {age} old");
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn a_failed_read_of_a_frames_first_bytes_answers_at_the_logs_sync_step() {
+        let mut case = case("first-block-failed-read");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, log) = &fillings[2].last;
+        let behind = place(live(log));
+        assert!(
+            behind + FRAME <= log.len(),
+            "a whole frame behind the count"
+        );
+        let mut zeroed = log.clone();
+        zeroed[..32].fill(0);
+        for (log, frame) in [(&zeroed, 32), (log, behind)] {
+            lay(&dir, main, log);
+            drop(positioned());
+            recorded::FAULT.set(Some(("read", frame as u64, 5)));
+            let opened = IntakeSpool::open(&dir).map(drop);
+            recorded::FAULT.set(None);
+            let (step, code) = ("sync the spool's log", 5);
+            let failed = Err(OpenError::Failed { step, code });
+            assert_eq!(opened, failed, "a refused read at {frame}");
+            assert_eq!(positioned(), [("read", 0, 32)], "the header's read alone");
+            let kept = files(&dir);
+            assert!(kept.0 == *main && kept.1 == *log, "both files' bytes");
+        }
+        case.remove();
+    }
+
+    #[test]
+    fn a_newer_frame_is_refused_behind_the_salts() {
+        let mut case = case("first-block-order");
+        let file = case.database(case.path().join("made.db"));
+        std::fs::write(&file, b"made").expect("write the made file");
+        let beside = |suffix| super::super::sidecar(&file, suffix);
+        let mut log = made_log();
+        log.extend([5; FRAME]);
+        log[place(1) + 11] += 1;
+        std::fs::write(beside("-wal"), &log).expect("write the made log");
+        let share = super::super::Share::take(&file).expect("a share of the made file");
+        let descriptor = File::options().read(true).write(true).open(beside("-wal"));
+        let descriptor = descriptor.expect("open the log");
+        let sync = |_: &File| panic!("a sync of the log");
+        let first = |frame| ("read", place(frame) as u64, 12);
+        for (count, salt, answer, behind) in [
+            (1, 5, REFUSED, vec![first(1)]),
+            (1, 9, REFUSAL, vec![]),
+            (0, 9, REFUSED, vec![first(0), first(1)]),
+        ] {
+            let mut copy = made(count);
+            copy[32..40].fill(salt);
+            let copy = versioned(copy, 3_007_000);
+            let index = [&copy[..], &copy, &[0; 40]].concat();
+            std::fs::write(beside("-shm"), index).expect("write the index");
+            drop(positioned());
+            let compared = super::super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+            let what = format!("a count of {count}, salts of {salt}");
+            assert_eq!(compared, Err(answer), "{what}");
+            assert_eq!(
+                positioned(),
+                [vec![("read", 0, 32)], behind].concat(),
+                "{what}"
+            );
+            let kept = std::fs::read(beside("-wal"));
+            assert!(
+                kept.is_ok_and(|kept| kept == log),
+                "the log's bytes: {what}"
+            );
+        }
+        drop((descriptor, share));
+        case.remove();
+    }
+
+    #[test]
+    fn a_log_of_31_bytes_passes_at_a_count_of_0_and_is_refused_above_it() {
+        let mut case = case("first-block-short");
+        let file = case.database(case.path().join("made.db"));
+        std::fs::write(&file, b"made").expect("write the made file");
+        let beside = |suffix| super::super::sidecar(&file, suffix);
+        let log = made_log()[..31].to_vec();
+        std::fs::write(beside("-wal"), &log).expect("write the made log");
+        let share = super::super::Share::take(&file).expect("a share of the made file");
+        let descriptor = File::options().read(true).write(true).open(beside("-wal"));
+        let descriptor = descriptor.expect("open the log");
+        let sync = |_: &File| panic!("a sync of the log");
+        for (count, answer) in [(0, Ok(())), (1, Err(REFUSAL)), (2, Err(REFUSAL))] {
+            let copy = made(count);
+            let index = [&copy[..], &copy, &[0; 40]].concat();
+            std::fs::write(beside("-shm"), index).expect("write the index");
+            drop(positioned());
+            let compared = super::super::compare(Some(&share), &file, &descriptor, 4_120, &sync);
+            let what = format!("a count of {count}");
+            assert_eq!(compared, answer, "{what}");
+            assert!(positioned().is_empty(), "a positioned call: {what}");
+            let kept = std::fs::read(beside("-wal"));
+            assert!(
+                kept.is_ok_and(|kept| kept == log),
+                "the log's bytes: {what}"
+            );
+        }
+        drop((descriptor, share));
+        case.remove();
+    }
+
+    #[test]
+    fn no_tail_of_a_log_that_starts_anew_is_refused() {
+        for acks in [false, true] {
+            let mut case = case("first-block-tails");
+            let (dir, fillings) = fillings(&mut case, acks);
+            for start in [1, 2] {
+                let (ahead, anew) = (&fillings[start - 1], &fillings[start].first.1);
+                let (main, stood) = &ahead.last;
+                let count = live(anew);
+                assert!(count > 2, "{count} frames in the first commits");
+                let opens = |log: &[u8], what: &str| {
+                    lay(&dir, main, log);
+                    let what = format!("{what}; start {start}; acknowledgements: {acks}");
+                    let handle = IntakeSpool::open_sole(&dir);
+                    let handle = handle.unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let name = source("producer");
+                    let (last, acked) = (handle.last(&name), handle.acked(&name));
+                    let (last, acked) = (last.expect("last"), acked.expect("acked"));
+                    let held =
+                        |frames: &usize| log.get(..place(*frames)) == Some(&anew[..place(*frames)]);
+                    let whole = (1..=count).take_while(held);
+                    let marked = |frames: &usize| anew[place(*frames - 1) + 4..][..4] != [0; 4];
+                    let commits = whole.filter(marked).count() as u64;
+                    let (appends, acknowledged) = if acks { (0, commits) } else { (commits, 0) };
+                    let stands = (ahead.appended + appends, ahead.acked + acknowledged);
+                    let stands = (at(BASE + stands.0), at(BASE + stands.1));
+                    assert_eq!((last, acked), stands, "{commits} commits whole: {what}");
+                    let batch = handle.read(&name, Position::START, 64).expect("read");
+                    let left = last.get() - acked.get();
+                    assert_eq!(
+                        batch.arrivals().len() as u64,
+                        left,
+                        "the deliveries: {what}"
+                    );
+                    assert!(
+                        batch.arrivals().iter().all(|read| *read == arrival("a")),
+                        "each delivery reads whole: {what}"
+                    );
+                };
+                let over = |writes: &[Range<usize>]| {
+                    let mut log = stood.clone();
+                    for bytes in writes {
+                        log[bytes.clone()].copy_from_slice(&anew[bytes.clone()]);
+                    }
+                    log
+                };
+                let frames = (0..count).flat_map(|frame| {
+                    let page = place(frame) + 24;
+                    [place(frame)..page, page..place(frame + 1)]
+                });
+                let writes: Vec<_> = std::iter::once(0..32).chain(frames).collect();
+                for written in 0..=writes.len() {
+                    opens(&over(&writes[..written]), &format!("{written} writes"));
+                }
+                for frame in 0..count {
+                    let alone = over(&[0..32, place(frame)..place(frame + 1)]);
+                    opens(&alone, &format!("frame {frame} alone"));
+                    let others = over(&[0..place(frame), place(frame + 1)..place(count)]);
+                    opens(&others, &format!("all but frame {frame}"));
+                }
+                for length in [0, 1, 31, 32, place(1) - 1] {
+                    opens(&anew[..length], &format!("{length} bytes"));
+                }
+            }
+            case.remove();
+        }
+    }
+
+    #[test]
+    fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
+        const SIZE: usize = 536;
+        const MAGIC: u32 = 0x377f_0682;
+        let mut case = case("first-block-window");
+        let path = case.file(case.path().join("log"));
+        let judged = |[magic, page, salt]: [u32; 3], count: usize, frames: &[[u32; 2]]| {
+            let partial = 32 + SIZE * frames.len();
+            let mut log = vec![0; partial + SIZE - 1];
+            for (at, word) in [(0, magic), (8, page), (16, salt)] {
+                log[at..at + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            for (frame, [number, first]) in frames.iter().enumerate() {
+                let at = 32 + frame * SIZE;
+                log[at..at + 4].copy_from_slice(&number.to_be_bytes());
+                log[at + 8..at + 12].copy_from_slice(&first.to_be_bytes());
+            }
+            log[partial..partial + 12].fill(1);
+            std::fs::write(&path, &log).expect("write the made log");
+            let header = *log.first_chunk().expect("a header");
+            let from = 32 + count * SIZE;
+            let file = File::open(&path).expect("open the made log");
+            drop(positioned());
+            let behind = from as u64..log.len() as u64;
+            let answer = super::super::not_as_written(&file, behind, SIZE as u64, &header);
+            let reads = positioned();
+            let each = firsts(from as u64, partial as u64, SIZE as u64 - 24);
+            assert_eq!(reads, each[..reads.len()], "12 bytes a frame");
+            (answer.map_err(|error| error.raw_os_error()), reads.len())
+        };
+        for (salt, first, refused) in [
+            (7, 8, true),
+            (7, 7 + 65_536, true),
+            (7, 7 + 65_537, false),
+            (7, 7, false),
+            (7, 6, false),
+            (u32::MAX, 1, true),
+            (0xffff_fff0, 0, false),
+        ] {
+            let header = [MAGIC, 512, salt];
+            let what = format!("{first} behind {salt}");
+            assert_eq!(judged(header, 0, &[[1, first]]), (Ok(refused), 1), "{what}");
+            let behind = judged(header, 1, &[[1, 8], [1, salt], [256, first], [1, salt]]);
+            let reads = if refused { 2 } else { 3 };
+            assert_eq!(behind, (Ok(refused), reads), "a count of 1: {what}");
+            let unnumbered = judged(header, 0, &[[0, first], [0, first]]);
+            assert_eq!(unnumbered, (Ok(false), 2), "no page number: {what}");
+        }
+        for (magic, page, taken) in [
+            (MAGIC, 512, true),
+            (MAGIC + 1, 65_536, true),
+            (MAGIC - 1, 512, false),
+            (MAGIC + 2, 512, false),
+            (0, 512, false),
+            (MAGIC, 0, false),
+            (MAGIC, 256, false),
+            (MAGIC, 4_095, false),
+            (MAGIC, 131_072, false),
+        ] {
+            let header = [magic, page, 7];
+            let what = format!("the first word {magic:#x}, the page size {page}");
+            assert_eq!(judged(header, 0, &[[1, 7]]), (Ok(!taken), 1), "{what}");
+            assert_eq!(
+                judged(header, 0, &[[0, 7]]),
+                (Ok(false), 1),
+                "zeros: {what}"
+            );
+            let above = judged(header, 1, &[[1, 7], [1, 7]]);
+            assert_eq!(above, (Ok(false), 1), "a count of 1: {what}");
+        }
+        recorded::FAULT.set(Some(("read", 32 + SIZE as u64, 5)));
+        let failed = judged([MAGIC, 512, 7], 0, &[[1, 7], [1, 8]]);
+        recorded::FAULT.set(None);
+        assert_eq!(
+            failed,
+            (Err(Some(5)), 1),
+            "a refused read of the second frame"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte() {
+        const PIECE: usize = 1 << 20;
+        let mut case = case("first-block-zero-run");
+        let path = case.file(case.path().join("log"));
+        let judged = |frame: usize, length: usize, bytes: &[usize]| {
+            let mut log = vec![0; 32 + length];
+            log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+            log[19] = 7;
+            for at in bytes {
+                log[32 + at] = 8;
+            }
+            let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+            std::fs::write(&path, &log).expect("write the made log");
+            let file = File::open(&path).expect("open the made log");
+            drop(positioned());
+            let answer = super::super::not_as_written(&file, 32..end, frame as u64, &header);
+            (answer.map_err(|error| error.kind()), positioned())
+        };
+        let heads = |frame: usize, frames: Range<usize>| -> Vec<_> {
+            frames
+                .map(|n| ("read", (32 + n * frame) as u64, 12))
+                .collect()
+        };
+        let piece = |at: usize, length: usize| vec![("read", (32 + at) as u64, length)];
+        let newer = |at: usize| vec![at + 3, at + 11];
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert!(
+            edge < over && over <= edge + 3,
+            "a page number across two pieces"
+        );
+        let rows = [
+            (
+                536,
+                300 * 536,
+                newer(255 * 536),
+                true,
+                vec![heads(536, 0..256)],
+            ),
+            (
+                536,
+                300 * 536,
+                newer(256 * 536),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 44 * 536),
+                    heads(536, 256..257),
+                ],
+            ),
+            (
+                1_025,
+                1_300 * 1_025,
+                newer(edge),
+                true,
+                vec![
+                    heads(1_025, 0..256),
+                    piece(256 * 1_025, PIECE),
+                    piece(over, 1_300 * 1_025 - over),
+                    heads(1_025, 1_279..1_280),
+                ],
+            ),
+            (
+                536,
+                600 * 536,
+                [vec![256 * 536 + 500], newer(590 * 536)].concat(),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 344 * 536),
+                    heads(536, 256..512),
+                    piece(512 * 536, 88 * 536),
+                    heads(536, 590..591),
+                ],
+            ),
+            (
+                536,
+                300 * 536 + 100,
+                vec![300 * 536 + 50],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
+            ),
+            (
+                536,
+                300 * 536,
+                vec![],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
+            ),
+            (
+                536,
+                300 * 536,
+                (0..300).map(|n| n * 536 + 11).collect(),
+                false,
+                vec![heads(536, 0..300)],
+            ),
+            (
+                536,
+                500 * 536,
+                [vec![200 * 536 + 11], newer(401 * 536)].concat(),
+                true,
+                vec![heads(536, 0..402)],
+            ),
+        ];
+        for (frame, length, bytes, refused, reads) in rows {
+            let (answer, found) = judged(frame, length, &bytes);
+            assert_eq!(answer, Ok(refused), "{} bytes of {length}", bytes.len());
+            assert!(
+                found == reads.concat(),
+                "the reads: {} bytes of {length}",
+                bytes.len()
+            );
+        }
+        recorded::FAULT.set(Some(("read", 32 + 256 * 536, 5)));
+        let (failed, _) = judged(536, 300 * 536, &[]);
+        recorded::FAULT.set(None);
+        let error = std::io::Error::from_raw_os_error(5).kind();
+        assert_eq!(failed, Err(error), "a refused read of a piece");
+        case.remove();
+    }
+
+    #[test]
+    fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
+        const PIECE: usize = 1 << 20;
+        let mut case = case("first-block-piece-end");
+        let path = case.file(case.path().join("log"));
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert_eq!(edge + 1, over, "the frame's first byte ends a piece");
+        let mut log = vec![0; 32 + 1_300 * 1_025];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + edge] = 8;
+        log[32 + edge + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        std::fs::write(&path, &log).expect("write the made log");
+        let file = File::open(&path).expect("open the made log");
+        drop(positioned());
+        let answer = super::super::not_as_written(&file, 32..end, 1_025, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(
+            answer,
+            Ok(true),
+            "a newer frame whose first byte ends a piece"
+        );
+        let reads = positioned();
+        let behind = [
+            ("read", (32 + 256 * 1_025) as u64, PIECE),
+            ("read", (32 + edge) as u64, 12),
+        ];
+        assert_eq!(reads[256..], behind, "one piece, then the frame's 12 bytes");
+        case.remove();
+    }
+
+    #[test]
+    fn a_frame_that_holds_a_byte_starts_the_count_of_zero_frames_anew() {
+        let mut case = case("first-block-run-anew");
+        let path = case.file(case.path().join("log"));
+        let mut log = vec![0; 32 + 400 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 100 * 536 + 11] = 7;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        std::fs::write(&path, &log).expect("write the made log");
+        let file = File::open(&path).expect("open the made log");
+        drop(positioned());
+        let answer = super::super::not_as_written(&file, 32..end, 536, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(answer, Ok(false), "a salt and no page number");
+        let heads = (0..357).map(|n| ("read", (32 + n * 536) as u64, 12));
+        let piece = ("read", (32 + 357 * 536) as u64, 43 * 536);
+        let reads: Vec<_> = heads.chain([piece]).collect();
+        assert!(
+            positioned() == reads,
+            "256 zero frames behind the frame that holds a byte"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn the_refusal_leaves_the_spool_files_time_as_it_was() {
+        let mut case = case("first-block-file-time");
+        let (dir, fillings) = fillings(&mut case, false);
+        let (main, present) = &fillings[2].last;
+        let mut log = present[..place(live(present))].to_vec();
+        log[..4_096].copy_from_slice(&fillings[1].last.1[..4_096]);
+        lay(&dir, main, &log);
+        let path = dir.join(FILE_NAME);
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = File::options().write(true).open(&path);
+        let file = file.expect("open the spool file");
+        file.set_modified(past).expect("set the file's time");
+        drop(file);
+        assert_eq!(IntakeSpool::open(&dir).map(drop), Err(REFUSED), "refused");
+        let kept = files(&dir);
+        assert!(kept.0 == *main, "the spool file keeps its bytes");
+        assert!(kept.1 == log, "the log keeps its bytes");
+        let time = std::fs::metadata(&path).and_then(|found| found.modified());
+        assert_eq!(time.ok(), Some(past), "the spool file's time");
+        case.remove();
+    }
 }
