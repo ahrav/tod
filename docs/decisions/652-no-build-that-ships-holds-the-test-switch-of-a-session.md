@@ -27,24 +27,28 @@ ruling and its date enter this paragraph before the pull request leaves draft. F
 | `LinkProcess::start` of `src/peer/mod.rs` | sets the variable on the started link | sets nothing |
 
 Either of `in_test` and the gate in a word's run holds that word's conduct alone. Both stand, so a later caller of a
-word's run that passes `true` changes nothing in a build that ships. The variants of `Ended` and their lines stay in
-every build.
+word's run that passes `true` changes nothing in a build that ships. The gate in each run looks redundant beside
+`in_test` and turns no case red alone when it leaves; this paragraph is its reason. The variants of `Ended` and their
+lines stay in every build.
 
 **What stays in every build.** The three refusals of the variable's name in a line that would reach a session: a wrapper
 word in `cli.rs`, a pair of the agent's environment in `session.rs`, and a value of the agent's names in
 `serve/agent.rs`. The closed list of environment reads in `tests/serve.rs` and `tests/serve_parts.rs` keeps its entry for
 the variable. Those cases read the source text, where the read stands once under the feature's `cfg`.
 
-**What a test that needs the switch does.** Its target names the feature, and it builds with debug assertions.
+**What a test that needs the switch does.** Its target or its case names the feature, and it builds with debug
+assertions.
 
-- The target `start` requires the feature beside `agent`.
-- The target `link` stays in the default run. Each of its 31 cases that starts the link at `1` shows as ignored without
-  the feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section
+- The target `start` requires the feature beside `agent`. So no command of the guide runs its cases in a build that
+  holds `agent` alone, which is the set a deployment ships. The unit's path holds no line under the feature.
+- The target `link` stays in the default run. Each of its 31 cases that needs the switch shows as ignored without the
+  feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section
   "Checks" of `AGENTS.md` runs them on a line of its own.
 - `a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none` in `tests/link.rs` holds the rule on the
-  built binary. It stands in builds without the feature. In the default run the peer's two lines answer by the line of a
-  build with no runner. The line of `AGENTS.md` that builds with `agent` names the target `link`, so they reach the
-  runner there.
+  built binary. It stands in builds without the feature. It runs one line of `tod link` and three of `tod peer`: with no
+  option, with an inputs file, and with an inputs file beside a whole unit. In the default run the peer's three lines
+  answer by the line of a build with no runner. The line of `AGENTS.md` that builds with `agent` names the target
+  `link`, so they reach the runner there. The last one ends at its absent inputs file and starts no unit.
 - `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` holds the manifest.
 
 **What was weighed.** The parameter `test` and its arms could stand under the feature too. That form needs two call forms
@@ -56,7 +60,9 @@ without the feature.
 build that holds it.
 
 - `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`, its heading "**No session runs outside a
-  test.**" In a build that ships no session runs inside one either: a session there runs in a unit alone.
+  test.**" In a build that ships no session of `tod peer` runs inside one either: the peer there hosts a session in a
+  unit alone. A direct start of `tod link` whose parent writes the empty answer still runs with no unit in every build,
+  as `545-the-unit-s-network-namespace-authenticates-the-caller-of-the.md` states.
 - The same paragraph: "`TOD_SESSION_TEST_NO_UNIT` is on for the value `1` and off for every other value and where it is
   absent." So it is under the feature. In every other build it is off for every value.
 - The same paragraph: "`main` reads it once, on one line, and hands the word's run whether it holds `1`." It reads it
@@ -71,9 +77,19 @@ build that holds it.
   It reads that name under the feature.
 - The same file, on the cases of a refused kill: "They run on aarch64, arm, riscv64, x86 and x86_64 and show as ignored
   elsewhere." They also show as ignored in a build without the feature.
+- The same file, on the prompt: "The link reads it once, whole, as UTF-8 text, behind the test variable and ahead of the
+  bind, and the program receives the text in `session/prompt`." And on the default action: "So behind the test variable
+  and just ahead of the start the link restores the default action, by `tod_host_os::sigchld::restore_default`." In a
+  build without the feature each stands behind the peer's empty answer alone.
+- The same file, a limit: "No sandbox unit stands. The program runs as the host's user, reads that user's files and
+  reaches any network address." Under the test variable that is so under the feature alone.
 - `512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`: "By the third the listener stands only where
   `TOD_SESSION_TEST_NO_UNIT` holds `1`." The bypass stands under the feature alone. In every other build the listener
   stands only behind the peer's empty answer.
+- The same file, its heading "**No caller check, under the test bypass alone.**" and, on the bind: "The function
+  `link_listener` holds the call, and the word's run calls it on one line behind the test variable; the case
+  `one_bind_call_stands_in_the_workspaces_sources` pins that line." The bypass is the feature's. The case still pins the
+  line.
 - The same file: "The binary opens the link's listener for the word `link` alone, on `127.0.0.1` alone, at a port the
   system chooses, under the test variable alone." The same holds of it.
 - `512-the-front-speaks-the-agent-client-protocol-in-shapes-of-the.md`: "`tod link` itself binds nothing and starts
@@ -81,11 +97,18 @@ build that holds it.
 - `513-a-session-is-launched-by-its-task-into-two-directories-made.md`: "**The test variable belongs to the caller.** A
   caller that needs `TOD_SESSION_TEST_NO_UNIT` on the peer sets it in the peer's environment." Such a caller also builds
   the peer with the feature. The launch refuses the name in a pair in every build, as before.
+- `513-one-loop-reads-one-frame-at-a-time-and-one-refusal-ends-the.md`, on the read: "It stands now in the function
+  `in_test` of `src/main.rs`, which both arms call." The read stands in the function's form under the feature. The other
+  form is `false`.
+- The same file, in its table: "the link stands beside the program under the test variable, with no sandbox". It does so
+  under the feature.
 - `513-the-word-peer-stands-behind-the-feature-runner-child-in-one.md`: "The real hosting, `LinkProcess`, hands the link
   the variable at `1` with no read of its own, so the link admits every session that it starts." It hands it under the
   feature.
 - The same file: "The gate's command keeps its words, and the guide's sentence on it changes." The guide's command for
-  the target `start` now names the features `agent` and `test-no-unit`.
+  the target `start` now names the features `agent` and `test-no-unit`. The reading of the same words in
+  `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`, "The target `start` requires the feature
+  `agent`, and the guide's command names it.", gains the second feature too.
 - The same file: "The gate's two nextest commands for the package `tod` build that binary with two feature sets at one
   path, so they run one after the other in one target directory, never at one time." The guide now holds four feature
   sets for that binary: the default one, `agent` with `test-no-unit`, `test-no-unit` alone and `agent` alone. The reason
@@ -98,6 +121,10 @@ build that holds it.
   under the feature.
 - The same file: "The link under the test variable reads no such file." In a build without the feature it reads
   `/proc/self/status` under every value.
+- The same file: "`main` still reads the variable once." It does so under the feature, and in every other build it reads
+  it at no place.
+- The same file, on the check inside the unit: "This holds for a wrapper that runs the words it is handed." In a build
+  without the feature no wrapper switches the check off by the variable.
 - `545-one-function-spells-the-unit-and-a-names-frame-opens-a-live.md`: "`main` now hands a `LinkProcess` and what
   `in_test` read to `peer::host::run`, which starts it only where that is `true`." It starts it under the feature alone.
 - `545-the-unit-s-network-namespace-authenticates-the-caller-of-the.md`: "**Under the test variable** nothing changes. No

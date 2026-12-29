@@ -24,8 +24,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with
   `tod link: the link holds a capability`.
-  It passes where the host also lets a process with no privilege install a seccomp filter: in
-  `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. In
+  It passes where the host also lets a process with no privilege install a seccomp filter, grants `PTRACE_TRACEME`
+  (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/src/session.rs` the case of the
+  prompt's exclusive create installs such a filter on its own process, the traced cases of `tod-runner-child` start a
+  peer under `PTRACE_TRACEME`, and in `crates/tod/tests/serve.rs` two cases copy a store's files by `/bin/cp`. In
   `crates/tod/tests/serve.rs` three cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
   `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
   opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`. The
@@ -58,7 +60,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a process of the same user (Yama's
   `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/tests/link.rs` the cases of a refused kill
   start the link under such a filter, the case of a killed program under a tracer seizes that program, and the case of a
-  literal `{port}` starts `/bin/cp`
+  literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
+  capability, and `unshare` or the key `link-own-procfs`
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
   cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with

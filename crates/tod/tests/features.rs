@@ -1,6 +1,8 @@
 //! `tod` requires the feature closure seeded by `default` and the kept targets' `required-features` to be
 //! disjoint from the child-process runner's feature and crate names, and the test `start` to be the one target
 //! whose `required-features` reach them.
+//!
+//! The `test-no-unit` feature is an independent opt-in switch.
 
 use std::collections::BTreeSet;
 

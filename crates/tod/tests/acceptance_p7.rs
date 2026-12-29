@@ -766,8 +766,8 @@ mod acceptance {
                 let [died, again] = &submits[..] else {
                     panic!("{at_submit}: two submits: {submits:?}")
                 };
-                let asked = |submit: &Submit| (submit.job, submit.command.clone());
                 assert_eq!((died.reached, again.reached), (false, true), "{at_submit}");
+                let asked = |submit: &Submit| (submit.job, submit.command.clone());
                 assert_eq!(asked(died), asked(again), "{at_submit}");
                 assert_eq!(run.world.posted(), clean.world.posted(), "{at_submit}");
 

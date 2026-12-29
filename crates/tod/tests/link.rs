@@ -1171,8 +1171,9 @@ fn the_link_starts_nothing_where_the_test_variable_does_not_hold_1() {
 #[cfg(not(feature = "test-no-unit"))]
 #[test]
 fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none() {
+    const TASK: &str = "0123456789abcdef0123456789abcdef";
     #[cfg(feature = "runner-child")]
-    let reply = {
+    let (reply, no_unit, in_unit) = {
         use tod_core::records::{CompartmentId, ScopeId, Serves, Task, TaskId, Timestamp};
         use tod_core::run::RunReply;
         use tod_core::verbs::WakeContext;
@@ -1182,22 +1183,35 @@ fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none(
         let row = Task::new(task, Serves::Goal, scope, CompartmentId::of(scope), at);
         let context = WakeContext::new(row, vec![], vec![], vec![], vec![]);
         let reply = RunReply::WakeContext(context);
-        tod_runner_child::wire::reply_frame(&reply).expect("the context encodes")
+        let reply = tod_runner_child::wire::reply_frame(&reply).expect("the context encodes");
+        let no_unit = "tod peer: no session runs outside a test\n".to_owned();
+        let in_unit = format!("tod peer: task {TASK} ended with no result: host\n");
+        (reply, no_unit, in_unit)
     };
     #[cfg(not(feature = "runner-child"))]
-    let reply: Vec<u8> = Vec::new();
+    let (reply, no_unit, in_unit) = {
+        let line = "tod peer: this build holds no child-process runner\n".to_owned();
+        (Vec::new(), line.clone(), line)
+    };
     let case = Case::new("link-no-switch");
     let dirs = ["session", "place"].map(|name| case.root().join(name));
     for dir in &dirs {
         fs::create_dir(dir).expect("a directory of the line");
     }
-    let absent = case.root().join("0123456789abcdef0123456789abcdef");
+    let absent = case.root().join(TASK);
     let inputs = [Path::new("--inputs"), &absent];
-    let lines = [("link", &[][..]), ("peer", &[]), ("peer", &inputs)];
+    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"].map(Path::new);
+    let both = [&inputs[..], &unit].concat();
+    let lines: [(&str, &[&Path], &[u8]); 4] = [
+        ("link", &[], &[]),
+        ("peer", &[], &reply),
+        ("peer", &inputs, &[]),
+        ("peer", &both, &[]),
+    ];
     let answered = |value: Option<&str>| {
-        lines.map(|(word, options)| {
+        lines.map(|(word, options, sent)| {
             let (given, mut input) = io::pipe().expect("a pipe");
-            input.write_all(&reply).expect("the pipe holds the reply");
+            input.write_all(sent).expect("the pipe holds the input");
             let mut tod = Command::new(env!("CARGO_BIN_EXE_tod"));
             tod.arg(word).args(&dirs).args(options);
             tod.args(["--", "/bin/true"]).env_remove(VARIABLE);
@@ -1211,13 +1225,9 @@ fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none(
     };
     let none = answered(None);
     assert_eq!(answered(Some("1")), none);
-    let peer = if cfg!(feature = "runner-child") {
-        "tod peer: no session runs outside a test\n"
-    } else {
-        "tod peer: this build holds no child-process runner\n"
-    };
-    let link = "tod link: the peer admitted no session\n";
-    assert_eq!(none.map(|(errors, ..)| errors), [link, peer, peer]);
+    let link = "tod link: the peer admitted no session\n".to_owned();
+    let expected = [link, no_unit.clone(), no_unit, in_unit];
+    assert_eq!(none.map(|(errors, ..)| errors), expected);
     case.finish();
 }
 
