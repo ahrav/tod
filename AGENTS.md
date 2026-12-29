@@ -28,11 +28,14 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   process of the same user (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in
   `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed
   program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`; in
-  `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process, and in
-  `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs one on threads of its
-  own. The queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first
-  connection's shutdown. The case
-  `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
+  `crates/tod/tests/serve.rs` three cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
+  `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
+  opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`; in
+  `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs such a filter on
+  threads of its own; in
+  `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. The
+  queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
+  shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
   the key `link-own-procfs`; it is then passed over with a line on standard error. The case in
   `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs `localhost` to give
