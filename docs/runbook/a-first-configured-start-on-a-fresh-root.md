@@ -375,6 +375,8 @@ waits for the recorded word of whoever owns the deployment.
   it read drained with a bundle undone (played, three bundles a stop and sessions about 60 ms apart).
   A root that holds projects has bundles that this row does not count, and a `spool` line for each project too: its
   drain is the reading of act 3 of point 2 of `the-way-back-from-a-configured-root.md`, whose word prints alerts too.
+  Where no front is named, that word ends at status 3, and no command of this page reads a project's bundle beside the
+  running service: wait to the end of the longest wait, or stop the unit and read each project's lines of `tod status`.
 - **The row `intake`** reads `busy` with `pending` above 0 for good once a body of another feed is held (played, two
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is

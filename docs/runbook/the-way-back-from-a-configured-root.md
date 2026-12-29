@@ -216,6 +216,7 @@ No measured row bounds the wait of act 3: set a longest wait ahead of act 2. At 
 document reads and also where nothing reads it, with the senders still stopped (not played). Point 3 is the typed read.
 Where a bundle is left it takes the drain once more, if the record shows the copy of act 4 out of a session's reach, and
 else it ends the page with the root paused. A stop that comes too early can cost a further session of each undone bundle.
+In one outside play it cost a project's share 17,551 billionths, where the other project's bundle cost 82.
 
 Played, on a root stopped while one session hung:
 
@@ -461,8 +462,8 @@ word was the release binary's. The agent was the repository's test agent, with n
 
 *A root that holds projects:* outside plays of 29 December 2026 at `92e8ff88e7e2`, or at the commit that the text names,
 one run a row on one host, with a made provider and a test agent. In one the wait ended at its longest: `source=triage`
-read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send. In the list
-below the wait and the branch are of a root with no project. This text was not played on a root with projects.
+read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send. One play of this
+page as of `4452566dbd35` met 42 compared ends. In the list below the wait and the branch are of a root with no project.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
 XFS, each of the three roots once.
