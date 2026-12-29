@@ -171,8 +171,9 @@ the store row makes no note. Under the `agent` feature, `crates/tod/tests/start/
 including repeats, full pages, claims, and a held intake whose first put fails. The cursor comparison has a unit case
 in `crates/tod/src/serve/run.rs`.
 
-No case lays a kill's image. The landed cases of the first use hold a log of uncopied frames, and the case of a first use
-inside the window opens a new handle on a sound log that a peer's connection keeps. The first use does not change.
+One case lays a kill's image, a copy of a compartment's files taken while the writing handle is open; the limit on the
+order of landing below names it. The landed cases of the first use hold a log of uncopied frames, and the case of a first
+use inside the window opens a new handle on a sound log that a peer's connection keeps. The first use does not change.
 
 ## The limits
 
@@ -228,8 +229,11 @@ inside the window opens a new handle on a sound log that a peer's connection kee
   repairs a log, so the same fault then leaves that span behind a refused start. A store of `Durability::NoSync` runs no
   first use.
 - **The order of landing.** This entry lands after issues #588, #598 and #608, by the lead's ruling of 28 December 2026,
-  since the hold raises what one damaged frame can drop. This entry promises no repair, and it does not promise that every
-  damage is detected.
+  since the hold raises what one damaged frame can drop. The case
+  `a_put_off_log_is_refused_at_its_first_use_where_later_commits_stand_behind_a_failing_frame` holds that a put-off log
+  with a failing frame and later commits behind it is refused at a first `get` and at a first nonempty `put` with its
+  bytes kept, and the case of a zeroed first block follows with the landing of issue #598. This entry promises no repair,
+  and it does not promise that every damage is detected.
 - A copy needs room in the main file for the pages that the log adds, up to the log's own length. On a volume with no such
   room the pass behind a commit quarantines the handle, and a first use refuses the start. The log keeps the rows.
 - Read on the rig: a `get` through a log of 190 MB took 9 to 10 microseconds at the median against 3 at 1 MB, and the

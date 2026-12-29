@@ -15774,6 +15774,111 @@ mod put_off {
     }
 
     #[test]
+    fn a_put_off_log_is_refused_at_its_first_use_where_later_commits_stand_behind_a_failing_frame()
+    {
+        use super::commits_behind_a_failing_frame::{LINE, PAGE_BYTE, STEP, past, place};
+        use crate::file::sidecar;
+        use crate::{ErrorClass, Fault};
+        use std::os::unix::fs::FileExt;
+        use tod_core::port_error::PortError;
+
+        let mut burst = Burst::noted("put_off_image", Durability::Full, 0, 249);
+        let empty = burst.store.put(at(), &[]);
+        let empty = empty.expect("put the empty blob, which a service's start reads");
+        burst.rows.push(Vec::new());
+        let (failing, _) = burst.log();
+        burst.put();
+        let (later, _) = burst.log();
+        burst.put();
+        burst.put();
+        let (frames, mark) = burst.log();
+        assert!(
+            failing < later && later < frames && mark == 0,
+            "the copy is put off with commits behind the frame: {failing}, {later}, {frames}, {mark}"
+        );
+        let [failing, frames] = [failing, frames].map(|frame| place(frame.unsigned_abs() as usize));
+        let length = burst.length().expect("the log stands");
+        assert_eq!(length, frames as u64, "the log ends at its last commit");
+
+        // Each image captures the log before the writing handle closes, because the last close copies and removes the log.
+        let image = |name: &str, damaged: bool| {
+            let root = burst.dir.join(name);
+            made_store(&burst.dir, &root, &[at()]);
+            drop(created(&burst.dir, &root, Durability::Full));
+            let from = burst.store.path(at());
+            let to = root.join(from.file_name().expect("the compartment's file name"));
+            for suffix in ["", "-wal", "-shm"] {
+                fs::copy(sidecar(&from, suffix), sidecar(&to, suffix)).expect("copy a file");
+            }
+            let files = [sidecar(&to, "-wal"), to];
+            let [log, main] = files.each_ref().map(|path| {
+                let file = fs::File::options().read(true).write(true).open(path);
+                file.expect("open a file of the image")
+            });
+            if damaged {
+                let (mut byte, at) = ([0], (failing + PAGE_BYTE) as u64);
+                log.read_exact_at(&mut byte, at).expect("read the byte");
+                log.write_all_at(&[byte[0] ^ 1], at).expect("change it");
+            }
+            for file in [log, main] {
+                file.set_modified(past()).expect("set the file's time");
+            }
+            (root, files)
+        };
+        let (_, [_, main]) = image("recovered", true);
+        let engine = open_file(&main).expect("open the damaged image");
+        let counted = |bytes: &Vec<u8>| {
+            let sql = "SELECT count(*) FROM blob WHERE hash = ?1";
+            let hash = ContentHash::of(bytes);
+            engine.query_row(sql, [&hash.as_bytes()[..]], |row| row.get::<_, i64>(0))
+        };
+        let recovered: Result<Vec<_>, _> = burst.rows.iter().map(counted).collect();
+        assert_eq!(
+            recovered,
+            Ok(vec![1, 1, 1, 0, 0, 0]),
+            "the empty blob stands ahead of the failing frame, and three answered puts from it on"
+        );
+        drop(engine);
+
+        let first = numbered(burst.rows.len(), 100);
+        let stands = |file: &PathBuf| {
+            let time = fs::metadata(file).and_then(|found| found.modified());
+            Some((fs::read(file).ok()?, time.ok()?))
+        };
+        let used = ["a first get", "a first put"].map(|by| {
+            let (root, files) = image(by, true);
+            let ahead = files.each_ref().map(stands);
+            let store = open(&root);
+            let answer = match by {
+                "a first get" => store.get(at(), &empty).map(drop),
+                _ => store.put(at(), &first).map(drop),
+            };
+            let fault = store.fault();
+            drop(store);
+            let behind = files.each_ref().map(stands);
+            let kept = [0, 1].map(|file| ahead[file].is_some() && ahead[file] == behind[file]);
+            (by, answer, fault, kept)
+        });
+        let (step, class, code) = (STEP, ErrorClass::Other, 0);
+        let fault = Some(Fault { step, class, code });
+        let refused = ["a first get", "a first put"].map(|by| {
+            let error = PortError::new(PortErrorKind::Unavailable, LINE);
+            (by, Err(error), fault, [true; 2])
+        });
+        assert_eq!(
+            used, refused,
+            "the answer, the fault, and whether the log and the main file keep their bytes and times"
+        );
+
+        let (root, _) = image("sound", false);
+        burst.store = open(&root);
+        burst.read_back();
+        assert_eq!(burst.store.fault(), None, "the sound image");
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
     fn a_batch_reads_the_clock_behind_its_commit() {
         let mut burst = Burst::noted("put_off_batch_clock", Durability::Full, 0, 249);
         burst.set_at_commit(250);
@@ -16061,17 +16166,17 @@ mod commits_behind_a_failing_frame {
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
-    const PAGE_BYTE: usize = 124;
+    pub(super) const PAGE_BYTE: usize = 124;
     const STORED_SUM: usize = 16;
-    const STEP: &str = "find no whole commit behind a frame that fails";
-    const LINE: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
+    pub(super) const STEP: &str = "find no whole commit behind a frame that fails";
+    pub(super) const LINE: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
     const QUARANTINED: &str = "the handle is quarantined by its first fault: find no whole commit behind a frame that fails failed: other error, code 0";
 
-    fn place(frame: usize) -> usize {
+    pub(super) fn place(frame: usize) -> usize {
         32 + frame * FRAME
     }
 
-    fn past() -> SystemTime {
+    pub(super) fn past() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_000_000)
     }
 
