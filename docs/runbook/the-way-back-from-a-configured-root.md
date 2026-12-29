@@ -109,17 +109,23 @@ needs it.
 - *What the start does.* It ends at status 1 with the line of "The state", and it changed `spool/spool.db-shm` (played).
   Where the log of the record store or of the spool still holds bytes it empties that log too (`validate`,
   `crates/tod-store-sqlite/src/lib.rs`; `empty_log`, `crates/tod-intake-spool/src/lib.rs`; read in the code). A spool's
-  log in which the open tells an answered append behind a frame that fails is not emptied: the start then ends at
-  status 1 with the line below in the place of the line of "The state" (with the line on the stored cursor where that
-  check, which comes first, refuses), and the way on is the first procedure's paragraph on the lines that end at the
-  copy aside (`docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; `compare`,
+  log in which the open tells an answered append behind a frame that fails is not emptied, and neither is a log of the
+  record store in which a later commit stands behind such a frame: the start then ends at status 1, in the place of the
+  line of "The state", with the first line below for the record store and with the second for the spool (with the line on
+  the stored cursor where that check, which comes first, refuses), and the way on is the first procedure's paragraph on
+  the lines that end at the copy aside
+  (`docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`; `inspect`,
+  `crates/tod-store-sqlite/src/lib.rs`;
+  `docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; `compare`,
   `crates/tod-intake-spool/src/lib.rs`; `judge_with`, `crates/tod/src/serve/setup.rs`; read in the code at
   `bafeda5c614d`).
 
+      tod serve: stores: <data>: the record store's adapter refused the store: whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root
       tod serve: spool: <data>/spool: whole commits stand in the spool's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root
 
-  A read back against a copy taken ahead of that start then ends at status 1. For a start that ran between the copy and
-  the read back, point 3 of the copy page says: stop, and keep the copy.
+  A read back against a copy taken ahead of that start then ends at status 1; for a start that kept a log this page read
+  no line that shows it, and the act is the same: stop, and keep the copy. For a start that ran between the copy and the
+  read back, point 3 of the copy page says: stop, and keep the copy.
 - *What it leaves.* `health.json` reads `unhealthy` with the reason `stores`, and the next `tod status` prints
   `service status=unhealthy reason=stores ...` at status 0 on a root whose stores are sound (played, 26 of 26). In a
   unit with a restart policy `systemctl start` ended at status 0, the journal held the line five times and the unit
@@ -379,7 +385,8 @@ XFS, each of the three roots once.
 
 **Not played:** the page as worded; the current process's journal on entry with the unit running; the stop without a
 live zero for `triage.unread`; an occupied destination key; a start on a root whose spool's log is in the state that
-point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change;
+point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change; a start on a root
+whose record store's log is in the state that point 1 names;
 the reads of the deployment's record and of the two health
 files; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root; a pause said through the running service; a
 pause that someone else set or that was lifted; a configured root that serves on behind a refused start; a drain that did
