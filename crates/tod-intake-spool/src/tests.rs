@@ -14769,6 +14769,7 @@ mod a_first_block_not_as_written {
         const MIB: u64 = 1 << 20;
         const DATA: u64 = 70 * MIB + 400_000;
         const LAST: u64 = DATA + 4 * MIB;
+        const EDGE: u64 = 70 * MIB + (6 << 16);
         let mut case = case("first-block-hole");
         let path = case.file(case.path().join("log"));
         let passes = |end: u64, writes: &[(u64, &[u8])], answer: u64, read: &[u64]| {
@@ -14799,6 +14800,7 @@ mod a_first_block_not_as_written {
         passes(DATA, &[], DATA, &[0]);
         passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
         passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
+        passes(EDGE, &[(EDGE, &[8])], EDGE, &[0]);
         case.remove();
     }
 

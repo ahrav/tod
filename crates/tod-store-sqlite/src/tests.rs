@@ -12567,6 +12567,14 @@ mod directory_sync {
                     failed,
                     "a failed read of the second piece"
                 );
+                let (bytes, fails, reads) = (Vec::new(), 0, RefCell::default());
+                let file = Pieces {
+                    bytes,
+                    fails,
+                    reads,
+                };
+                let asked = crate::Log::next_data(&file, 0);
+                assert_eq!(asked, Err(rustix::io::Errno::NOSYS), "the trait's default");
             }
 
             struct Holed {
@@ -12634,6 +12642,7 @@ mod directory_sync {
             fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
                 const DATA: u64 = BEHIND + 100 * FRAME as u64;
                 const LAST: u64 = DATA + (4 << 20);
+                const EDGE: u64 = BEHIND + (6 << 16);
                 let dir = fresh("passed-hole");
                 fs::create_dir(&dir).expect("make the directory");
                 let path = log(&dir);
@@ -12645,6 +12654,7 @@ mod directory_sync {
                 passes(DATA, &[], DATA, &[0]);
                 passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
                 passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
+                passes(EDGE, &[(EDGE, &[8])], EDGE, &[0]);
                 let (made, _) = made(false, FRAME, "XFFxFF");
                 let head = made.first_chunk().expect("the log's header");
                 let span = (1 << 20) / FRAME * FRAME;
