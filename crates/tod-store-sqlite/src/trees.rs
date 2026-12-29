@@ -15,11 +15,14 @@ pub use cells::{TreeKind, read_cells};
 
 use crate::layout::APPLICATION_ID;
 use crate::rows::{four, integer, leaf, pointers, varint};
-use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, Walked, walk};
+use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk, whole_header};
 
 const PAGE: usize = 4_096;
 /// SQLite's `BTCURSOR_MAX_DEPTH`.
 const DEPTH: usize = 20;
+/// `LOCK_BYTE` is SQLite's `PENDING_BYTE`. `Laid::image` answers `Unread` for the page that holds it, SQLite's
+/// `PAGER_SJ_PGNO`.
+const LOCK_BYTE: u64 = 1 << 30;
 const TABLE_LEAF: u8 = 13;
 const TABLE_INTERIOR: u8 = 5;
 const INDEX_LEAF: u8 = 10;
@@ -31,7 +34,8 @@ const OVERFLOW_BYTES: usize = PAGE - 4;
 const ENTRY_MOST: usize = (PAGE - 12) * 64 / 255 - 23;
 /// `CELLS_MOST` is `MX_CELL` of `sqlite3.c`, the most cells that `btreeInitPage` admits on one page.
 const CELLS_MOST: usize = (PAGE - 8) / 6;
-/// `COLUMNS` bounds per-record decoding memory; `fields` treats records with more values as unread.
+/// `COLUMNS` is the column count of `record` at layout 4. It bounds per-record decoding memory; `fields` treats records
+/// with more values as unread.
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
 const PRIMARY: usize = 1;
@@ -58,7 +62,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `KIND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, `Value`, `fields` and `Reader::row`"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;
@@ -73,7 +77,7 @@ const _: () = assert!(
     "`trees` reads a row up to the largest body and one page: longer columns need a look at this read"
 );
 
-const HEADER: [(u8, u32); 9] = [
+const HEADER: [(u8, u32); 10] = [
     (0, u32::from_be_bytes(*b"SQLi")),
     (4, u32::from_be_bytes(*b"te f")),
     (8, u32::from_be_bytes(*b"orma")),
@@ -81,6 +85,7 @@ const HEADER: [(u8, u32); 9] = [
     (16, 0x1000_0202),
     (20, 0x0040_2020),
     (44, 4),
+    (52, 0),
     (56, 1),
     (68, APPLICATION_ID as u32),
 ];
@@ -184,8 +189,20 @@ fn lay<'f>(
     };
     if let Some(log) = log {
         let held = log.metadata()?;
-        if !held.is_file() || held.len() > LOG_HEADER {
-            let walked = framed(log, size).ok_or(NotJudged::Log(held.len()))?;
+        if !held.is_file() {
+            return Err(NotJudged::Log(held.len()));
+        }
+        if held.len() > LOG_HEADER {
+            #[cfg(test)]
+            seam::note(seam::Read::Walk);
+            let walked = walk(log, size as u64, PAIR_FRAMES).ok_or(NotJudged::Log(held.len()))?;
+            #[cfg(test)]
+            seam::note(seam::Read::Header);
+            let mut header = [0; 32];
+            log.read_exact_at(&mut header, 0)?;
+            if whole_header(&header) && header[4..8] != 3_007_000_u32.to_be_bytes() {
+                return Err(NotJudged::Log(held.len()));
+            }
             if walked.valid.last > 0 {
                 reader.page_count = walked.valid.last.into();
             }
@@ -203,6 +220,7 @@ fn lay<'f>(
         let found = number(at.into());
         let matches = match at {
             16 => found == u32::from_be_bytes([word[0], word[1], 2, 2]),
+            52 => found == own || application_id != APPLICATION_ID,
             68 => i64::from(found.cast_signed()) == application_id,
             _ => found == own,
         };
@@ -244,7 +262,8 @@ pub fn read_trees(
             rows: 0,
         },
     };
-    for (tree, root) in roots(&first)?.into_iter().enumerate() {
+    let roots = roots(&first, reader.laid.page_count)?;
+    for (tree, root) in roots.into_iter().enumerate() {
         reader.visit(tree, root, None)?;
         for owed in std::mem::take(&mut reader.owed[tree]).into_values() {
             if !owed.reached {
@@ -256,12 +275,6 @@ pub fn read_trees(
     Ok(reader.found)
 }
 
-fn framed(log: &File, size: usize) -> Option<Walked> {
-    #[cfg(test)]
-    seam::note(seam::Read::Walk);
-    walk(log, size as u64, PAIR_FRAMES)
-}
-
 fn page_size(word: [u8; 2]) -> usize {
     match u16::from_be_bytes(word) {
         1 => 65_536,
@@ -269,13 +282,18 @@ fn page_size(word: [u8; 2]) -> usize {
     }
 }
 
-fn roots(first: &[u8]) -> Judged<[u32; TREES.len()]> {
+fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
     let (mut roots, mut other) = ([0; TREES.len()], 0);
-    let places = pointers(first, 100, TABLE_LEAF, 8).unwrap_or_default();
-    let rows = leaf(first, 100).filter(|rows| rows.len() <= CELLS_MOST);
-    for (place, (_, at, size)) in places.into_iter().zip(rows.unwrap_or_default()) {
-        let end = usize::try_from(size).unwrap_or(PAGE).saturating_add(at);
-        let row = first.get(at..end).filter(|_| first[place] != 0x80);
+    let places = pointers(first, 100, TABLE_LEAF, 8).filter(|places| places.len() <= CELLS_MOST);
+    let rows = leaf(first, 100);
+    for (n, place) in places.unwrap_or_default().into_iter().enumerate() {
+        let row = packed(first, place).and_then(|(size, behind)| {
+            let at = match &rows {
+                Some(rows) => rows[n].1,
+                None => varint(first, behind)?.1,
+            };
+            first.get(at..)?.get(..usize::try_from(size).ok()?)
+        });
         let row = row.and_then(fields).unwrap_or_default();
         let [
             Value::Text(kind),
@@ -288,12 +306,12 @@ fn roots(first: &[u8]) -> Judged<[u32; TREES.len()]> {
             other += 1;
             continue;
         };
-        let root = u32::try_from(root).unwrap_or(0);
         let tree = TREES.iter().position(|tree| tree.0.as_bytes() == name);
-        let own = kind == [&b"table"[..], b"index"][tree.unwrap_or(TABLE).min(PRIMARY)];
-        match tree {
-            Some(tree) if own && root > 0 && roots[tree] == 0 => roots[tree] = root,
-            None if own => {}
+        let table = tree.is_none_or(|tree| tree == TABLE);
+        let own = kind == if table { &b"table"[..] } else { b"index" };
+        match (tree, u32::try_from(root)) {
+            (Some(tree), Ok(root)) if own && root > 0 && roots[tree] == 0 => roots[tree] = root,
+            (None, Ok(root)) if own && (1..=pages).contains(&u64::from(root)) => {}
             _ => other += 1,
         }
     }
@@ -376,7 +394,7 @@ fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
         let (first, at) = varint(page, cell + ahead)?;
         let (key, row) = match (tree, right) {
             (TABLE, Some(_)) => (vec![Value::Integer(first.cast_signed())], (0, 0)),
-            _ if page[cell + ahead] == 0x80 => return None,
+            _ if packed(page, cell + ahead).is_none() => return None,
             (TABLE, None) => {
                 let (rowid, at) = varint(page, at)?;
                 (vec![Value::Integer(rowid.cast_signed())], (at, first))
@@ -468,7 +486,9 @@ impl Laid<'_> {
     fn image(&mut self, page: u32) -> Judged<Result<Vec<u8>, TreeFault>> {
         let frame = self.log.zip(self.frame_at.get(&page).copied());
         let number = u64::from(page);
-        if page == 0 || number > self.page_count || (frame.is_none() && number > self.main_count) {
+        let held = frame.is_some() || number <= self.main_count;
+        let lock = LOCK_BYTE / self.size as u64 + 1;
+        if [0, lock].contains(&number) || number > self.page_count || !held {
             return Ok(Err(TreeFault::Unread));
         }
         if !self.seen.insert(page) {
@@ -619,6 +639,14 @@ impl Reader<'_> {
             payload.extend_from_slice(&image[4..4 + more]);
             next = four(&image, 0);
         }
+        if size != kept
+            && let Some(page) = next.filter(|page| *page != 0)
+        {
+            if self.laid.seen.contains(&page) {
+                self.fault(TABLE, page, TreeFault::Twice, 1);
+            }
+            return Ok(None);
+        }
         Ok(Some(payload))
     }
 }
@@ -630,6 +658,7 @@ pub(crate) mod seam {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum Read {
         Walk,
+        Header,
         Main(u32),
         Frame(u32),
     }

@@ -501,7 +501,7 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     }
 }
 
-pub(crate) fn stands(path: &Path) -> io::Result<bool> {
+pub fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         found => found.map(|_| true),
@@ -548,28 +548,50 @@ impl Lock {
     /// descriptor, and a later open can reuse its number for another file.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+        path_of(&self.dir)
     }
+}
+
+/// While `file` stays open and procfs is mounted, the returned path resolves to `file` in this process. Other processes
+/// resolve the same descriptor number in their own descriptor tables. After `file` closes, a later open can reuse the
+/// number for another file.
+#[must_use]
+pub fn path_of(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// `stands_at` returns `true` when the entry at `path` has the device and the inode of `dir`. When the final component
+/// of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A failed metadata read yields
+/// `false`.
+#[must_use]
+pub fn stands_at(dir: &File, path: &Path) -> bool {
+    let named = fs::symlink_metadata(path).map(|named| (named.dev(), named.ino()));
+    let held = dir.metadata();
+    held.is_ok_and(|held| named.is_ok_and(|named| Lock::matches_identity(&held, named)))
 }
 
 /// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
 pub type Stamp = (u64, u64, i64, i64);
 
-pub(crate) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+/// When `at` comes from an open file, `stamp(at)` describes that file even if another file replaces it at its path.
+#[must_use]
+pub fn stamp(at: &Metadata) -> Stamp {
+    (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
+}
+
+pub(crate) fn stamp_of(path: &Path) -> io::Result<Option<Stamp>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(|at| Some((at.ino(), at.len(), at.ctime(), at.ctime_nsec()))),
+        found => found.map(|at| Some(stamp(&at))),
     }
 }
 
-/// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
+/// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
-pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
-    Ok([
-        stamp(main)?,
-        stamp(&beside(main, "-wal"))?,
-        stamp(&beside(main, "-shm"))?,
-    ])
+/// When a metadata read fails with a kind other than `NotFound`, `stamps` returns that error.
+pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
+    let read = |suffix| stamp_of(&beside(main, suffix));
+    Ok([read("")?, read("-wal")?, read("-shm")?, read("-journal")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -825,7 +847,7 @@ mod tests {
 
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
-        stamps,
+        stamp, stamps, stands_at,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -2550,11 +2572,17 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_inode_length_or_time_of_change_of_each_of_the_three_names_is_told() {
+    fn a_look_reads_the_inode_length_and_time_of_change_of_each_of_the_four_names() {
         let case = scratch("stamps");
         let main = case.path().join("store.db");
-        let names = ["store.db", "store.db-wal", "store.db-shm"].map(|name| case.path().join(name));
-        assert_eq!(stamps(&main).expect("three absent names"), [None; 3]);
+        let names = [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+        ];
+        let names = names.map(|name| case.path().join(name));
+        assert_eq!(stamps(&main).expect("four absent names"), [None; 4]);
         for (at, name) in names.iter().enumerate() {
             let file = File::create(name).expect("a file of the store");
             file.set_len(at as u64 + 1).expect("the file's length");
@@ -2567,10 +2595,10 @@ mod tests {
             assert_ne!(found.mtime(), seconds, "the two times differ");
             Some((found.ino(), found.size(), seconds, nanos))
         });
-        assert_eq!(stamps(&main).expect("three files"), made);
+        assert_eq!(stamps(&main).expect("four files"), made);
         let other = case.path().join("other");
         for (at, name) in names.iter().enumerate() {
-            let read = || stamps(&main).expect("three files")[at].expect("a stamp");
+            let read = || stamps(&main).expect("four files")[at].expect("a stamp");
             let first = read();
             let file = File::options().append(true).open(name);
             let longer = file.and_then(|mut file| file.write_all(b"x"));
@@ -2586,10 +2614,48 @@ mod tests {
         fs::remove_file(&names[1]).expect("the log goes");
         symlink("absent", &names[1]).expect("a link at the log's name");
         let linked = stamps(&main).expect("a link is no absent name");
-        assert!(linked[1].is_some_and(|log| Some(log) != made[1]));
+        let link = fs::symlink_metadata(&names[1]).expect("the link's metadata");
+        let own = (link.ino(), link.size(), link.ctime(), link.ctime_nsec());
+        assert_eq!(linked[1], Some(own), "the link's own stamp");
         let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
         assert_eq!(beneath, Err(ErrorKind::NotADirectory));
         case.remove(&names, &[case.path().to_path_buf()])
             .expect("the case's files and its directory go");
+    }
+
+    #[test]
+    fn a_handle_opened_in_another_directory_reads_another_stamp_behind_equal_names() {
+        let case = scratch("stamps-handle");
+        let [records, other, aside] = ["records", "other", "aside"].map(|at| case.path().join(at));
+        for dir in [&records, &other] {
+            fs::create_dir(dir).expect("a directory of a store");
+            fs::write(dir.join("store.db"), "one page").expect("a main file");
+        }
+        let main = records.join("store.db");
+        let opened = || {
+            let file = File::open(&main).and_then(|file| file.metadata());
+            Some(stamp(&file.expect("the opened file's metadata")))
+        };
+        let held = File::open(&records).expect("the directory");
+        let ahead = stamps(&main).expect("a main file alone");
+        assert_eq!(opened(), ahead[0], "the file that the name gives");
+        assert!(stands_at(&held, &records));
+
+        fs::rename(&records, &aside).expect("the directory moves");
+        assert!(!stands_at(&held, &records), "an absent name");
+        symlink(&aside, &records).expect("a link to the directory");
+        assert!(!stands_at(&held, &records), "a link to the same directory");
+        fs::remove_file(&records).expect("the link goes");
+        fs::rename(&other, &records).expect("another directory takes the name");
+        assert!(!stands_at(&held, &records), "another directory");
+        let elsewhere = opened();
+        fs::rename(&records, &other).expect("the other directory goes back");
+        fs::rename(&aside, &records).expect("the first directory goes back");
+        assert!(stands_at(&held, &records));
+        assert_eq!(stamps(&main).expect("a main file alone"), ahead);
+        assert_ne!(elsewhere, ahead[0], "the file of the other directory");
+        let files = [main.clone(), other.join("store.db")];
+        case.remove(&files, &[records, other, case.path().to_path_buf()])
+            .expect("the case's files and its directories go");
     }
 }
