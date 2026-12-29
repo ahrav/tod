@@ -106,11 +106,10 @@ fn past_path<'a, 'b>(mut words: &'b [&'a str]) -> &'b [&'a str] {
     words
 }
 
-/// Rules 1 and 2: a text `impl <port> for`, and a trait whose name holds a port's name.
 fn port_texts(ports: &[String], text: &str) -> Finds {
     let (words, lines) = words(text);
     let find = |at: usize| match &words[at..] {
-        ["impl", rest @ ..] => match past_path(past_generics(rest)) {
+        [word, rest @ ..] if word.ends_with("impl") => match past_path(past_generics(rest)) {
             [name, "for", ..] if ports.iter().any(|port| port == name) => {
                 Some(format!("impl {name} for"))
             }
@@ -225,6 +224,7 @@ fn the_form_is_found_for_each_port_of_the_core_and_another_use_of_its_name_is_no
             (1, format!("impl {port} for X {{}}")),
             (2, format!("fn a() {{}}\n// So `impl {port} for X` reads.")),
             (1, format!("const A: &str = \"impl {port} for X\";")),
+            (1, format!("ximpl {port} for X")),
             (1, format!("impl tod_core::ports::{port} for X {{}}")),
             (1, format!("impl ::a::{port} for X {{}}")),
             (
@@ -245,7 +245,7 @@ fn the_form_is_found_for_each_port_of_the_core_and_another_use_of_its_name_is_no
             format!("impl fmt::Debug for Os{port} {{}}"),
             format!("impl Os{port} for X {{}}"),
             format!("impl {port}Source for X {{}}"),
-            format!("ximpl {port} for X, impl {port} forx"),
+            format!("impl {port} forx"),
         ] {
             assert_eq!(finds(&ports, &text), Finds::new(), "{text}");
         }
