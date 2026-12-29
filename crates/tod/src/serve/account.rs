@@ -306,6 +306,9 @@ impl Account {
     }
 
     pub fn read(mut self, data: &Path, found: &Found, open: Open<'_>) -> Result<Accounted, String> {
+        if found.projects {
+            return Err("a stored project".to_owned());
+        }
         if self.undecoded {
             return Err("a stored body".to_owned());
         }

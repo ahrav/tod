@@ -1,0 +1,289 @@
+# The word check reads the payloads of operations and trace entries
+Area: Operator commands
+
+`tod check <root>` makes a fourth read behind its three. It reads the payload of each stored operation and of each stored
+trace entry against the file of that row's own compartment, and a payload that is not held refuses the root. The word opens
+no store, calls no engine, takes no lock beyond the landed one and writes no byte. This file adds to
+`610-the-word-check-judges-a-stopped-root-s-record-store-and-writ.md`,
+`620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md` and
+`626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`, which describe the word. Three smaller changes of the
+word stand here too, each by a ruling of the campaign's lead of 29 December 2026: a refusal by `receipt` or by `shared` names
+tasks, a sender's record is not judged on a root that holds a project, and a changed file is told ahead of a read's reason.
+
+A copy taken under a running service can hold an operation or a trace entry whose bytes no compartment's file has. Outside
+measurements on one host, with the word of `10f9c96b6b51` and the draft of issue 620 laid on it, show it. Of 160 copies by
+`rsync -a`, 3 held one operation stored as dispatched with no payload in any file, and so did 1 of 39 kept copies. None of
+84 copies by `tar`, of 84 by `cp` and of 1,367 killed roots, images, served roots, bases and controls did. A start on each of
+the three claimed that operation's task about once in 30 s for 120 s and was refused each time with `PayloadMissing`, while
+the other tasks finished and the health document read healthy. Six copies of the same search held one trace entry whose bytes
+no file has, and the one of them that was started served every task to rest. The word called each of these roots whole.
+
+## The order
+
+The word runs as entries 610 and 620 state it to the end of the three reads. A root that the walk ends, or that one of the
+three reads refuses or does not judge, ends with its landed line, and the fourth read does not run on it. Where the three
+find no class, the fourth read runs, then the account of a record, and then the second look at the files. What is told comes
+in this order:
+
+1. the second look: `a file changed under the walk`, or its own failed read;
+2. the reason of a read that does not judge, the fourth among them;
+3. the first class of the table under "The lines";
+4. the account's reasons, then its rows and its counts.
+
+The account runs only on a root that passes the four reads, so such a refusal stands with no row and no line of the account.
+
+## Which rows name a payload
+
+- *An operation* names one in every state, its `payload_hash` in its own `compartment`. The kernel's plan puts those bytes
+  ahead of the row, and the send reads them and answers `PayloadMissing` where they are absent.
+- *A trace entry* names one where its `payload_ref` is `PayloadRef::Stored`, in the entry's own `compartment`. The kernel
+  puts those bytes ahead of the entry. A verb's entries name the blob of no bytes, which the set-up puts.
+- `PayloadRef::Fetchable` points to bytes held outside the root. The read passes such an entry over and counts it nowhere.
+
+`Stored::row` in `crates/tod/src/serve/across.rs` decodes trace entries beside its three kinds. A trace entry's body that does
+not decode is `not judged: a stored body`, told where the fourth read runs and so ahead of no landed end.
+
+## The read
+
+For each compartment that an operation or a trace entry names, `payloads` walks that compartment's file, the function that
+the first read calls for the events: the table `meta`, then the unique index on `hash`, in the main file with the log's
+valid frames laid over. A payload in the log alone, in a whole commit, is held. A compartment with no file holds nothing, and
+a hash in another compartment's file holds nothing. Each reason of that walk ends as not judged with `blobs: `, as the first
+read prints it. Ahead of the read, a compartment's file that stands and that the word's list lacks ends as
+`a file changed under the walk`, with no file opened by this read.
+
+Each file is opened beneath the lock's descriptor, as those of the first read are, and both looks stamp it.
+
+## The lines
+
+Two members stand directly behind `shared`, on the line of a whole root and on the refusal of the fourth read alone.
+`operations_unheld` counts the operations whose payload is not held, and `traces_unheld` the trace entries whose stored bytes
+are not held. A pass, on standard output at status 0:
+
+    check records=whole pages=<n> frames=<n> rows=<n> indexes=14 events=<n> unheld=0 pending_unheld=0 serves=<0|1> cursors=<n> apart=0 lines=<n> part=<n> receipt=<n> lineless=0 shared=0 operations_unheld=0 traces_unheld=0
+
+With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line. A refusal by the
+fourth read, on standard error at status 1 with nothing on standard output:
+
+    tod check: events=<n> unheld=0 pending_unheld=0 serves=<0|1> cursors=<n> apart=0 lines=<n> part=<n> receipt=<n> lineless=0 shared=0 operations_unheld=<n> traces_unheld=<n> class=<operation|trace>
+
+| Class | What fails | Counts |
+|---|---|---|
+| `payload`, `position`, `receipt`, `shared` | as entry 620 has them | as entry 620 has them |
+| `operation` | an operation whose payload its own compartment's file lacks | `operations_unheld` |
+| `trace` | a trace entry whose stored bytes its own compartment's file lacks, where no operation fails so | `traces_unheld` |
+
+A landed refusal gains neither member. No line holds a hash, a path or a stored row's content.
+
+The two members stand behind `shared` because entry 620 keeps that place for a later member. The other form puts both last
+on the line, behind `done`. It ends the good end that both runbook pages read as "ends with `other=0 done=<n>`". Two new
+classes stand, since the class `payload` would read beside `unheld=0`.
+
+## The tasks of a refusal by `receipt` or by `shared`
+
+A refusal whose class is `receipt` or `shared` names the task of each operation that the class counts, two at the most, in
+the walk's order, as ` task=<id>` behind the class:
+
+    tod check: events=<n> ... lineless=<n> shared=<n> class=<receipt|shared> task=<id> task=<id>
+
+For `receipt` these are the operations whose receipt stands above the sink's whole lines. For `shared` they are those whose
+receipt an operation earlier in the walk holds, so a pair of operations on one line names the later one's task. An operation
+is named by itself, so one id stands twice where both are of one task. The two operations of one refusal can be of two
+projects. Where `payload` or `position` leads, the line names no task, whatever `lineless` and `shared` count.
+
+The reason is the ruling's: an operator finds the scope of the task, and so the project, by the reports list and the status
+word. The word prints no project's name. In this build neither of the two prints a task's id beside a scope. A report's line
+opens with its operation's id, `facts` names no task, and `tod status` names a task in an alert of the kind `restarts` alone.
+What pairs the two is a row for a later ticket.
+
+## A record on a root that holds a project
+
+`tod check <root> <record>` does not judge a record on a root that holds a project. It ends at status 1 with one line on
+standard error, and nothing on standard output:
+
+    tod check: not judged: a stored project
+
+The root tells that it holds a project by a stored source cursor of a source other than `intake` and `triage`. A start admits
+such a cursor for a project alone, and `Account` looks a delivery up under these two sources alone, so it can tell nothing of
+another source's deliveries. The reason is the account's first, ahead of `a stored body`. It stands behind every end of the
+word with one value. The record is still judged ahead of the lock, so a record that is refused ends at status 2 as before.
+With one value the word prints on such a root what it prints on any other.
+
+An outside reading at `ed2a3e7d515e` found why. On roots that hold two projects and were fed on the bare path, 193 of 194
+lines that read `absent` named a delivery that the root holds. On a root that holds projects the bare path is a project's
+own path too, and the account reads no project's source. The account by project, a later ticket, lifts this end.
+
+## A changed file ahead of a read's reason
+
+The word keeps the answer of its reads as a value, makes the second look, and tells a reason of the reads behind it, as it
+does with the walk's answer. A file that changes while the word reads can be what the read stumbles over, so the line names
+the change. A reason is told where both looks agree.
+
+## What the operator does at the new end
+
+A refusal by `operation` or by `trace` says that the copy was taken under a running service. The copy is discarded as point 5
+of `docs/runbook/a-copy-of-the-data-directory.md` has it, whatever a start does on it. Where point 4 of that page keeps a new
+root's directory as one that a start may have run on, that holds as well. This change edits no runbook page. The new end, and
+the sentence of `docs/runbook/a-start-refused-by-the-word-rows.md` and of the page of a copy that the word compares no payload
+of a record other than an event, are a row for a later ticket of those pages.
+
+## The cases
+
+They stand in `crates/tod/tests/serve.rs`, in the module `across_the_stores_and_the_sink`, over the built binary. Each run of
+the word compares every entry of the case's directory ahead of it and behind it. `Root::passes` and `Root::lacks` hold the two
+counts against those that the adapters read on a copy of the root.
+
+| Case | What it holds |
+|---|---|
+| `an_operation_whose_payload_its_compartment_s_file_lacks_is_refused` | an earlier compartment's file beside a later record store, with the operation dispatched and confirmed; the payload in the log alone, which passes; that log cut short of the commit |
+| `an_operation_is_read_in_each_state` | each of the five states alone, and five operations on one payload |
+| `each_row_is_read_against_the_file_of_its_own_compartment` | an operation and a trace entry whose bytes stand in another compartment's file alone, with no file of their own and beside one that lacks them |
+| `a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes` | the service's own entries; one and two entries on absent bytes; a fetchable one; both counts above 0 |
+| `a_landed_end_keeps_its_line_beside_what_the_fourth_read_would_tell` | `payload`, `position`, `receipt`, `shared` and `not judged: a receipt`, each beside absent payloads, undecoded entries and a file of another layout; each of the three alone as the control |
+| `a_refusal_by_receipt_and_one_by_shared_each_name_the_task_that_they_count` | one id for each class |
+| `a_refusal_that_counts_three_operations_names_the_tasks_of_the_first_two` | two ids of three, for each class |
+| `a_file_that_changes_during_a_read_is_told_ahead_of_the_read_s_reason` | under the tracer: another directory laid at `blobs` while the word opens the file for the first read and for the fourth, and at `spool` for the second; the same directory from the start on, whose reason is told |
+| `an_account_runs_on_no_root_that_the_fourth_read_refuses` | a record beside a refusal by `operation`, on a root that the account alone does not judge |
+| `a_record_on_a_root_that_holds_a_project_is_not_judged` | a line held under the project's source, one that is done and one of no delivery; a refused record; the order beside the account's other reasons and beside a class; the triage pair with no project, which is judged |
+| `a_root_that_holds_a_project_reads_as_any_whole_root_with_no_record` | the line of a whole root, with three cursors |
+
+In `crates/tod/src/serve/across.rs`,
+`an_unlisted_file_of_an_operation_s_compartment_ends_the_fourth_read_unopened` holds the list ahead of the read, and that a
+class of the first read keeps the fourth from running. In `crates/tod/tests/serve_kill.rs`,
+`the_word_check_passes_a_root_killed_at_a_claim_and_at_a_finished_pass` holds a killed root with frames in the logs of the
+record store and of a compartment. The harness of that file stores no operation.
+
+The landed rows that change: the line of a whole root in `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry`
+and in `Root::passes`; the ids behind `receipt` and `shared` in
+`a_receipt_above_the_sink_s_whole_lines_or_on_two_operations_is_refused` and in
+`receipts_are_numbers_a_part_line_alone_passes_and_the_first_class_is_named`; and the pinned step of
+`the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources`. `Root::bare` puts the payload that the
+made operations name.
+
+## Limits
+
+- The read tells a payload that is absent and no payload whose bytes differ. A hash that stands is no proof that a read
+  answers its bytes.
+- Bytes that a trace entry names as `Fetchable` are not read. Neither are the parts that a request's manifest lists beside its
+  own blob, a note's `body`, a connection's `manifest` and `definition`, and a blob that the `evidence` of a claim or of a
+  link names.
+- Behind `tod cancel` of the operation's task the root stays refused. The operation stays stored as it was, and the word
+  reads every state.
+- A compartment that an event and another row both name is walked twice. The word holds one entry more for each distinct pair
+  of a compartment and a hash of an operation or of a trace entry, and it decodes the body of every trace entry. The entry of
+  each receipt holds its operation's task too, and so does each operation that `receipt` or `shared` counts. No time and no
+  memory is measured here.
+- No read of the word tells what the service says of an effect that is refused with `PayloadMissing`, a record store of an
+  older life under positions of the spool that agree, or a sink of a later moment than the record store.
+- The word calls whole the two roots of issue 598 that entry 620 names under its limits, which `tod status` and a start refuse.
+  That is a row for a later ticket.
+- A stored cursor beside `intake` and `triage` that is no project's reads as `a stored project` too. A start refuses such a
+  root.
+- A root whose spool holds a project's deliveries while its record store holds no project's cursor, as a copy of two moments
+  can, holds no stored project. Its account passes over those rows of the spool, as before.
+
+## The sentences of landed entries that this change ends
+
+Each stands whole in its own file, which keeps its bytes. What holds now stands behind it. *The new classes* are `operation`
+and `trace`.
+
+`610-the-word-check-judges-a-stopped-root-s-record-store-and-writ.md`:
+
+- "No line holds a key or a path." A refusal by `receipt` or by `shared` holds the ids of at most two tasks, and a task's id
+  is the key of its row.
+- "A file that changed under the walk is told ahead of what the walk answered." It is, and it is told ahead of a reason of the
+  four reads too.
+- "For the word status 0 is an answer: the record store is whole." It also says that the four reads found none of the six
+  classes.
+
+`620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`:
+
+- "`tod check <root>` now makes three reads behind its walk of the record store." It makes four.
+- "Then the three reads run in the order payload, position, receipt, each to its end." The fourth read runs behind them, where
+  they find no class.
+- "Where one cannot judge, the word ends as not judged, ahead of any class." It still does, behind the second look: a file
+  that changed is told first.
+- "The second look at the files comes behind the last read." It comes behind the fourth read and the account, and ahead of
+  what any of them tells.
+- "`Stored::row` in `crates/tod/src/serve/across.rs` decodes the body of each event, source cursor and operation by
+  `tod_core::records::decode` and keeps what the three reads compare." It decodes each trace entry too, and keeps what the
+  four reads compare.
+- "A body of those kinds that does not decode ends the word as not judged." For a trace entry it does so where the fourth
+  read runs, and ahead of no landed end.
+- "The second look, the stamps of the record store's two open handles and the name `records` are compared behind the last of
+  the three reads." They are compared behind the fourth.
+- "A pass, on standard output at status 0, is the line of a whole root with eleven members behind its last:". Thirteen
+  members stand behind it.
+- "A refusal, on standard error at status 1, holds the eleven members with the counts as read and the first class of the table
+  above whose count is above 0." That holds for the four landed classes, and `receipt` and `shared` name tasks behind the
+  class. A refusal by one of the new classes holds thirteen members.
+- "Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of `a stored body`; `the spool or the sink`, or `a read failed: <kind>` where the look at the two fails; `a file changed under the walk` where a main file that a read would open stands and the list lacks it, or `a read failed: <kind>` where the look at such a name fails; `blobs: ` or `spool: ` with a reason of the reader or `page <n>`; `a receipt`; `sink: a read failed: <kind>`; and `a file changed under the walk` at the second look."
+  The second look's end is told first. Behind `sink: ` stand the fourth read's three: `a stored body` for a trace entry,
+  `a file changed under the walk` for a file that the list lacks, and `blobs: ` with a reason.
+- "No line holds a key, a hash, a path, a source's name or an engine's message." A refusal by `receipt` or by `shared` holds
+  the ids of at most two tasks. The rest holds.
+- "The word's function calls the three reads once, and nothing else calls them." It calls the four in that one call.
+- "Each made root is copied, and the five members that a pass holds at 0 equal the counts that the case takes on the copy
+  through the adapters." Seven members do.
+- "The word's own lines for `the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and
+  neither has a file that changes while the word reads."
+  `a_file_that_changes_during_a_read_is_told_ahead_of_the_read_s_reason` changes a file while the word reads.
+- "They tell no payload of a record other than an event." The fourth read tells the absent payload of an operation and of a
+  trace entry. "A hash that stands is no proof that a read answers its bytes." stays.
+- "The word holds in memory one entry for each distinct pair of a compartment and a payload hash of an event, one for each
+  receipt and one for each cursor." It also holds one for each distinct pair of a compartment and a hash of an operation or of
+  a trace entry.
+- "The three reads lengthen the time that the word holds the lock." The fourth does so too.
+- "For the three reads it opens the main file and the log of the spool and of each compartment that an event names once more,
+  and the sink, in the same way." For the fourth it opens those of each compartment that an operation or a trace entry names.
+- "It holds it for the three reads as well." It holds the lock for the fourth too.
+- "It refuses a root that lacks the file of an event's compartment, and does not judge one that lacks the spool or the sink
+  alone." It also refuses one that lacks the file of an operation's or of a trace entry's compartment.
+- "A main file that the list lacks is told ahead of the three reads too, and a change between the two looks is told behind
+  their reasons." For the compartments of the fourth read that file is told behind the three. A change between the two looks
+  is told ahead of every read's reason.
+- "The word looks at the answer ahead of the second look to decide whether the three reads run, and a reason of theirs ends the
+  word there." It keeps the reason and tells it behind the second look.
+- "It holds for a compartment that no event names, and for an index file. For the spool of a root that serves and for each
+  compartment that an event names, `read_cells` tells a page size that it does not take, a log that `walk` does not read and a
+  failed read." It tells them for each compartment that an operation or a trace entry names too, where the fourth read runs.
+- "It reads the trees `base` and `source` of the spool, and the table `meta` and the index of the hashes of each compartment
+  that an event names." It reads those two of each compartment that an operation or a trace entry names too.
+- "It also says that the three reads found none of the four classes." The four reads found none of the six classes.
+- "And a root of one of the four classes." And of one of the new classes.
+- "It walks the log of the spool, and of each compartment that an event names, twice as well." It walks the log of a
+  compartment once more for the fourth read, so three times where an event names that compartment too.
+- "It also guards what the three reads compare." And what the fourth reads.
+- "Status 0 of `tod check` says that the hash of each stored event's payload stands in its compartment's file." It says so of
+  each stored operation's payload and of each trace entry's stored bytes too.
+
+"A later ticket may add a member behind `shared`, on both lines, and changes none that stands." stands, and this change uses
+it.
+
+`626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`:
+
+- "With one value it runs and prints as before, to the byte." With one value the line of a whole root has the two members
+  more.
+- "A row of any source that the constructors take, a project's among them, passes." It passes on a root with no stored
+  project. On a root with one the account reads no row of the spool.
+- "Where the root serves and the three reads find no refusal, the account opens the spool's main file and its log beneath the
+  lock's descriptor, as the second read does, ahead of the second look at the files." It does so where the four reads find
+  none and the root holds no project.
+- "Where every line is `done`, at status 0 on standard output, the line of a whole root with eleven members behind its last:".
+  The line of a whole root ends with `operations_unheld=0 traces_unheld=0` ahead of these eleven.
+- "Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of:". `a stored project` stands ahead
+  of the three.
+- "The account reads no project's source. A delivery that was posted on a project's path reads `absent`, until a ticket behind
+  this one and issue 606 brings the account by project." On a root that holds projects the bare path is a project's own path
+  too. No such line reads `absent` there from this change on: the word does not judge the record. The account by project, a
+  later ticket, lifts this refusal.
+- "Eleven members stand behind `shared` with a record, on the line of a whole root alone." The two members of this change stand
+  behind `shared`, on the line of a whole root and on the fourth read's refusal, and the eleven follow them.
+- "With a record the account's three reasons stand behind the last of them." Its four reasons do.
+
+## What waits
+
+- The account by project.
+- A line that pairs a task's id with its scope or its project.
+- The lines of the two runbook pages at the new end, and a play of them.
+- A read of the bytes behind a hash that stands.
