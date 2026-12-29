@@ -2915,6 +2915,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             agent: _,
             reader: _,
             listener: _,
+            projects: _,
             producer,
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the settled line");
@@ -3165,6 +3166,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let clock = StoreClock::at(START);
         let Wired {
             lock: _lock,
+            projects: _,
             layout,
             mut health,
             opened,
@@ -3264,6 +3266,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let clock = StoreClock::at(START);
         let Wired {
             lock: _lock,
+            projects: _,
             layout,
             mut health,
             opened,
@@ -3493,6 +3496,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             agent: _,
             reader: _,
             listener: _,
+            projects: _,
             producer: intake,
         } = support::wired(&case, &clock);
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
