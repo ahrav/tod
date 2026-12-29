@@ -37,6 +37,10 @@ word no file from outside. A path that is no UTF-8 or holds a control character,
 read, is left and counted with no call. A line feed in a name would otherwise write a second line into the record, which
 could rule another file.
 
+Both opens, of an event file and of the record, use the flags of `SINK_FLAGS` and the links under `/proc/self/fd`. So the
+word works on Linux on aarch64, arm, x86, x86_64 and riscv64 with `/proc` mounted. Elsewhere it ends at `the record did
+not read` with no call. Where `/proc` alone is absent, the open has made an empty record by then.
+
 ## The call
 
 One file is one call of `tod_reference_reader::Reader::post`. The bound is judged first: a file above
@@ -46,11 +50,15 @@ theirs. The home is one directory a call, made by `load::within` under `/var/tmp
 
 - `INTAKE_MODEL`, `crates/tod-reference-reader/src/intake-model.json`, is a model of its own with the one operation
   `Intake`. It stands at `MODEL_PATH` of the call's home. Its input holds one member, `event`, a blob bound as the
-  payload. Its output holds `status`, the answer's HTTP status, and `v`. The model binds no content type, so the client
-  sends none.
-- `post` writes the bytes that the word read to the file `event` of the home. The client takes it as
-  `--event fileb://event`, relative to its working directory, which is the home. So the bytes sent are the bytes whose
-  digest the record holds, also where the sender changes its file during the call.
+  payload. Its output holds `status`, the answer's HTTP status, and `answer`, the body bound as the payload, with the one
+  member `v`. The model binds no content type, so the client sends none.
+- The body stands under a member of its own because the client reads a body with no payload member over the whole output:
+  with `v` beside `status`, a 200 whose body was `{"status":202,"v":1}` read as a 202. Measured with this model: that
+  answer reads as 200, and a 202 whose body holds a member `status`, a number or a text, reads as 202. The output proves
+  the HTTP status and not who answered, so a 202 with `v` 1 of a layer ahead of the door retires its file.
+- `post` writes the bytes that the word read to the file `event` of the home, which it makes with mode 0600. The client
+  takes it as `--event fileb://event`, relative to its working directory, which is the home. So the bytes sent are the
+  bytes whose digest the record holds, also where the sender changes its file during the call.
 - The client's words are `INTAKE_ARGUMENTS`, the region, `--endpoint-url` and the front.
 
 Three other forms of the request were measured and are not used. A request handed as one argument holds at most 131,071
@@ -62,8 +70,8 @@ of the operator's call, arrives written anew, as an equal JSON value.
 At every answer outside 200 to 299 the client ends at 254, so its status does not tell a 400 from a 403 or a 503. Its
 error line does. For this call alone the child's standard error goes to a file of the call's home:
 
-1. `post` makes the file `error`, keeps a descriptor and removes the name ahead of the child's start. No end of the
-   child or of the word, a kill among them, leaves the text under a name.
+1. `post` makes the file `error` with mode 0600, keeps a descriptor and removes the name ahead of the child's start. No
+   end of the child or of the word, a kill among them, leaves the text under a name.
 2. Behind the child's end `post` reads at most the first 4,096 bytes (`ERROR_BOUND`) through the kept descriptor.
 3. `carry::refused` compares lines and answers yes or no. The buffer is zeroed when it is dropped, at the call's end.
 
@@ -74,32 +82,34 @@ a 400 with 0 bytes, the door's own form:
 
     aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):
 
-It is matched whole, with its line end, and it has to be the one line that opens with `aws: [ERROR]: `. The door answers
-a 400 with 0 bytes, so a 400 with a message is left. So is a 400 with an error type in a header, whose line names the
-type in the code's place, and so is another answer whose message holds the line. Where another version of the client
-writes another line, each 400 leaves its file and the next pass posts it again: a call a pass is the cost, and no event
-is lost.
+It is matched whole, with its line end, and it has to be the one line that opens with `aws: [ERROR]: ` in the bytes read.
+A second such line behind the first 4,096 bytes is not seen. The door answers a 400 with 0 bytes, so a 400 with a message
+is left. So is a 400 with an error type in a header, whose line names the type in the code's place, and so is another
+answer whose message holds the line. Where another version of the client writes another line, each 400 leaves its file and
+the next pass posts it again: a call a pass is the cost, and no event is lost.
 
-The line does not prove that the door wrote the answer. The client takes the code from an error type header or from the
-body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So two other
-answers write the same line and retire the file:
+The line does not prove that the door wrote the answer, nor that the status was 400. The client takes the code from the
+header `x-amzn-errortype` or `x-amzn-query-error` or from the body's `code`, `Code` or `__type`, and from the HTTP status
+where none of them stands. It writes nothing behind the colon where the body has no message, and a body that is no JSON
+is itself the message. So an answer of any status outside 200 to 299 whose code reads 400 and whose message is absent or
+blank writes the same line and retires the file. Measured, each equal to the line above:
 
-- An answer of status 400 with any body that has no message, JSON or not, and with no error type. Measured with `{}`,
-  `{"error":"x"}` and one line feed.
-- An answer of another status whose JSON body carries `code` 400, with no message and no error type. Measured with
-  `{"code":"400"}` and `{"code":400}` behind a 403.
+- 400 with 0 bytes, `{}`, `{"error":"x"}` and one line feed;
+- 403 with `{"code":"400"}`, `{"code":400}`, `{"Code":"400"}` and `{"__type":"400"}`, with `x-amzn-errortype: 400` and with
+  `x-amzn-query-error: 400;Sender`;
+- 302 and 503 with `{"code":"400"}`, and 503 with `{"code":400}` and with `{"code":"400","message":""}`.
 
-Both are limits. The sender's rule retires an event at a 400 and leaves it at "an answer of the front's own", and the
-client's status, output and error text do not tell whose answer it was. The door's 400, 403 and 503 hold 0 bytes. The
-front of this repository relays the host's answer and writes 502 with no body of its own. Where a layer ahead of the door
-answers its own refusal in one of the two forms, the word retires the file as refused, so the operator of such a
+Each but the door's own is a limit. The sender's rule retires an event at a 400 and leaves it at "an answer of the
+front's own", and the client's status, output and error text do not tell whose answer it was. The door's 400, 403 and 503
+hold 0 bytes. The front of this repository relays the host's answer and writes 502 with no body of its own. Where a layer
+ahead of the door answers its own refusal in such a form, the word retires the file as refused, so the operator of such a
 deployment reads `refused` at each pass and the record's `400` lines against the door's own count.
 
 ## The rule
 
 | The client's end | The file | The pass |
 |---|---|---|
-| status 0, and its output is an object that holds `status` 202 and `v` 1 | retired as accepted | goes on |
+| status 0, and its output is an object that holds `status` 202 and `answer` with `v` 1 | retired as accepted | goes on |
 | status 254, and its error text holds the line above | retired as refused | goes on |
 | none: the file is above the bound | retired as refused with no call | goes on |
 | status 0 with another output, or 254 with another text | left | goes on |
@@ -107,25 +117,33 @@ deployment reads `refused` at each pass and the record's `400` lines against the
 | the home is refused, the model or the copy is not written, or the client does not start | left | makes no further call |
 
 Only a 202 and the line above retire a posted file. Behind an end with no answer the front may be out of reach, so the
-pass spends no further deadline on it. It still reads the files behind that point, so the count of the retired files
-holds.
+pass spends no further deadline on it. Behind that point it opens the files that have a line in the record and no other,
+so the count of the retired files holds.
 
 ## The record
 
 The record is the file at the directory's canonical path with `.carried` appended. It is opened with no link followed,
-and an entry of another kind than a regular file is refused. The word holds an exclusive lock on it for the pass.
+and an entry of another kind than a regular file is refused. So is a record that belongs to another user than the pass's,
+that its group or others can write, or that has a second name: its lines could be another's, and a line retires a file.
+This is read on the descriptor ahead of the lock and of any change. It does not cover a parent directory that another
+user can write, since that user can rename the record. A directory above the record that becomes a link while the word
+opens it can gain an empty file there, ahead of the refusal and of any call. The word holds an exclusive lock on the
+record for the pass.
 
 - Line 1 is `tod-carry 1 <address> <region>`. Each later line is `<outcome> <token> <path>` with one space between.
 - The outcome is `202`, `400` or `over`. The token is the BLAKE3 digest of the posted bytes (`ContentHash::of`) in 64
   lowercase hexadecimal digits, and for `over` the file's length in decimal. The path is the file's below the directory.
 - The last line of a path rules. A `202` or a `400` retires a file whose bytes have that digest, and an `over` retires a
   file above the bound. A file whose bytes differ from its line is a new file.
-- A record that is absent or holds no whole first line is made: mode 0600, then line 1 and a sync of the file. So a file
-  of another program at that path that holds no line feed loses its bytes. Each pass syncs the directory that holds the
-  record. Each later line is one write and one sync ahead of the next call.
-- A last line with no line end is a cut write. It is dropped at the read and cut off ahead of any append.
+- A record that is absent or holds no whole first line is made: line 1 and a sync of the file. So a file of another
+  program at that path that holds no line feed loses its bytes. Each pass gives a record that it takes mode 0600, syncs
+  it, so that a line which a killed pass left unsynced is synced ahead of the first call, and syncs the directory that
+  holds it. Each later line is one write and one sync ahead of the next call.
+- A last line with no line end is a cut write. It is dropped at the read and cut off ahead of any append. A line whose
+  write or sync failed is cut off at once, so the next pass posts its file again. Where that cut fails too, or the pass is
+  killed ahead of it, the line can stand unproven.
 - A line of another form, or a record of another front, ends the word at status 1 with no call and no byte changed.
-- No pass removes a line.
+- No pass removes a line whose write and sync succeeded.
 
 ## The lines and the statuses
 
@@ -173,9 +191,15 @@ The word opens no entry of a data directory, takes no lease and binds no socket.
 
 - A record stands for one front and the root behind it. Where that root is made anew, the operator moves the record away
   first, and the next pass posts every file again.
-- Under a front that refuses every post, a pass costs one call a file.
+- Under a front that refuses every post, a pass costs one call a file. Where such an answer comes late, the calls add up,
+  each at most the 40 s of `forward::DEADLINE`, and the pass holds the record's lock for all of them. The service may have
+  stored an event behind such an answer. Each repeat that the service stores takes one more position of the spool.
+- Files are posted one at a time, each with a client start of its own, so a pass's time grows with the files left. Entry
+  381 gives about 0.3 s for the operator's call on loopback. The time of a file under `tod carry` was not measured.
+- A pass opens and reads every listed file, also where it posts nothing, since the digest decides. Its time grows with the
+  directory, and it holds the record's lock for that time.
 - A pass holds the list of the paths and the record in memory, and one file's bytes at a time. The record grows by a line
-  for each retirement.
+  for each retirement, with no bound of its own.
 - A file that a pass reads while its sender still writes it can be posted cut and refused. The whole file has another
   digest and is posted as a new file by the next pass. A sender that writes under another name and then renames avoids
   the extra post.
@@ -186,7 +210,8 @@ The word opens no entry of a data directory, takes no lease and binds no socket.
   as `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` states. An event that the service's host loses
   so stays retired here until the operator moves the record away.
 - A file whose call never gets an answer ends each pass at its place, and the files behind it wait.
-- No case shows the syncs, a power cut, or a name that a listing gives twice.
+- No case shows the syncs, a failed sync, a power cut, a record of another user, or a name that a listing gives twice. One
+  run of the binary with an injected failure of the record's sync cut the line back, and the next pass wrote it.
 - The word never ran whole with the platform's client: the cases run it with a made client, and the client ran apart
   with the word's words and model against a loopback peer.
 
@@ -216,14 +241,25 @@ Each is quoted whole, and each landed file keeps its bytes. Entry 381 is
 - Entry 381: "Narrowed: `Reader` holds two functions, `read` and `operate`, over one runner." Narrowed: it holds three,
   with `post`. The runner's `ahead` also answers the place of the child's standard error, which is the null device for
   `read` and `operate`.
+- Entry 381: "Narrowed: the crate's role is reading referenced values and making the operator's call through the client,
+  whose output it accepts up to 1,048,576 bytes; it still depends on no workspace crate and forbids unsafe code."
+  Narrowed: the crate also makes the intake's call of `tod carry` through the client, with the same bound on its output.
+- Entry 381: "Narrowed: `main` reads four names, `TMPDIR` for the load and the drill, and `TOD_FRONT_FOR`, `TOD_FRONT` and
+  `TOD_FRONT_REGION` for a command on a held root alone." Narrowed: `main` reads `TOD_FRONT` and `TOD_FRONT_REGION` for
+  `tod carry` too. `TOD_FRONT_FOR` stays with the held root alone.
+- Entry 381: "The client's road costs a host program outside the lock file, a failure read by an exit status alone and about
+  0.3 s a call." It stands for the operator's calls. Narrowed: `tod carry` also reads the error line at status 254.
+- `544-a-model-call-starts-the-platform-s-client-as-one-child.md`: "That start also hands its child no standard input and
+  reads no error text." It stands for `read` and `operate`. Narrowed: `post` hands its child no standard input either, and
+  reads at most 4,096 bytes of the error text through a file with no name.
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "Standard input and standard error are the null
   device: the child holds both descriptors, so no file that it opens later takes their numbers." Narrowed: the child of
   `post` holds a file with no name as its standard error, so the reason stands for it too.
 - `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "Every other outcome (503, 403, an answer of the
   front's own, a timeout, a closed connection) leaves the event with the sender, which sends it again under the same `id`
   to the same deployment." Narrowed for the call of `tod carry` alone: the word reads the client's line and no HTTP status
-  behind a refusal. So an answer of a layer ahead of the door retires a file as refused where it has no message and no
-  error type and either is a 400 or carries `code` 400.
+  behind a refusal. So an answer of a layer ahead of the door retires a file as refused where its code reads 400 and it has
+  no message, as "The client's error text" says.
 
 An entry that counts the binary's words, the reads of the environment in `main` or the names of
 `the_sources_read_the_environment_by_the_closed_list_alone` counts this word's beside them. That list gains two rows,

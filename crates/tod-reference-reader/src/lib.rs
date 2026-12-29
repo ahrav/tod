@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -52,7 +52,7 @@ pub const OPERATOR_ARGUMENTS: [&str; 10] = [
     "--region",
 ];
 
-/// The client passes `INTAKE_ARGUMENTS` before the region value.
+/// `post` appends `self.region` immediately after `INTAKE_ARGUMENTS`.
 pub const INTAKE_ARGUMENTS: [&str; 12] = [
     "tod-front",
     "intake",
@@ -147,6 +147,8 @@ pub type Operated = (Option<i32>, Zeroizing<Vec<u8>>);
 pub struct Posted {
     pub status: Option<i32>,
     pub output: Zeroizing<Vec<u8>>,
+    /// `error` holds the first `ERROR_BOUND` bytes of the child's standard error, or all bytes if shorter. A read failure
+    /// leaves `error` empty.
     pub error: Zeroizing<Vec<u8>>,
 }
 
@@ -224,7 +226,12 @@ impl Reader {
         Ok((status.code(), output))
     }
 
-    /// `post` invokes the client once with the bytes of `event`.
+    /// `post` starts the client at most once.
+    ///
+    /// # Errors
+    ///
+    /// `post` returns `Fault::Home` or `Fault::Start` before the client starts. After `Fault::Long` or `Fault::Status`,
+    /// the front may hold the event.
     pub fn post(&self, front: &str, event: &[u8]) -> Result<Posted, Fault> {
         let mut words = INTAKE_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
@@ -535,7 +542,7 @@ struct Copied(PathBuf);
 impl Copied {
     fn new(home: &Path, event: &[u8]) -> io::Result<Self> {
         let path = home.join("event");
-        let mut file = File::create_new(&path)?;
+        let mut file = private(&path)?;
         let copied = Self(path);
         file.write_all(event)?;
         Ok(copied)
@@ -548,8 +555,14 @@ impl Drop for Copied {
     }
 }
 
+fn private(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true).mode(0o600);
+    options.open(path)
+}
+
 fn unnamed(path: &Path) -> io::Result<(File, File)> {
-    let child = File::create_new(path)?;
+    let child = private(path)?;
     let kept = File::open(path);
     fs::remove_file(path)?;
     Ok((kept?, child))

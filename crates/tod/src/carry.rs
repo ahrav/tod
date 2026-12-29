@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ const UNLISTED: &str = "the directory did not read";
 const UNRECORDED: &str = "the record did not read";
 const ANOTHER: &str = "the record is another front's";
 const LOCKED: &str = "another pass holds the record";
-const REFUSAL: &str = "the front or the service answered with a refusal or an error";
+const ANSWERED: &str = "the front or the service answered with a refusal or an error";
 const UNREAD: &str = "no answer was read";
 const UNSENT: &str = "the client sent nothing";
 const UNWRITTEN: &str = "the record did not take a line";
@@ -41,10 +41,10 @@ pub fn carry(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    let passed = pass(directory, values, client).and_then(|(line, left)| {
+    let passed = pass(directory, values, client).and_then(|(line, last)| {
         let written = writeln!(out, "{line}").and_then(|()| out.flush());
         written.map_err(|_| "standard output failed")?;
-        left.map_or(Ok(()), Err)
+        last.map_or(Ok(()), Err)
     });
     let Err(text) = passed else {
         return Exit::Ran;
@@ -66,12 +66,15 @@ fn pass(
     let mut record = Record::open(&directory, &front)?;
     let post = poster(client, front);
     let (mut retired, mut posted, mut accepted, mut refused) = (0, 0, 0, 0);
-    let (mut left, mut ended) = (None, None);
+    let (mut last, mut ended) = (None, None);
     for file in &files {
         let path = file.to_str().filter(|path| plain(path));
+        if ended.is_some() && !path.is_some_and(|path| record.ruling.contains_key(path)) {
+            continue;
+        }
         let event = path.and_then(|path| Some((path, Event::read(&directory.join(path)).ok()?)));
         let Some((path, event)) = event else {
-            left = Some(UNSENT);
+            last = Some(UNSENT);
             continue;
         };
         if record.retires(path, &event) {
@@ -91,7 +94,7 @@ fn pass(
             End::Refused => ("400", &mut refused),
             End::Above => ("over", &mut refused),
             End::Answered => {
-                left = Some(REFUSAL);
+                last = Some(ANSWERED);
                 continue;
             }
             End::Unread => {
@@ -109,11 +112,11 @@ fn pass(
         }
     }
     let files = files.len();
-    let kept = files - retired - accepted - refused;
+    let left = files - retired - accepted - refused;
     let line = format!(
-        "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={kept}"
+        "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={left}"
     );
-    Ok((line, ended.or(left)))
+    Ok((line, ended.or(last)))
 }
 
 fn listed(directory: &Path) -> io::Result<Vec<OsString>> {
@@ -175,8 +178,8 @@ impl Record {
     fn open(directory: &Path, front: &Front) -> Result<Self, &'static str> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).create(true).mode(0o600);
-        let mut file =
-            opened(&mut options, &stores::beside(directory, ".carried")).map_err(|_| UNRECORDED)?;
+        let file = opened(&mut options, &stores::beside(directory, ".carried"));
+        let mut file = file.and_then(private).map_err(|_| UNRECORDED)?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNRECORDED,
@@ -202,11 +205,12 @@ impl Record {
     }
 
     fn make(&mut self, directory: &Path, whole: u64, first: Option<&Front>) -> io::Result<()> {
+        self.file.set_permissions(Permissions::from_mode(0o600))?;
         self.file.set_len(whole)?;
-        if let Some(Front { address, region }) = first {
-            self.file.set_permissions(Permissions::from_mode(0o600))?;
-            self.write(&format!("{FORM}{address} {region}\n"))?;
-        }
+        match first {
+            Some(Front { address, region }) => self.write(&format!("{FORM}{address} {region}\n")),
+            None => self.file.sync_all(),
+        }?;
         File::open(directory.join(".."))?.sync_all()
     }
 
@@ -217,9 +221,21 @@ impl Record {
     }
 
     fn write(&mut self, line: &str) -> io::Result<()> {
-        self.file.write_all(line.as_bytes())?;
-        self.file.sync_all()
+        let whole = self.file.metadata()?.len();
+        let written = self.file.write_all(line.as_bytes());
+        written
+            .and_then(|()| self.file.sync_all())
+            .inspect_err(|_| {
+                let _ = self.file.set_len(whole);
+            })
     }
+}
+
+fn private(file: File) -> io::Result<File> {
+    let held = file.metadata()?;
+    let own = held.uid() == stores::run_user()? && held.nlink() == 1 && held.mode() & 0o022 == 0;
+    own.then_some(file)
+        .ok_or(io::ErrorKind::PermissionDenied.into())
 }
 
 fn opened(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
@@ -287,11 +303,16 @@ fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
 #[derive(Deserialize)]
 struct Answer {
     status: u64,
+    answer: Body,
+}
+
+#[derive(Deserialize)]
+struct Body {
     v: u64,
 }
 
 fn accepted(output: &[u8]) -> bool {
-    object(output).is_some_and(|answer: Answer| (answer.status, answer.v) == (202, 1))
+    object(output).is_some_and(|told: Answer| (told.status, told.answer.v) == (202, 1))
 }
 
 fn refused(error: &[u8]) -> bool {

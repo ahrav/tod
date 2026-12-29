@@ -28,9 +28,11 @@
       "type": "structure",
       "members": {
         "status": {"shape": "Integer", "location": "statusCode"},
-        "v": {"shape": "Integer"}
-      }
+        "answer": {"shape": "Body"}
+      },
+      "payload": "answer"
     },
+    "Body": {"type": "structure", "members": {"v": {"shape": "Integer"}}},
     "Bytes": {"type": "blob"},
     "Integer": {"type": "integer"}
   }

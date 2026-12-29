@@ -1692,13 +1692,15 @@ fn posted(read: Result<Posted, Fault>) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     let Ok(posted) = read else {
         panic!("the intake child's end: {:?}", read.err());
     };
+    zeroed(&posted.output);
+    zeroed(&posted.error);
     (posted.status, posted.output.to_vec(), posted.error.to_vec())
 }
 
 #[test]
 fn post_hands_the_child_the_event_as_a_file_and_reads_its_error_text_from_no_name() {
     let scratch = Scratch::new("intake-words");
-    let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/cwd /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\necho told >&2\n";
+    let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/cwd /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n/usr/bin/stat -L -c %a \"$HOME/event\" /proc/$$/fd/2 > \"{root}/modes\"\necho told >&2\n";
     let client = scratch.client("client", &[report, EVENT_CALL, CALL, "exit 254\n"].concat());
     let home = scratch.home();
     let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
@@ -1712,11 +1714,10 @@ fn post_hands_the_child_the_event_as_a_file_and_reads_its_error_text_from_no_nam
 
     let fixed = "tod-front intake --output json --no-cli-pager --cli-connect-timeout 2 --cli-read-timeout 30 --event fileb://event --region";
     assert_eq!(INTAKE_ARGUMENTS.join(" "), fixed);
-    let words = format!("{fixed} {REGION} --endpoint-url {FRONT}");
-    assert_eq!(
-        read("arguments").lines().collect::<Vec<_>>().join(" "),
-        words
-    );
+    let mut words: Vec<&str> = fixed.split(' ').collect();
+    words.extend([REGION, "--endpoint-url", FRONT]);
+    assert_eq!(read("arguments").lines().collect::<Vec<_>>(), words);
+    assert_eq!(read("modes"), "600\n600\n", "the copy and the error text");
     let environ = read("environ");
     let mut held: Vec<&str> = environ.split_terminator('\0').collect();
     held.sort_unstable();
@@ -1757,6 +1758,11 @@ fn the_intake_model_holds_one_operation_with_the_event_as_its_payload() {
         "input": {"shape": "IntakeRequest"},
         "output": {"shape": "IntakeAnswer"},
     }});
+    let answer = json!({
+        "type": "structure",
+        "members": {"status": status, "answer": {"shape": "Body"}},
+        "payload": "answer",
+    });
     let shapes = json!({
         "IntakeRequest": {
             "type": "structure",
@@ -1764,7 +1770,8 @@ fn the_intake_model_holds_one_operation_with_the_event_as_its_payload() {
             "members": {"event": {"shape": "Bytes"}},
             "payload": "event",
         },
-        "IntakeAnswer": {"type": "structure", "members": {"status": status, "v": integer}},
+        "IntakeAnswer": answer,
+        "Body": {"type": "structure", "members": {"v": integer}},
         "Bytes": {"type": "blob"},
         "Integer": {"type": "integer"},
     });
