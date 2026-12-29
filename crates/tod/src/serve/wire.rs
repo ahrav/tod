@@ -15,11 +15,13 @@ use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Authority, DeliveryId, Position, SourceId};
+#[cfg(feature = "listener-https")]
+use tod_core::records::Key;
+use tod_core::records::{Authority, DeliveryId, Position, SourceCursor, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
-    ports::record_store::{IndexEntry, PageLimit, RecordStore},
-    records::{CompartmentId, ContentHash, Key},
+    ports::record_store::RecordStore,
+    records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
 use tod_destination_file::FileDestination;
@@ -35,6 +37,7 @@ use tod_reference_reader::{Fault, Kind, Reader};
 use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::peer;
+use super::projects;
 use super::run::POSITIONS;
 use super::setup::{Handles, Opened};
 #[cfg(feature = "listener-https")]
@@ -185,6 +188,10 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
+            if made.is_some() {
+                projects::compared(&*opened.records, &args.projects)
+                    .map_err(|found| at_records(layout.data(), found))?;
+            }
             #[cfg(feature = "agent")]
             let made = match made {
                 Some(made) => Some(Made {
@@ -343,11 +350,13 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
         let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
         format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}")
     };
-    let records = data.join(stores::RECORDS);
-    Err(Refusal::new(Reason::Stores, records.display(), found))
+    Err(at_records(data, found))
 }
 
-const SOURCES: PageLimit = PageLimit::new(3).expect("3 lies inside the page bound");
+pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::health::Refusal {
+    let records = data.join(crate::stores::RECORDS);
+    super::health::Refusal::new(super::health::Reason::Stores, records.display(), found)
+}
 
 pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
     judged_where(data, lease, |_| true)
@@ -356,7 +365,7 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
 pub fn judged_where(
     data: &Path,
     lease: crate::stores::Lock,
-    writes: impl FnOnce(&tod_intake_spool::IntakeSpool) -> bool,
+    writes: impl FnOnce(Handles<'_>) -> bool,
 ) -> Result<Opened, super::health::Refusal> {
     use super::health::{Reason, refused};
     let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
@@ -367,7 +376,7 @@ pub fn judged_where(
     let held = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
     registered_in(&data, held.handles(), &Publish::new(), None)?;
     let destination = held.sink(&data, |_| Ok(()))?;
-    if writes(&held.spool) {
+    if writes(held.handles()) {
         held.write(&data)?;
     }
     Ok(held.opened(destination))
@@ -392,41 +401,40 @@ fn registered_in(
     publish: &Publish,
     mut health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
-    use super::health::{Reason, Refusal};
-    use crate::stores::RECORDS;
-    let at = |part| data.join(part);
-    let sources = opened
-        .records
-        .records_with(&IndexEntry::Source, None, SOURCES);
-    let pair = [Source::Held, Source::Triage].map(|source| Key::SourceCursor(source.id()));
-    let listed = sources.iter().flatten().map(|row| row.record().key());
-    let paired = listed.eq(pair);
+    let refused = |found| Err(at_records(data, found));
+    let listed = projects::listed(opened.records).unwrap_or_default();
+    let paired = listed.others == projects::landed();
+    if listed.stored.len() > projects::MOST {
+        return refused(projects::CROWDED);
+    }
     if paired {
         let (triage, sink) = (Source::Triage.id(), super::setup::sink_alone());
-        placed(data, opened, triage, &sink, paired, health.as_deref_mut())?;
-    } else if !sources.is_ok_and(|sources| sources.len() == 1) {
-        let found = "the store holds another count of source cursors than one";
-        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
+        placed(data, opened, &triage, &sink, paired, health.as_deref_mut())?;
+        if !listed.sound {
+            return refused(projects::UNSOUND);
+        }
+        for (cursor, _) in &listed.stored {
+            spooled(data, opened, cursor, health.as_deref_mut())?;
+        }
+    } else if listed.others.len() != 1 || !listed.stored.is_empty() {
+        return refused("the store holds another count of source cursors than one");
     }
-    placed(data, opened, Source::Held.id(), publish, paired, health)
+    placed(data, opened, &Source::Held.id(), publish, paired, health)
 }
 
 fn placed(
     data: &Path,
     opened: Handles<'_>,
-    source: SourceId,
+    source: &SourceId,
     publish: &Publish,
     paired: bool,
     health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
-    use super::health::{Reason, Refusal};
     use super::setup;
-    use crate::stores::RECORDS;
-    let at = |part| data.join(part);
-    let (cursor, scope) = setup::root_of(opened.records, &source).ok_or_else(|| {
+    let (cursor, scope) = setup::root_of(opened.records, source).ok_or_else(|| {
         let name = source.as_str();
         let found = format!("the cursor of {name} or its scope does not read as a root scope");
-        Refusal::new(Reason::Stores, at(RECORDS).display(), found)
+        at_records(data, found)
     })?;
     let compartment = CompartmentId::of(scope.id);
     let own = Authority::empty().with_read(compartment);
@@ -438,7 +446,7 @@ fn placed(
         && (!paired || scope.authority == own);
     if !placed {
         let found = "the registration names another compartment, grant or publish set";
-        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
+        return Err(at_records(data, found));
     }
     let found = match opened.blobs.get(compartment, &ContentHash::of(&[])) {
         Ok(Some(bytes)) if bytes.is_empty() => None,
@@ -449,25 +457,30 @@ fn placed(
     if let Some(found) = found {
         return Err(setup::unread_blob(data, found));
     }
-    let spool = at(super::layout::SPOOL);
+    spooled(data, opened, &cursor, health)?;
+    Ok(compartment)
+}
+
+fn spooled(
+    data: &Path,
+    opened: Handles<'_>,
+    cursor: &SourceCursor,
+    health: Option<&mut super::health::HealthFile>,
+) -> Result<(), super::health::Refusal> {
+    use super::health::{Reason, Refusal};
+    let (spool, source) = (data.join(super::layout::SPOOL), &cursor.source);
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
-    let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
+    let (last, left) = spool_extent(|| opened.spool.last(source), || opened.spool.left(source))
         .map_err(unread())?;
-    if cursor.position > last {
-        let (stored, last) = (cursor.position.get(), last.get());
-        let found = format!("the stored cursor {stored} stands past the last position {last}");
-        let spool = at(super::layout::SPOOL);
-        return Err(Refusal::new(Reason::Spool, spool.display(), found));
-    }
-    let acked = opened.spool.acked(&source).map_err(unread())?.get();
+    super::setup::check_cursor(&spool, cursor.position, last)?;
+    let acked = opened.spool.acked(source).map_err(unread())?.get();
     let stored = cursor.position.get();
     if !covered(stored, acked, last.get(), left) {
         let found =
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), data, health)?;
-    Ok(compartment)
+    held(opened, source, (acked, stored), data, health)
 }
 
 fn spool_extent<E>(

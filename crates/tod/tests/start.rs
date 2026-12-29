@@ -36,6 +36,8 @@ mod names;
 mod peer;
 #[path = "start/peer_loop.rs"]
 mod peer_loop;
+#[path = "start/projects.rs"]
+mod projects;
 #[path = "start/refused_root.rs"]
 mod refused_root;
 #[path = "start/replay.rs"]

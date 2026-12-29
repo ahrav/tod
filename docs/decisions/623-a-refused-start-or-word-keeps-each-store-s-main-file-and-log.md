@@ -25,11 +25,11 @@ the root as found.
 4. At a start, the stored cap (`capped`).
 5. The writes, by two calls. `Held::sink` makes a start's repair of the sink and the open of the destination. Behind it
    `tod replace-spool` makes its own judgments (`replaceable` of `crates/tod/src/serve/replace.rs`), in this order: the
-   acknowledged position of `intake` against its last, the same pair of `triage`, a whole range that is left at both
-   sources, and the retired name that its time gives. Where one refuses, or a position does not read, the word ends at
-   status 1 with its own line and `Held::write` does not run. `Held::write` makes the record store's `fold`, with the
-   raise of the form level at a start; the blob store's `release`; the spool's `fold`. A failure is refused with the
-   landed text of its step. That of `release` has the line of the blob of no bytes.
+   acknowledged position of `intake` against its last, the same pair of `triage` and of each stored project, a whole range
+   that is left at every one of these sources, and the retired name that its time gives. Where one refuses, or a position
+   does not read, the word ends at status 1 with its own line and `Held::write` does not run. `Held::write` makes the
+   record store's `fold`, with the raise of the form level at a start; the blob store's `release`; the spool's `fold`. A
+   failure is refused with the landed text of its step. That of `release` has the line of the blob of no bytes.
 6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up and the first
    `healthy`, as landed.
 

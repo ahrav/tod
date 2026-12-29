@@ -14,12 +14,11 @@ use tod::peer::{self, Ended, LinkProcess};
 use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
-use tod::serve::setup::Opened;
+use tod::serve::setup::{Handles, Opened};
 use tod::serve::{replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_intake_spool::IntakeSpool;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -131,6 +130,7 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_REGION_UNITS"),
                 std::env::var_os("TOD_PRICE_IN"),
                 std::env::var_os("TOD_PRICE_OUT"),
+                std::env::var_os("TOD_PROJECTS"),
             ];
             return ExitCode::from(tod::serve::start(words, &root, values, agent));
         }
@@ -154,7 +154,7 @@ fn main() -> ExitCode {
             let command = Command::Status { root };
             let failed = |text: String| (Exit::Failed, text);
             let now = tod_store_sqlite::system_clock();
-            let judge = |spool: &_| replace::replaceable(command.root(), spool, now);
+            let judge = |held: Handles<'_>| replace::replaceable(command.root(), held, now);
             let answer = match leased(&command, &judge) {
                 Ok(Leased::Served(opened)) => {
                     let exchange = tod_host_os::exchange::names;
@@ -263,7 +263,7 @@ enum Unopened {
     Refused(Refusal),
 }
 
-fn leased(command: &Command, writes: &dyn Fn(&IntakeSpool) -> bool) -> Result<Leased, Unopened> {
+fn leased(command: &Command, writes: &dyn Fn(Handles<'_>) -> bool) -> Result<Leased, Unopened> {
     let root = command.root();
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));

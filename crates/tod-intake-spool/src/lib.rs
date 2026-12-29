@@ -1249,6 +1249,25 @@ impl IntakeSpool {
         })
     }
 
+    /// `last_as_found` returns `source`'s stored `last`, defaulting to the spool's base for a missing row. The lookup
+    /// preserves the contents of `spool.db`, its log, and its index.
+    pub fn last_as_found(dir: &Path, source: &SourceId) -> Result<Position, OpenError> {
+        let path = resolve(dir)
+            .map_err(OpenError::io(RESOLVE))?
+            .join(FILE_NAME);
+        let user = run_user().map_err(OpenError::io(OWNER))?;
+        let (connection, base, _) = quiescent(&path, user)?;
+        let sql = "SELECT last FROM source WHERE name = ?1";
+        let last = connection
+            .query_row(sql, [source.as_str().as_bytes()], |row| row.get(0))
+            .optional()
+            .map_err(OpenError::engine(RANGE))?;
+        position(last.unwrap_or(base)).map_err(|_| OpenError::Failed {
+            step: RANGE,
+            code: 0,
+        })
+    }
+
     /// `is_dead` returns `true` after a call returns with the handle's connection closed, or after `Indexed::mark`
     /// marks the handle's file. A call that races `Indexed::mark` may return either answer. Later calls that use the
     /// connection return `Unavailable`; [`IntakeSpool`] lists the causes.
@@ -2306,6 +2325,10 @@ fn joined(
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
 /// lock that another SQLite client holds on the file answers the engine's busy code at once.
 fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
+    quiescent(path, user).map(|(_, base, log)| (base, log))
+}
+
+fn quiescent(path: &Path, user: u32) -> Result<(Connection, i64, u64), OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
@@ -2351,7 +2374,8 @@ fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
         fits(&connection, path, length, log)?;
         connection
     };
-    check(&connection).map(|base| (base, log))
+    let base = check(&connection)?;
+    Ok((connection, base, log))
 }
 
 /// `fits` enforces the size limits before the connection's first read. It returns `Failed` at `CHECK` with

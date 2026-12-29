@@ -7,6 +7,7 @@ use tod::serve::agent::Names;
 use tod::serve::layout::{SINK, SPOOL};
 use tod::serve::replace::{replace, replaceable};
 use tod::serve::run::Woke;
+use tod::serve::setup::Handles;
 use tod::serve::wire;
 use tod::stores::RECORDS;
 use tod_core::ports::record_store::RecordKind;
@@ -183,7 +184,7 @@ fn a_replacement_refused_by_a_taken_retired_name_keeps_each_file() {
     let now = Timestamp::from_millis(START + 2);
     let answer = laid(&case).around("a taken retired name", || {
         let lease = tod::stores::lock(&root).expect("the root's lease");
-        let judge = |spool: &_| replaceable(&root, spool, now);
+        let judge = |held: Handles<'_>| replaceable(&root, held, now);
         let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
         replace(&root, opened, now, |_, _| panic!("an exchange"))
     });

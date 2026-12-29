@@ -3,16 +3,16 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tod_core::records::Timestamp;
-use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+use tod_core::ports::record_store::{IndexEntry, Record, RecordStore};
+use tod_core::records::{SourceId, Timestamp};
+use tod_intake_spool::{FILE_NAME, LOCK_FILE};
 
 use super::layout::SPOOL;
 use super::run::POSITIONS;
-use super::setup::{Opened, SOURCE};
+use super::setup::{Handles, Opened, SOURCE};
 use super::status::{range, read};
 use crate::render::escape;
 use crate::stores::{Lock, Unlocked, lock, stands};
-use crate::triage::route::Source;
 
 const MOVED: &str = "the root does not read as the directory under the lease";
 
@@ -51,18 +51,25 @@ pub fn replace(
         .map_err(ended)
 }
 
-pub fn replaceable(root: &Path, spool: &IntakeSpool, now: Timestamp) -> bool {
-    let [held, triage] = [Source::Held.id(), Source::Triage.id()];
+pub fn replaceable(root: &Path, opened: Handles<'_>, now: Timestamp) -> bool {
+    let Some(listed) = super::projects::listed(opened.records) else {
+        return false;
+    };
+    let spool = opened.spool;
+    let projects = listed.stored.into_iter().map(|(cursor, _)| cursor.source);
+    let sources: Vec<_> = super::projects::landed()
+        .into_iter()
+        .chain(projects)
+        .collect();
     let drained = |source| {
         spool
             .last(source)
             .is_ok_and(|last| spool.acked(source) == Ok(last))
     };
-    let used = |source| spool.left(source).map(|left| left != POSITIONS);
+    let left: Result<Vec<_>, _> = sources.iter().map(|source| spool.left(source)).collect();
     let retired = root.join(format!("{SPOOL}-retired-{}", now.as_millis()));
-    drained(&held)
-        && drained(&triage)
-        && used(&held).is_ok_and(|held| held || used(&triage) == Ok(true))
+    sources.iter().all(drained)
+        && left.is_ok_and(|left| left.iter().any(|left| *left != POSITIONS))
         && stands(&retired).is_ok_and(|taken| !taken)
 }
 
@@ -95,17 +102,43 @@ fn replaced(
              word again"
         ));
     }
-    let triage = Source::Triage.id();
-    let unread = |error| format!("the positions of triage did not read: {error}");
-    let end = spool.last(&triage).map_err(unread)?.get();
-    let taken = spool.acked(&triage).map_err(unread)?.get();
-    if taken != end {
-        return Err(format!(
-            "deliveries of the spool's source triage are not acknowledged (acknowledged={taken} \
-             last={end}); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
-        ));
+    let landed = super::projects::landed();
+    let [_, triage] = &landed;
+    let check = |source: &SourceId| {
+        let name = source.as_str();
+        let unread = |error| format!("the positions of {name} did not read: {error}");
+        let end = spool.last(source).map_err(unread)?.get();
+        let taken = spool.acked(source).map_err(unread)?.get();
+        if taken != end {
+            let remedy = if source == triage {
+                "run the configured service to acknowledge the deliveries, stop it, and retry replace-spool"
+            } else {
+                "keep this spool until the project's deliveries are acknowledged"
+            };
+            return Err(format!(
+                "deliveries of the spool's source {name} are not acknowledged (acknowledged={taken} \
+                 last={end}); {remedy}"
+            ));
+        }
+        Ok(spool.left(source).map_err(unread)? == POSITIONS)
+    };
+    let mut whole = check(triage)? && left == POSITIONS;
+    let limit = super::projects::CURSORS;
+    let cursors = records
+        .records_with(&IndexEntry::Source, None, limit)
+        .map_err(|error| format!("the source cursors did not read: {error}"))?;
+    if cursors.len() == limit.get() {
+        return Err(super::projects::CROWDED.to_owned());
     }
-    if left == POSITIONS && spool.left(&triage).map_err(unread)? == POSITIONS {
+    for row in cursors {
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            return Err("the source index held another kind of record".to_owned());
+        };
+        if !landed.contains(&cursor.source) {
+            whole &= check(&cursor.source)?;
+        }
+    }
+    if whole {
         return Err(format!(
             "the spool's whole range is left (left={left}); nothing is to replace"
         ));

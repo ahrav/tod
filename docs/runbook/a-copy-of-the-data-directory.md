@@ -35,11 +35,14 @@ it before then. These lines give no other way to take a copy:
 
 - The first word at status 0 changes files of `<data>` (played; the row "`tod status` on a stopped root" of the first
   procedure names them).
-- Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` (`registered_in`,
-  `crates/tod/src/serve/wire.rs`) the spool's log was empty, in each of 32 refusals on logs with one byte changed
-  (measured at `c48f2880e4eb` and `7ca134c7b9d6`). A copy taken behind such a refusal of those builds holds less than one
-  taken ahead of the first word. From ticket 623 on, a word or a start that this line refuses keeps each main file and
-  each log as found, where no layout step was pending at the start, and an index can change
+- Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` an earlier build had emptied
+  the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
+  A copy taken then holds less than one taken ahead of the first word. A build that judges the cursor ahead of the
+  spool's open (`first_steps`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line, for the cursor of
+  `intake` and for that of `triage`. The line names no source, and the act is the same for both: the copy aside, then the
+  stop. A word or a start of an earlier build on that root empties the spool's log all the same. From ticket 623 on, a
+  word or a start that this line or a later judgment refuses, such as one of a blob compartment's log, keeps each main file
+  and each log as found, where no layout step was pending at the start, and an index can change
   (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). The order here stays: stop, copy,
   then the first word.
 
@@ -93,10 +96,11 @@ gives a command that tells it: read the deployment's record of the copy instead,
 the copy is kept. A start behind a copy that lacks files can read healthy: measured at `7ba22e8b544f`, two runs, a whole
 blob file of an earlier moment beside later records started healthy with 40 of 960 named blobs absent and no line.
 
-The ends of the taking close with the next `tod status` on `<data>`. Ahead of a raise that is point 4 of the page of the
-raise: go there. Otherwise run the `tod` that the unit starts (`README.md`). No landed line gives a command to identify
-that executable. Read its absolute path from the deployment's record of the unit configuration loaded by the manager.
-If the record does not identify it, stop. Use that path in place of `tod` below:
+The ends of the taking close with the next `tod status` on `<data>`. A copy taken at one of the lines of "Three lines
+end at the copy aside" of the first procedure has no such close: say no word there, and hand the copy over. Ahead of a
+raise that is point 4 of the page of the raise: go there. Otherwise run the `tod` that the unit starts (`README.md`). No
+landed line gives a command to identify that executable. Read its absolute path from the deployment's record of the unit
+configuration loaded by the manager. If the record does not identify it, stop. Use that path in place of `tod` below:
 
     env -u TOD_FRONT_FOR tod status "$data"
 

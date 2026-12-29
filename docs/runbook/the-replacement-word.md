@@ -64,7 +64,7 @@ instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
 (`crates/tod/src/serve/replace.rs`) end with ` found=<list>`. At status 1 by the line
-`<n> deliveries of the spool are not acknowledged ...`, `deliveries of the spool's source triage are not acknowledged ...`,
+`<n> deliveries of the spool are not acknowledged ...`, `deliveries of the spool's source <source> are not acknowledged ...`,
 `the spool's whole range is left ...` or `an entry stands at spool-retired-<ms> ...` the word has changed no main file and
 no log that holds bytes, so the root is as found.
 
@@ -75,14 +75,17 @@ no log that holds bytes, so the root is as found.
 | 1 | `deliveries of the spool's source triage are not acknowledged (acknowledged=<acked> last=<last>); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool` | `replaced` | Start the configured unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and run the word again. The `spool` line of `tod status` reads the source `intake` alone, so its `unread=0` does not tell this. At the same line again, start the unit again. This row rests on the landed case `the_spool_word_asks_its_drain_of_both_sources` (`crates/tod/tests/start/root.rs`), and no row of "What was measured" holds it. |
 | 1 | `the spool's whole range is left (left=<n>); nothing is to replace` | `replaced` | None: the spool is new. Read a name in `found=` by step 3, then start the unit. Do not run the word again. |
 | 1 | `the stores did not open: spool: <data>/spool: hold the live spool failed with code 0` | `LIVE`, `crates/tod-intake-spool/src/lib.rs` | A program holds the spool's lock, and no name was made. End the program, which the command of step 1 names. Run the word again. |
+| 1 | `the stores did not open: spool: <data>/spool: read the application id, the layout number and the base failed with code 5` | `CHECK`, `crates/tod-intake-spool/src/lib.rs` | A program holds `spool.db` open beside a spool's log that holds bytes, on a host that proves no lease. No name was made. End the program, and run the word again only behind the good end of step 1. This row rests on a case of the spool's adapter and was not played on a host. |
+| 1 | a line that opens with `the stores did not open: ` and holds `whole commits stand in this compartment's log behind a frame that fails`, or that ends with `the stored cursor <n> stands past the last position <m>` | `LATER_COMMIT`, `crates/tod-blob-fs/src/write.rs`; `first_steps`, `crates/tod/src/serve/setup.rs` | No name was made. Do not run the word again: take "Three lines end at the copy aside" of `a-start-refused-by-the-word-rows.md`, which ends there. This row rests on cases of `crates/tod/tests/serve.rs` and was not played on a host. |
 | 1 | `the stores did not open: stores: <file>: no sole lease stood on <file> or its log`, with `spool: ` for `stores: ` where the file is the spool's | `stores::Error::Held`, `crates/tod/src/stores.rs` | The word takes this lease only where the file's log stands with bytes (`drop_logs`, `crates/tod/src/stores.rs`), and a program has that file or its log open. No name was made. With no log, or an empty one, a program that holds the main file open does not stop the word; beside no log it ran to status 0 (measured). End the program, which `fuser -v <file> <file>-wal` with root's rights names. Run the word again. |
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or `cover` in its places, or with `(index): ` or `(tail): ` and the longer text of that word behind `are not of one life ` | `stores::Error::Told`, `crates/tod/src/stores.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `the stores did not open: stores: <data>: the record store's adapter refused the store: run the pending layout steps failed: other error, code 0` | `validate`, `crates/tod-store-sqlite/src/lib.rs` | An older binary left the store short of a layout step, which the word refuses and a start runs. No name was made. Start the unit once and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and run the word again. At the same line again, stop. This row rests on the landed case `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was not played on a host. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
-stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds
-each text of the word.
+stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md` or in
+`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`, which holds the texts on a project's
+source and on the source cursors.
 
 ## 3. A name `spool-next-<ms>`
 
