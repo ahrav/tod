@@ -29,6 +29,8 @@ pub enum OpenError {
     /// The file's `sqlite_schema` rows differ from those that `layout::STEP_1` makes in an in-memory database: a
     /// table, an index, a trigger or a view is missing, changed or added.
     Schema,
+    /// Beyond the log's admitted frames, a failing frame precedes the end of a later commit.
+    CommitsBehindFailingFrame,
 }
 
 impl OpenError {
@@ -74,6 +76,9 @@ impl fmt::Display for OpenError {
                 earlier.as_millis()
             ),
             Self::Schema => f.write_str("the spool file's schema differs from the layout's"),
+            Self::CommitsBehindFailingFrame => f.write_str(
+                "whole commits stand in the spool's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root",
+            ),
         }
     }
 }

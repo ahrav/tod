@@ -547,7 +547,8 @@ fn judge_with(
     }
     listed(&data.join(BLOBS), uid)?;
     let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
-    fns.drop_logs(&mains).map_err(|error| match &error {
+    let advised = fns.drop_logs_advised(&mains);
+    let advised = advised.map_err(|error| match &error {
         stores::Error::Held(main)
         | stores::Error::Log(main, _)
         | stores::Error::Told(main, _)
@@ -563,6 +564,9 @@ fn judge_with(
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
     }
+    // Closing a descriptor drops the process's record locks on that file, so `read_named_blocks` runs before
+    // `open_stores`.
+    stores::read_named_blocks(&advised, fns.read_range);
     let opened =
         open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
