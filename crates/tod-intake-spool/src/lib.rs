@@ -211,6 +211,20 @@ struct LiveConnection {
 static INDEXES: Mutex<BTreeMap<(u64, u64), Indexed>> = Mutex::new(BTreeMap::new());
 static RELEASED: Condvar = Condvar::new();
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Hold {
+    #[default]
+    Open,
+    Held,
+    Folding,
+}
+
+impl Hold {
+    fn settled(held: bool) -> Self {
+        if held { Self::Held } else { Self::Open }
+    }
+}
+
 #[derive(Default)]
 struct Indexed {
     shares: usize,
@@ -227,8 +241,7 @@ struct Indexed {
     #[cfg(test)]
     waits: usize,
     sole: Option<File>,
-    /// While `holding` is set, `compare` checks the log read-only, and dropping the last sole handle preserves the log.
-    holding: bool,
+    hold: Hold,
     /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
     /// `Share::drop` releases them.
     closing: usize,
@@ -268,8 +281,8 @@ impl Share {
         read(list.entry(self.0).or_default())
     }
 
-    fn holding(&self) -> bool {
-        self.with(|entry| entry.holding)
+    fn hold(&self) -> Hold {
+        self.with(|entry| entry.hold)
     }
 
     fn clear(self) -> Result<Self, OpenError> {
@@ -424,7 +437,7 @@ impl Drop for IntakeSpool {
             let last = sole
                 && entry.closing == entry.shares
                 && !entry.faulted
-                && !entry.holding
+                && entry.hold == Hold::Open
                 && entry.gate.is_none();
             if last {
                 entry.gate = Some(std::thread::current().id());
@@ -744,7 +757,7 @@ impl IntakeSpool {
         Self::enter_by(Some(lock), dir, connect, hold, sync, now, sleep_to_retry)
     }
 
-    /// If `empty_log` fails, `fold` restores `entry.holding` to `true`, so dropping the last sole handle preserves the log.
+    /// The file's hold stands through the fold's last sync and remains set if the fold fails.
     pub fn fold(&self) -> Result<(), OpenError> {
         let mut slot = self.lock();
         let (step, code) = (CLOSED, 0);
@@ -754,12 +767,13 @@ impl IntakeSpool {
         let turn = share.turn(Asker::Ack, std::time::Instant::now(), BUSY_TIMEOUT);
         let (step, code) = (EMPTY, 5);
         turn.ok_or(OpenError::Failed { step, code })?;
-        if !share.with(|entry| std::mem::take(&mut entry.holding)) {
+        if share.hold() == Hold::Open {
             return Ok(());
         }
+        share.with(|entry| entry.hold = Hold::Folding);
         let (share, owed) = (Some(share), Owed::Stood);
         let folded = empty_log(&mut connection.db, share, &self.path, owed, &self.log_sync);
-        connection.file(|entry| entry.holding = folded.is_err());
+        connection.file(|entry| entry.hold = Hold::settled(folded.is_err()));
         if !connection.is_autocommit() {
             *slot = None;
             self.dead.store(true, Ordering::Relaxed);
@@ -930,7 +944,11 @@ impl IntakeSpool {
                     Err(error) => return Err(error),
                 }
             } else if gated
-                && let Some(_owner) = Share::take(&path).filter(|share| share.with(Indexed::owned))
+                && let Some(owner) = Share::take(&path)
+                    .filter(|share| share.with(Indexed::owned))
+                    .map(Share::clear)
+                    .transpose()?
+                && (sole != Some(Lock::Held) || owner.hold() == Hold::Held)
                 && let Some(kept) = joined(&connect, &path, user)?
             {
                 return Self::admit(kept, &path, &mut None, None, sync, true, Owed::Nothing);
@@ -1033,7 +1051,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            connection.file(|entry| entry.holding = lock == Lock::Held);
+            connection.file(|entry| entry.hold = Hold::settled(lock == Lock::Held));
             empty_log(
                 &mut connection.db,
                 connection.indexed.as_ref(),
@@ -1163,12 +1181,10 @@ impl IntakeSpool {
     }
 
     /// `replacement` creates the successor spool at `dir` with the creation time `now` and returns its handle.
-    /// It answers [`OpenError::NowOutOfRange`] for a `now` of 0 or of 2^43 milliseconds or more, then
-    /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
-    /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
-    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`,
-    /// on a failed handle too. The host passes a `dir` that follows `create`'s rules for a spool directory and
-    /// lies outside this spool's directory.
+    /// The method returns [`OpenError::NowOutOfRange`] if `now` is zero or at least 2^43 milliseconds.
+    /// The method returns [`OpenError::NowNotLater`] if `now` is less than 2 milliseconds after the creation time in this handle's base.
+    /// Both time checks precede path resolution, even on a closed handle.
+    /// The host supplies a `dir` outside this spool's directory that meets the requirements of [`IntakeSpool::create`].
     /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
     /// position of the successor stands above every position this spool issued and every cursor a kernel kept
     /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
@@ -1204,8 +1220,8 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `NowOutOfRange`, then `NowNotLater` with this spool's creation time as `earlier`, then each answer of
-    /// [`IntakeSpool::create`].
+    /// If the source file carries a failed-sync mark, the method returns `Failed` at "find the spool's log clear of a failed sync", even on a closed handle.
+    /// If the source file remains held, the method returns `Failed` at "begin the write" with code 5.
     pub fn replacement(&self, dir: &Path, now: Timestamp) -> Result<IntakeSpool, OpenError> {
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
@@ -1217,10 +1233,17 @@ impl IntakeSpool {
                 earlier: Timestamp::from_millis(earlier),
             });
         }
-        let share = Share::take(&self.path).map(Share::clear).transpose()?;
-        let free = share.is_none_or(|share| !share.holding());
-        let (step, code) = (WRITE, 5);
-        free.then_some(()).ok_or(OpenError::Failed { step, code })?;
+        if let Some(share) = Share::take(&self.path) {
+            let me = std::thread::current().id();
+            if share.with(|entry| entry.hold == Hold::Folding && entry.gate != Some(me)) {
+                let _gate = Gate(Some(share.0));
+                share.turn(Asker::Append, std::time::Instant::now(), BUSY_TIMEOUT);
+            }
+            let (step, code) = (WRITE, 5);
+            if share.clear()?.hold() != Hold::Open {
+                return Err(OpenError::Failed { step, code });
+            }
+        }
         Self::create(dir, now)
     }
 
@@ -1741,7 +1764,7 @@ fn empty_log(
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
         rewrite(connection, share, path, &log, sync)?;
-        if share.is_some_and(Share::holding) {
+        if share.is_some_and(|share| share.hold() == Hold::Held) {
             return Ok(());
         }
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
@@ -1800,7 +1823,7 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
-    let holding = share.is_some_and(Share::holding);
+    let holding = share.is_some_and(|share| share.hold() == Hold::Held);
     let back = |bytes: &[u8], at| match holding {
         true => Ok(()),
         false => log.write_all_at(bytes, at).map_err(&io),
@@ -1920,8 +1943,7 @@ fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, F
     let begun = match share.map(|share| share.turn(asker, started, timeout)) {
         Some(Some(true)) => return Err(Fault::Closed),
         Some(None) => Err(held()),
-        // `turn` waits for a running `fold` to release the gate before `Share::holding` reads the flag.
-        _ if share.is_some_and(Share::holding) => Err(held()),
+        _ if share.is_some_and(|share| share.hold() != Hold::Open) => Err(held()),
         None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
                 Err(error) if busy(&error) && started.elapsed() < timeout => {

@@ -1042,6 +1042,8 @@ fn an_open_a_create_and_a_replacement_are_refused_while_the_mark_stands() {
         "an open beside the live handle"
     );
     let next = case.spool("next");
+    let joined = IntakeSpool::open_sole_held(&dir).map(drop);
+    assert_eq!(joined, refused, "a held join answers the mark");
     assert_eq!(
         (
             second
@@ -1389,6 +1391,12 @@ fn a_failed_commit_of_a_handle_that_lowered_nothing_closes_the_handle_whose_acks
         (Err(failed), true),
         "the producer's commit answers the I/O error, and its handle closes"
     );
+    let next = case.spool("next");
+    let now = Timestamp::from_millis(NOW + 2);
+    let refused = producer.replacement(&next, now).map(drop);
+    let (step, code) = (MARKED, 0);
+    assert_eq!(refused, Err(OpenError::Failed { step, code }));
+    assert!(crate::absent(&next));
     assert_eq!(
         read_len(&kernel),
         closed(),
@@ -1399,6 +1407,8 @@ fn a_failed_commit_of_a_handle_that_lowered_nothing_closes_the_handle_whose_acks
         positions(BASE + 4, BASE + 3),
         "the failed append committed nothing"
     );
+    let made = producer.replacement(&next, now);
+    drop(made.expect("replacement behind the last share's close"));
     drop((kernel, producer));
     case.remove();
 }

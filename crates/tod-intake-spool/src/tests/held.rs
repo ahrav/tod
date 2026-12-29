@@ -77,6 +77,29 @@ fn a_held_handle_and_its_joiner_read_the_log_s_rows_and_their_drops_leave_the_fi
 }
 
 #[test]
+fn a_held_open_refuses_to_join_an_unheld_sole_owner() {
+    let mut case = case("held-join-unheld");
+    let dir = killed(&mut case);
+    let owner = IntakeSpool::open_sole(&dir).expect("a sole owner");
+    let refused = IntakeSpool::open_sole_held(&dir).map(drop);
+    let (step, code) = ("hold the live spool", 0);
+    assert_eq!(refused, Err(OpenError::Failed { step, code }));
+    let appended = owner.append(&source("one"), &arrival("b"));
+    assert_eq!(appended, Ok(at(BASE + 2)));
+    drop(owner);
+    let mut owner = Some(IntakeSpool::open_sole(&dir).expect("a sole owner"));
+    let retry = |_: &dyn Fn() -> Duration, _: &OpenError| owner.take().is_some();
+    let (hold, now) = (|dir: &Path| File::open(dir), std::time::Instant::now);
+    let lock = Some(Lock::Held);
+    let held = IntakeSpool::enter_by(lock, &dir, connect, hold, &File::sync_all, now, retry);
+    let held = held.expect("the held open retries after the sole owner drops");
+    assert!(owner.is_none());
+    let joiner = IntakeSpool::open_sole_held(&dir).expect("a join while held");
+    drop((held, joiner));
+    case.remove();
+}
+
+#[test]
 fn a_fold_beside_a_joiner_empties_the_log_once_and_the_last_drop_empties_it_again() {
     let mut case = case("held-folds");
     let dir = killed(&mut case);
@@ -216,6 +239,14 @@ fn stopped(log: &File) -> std::io::Result<()> {
     failed(log)
 }
 
+fn stopped_at_last_sync(log: &File) -> std::io::Result<()> {
+    if !thread::panicking() && log.metadata()?.len() == 0 {
+        INSIDE.wait();
+        LEAVE.wait();
+    }
+    log.sync_all()
+}
+
 #[test]
 fn a_write_and_a_fold_beside_a_running_fold_answer_behind_it_and_the_fold_runs_the_failed_step() {
     let mut case = case("held-two-folds");
@@ -244,7 +275,9 @@ fn a_write_and_a_fold_beside_a_running_fold_answer_behind_it_and_the_fold_runs_t
             while !queued() && !waiting.is_finished() {
                 thread::yield_now();
             }
+            let waited = queued();
             LEAVE.wait();
+            assert!(waited, "the writer queued before the fold was released");
             assert_eq!(failing.join().expect("the fold"), Err(SYNC));
             let written = waiting.join().expect("the write");
             assert_eq!(written, Err(refusal.clone()), "an ack: {acknowledges}");
@@ -264,6 +297,41 @@ fn a_write_and_a_fold_beside_a_running_fold_answer_behind_it_and_the_fold_runs_t
     });
     assert_eq!(main_and_log(&dir)[1].len(), 0, "the second fold's pass");
     drop(share);
+    drop((first, second));
+    let mut first = IntakeSpool::open_sole_held(&dir).expect("a held owner");
+    let second = IntakeSpool::open_sole(&dir).expect("a joining handle");
+    let next = case.spool("next");
+    let now = Timestamp::from_millis(super::NOW + 2);
+    let share = Share::take(&dir.join(FILE_NAME)).expect("a share");
+    for succeeds in [false, true] {
+        first.log_sync = if succeeds {
+            stopped_at_last_sync
+        } else {
+            stopped
+        };
+        thread::scope(|scope| {
+            let folding = scope.spawn(|| first.fold());
+            INSIDE.wait();
+            let waits = share.with(|entry| entry.waits);
+            let waiting = scope.spawn(|| second.replacement(&next, now).map(drop));
+            while share.with(|entry| entry.waits) == waits && !waiting.is_finished() {
+                thread::yield_now();
+            }
+            let waited = share.with(|entry| entry.waits) > waits;
+            let absent = !next.exists();
+            LEAVE.wait();
+            assert!(waited && absent, "replacement waited with no successor");
+            let (step, code) = ("begin the write", 5);
+            let refused = OpenError::Failed { step, code };
+            let folded = folding.join().expect("the fold");
+            let made = waiting.join().expect("replacement");
+            assert_eq!(folded, succeeds.then_some(()).ok_or(SYNC));
+            assert_eq!(made, succeeds.then_some(()).ok_or(refused));
+            assert_eq!(next.exists(), succeeds);
+        });
+    }
+    drop(share);
+    first.log_sync = File::sync_all;
     drop((first, second));
     case.remove();
 }
