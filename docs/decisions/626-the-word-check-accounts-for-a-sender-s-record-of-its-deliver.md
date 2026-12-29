@@ -82,9 +82,10 @@ apart (`least_far`). It is `absent` where neither key finds anything, and `other
 | `other` | a find was left out, and none is left |
 | `done` | the task is `Done` |
 
-`done` is the last class. The kernel finishes a task only where each of its operations stands `Confirmed`. Where the root
-serves, the third read of entry 620 has passed too, so what the root published for the delivery stands among the sink's whole
-lines. For a done task with no operation `done` says that its work ended.
+`done` is the last class. The kernel finishes a task only where each of its operations stands `Confirmed`. The account reads
+the store's operations against that: a done task that a line's event names, beside an operation of it in another state, ends
+the word as not judged. Where the root serves, the third read of entry 620 has passed too, so what the root published for the
+delivery stands among the sink's whole lines. For a done task with no operation `done` says that its work ended.
 
 The least far find decides because it is the one with work left. An id that is done under one source and unbound under the
 other reads `unbound`. A line with the `feed` or the `hash` of one of the two tells them apart.
@@ -133,7 +134,9 @@ Not judged, on standard error at status 1, is `tod check: not judged: ` and the 
 
 - `a stored body`, where the body of an event that a line names, of a task, of an operation or of the store's scope does not
   decode, or decodes and is not that of its row;
-- `a stored task`, where an event that a line names has a task with no row;
+- `a stored task`, where an event that a line names has a task with no row, or a task that is `Done` and has an operation in a
+  state other than `Confirmed`. Item 6 of the issue decides `done` by the task's state, and this end tells rows that stand
+  against each other, as a copy with pages of two moments can have them;
 - `spool: ` and a reason of the reader, as entry 620 prints it.
 
 Where standard output fails, the word ends at status 1 with `tod check: standard output failed`, and rows can stand ahead of
@@ -164,6 +167,7 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `a_record_from_a_pipe_is_accounted_for_as_the_same_lines_of_a_file` | a record that can be read once alone |
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
 | `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and the order of the three; a body of another row, and each column that a body is compared with; a scope other than the store's that does not decode |
+| `a_done_task_beside_an_operation_that_is_not_confirmed_is_not_judged` | each state but `Confirmed`, on the one operation of a done task and beside a confirmed one; a done task with no operation, one with a confirmed operation alone, and such a pair that no line names |
 | `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
@@ -190,8 +194,7 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
 - A pause of a scope other than the store's is not told, and such a task reads `open`.
 - Of several rows of the spool under one source and id, a start takes in the first and drops the others. A line with the feed
   of a later row reads `spooled` ahead of that start and `other` behind it.
-- The account takes a done task as `done` and compares no state of its operations with it. The kernel writes no done task with
-  an operation outside `Confirmed`, so such a pair is a damaged or a mixed store, and the word does not tell it.
+- An operation whose row and index entries are both absent is not seen, so a done task that lost one so reads `done`.
 - A row of the spool whose source or key is no text that the intake admits matches no line, and the word does not tell it. The
   spool's own read ends at such a row.
 - A body that agrees with the columns named above is taken as it stands. The account compares none of its other members with

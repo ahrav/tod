@@ -131,6 +131,7 @@ struct Work {
     state: Option<TaskState>,
     at_bound: bool,
     confirmed: bool,
+    unconfirmed: bool,
     named: bool,
 }
 
@@ -247,7 +248,9 @@ impl Account {
             }
             (Some(Record::Operation(operation)), _) => {
                 let confirmed = operation.state == OperationState::Confirmed;
-                self.tasks.entry(operation.task).or_default().confirmed |= confirmed;
+                let work = self.tasks.entry(operation.task).or_default();
+                work.confirmed |= confirmed;
+                work.unconfirmed |= !confirmed;
             }
             (Some(Record::Scope(scope)), _) => self.paused = scope.paused_at.is_some(),
             _ => self.undecoded = true,
@@ -273,8 +276,9 @@ impl Account {
         if self.undecoded {
             return Err("a stored body".to_owned());
         }
-        let absent = |work: &Work| work.named && work.state.is_none();
-        if self.tasks.values().any(absent) {
+        let apart = |work: &Work| work.state == Some(TaskState::Done) && work.unconfirmed;
+        let unjudged = |work: &Work| work.named && (work.state.is_none() || apart(work));
+        if self.tasks.values().any(unjudged) {
             return Err("a stored task".to_owned());
         }
         if found.serves {

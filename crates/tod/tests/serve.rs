@@ -15124,6 +15124,52 @@ mod the_status_judges_a_root_as_a_start_does {
                     assert_eq!(root.told(&record), landed);
                     root.case.finish();
                 }
+
+                #[test]
+                fn a_done_task_beside_an_operation_that_is_not_confirmed_is_not_judged() {
+                    let root = Root::new("account-done-unconfirmed");
+                    for (draw, name) in [(1, "bare"), (2, "confirmed"), (3, "both")] {
+                        let task = root.task(draw, TaskState::Done, 0);
+                        root.stored(draw, &posted("mail", name, "1"), Some(task));
+                    }
+                    root.publish([2, 3]);
+                    root.task(4, TaskState::Done, 0);
+                    root.operation(4, OperationState::Dispatched, None);
+                    let sound = bytes_under(&root.data);
+                    let names = ["bare", "confirmed", "both"];
+                    let done = names.map(|name| (id(name), "done"));
+                    let beside = |draw: u128, effect: &str, state: OperationState| {
+                        let mut operation = root.made(draw);
+                        let effect = EffectKind::new(effect).expect("a kind");
+                        let (own, to) = (root.own, operation.destination.clone());
+                        let serves = Serves::Goal;
+                        operation.id =
+                            OperationId::derive(own, operation.task, serves, &effect, &to);
+                        operation.state = state;
+                        root.commit(Record::Operation(operation));
+                    };
+                    let states = [
+                        OperationState::Intended,
+                        OperationState::Dispatched,
+                        OperationState::Failed,
+                        OperationState::Unknown,
+                    ];
+                    for state in states {
+                        for (draw, name, effect) in
+                            [(1, "bare", "one"), (3, "both", "one"), (3, "both", "two")]
+                        {
+                            let row = format!("{state:?}, {name}, {effect}");
+                            root.lay("", &sound);
+                            root.accounts(&done);
+                            beside(draw, effect, state);
+                            assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}");
+                            let task = refusal("not judged: a stored task");
+                            assert_eq!(root.told(id(name)), task, "{row}");
+                            root.accounts(&[(id("confirmed"), "done")]);
+                        }
+                    }
+                    root.case.finish();
+                }
             }
         }
     }
