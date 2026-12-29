@@ -6,7 +6,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::{RecordStore, Versioned};
@@ -594,21 +593,23 @@ fn the_repair_refuses_a_pipe() {
 #[test]
 #[cfg(target_os = "linux")]
 fn the_repair_refuses_a_file_whose_owner_changed_between_the_two_reads() {
+    use std::process::{Command, Stdio};
+
     let mut child = Command::new("cat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("start a process");
     let status = format!("/proc/{}/status", child.id());
-    let pinned = File::open(&status).expect("hold the process's status file");
+    let pinned = File::open(&status).expect("hold the status file's inode across the two reads");
     let read = || fs::symlink_metadata(&status).expect("read the status file's metadata");
     let found = read();
     child.kill().expect("end the process");
-    let output = child.stdout.take().map(std::io::read_to_string);
+    let until_closed = child.stdout.take().map(std::io::read_to_string);
     assert_eq!(
-        output.expect("the output").ok().as_deref(),
+        until_closed.expect("the output").ok().as_deref(),
         Some(""),
-        "the process ended with no output"
+        "the end of cat's output, which Linux closes once it has released cat's memory and changed the status file's owner"
     );
     let held = read();
     child.wait().expect("collect the process");
@@ -618,10 +619,15 @@ fn the_repair_refuses_a_file_whose_owner_changed_between_the_two_reads() {
         (file_of(&found), 1, 0),
         "one file with one name and no byte"
     );
-    assert_ne!(held.uid(), found.uid(), "two owners");
     for one in [&found, &held] {
         assert_eq!(repair_mode(one, one, one.uid()), Ok(true), "one owner");
     }
+    let root = fs::metadata("/proc").expect("read procfs's root").uid();
+    if [found.uid(), held.uid()] == [root; 2] {
+        println!("an owner's change: both reads show {root}, the owner of /proc, passed over");
+        return;
+    }
+    assert_ne!(held.uid(), found.uid(), "two owners");
     for owner in [found.uid(), held.uid()] {
         assert_eq!(repair_mode(&found, &held, owner), Err(REFUSED), "{owner}");
     }
@@ -630,9 +636,9 @@ fn the_repair_refuses_a_file_whose_owner_changed_between_the_two_reads() {
 #[test]
 fn an_index_whose_metadata_cannot_be_read_fails_the_repair() {
     let found = fs::symlink_metadata(".").expect("read an entry");
-    let long = PathBuf::from("i".repeat(256));
+    let long = PathBuf::from("i".repeat(4_096));
     let code = fs::symlink_metadata(&long)
-        .expect_err("a name past the bound")
+        .expect_err("a path past the kernel's bound")
         .raw_os_error()
         .expect("an operating system error");
     assert_eq!(

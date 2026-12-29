@@ -9088,7 +9088,8 @@ mod directory_sync {
                 );
                 if reads && arm.load(Ordering::SeqCst) && peer.is_none() {
                     let locking = Connection::open(&path).expect("open the second file");
-                    locking.execute_batch("BEGIN EXCLUSIVE").expect("lock it");
+                    let begun = locking.execute_batch("BEGIN EXCLUSIVE");
+                    begun.expect("lock it behind the commit, ahead of the reading's schema load");
                     peer = Some(locking);
                 }
                 Authorization::Allow
@@ -9112,13 +9113,17 @@ mod directory_sync {
             edit(
                 "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'none'; PRAGMA schema_version = 9",
             );
+            // `ATTACH` loaded the schema of `side`. This statement's compilation drops that schema and fails to load the
+            // edited schema. The read after `COMMIT` retries the schema load and encounters the peer's lock.
             let other = "SELECT 1 FROM side.other";
             assert_eq!(
                 code(other),
                 Err(SQLITE_CORRUPT),
-                "a schema that never loads"
+                "the edited schema fails to load"
             );
-            // `BEGIN IMMEDIATE` holds a write lock on `side` until `COMMIT`.
+            let cleared = live(&store.raw()).busy_timeout(Duration::ZERO);
+            cleared.expect("answer a held lock at once, with no call of `poll`");
+            // `BEGIN IMMEDIATE` holds a write lock on `side` until `COMMIT`, so the peer locks `side` after `COMMIT`.
             armed.store(true, Ordering::SeqCst);
             let answer = store.commit(put(3));
             assert_eq!(code(other), Err(SQLITE_BUSY), "a lock from the reading on");
@@ -9671,7 +9676,7 @@ mod directory_sync {
                     assert_eq!(
                         usize::try_from(ended - began - of_a_count),
                         Ok(1 + pieces),
-                        "the thread's reads between its two counts"
+                        "the thread's reads between its two counts, less the reads of one count"
                     );
                 }
                 _ => assert!(no_proc_io(), "a reading of the count of reads failed"),
