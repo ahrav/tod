@@ -107,7 +107,8 @@ impl Stored {
             Ok(Record::SourceCursor(cursor)) => self.cursors.push((cursor.source, cursor.position)),
             Ok(Record::Operation(operation)) => {
                 let (own, hash) = (operation.compartment, operation.payload_hash);
-                owed(&mut self.others, own, hash).0 += 1;
+                let (operations, _) = owed(&mut self.others, own, hash);
+                *operations += 1;
                 let confirmed = operation.state == OperationState::Confirmed;
                 if confirmed && operation.destination == setup::sink() {
                     let receipt = operation.receipt.as_ref().and_then(ordinal);
@@ -116,7 +117,8 @@ impl Stored {
             }
             Ok(Record::TraceEntry(entry)) => {
                 if let PayloadRef::Stored(hash) = entry.payload_ref {
-                    owed(&mut self.others, entry.compartment, hash).1 += 1;
+                    let (_, traces) = owed(&mut self.others, entry.compartment, hash);
+                    *traces += 1;
                 }
             }
             _ if kind == TraceEntry => self.undecoded_entry = true,
@@ -168,15 +170,14 @@ impl fmt::Display for Found {
 impl Found {
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
-        let none = &Vec::new();
-        let (class, tasks) = match self {
-            Self { unheld: 1.., .. } => ("payload", none),
-            Self { apart: 1.., .. } => ("position", none),
+        let (class, tasks): (_, &[TaskId]) = match self {
+            Self { unheld: 1.., .. } => ("payload", &[]),
+            Self { apart: 1.., .. } => ("position", &[]),
             Self { lineless, .. } if !lineless.is_empty() => ("receipt", lineless),
             Self { shared, .. } if !shared.is_empty() => ("shared", shared),
             _ => match self.others? {
-                (1.., _) => ("operation", none),
-                (_, 1..) => ("trace", none),
+                (1.., _) => ("operation", &[]),
+                (_, 1..) => ("trace", &[]),
                 _ => return None,
             },
         };
@@ -210,8 +211,8 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     (found.serves, found.cursors) = (serves, stored.cursors.len());
     let further = |(source, _): &(SourceId, Position)| !landed().contains(source);
     found.projects = stored.cursors.iter().any(further);
-    let unread = |why| format!("blobs: {}", reason(why));
-    payloads(&named, stored.payloads, open, &mut found).map_err(unread)?;
+    let of_blobs = |why| format!("blobs: {}", reason(why));
+    payloads(&named, stored.payloads, open, &mut found).map_err(of_blobs)?;
     if serves {
         let read = positions(&main, &stored.cursors, open, &mut found);
         read.map_err(|why| format!("spool: {}", reason(why)))?;
@@ -227,8 +228,9 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     }
     stored.others.keys().map(named).try_for_each(known)?;
     let mut others = Found::default();
-    payloads(&named, stored.others, open, &mut others).map_err(unread)?;
-    found.others = Some((others.unheld, others.pending));
+    payloads(&named, stored.others, open, &mut others).map_err(of_blobs)?;
+    let (operations, traces) = (others.unheld, others.pending);
+    found.others = Some((operations, traces));
     Ok(found)
 }
 
@@ -490,11 +492,12 @@ mod tests {
             opens.set(opens.get() + 1);
             opened(path)
         };
+        let earlier = CompartmentId::of(ScopeId::mint(at, 0).expect("an id"));
         let answer = |mains: &[PathBuf], payloads: Payloads, counts: (u64, u64)| {
             let owed = HashMap::from([(*hash.as_bytes(), counts)]);
             let stored = Stored {
                 payloads,
-                others: BTreeMap::from([(compartment, owed)]),
+                others: BTreeMap::from([(earlier, HashMap::new()), (compartment, owed)]),
                 ..Stored::default()
             };
             opens.set(0);
@@ -503,19 +506,17 @@ mod tests {
         };
         let listed = [held.clone()];
         let none = Payloads::new;
-        let held_all = (Ok(Some((0, 0))), 2);
+        let held_all = (Ok(Some((0, 0))), 3);
         assert_eq!(answer(&listed, none(), (1, 2)), held_all, "listed");
         let changed = Err("a file changed under the walk".to_owned());
-        for counts in [(1, 0), (0, 1)] {
-            let answer = answer(&[], none(), counts);
-            assert_eq!(answer, (changed.clone(), 0), "{counts:?}");
-        }
+        let unlisted = answer(&[], none(), (1, 2));
+        assert_eq!(unlisted, (changed, 0), "no open of its file");
         let other = CompartmentId::of(ScopeId::mint(at, 2).expect("an id"));
         let event = HashMap::from([(*hash.as_bytes(), (1, 0))]);
         let refused = answer(&[], Payloads::from([(other, event)]), (1, 2));
         assert_eq!(refused, (Ok(None), 1), "behind a class of the first read");
         fs::remove_file(&held).expect("the compartment's file goes");
-        let lacking = (Ok(Some((1, 2))), 1);
+        let lacking = (Ok(Some((1, 2))), 2);
         assert_eq!(answer(&[], none(), (1, 2)), lacking, "an absent file");
         fs::remove_dir_all(&data).expect("the root goes");
         let made = [case.path().to_path_buf()];

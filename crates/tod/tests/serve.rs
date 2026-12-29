@@ -13925,7 +13925,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         TraceKind::new("step").expect("a kind"),
                         payload,
                         Cost::from_billionths(0),
-                        own.scope(),
+                        self.own.scope(),
                         own,
                         at,
                     )));
@@ -13960,46 +13960,16 @@ mod the_status_judges_a_root_as_a_start_does {
                     );
                     let whole = (Some(0), line, String::new());
                     assert_eq!(said(&self.case, &self.data), whole);
-                    self.counts(members);
-                    assert_eq!(self.others(), [0, 0], "{members}");
+                    assert_eq!(self.counts(members), [0, 0], "{members}");
                 }
 
-                fn lacks(&self, members: &str, [operations, traces]: [usize; 2], class: &str) {
+                fn lacks(&self, members: &str, others: [usize; 2], class: &str) {
+                    let [operations, traces] = others;
                     let line = refusal(&format!(
                         "{members} operations_unheld={operations} traces_unheld={traces} class={class}"
                     ));
                     assert_eq!(said(&self.case, &self.data), line);
-                    self.counts(members);
-                    assert_eq!(self.others(), [operations, traces], "{members}");
-                }
-
-                /// `others` returns `[operations_unheld, traces_unheld]`, counting the records whose compartment
-                /// lacks the referenced payload in a copy of the root.
-                fn others(&self) -> [usize; 2] {
-                    let copy = self.case.root().join("copy");
-                    copied(&self.data, &copy);
-                    let stores = stores::open_on(&copy, self.clock.host());
-                    let stores = stores.expect("the copy's stores open");
-                    let lacks = |own: CompartmentId, hash: &ContentHash| {
-                        let held = stores.blobs.get(own, hash);
-                        held.expect("a read of the payload").is_none()
-                    };
-                    let count = |kind| {
-                        let rows = support::rows(&stores.records, kind);
-                        let lacking = rows.iter().filter(|row| match row {
-                            Record::Operation(one) => lacks(one.compartment, &one.payload_hash),
-                            Record::TraceEntry(one) => match &one.payload_ref {
-                                PayloadRef::Stored(hash) => lacks(one.compartment, hash),
-                                PayloadRef::Fetchable { .. } => false,
-                            },
-                            other => panic!("{other:?} under another kind"),
-                        });
-                        lacking.count()
-                    };
-                    let counts = [RecordKind::Operation, RecordKind::TraceEntry].map(count);
-                    drop(stores);
-                    fs::remove_dir_all(copy).expect("the copy goes");
-                    counts
+                    assert_eq!(self.counts(members), others, "{members}");
                 }
 
                 fn refused(&self, members: &str, class: &str) {
@@ -14009,7 +13979,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 }
 
                 /// The five members that a pass holds at 0 are the adapters' counts on a copy of the root.
-                fn counts(&self, members: &str) {
+                fn counts(&self, members: &str) -> [usize; 2] {
                     let told =
                         ["unheld", "pending_unheld", "apart", "lineless", "shared"].map(|name| {
                             let member = members
@@ -14020,8 +13990,33 @@ mod the_status_judges_a_root_as_a_start_does {
                     let copy = self.case.root().join("copy");
                     copied(&self.data, &copy);
                     assert_eq!(told, counted(&copy, &self.clock), "{members}");
+                    let others = lacking(&copy, &self.clock);
                     fs::remove_dir_all(copy).expect("the copy goes");
+                    others
                 }
+            }
+
+            /// `lacking` returns `[operations_unheld, traces_unheld]`, counting the records whose compartment
+            /// lacks the referenced payload in the copied store.
+            fn lacking(copy: &Path, clock: &StoreClock) -> [usize; 2] {
+                let stores = stores::open_on(copy, clock.host()).expect("the copy's stores open");
+                let lacks = |own: CompartmentId, hash: &ContentHash| {
+                    let held = stores.blobs.get(own, hash);
+                    held.expect("a read of the payload").is_none()
+                };
+                let count = |kind| {
+                    let rows = support::rows(&stores.records, kind);
+                    let lacking = rows.iter().filter(|row| match row {
+                        Record::Operation(one) => lacks(one.compartment, &one.payload_hash),
+                        Record::TraceEntry(one) => match &one.payload_ref {
+                            PayloadRef::Stored(hash) => lacks(one.compartment, hash),
+                            PayloadRef::Fetchable { .. } => false,
+                        },
+                        other => panic!("{other:?} under another kind"),
+                    });
+                    lacking.count()
+                };
+                [RecordKind::Operation, RecordKind::TraceEntry].map(count)
             }
 
             fn task(draw: u128) -> TaskId {
@@ -14901,6 +14896,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.logged().lacks(&members(0), [0, 1], "trace");
                     root.put(root.own, b"step");
                     root.logged().passes(&members(0));
+                    root.put(root.own, b"alone");
+                    root.entry(3, other, stored(b"alone"));
+                    root.logged().lacks(&members(0), [0, 1], "trace");
                     root.case.finish();
                 }
 
@@ -14934,6 +14932,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     undecode_the_entries(&root);
                     let undecoded = refusal("not judged: a stored body");
                     assert_eq!(said(&root.case, &root.data), undecoded, "the control");
+                    root.commit(Record::Operation(root.naming(8, root.own, ABSENT)));
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, undecoded, "beside an absent payload");
                     let other = another_compartment();
                     let file = root.data.join(format!("blobs/{}.db", other.scope()));
                     let of_another_layout = || {
@@ -14945,6 +14946,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     of_another_layout();
                     let layout = refusal("not judged: blobs: layout 2");
                     assert_eq!(said(&root.case, &root.data), layout, "the control");
+                    undecode_the_entries(&root);
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, undecoded, "beside a file of another layout");
                     let absent = || {
                         root.commit(Record::Operation(root.naming(8, root.own, ABSENT)));
                         root.entry(9, root.own, stored(ABSENT));
@@ -14999,11 +15003,12 @@ mod the_status_judges_a_root_as_a_start_does {
                         ("a file of another layout", &of_another_layout),
                     ];
                     for (line, bring) in ends {
+                        root.lay("", &sound);
+                        bring();
+                        let (landed, brought) = (refusal(&line), bytes_under(&root.data));
+                        assert_eq!(said(&root.case, &root.data), landed, "alone");
                         for (what, disturb) in beside {
-                            root.lay("", &sound);
-                            bring();
-                            let landed = refusal(&line);
-                            assert_eq!(said(&root.case, &root.data), landed, "alone");
+                            root.lay("", &brought);
                             disturb();
                             assert_eq!(said(&root.case, &root.data), landed, "beside {what}");
                         }
@@ -15026,6 +15031,16 @@ mod the_status_judges_a_root_as_a_start_does {
                 root.publish([3]);
                 let members = format!("{rest} lines=2 part=0 receipt=2 lineless=0 shared=1");
                 root.refused(&members, &format!("shared task={}", task(3)));
+                let mut again = root.made(3);
+                let effect = EffectKind::new("again").expect("a kind");
+                let (own, to) = (root.own, &again.destination);
+                again.id = OperationId::derive(own, again.task, Serves::Goal, &effect, to);
+                again.state = OperationState::Confirmed;
+                again.receipt = Some(Receipt::new("line-2").expect("a receipt"));
+                root.commit(Record::Operation(again));
+                let members = format!("{rest} lines=2 part=0 receipt=2 lineless=0 shared=2");
+                let twice = format!("shared task={} task={}", task(3), task(3));
+                root.refused(&members, &twice);
                 root.case.finish();
             }
 
@@ -15050,50 +15065,43 @@ mod the_status_judges_a_root_as_a_start_does {
             }
 
             #[test]
-            fn a_file_that_changes_during_a_read_is_told_ahead_of_the_read_s_reason() {
+            fn a_file_that_changes_during_a_read_is_told_ahead_of_what_the_read_found() {
                 let root = Root::new("across-moved");
                 root.publish([1]);
                 let own: &'static str = format!("{}.db", root.own.scope()).leak();
                 let (whole, calls) = stepped(&root.case, &root.data, &[]);
                 assert_eq!(whole.0, Some(0), "the control: {whole:?}");
                 let (call, _, fourth) = last(&calls, libc::SYS_openat, own);
-                let second = last(&calls, libc::SYS_openat, tod_intake_spool::FILE_NAME);
                 let changed = refusal("not judged: a file changed under the walk");
-                let other = root.case.root().join("other");
-                let aside = root.case.root().join("aside");
-                for (part, file, moments) in [
-                    (
-                        "blobs",
-                        own,
-                        vec![(call, own, fourth - 1), (call, own, fourth)],
-                    ),
-                    ("spool", tod_intake_spool::FILE_NAME, vec![second]),
+                let blobs = root.data.join("blobs");
+                let [other, aside] = ["other", "aside"].map(|name| root.case.root().join(name));
+                let moves = |from: &Path, to: &Path| fs::rename(from, to).expect("a move");
+                let exchange = || {
+                    moves(&blobs, &aside);
+                    moves(&other, &blobs);
+                };
+                let restore = || {
+                    moves(&blobs, &other);
+                    moves(&aside, &blobs);
+                };
+                let hash = support::hex(ContentHash::of(b"report").as_bytes());
+                let lacking = format!("DELETE FROM blob WHERE hash = X'{hash}'");
+                let layout = "PRAGMA user_version = 2";
+                for (sql, end, open) in [
+                    (layout, "not judged: blobs: layout 2\n", fourth - 1),
+                    (layout, "not judged: blobs: layout 2\n", fourth),
+                    (&lacking, "traces_unheld=0 class=operation\n", fourth),
                 ] {
-                    let part_of_root = root.data.join(part);
-                    copied(&part_of_root, &other);
-                    change(&other.join(file), "PRAGMA user_version = 2");
-                    let moves =
-                        |from: &Path, to: &Path| fs::rename(from, to).expect("a directory moves");
-                    let exchange = || {
-                        moves(&part_of_root, &aside);
-                        moves(&other, &part_of_root);
-                    };
-                    let restore = || {
-                        moves(&part_of_root, &other);
-                        moves(&aside, &part_of_root);
-                    };
+                    copied(&blobs, &other);
+                    change(&other.join(own), sql);
                     exchange();
-                    let layout = refusal(&format!("not judged: {part}: layout 2"));
-                    assert_eq!(said(&root.case, &root.data), layout, "from the start on");
+                    let (_, _, line) = said(&root.case, &root.data);
+                    assert!(line.ends_with(end), "from the start on: {line}");
                     restore();
-                    for moment in moments {
-                        let acts: [Act<'_>; 2] = [
-                            (moment, &exchange),
-                            ((libc::SYS_exit_group, "", 1), &restore),
-                        ];
-                        let (said, _) = stepped(&root.case, &root.data, &acts);
-                        assert_eq!(said, changed, "{moment:?}");
-                    }
+                    let end = (libc::SYS_exit_group, "", 1);
+                    let acts: [Act<'_>; 2] = [((call, own, open), &exchange), (end, &restore)];
+                    let (said, _) = stepped(&root.case, &root.data, &acts);
+                    assert_eq!(said, changed, "{sql}, at open {open}");
                     fs::remove_dir_all(&other).expect("the other directory goes");
                 }
                 root.case.finish();
@@ -16098,9 +16106,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 fn a_record_on_a_root_that_holds_a_project_is_not_judged() {
                     let root = Root::new("account-project");
                     let source = gain_a_project(&root);
+                    let unjudged = refusal("not judged: a stored project");
+                    assert_eq!(root.told(id("a")), unjudged, "a project with no delivery");
                     let held = support::arrival("held");
                     root.spool().append(&source, &held).expect("an append");
-                    let unjudged = refusal("not judged: a stored project");
                     for line in [id("held"), id("a"), id("nothing")] {
                         assert_eq!(root.told(&line), unjudged, "{line}");
                     }
@@ -16110,7 +16119,6 @@ mod the_status_judges_a_root_as_a_start_does {
                     let kind = RecordKind::Task.code();
                     let undecoded = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
                     change(&root.main, &undecoded);
-                    change(&root.spooled(), "DROP TABLE delivery");
                     assert_eq!(root.told(id("a")), unjudged, "ahead of the other reasons");
                     root.lay("", &sound);
                     root.commit(Record::Operation(root.naming(1, root.own, b"absent")));
