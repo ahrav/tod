@@ -14310,6 +14310,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 use tod::triage::route::{Routed, Source, route};
                 use tod_core::records::WorkerId;
                 use tod_core::verbs::RESTART_BOUND;
+                use tod_store_sqlite::Value;
 
                 const CLASSES: [&str; 9] = [
                     "absent",
@@ -15019,6 +15020,88 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.lay("", &sound);
                     undecoded(RecordKind::Scope, &format!("<> {store}"));
                     root.accounts(&[(id("named"), "done"), (id("unread"), "spooled")]);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_task_whose_time_cells_are_not_those_of_its_body_is_not_judged() {
+                    let root = Root::new("account-times");
+                    let made = [
+                        ("ended", TaskState::Done, 0, "done"),
+                        ("below", TaskState::Pending, RESTART_BOUND - 1, "open"),
+                        ("bound", TaskState::Pending, RESTART_BOUND, "halted"),
+                    ];
+                    let (mut tasks, mut sound) = (Vec::new(), Vec::new());
+                    for (draw, (name, state, grants, class)) in (1..).zip(made) {
+                        let task = root.task(draw, state, grants);
+                        root.stored(draw, &posted("mail", name, "1"), Some(task));
+                        tasks.push(task);
+                        sound.push((id(name), class));
+                    }
+                    let kept = bytes_under(&root.data);
+                    let claimable = "claimable_from";
+                    let bound = "at_restart_bound";
+                    let rows = [
+                        (0, claimable, "ANY", "7"),
+                        (0, claimable, "ANY", "'a text.'"),
+                        (1, bound, "BLOB", claimable),
+                        (1, bound, "ANY", "7"),
+                        (0, bound, "BLOB", "zeroblob(8)"),
+                        (2, bound, "BLOB", "zeroblob(8)"),
+                        (2, bound, "BLOB", "NULL"),
+                        (2, bound, "ANY", "CAST(claimable_from AS TEXT)"),
+                    ];
+                    let unjudged = |at: usize, row: &str| {
+                        assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}: no record");
+                        let line = refusal("not judged: a stored body");
+                        assert_eq!(root.told(&sound[at].0), line, "{row}");
+                    };
+                    root.accounts(&sound);
+                    for (at, column, class, value) in rows {
+                        root.lay("", &kept);
+                        root.accounts(&sound[at..=at]);
+                        let text = format!(
+                            "PRAGMA writable_schema = ON; UPDATE sqlite_schema \
+                             SET sql = replace(sql, '{column} BLOB', '{column} {class}') WHERE name = 'record'"
+                        );
+                        change(&root.main, &text);
+                        let (kind, key) = (RecordKind::Task.code(), tasks[at]);
+                        let cell = format!(
+                            "UPDATE record SET {column} = {value} WHERE kind = {kind} AND key = X'{key}'"
+                        );
+                        change(&root.main, &cell);
+                        unjudged(at, &format!("{} with {column} {value}", made[at].0));
+                    }
+
+                    let short = "DROP INDEX record_at_restart_bound; \
+                                 ALTER TABLE record DROP COLUMN at_restart_bound;";
+                    let again = "ALTER TABLE record ADD COLUMN at_restart_bound BLOB; \
+                                 CREATE INDEX record_at_restart_bound ON record (at_restart_bound, key, kind) \
+                                 WHERE at_restart_bound IS NOT NULL;";
+                    root.lay("", &kept);
+                    change(&root.main, &format!("{short} {again}"));
+                    unjudged(2, "no value at the bound");
+
+                    root.lay("", &kept);
+                    let back = "PRAGMA user_version = 3; UPDATE meta SET layout = 3;";
+                    change(&root.main, &format!("{short} {back}"));
+                    drop(root.stores());
+                    let mut held = [0; 3];
+                    let main = File::open(&root.main).expect("the main file");
+                    let read = read_trees(&main, None, &mut |values| {
+                        let kind = Value::Integer(RecordKind::Task.code().into());
+                        let own = |task: &TaskId| values[1] == Value::Blob(&task.to_bytes());
+                        if let Some(at) = tasks.iter().position(own).filter(|_| values[0] == kind) {
+                            held[at] = values.len();
+                        }
+                    });
+                    assert!(read.is_ok(), "a judged store: {read:?}");
+                    assert_eq!(
+                        held,
+                        [18, 18, 19],
+                        "the step fills the row at the bound alone"
+                    );
+                    root.accounts(&sound);
                     root.case.finish();
                 }
 

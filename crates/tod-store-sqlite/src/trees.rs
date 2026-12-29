@@ -50,6 +50,9 @@ pub const DELIVERY_COLUMN: usize = 3;
 pub const OPERATION_TASK_COLUMN: usize = 8;
 /// `read_trees` hands `each_row` `claimable_from` at `CLAIMABLE_FROM_COLUMN`.
 pub const CLAIMABLE_FROM_COLUMN: usize = 14;
+/// `read_trees` hands `each_row` `at_restart_bound` at `AT_RESTART_BOUND_COLUMN`. `STEP_4` of `layout.rs` adds the column,
+/// so rows written before `STEP_4` can end before `AT_RESTART_BOUND_COLUMN`.
+pub const AT_RESTART_BOUND_COLUMN: usize = 18;
 
 const TREES: [(&str, &[usize]); 15] = [
     ("record", &[]),
@@ -70,7 +73,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN`, `AT_RESTART_BOUND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;

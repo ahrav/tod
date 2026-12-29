@@ -100,12 +100,16 @@ other reads `unbound`. A line with the `feed` or the `hash` of one of the two te
   `kind` and `delivery` and the store's scope by `kind` and `key`, ahead of any decode. A row of a kind that it does not read
   passes, and so does a scope's row under the key of another scope. A decoded body has to be that of its row (`agrees`): its
   key equals the column `key`, an event's delivery the column `delivery`, an operation's task the column `operation_task`, and
-  a task's time of a due claim the column `claimable_from`. That column is null for a task that is `Waiting`, `Done` or
-  `Cancelled` and for the store's scope, and the account refuses each blob there. The store's own reads compare the key too,
-  and the column that they read a row by (`checked` in `crates/tod-store-sqlite/src/store.rs`). So the constants `KEY_COLUMN`,
-  `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN` and `CLAIMABLE_FROM_COLUMN` join `KIND_COLUMN` and `BODY_COLUMN`. Of an event
-  that no line names the account reads the column `delivery` alone: it has to hold a source and a key that the core's
-  constructors take, in the bytes that `DeliveryId::to_bytes` gives for them (`is_delivery`).
+  a task's two due times the columns `claimable_from` and `at_restart_bound`. Each of these two time cells has to hold what the
+  store writes for the body: the 8 big-endian bytes of the time that `DueIndex::time_of` gives, or null where it gives none. A
+  cell of another type or of another time is refused. `claimable_from` is null for a task that is `Waiting`, `Done` or
+  `Cancelled`, `at_restart_bound` for these and for each task below `RESTART_BOUND`, and both for the store's scope. A row that
+  was written ahead of layout 4 can hold no value at the place of `at_restart_bound`, and that reads as null. The store's own
+  reads compare the key too, and the column that they read a row by (`checked` in `crates/tod-store-sqlite/src/store.rs`). So
+  the constants `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN` and
+  `AT_RESTART_BOUND_COLUMN` join `KIND_COLUMN` and `BODY_COLUMN`. Of an event that no line names the account reads the column
+  `delivery` alone: it has to hold a source and a key that the core's constructors take, in the bytes that
+  `DeliveryId::to_bytes` gives for them (`is_delivery`).
 - *The spool's rows.* `read_first_values` stands beside `read_cells` in the record store's adapter crate. It hands over the
   first four values of each row of one table: the source, the position, the key and the kind. It takes them from the bytes
   that a cell keeps on its own page. A row's payload can be 1 MiB in a chain of other pages, and none of them is fetched. It
@@ -185,6 +189,7 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `a_bundle_in_the_spool_beside_a_held_event_of_its_id_is_spooled` | a bundle in the spool and an unbound event of its id under `intake`: with no feed, with each of the two feeds, and with a feed one letter short of either or one longer; a feed that is no label beside nothing |
 | `a_stored_body_is_told_ahead_of_a_stored_task` | a named event whose task has no row, as the control, and beside it task bodies that do not decode |
 | `a_root_that_the_three_reads_refuse_prints_no_row_of_the_account` | a root whose blob store lacks each payload, with a line that is `absent` and one that is `done` |
+| `a_task_whose_time_cells_are_not_those_of_its_body_is_not_judged` | a number and a text in `claimable_from` of a done task; in `at_restart_bound` a time at a done task, a time and a number at a pending task below the bound, and null, another time, the own time as a text and no value at one at the bound; each beside the sound root, whose three tasks read `done`, `open` and `halted`; a root behind the step to layout 4, where the rows of the done task and of the one below the bound hold no value there, which reads the same |
 | `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
@@ -216,15 +221,15 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
 - An operation whose row and index entries are both absent is not seen, so a done task that lost one so reads `done`.
 - The account reads no row's position against its source's range, which the spool's own read does at the next start, and it
   does not tell a damaged text that still passes the constructors, which that read takes too where it is a key or a kind.
-- A body that agrees with the columns named above is taken as it stands. The account compares none of its other members with
-  the row, and it passes over an event whose column `delivery` holds an id that no line names, whatever its body holds.
-- Three kinds of a damaged row are not told, and the walk passes each where the row's index entries agree with it:
-  - A value of another type than a blob in `claimable_from` reads as an empty column, so a done task with one reads `done`.
-  - The column `at_restart_bound` is not compared, so `halted` goes by the body's count alone.
-  - A scope's row under the key of another scope is passed over, and so is a row under the code of another kind that the
-    account does not read. Where the store's own scope stands under such a key or kind, its pause goes unread, and a task
-    behind it reads `open` or `published`. A root with no row of the store's scope reads as not paused, since the first pause
-    writes that row.
+- A body that agrees with the columns named above is taken as it stands. The account passes over an event whose column
+  `delivery` holds an id that no line names, whatever its body holds.
+- The account compares with the body a row's key, the two time cells of a task, the column `delivery` of an event and the
+  column `operation_task` of an operation. A row's other index columns stay uncompared, `pending_event_task` of an event among
+  them, so a row passes with a value there that its body does not give, where the row's index entries agree with that value.
+- A scope's row under the key of another scope is passed over, and so is a row under the code of another kind that the account
+  does not read. The walk passes such a row where its index entries agree with it. Where the store's own scope stands under
+  such a key or kind, its pause goes unread, and a task behind it reads `open` or `published`. A root with no row of the
+  store's scope reads as not paused, since the first pause writes that row.
 - The word holds two keys for each line, one event for each of them that has one, and one entry for each stored task and for
   each task that an operation names, beside the entries of the walk. Three readings each on one host (aarch64, a release build
   of the change that wrote this line, a root with no event, 1,048,576 lines with an id of its own each, the maximum resident
@@ -334,7 +339,7 @@ two values.
 - "It walks the log of the spool, and of each compartment that an event names, twice as well." With a record it walks the
   spool's log three times.
 - "It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of its body in the values that the reader hands
-  over." And `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN` and `CLAIMABLE_FROM_COLUMN`.
+  over." And `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN` and `AT_RESTART_BOUND_COLUMN`.
 - Under "What waits": "The comparison with a sender's record of its acknowledged deliveries." It waits no longer.
 
 `71-the-command-line-its-exit-statuses-and-its-lines.md`:

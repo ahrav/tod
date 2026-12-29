@@ -16,8 +16,8 @@ use tod_core::records::{
 };
 use tod_core::verbs::RESTART_BOUND;
 use tod_store_sqlite::Value::{self, Blob, Integer};
-use tod_store_sqlite::{CLAIMABLE_FROM_COLUMN, DELIVERY_COLUMN, KEY_COLUMN};
-use tod_store_sqlite::{NotJudged, OPERATION_TASK_COLUMN, read_first_values};
+use tod_store_sqlite::{AT_RESTART_BOUND_COLUMN, CLAIMABLE_FROM_COLUMN, DELIVERY_COLUMN};
+use tod_store_sqlite::{KEY_COLUMN, NotJudged, OPERATION_TASK_COLUMN, read_first_values};
 
 use super::across::{Found, Open, SPOOLED, kind_of, reason, record_of};
 use super::layout::SPOOL;
@@ -182,9 +182,13 @@ fn agrees(values: &[Value<'_>], record: &Record) -> bool {
         Record::Event(event) => stated(DELIVERY_COLUMN) == Some(&event.delivery_id.to_bytes()),
         Record::Operation(made) => stated(OPERATION_TASK_COLUMN) == Some(&made.task.to_bytes()),
         Record::Task(_) | Record::Scope(_) => {
-            let due = DueIndex::ClaimableFrom.time_of(record);
-            let due = due.map(|at| at.as_millis().to_be_bytes());
-            stated(CLAIMABLE_FROM_COLUMN) == due.as_ref().map(|at| &at[..])
+            let due = |column: usize, index: DueIndex| {
+                let at = index.time_of(record).map(|at| at.as_millis().to_be_bytes());
+                let cell = values.get(column).copied().unwrap_or(Value::Null);
+                cell == at.as_ref().map_or(Value::Null, |at| Blob(at))
+            };
+            due(CLAIMABLE_FROM_COLUMN, DueIndex::ClaimableFrom)
+                && due(AT_RESTART_BOUND_COLUMN, DueIndex::AtRestartBound)
         }
         _ => false,
     };
