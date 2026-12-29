@@ -23,11 +23,11 @@ fn failed(case: &'static str, seed: u64) -> Report {
 }
 
 const FAILING: Case = Case {
-    name: "made::a \"quoted\" case",
+    name: "made::\"quoted\"",
     invariant: 6,
     run: |seed, _| failed(FAILING.name, seed),
 };
-const BUNDLE: &str = r#"{"build":"0123456789abcdef0123456789abcdef01234567","seed":9007199254740993,"invariant":"made::a \"quoted\" case I6.c","artifacts":[]}"#;
+const BUNDLE: &str = r#"{"build":"0123456789abcdef0123456789abcdef01234567","seed":9007199254740993,"invariant":"made::\"quoted\" I6.c","artifacts":[]}"#;
 const TWIN: Case = Case {
     name: "made::twin",
     invariant: 6,
@@ -100,7 +100,7 @@ fn named(bytes: &[u8]) -> String {
 
 #[test]
 fn a_failed_run_leaves_one_file_under_the_finding_of_the_three_values_it_holds() {
-    let panicked = BUNDLE.replace(r#"a \"quoted\" case I6.c"#, "panicking panic");
+    let panicked = BUNDLE.replace(r#"\"quoted\" I6.c"#, "panicking panic");
     for (case, bytes) in [(FAILING, BUNDLE), (PANICKING, &panicked)] {
         let scratch = Scratch::new("one");
         let (status, out) = scratch.run(&[case], BUILD);
@@ -206,7 +206,7 @@ fn a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name() {
 #[test]
 fn two_cases_that_fail_at_one_seed_with_one_failure_id_leave_two_files() {
     let scratch = Scratch::new("two");
-    let twin = BUNDLE.replace(r#"a \"quoted\" case"#, "twin");
+    let twin = BUNDLE.replace(r#"\"quoted\""#, "twin");
     let (status, out) = scratch.run(&[FAILING, TWIN], BUILD);
     assert_eq!(status, FAILED, "{out}");
     let mut files = [BUNDLE, &twin].map(|bytes| (named(bytes.as_bytes()), bytes.into()));
@@ -296,5 +296,14 @@ fn an_invariant_s_text_of_256_bytes_leaves_a_file_and_one_of_257_bytes_one_line(
         assert_eq!(ran, (FAILED, format!("{plain}{line}")));
         assert_eq!(scratch.files().len(), files, "{bytes} bytes");
         scratch.finish();
+    }
+}
+
+#[test]
+fn no_name_of_the_binary_s_two_case_lists_is_empty_or_holds_a_space() {
+    let listed = tod_sim::cases::all().into_iter();
+    for case in listed.chain(tod_sim::replay_cases::CASES) {
+        assert!(!case.name.is_empty(), "invariant {}", case.invariant);
+        assert!(!case.name.contains(' '), "{:?}", case.name);
     }
 }

@@ -39,6 +39,10 @@ finding's identity, by rule 2 of `521-a-bundle-s-finding-is-an-id-of-its-build-s
 a reworded id is a new finding of the same failure. A text over `MAX_INVARIANT_LEN`, 256 bytes, gives no file, since a
 text cut to the bound could be the text of another failure.
 
+A case's name is not empty and holds no space, so the first space of the text ends the name and the failure id, which can
+hold a space, is the rest. A case holds that rule over the two lists that the binary runs, `cases::all` and
+`replay_cases::CASES`.
+
 **4. The name** is `<finding>.json`, with the 32 lowercase hexadecimal digits of `finding(build, seed, invariant)` over
 the three values that the file holds. A second run of one failure writes the same name, so the directory holds one file a
 finding.
