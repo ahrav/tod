@@ -469,6 +469,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_one_byte_past_the_limit_is_refused_under_a_smaller_stated_size() {
+        let dir = fresh("limit");
+        owner_only(&dir);
+        let path = dir.join("model");
+        let file = std::fs::File::create_new(&path).unwrap();
+        let sized = file.set_len((1 << 20) + 1);
+        let answer = read_model(&path, 0).map(|bytes| bytes.len());
+        remove_named(&dir, &["model"], &[]);
+        sized.unwrap();
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
     fn the_four_stored_runs_give_their_lines() {
         assert_eq!(read(0, &format!("{COMPLETED}{STATES}")), "pass");
         assert_eq!(read(1, VIOLATION), "FAIL violation of q_inv");

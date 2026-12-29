@@ -1,5 +1,6 @@
-//! The checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts them
-//! under the filter `records::`.
+//! The source-scan checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts
+//! them under the filter `records::`. The `IdTextError` message test lives in `tests/` because
+//! `verification/digests.json` holds the hash of `src/records/ids.rs`.
 
 mod records {
     use std::path::{Path, PathBuf};
@@ -165,6 +166,14 @@ mod records {
                 .iter()
                 .all(|name| DAY_ONE_FIELDS.iter().any(|(day_one, _)| day_one == name)),
             "each record with fields behind schema_version is a day-one record"
+        );
+    }
+
+    #[test]
+    fn an_id_errors_text_states_the_form_of_an_id() {
+        assert_eq!(
+            tod_core::records::IdTextError.to_string(),
+            "an id's text is 32 lowercase hexadecimal digits"
         );
     }
 }
