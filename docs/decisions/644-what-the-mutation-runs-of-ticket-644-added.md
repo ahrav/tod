@@ -9,22 +9,24 @@ base. The ticket adds test lines and this entry. Places are those of `c68eefe9b6
 
 **The tool and its counts.** The tool is cargo-mutants 27.1.0 with `.cargo/mutants.toml`, each mutant judged by the
 tests of `tod-core`. It generates 846 mutants of the file at `c68eefe9b67e`, of which 58 are missed and 6 time out,
-and 869 with this ticket's lines. The pull request's text holds the four counts of the run and those of the lane's
-probe at the head. The cases below were each seen red over their mutants laid by hand.
+and 863 with this ticket's lines. The pull request's text takes the caught and unviable counts of that run from the
+lane's record, and the four counts at the head from the lane's probe, a run by a session that built none of the cases.
+The cases below were each seen red over their mutants laid by hand.
 
 **The cases, by function.** An assertion on a fixture stands inside the suite's helper and reads values that the
 helper built, so it asks nothing of a store. The other cases stand in `mod tests` of the file.
 
-- `IndexEntry::rows` (6): `an_index_entry_starts_at_the_least_key_of_its_kind` reads the least key of six kinds.
+- `IndexEntry::rows` (6): `an_index_entry_starts_at_the_least_key_of_its_kind` reads an entry of each of the seven
+  kinds that an entry can name, and compares the least key of the six kinds that have one.
 - `least_key_wins_one_delivery` (1): an assertion on the later insert's `created_at`.
 - `land_paged` (7): `a_paged_fixture_refuses_a_miss_on_the_last_match_of_its_first_page` fails five, and
-  `a_paged_fixture_refuses_a_miss_on_its_first_match` fails one. An assertion that the writes begin and end with a
-  match fails the seventh, `/` read as `%`.
+  `a_paged_fixture_refuses_a_miss_on_its_first_match` fails the sixth, `3573:61`, beside `3573:52` and `3573:76` of
+  those five. An assertion that the writes begin and end with a match fails the seventh, `/` read as `%`.
 - `correlation_fixture` (1) and `pending_events_of_a_task` (2): an assertion that the candidates at the odd places,
   and no others, hold a task, or a correlation id.
 - `task_fixture` (3): the same assertion on the compartment, and one on the owner and the state of each miss.
 - `longest_note` (3 missed and 3 timed out): two assertions ahead of its loop, on the bytes that a subject adds and
-  on the count of the first subjects, and one behind the loop on the bytes left to the cursor key.
+  on the bytes that the first subjects leave, and one behind the loop on the bytes left to the cursor key.
 - `source_holds_its_rules` (1): `source_rules_reject_a_stored_cursor_that_a_read_by_key_hides`.
 - `judged_pending_page` (1): `the_second_suite_catches_a_pending_page_that_repeats_its_first_row`.
 - `walk_at_the_bound_passes_a_left_event` (1):
@@ -33,7 +35,8 @@ helper built, so it asks nothing of a store. The other cases stand in `mod tests
   that it changes, on the event that lends the values and on the two changed forms fail eight.
   `the_second_suite_catches_a_stopped_handle_that_lands_a_put_of_an_event` fails the two of `5893:47`.
 - `equal_read_holds_its_rules` (3): `an_equality_fixture_refuses_a_miss_on_its_first_match` and
-  `an_equality_fixture_refuses_a_miss_on_its_last_match`, and an assertion on the last match's key.
+  `an_equality_fixture_refuses_a_miss_on_its_last_match`, and an assertion that the last match's key is the greatest
+  that the paged fixture keeps.
 - `due_read_holds_its_rules` (2): `the_second_suite_catches_a_store_that_loses_a_wait_of_the_largest_deadline`
   requires the text of the refusal, and an assertion reads the time of the largest match.
 - `due_walk_crosses_a_commit` (1): `a_due_walk_across_a_commit_catches_a_first_page_without_its_least_row` requires
@@ -81,7 +84,9 @@ for ticket 63.
 - `Transaction::is_empty` (2), `395:9` read as `false` and `395:20` with `==` read as `!=`: the change leaves open the
   loop `while self.attempt(|| self.cancel_open_waits(node))? {}` of the kernel's `cancel_task`, which commits an empty
   transaction at each turn for a task with no open wait. `invariant::i2::late_receipt_settles_after_cancel` runs that
-  loop under both changes, and `invariant::i3::first_settlement_wins` under the first; it fails under the second.
+  loop under both changes. `invariant::i3::first_settlement_wins` runs it under the first. Under the second its outcome
+  rests on the order that `TOD_SEED` draws: an order that starts with the cancel, the default seed 0 among them, leaves
+  the wait open and fails the case, and an order that settles the wait ahead of the cancel runs the loop.
   `conformance::record_store::in_memory` fails under both, and the run still waits for the tests in the loop.
 - `longest_note` (3), `4432:30`, `4433:23` and `4433:38`: the change leaves the function's own `while` tens of thousands
   of turns, each of which adds one subject and encodes the whole note. The two assertions ahead of it end the call
@@ -91,7 +96,7 @@ for ticket 63.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 generates no mutant inside the arguments of a macro.
 An operator inside `assert!`, `assert_eq!` or `matches!` is one that no run changes, in the suites and in the
-assertions added here. This ticket's suite lines add 23 mutants, on `let` lines and on one match arm. Laid by hand,
-22 of them fail a case and the deleted match arm does not compile.
+assertions added here. This ticket's suite lines add 17 mutants, on `let` lines and on one match arm. Laid by hand,
+16 of them fail a case and the deleted match arm does not compile.
 
 The files `.cargo/mutants.toml` and `.config/nextest.toml` keep their bytes, and no skip attribute is written.

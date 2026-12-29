@@ -4463,10 +4463,9 @@ fn longest_note(mint: &mut Mint) -> Note {
     let wanted = (len - 200 - empty) / each;
     let rule = "a subject adds its id's 16 bytes to the note's body";
     assert_eq!(each, subject.to_bytes().len(), "{rule}");
-    let rule = "the first subjects are as many as leave 200 bytes of the body";
-    let left = len - empty - wanted * each;
-    assert!((200..200 + each).contains(&left), "{rule}");
     note.subjects.resize(wanted, subject);
+    let rule = "the first subjects and their count of three bytes leave 198 bytes of the body and less than one subject more";
+    assert!((198..198 + each).contains(&(len - length(&note))), "{rule}");
     while length(&note) + each <= len - 140 {
         note.subjects.push(subject);
     }
@@ -5966,21 +5965,18 @@ fn pending_of_holds_its_rules(
         .iter()
         .find(|event| event.task.is_some() && event.compartment != fixture[plain].compartment)
         .expect("an event with a task in another compartment");
-    let rule = "the lent event holds a task and a correlation id";
-    assert!(
-        lent.task.is_some() && lent.correlation_id.is_some(),
-        "{rule}"
-    );
+    let rule = "the lent event holds a correlation id";
+    assert!(lent.correlation_id.is_some(), "{rule}");
     let shared = Event {
         task: lent.task,
         correlation_id: lent.correlation_id,
         compartment: lent.compartment,
         ..fixture[plain].clone()
     };
-    let rule = "the changed event holds the lent task, correlation id and compartment";
-    assert_eq!(shared.task, lent.task, "{rule}");
+    let rule = "the changed event holds the lent correlation id, and another task and compartment than the fixture's";
     assert_eq!(shared.correlation_id, lent.correlation_id, "{rule}");
-    assert_eq!(shared.compartment, lent.compartment, "{rule}");
+    assert_ne!(shared.task, fixture[plain].task, "{rule}");
+    assert_ne!(shared.compartment, fixture[plain].compartment, "{rule}");
     let held = get(store, &Key::Event(shared.id)).expect("the event to change");
     let (version, stored) = (held.version(), held.into_record());
     let rule = "the live handle puts a pending event back with another task, correlation id and compartment";
@@ -6000,9 +5996,9 @@ fn pending_of_holds_its_rules(
         compartment: lent.compartment,
         ..fixture[plain].clone()
     };
-    let rule = "the event changed again holds the lent task and compartment";
-    assert_eq!(changed.task, lent.task, "{rule}");
-    assert_eq!(changed.compartment, lent.compartment, "{rule}");
+    let rule = "the event changed again holds another task and compartment than the fixture's";
+    assert_ne!(changed.task, fixture[plain].task, "{rule}");
+    assert_ne!(changed.compartment, fixture[plain].compartment, "{rule}");
     let held = get(store, &Key::Event(changed.id)).expect("the event to change");
     let rule = "the live handle puts a pending event back with another task, correlation id and compartment";
     let transaction = put(
@@ -6056,8 +6052,6 @@ fn equal_read_holds_its_rules(
     let mut keys: Vec<Key> = candidates.iter().map(Record::key).collect();
     keys.sort();
     let (first, last) = (&keys[0], &keys[keys.len() - 2]);
-    let rule = "the last match holds the greatest key but one";
-    assert_eq!(keys.iter().nth_back(1), Some(last), "{rule}");
     let foreign = misses
         .iter()
         .map(|(record, _)| record.key())
@@ -6065,6 +6059,9 @@ fn equal_read_holds_its_rules(
         .expect("a miss of the entry's kind between two matches");
     let others: Vec<Record> = misses.iter().map(|(record, _)| record.clone()).collect();
     let paged = land_paged(store, PagedRead::With(entry), candidates, &others, foreign);
+    let greatest = paged.rows.last().map(|row| row.record().key());
+    let rule = "the last match holds the greatest key that the paged fixture keeps";
+    assert_eq!(greatest.as_ref(), Some(last), "{rule}");
     paged_read_equals_its_filter(store, &paged, name);
     let rows = read_in_pages(store, &paged.read, PageLimit::MAX, |_| {});
     for (miss, how) in &misses {
@@ -7484,12 +7481,30 @@ mod tests {
     fn an_index_entry_starts_at_the_least_key_of_its_kind() {
         let mut mint = Mint::new(Timestamp::from_millis(1), 1);
         let entries = index_fixture(&mut mint).into_iter();
+        let mut read = BTreeSet::new();
         for entry in entries.flat_map(|(_, entries)| entries) {
-            let (kind, least) = entry.rows();
-            let zeros = |key: Key| (key.kind(), key.to_bytes().iter().all(|byte| *byte == 0));
-            let minted = (kind != RecordKind::Operation).then_some((entry.kind(), true));
-            assert_eq!(least.map(zeros), minted, "{entry:?}");
+            let kind = entry.kind();
+            let wanted = match kind {
+                RecordKind::Operation => None,
+                RecordKind::SourceCursor => Some((kind, vec![0])),
+                _ => Some((kind, vec![0; 16])),
+            };
+            let (of, least) = entry.rows();
+            let least = least.map(|key| (key.kind(), key.to_bytes()));
+            assert_eq!((of, least), (kind, wanted), "{entry:?}");
+            read.insert(kind);
         }
+        let named = [
+            RecordKind::Event,
+            RecordKind::Wait,
+            RecordKind::Task,
+            RecordKind::Operation,
+            RecordKind::Link,
+            RecordKind::Claim,
+            RecordKind::SourceCursor,
+        ];
+        let rule = "the fixture holds an entry of each kind that an entry can name";
+        assert_eq!(read, BTreeSet::from(named), "{rule}");
     }
 
     /// `time_of` reads the time of the entry of the index it is asked of, against the hand-written entries of
@@ -11271,7 +11286,8 @@ mod tests {
         for _ in 0..super::SOURCE_CURSORS {
             ahead.record(RecordKind::SourceCursor, false);
         }
-        let unstored = super::source_id(&format!("{}aZ!", ahead.ascii()));
+        let stem = ahead.ascii();
+        let unstored = super::source_id(&format!("{stem}aZ!"));
         let Record::SourceCursor(mut cursor) = ahead.record(RecordKind::SourceCursor, false) else {
             unreachable!("the builder builds a cursor")
         };
@@ -11285,6 +11301,9 @@ mod tests {
         let rule = "the read by key hides the stored cursor";
         assert_eq!(faulty.get(&hidden.key()), Ok(None), "{rule}");
         source_holds_its_rules(&faulty, &worker, &stopped, &mut Mint::new(zero, 1));
+        let drawn = Key::SourceCursor(super::source_id(&format!("{stem}aZ~")));
+        let rule = "`ahead` repeats the draws that `source_holds_its_rules` makes up to its stem";
+        assert!(matches!(store.get(&drawn), Ok(Some(_))), "{rule}");
     }
 
     #[test]
@@ -11530,6 +11549,14 @@ mod tests {
         read
     }
 
+    fn land_a_miss_on(place: usize) {
+        let store = InMemoryRecordStore::new();
+        let read = waits_with_a_miss_on(place);
+        let others = [read.misses[0].0.clone()];
+        let (entry, foreign) = (PagedRead::With(read.entry), others[0].key());
+        land_paged(&store, entry, read.candidates, &others, foreign);
+    }
+
     fn judge_a_miss_on(place: usize) {
         let store = InMemoryRecordStore::new();
         let read = waits_with_a_miss_on(place);
@@ -11539,17 +11566,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "record of the read's kind lies inside the first full page")]
     fn a_paged_fixture_refuses_a_miss_on_its_first_match() {
-        let store = InMemoryRecordStore::new();
-        let read = waits_with_a_miss_on(0);
-        let others = [read.misses[0].0.clone()];
-        let (entry, foreign) = (PagedRead::With(read.entry), others[0].key());
-        land_paged(&store, entry, read.candidates, &others, foreign);
+        land_a_miss_on(0);
     }
 
     #[test]
     #[should_panic(expected = "record of the read's kind lies inside the first full page")]
     fn a_paged_fixture_refuses_a_miss_on_the_last_match_of_its_first_page() {
-        judge_a_miss_on(PAGE_BOUND);
+        // `land_paged` removes the candidate at index 1 as `gap`, so index `PAGE_BOUND` of the sorted candidates is index
+        // `PAGE_BOUND - 1` of `matching`, the last match of the first full page.
+        land_a_miss_on(PAGE_BOUND);
     }
 
     #[test]
