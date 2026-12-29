@@ -167,4 +167,12 @@ mod records {
             "each record with fields behind schema_version is a day-one record"
         );
     }
+
+    #[test]
+    fn an_id_errors_text_states_the_form_of_an_id() {
+        assert_eq!(
+            tod_core::records::IdTextError.to_string(),
+            "an id's text is 32 lowercase hexadecimal digits"
+        );
+    }
 }
