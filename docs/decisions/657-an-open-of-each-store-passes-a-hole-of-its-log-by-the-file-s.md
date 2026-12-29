@@ -84,6 +84,10 @@ Linux, `rustix` and `linux-raw-sys`, and `cargo deny check` passes.
   advices answers `index`. The file `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md` holds that cost under "The
   time of a start". This entry changes the walks of the three adapters alone.
 - The first-block test reads 256 frames of zeros by their first 12 bytes ahead of its first piece, as entry 598 has it.
+- Each walk's condition fails at the range's end. A walk whose condition holds there has no end: it reads no byte, takes
+  the empty piece for zeros, and the seek sends it back to the end. The tool `cargo-mutants` builds six such walks:
+  `past_zeros` in each of the three crates, `later_commit` in a compartment, and `later_commit` in the record store twice,
+  by `<=` and by `==`. The spool's test build lists each read, so the host's memory ends the walk there.
 
 ## The landed sentences
 
