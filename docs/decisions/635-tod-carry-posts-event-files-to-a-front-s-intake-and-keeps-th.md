@@ -11,11 +11,11 @@ holds the retired files, so a second pass posts none of them again. This is the 
 a signing proxy, and that weighing stands for this word.
 
 Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `851c01b6bb7a`. One passed it as built.
-The other voted for one change: no file is retired on the client's error line, since eight answers that are not the
-door's 400 bring the client to that line. The lead took the change in, and it is built: a refusal leaves its file, and
-the word reads no error text of the client. The read of the record by lines with a bound on one line, and the accepted
-end as round 1 of the review panel left it, stand behind that vote and go to the panel in a short second asking at the
-head that holds them.
+The other voted for one change: no file is retired on the client's error line, since answers that are not the door's 400
+bring the client to that line too. "A refusal leaves its file" lists the answers measured. The lead took the change in,
+and it is built: a refusal leaves its file, and the word reads no error text of the client. The read of the record by
+lines with a bound on one line, and the accepted end as round 1 of the review panel left it, stand behind that vote and go
+to the panel in a short second asking at the head that holds them.
 
 ## The word, the front and the caller
 
@@ -110,9 +110,10 @@ The record is the file at the directory's canonical path with `.carried` appende
 and an entry of another kind than a regular file is refused. So is a record that belongs to another user than the pass's,
 that its group or others can write, or that has a second name: its lines could be another's, and a line retires a file.
 This is read on the descriptor ahead of the lock and of any change. It does not cover a parent directory that another
-user can write, since that user can rename the record. A directory above the record that becomes a link while the word
-opens it can gain an empty file there, ahead of the refusal and of any call. The word holds an exclusive lock on the
-record for the pass.
+user can write, since that user can rename the record. It does not see a process that opened the file for writing ahead of
+a change of its owner or mode, so the page replaces such a record by a copy and does not repair it. A directory above the
+record that becomes a link while the word opens it can gain an empty file there, ahead of the refusal and of any call. The
+word holds an exclusive lock on the record for the pass.
 
 - Line 1 is `tod-carry 1 <address> <region>`. Each later line is `<outcome> <token> <path>` with one space between.
 - The outcome is `202` or `over`. The token is the BLAKE3 digest of the posted bytes (`ContentHash::of`) in 64 lowercase
@@ -129,14 +130,19 @@ record for the pass.
   are admitted for the name. A file whose whole path is above 4,095 bytes takes no open, so it is left and has no line.
   Line 1 holds the front's names, so where the pass's own line 1 is longer than 8,260 bytes, its length is the bound.
 - A line that passes the bound ends the word at `the record did not read` with no call and no byte changed, also where the
-  file is another program's.
+  file is another program's, and also where the line is line 1 of another front whose names are longer than this bound
+  admits. The page tells that one apart.
 - A record that is absent or holds no whole first line is made: line 1 and a sync of the file. So a file of another
   program at that path that ends inside the bound with no line feed loses its bytes. Each pass gives a record that it
   takes mode 0600, syncs it, so that a line which a killed pass left unsynced is synced ahead of the first call, and
-  syncs the directory that holds it. Each later line is one write and one sync ahead of the next call.
+  syncs the directory that holds it. Where one of these steps fails, the word ends at `the record did not read` with no
+  call, and a cut or a line 1 can stand by then. A sync that failed, here or at a line, is not healed by the sync of a
+  later pass. Each later line is one write and one sync ahead of the next call.
 - A last line with no line end that ends inside the bound is a cut write, whatever its bytes are. It is dropped at the
   read and cut off ahead of any append. A line whose write or sync failed is cut off at once, so the next pass posts its
-  file again. Where that cut fails too, or the pass is killed ahead of it, the line can stand unproven.
+  file again. Where that cut fails too, or the pass is killed ahead of it, a whole line can stand unproven: the next pass
+  takes it, retires its file with no post, and does not prove it. The line was written behind a 202 or for a file above
+  the bound, so what a power cut can then cost is the line and a repeat of the post.
 - A line of another form or of another outcome, or a record of another front, ends the word at status 1 with no call and
   no byte changed.
 - No pass removes a line whose write and sync succeeded.
@@ -204,11 +210,12 @@ The word opens no entry of a data directory, takes no lease and binds no socket.
 - A record's line is synced, and the 202 behind it holds across a kill of the service and claims nothing for a power cut,
   as `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` states. An event that the service's host loses
   so stays retired here until the operator moves the record away.
-- A file whose call never gets an answer ends each pass at its place, and the files behind it wait.
-- No case reads a sync without a power cut. Two builds of the ticket's probe stay green for that reason: a record line
-  written with no sync, and the directory of a new record with no sync. No case shows a failed sync, a record of another
-  user, or a name that a listing gives twice. One run of the binary with an injected failure of the record's sync cut the
-  line back, and the next pass wrote it.
+- A file whose call never gets an answer ends each pass at its place, and the files behind it wait. Where the service
+  stored its event, each pass takes one more position of the spool.
+- The case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the sync of a written
+  line, of a standing record and of its directory. It shows that each sync is asked for and that its failure is handled,
+  and nothing on a power cut. No case shows a cut that fails behind a failed sync. The case of another user's record hands
+  the check another user's number: no file of a second user was played.
 - The word did not run whole with the platform's client: the cases run it with a made client, and the client ran apart
   with the word's words and model against a loopback peer. The first run whole is the play of the page of issue 636.
 
@@ -231,6 +238,17 @@ Each is quoted whole, and each landed file keeps its bytes. Entry 381 is
   too, with no root and no lease asked.
 - Entry 381: "Narrowed: `Reader` holds two functions, `read` and `operate`, over one runner." Narrowed: it holds three,
   with `post`, over the same runner.
+- Entry 381: "And the three names are trusted as the deployment's configuration: they hold a path, an address and a
+  region, none of them a secret, and they cannot change the program or the request's body, but a wrong address receives
+  one request signed for that address's host, with the role's session token in a header and no secret key." It stands for
+  a command on a held root. Narrowed for `tod carry`: a wrong address receives one such request for each file that the
+  pass posts, with the event's bytes as its body, and a 202 with `v` 1 from it retires the file. Line 1 of the record names
+  that address, so a later pass under the right one ends with no call.
+- Entry 381, on `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "Narrowed: `operate` makes that
+  check ahead of its own write of the model, so at the start of its child the one entry under `.aws/models` is its own."
+  and "Narrowed in the same way: `operate` checks the resolved home ahead of its write, and writes the model under it
+  ahead of the start." Narrowed: `post` does the same with its own model, and writes the file `event` of the home there
+  too.
 - Entry 381: "Narrowed: the crate's role is reading referenced values and making the operator's call through the client,
   whose output it accepts up to 1,048,576 bytes; it still depends on no workspace crate and forbids unsafe code."
   Narrowed: the crate also makes the intake's call of `tod carry` through the client, with the same bound on its output.

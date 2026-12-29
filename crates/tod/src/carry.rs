@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -119,8 +119,8 @@ fn pass(
     Ok((line, ended.or(last)))
 }
 
-fn listed(directory: &Path) -> io::Result<Vec<OsString>> {
-    let (mut files, mut open) = (Vec::new(), vec![PathBuf::new()]);
+fn listed(directory: &Path) -> io::Result<BTreeSet<OsString>> {
+    let (mut files, mut open) = (BTreeSet::new(), vec![PathBuf::new()]);
     while let Some(below) = open.pop() {
         for entry in fs::read_dir(directory.join(&below))? {
             let entry = entry?;
@@ -129,12 +129,10 @@ fn listed(directory: &Path) -> io::Result<Vec<OsString>> {
             if kind.is_dir() {
                 open.push(path);
             } else if kind.is_file() && name.as_encoded_bytes().ends_with(SUFFIX.as_bytes()) {
-                files.push(path.into_os_string());
+                files.insert(path.into_os_string());
             }
         }
     }
-    files.sort_unstable();
-    files.dedup();
     Ok(files)
 }
 
@@ -175,11 +173,16 @@ struct Record {
 }
 
 impl Record {
-    fn open(directory: &Path, front: &Front, files: &[OsString]) -> Result<Self, &'static str> {
+    fn open(
+        directory: &Path,
+        front: &Front,
+        files: &BTreeSet<OsString>,
+    ) -> Result<Self, &'static str> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).create(true).mode(0o600);
         let file = opened(&mut options, &stores::beside(directory, ".carried"));
-        let file = file.and_then(private).map_err(|_| UNRECORDED)?;
+        let file = file.and_then(|file| private(file, stores::run_user()?));
+        let file = file.map_err(|_| UNRECORDED)?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNRECORDED,
@@ -220,9 +223,9 @@ impl Record {
     }
 }
 
-fn private(file: File) -> io::Result<File> {
+fn private(file: File, user: u32) -> io::Result<File> {
     let held = file.metadata()?;
-    let own = held.uid() == stores::run_user()? && held.nlink() == 1 && held.mode() & 0o022 == 0;
+    let own = held.uid() == user && held.nlink() == 1 && held.mode() & 0o022 == 0;
     own.then_some(file)
         .ok_or(io::ErrorKind::PermissionDenied.into())
 }
@@ -243,7 +246,7 @@ fn read(
     record: impl Read,
     [piece, bound]: [usize; 2],
     front: &Front,
-    files: &[OsString],
+    files: &BTreeSet<OsString>,
 ) -> Result<(u64, Ruling), &'static str> {
     let mut record = BufReader::with_capacity(piece, record);
     let (mut whole, mut ruling, mut line) = (0, Ruling::new(), Vec::new());
@@ -258,8 +261,7 @@ fn read(
         let text = str::from_utf8(text).map_err(|_| UNRECORDED)?;
         if whole > 0 {
             let (path, digest) = ruled(text).ok_or(UNRECORDED)?;
-            let listed = files.binary_search_by_key(&path.as_ref(), OsString::as_os_str);
-            if listed.is_ok() {
+            if files.contains(OsStr::new(path)) {
                 ruling.insert(path.to_owned(), digest.map(str::to_owned));
             }
         } else if named(text).ok_or(UNRECORDED)? != *front {
@@ -358,7 +360,7 @@ mod tests {
             address: "https://front.invalid/stage".to_owned(),
             region: "test-1".to_owned(),
         };
-        let files: Vec<OsString> = files.iter().map(OsString::from).collect();
+        let files: BTreeSet<OsString> = files.iter().map(OsString::from).collect();
         let mut source = Source {
             bytes,
             largest: 0,
@@ -394,7 +396,7 @@ mod tests {
         .concat();
         let whole = record.len() as u64;
         for piece in [1, 7, 16, PIECE] {
-            let files = ["a.json", "c.json", "d.json", "\u{e9}/\u{e9}.json"];
+            let files = ["\u{e9}/\u{e9}.json", "c.json", "a.json", "d.json"];
             let kept = [
                 ("a.json", Some('4')),
                 ("c.json", None),
@@ -420,8 +422,7 @@ mod tests {
         assert_eq!(read, Ok((whole, rulings([("17.json", Some('7'))]))));
         assert_eq!((largest, taken), (16, record.len()));
         let names: Vec<String> = (0..5_000).map(|at| format!("{at}.json")).collect();
-        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
-        names.sort_unstable();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let (read, ..) = found(record.as_bytes(), 16, &names);
         let kept = read.map(|(_, ruling)| ruling.len());
         assert_eq!(kept, Ok(5_000), "the control: a listing of each path");
@@ -456,6 +457,50 @@ mod tests {
             let whole = read.map(|(whole, _)| whole as usize);
             assert_eq!(whole, due, "a path of {} bytes", path.len());
         }
+    }
+
+    #[test]
+    fn a_read_that_fails_is_no_end_of_the_record_or_of_an_event() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::Other.into())
+            }
+        }
+        let whole = HEAD.to_owned() + &accepted('1', "a.json");
+        for tail in ["", "202 "] {
+            let bytes = whole.clone() + tail;
+            let (failed, ..) = found(bytes.as_bytes().chain(Failed), 16, &["a.json"]);
+            assert_eq!(failed, Err(UNRECORDED), "a failure behind {tail:?}");
+            let (ended, ..) = found(bytes.as_bytes(), 16, &["a.json"]);
+            let due = (whole.len() as u64, rulings([("a.json", Some('1'))]));
+            assert_eq!(ended, Ok(due), "the control: an end behind {tail:?}");
+        }
+        let unread = PathBuf::from(format!("/proc/{}/mem", std::process::id()));
+        let opened = opened(OpenOptions::new().read(true), &unread);
+        assert!(opened.is_ok(), "the control: the file opens");
+        assert!(
+            Event::read(&unread).is_err(),
+            "its first page is not mapped"
+        );
+    }
+
+    #[test]
+    fn a_record_of_another_user_than_the_runs_is_refused() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("its directory");
+        let case = stores::Scratch::new(root, "carry-owner").expect("a scratch directory");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let file = options.open(case.path().join("record")).expect("a record");
+        let owner = file.metadata().expect("its metadata").uid();
+        assert_eq!(stores::run_user().ok(), Some(owner));
+        let same = file.try_clone().expect("the same record");
+        assert!(private(same, owner).is_ok(), "the control: its own user");
+        let refused = private(file, owner ^ 1).map(|_| ());
+        let refused = refused.map_err(|error| error.kind());
+        assert_eq!(refused, Err(io::ErrorKind::PermissionDenied));
+        fs::remove_dir_all(case.path()).expect("the scratch directory is removed");
     }
 
     #[test]

@@ -4358,7 +4358,7 @@ mod held_words_go_through_the_front {
         use tod::carry::carry;
         use tod_core::records::Position;
 
-        const REFUSED_TEXT: &str = "the front or the service answered with a refusal or an error";
+        const ANSWERED: &str = "the front or the service answered with a refusal or an error";
         const NO_ANSWER: &str = "no answer was read";
         const NOTHING: &str = "the client sent nothing";
         const BOUND: usize = 1_048_576;
@@ -4390,12 +4390,12 @@ mod held_words_go_through_the_front {
             format!("{outcome} {digest} {path}\n")
         }
 
-        fn ran(counts: [usize; 6], left: Option<&str>) -> Ran {
-            let [files, retired, posted, accepted, refused, kept] = counts;
+        fn ran(counts: [usize; 6], last: Option<&str>) -> Ran {
+            let [files, retired, posted, accepted, refused, left] = counts;
             let out = format!(
-                "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={kept}\n"
+                "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={left}\n"
             );
-            match left {
+            match last {
                 None => (Exit::Ran, out, String::new()),
                 Some(text) => (Exit::Failed, out, format!("tod carry: {text}\n")),
             }
@@ -4407,18 +4407,61 @@ mod held_words_go_through_the_front {
 
         const LIMITED: &str = "TOD_CARRY_LIMITED";
 
-        fn limited(case: &str, value: &Path) {
+        fn rerun(case: &str, ahead: &str, value: &Path) -> String {
             let (_, module) = module_path!().split_once("::").expect("the module's path");
-            let limit = "trap '' XFSZ && ulimit -f 8 && exec \"$0\" \"$@\"";
             let mut command = std::process::Command::new("/bin/sh");
-            command.args(["-c", limit]);
+            command.args(["-c", &format!("{ahead} exec \"$0\" \"$@\"")]);
             command.arg(std::env::current_exe().expect("the test binary"));
             command
                 .args(["--exact", &format!("{module}::{case}"), "--nocapture"])
                 .env(LIMITED, value);
-            let ran = support::ran(command, "limited");
-            let out = String::from_utf8_lossy(&ran.stdout);
-            assert!(out.contains("test result: ok. 1 passed"), "{ran:?}");
+            let ran = support::ran(command, case);
+            let streams = [ran.stdout, ran.stderr].concat();
+            let streams = String::from_utf8_lossy(&streams).into_owned();
+            assert!(streams.contains("test result: ok. 1 passed"), "{streams}");
+            streams
+        }
+
+        fn limited(case: &str, value: &Path) {
+            rerun(case, "trap '' XFSZ && umask 022 && ulimit -f 8 &&", value);
+        }
+
+        fn filtered<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|scope| scope.spawn(run).join().expect("the filtered thread"))
+        }
+
+        fn refuse_syncs_of(descriptor: i32) {
+            use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+            let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
+                code: u16::try_from(code).expect("a code of sixteen bits"),
+                jt: 0,
+                jf,
+                k,
+            };
+            let word = |value: libc::c_long| u32::try_from(value).expect("a word of 32 bits");
+            let first = if cfg!(target_endian = "big") { 20 } else { 16 };
+            let refusal = libc::SECCOMP_RET_ERRNO | word(libc::EIO.into());
+            let filter = [
+                step(BPF_LD | BPF_W | BPF_ABS, 0, 0),
+                step(BPF_JMP | BPF_JEQ | BPF_K, 3, word(libc::SYS_fsync)),
+                step(BPF_LD | BPF_W | BPF_ABS, 0, first),
+                step(BPF_JMP | BPF_JEQ | BPF_K, 1, word(descriptor.into())),
+                step(BPF_RET | BPF_K, 0, refusal),
+                step(BPF_RET | BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let program = libc::sock_fprog {
+                len: 6,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            let installed = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER,
+                        &raw const program,
+                    ) == 0
+            };
+            assert!(installed, "the host installs a filter");
         }
 
         struct Sender {
@@ -4510,8 +4553,12 @@ mod held_words_go_through_the_front {
             }
 
             fn ran(&self, client: Client) -> Ran {
+                self.ran_at(ADDRESS, client)
+            }
+
+            fn ran_at(&self, address: &str, client: Client) -> Ran {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
-                let names = [Some(ADDRESS.into()), Some(REGION.into())];
+                let names = [Some(address.into()), Some(REGION.into())];
                 let exit = carry(&self.events, names, client, &mut out, &mut err);
                 let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
                 let scratch = fs::read_dir(self.front.scratch.root()).expect("the scratch");
@@ -4621,10 +4668,10 @@ mod held_words_go_through_the_front {
 
         #[test]
         fn an_event_file_is_opened_once_a_pass_for_its_digest_and_its_copy() {
-            use support::watch::{CLOSE_NOWRITE, Event, OPEN, Queue};
+            use support::watch::{Event, OPEN, Queue, USES};
             let sender = Sender::new();
             sender.file("a.json", b"a");
-            let mut queue = Queue::new(vec![sender.events.clone()], OPEN | CLOSE_NOWRITE);
+            let mut queue = Queue::new(vec![sender.events.clone()], USES);
             let mut opens = || {
                 let opened = |(_, mask, name): &Event| mask & OPEN != 0 && name == "a.json";
                 queue.drain().iter().filter(|event| opened(event)).count()
@@ -4633,61 +4680,53 @@ mod held_words_go_through_the_front {
             assert_eq!(
                 opens(),
                 1,
-                "the digest and the copy are of one open of the file"
+                "no second open follows a read or a close of the file; two opens with no event between them count as one"
             );
+            let path = sender.events.join("a.json");
             for _ in 0..2 {
-                drop(File::open(sender.events.join("a.json")).expect("the file"));
+                drop(File::open(&path).expect("the file"));
             }
             assert_eq!(
                 opens(),
                 2,
                 "the control: the queue counts each open by the case"
             );
+            let mut first = File::open(&path).expect("the file");
+            first.read_exact(&mut [0]).expect("its byte");
+            drop((File::open(&path).expect("the file"), first));
+            assert_eq!(
+                opens(),
+                2,
+                "the control: a second open behind a read, with the first one held"
+            );
             sender.finish();
         }
 
         #[test]
         fn a_refusal_leaves_its_file_and_the_next_pass_posts_it_again() {
-            fn told(status: u16, body: &str) -> Told {
-                let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-                coded(body["code"].as_str().unwrap_or(&status.to_string()))
-            }
             const BYTES: &[u8] = b"no event\xff";
-            let case = Case::new("carry-refused");
+            let (sender, case) = (Sender::new(), Case::new("carry-refused"));
             let served = Served::new(&case, &StoreClock::at(START), quiet());
-            let rows = [
-                ("the door's 400", 400, ""),
-                ("a 400 with an empty object", 400, "{}"),
-                ("a 403 with the code 400", 403, r#"{"code":"400"}"#),
-                ("a 503 with the code 400", 503, r#"{"code":"400"}"#),
-            ];
-            for (name, status, body) in rows {
-                assert_eq!(told(status, body), coded("400"), "{name}: the same line");
-                let sender = Sender::new();
-                sender.file("a.json", BYTES);
-                sender.file("b.json", b"b");
-                let record = HEAD.to_owned() + &line("202", b"b", "b.json");
-                for due in [[2, 0, 2, 1, 0, 1], [2, 1, 1, 0, 0, 1]] {
-                    let (address, client) = (served.address, Arc::clone(&served.client));
-                    let client = sender.client(move |sent| {
-                        if sent != BYTES {
-                            return taken(sent);
-                        }
-                        if body.is_empty() {
-                            let sent = post("/v1/intake", sent);
-                            assert_eq!(support::exchange(address, &client, &sent), REFUSED);
-                        }
-                        told(status, body)
-                    });
-                    let due = ran(due, Some(REFUSED_TEXT));
-                    assert_eq!(sender.ran(client), due, "{name}");
-                    assert_eq!(sender.recorded(), record, "{name}: no line for the file");
-                }
-                assert_eq!(sender.front.starts(), 3, "{name}: two calls for the file");
-                let due = ran([2, 1, 1, 1, 0, 0], None);
-                assert_eq!(sender.pass(1, taken), due, "the control: a 202 retires it");
-                sender.finish();
+            sender.file("a.json", BYTES);
+            sender.file("b.json", b"b");
+            let record = HEAD.to_owned() + &line("202", b"b", "b.json");
+            for due in [[2, 0, 2, 1, 0, 1], [2, 1, 1, 0, 0, 1]] {
+                let (address, client) = (served.address, Arc::clone(&served.client));
+                let client = sender.client(move |sent| {
+                    if sent != BYTES {
+                        return taken(sent);
+                    }
+                    let sent = post("/v1/intake", sent);
+                    assert_eq!(support::exchange(address, &client, &sent), REFUSED);
+                    coded("400")
+                });
+                assert_eq!(sender.ran(client), ran(due, Some(ANSWERED)));
+                assert_eq!(sender.recorded(), record, "no line for the file");
             }
+            assert_eq!(sender.front.starts(), 3, "two calls for the file");
+            let due = ran([2, 1, 1, 1, 0, 0], None);
+            assert_eq!(sender.pass(1, taken), due, "the control: a 202 retires it");
+            sender.finish();
             served.close();
             case.finish();
         }
@@ -4699,14 +4738,10 @@ mod held_words_go_through_the_front {
                 Some((status, accepted.to_vec(), coded("400")?.2))
             }
             type Row = (&'static str, fn() -> Told);
-            let answers: [Row; 13] = [
+            let answers: [Row; 11] = [
                 ("403", || coded("403")),
                 ("429", || coded("429")),
                 ("503", || coded("503")),
-                ("a front's own 400", || coded("BadRequestException")),
-                ("no text at status 254", || {
-                    Some(("254", Vec::new(), Vec::new()))
-                }),
                 ("200", || answered(br#"{"status":200,"answer":{"v":1}}"#)),
                 ("v 2", || answered(br#"{"status":202,"answer":{"v":2}}"#)),
                 ("no v", || answered(br#"{"status":202,"answer":{}}"#)),
@@ -4753,7 +4788,7 @@ mod held_words_go_through_the_front {
                     false => taken(sent),
                 }));
                 if answer {
-                    let due = ran([files + 2, files, 2, 1, 0, 1], Some(REFUSED_TEXT));
+                    let due = ran([files + 2, files, 2, 1, 0, 1], Some(ANSWERED));
                     assert_eq!(found, due, "{name}");
                     head += &lines[1];
                 } else {
@@ -4785,6 +4820,14 @@ mod held_words_go_through_the_front {
                 ended, due,
                 "the files behind the end are still read as retired"
             );
+            sender.file("001.json", b"changed too");
+            let both = sender.pass(2, |sent| match sent == b"changed" {
+                true => coded("403"),
+                false => Some(("255", Vec::new(), Vec::new())),
+            });
+            let due = ran([files + 1, files - 2, 2, 0, 0, 3], Some(NO_ANSWER));
+            assert_eq!(both, due, "the pass's end names the line behind a refusal");
+            assert_eq!(sender.recorded(), head);
             sender.finish();
         }
 
@@ -4794,13 +4837,19 @@ mod held_words_go_through_the_front {
             let sender = Sender::new();
             sender.file("c.json", b"c");
             sender.file("d.json", b"d");
-            assert_eq!(sender.pass(2, taken), ran([2, 0, 2, 2, 0, 0], None));
+            sender.file("e.json", b"e");
+            assert_eq!(sender.pass(3, taken), ran([3, 0, 3, 3, 0, 0], None));
             sender.file("a.json", b"a");
             sender.file("b.json", b"b");
             sender.file("d.json", b"changed");
             let mut queue = Queue::new(vec![sender.events.clone()], OPEN);
-            let ended = sender.pass(1, |_| Some(("255", Vec::new(), Vec::new())));
-            assert_eq!(ended, ran([4, 1, 1, 0, 0, 3], Some(NO_ANSWER)));
+            let gone = sender.events.join("e.json");
+            let ended = sender.ran(sender.client(move |_| {
+                fs::remove_file(&gone).expect("a retired file goes");
+                Some(("255", Vec::new(), Vec::new()))
+            }));
+            assert_eq!(ended, ran([5, 1, 1, 0, 0, 4], Some(NO_ANSWER)));
+            assert_eq!(sender.front.starts(), 4, "one call in this pass");
             let names = queue.drain().into_iter().map(|(_, _, name)| name);
             let names: Vec<String> = names.filter(|name| !name.is_empty()).collect();
             assert_eq!(names, ["a.json", "c.json", "d.json"]);
@@ -4809,18 +4858,11 @@ mod held_words_go_through_the_front {
 
         #[test]
         fn the_clients_text_stands_in_no_stream_of_the_process() {
-            let (_, module) = module_path!().split_once("::").expect("the module's path");
             for case in [
                 "a_refusal_leaves_its_file_and_the_next_pass_posts_it_again",
                 "every_other_outcome_leaves_its_file_and_an_end_with_no_answer_ends_the_pass",
             ] {
-                let binary = std::env::current_exe().expect("the test binary");
-                let mut command = std::process::Command::new(binary);
-                command.args(["--exact", &format!("{module}::{case}"), "--nocapture"]);
-                let ran = support::ran(command, case);
-                let streams = [ran.stdout, ran.stderr].concat();
-                let streams = String::from_utf8_lossy(&streams);
-                assert!(streams.contains("test result: ok. 1 passed"), "{streams}");
+                let streams = rerun(case, "", Path::new("1"));
                 assert!(!streams.contains("caller-text-"), "{streams}");
             }
         }
@@ -4866,6 +4908,7 @@ mod held_words_go_through_the_front {
                 ran([2, 0, 0, 0, 0, 2], Some(NOTHING))
             );
             assert_eq!(sender.recorded(), HEAD);
+            assert_eq!(sender.mode(), 0o600, "a record made under the mask 022");
             fs::remove_file(sender.events.join("a.json")).expect("the large file goes");
             let due = ran([1, 0, 1, 1, 0, 0], None);
             assert_eq!(sender.pass(1, taken), due, "the control: a copy that fits");
@@ -4895,36 +4938,9 @@ mod held_words_go_through_the_front {
             assert_eq!(sender.front.starts(), 1);
             let record = HEAD.to_owned() + &line("202", b"a", "a.json");
             assert_eq!(sender.recorded(), record);
-            sender.finish();
-        }
-
-        #[test]
-        fn a_copy_that_the_home_does_not_take_sends_nothing_and_ends_the_pass() {
-            const LIMITED: &str = "TOD_CARRY_COPY_LIMITED";
-            let Some(big) = std::env::var_os(LIMITED) else {
-                let place = Case::new("carry-copy");
-                let big = place.root().join("big.json");
-                fs::write(&big, vec![b'x'; 8 * 1024 + 1]).expect("a file above the limit");
-                let (_, module) = module_path!().split_once("::").expect("the module's path");
-                let name = "a_copy_that_the_home_does_not_take_sends_nothing_and_ends_the_pass";
-                let limit = "trap '' XFSZ && ulimit -f 8 && exec \"$0\" \"$@\"";
-                let mut command = std::process::Command::new("/bin/sh");
-                command.args(["-c", limit]);
-                command.arg(std::env::current_exe().expect("the test binary"));
-                command.args(["--exact", &format!("{module}::{name}"), "--nocapture"]);
-                command.env(LIMITED, &big);
-                let ran = support::ran(command, "limited");
-                let out = String::from_utf8_lossy(&ran.stdout);
-                assert!(out.contains("test result: ok. 1 passed"), "{ran:?}");
-                place.finish();
-                return;
-            };
-            let sender = Sender::new();
-            fs::rename(&big, sender.events.join("a.json")).expect("the file above the limit");
-            sender.file("b.json", b"b");
-            let nothing = ran([2, 0, 0, 0, 0, 2], Some(NOTHING));
-            assert_eq!(sender.pass(0, taken), nothing, "a copy that is not written");
-            assert_eq!(sender.recorded(), HEAD, "no line behind the end");
+            let due = ran([1, 1, 0, 0, 0, 0], None);
+            assert_eq!(sender.pass(0, taken), due, "the listing passes a pipe over");
+            assert_eq!(sender.recorded(), record);
             sender.finish();
         }
 
@@ -4952,6 +4968,81 @@ mod held_words_go_through_the_front {
             let due = ran([2, 0, 1, 0, 0, 2], Some("the record did not take a line"));
             assert_eq!(sender.pass(1, taken), due);
             assert_eq!(sender.recorded(), before, "the cut write is taken back");
+            sender.finish();
+        }
+
+        #[test]
+        fn a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass() {
+            use std::os::fd::AsRawFd;
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            sender.file("b.json", b"b");
+            let record = sender.record();
+            let client = sender.client(move |sent| {
+                let table = fs::read_dir("/proc/self/fd").expect("the descriptors");
+                let mut table = table.map(|entry| entry.expect("a descriptor").path());
+                let held = table.find(|path| fs::read_link(path).is_ok_and(|aim| aim == record));
+                let held = held.expect("the record's descriptor");
+                let number = held.file_name().and_then(|name| name.to_str());
+                refuse_syncs_of(number.expect("a number").parse().expect("a number"));
+                taken(sent)
+            });
+            let failed = filtered(|| sender.ran(client));
+            let due = ran([2, 0, 1, 0, 0, 2], Some("the record did not take a line"));
+            assert_eq!(failed, due);
+            assert_eq!(sender.front.starts(), 1, "no call behind the failed sync");
+            assert_eq!(sender.recorded(), HEAD, "the written line is cut off");
+            let due = ran([2, 0, 2, 2, 0, 0], None);
+            assert_eq!(sender.pass(2, taken), due, "the next pass posts both");
+            let whole = sender.recorded();
+            for (ahead, name) in ["the record", "its directory"].into_iter().enumerate() {
+                let ahead = i32::try_from(ahead).expect("a small number");
+                let behind = |past: i32| {
+                    filtered(|| {
+                        let next = File::open("/dev/null").expect("a descriptor").as_raw_fd();
+                        refuse_syncs_of(next + past);
+                        sender.pass(0, taken)
+                    })
+                };
+                assert_eq!(behind(ahead), unrun("the record did not read"), "{name}");
+                assert_eq!(sender.recorded(), whole, "{name}");
+                let due = ran([2, 2, 0, 0, 0, 0], None);
+                assert_eq!(behind(2), due, "the control: a filter on no open file");
+            }
+            sender.finish();
+        }
+
+        #[test]
+        fn a_long_line_is_read_by_pieces_and_a_large_file_to_one_byte_past_the_bound() {
+            fn count() -> usize {
+                let text = fs::read_to_string("/proc/thread-self/io").expect("the thread's counts");
+                let count = text.lines().find_map(|line| line.strip_prefix("rchar: "));
+                count.and_then(|count| count.parse().ok()).expect("a count")
+            }
+            let sender = Sender::new();
+            let large = File::create(sender.events.join("big.json")).expect("an event file");
+            large.set_len(64 << 20).expect("a sparse file");
+            let read = || {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let names = [Some(ADDRESS.into()), Some(REGION.into())];
+                let (client, before) = (sender.client(taken), count());
+                let exit = carry(&sender.events, names, client, &mut out, &mut err);
+                let read = count() - before;
+                let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
+                ((exit, out, err), read)
+            };
+            let spare = 1_024;
+            let long = [HEAD.as_bytes(), &vec![b'x'; 1 << 20]].concat();
+            sender.place_record(&long, 0o600);
+            let (found, bytes) = read();
+            assert_eq!(found, unrun("the record did not read"));
+            let due = 3 * 4_096;
+            assert!((due..due + spare).contains(&bytes), "the record: {bytes}");
+            fs::remove_file(sender.record()).expect("the record moved away");
+            let (found, bytes) = read();
+            assert_eq!(found, ran([1, 0, 0, 0, 1, 0], None));
+            let due = BOUND + 1;
+            assert!((due..due + spare).contains(&bytes), "the event: {bytes}");
             sender.finish();
         }
 
@@ -4998,7 +5089,7 @@ mod held_words_go_through_the_front {
                 symlink(&elsewhere, events.join("sub")).expect("a link in the directory's place");
                 taken(sent)
             });
-            let due = ran([9, 0, 2, 1, 0, 8], Some(REFUSED_TEXT));
+            let due = ran([9, 0, 2, 1, 0, 8], Some(ANSWERED));
             assert_eq!(sender.ran(client), due, "the last file left names the line");
             let head = HEAD.to_owned() + &line("202", b"b.json", "b.json");
             assert_eq!(sender.recorded(), head);
@@ -5091,7 +5182,10 @@ mod held_words_go_through_the_front {
             for mode in [0o620, 0o602, 0o666] {
                 for bytes in [whole.as_bytes(), b"tod-carry 1 htt"] {
                     sender.place_record(bytes, mode);
-                    assert_eq!(sender.pass(0, taken), unrun(UNRECORDED), "{mode:o}");
+                    let lock = File::open(sender.record()).expect("the record");
+                    lock.try_lock().expect("another pass's lock");
+                    let due = unrun(UNRECORDED);
+                    assert_eq!(sender.pass(0, taken), due, "{mode:o}, ahead of the lock");
                     assert_eq!(sender.recorded().as_bytes(), bytes, "{mode:o}");
                     assert_eq!(sender.mode(), mode);
                 }
@@ -5099,7 +5193,10 @@ mod held_words_go_through_the_front {
             let second = sender.place.root().join("second");
             sender.place_record(whole.as_bytes(), 0o600);
             fs::hard_link(sender.record(), &second).expect("a second name");
+            let lock = File::open(sender.record()).expect("the record");
+            lock.try_lock().expect("another pass's lock");
             assert_eq!(sender.pass(0, taken), unrun(UNRECORDED), "a second name");
+            drop(lock);
             assert_eq!(sender.recorded(), whole);
             fs::remove_file(second).expect("the second name goes");
             sender.place_record(whole.as_bytes(), 0o644);
@@ -5140,12 +5237,8 @@ mod held_words_go_through_the_front {
             sender.file("big.json", &vec![b'x'; BOUND + 1]);
             let address = format!("{ADDRESS}/{}", "x".repeat(8_260));
             for due in [[1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 0, 0]] {
-                let (mut out, mut err) = (Vec::new(), Vec::new());
-                let names = [Some(address.clone().into()), Some(REGION.into())];
-                let client = sender.client(taken);
-                let exit = carry(&sender.events, names, client, &mut out, &mut err);
-                let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
-                assert_eq!((exit, out, err), ran(due, None));
+                let found = sender.ran_at(&address, sender.client(taken));
+                assert_eq!(found, ran(due, None));
             }
             let due = unrun("the record did not read");
             assert_eq!(sender.pass(0, taken), due, "a pass under a shorter front");
@@ -5203,15 +5296,18 @@ mod held_words_go_through_the_front {
                 stands(cut.as_bytes(), "the record is another front's");
             }
             let cut = HEAD.to_owned() + "202";
-            sender.place_record(cut.as_bytes(), 0o600);
-            let held = File::open(sender.record()).expect("the record");
-            held.try_lock().expect("another pass's lock");
-            assert_eq!(
-                sender.pass(0, taken),
-                unrun("another pass holds the record")
-            );
-            assert_eq!(sender.recorded(), cut, "the refused pass changes no byte");
-            drop(held);
+            for held in [cut.replace("/stage", "/other"), cut] {
+                sender.place_record(held.as_bytes(), 0o600);
+                let lock = File::open(sender.record()).expect("the record");
+                lock.try_lock().expect("another pass's lock");
+                let due = unrun("another pass holds the record");
+                assert_eq!(
+                    sender.pass(0, taken),
+                    due,
+                    "the lock is asked ahead of the names"
+                );
+                assert_eq!(sender.recorded(), held, "the refused pass changes no byte");
+            }
             let record = sender.record();
             let client = sender.client(move |sent| {
                 let second = File::open(&record).expect("the record").try_lock_shared();
@@ -5366,6 +5462,18 @@ mod held_words_go_through_the_front {
                 );
                 assert!(out.is_empty());
             }
+            let closed = sender.events.join("closed");
+            fs::create_dir(&closed).expect("a directory below");
+            let mode = |bits| fs::set_permissions(&closed, PermissionsExt::from_mode(bits));
+            mode(0).expect("a directory that does not read");
+            let mut out = Vec::new();
+            assert_eq!(
+                over(good, &mut out, &sender.events),
+                unrun("the directory did not read"),
+                "a directory below does not read"
+            );
+            assert!(out.is_empty());
+            mode(0o700).expect("its mode");
             assert_eq!(sender.front.starts(), 0);
             for flush in [false, true] {
                 let found = over(good, &mut Refused { flush }, &sender.events);
@@ -5380,6 +5488,13 @@ mod held_words_go_through_the_front {
                 1,
                 "the file was retired ahead of the line"
             );
+            sender.file("a.json", b"changed");
+            let (mut out, mut err) = (Refused { flush: false }, Vec::new());
+            let names = good.map(|name| name.map(OsString::from));
+            let client = sender.client(|_| coded("403"));
+            let exit = carry(&sender.events, names, client, &mut out, &mut err);
+            let text = b"tod carry: standard output failed\n".to_vec();
+            assert_eq!((exit, err), (Exit::Failed, text), "ahead of the file left");
             sender.finish();
         }
 

@@ -1690,6 +1690,24 @@ const EVENT_CALL: &str = "/bin/cat \"$HOME/event\" > \"{root}/event\"\n/bin/cat 
 
 #[test]
 fn post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_text() {
+    const CASE: &str =
+        "post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_text";
+    const MASKED: &str = "TOD_READS_MASKED";
+    if std::env::var_os(MASKED).is_none() {
+        let ran = Command::new("/bin/sh")
+            .args(["-c", "umask 022 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", CASE, "--nocapture"])
+            .env(MASKED, "1")
+            .output()
+            .expect("the case's child starts");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && out.contains("test result: ok. 1 passed"),
+            "the case passes under the mask 022: {out}"
+        );
+        return;
+    }
     let scratch = Scratch::new("intake-words");
     let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/cwd /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n/usr/bin/stat -L -c %a \"$HOME/event\" > \"{root}/modes\"\necho told >&2\n";
     let client = scratch.client("client", &[report, EVENT_CALL, CALL, "exit 254\n"].concat());
@@ -1800,6 +1818,20 @@ fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
         assert_eq!(post(&marked).err(), Some(Fault::Home), "{name}");
         assert_eq!(entries(), 1, "{name}: the entry stays and stands alone");
         fs::remove_dir(&held).expect("the entry removed");
+    }
+    let (held, target) = (scratch.own("home/event"), scratch.own("target"));
+    fs::write(&target, b"kept").expect("a file outside the home");
+    for linked in [false, true] {
+        match linked {
+            true => std::os::unix::fs::symlink(&target, &held).expect("a link"),
+            false => fs::write(&held, b"kept").expect("a file"),
+        }
+        assert_eq!(post(&marked).err(), Some(Fault::Home), "a link: {linked}");
+        assert_eq!(entries(), 1, "the entry stays and stands alone");
+        let aim = fs::read_link(&held).ok();
+        assert_eq!(aim, linked.then(|| target.clone()));
+        assert_eq!(fs::read(&held).expect("its bytes"), b"kept");
+        fs::remove_file(&held).expect("the entry removed");
     }
     assert!(
         !scratch.path("marker").exists(),
