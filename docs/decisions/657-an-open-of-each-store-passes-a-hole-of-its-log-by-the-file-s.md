@@ -1,14 +1,15 @@
 # An open of each store passes a hole of its log by the file system's answer
 Area: SQLite record store
 
-An open of the record store, an open of the spool and a compartment's first use pass a hole of the log with no read of
-it, in the first-block test and in the walk for a later commit. No answer changes. This entry completes three entries,
-and "The landed sentences" quotes each sentence of them that it ends. Issue 657 holds the rule under package 1, "Records
-and store" (#19).
+An open of the record store, an open of the spool and a compartment's first use pass a hole of the log, in the
+first-block test and in the walk for a later commit. They read the piece of zeros that leads to the hole and no piece
+that lies inside it behind that one. No answer changes. This entry completes three entries, and "The landed sentences"
+quotes each sentence of them that it ends. Issue 657 holds the rule under package 1, "Records and store" (#19).
 
 The code is five functions, called walks here. `past_zeros` stands in `crates/tod-store-sqlite/src/lib.rs`, in
 `crates/tod-blob-fs/src/write.rs` and in `crates/tod-intake-spool/src/lib.rs`, and `later_commit` in the first two. The
-spool's `walk` has had the same rule since entry 587.
+spool's `walk` passes a hole since entry 587 and keeps its form: where the next data stands past its range and inside
+the last piece, it reads that piece of zeros too.
 
 ## The rule
 
@@ -57,8 +58,9 @@ Linux, `rustix` and `linux-raw-sys`, and `cargo deny check` passes.
 - A range of written zeros is read piece by piece, so it costs by its length.
 - A file system that gives no answer to the seek, or that calls the whole file data, has every piece read.
 - The walks trust the file system's answer. One that answers "no data" over written bytes makes an open pass where the
-  walk that reads every piece refuses. The case of each crate writes its data with no sync and reads that the file system
-  answers data for it.
+  walk that reads every piece refuses. A cache that still holds bytes over a range which the file system reports as a
+  hole, as a failed writeback might leave, would be such a case: not laid. The case of each crate writes its data with no
+  sync and reads that the file system answers data for it.
 - A log that is cut under the step's write lock, behind the read of its length, ends the walk at a hole that reaches the
   new end. The walk that reads every piece answered a failed read there. No writer of the engine cuts the log under that
   lock.
@@ -76,7 +78,7 @@ hole.
 
 ### Entry 598, on the first block
 
-- Lines 201 to 202: "What stays is a limit: a start over a log with such a hole takes the times below ahead of its refusal
+- Line 201: "What stays is a limit: a start over a log with such a hole takes the times below ahead of its refusal
   or its open." Ended: those times are now of a hole on a file system that gives no answer, and of written zeros.
 - Lines 204 to 205: "In the pieces of rule 3 it takes seconds to about two minutes, by the frame's size." Ended in the same
   way: a hole that the file system reports costs one piece and one seek.
@@ -89,5 +91,8 @@ hole.
 
 ### Entry 588, on a compartment's first use
 
+- Lines 94 to 96: "No frame of a finished commit holds such salts, so a walk there could refuse nothing, and over a log
+  that is one hole up to the frame bound it would read 144 GB." Its last clause ends: a walk there would now read one piece
+  of such a hole. It stands that the walk could refuse nothing there, and the block runs none.
 - Line 98: "Behind the engine's own header the walk reads each frame, a hole's too." Ended: behind a piece of zeros the
   walk passes the pieces of a hole. The condition on the header's magic, which that paragraph gives, stands.

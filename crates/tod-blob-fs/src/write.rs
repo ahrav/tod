@@ -601,7 +601,7 @@ pub(crate) fn later_commit(
         }
         at += piece as u64;
         if *read == blank[..read.len()] {
-            at = behind_zeros(log, at, behind.end, piece as u64);
+            at = next_piece(log, at, behind.end, piece as u64);
         }
     }
     Ok(false)
@@ -612,7 +612,7 @@ fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
 }
 
 /// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
-/// EOF. When the default `next_data` returns `Errno::NOSYS`, `behind_zeros` returns the offset `next`.
+/// EOF. When the default `next_data` returns `Errno::NOSYS`, `next_piece` returns the offset `next`.
 pub(crate) trait Log: FileExt {
     fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
         Err(rustix::io::Errno::NOSYS)
@@ -625,11 +625,12 @@ impl Log for File {
     }
 }
 
-/// When `next_data(next)` finds data before `end`, `behind_zeros` returns the start of the piece containing that data.
+/// When `next_data(next)` finds data before `end`, `next_piece` returns the start of the piece containing that data.
 /// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
-/// returns `Errno::NXIO`, `behind_zeros` returns `end`. After any other error, it returns `next`.
-/// A hole reads as zeros, so skipping its whole pieces keeps the results of `past_zeros` and `later_commit`.
-fn behind_zeros(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
+/// returns `Errno::NXIO`, `next_piece` returns `end`. After any other error, it returns `next`.
+/// When a reported hole reads as zeros, `later_commit` can skip whole pieces: before calling `next_piece`,
+/// `later_commit` processes one zero piece, setting its three sums to 0 and `on_mark` to `OnMark::OwnCommit`.
+fn next_piece(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
     match log.next_data(next) {
         Ok(data) if data < end => next + data.saturating_sub(next) / each * each,
         Ok(_) | Err(rustix::io::Errno::NXIO) => end,
@@ -678,6 +679,7 @@ pub(crate) fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
 pub(crate) fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<u64> {
     let mut piece = vec![0; PIECE];
     let (blank, mut at) = (piece.clone(), within.start);
@@ -689,7 +691,7 @@ pub(crate) fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
-        at = behind_zeros(log, at + PIECE as u64, within.end, PIECE as u64);
+        at = next_piece(log, at + PIECE as u64, within.end, PIECE as u64);
     }
     Ok(within.end)
 }

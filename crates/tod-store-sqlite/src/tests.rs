@@ -12627,18 +12627,18 @@ mod directory_sync {
             #[test]
             fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
                 const DATA: u64 = BEHIND + 100 * FRAME as u64;
-                const MIB: u64 = 1 << 20;
+                const LAST: u64 = DATA + (4 << 20);
                 let dir = fresh("passed-hole");
                 fs::create_dir(&dir).expect("make the directory");
                 let path = log(&dir);
                 let passes = over_a_hole(&path, 1 << 20, |log, within| {
                     crate::past_zeros(log, within).expect("read the log")
                 });
-                let zeros = &[vec![0; 1 << 20], vec![8]].concat();
+                let parts: Writes = &[(DATA, &[0; 1 << 20]), (LAST, &[8])];
                 passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
                 passes(DATA, &[], DATA, &[0]);
                 passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
-                passes(DATA + MIB + 1, &[(DATA, zeros)], DATA + MIB, &[0, 66, 67]);
+                passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
                 let (made, _) = made(false, FRAME, "XFFxFF");
                 let head = made.first_chunk().expect("the log's header");
                 let span = (1 << 20) / FRAME * FRAME;
@@ -12646,12 +12646,8 @@ mod directory_sync {
                     crate::later_commit(log, behind, FRAME as u64, head, [0, 0])
                 });
                 let commits = &made[at(3)..];
-                passes(
-                    DATA + commits.len() as u64,
-                    &[(DATA, commits)],
-                    Ok(true),
-                    &[0, 66],
-                );
+                let end = DATA + commits.len() as u64;
+                passes(end, &[(DATA, commits)], Ok(true), &[0, 66]);
                 passes(DATA, &[], Ok(false), &[0]);
                 let failing = (BEHIND - (65 * span + FRAME) as u64, &made[at(0)..at(1)]);
                 let chained = (BEHIND, &made[at(1)..at(2)]);

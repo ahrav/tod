@@ -14768,6 +14768,7 @@ mod a_first_block_not_as_written {
         use std::os::unix::fs::FileExt;
         const MIB: u64 = 1 << 20;
         const DATA: u64 = 70 * MIB + 400_000;
+        const LAST: u64 = DATA + 4 * MIB;
         let mut case = case("first-block-hole");
         let path = case.file(case.path().join("log"));
         let passes = |end: u64, writes: &[(u64, &[u8])], answer: u64, read: &[u64]| {
@@ -14793,11 +14794,11 @@ mod a_first_block_not_as_written {
                 assert_eq!(positioned(), expected, "to {end}; a failed seek: {fault:?}");
             }
         };
-        let zeros = &[vec![0; 1 << 20], vec![8]].concat();
+        let parts: &[(u64, &[u8])] = &[(DATA, &[0; 1 << 20]), (LAST, &[8])];
         passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
         passes(DATA, &[], DATA, &[0]);
         passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
-        passes(DATA + MIB + 1, &[(DATA, zeros)], DATA + MIB, &[0, 66, 67]);
+        passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
         case.remove();
     }
 
