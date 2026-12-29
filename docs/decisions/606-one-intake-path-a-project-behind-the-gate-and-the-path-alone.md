@@ -36,7 +36,7 @@ One value, `serve::wire::Gated`, holds the door's projects: the service makes it
 list, in the pass that takes the gate's words, and the door alone takes it. So the place in the action is the place in the
 list. A place that the door's list does not hold reads 503 with 0 bytes behind the read of the body, and the door appends
 nothing. `endpoints::handler` passes the empty value, so behind a gate that was built with words it answers 503 on each
-project's path.
+project's path. Beside an unwired gate the service makes the list and leaves it full, and that gate admits no request.
 
 | Body on a project's path | Source | Key |
 |---|---|---|

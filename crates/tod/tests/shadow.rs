@@ -310,6 +310,7 @@ fn shadow_child() {
         entropy,
         reader,
         listener,
+        projects: _,
         lock,
     } = wired(2);
     let mut live = live;
