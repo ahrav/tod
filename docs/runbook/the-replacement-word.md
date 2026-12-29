@@ -3,10 +3,13 @@
 ## The state
 
 `tod status <data>` on a stopped root prints a line that opens with `spool source=intake` and holds `range=low` or
-`range=ended` (`range`, `crates/tod/src/serve/status.rs`): the spool's positions run out, and at `ended` every post is
-refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). `tod replace-spool <data>` puts a new spool in place. This
-file is for the word's ends at status 1 or 3, each with one line `tod replace-spool: <text>` on standard error, and for a
-name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of a word in milliseconds.
+`range=ended` (`range`, `crates/tod/src/serve/status.rs`): the spool's positions run out, and at `ended` every post that is
+stored under that source is refused (`EXHAUSTED`, `crates/tod-intake-spool/src/lib.rs`). Each source has a range of its
+own. On a root that holds projects a line `spool source=<label> ... project=<name>` can read `range=low` or `range=ended`
+while the line of `intake` reads `range=open`, and at `ended` every bundle on that project's path is refused.
+`tod replace-spool <data>` puts a new spool in place. This file is for the word's ends at status 1 or 3, each with one line
+`tod replace-spool: <text>` on standard error, and for a name `spool-next-<ms>` left under `<data>`. `<ms>` is the time of
+a word in milliseconds.
 
 **An empty 503 does not identify the cause.** `unappended` returns the same empty 503 for every append error
 (`crates/tod/src/serve/endpoints/intake.rs`), including an exhausted range. A healthy service with a stale source and
@@ -15,7 +18,10 @@ root's `range` reading above to identify exhausted positions.
 
 In the measured size-limit case, a known read transaction held the record log. What tells such a hold:
 `<data>/records/store.db-wal` stands at 256 MiB (268,435,456 bytes, or a little above) from look to look, while `pending`
-of the health document (`GET /v1/health`) stands still and its `host_ms` ages. If the same transaction is confirmed
+of the health document (`GET /v1/health`) stands still and its `host_ms` ages. The health document lists `intake` alone,
+and on a configured service `triage` and `intake`. A project's figures stand in two lines of the operator's `status`,
+which its label joins: `pending` in the line that opens with `source=<label>` and names no project, and `unread`, `range`
+and the failed append in the line `spool source=<label> ... project=<name>`. If the same transaction is confirmed
 in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
 engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
@@ -62,7 +68,8 @@ row "The pages played again" of that file). On a configured root `range=open` re
     tod replace-spool "$data"
 
 The word takes the lease itself, so run it without `flock`. Good end: status 0 with one line on standard output that opens
-with `spool source=intake` and holds `retired=spool-retired-<ms> found=<list>`. `found=` lists the names under `<data>`
+with `spool source=intake` and holds `retired=spool-retired-<ms> found=<list>`. On a root that holds projects one further
+line for each opens with `spool source=<label>` and ends with `project=<name>`. `found=` lists the names under `<data>`
 that opened with `spool-` ahead of the word, and an empty list prints as `found=-`. Read each `spool-next-<ms>` in it by
 step 3. Then start the unit by step 7 of `a-start-refused-by-the-word-rows.md`; at a refused start, stop. Where `found=`
 held a `spool-next-<ms>`, return here after the health check. Where it held none, the procedure ends at the health check,
@@ -75,7 +82,8 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | Status | Text behind `tod replace-spool: ` | Place | Act |
 |---|---|---|---|
 | 3 | `the root is not stopped: another process holds its lease` | `main`, `crates/tod/src/main.rs` | End the holder. Where it is the unit's main process, that is the stop of step 1 of `a-start-refused-by-the-word-rows.md`. With root's rights `fuser -v "$data"` names it; without them read the unit's main process by the two commands of `README.md`. Run the word again. |
-| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
+| 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and read `unread=0` in the line `spool source=intake` of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
+| 1 | `deliveries of the spool's source <source> are not acknowledged (acknowledged=<acked> last=<last>); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool`, where `<source>` is `triage`, or a project's label with ` project=<name>` behind `last=<last>` | `replaced` | Note `acknowledged` for the source that the line names, and keep one note for each source that a word of this act names. Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, take step 1 again, and run the word again. The word's answer is the end: this act is done when the word no longer prints this text. At this text again with a higher `acknowledged` than that source's note, or with a source that has no note, write the figure down and take the act again. At the same `acknowledged` as that source's note, stop. `last` less `acknowledged` does not show progress, since posts and, under `triage`, job results raise `last` while the unit runs. For the same reason this text can come again behind each stop while senders post. Where you can, ask the senders to keep new posts for a later send ahead of the stop. Between two words the line `spool source=<label> ... project=<name>` of `env -u TOD_FRONT_FOR tod status "$data"` shows a project's `unread`, and `unread=0` there does not prove the acknowledgement. `triage` has no `spool` line, and the line of `intake` says nothing about this text. This row was not played on a host. |
 | 1 | `the spool's whole range is left (left=<n>); nothing is to replace` | `replaced` | None: the spool is new. Read a name in `found=` by step 3, then start the unit. Do not run the word again. |
 | 1 | `the stores did not open: spool: <data>/spool: hold the live spool failed with code 0` | `LIVE`, `crates/tod-intake-spool/src/lib.rs` | A program holds the spool's lock, and no name was made. End the program, which the command of step 1 names. Run the word again. At a start this line has a second cause, an absent `spool/spool.lock`: `a-start-refused-by-the-word-rows.md` gives it with its remedy under "The line of a refusal" of step 5. The replacement word was not run on such a root. |
 | 1 | `the stores did not open: spool: <data>/spool: read the application id, the layout number and the base failed with code 5` | `CHECK`, `crates/tod-intake-spool/src/lib.rs` | A program holds `spool.db` open beside a spool's log that holds bytes, on a host that proves no lease. No name was made. End the program, and run the word again only behind the good end of step 1. This row rests on a case of the spool's adapter and was not played on a host. |
@@ -92,9 +100,12 @@ absent log. Where the read completed with root's rights and names no process, ru
 line again stop (not played).
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
-stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md` or in
-`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`, which holds the texts on a project's
-source and on the source cursors.
+stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`; in
+`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` where it names `TOD_PROJECTS`, also
+where it names `triage` beside it; in
+`docs/decisions/550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md` where it names `triage` alone; or in
+`docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md` where it names a project's label or
+the stored projects.
 
 ## 3. A name `spool-next-<ms>`
 

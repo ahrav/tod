@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
+use tod_core::records::SourceId;
 
 use super::Stops;
 use super::args::Region;
@@ -500,7 +502,7 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    route: Arc<std::sync::Mutex<[Route; 2]>>,
+    route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
 }
@@ -511,7 +513,8 @@ struct Route {
     since_ms: Option<u64>,
 }
 
-type Failure = (Option<PortErrorKind>, Option<u64>);
+/// `Failure` pairs one source's `kind` with its `since_ms` timestamp, in that order.
+pub type Failure = (Option<PortErrorKind>, Option<u64>);
 
 impl Shown {
     #[must_use]
@@ -526,19 +529,20 @@ impl Shown {
 
     /// Both return values reflect the same route snapshot.
     #[must_use]
-    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
-        let route = held(&self.route)[route::Source::Held as usize];
+    pub fn failure(&self, source: &SourceId) -> Failure {
+        let route = held(&self.route).get(source).copied().unwrap_or_default();
         (route.kind, route.since_ms)
     }
 
-    pub(super) fn fail(&self, source: route::Source, kind: Option<PortErrorKind>) {
-        held(&self.route)[source as usize].kind = kind;
+    pub(super) fn fail(&self, source: &SourceId, kind: Option<PortErrorKind>) {
+        held(&self.route).entry(source.clone()).or_default().kind = kind;
     }
 
     /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
     /// `route.kind` is `None`, `sample` clears `route.since_ms`.
-    pub(super) fn sample(&self, source: route::Source, at_ms: Option<u64>) -> Failure {
-        let route = &mut held(&self.route)[source as usize];
+    pub(super) fn sample(&self, source: &SourceId, at_ms: Option<u64>) -> Failure {
+        let mut routes = held(&self.route);
+        let route = routes.entry(source.clone()).or_default();
         route.since_ms = route.kind.and(route.since_ms.or(at_ms));
         (route.kind, route.since_ms)
     }

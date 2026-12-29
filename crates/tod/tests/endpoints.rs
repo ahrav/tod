@@ -2712,6 +2712,7 @@ mod figures_of_a_pass {
             entropy,
             reader,
             listener,
+            projects: wire::Gated::default(),
             lock,
         };
         recursored(&wired, |cursor| cursor.pending_after_ms = BOUND);
