@@ -64,7 +64,7 @@ pub struct Stepper {
     sources: Vec<Source>,
     /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
     worker_sources: Vec<SourceId>,
-    stored: Vec<(String, SourceId)>,
+    pub(super) stored: projects::Roster,
     more: bool,
     seeking: bool,
     passes: u64,
@@ -169,8 +169,9 @@ impl Stepper {
         self.figures_of(&Source::Held.id(), Parent::Absent, spool, refused)
     }
 
-    /// `Board::new` and `Board::post` list the projects that the last successful `list_projects` stored. `for_projects`
-    /// initializes `stored` to an empty list.
+    /// `Board::new` and `Board::post` list the projects of `stored`. `for_projects` initializes `stored` to an empty
+    /// list. A successful `list_projects` replaces `stored`. When `named` is true and `projects::gain_roster_locked`
+    /// succeeds, `served` replaces `stored` with the returned roster.
     ///
     /// # Errors
     ///

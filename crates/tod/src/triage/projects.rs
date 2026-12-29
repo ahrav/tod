@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
 use tod_core::records::{Alias, Key, Scope, ScopeId, SourceId};
@@ -19,6 +21,12 @@ pub(crate) fn named(text: &str) -> bool {
     let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
     text.split_once('/')
         .is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+pub(super) fn tabled(pairs: &[(ScopeId, String)]) -> bool {
+    let (mut ids, mut names) = (BTreeSet::new(), BTreeSet::new());
+    let mut own = pairs.iter();
+    pairs.len() <= MOST && own.all(|(id, name)| named(name) && ids.insert(id) && names.insert(name))
 }
 
 pub(crate) fn landed() -> [SourceId; 2] {
@@ -66,7 +74,13 @@ pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
                 "a stored project's scope {scope}, its parent or its one name did not read"
             ))
         })?;
-        scopes.push((cursor.scope, name.to_owned()));
+        let scope = cursor.scope;
+        if scopes.iter().any(|(id, own)| *id == scope || own == name) {
+            return Err(unread(&format!(
+                "a stored project's scope id or name stands twice, at scope {scope}"
+            )));
+        }
+        scopes.push((scope, name.to_owned()));
     }
     if scopes.len() > MOST {
         return Err(crowded());

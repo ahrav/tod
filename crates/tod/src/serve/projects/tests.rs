@@ -654,6 +654,83 @@ fn counting(root: &Root, fault: Fault) -> Arc<Rig> {
 const CUT: &str = "the store holds more source cursors than a start admits";
 
 #[test]
+fn a_gain_hands_back_each_stored_and_each_gained_project_in_the_order_of_the_names() {
+    let (upper, last) = (("acme/Beta", 1), ("acme/beta", 30));
+    let root = Root::new();
+    assert_eq!(root.gain(&[last]).0, Ok(()));
+    let gain = |grant: Grant| {
+        let rig = counting(&root, (Method::Commit, 1, grant));
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+        let (ids, list) = (
+            (&*ports.clock, &*ports.entropy),
+            projects(&[A, last, upper]),
+        );
+        let roster = super::gain_roster_locked(&*ports.record_store, ids, &list);
+        let commits = rig.commits.lock().expect("the calls").len();
+        (roster, commits)
+    };
+    let named = |name: &str| {
+        let source = SourceId::new(&label(name)).expect("a source");
+        (name.to_owned(), source)
+    };
+    let whole = Ok(vec![named(upper.0), named(A.0), named(last.0)]);
+    assert_eq!(gain(Grant::FailBefore), (Err(UNKNOWN.to_owned()), 1));
+    assert_eq!(gain(Grant::Proceed), (whole.clone(), 1));
+    assert_eq!(gain(Grant::Proceed), (whole, 0), "nothing is lacking");
+}
+
+#[test]
+fn one_name_or_one_scope_of_two_stored_projects_ends_the_launch_s_table_and_the_listing() {
+    let root = Root::new();
+    plant_intake(&root);
+    assert_eq!(root.gain(&[A, B]).0, Ok(()));
+    let records = root.family.record_store();
+    let (own, other) = (root.project(A.0).0, root.project(B.0).0);
+    let twice = format!(
+        "a stored project's scope id or name stands twice, at scope {}",
+        own.id
+    );
+    let listed = || super::project_sources(records).map(|listed| listed.len());
+    assert_eq!(
+        (listed(), scopes(records).map(|table| table.len())),
+        (Some(2), Ok(2))
+    );
+    let mut same = other.clone();
+    same.aliases = own.aliases.clone();
+    replace_scope(&root, same);
+    let error = scopes(records).expect_err("one name of two scopes");
+    assert_eq!(error.detail(), twice);
+    assert_eq!((listed(), super::roster(records)), (None, Err(UNSOUND)));
+    replace_scope(&root, other);
+    assert_eq!(listed(), Some(2));
+
+    let root = Root::new();
+    assert_eq!(root.gain(&[A]).0, Ok(()));
+    let (own, at) = (root.project(A.0).0, Timestamp::from_millis(1));
+    let source = SourceId::new(&label(B.0)).expect("a source");
+    let cursor = SourceCursor::new(source, 60_000, own.id, own.compartment, at);
+    let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+    let records = root.family.record_store();
+    records.commit(put).expect("a second cursor of one scope");
+    assert_eq!(super::roster(records), Err(UNSOUND));
+    let mut renamed = own.clone();
+    renamed.aliases = AliasSet::new([Alias::new(B.0).expect("an alias")]).expect("one");
+    let rig = counting(&root, (Method::Get, 2, Grant::Proceed));
+    *rig.act.lock().expect("the act") = Some(Box::new(move |records: &InMemoryRecordStore| {
+        let row = records.get(&Key::Scope(renamed.id)).expect("a read");
+        let version = Expect::Version(row.expect("the scope").version());
+        let put = Transaction::new().put(Record::Scope(renamed), version);
+        records
+            .commit(put)
+            .expect("another name between the two reads");
+    }));
+    let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig);
+    let error = scopes(&*ports.record_store).expect_err("one scope of two names");
+    let twice = "a stored project's scope id or name stands twice";
+    assert!(error.detail().contains(twice), "{error}");
+}
+
+#[test]
 fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_absent_project() {
     let root = Root::new();
     plant_intake(&root);

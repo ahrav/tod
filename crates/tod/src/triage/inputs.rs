@@ -17,7 +17,7 @@ use tod_core::records::{
 
 use super::envelope::{Typed, decode};
 use super::judgment::{Delivery, Observed, Replay, own_ids};
-use super::projects::{MOST, NAME_MAX, Projects, scopes};
+use super::projects::{MOST, NAME_MAX, Projects, scopes, tabled};
 use super::replay::{RESULT_LINE_MAX, exit};
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
@@ -130,8 +130,7 @@ impl Snapshot {
         }
         let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
         let (delivered, intended, replay, projects) = handed.map_err(|_| ErrorKind::InvalidData)?;
-        let mut names = projects.iter().map(|(_, name)| name.len());
-        if projects.len() > MOST || !names.all(|len| (1..=NAME_MAX).contains(&len)) {
+        if !tabled(&projects) {
             return Err(ErrorKind::InvalidData.into());
         }
         let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
@@ -1150,6 +1149,7 @@ mod tests {
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod file {
         use std::io::ErrorKind;
+        use std::slice::from_ref;
         use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 
         use super::*;
@@ -1172,22 +1172,65 @@ mod tests {
             let binary = std::env::current_exe().unwrap();
             let case = Scratch::new(binary.parent().unwrap(), "inputs-bounds").unwrap();
             let file = case.path().join("inputs");
-            let read = |names: &[usize]| {
+            let read = |pairs: &[(ScopeId, String)]| {
                 let mut inputs = Snapshot::from(None);
-                let pair = |len: &usize| (ScopeId::STORE, "n".repeat(*len));
-                inputs.projects = names.iter().map(pair).collect();
+                inputs.projects = pairs.to_vec();
                 let bytes = inputs.clone().into_bytes();
                 assert!(bytes.len() as u64 <= INPUTS_MAX);
                 std::fs::write(&file, bytes).unwrap();
                 let read = Snapshot::read(&file).map_err(|error| error.kind());
                 read.map(|read| read == inputs)
             };
-            for names in [&[][..], &[1], &[201; 8]] {
-                assert_eq!(read(names), Ok(true), "{names:?}");
+            let own = |draw: u128, name: &str| (scope(draw), name.to_owned());
+            let (most, short) = (longest_names(), own(9, "a/b"));
+            let longer = own(1, &format!("{}n", most[0].1));
+            assert_eq!([most[0].1.len(), longer.1.len()], [201, 202]);
+            for pairs in [&[][..], from_ref(&short), &most] {
+                assert_eq!(read(pairs), Ok(true), "{pairs:?}");
             }
-            for names in [&[0][..], &[202], &[1, 202], &[1; 9]] {
-                assert_eq!(read(names), Err(ErrorKind::InvalidData), "{names:?}");
+            let ninth = [&most[..], from_ref(&short)].concat();
+            let empty = own(1, "");
+            for pairs in [
+                &[empty][..],
+                from_ref(&longer),
+                &[short, longer.clone()],
+                &ninth,
+            ] {
+                assert_eq!(read(pairs), Err(ErrorKind::InvalidData), "{pairs:?}");
             }
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
+        }
+
+        fn longest_names() -> Vec<(ScopeId, String)> {
+            let (owner, rest) = ("o".repeat(100), "n".repeat(99));
+            let pair = |at: u128| (scope(at), format!("{owner}/{at}{rest}"));
+            (1..9).map(pair).collect()
+        }
+
+        #[test]
+        fn a_table_with_a_name_outside_the_form_or_a_scope_or_a_name_twice_does_not_read() {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-form").unwrap();
+            let file = case.path().join("inputs");
+            let read = |second: (u128, &str)| {
+                let mut inputs = Snapshot::from(None);
+                let own = |(draw, name): (u128, &str)| (scope(draw), name.to_owned());
+                inputs.projects = [(1, "acme/alpha"), second].map(own).into();
+                std::fs::write(&file, inputs.clone().into_bytes()).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                read.map(|read| read == inputs)
+            };
+            for name in ["acme/beta", "acme/Alpha"] {
+                assert_eq!(read((2, name)), Ok(true), "{name}");
+            }
+            for name in ["x", "acme/", "acme/al pha", "acme/alpha/beta", "acme/\u{1}"] {
+                let found = read((2, name));
+                assert_eq!(found, Err(ErrorKind::InvalidData), "{name:?}");
+            }
+            let twice = read((1, "acme/beta"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one scope, two names");
+            let twice = read((2, "acme/alpha"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one name, two scopes");
             case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
         }
 
@@ -1226,8 +1269,10 @@ mod tests {
                     event,
                     exit: 255,
                 })),
-                projects: vec![(ScopeId::STORE, most(NAME_MAX)); MOST],
+                projects: longest_names(),
             };
+            let names: Vec<_> = whole.projects.iter().map(|(_, name)| name.len()).collect();
+            assert_eq!(names, [NAME_MAX; MOST]);
             let (len, read) = round("inputs-most", whole.clone());
             assert_eq!(read, whole);
             assert!(len as u64 <= INPUTS_MAX, "{len} bytes");

@@ -41,9 +41,9 @@ reads one page of the source index and one Scope row for each cursor beside `int
 costs the page alone. The module stands behind no feature, so a build with no service reads the table too. It also holds
 the two bounds, 8 projects and 201 bytes of a name, which `serve::projects` and the inputs file take from it.
 
-- A failed read, a Scope row that is absent and a project with no one name each fail the snapshot, so no session starts. A
-  table that lacked the project would leave the two members out of a judgment for good. A failed read keeps the store's
-  own error. For a row at fault the error holds the scope's id.
+- A failed read, a Scope row that is absent, a project with no one name, and a scope id or a name that stands twice each
+  fail the snapshot, so no session starts. A table that lacked the project would leave the two members out of a judgment
+  for good. A failed read keeps the store's own error. For a row at fault the error holds the scope's id.
 - A further cursor's scope is a project's only where its parent is the scope that the cursor of `triage` names. A cursor
   whose scope has no parent is passed over where its label does not open with `p-`, which each project's label does. Each
   other parent fails the snapshot: a project's scope with none, and a scope below any other one. So do a ninth project
@@ -59,10 +59,12 @@ the two bounds, 8 projects and 201 bytes of a name, which `serve::projects` and 
 - `serve::projects::listed`, which ticket 605 added, is not used here. It reads the triage root by two further reads. It
   also takes a Scope row that did not read for one that is no project's, and the launch must tell the two apart. The two
   do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope, passes
-  over the two rows above, and judges a project's parent and name alone. A start also judges what else a gain writes.
-- `Snapshot::read` refuses a file whose table holds more than 8 pairs, an empty name or a name of more than 201 bytes.
-  That bounds the table's size. It judges neither the form of a name nor a scope id or a name that stands twice, and it
-  does not show that a name is a stored project's.
+  over the two rows above, and judges a project's parent and name and whether a scope or a name stands twice, and no more.
+  A start also judges what else a gain writes.
+- `Snapshot::read` refuses the whole table as `InvalidData` where `triage::projects::tabled` does not hold: at most 8
+  pairs, each name in the form that the launch asks of it, and each scope id and each name once, compared byte for byte.
+  It drops no pair, since a missing pair would leave the two members out of a judgment for good. An empty table reads.
+  The check is structural. It does not show that a name belongs to the scope beside it or to a stored project.
 - An `Inputs` alone converts to a `Snapshot` with an empty table, and its course writes the landed bytes. The peer builds
   its course from `Snapshot::read`.
 
@@ -81,7 +83,8 @@ meets a newer peer. The bound `INPUTS_MAX` stays at 164,368 bytes:
 An id is at most 65 bytes, sixteen numbers of three digits in brackets with their commas. The quotes, the pair's brackets
 and its two commas are 6 more, and the charge counts one comma past the last number. The specification has the bound grow
 by the table's greatest length (SD10). The landed bound already holds the sum, so it stays, and the assertion beside it
-takes the table's term.
+takes the table's term. The charge is an upper bound: a name in its form takes one byte for each of its bytes, so the
+table that `Snapshot::read` admits is at most 2,177 bytes long.
 
 ## The health document's member `projects`
 
@@ -90,12 +93,16 @@ stored project, in ascending byte order of the names. An entry holds `name` and 
 of `sources`, where `source` is the project's label.
 
 - The list comes from the stored rows, by `serve::projects::roster`, and never from the configuration. It is the start's
-  own rule: each further cursor's scope is a child of the triage root, each project holds what a gain writes, and the root
-  holds at most 8. A start whose `TOD_PROJECTS` names a project reads it ahead of the first document and once more behind
-  the gain, and keeps the second list for the run. No pass reads it. The gain alone adds a project's two rows. No code of
-  the binary takes them out or changes the name, the label or the parent that the list rests on, and the service holds
-  the data directory's lease, so the list stands. The kernel does move a project's cursor, and each document reads the
-  figures anew. A row that a program outside the binary writes meanwhile shows at the next start.
+  own rule: each further cursor's scope is a child of the triage root, each project holds what a gain writes, no two
+  scopes carry one name, and the root holds at most 8. A start whose `TOD_PROJECTS` names a project reads the stored
+  projects once for the list, ahead of the first document. Behind the gain it takes the list from the roster that
+  `serve::projects::gain_roster_locked` returns: each stored pair that `compared` accepted and each pair that the one
+  commit put, in ascending byte order of the names. An exact match returns the roster with no commit, and an error
+  returns none. No pass reads the list. The gain alone adds a project's two rows. No code of the binary takes them out or
+  changes the name, the label or the parent that the list rests on. So the equality of the stored and the configured
+  projects rests on the data directory's lease, which the service holds, and on the checks of `compared`. The kernel does
+  move a project's cursor, and each document reads the figures anew. A row that a program outside the binary writes
+  meanwhile shows at the next start.
 - A start that names no project reads no list. The check of the wiring stands in its place: on a configured service
   `serve::projects::compared` refuses a stored project that `TOD_PROJECTS` lacks, and with no agent the check of the
   stored cap refuses a root that holds the `triage` pair.
@@ -104,13 +111,15 @@ of `sources`, where `source` is the project's label.
 - The first document of a start that gains a project lists what the root held ahead of the gain. The document behind the
   settled write lists the gained projects too.
 - The member is absent on a root with no project. It is never `null` or empty.
-- The document's list is the start's. Where the stored projects do not read at one of the two reads, the start ends as a
-  failed read of the stores ends it, so no loop runs over a root whose projects do not read. The second read stands
-  behind the gain's commit and ahead of the settled write. Where it fails, the gained projects stay stored, and until
-  then the listener answered health and reports. The line is that of each other failed read of these rows and does not
-  say that the root may hold the projects. The next start compares the stored projects again.
-- `tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added. The word reads a root
-  that may have changed behind every start and shows what it finds.
+- The document's list is the start's. Where the stored projects do not read ahead of the first document, the start ends as
+  a failed read of the stores ends it, so no loop runs over a root whose projects do not read. No read of a store and no
+  refusal of the list stands between the gain's commit and the settled write. A failure of that write itself can still
+  leave the whole gain committed, as file 605 has it. Until the settled write an admitted health request is answered with
+  the first document and an admitted post with 503.
+- `tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added. `tod status` reads a
+  root that may have changed behind every start and shows what it finds. The function gives no list where two scopes carry
+  one name. Ahead of it both words run `wire::judged`, which refuses a cursor whose label is not its scope's name, and so
+  a second cursor of one scope. So neither word prints two labels under one name.
 - The read of a source's figures takes a project's scope only where its parent is the triage root, and a scope of `triage`
   or `intake` only where it has none. Any other scope reads `unreadable`. Where the triage root does not read, each
   project's entry reads `unreadable` with a null bound, whatever the project's own row holds. A `quiet` or `busy` entry
@@ -234,8 +243,8 @@ issue #533.
   existing forms." That was so under its build. On a root with projects both gain members with this one.
 - The same file, the order of a start's refusals, row 6, "For a nonempty list, the gain checks the eight-entry bound and
   rejects duplicate names, then repeats the comparison in step 4.", and row 7, "The settled write of the health file,
-  which no refusal of this ticket follows." Both hold. The two reads of the list add two refusals: one in row 5, behind
-  the worker and ahead of the listener's workers, and one between rows 6 and 7, behind the gain's commit.
+  which no refusal of this ticket follows." Both hold. The one read of the list adds a refusal in row 5, behind the
+  worker and ahead of the listener's workers. No refusal stands between rows 6 and 7.
 - `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "The health document's `sources` still lists
   `triage` and `intake` alone; a member for the projects is the next milestone's." The first half holds, and the member
   stands from this change on.
@@ -250,8 +259,8 @@ issue #533.
 ## The landed test line that changes
 
 `the_most_that_the_three_reads_give_stands_inside_the_file_s_bound_and_reads_back`, a case that ticket 551 added in
-`crates/tod/src/triage/inputs.rs`: its greatest inputs gain a table of 8 names of 201 bytes. The type forces the change,
-and the case keeps its assertions.
+`crates/tod/src/triage/inputs.rs`: its greatest inputs gain a table of 8 distinct pairs with names of 201 bytes. The type
+forces the change, and the case keeps its assertions.
 
 ## Stored forms
 

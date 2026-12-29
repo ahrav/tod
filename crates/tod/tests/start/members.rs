@@ -1,3 +1,11 @@
+use std::ffi::{c_char, c_int};
+use std::sync::atomic::AtomicBool;
+
+use rusqlite::auto_extension::{
+    cancel_auto_extension, init_auto_extension, register_auto_extension,
+};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::{Connection, ffi};
 use tod::serve::health::HealthFile;
 use tod::serve::run::{Stepped, Stepper, Woke};
 use tod_core::records::{
@@ -194,52 +202,80 @@ fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_ho
     service.finish();
 }
 
-fn gaining(service: &Service, faulty_read: usize) -> (u8, usize) {
-    let [reads, settled] = [0; 2].map(|count| Arc::new(AtomicUsize::new(count)));
-    let (counted, last) = (Arc::clone(&reads), Arc::clone(&settled));
-    let stops = support::stops(move |stop| {
-        if let Stop::Written(Status::Healthy) = stop {
-            last.store(counted.load(Ordering::SeqCst), Ordering::SeqCst);
+static GAINED: AtomicBool = AtomicBool::new(false);
+static STEPS_BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+/// The `COMMIT` that follows an `INSERT` with the hex label of `ALPHA` sets `GAINED`. While `GAINED` is set, the
+/// progress handler of the records' connection adds 1 to `STEPS_BEHIND` and interrupts the running statement.
+fn watched(mut connection: Connection) -> rusqlite::Result<()> {
+    let records = format!("/{}/{}", tod::stores::RECORDS, tod_store_sqlite::FILE_NAME);
+    if !connection
+        .path()
+        .is_some_and(|path| path.ends_with(&records))
+    {
+        return Ok(());
+    }
+    let (gained, mut put) = (support::hex(label(ALPHA).as_bytes()), false);
+    let ended = move |event: TraceEvent<'_>| {
+        let TraceEvent::Profile(statement, _) = event else {
+            return;
+        };
+        if statement.sql() == "COMMIT" {
+            GAINED.fetch_or(std::mem::take(&mut put), Ordering::SeqCst);
+        } else if let Some(sql) = statement.expanded_sql() {
+            put |= sql.starts_with("INSERT") && sql.contains(&gained);
         }
-    });
-    let (keys, layout, clock) = (support::keys(), service.case.layout(), service.clock.host());
-    let client = Client::new(&keys);
-    let mut host = support::host(&service.clock, support::done_at_first_wait(), stops);
-    host.on_launch = configured::child("fixed");
-    host.store_clock = Arc::new(move || {
-        if reads.fetch_add(1, Ordering::SeqCst) + 1 == faulty_read {
-            let records = support::open_records(&layout, &StoreClock::at(START));
-            let (_, scope) = configured::registered(&records, &label(ALPHA));
-            put(&records, Record::Scope(twice(scope)));
-        }
-        clock()
-    });
-    let root = service.case.root();
-    let status = configured::entry(root, host, &client.program(), names(BOTH));
-    client.finish();
-    (status, settled.load(Ordering::SeqCst))
+    };
+    connection.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(ended))?;
+    let faulty = || {
+        let gained = GAINED.load(Ordering::SeqCst);
+        STEPS_BEHIND.fetch_add(usize::from(gained), Ordering::SeqCst);
+        gained
+    };
+    connection.progress_handler(1, Some(faulty))
+}
+
+unsafe extern "C" fn on_open(
+    db: *mut ffi::sqlite3,
+    error: *mut *mut c_char,
+    _: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    // SAFETY: SQLite passes the connection that it opens, and `watched` opens and closes no connection.
+    unsafe { init_auto_extension(db, error, watched) }
 }
 
 #[test]
-fn a_start_whose_listing_behind_its_gain_does_not_read_ends_unsettled_with_the_gain_stored() {
-    let standing = |name: &str| {
-        let service = Service::new(name);
-        service.served("fixed", "acme/alpha:5000000000:first", Vec::new());
-        service
-    };
-    let twin = standing("members-behind-twin");
-    let (status, reads_ahead_of_the_settled_write) = gaining(&twin, usize::MAX);
-    assert_eq!(status, 0);
-    twin.finish();
-    let service = standing("members-behind");
-    let ended = gaining(&service, reads_ahead_of_the_settled_write);
-    assert_eq!(ended, (1, 0), "no settled write");
-    let status = support::status(&service.case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    let gained = service.scope(&label(BETA));
-    assert_eq!(gained.parent, Some(service.scope("triage").id));
-    let faulty = service.scope(&label(ALPHA));
-    assert_eq!(faulty.aliases.iter().count(), 2, "the fault is laid");
+fn a_start_reads_no_row_between_its_gain_s_commit_and_its_settled_write_and_lists_both_projects() {
+    let service = Service::new("members-behind");
+    service.served("fixed", "acme/beta:4000000000:second", Vec::new());
+    let settled = Arc::new(Mutex::new(Vec::new()));
+    let (kept, keys) = (Arc::clone(&settled), support::keys());
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            let gained = GAINED.swap(false, Ordering::SeqCst);
+            let steps = STEPS_BEHIND.load(Ordering::SeqCst);
+            kept.lock()
+                .expect("the settled writes")
+                .push((gained, steps));
+        }
+    });
+    let listed: Phase<'static> = Box::new(|door| {
+        assert_eq!(named(&door.health()), [ALPHA, BETA]);
+    });
+    let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![listed]));
+    let mut host = support::host(&service.clock, wait, stops);
+    host.on_launch = configured::child("fixed");
+    // SAFETY: `on_open` opens and closes no connection and leaves the list of extensions as it is.
+    unsafe { register_auto_extension(on_open) }.expect("the watch is registered");
+    let turned = names("acme/beta:4000000000:second acme/alpha:5000000000:first");
+    let status = configured::entry(service.case.root(), host, &client.program(), turned);
+    assert!(cancel_auto_extension(on_open), "the watch is taken off");
+    let settled = settled.lock().expect("the settled writes").clone();
+    assert_eq!((status, settled), (0, vec![(true, 0)]));
+    client.finish();
+    let triage = service.scope("triage").id;
+    let parents = [ALPHA, BETA].map(|name| service.scope(&label(name)).parent);
+    assert_eq!(parents, [Some(triage); 2]);
     service.finish();
 }
 

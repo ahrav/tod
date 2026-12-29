@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 
 use tod_core::ports::clock::Clock;
@@ -77,6 +77,8 @@ impl Project {
         DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
     }
 }
+
+pub(super) type Roster = Vec<(String, SourceId)>;
 
 #[derive(Default)]
 pub(super) struct Listed {
@@ -229,8 +231,12 @@ fn admitted(records: &dyn RecordStore) -> Option<Listed> {
 
 impl Listed {
     fn named(self) -> Option<Vec<(String, SourceId)>> {
-        let named =
-            |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
+        let mut scopes = BTreeMap::new();
+        let named = |(cursor, scope): (SourceCursor, Scope)| {
+            let name = alias(&scope)?.to_owned();
+            let own = *scopes.entry(name.clone()).or_insert(scope.id) == scope.id;
+            own.then_some((name, cursor.source))
+        };
         self.stored.into_iter().map(named).collect()
     }
 }
@@ -255,8 +261,8 @@ pub(super) fn roster(records: &dyn RecordStore) -> Result<Vec<(String, SourceId)
 pub(super) fn compared<'a>(
     records: &dyn RecordStore,
     projects: &'a [Project],
-) -> Result<(Scope, Vec<&'a Project>), String> {
-    let mut passed_over = Vec::new();
+) -> Result<(Scope, Vec<&'a Project>, Roster), String> {
+    let (mut passed_over, mut stored) = (Vec::new(), Roster::new());
     let listed = admitted(records).ok_or(UNREAD)?;
     let root = listed.root.ok_or(UNREAD)?;
     if !listed.sound {
@@ -282,9 +288,10 @@ pub(super) fn compared<'a>(
             ));
         }
         lacking.retain(|project| project.name != name);
+        stored.push((name.to_owned(), cursor.source));
     }
     if passed_over.is_empty() {
-        return Ok((root, lacking));
+        return Ok((root, lacking, stored));
     }
     let entries = passed_over.join(" ");
     Err(format!(
@@ -333,14 +340,25 @@ pub fn gain(
 
 pub(super) fn gain_locked(
     records: &dyn RecordStore,
-    (clock, entropy): (&dyn Clock, &dyn Entropy),
+    ids: (&dyn Clock, &dyn Entropy),
     projects: &[Project],
 ) -> Result<(), String> {
+    gain_roster_locked(records, ids, projects).map(drop)
+}
+
+pub(super) fn gain_roster_locked(
+    records: &dyn RecordStore,
+    (clock, entropy): (&dyn Clock, &dyn Entropy),
+    projects: &[Project],
+) -> Result<Roster, String> {
     let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
     check_names(projects)?;
-    let (root, lacking) = compared(records, projects)?;
+    let (root, lacking, mut roster) = compared(records, projects)?;
+    let gained = lacking.iter().map(|own| (own.name.clone(), own.source()));
+    roster.extend(gained);
+    roster.sort_unstable();
     if lacking.is_empty() {
-        return Ok(());
+        return Ok(roster);
     }
     let (root_key, spend_key) = (Key::Scope(root.id), Key::Spend(root.id));
     let judged = |row: &Versioned| *row.record() == Record::Scope(root.clone());
@@ -385,7 +403,8 @@ pub(super) fn gain_locked(
             "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them"
         }
     });
-    Ok(answer?)
+    answer?;
+    Ok(roster)
 }
 
 #[cfg(test)]

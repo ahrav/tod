@@ -414,11 +414,11 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
-    if named
-        && let Err(found) = projects::gain_locked(records, (&*clock, &*entropy), &args.projects)
-            .and_then(|()| stepper.list_projects().map_err(str::to_owned))
-    {
-        return down(&mut health, wire::at_records(wired.layout.data(), found));
+    if named {
+        match projects::gain_roster_locked(records, (&*clock, &*entropy), &args.projects) {
+            Ok(roster) => stepper.stored = roster,
+            Err(found) => return down(&mut health, wire::at_records(wired.layout.data(), found)),
+        }
     }
     if let Err(error) = health.write(settled) {
         return said(rooted(wired.layout.health().display(), error));
