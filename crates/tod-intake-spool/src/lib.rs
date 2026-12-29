@@ -1714,9 +1714,29 @@ fn rewrite(
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = compare(share, path, log, 24 + page.unsigned_abs(), sync);
+    let frame = 24 + page.unsigned_abs();
+    let sql = "SELECT rootpage, base.position,
+               (SELECT coalesce(sum(last - base.position), 0) FROM main.source)
+               FROM main.sqlite_schema, main.base WHERE type = 'table' AND name = 'source' AND id = 1";
+    let positions = |row: &rusqlite::Row<'_>| {
+        Ok(Positions {
+            root: row.get(0)?,
+            base: row.get(1)?,
+            admitted: row.get(2)?,
+        })
+    };
+    let unread = std::cell::Cell::new(Ok(()));
+    let read = &|| match connection.query_row(sql, [], positions) {
+        Ok(positions) => Ok(Some(positions)),
+        Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
+        Err(error) => {
+            unread.set(Err(OpenError::engine(EMPTY)(error)));
+            Ok(None)
+        }
+    };
+    let written = compare(share, path, log, Source { frame, read }, sync);
     let ended = connection.execute_batch("ROLLBACK");
-    written?;
+    written.and(unread.into_inner())?;
     ended.map_err(OpenError::engine(EMPTY))
 }
 
@@ -1725,13 +1745,24 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
+struct Positions {
+    root: u32,
+    base: i64,
+    admitted: i64,
+}
+
+struct Source<'a> {
+    frame: u64,
+    read: &'a dyn Fn() -> Result<Option<Positions>, OpenError>,
+}
+
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
-fn compare(
+fn compare<'a>(
     share: Option<&Share>,
     path: &Path,
     log: &File,
-    frame: u64,
+    source: impl Into<Source<'a>>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     #[cfg(not(test))]
@@ -1739,6 +1770,7 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
+    let Source { frame, read } = source.into();
     let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
@@ -1748,43 +1780,169 @@ fn compare(
         return Err(MISMATCH);
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
-    if frames == 0 {
-        if log.metadata().map_err(&io)?.len() < 32 {
-            return Ok(());
-        }
-        let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0).map_err(&io)?;
-        return whole_header(&header).then_some(()).ok_or(MISMATCH);
+    let length = log.metadata().map_err(&io)?.len();
+    if frames == 0 && length < 32 {
+        return Ok(());
     }
     let end = 32 + frames * frame;
-    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+    if frames > 0 && (u64::from(word(96)) > frames || length < end) {
         return Err(MISMATCH);
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] || !whole_header(&header) {
+    if !whole_header(&header) {
         return Err(MISMATCH);
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
+    if header[16..24] != index[32..40] {
+        return if frames == 0 { Ok(()) } else { Err(MISMATCH) };
+    }
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
-    let most = ((1 << 20) / frame).max(1) * frame;
-    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let last = (word(24), word(28));
+    let from = if frames == 0 { sum } else { last };
+    let positions = read()?;
+    let unread = positions.is_none();
+    if walk(log, end..length, &header, from, frame, positions).map_err(&io)? {
+        return Err(OpenError::CommitsBehindFailingFrame);
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    if !unread {
+        log.write_all_at(&header, 0).map_err(&io)?;
+    }
+    let size = piece_size(frame);
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
     let mut at = 32;
     while at < end {
         let bytes = &mut piece[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
-            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+            sum = continued(big, sum, one);
         }
-        log.write_all_at(bytes, at).map_err(&io)?;
+        if !unread {
+            log.write_all_at(bytes, at).map_err(&io)?;
+        }
         at += bytes.len() as u64;
     }
-    if sum != (word(24), word(28)) {
+    if sum != last {
         return Err(MISMATCH);
     }
+    if unread {
+        return Ok(());
+    }
     sync(log).map_err(&io)
+}
+
+fn piece_size(frame: u64) -> impl Fn(u64) -> usize {
+    let most = ((1 << 20) / frame).max(1) * frame;
+    move |left| usize::try_from(left.min(most)).unwrap_or(usize::MAX)
+}
+
+/// `walk` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+fn walk(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    header: &[u8; 32],
+    sum: (u32, u32),
+    frame: u64,
+    positions: Option<Positions>,
+) -> std::io::Result<bool> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::unnoted::{FileExt, seek};
+    let (big, size) = (header[3] & 1 == 1, piece_size(frame));
+    let end = behind.end - (behind.end - behind.start) % frame;
+    let (mut sums, mut more) = (vec![sum], 0);
+    let (mut failed, mut told_mark_chained) = (false, None);
+    let blank = vec![0; size(end - behind.start)];
+    let mut piece = blank.clone();
+    let (each, mut next) = (size(u64::MAX) as u64, behind.start);
+    while next < end {
+        if failed && more > 1 {
+            return Ok(true);
+        }
+        let at = next;
+        next += each;
+        piece.truncate(size(end - at));
+        log.read_exact_at(&mut piece, at)?;
+        if piece == blank[..piece.len()] {
+            (sums, failed, told_mark_chained) = (vec![(0, 0)], true, None);
+            next = match seek(log, rustix::fs::SeekFrom::Data(next)) {
+                Ok(data) => next + data.saturating_sub(next) / each * each,
+                Err(rustix::io::Errno::NXIO) => end,
+                Err(_) => next,
+            };
+            continue;
+        }
+        for one in piece.chunks_exact(size(frame)) {
+            let word = |at: usize| u32::from_be_bytes(one.as_chunks::<4>().0[at / 4]);
+            let (page, mark, stored) = (word(0), word(4) > 0, (word(16), word(20)));
+            let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
+            let chains = page > 0 && one[8..16] == header[16..24] && over.contains(&stored);
+            if chains {
+                if told_mark_chained == Some(true) {
+                    return Ok(true);
+                }
+                sums = vec![stored];
+                if let Some(positions) = &positions
+                    && page == positions.root
+                    && let Some(told) = told(&one[24..], positions.base)
+                {
+                    more = more.max(told.saturating_sub(positions.admitted));
+                }
+            } else {
+                sums = std::iter::once(stored).chain(over).take(3).collect();
+                (failed, told_mark_chained) = (true, None);
+            }
+            if mark && failed {
+                if more > 1 || told_mark_chained.is_some() {
+                    return Ok(true);
+                }
+                told_mark_chained = (more > 0).then_some(chains);
+            }
+        }
+    }
+    Ok(failed && more > 1)
+}
+
+/// `told` subtracts `base` from each decoded second-column value and sums the differences. Subtraction or sum overflow
+/// returns `None`.
+fn told(page: &[u8], base: i64) -> Option<i64> {
+    let short = |at| Some(u16::from_be_bytes(*page.get(at..)?.first_chunk()?).into());
+    page.first().filter(|kind| **kind == 10)?;
+    let rows: usize = short(3)?;
+    let most = (page.len().checked_sub(12)? * 64 / 255).checked_sub(23)?;
+    let mut told = 0_i64;
+    for row in 0..rows {
+        let mut cell = page.get(short(8 + 2 * row)?..)?;
+        let payload = varint(&mut cell).filter(|payload| *payload <= most)?;
+        let record = cell.get(..payload)?;
+        let mut header = record;
+        let length = varint(&mut header)?;
+        let mut types = record.get(record.len() - header.len()..length)?;
+        let (name_type, last_type) = (varint(&mut types)?, varint(&mut types)?);
+        let width = *[1, 2, 3, 4, 6, 8].get(last_type.checked_sub(1)?)?;
+        let name = name_type.checked_sub(12)? / 2;
+        let last = record.get(length + name..)?.get(..width)?;
+        let sign = i64::from(last[0].cast_signed() >> 7);
+        let value = |high, byte: &u8| high << 8 | i64::from(*byte);
+        told = told.checked_add(last.iter().fold(sign, value).checked_sub(base)?)?;
+    }
+    Some(told)
+}
+
+fn varint(bytes: &mut &[u8]) -> Option<usize> {
+    let end = bytes.iter().take(3).position(|byte| *byte < 0x80)?;
+    let value = |high, byte: &u8| high << 7 | usize::from(byte & 0x7f);
+    Some(bytes.split_off(..=end)?.iter().fold(0, value))
+}
+
+fn continued(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
+    checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
