@@ -4,16 +4,17 @@ Area: Invariant tests
 The mutation run of 29 December 2026 at `c68eefe9b67e` left 44 missed and 7 timed-out mutants in four files of
 `tod-store-sqlite`: `src/layout.rs`, `src/lib.rs`, `src/rows.rs` and `src/store.rs`. This ticket gives each an end by
 tests and this entry, and changes no production line. The tool is cargo-mutants 27.1.0 under `.cargo/mutants.toml`. A
-row reads `line:column: change` in the file of `src/` that its table or its sentence names, at the ticket's base
-`aa7b66c22`, where the tool lists 1,150 mutants of the four files. Each of the 51 rows stands there with its text: in
-`lib.rs` 2 to 59 lines lower than at the run's commit, in `store.rs` 1 or 2 lines lower, and in the other two files in
-place. The seven timed-out rows of the 51 are those of that run. Two rows more, `lib.rs:1430:23` and `1430:47`, are of a
-line that landed behind its commit with issue 598.
+row reads `line:column: change` in the file of `src/` that its table or its sentence names, at `aa7b66c22`, where the
+tool lists 1,150 mutants of the four files. The four files hold the same bytes at `0202098278b6`, a later commit of the
+default branch that this change took in. Each of the 51 rows stands at both commits with its text: in `lib.rs` 2 to 59
+lines lower than at the run's commit, in `store.rs` 1 or 2 lines lower, and in the other two files in place. The seven
+timed-out rows of the 51 are those of that run. Two rows more, `lib.rs:1430:23` and `1430:47`, are of a line that
+landed behind its commit with issue 598.
 
 **Counts.** Before: 44 missed and 7 timed out, by that run. The run at `c68eefe9b67e` is recorded for these files by its
 44 missed and 7 timed-out mutants alone, so its caught and unviable counts are not stated. The run at `7fcdff5f946f`, by
 a session that built none of the cases, read 1,150 mutants: 1,009 caught, 26 missed, 4 timed out and 111 that did not
-compile. In its form a mutant's cases end at the first failure. The earlier run, at the draft's head `d2d57cc0d01d`,
+compile. In its form a mutant's cases end at the first failure. The earlier run, at `d2d57cc0d01d`,
 read 1,150 mutants: 1,007 caught, 26 missed, 6 timed out and 111 that did not compile. It was made in two halves: that
 of `lib.rs` in nextest's default form, which starts no further case behind a failure and waits for the cases that still
 run, and that of the three other files in the form that ends at the first failure. In both runs the missed mutants are
@@ -76,7 +77,7 @@ failed first.
 configuration takes no entry and no skip attribute for them, by "Report equivalent mutants in the raw count", so the
 tool lists each as missed. Each row was laid by hand and both builds gave the same answers on the inputs named here. For
 the first four functions the reason is the sentence of `190-what-the-mutation-runs-of-ticket-190-added.md`, which holds
-at this base; that entry reads `compare` under its earlier name `holds`. The rows of `compare` are equal by its
+at `aa7b66c22`; that entry reads `compare` under its earlier name `holds`. The rows of `compare` are equal by its
 production callers, which pass the rows of the scratch layout, text or null: a call that passed a number would part the
 builds.
 
