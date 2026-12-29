@@ -12,6 +12,11 @@ one procedure:
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
+  one with none. Or a start ends with a line that holds
+  `the root holds intake alone, and a configured service needs a fresh root` or
+  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
+  there.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

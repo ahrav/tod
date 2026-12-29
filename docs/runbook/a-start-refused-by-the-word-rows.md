@@ -128,7 +128,9 @@ This question is the only guard. After a laying by hand, the statement of step 4
 a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
 main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
 most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
-`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds.
+`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root each session that
+the copy held undone also runs again with a second charge, and the spend record and the reports fall back to the copy's:
+step 6 says where both stand.
 
 ## 3. The copy aside
 
@@ -290,6 +292,10 @@ A copy taken then by the command of step 3, under the lease, is one form of it. 
 no such copy, since it holds the bytes as they were refused. **With no such copy, or no such record, stop:** the service
 stays stopped.
 
+On a configured root (`a-first-configured-start-on-a-fresh-root.md`) this step loses more. Each session that the copy held
+undone runs again with a second charge, the root's spend record falls back to the copy's, and the reports since the copy
+are absent. The directory that act 2 moved aside holds that spend and those reports.
+
 No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
 into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
 of the blob store where single files were laid (`a-copy-of-the-data-directory.md`, point 6).
@@ -392,6 +398,11 @@ you cannot tell, that line counts as any other end.
 
 At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
 stop, with every directory kept. A copy that lacks keys passes both.
+
+**A configured root is paused here.** Where the word on the laid root prints a line that opens with `source=triage`, run the
+pause command of the next paragraph ahead of step 7, whatever the store was at the refusal, and leave the `tod resume` of
+that paragraph out. The cap is the deployment's bound on money and is meant to hold across a restore. No word prints a
+root's spend or carries it onto a laid root, and `tod resume` lifts the bound again: say so to whoever owns the deployment.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
