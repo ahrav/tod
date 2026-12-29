@@ -280,16 +280,16 @@ fn an_entry_s_state_reads_the_pause_of_the_triage_root_and_of_its_own_scope() {
 }
 
 #[test]
-fn a_listing_that_stops_reading_leaves_the_projects_that_the_last_one_read() {
+fn a_listing_that_fails_keeps_the_stored_list_and_a_post_shows_it() {
     let root = Root::new("members-unread");
     root.gain(&[ALPHA, BETA]);
-    let service = root.service(&[ALPHA, BETA], None);
+    let mut service = root.service(&[ALPHA, BETA], None);
     let mut scope = root.scope(ALPHA);
     let aliases = [ALPHA, "acme/other"].map(|name| Alias::new(name).expect("an alias"));
     scope.aliases = AliasSet::new(aliases).expect("two aliases");
     root.put(Record::Scope(scope));
-    let listed = tod::serve::projects::project_sources(&root.stores().records);
-    assert_eq!(listed, None, "the listing does not read");
+    let refused = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
+    assert_eq!(service.list(), Err(refused), "the listing does not read");
     ends(
         &service.posted(),
         &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],

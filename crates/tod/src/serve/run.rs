@@ -169,22 +169,28 @@ impl Stepper {
         self.figures_of(&Source::Held.id(), Parent::Absent, spool, refused)
     }
 
+    /// `Board::new` and `Board::post` list the projects that the last successful `list_projects` stored. `for_projects`
+    /// initializes `stored` to an empty list.
+    ///
+    /// # Errors
+    ///
+    /// If `projects::roster` fails, `list_projects` returns its error and preserves `stored`.
     pub fn list_projects(&mut self) -> Result<(), &'static str> {
         self.stored = projects::roster(&*self.store)?;
         Ok(())
     }
 
-    fn projects(&self, spool: &IntakeSpool) -> Vec<(String, SourceId, Figures)> {
+    fn projects(&self, spool: &IntakeSpool) -> Vec<(&str, &SourceId, Figures)> {
         if self.stored.is_empty() {
             return Vec::new();
         }
         let root = root_of(&*self.store, &Source::Triage.id()).map(|(_, root)| root);
         let parent = root.as_ref().map_or(Parent::Unread, Parent::Triage);
-        let read = |(name, source): &(String, SourceId)| {
-            let figures = self.figures_of(source, parent, spool, GateCounts::default());
-            (name.clone(), source.clone(), figures)
-        };
-        self.stored.iter().map(read).collect()
+        let read = |source| self.figures_of(source, parent, spool, GateCounts::default());
+        let stored = self.stored.iter();
+        stored
+            .map(|(name, source)| (name.as_str(), source, read(source)))
+            .collect()
     }
 
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {

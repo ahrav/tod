@@ -488,7 +488,7 @@ impl HealthFile {
     pub(super) fn listing(
         &self,
         sources: &[(route::Source, Figures)],
-        projects: &[(String, SourceId, Figures)],
+        projects: &[(&str, &SourceId, Figures)],
     ) -> HealthDocument {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);

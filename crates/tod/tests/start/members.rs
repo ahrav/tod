@@ -1,6 +1,10 @@
 use tod::serve::health::HealthFile;
-use tod::serve::run::Stepper;
-use tod_core::records::{Alias, AliasSet};
+use tod::serve::run::{Stepped, Stepper, Woke};
+use tod_core::records::{
+    Alias, AliasSet, DestinationId, EffectKind, Operation, OperationId, OperationState, Task,
+};
+use tod_core::verbs::LEASE_TERM_MS;
+use tod_kernel::PassKind;
 
 use super::*;
 
@@ -149,16 +153,20 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
     service.finish();
 }
 
+fn twice(mut scope: Scope) -> Scope {
+    let aliases = [ALPHA, "acme/other"].map(|name| Alias::new(name).expect("an alias"));
+    scope.aliases = AliasSet::new(aliases).expect("two aliases");
+    scope
+}
+
 #[test]
 fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_holds_projects() {
     const UNSOUND: &str = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under \
         the triage root writes";
     let service = Service::new("members-unlisted");
     service.served("fixed", BOTH, Vec::new());
-    let mut scope = service.scope(&label(ALPHA));
-    let aliases = [ALPHA, "acme/other"].map(|name| Alias::new(name).expect("an alias"));
-    scope.aliases = AliasSet::new(aliases).expect("two aliases");
-    put(&service.records(), Record::Scope(scope));
+    let scope = service.scope(&label(ALPHA));
+    put(&service.records(), Record::Scope(twice(scope)));
     let layout = service.case.layout();
 
     let role = "none|acme/alpha:5000000000 acme/beta:4000000000";
@@ -183,5 +191,167 @@ fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_ho
     let document: Value = serde_json::from_slice(&board.shown.bytes()).expect("a document");
     assert_eq!(document.get("projects"), None, "{document}");
     drop((board, stepper));
+    service.finish();
+}
+
+fn gaining(service: &Service, faulty_read: usize) -> (u8, usize) {
+    let [reads, settled] = [0; 2].map(|count| Arc::new(AtomicUsize::new(count)));
+    let (counted, last) = (Arc::clone(&reads), Arc::clone(&settled));
+    let stops = support::stops(move |stop| {
+        if let Stop::Written(Status::Healthy) = stop {
+            last.store(counted.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    });
+    let (keys, layout, clock) = (support::keys(), service.case.layout(), service.clock.host());
+    let client = Client::new(&keys);
+    let mut host = support::host(&service.clock, support::done_at_first_wait(), stops);
+    host.on_launch = configured::child("fixed");
+    host.store_clock = Arc::new(move || {
+        if reads.fetch_add(1, Ordering::SeqCst) + 1 == faulty_read {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            let (_, scope) = configured::registered(&records, &label(ALPHA));
+            put(&records, Record::Scope(twice(scope)));
+        }
+        clock()
+    });
+    let root = service.case.root();
+    let status = configured::entry(root, host, &client.program(), names(BOTH));
+    client.finish();
+    (status, settled.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_start_whose_listing_behind_its_gain_does_not_read_ends_unsettled_with_the_gain_stored() {
+    let standing = |name: &str| {
+        let service = Service::new(name);
+        service.served("fixed", "acme/alpha:5000000000:first", Vec::new());
+        service
+    };
+    let twin = standing("members-behind-twin");
+    let (status, reads_ahead_of_the_settled_write) = gaining(&twin, usize::MAX);
+    assert_eq!(status, 0);
+    twin.finish();
+    let service = standing("members-behind");
+    let ended = gaining(&service, reads_ahead_of_the_settled_write);
+    assert_eq!(ended, (1, 0), "no settled write");
+    let status = support::status(&service.case.layout());
+    assert_eq!(status, support::unhealthy("stores"));
+    let gained = service.scope(&label(BETA));
+    assert_eq!(gained.parent, Some(service.scope("triage").id));
+    let faulty = service.scope(&label(ALPHA));
+    assert_eq!(faulty.aliases.iter().count(), 2, "the fault is laid");
+    service.finish();
+}
+
+const STALLED: &str = "intake_paths::members::an_unread_project_ends_each_launch_and_its_repair_lets_a_stored_judgment_go";
+const JUDGED: &str = r#"{"stored":"ahead of the repair"}"#;
+
+fn report(task: &Task) -> OperationId {
+    let kind = EffectKind::new("report").expect("a kind");
+    let sink = DestinationId::new("private").expect("a destination");
+    OperationId::derive(task.compartment, task.id, task.serves, &kind, &sink)
+}
+
+fn report_state(records: &dyn RecordStore, task: &Task) -> OperationState {
+    let row = records.get(&Key::Operation(report(task))).expect("a read");
+    match row.map(Versioned::into_record) {
+        Some(Record::Operation(row)) => row.state,
+        other => panic!("the report's row: {other:?}"),
+    }
+}
+
+fn stalled() -> ! {
+    let layout = Layout::new(&std::env::current_dir().expect("the case's root"));
+    let layout = layout.expect("the case root resolves");
+    let (keys, log, clock) = (support::keys(), Log::default(), StoreClock::at(START));
+    let (client, door) = (Client::new(&keys), Door::new(&keys));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let (place, seen, counted) = (layout.clone(), log.clone(), Arc::clone(&launches));
+    let (own, mut phase) = (clock.clone(), 0);
+    let wait = Box::new(move |_| {
+        let ended = |step: &Stepped| matches!(step, Stepped::Passed(pass) if matches!(pass.did, PassKind::Ended(_)));
+        if seen.steps().into_iter().filter(ended).count() < phase {
+            std::thread::yield_now();
+            return Woke::Again;
+        }
+        let ports = support::operator_ports(&place, &own);
+        let records = &*ports.record_store;
+        let (_, mut scope) = configured::registered(records, &label(ALPHA));
+        assert_eq!(
+            counted.load(Ordering::SeqCst),
+            phase / 3,
+            "behind end {phase}"
+        );
+        match phase {
+            0 => {
+                put(records, Record::Scope(twice(scope)));
+                accept(&door, SECOND, &bundle("b", 7));
+            }
+            1 => {
+                let task = support::tasks(records).remove(0);
+                let (home, at) = (task.compartment, Timestamp::from_millis(START));
+                let hash = ports.blob_store.put(home, JUDGED.as_bytes());
+                let hash = hash.expect("the judgment's blob");
+                let sink = DestinationId::new("private").expect("a destination");
+                let id = report(&task);
+                let mut row = Operation::new(id, task.id, hash, sink, task.scope, home, at);
+                row.state = OperationState::Intended;
+                put(records, Record::Operation(row));
+            }
+            2 => {
+                let task = support::tasks(records).remove(0);
+                assert_eq!(report_state(records, &task), OperationState::Intended);
+                let alias = Alias::new(ALPHA).expect("an alias");
+                scope.aliases = AliasSet::new([alias]).expect("one alias");
+                put(records, Record::Scope(scope));
+            }
+            _ => return Woke::Done,
+        }
+        if phase > 0 {
+            own.advance(LEASE_TERM_MS + 1);
+        }
+        phase += 1;
+        Woke::Again
+    });
+    let mut host = support::host(&clock, wait, log.stops());
+    host.on_launch = Arc::new(move |launch| {
+        launches.fetch_add(1, Ordering::SeqCst);
+        launch.env(VARIABLE, "1")
+    });
+    let root = std::env::current_dir().expect("the case's root");
+    let status = configured::entry(&root, host, &client.program(), names(BOTH));
+    client.finish();
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn an_unread_project_ends_each_launch_and_its_repair_lets_a_stored_judgment_go() {
+    if support::role().is_some() {
+        stalled();
+    }
+    let service = Service::new("members-stalled");
+    service.served("fixed", BOTH, Vec::new());
+    let unread = service.scope(&label(ALPHA)).id.to_string();
+    let command = support::rerun(STALLED, "stalled", service.case.root(), &[]);
+    let ran = support::ran_with(command, "the service", "");
+    let errors = String::from_utf8(ran.stderr).expect("UTF-8");
+    assert_eq!(ran.status.code(), Some(0), "{errors}");
+    let records = service.records();
+    let tasks = support::tasks(&records);
+    let [task] = &tasks[..] else {
+        panic!("one task: {tasks:?}");
+    };
+    assert_eq!(task.scope, service.scope(&label(BETA)).id);
+    let refused = format!(
+        "tod serve: task {}: no session is launched: Session(Read(",
+        task.id
+    );
+    let lines: Vec<_> = errors.lines().collect();
+    assert_eq!(lines.len(), 2, "{errors}");
+    let named = |line: &&str| line.starts_with(&refused) && line.contains(&unread);
+    assert!(lines.iter().all(named), "{errors}");
+    assert_eq!(service.lines(), [JUDGED]);
+    assert_eq!(report_state(&records, task), OperationState::Confirmed);
+    drop(records);
     service.finish();
 }

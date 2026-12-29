@@ -89,7 +89,8 @@ impl From<Inputs> for Snapshot {
 }
 
 /// The judgment contains at most `JUDGMENT_BYTES_MAX` bytes; the build, invariant, and delivery key together contain at
-/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte.
+/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte. It adds
+/// `PROJECTS_BYTES_MAX` for up to `MOST` pairs of a scope id and a name, plus 1,024 bytes.
 pub const INPUTS_MAX: u64 = 164_368;
 const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
 const SCOPE_ID_BYTES_MAX: usize = "[]".len() + 16 * "255,".len();
@@ -1104,6 +1105,19 @@ mod tests {
         let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
         let error = read.expect_err("a table that lacks a project");
         assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_project_s_scope_with_no_parent_is_the_snapshot_s_error_where_no_triage_cursor_stands() {
+        let stores = Stores::new(found());
+        let (home, no) = (stores.task.compartment, Authority::empty());
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut own = Scope::new(scope(2), no, budget, home, AT);
+        own.aliases = AliasSet::new([Alias::new("acme/alpha").unwrap()]).unwrap();
+        stored_project(&stores, "p-1", own.id, Some(own));
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        let error = read.expect_err("a project under no triage root");
         assert!(error.detail().contains(&scope(2).to_string()), "{error}");
     }
 

@@ -33,9 +33,12 @@ pub(crate) fn alias(scope: &Scope) -> Option<&str> {
 
 pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
     let unread = |found: &str| PortError::new(PortErrorKind::Unavailable, found);
+    let crowded = || unread("the store holds more source cursors than a start admits");
     let (landed, mut scopes) = (landed(), Projects::new());
     let page = records.records_with(&IndexEntry::Source, None, CURSORS)?;
-    let full = page.len() == CURSORS.get();
+    if page.len() == CURSORS.get() {
+        return Err(crowded());
+    }
     let cursors = page.into_iter().filter_map(|row| match row.into_record() {
         Record::SourceCursor(cursor) => Some(cursor),
         _ => None,
@@ -65,10 +68,8 @@ pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
         })?;
         scopes.push((cursor.scope, name.to_owned()));
     }
-    if full || scopes.len() > MOST {
-        return Err(unread(
-            "the store holds more source cursors than a start admits",
-        ));
+    if scopes.len() > MOST {
+        return Err(crowded());
     }
     Ok(scopes)
 }

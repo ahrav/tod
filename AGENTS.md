@@ -58,6 +58,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
   the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
   agent configuration behaves as in the default build
+- `cargo nextest run --locked -p tod --no-default-features --lib`, the library's own cases in a build with no feature,
+  among them those of the launch's read of the stored projects, which each build makes
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`

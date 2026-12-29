@@ -238,6 +238,10 @@ impl Service {
         assert!(found, "no such step in {STEPS}");
     }
 
+    pub fn list(&mut self) -> Result<(), &'static str> {
+        self.stepper.list_projects()
+    }
+
     pub fn shown(&self) -> String {
         String::from_utf8(self.board.shown.bytes().to_vec()).expect("a text")
     }

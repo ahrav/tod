@@ -47,14 +47,22 @@ the two bounds, 8 projects and 201 bytes of a name, which `serve::projects` and 
 - A further cursor's scope is a project's only where its parent is the scope that the cursor of `triage` names. A cursor
   whose scope has no parent is passed over where its label does not open with `p-`, which each project's label does. Each
   other parent fails the snapshot: a project's scope with none, and a scope below any other one. So do a ninth project
-  and a full page of 11 cursors, which can end ahead of a project.
+  and a full page of 11 cursors, which can end ahead of a project. A full page is refused before a Scope row is read.
+- Two rows are passed over and not refused, since landed cases launch over them. The fixture of the target
+  `acceptance_p7` registers a source, `held`, over a scope with no parent. A unit case of the snapshot answers each index
+  with an event, so a row that is no cursor is passed over too. A start refuses a root that holds either.
 - The rule holds for every launch, also for one whose course would only send a stored judgment again. That judgment stays
-  `Intended`, and the first launch behind the row's repair sends it.
+  `Intended`, and the first launch behind the row's repair sends it. A launch that ends at the table spends a grant and
+  commits no step, so a task at 8 such grants rests by file
+  `337-claim-grants-a-task-at-the-restart-bound-behind-a-rest.md`. Neither the repair nor a restart of the service clears
+  that count, so the launch behind the repair can wait for the end of the lease and of that rest.
 - `serve::projects::listed`, which ticket 605 added, is not used here. It reads the triage root by two further reads. It
   also takes a Scope row that did not read for one that is no project's, and the launch must tell the two apart. The two
-  do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope.
+  do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope, passes
+  over the two rows above, and judges a project's parent and name alone. A start also judges what else a gain writes.
 - `Snapshot::read` refuses a file whose table holds more than 8 pairs, an empty name or a name of more than 201 bytes.
-  That bounds the table's size and does not show that a name is a stored project's.
+  That bounds the table's size. It judges neither the form of a name nor a scope id or a name that stands twice, and it
+  does not show that a name is a stored project's.
 - An `Inputs` alone converts to a `Snapshot` with an empty table, and its course writes the landed bytes. The peer builds
   its course from `Snapshot::read`.
 
@@ -83,14 +91,24 @@ of `sources`, where `source` is the project's label.
 
 - The list comes from the stored rows, by `serve::projects::roster`, and never from the configuration. It is the start's
   own rule: each further cursor's scope is a child of the triage root, each project holds what a gain writes, and the root
-  holds at most 8. A start reads it ahead of the first document and once more behind the gain, and keeps the second list
-  for the run. No pass reads it. The gain alone writes project rows, and the service holds the data directory's lease, so
-  the list stands. A row that a program outside the binary writes meanwhile shows at the next start.
+  holds at most 8. A start whose `TOD_PROJECTS` names a project reads it ahead of the first document and once more behind
+  the gain, and keeps the second list for the run. No pass reads it. The gain alone adds a project's two rows. No code of
+  the binary takes them out or changes the name, the label or the parent that the list rests on, and the service holds
+  the data directory's lease, so the list stands. The kernel does move a project's cursor, and each document reads the
+  figures anew. A row that a program outside the binary writes meanwhile shows at the next start.
+- A start that names no project reads no list. The check of the wiring stands in its place: on a configured service
+  `serve::projects::compared` refuses a stored project that `TOD_PROJECTS` lacks, and with no agent the check of the
+  stored cap refuses a root that holds the `triage` pair.
+- `Stepper` holds the list and starts with an empty one. A caller that builds a `Board` ahead of
+  `Stepper::list_projects` gets a document with no `projects`, whatever the root holds.
 - The first document of a start that gains a project lists what the root held ahead of the gain. The document behind the
   settled write lists the gained projects too.
 - The member is absent on a root with no project. It is never `null` or empty.
 - The document's list is the start's. Where the stored projects do not read at one of the two reads, the start ends as a
-  failed read of the stores ends it, so a root whose projects do not read is not served.
+  failed read of the stores ends it, so no loop runs over a root whose projects do not read. The second read stands
+  behind the gain's commit and ahead of the settled write. Where it fails, the gained projects stay stored, and until
+  then the listener answered health and reports. The line is that of each other failed read of these rows and does not
+  say that the root may hold the projects. The next start compares the stored projects again.
 - `tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added. The word reads a root
   that may have changed behind every start and shows what it finds.
 - The read of a source's figures takes a project's scope only where its parent is the triage root, and a scope of `triage`
@@ -157,8 +175,8 @@ issue #533.
   the pause of the scope that the intake cursor names, by `SourceState::of`, as the status line judges it". It holds for
   an entry of `sources`. The chain of a project's entry holds the pause of the triage root too.
 - The same file: "A start whose store rows the step reads as unreadable still answers every member from the first
-  connection on." It holds, for `projects` too: a start whose stored projects do not read ahead of the first document ends
-  there, and no connection is served.
+  connection on." It holds, for `projects` too: a start that names a project, and whose stored projects do not read ahead
+  of the first document, ends there, and no connection is served.
 - `570-the-source-of-the-health-document-states-the-bound-on-pendin.md`: "`pending_after_ms` is null where the cursor of
   `intake` or its scope does not read as a root scope: a read that fails, an absent row, a row of another kind, or a scope
   that `setup::intake_root` does not take, such as one with a parent." It holds for `intake` and `triage`. A project's
@@ -214,6 +232,10 @@ issue #533.
   `Placed`, which holds that enum and the two members.
 - `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: "The health document and report lines keep their
   existing forms." That was so under its build. On a root with projects both gain members with this one.
+- The same file, the order of a start's refusals, row 6, "For a nonempty list, the gain checks the eight-entry bound and
+  rejects duplicate names, then repeats the comparison in step 4.", and row 7, "The settled write of the health file,
+  which no refusal of this ticket follows." Both hold. The two reads of the list add two refusals: one in row 5, behind
+  the worker and ahead of the listener's workers, and one between rows 6 and 7, behind the gain's commit.
 - `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "The health document's `sources` still lists
   `triage` and `intake` alone; a member for the projects is the next milestone's." The first half holds, and the member
   stands from this change on.
