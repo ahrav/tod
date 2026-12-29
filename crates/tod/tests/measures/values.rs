@@ -166,6 +166,34 @@ fn the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds() {
 }
 
 #[test]
+fn the_rank_counts_each_task_with_an_event_and_a_wait_though_it_be_of_no_time() {
+    let root = Root::new("values-nineteen");
+    let data = root.data();
+    let mut load = Load::new(&root);
+    load.event(None, AT - 900_000);
+    for seconds in 1..=19 {
+        load.ran(AT, AT + seconds * 1_000);
+    }
+    load.task(AT, TaskState::Cancelled, 1);
+    load.plant();
+    prints(&data, "contention_delay_s", "19");
+    load.ran(AT, AT);
+    load.plant();
+    prints(&data, "contention_delay_s", "18");
+    let unnamed = load.task(AT, TaskState::Done, 1);
+    load.rows.pop();
+    load.entry(unnamed, "checkpoint", AT + 900_000);
+    load.plant();
+    prints(&data, "contention_delay_s", "18");
+    let rowless = load.mint(TaskId::mint);
+    load.event(Some(rowless), AT);
+    load.entry(rowless, "checkpoint", AT + 900_000);
+    load.plant();
+    prints(&data, "contention_delay_s", "19");
+    root.finish();
+}
+
+#[test]
 fn the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late() {
     let root = Root::new("values-shared");
     let data = root.data();
@@ -218,6 +246,19 @@ fn an_arrival_within_60_s_of_the_largest_time_is_late_for_no_time() {
     load.unclaimed(u64::MAX - 1_000);
     load.plant();
     prints(&root.data(), SHARED, "0");
+    root.finish();
+}
+
+#[test]
+fn two_tasks_late_one_behind_the_other_share_no_second() {
+    let root = Root::new("values-touch");
+    let mut load = Load::new(&root);
+    load.event(None, AT);
+    let first = AT - 500_000;
+    load.ran(first, first + 100_000);
+    load.ran(first + 40_000, first + 140_000);
+    load.plant();
+    prints(&root.data(), "runs_over_host", "0");
     root.finish();
 }
 
@@ -334,6 +375,44 @@ fn a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts() {
 }
 
 #[test]
+fn a_judgment_whose_line_lacks_its_newline_alone_is_left_out() {
+    let (root, _) = of_two_projects("values-part");
+    let sink = root.data().join(SINK);
+    let lines = fs::read_to_string(&sink).expect("the sink's lines");
+    let part = lines.strip_suffix('\n').expect("a last newline");
+    fs::write(&sink, part).expect("the sink without its last byte");
+    projects(&root.data(), ["2", "1", "0"]);
+    root.finish();
+}
+
+#[test]
+fn each_judgment_counts_whatever_stands_behind_it_and_with_no_home() {
+    let (root, _) = of_two_projects("values-judgments");
+    let cited = r#"{"cited":["b","c","d"]}"#;
+    deliver(&root, "cited", cited);
+    deliver(&root, "again", cited);
+    deliver(&root, "one", r#"{"home":"a"}"#);
+    projects(&root.data(), ["2", "3", "3"]);
+    root.finish();
+}
+
+#[test]
+fn each_cursor_whose_scope_stands_one_step_below_triage_is_a_project() {
+    let root = Root::new("values-below");
+    let data = root.data();
+    root.gain(&[ALPHA, BETA]);
+    let (alpha, mut deeper) = (root.scope(ALPHA), root.scope(BETA));
+    deeper.parent = Some(alpha.id);
+    root.put(Record::Scope(deeper));
+    prints(&data, "projects_onboarded", "1");
+    let mut shared = root.cursor(BETA);
+    (shared.scope, shared.compartment) = (alpha.id, alpha.compartment);
+    root.put(Record::SourceCursor(shared));
+    prints(&data, "projects_onboarded", "2");
+    root.finish();
+}
+
+#[test]
 fn a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log() {
     let root = Root::new("values-limits");
     let data = root.data();
@@ -361,5 +440,24 @@ fn a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log() {
         other.set_len(COMPARTMENT_LIMIT + 1).expect("its length");
         prints(&data, "hot_bytes_over_limit", count);
     }
+    root.finish();
+}
+
+#[test]
+fn an_index_file_adds_no_byte_and_a_compartment_counts_once_by_its_log_alone() {
+    let root = Root::new("values-index");
+    let data = root.data();
+    let own = CompartmentId::of(root.scope("triage").id).scope();
+    let compartment = data.join(BLOBS).join(format!("{own}.db"));
+    let records = data.join(RECORDS).join(FILE_NAME);
+    for (main, limit) in [(&compartment, COMPARTMENT_LIMIT), (&records, RECORDS_LIMIT)] {
+        fs::write(beside(main, "-shm"), [0; 32_768]).expect("an index file");
+        let main = File::options().append(true).open(main).expect("the file");
+        main.set_len(limit).expect("a store's length");
+        prints(&data, "hot_bytes_over_limit", "0");
+    }
+    let log = File::create(beside(&compartment, "-wal")).expect("a log");
+    log.set_len(COMPARTMENT_LIMIT + 1).expect("its length");
+    prints(&data, "hot_bytes_over_limit", "1");
     root.finish();
 }

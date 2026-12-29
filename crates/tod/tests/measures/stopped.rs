@@ -101,6 +101,28 @@ fn no_case_changes_a_byte_beneath_the_root_it_reads() {
     root.finish();
 }
 
+fn stamped(dir: &Path) -> BTreeMap<PathBuf, stores::Stamp> {
+    let paths = beneath(dir).into_keys().chain([dir.to_path_buf()]);
+    let stamp = |path: PathBuf| {
+        let at = fs::symlink_metadata(&path).expect("an entry of the root");
+        (path, stores::stamp(&at))
+    };
+    paths.map(stamp).collect()
+}
+
+#[test]
+fn no_case_makes_and_removes_a_name_beneath_the_root_it_reads() {
+    let root = Root::new("stopped-stamps");
+    let data = root.data();
+    change(&data, "PRAGMA wal_checkpoint(TRUNCATE)");
+    let ahead = stamped(&data);
+    for measure in NAMES {
+        assert!(outcome(measure, Some(&data)).0, "{measure}");
+        assert_eq!(stamped(&data), ahead, "{measure}");
+    }
+    root.finish();
+}
+
 #[test]
 fn a_held_root_refuses_each_case_with_the_word_s_line() {
     let root = Root::new("stopped-held");
@@ -113,6 +135,94 @@ fn a_held_root_refuses_each_case_with_the_word_s_line() {
     word_ends(&data, 3, HELD);
     drop(lock);
     prints(&data, "projects_onboarded", "0");
+    root.finish();
+}
+
+#[cfg(target_os = "linux")]
+fn stepped(measure: &str, root: &Path, mut met: impl FnMut() -> bool) -> (bool, String) {
+    let mut command = crate::measure_command(measure, Some(root));
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let traced = || {
+        // SAFETY: Linux ignores the arguments behind `PTRACE_TRACEME`.
+        match unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0_usize, 0_usize) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    // SAFETY: `traced` makes one system call and allocates nothing.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, traced) };
+    let child = command.spawn().expect("the case under its tracer");
+    let own = libc::pid_t::try_from(child.id()).expect("a process id");
+    let go = |request, thread: libc::pid_t, data: usize| {
+        // SAFETY: Each request accepts a null address. For `PTRACE_GETEVENTMSG`, `data` points to a live, writable
+        // `c_ulong`; the other requests accept integer data.
+        let gone = unsafe { libc::ptrace(request, thread, 0_usize, data) };
+        assert_eq!(gone, 0, "{}", std::io::Error::last_os_error());
+    };
+    let stop = |thread: libc::pid_t| {
+        let mut status = 0;
+        // SAFETY: `status` is a live `c_int` that `waitpid` writes.
+        let waited = unsafe { libc::waitpid(thread, &raw mut status, libc::__WALL) };
+        assert_eq!(waited, thread, "{}", std::io::Error::last_os_error());
+        assert!(libc::WIFSTOPPED(status), "no such moment: {status:#x}");
+        status >> 8
+    };
+    assert_eq!(stop(own), libc::SIGTRAP, "the stop behind the exec");
+    let marks = libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_EXITKILL;
+    go(libc::PTRACE_SETOPTIONS, own, marks as usize);
+    go(libc::PTRACE_CONT, own, 0);
+    let started = libc::SIGTRAP | libc::PTRACE_EVENT_CLONE << 8;
+    assert_eq!(stop(own), started, "the start of the case's thread");
+    let mut thread: libc::c_ulong = 0;
+    go(
+        libc::PTRACE_GETEVENTMSG,
+        own,
+        (&raw mut thread).expose_provenance(),
+    );
+    let thread = libc::pid_t::try_from(thread).expect("a thread's id");
+    assert_eq!(stop(thread), libc::SIGSTOP, "the thread's first stop");
+    go(libc::PTRACE_DETACH, own, 0);
+    while !met() {
+        go(libc::PTRACE_SYSCALL, thread, 0);
+        assert_eq!(stop(thread), libc::SIGTRAP, "an end of a call");
+    }
+    go(libc::PTRACE_DETACH, thread, 0);
+    let ran = child.wait_with_output().expect("the case's end");
+    let errors = String::from_utf8(ran.stderr).expect("a text");
+    (ran.status.success(), errors)
+}
+
+#[cfg(target_os = "linux")]
+fn held(data: &Path) -> bool {
+    matches!(stores::lock(data), Err(stores::Unlocked::Held))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_case_holds_the_root_until_its_last_read() {
+    let (root, _) = of_two_projects("stopped-last");
+    let data = root.data();
+    let sink = data.join(SINK);
+    let lines = fs::read_to_string(&sink).expect("the sink's lines");
+    let large = data.join(BLOBS).join(format!("{}.db", "0a".repeat(16)));
+    let mut taken = false;
+    let ran = stepped("hot_bytes_over_limit", &data, || {
+        let ahead = std::mem::replace(&mut taken, held(&data));
+        let freed = ahead && !taken;
+        if freed {
+            fs::write(&sink, "{}\n").expect("a line outside the form");
+            let large = File::create(&large).expect("a further compartment");
+            large.set_len(1 << 30).expect("a length past the limit");
+        }
+        freed
+    });
+    let line = "tod-measure {\"measure\": \"hot_bytes_over_limit\", \"value\": 0}\n";
+    assert_eq!(ran, (true, line.to_owned()));
+    let told = refuses(&data, "hot_bytes_over_limit");
+    assert!(told.starts_with(UNREAD), "{told}");
+    fs::write(&sink, lines).expect("the sink's own lines");
+    prints(&data, "hot_bytes_over_limit", "1");
     root.finish();
 }
 
@@ -148,6 +258,42 @@ fn a_root_under_the_mark_of_a_restore_refuses_each_case() {
     assert_eq!(refuses(&absent, "projects_onboarded"), told);
     #[cfg(feature = "listener-https")]
     word_ends(&absent, 1, &told);
+    root.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mark_or_another_root_laid_behind_the_lock_refuses_the_case() {
+    let root = Root::new("stopped-behind");
+    let (data, link) = (root.data(), root.place().join("link"));
+    symlink(&data, &link).expect("a link to the root");
+    let (aside, other) = (root.place().join("aside"), root.place().join("other"));
+    fs::create_dir(&other).expect("another directory");
+    let refused = |act: &dyn Fn()| {
+        let (passed, errors) = stepped("projects_onboarded", &link, || {
+            let held = held(&data);
+            if held {
+                act();
+            }
+            held
+        });
+        let told = errors.contains(&format!("\n{UNOPENED}\n"));
+        let printed = errors.contains("tod-measure");
+        assert!(!passed && told && !printed, "{errors}");
+    };
+    for named in [&data, &link] {
+        let mark = named.with_file_name("restoring");
+        refused(&|| _ = File::create(&mark).expect("the mark"));
+        fs::remove_file(&mark).expect("the mark goes");
+    }
+    let moves = |from: &Path, to: &Path| fs::rename(from, to).expect("a directory moves");
+    refused(&|| {
+        moves(&data, &aside);
+        moves(&other, &data);
+    });
+    moves(&data, &other);
+    moves(&aside, &data);
+    prints(&link, "projects_onboarded", "0");
     root.finish();
 }
 
