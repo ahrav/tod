@@ -15184,9 +15184,15 @@ mod admission {
 
 mod put_off {
     use std::cell::Cell;
+    use std::os::unix::fs::FileExt;
     use std::time::{Duration, Instant};
 
+    use tod_core::port_error::PortError;
+
+    use super::commits_behind_a_failing_frame::{past, place};
     use super::*;
+    use crate::file::sidecar;
+    use crate::{ErrorClass, Fault};
 
     thread_local! {
         static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -15276,6 +15282,81 @@ mod put_off {
                 assert_eq!(read.as_ref(), Ok(&Some(bytes.clone())));
             }
         }
+
+        /// Each image preserves the open store's log, so `damage` affects only the copy.
+        fn image(&self, name: &str, damage: impl Fn(&fs::File)) -> (PathBuf, [PathBuf; 2]) {
+            let root = self.dir.join(name);
+            made_store(&self.dir, &root, &[at()]);
+            drop(created(&self.dir, &root, Durability::Full));
+            let from = self.store.path(at());
+            let to = root.join(from.file_name().expect("the compartment's file name"));
+            for suffix in ["", "-wal", "-shm"] {
+                fs::copy(sidecar(&from, suffix), sidecar(&to, suffix)).expect("copy a file");
+            }
+            let files = [sidecar(&to, "-wal"), to];
+            let [log, main] = files.each_ref().map(|path| {
+                let file = fs::File::options().read(true).write(true).open(path);
+                file.expect("open a file of the image")
+            });
+            damage(&log);
+            for file in [log, main] {
+                file.set_modified(past()).expect("set the file's time");
+            }
+            (root, files)
+        }
+
+        fn recovered(&self, damage: impl Fn(&fs::File)) -> rusqlite::Result<Vec<i64>> {
+            let (_, [_, main]) = self.image("recovered", damage);
+            let engine = open_file(&main).expect("open the damaged image");
+            let counted = |bytes: &Vec<u8>| {
+                let sql = "SELECT count(*) FROM blob WHERE hash = ?1";
+                let hash = ContentHash::of(bytes);
+                engine.query_row(sql, [&hash.as_bytes()[..]], |row| row.get(0))
+            };
+            self.rows.iter().map(counted).collect()
+        }
+
+        fn first_uses(
+            &self,
+            stored: &ContentHash,
+            damage: impl Fn(&fs::File) + Copy,
+        ) -> [FirstUse; 2] {
+            let first = numbered(self.rows.len(), 100);
+            let stands = |file: &PathBuf| {
+                let time = fs::metadata(file).and_then(|found| found.modified());
+                Some((fs::read(file).ok()?, time.ok()?))
+            };
+            ["a first get", "a first put"].map(|by| {
+                let (root, files) = self.image(by, damage);
+                let ahead = files.each_ref().map(stands);
+                let store = open(&root);
+                let answer = match by {
+                    "a first get" => store.get(at(), stored).map(drop),
+                    _ => store.put(at(), &first).map(drop),
+                };
+                let fault = store.fault();
+                drop(store);
+                let behind = files.each_ref().map(stands);
+                let kept = [0, 1].map(|file| ahead[file].is_some() && ahead[file] == behind[file]);
+                (by, answer, fault, kept)
+            })
+        }
+    }
+
+    type FirstUse = (
+        &'static str,
+        Result<(), PortError>,
+        Option<Fault>,
+        [bool; 2],
+    );
+
+    fn refused(step: &'static str, line: &str) -> [FirstUse; 2] {
+        let (class, code) = (ErrorClass::Other, 0);
+        let fault = Some(Fault { step, class, code });
+        ["a first get", "a first put"].map(|by| {
+            let error = PortError::new(PortErrorKind::Unavailable, line);
+            (by, Err(error), fault, [true; 2])
+        })
     }
 
     fn at() -> CompartmentId {
@@ -15776,11 +15857,7 @@ mod put_off {
     #[test]
     fn a_put_off_log_is_refused_at_its_first_use_where_later_commits_stand_behind_a_failing_frame()
     {
-        use super::commits_behind_a_failing_frame::{LINE, PAGE_BYTE, STEP, past, place};
-        use crate::file::sidecar;
-        use crate::{ErrorClass, Fault};
-        use std::os::unix::fs::FileExt;
-        use tod_core::port_error::PortError;
+        use super::commits_behind_a_failing_frame::{LINE, PAGE_BYTE, STEP};
 
         let mut burst = Burst::noted("put_off_image", Durability::Full, 0, 249);
         let empty = burst.store.put(at(), &[]);
@@ -15800,77 +15877,78 @@ mod put_off {
         let length = burst.length().expect("the log stands");
         assert_eq!(length, frames as u64, "the log ends at its last commit");
 
-        // Each image captures the log before the writing handle closes, because the last close copies and removes the log.
-        let image = |name: &str, damaged: bool| {
-            let root = burst.dir.join(name);
-            made_store(&burst.dir, &root, &[at()]);
-            drop(created(&burst.dir, &root, Durability::Full));
-            let from = burst.store.path(at());
-            let to = root.join(from.file_name().expect("the compartment's file name"));
-            for suffix in ["", "-wal", "-shm"] {
-                fs::copy(sidecar(&from, suffix), sidecar(&to, suffix)).expect("copy a file");
-            }
-            let files = [sidecar(&to, "-wal"), to];
-            let [log, main] = files.each_ref().map(|path| {
-                let file = fs::File::options().read(true).write(true).open(path);
-                file.expect("open a file of the image")
-            });
-            if damaged {
-                let (mut byte, at) = ([0], (failing + PAGE_BYTE) as u64);
-                log.read_exact_at(&mut byte, at).expect("read the byte");
-                log.write_all_at(&[byte[0] ^ 1], at).expect("change it");
-            }
-            for file in [log, main] {
-                file.set_modified(past()).expect("set the file's time");
-            }
-            (root, files)
+        let flipped = |log: &fs::File| {
+            let (mut byte, at) = ([0], (failing + PAGE_BYTE) as u64);
+            log.read_exact_at(&mut byte, at).expect("read the byte");
+            log.write_all_at(&[byte[0] ^ 1], at).expect("change it");
         };
-        let (_, [_, main]) = image("recovered", true);
-        let engine = open_file(&main).expect("open the damaged image");
-        let counted = |bytes: &Vec<u8>| {
-            let sql = "SELECT count(*) FROM blob WHERE hash = ?1";
-            let hash = ContentHash::of(bytes);
-            engine.query_row(sql, [&hash.as_bytes()[..]], |row| row.get::<_, i64>(0))
-        };
-        let recovered: Result<Vec<_>, _> = burst.rows.iter().map(counted).collect();
         assert_eq!(
-            recovered,
+            burst.recovered(flipped),
             Ok(vec![1, 1, 1, 0, 0, 0]),
             "the empty blob stands ahead of the failing frame, and three answered puts from it on"
         );
-        drop(engine);
-
-        let first = numbered(burst.rows.len(), 100);
-        let stands = |file: &PathBuf| {
-            let time = fs::metadata(file).and_then(|found| found.modified());
-            Some((fs::read(file).ok()?, time.ok()?))
-        };
-        let used = ["a first get", "a first put"].map(|by| {
-            let (root, files) = image(by, true);
-            let ahead = files.each_ref().map(stands);
-            let store = open(&root);
-            let answer = match by {
-                "a first get" => store.get(at(), &empty).map(drop),
-                _ => store.put(at(), &first).map(drop),
-            };
-            let fault = store.fault();
-            drop(store);
-            let behind = files.each_ref().map(stands);
-            let kept = [0, 1].map(|file| ahead[file].is_some() && ahead[file] == behind[file]);
-            (by, answer, fault, kept)
-        });
-        let (step, class, code) = (STEP, ErrorClass::Other, 0);
-        let fault = Some(Fault { step, class, code });
-        let refused = ["a first get", "a first put"].map(|by| {
-            let error = PortError::new(PortErrorKind::Unavailable, LINE);
-            (by, Err(error), fault, [true; 2])
-        });
         assert_eq!(
-            used, refused,
+            burst.first_uses(&empty, flipped),
+            refused(STEP, LINE),
             "the answer, the fault, and whether the log and the main file keep their bytes and times"
         );
 
-        let (root, _) = image("sound", false);
+        let (root, _) = burst.image("sound", |_| ());
+        burst.store = open(&root);
+        burst.read_back();
+        assert_eq!(burst.store.fault(), None, "the sound image");
+        drop(burst.store);
+        burst.dir.finish();
+    }
+
+    #[test]
+    fn a_put_off_log_is_refused_at_its_first_use_where_its_first_block_reads_as_zeros() {
+        use super::a_first_block_not_as_written::{LINE, STEP};
+
+        const BLOCK: usize = 4_096;
+        let mut burst = Burst::noted("put_off_first_block", Durability::Full, 0, 249);
+        burst.set(250);
+        let empty = burst.store.put(at(), &[]);
+        let empty = empty.expect("put the empty blob, which a service's start reads");
+        burst.rows.push(Vec::new());
+        let (frames, mark) = burst.log();
+        assert!(
+            frames >= FRAMES && mark == frames,
+            "the main file holds the empty blob ahead of the window: {frames}, {mark}"
+        );
+        burst.store.arrivals();
+        burst.set(499);
+        for _ in 0..4 {
+            burst.put();
+        }
+        let (later, _) = burst.log();
+        burst.put();
+        burst.put();
+        let (frames, mark) = burst.log();
+        assert!(
+            later >= FRAMES && later < frames && mark == 0,
+            "the copy is put off: {later}, {frames}, {mark}"
+        );
+        let [later, frames] = [later, frames].map(|frame| place(frame.unsigned_abs() as usize));
+        assert!(later >= BLOCK, "two whole puts behind the block: {later}");
+        let length = burst.length().expect("the log stands");
+        assert_eq!(length, frames as u64, "the log ends at its last commit");
+
+        let zeroed = |log: &fs::File| {
+            log.write_all_at(&[0; BLOCK], 0).expect("zero the block");
+        };
+        assert_eq!(
+            burst.recovered(zeroed),
+            Ok(vec![1, 1, 1, 0, 0, 0, 0, 0, 0]),
+            "the main file holds the empty blob and no answered put of the window"
+        );
+        assert_eq!(
+            burst.first_uses(&empty, zeroed),
+            refused(STEP, LINE),
+            "the answer, the fault, and whether the log and the main file keep their bytes and times"
+        );
+
+        let (root, _) = burst.image("sound", |_| ());
         burst.store = open(&root);
         burst.read_back();
         assert_eq!(burst.store.fault(), None, "the sound image");
@@ -16830,9 +16908,9 @@ mod a_first_block_not_as_written {
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
-    const STEP: &str = "find the log's first block as it was written";
+    pub(super) const STEP: &str = "find the log's first block as it was written";
     const COMPARE: &str = "compare the log with the engine's index";
-    const LINE: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
+    pub(super) const LINE: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
 
     type Image = [Vec<u8>; 2];
 

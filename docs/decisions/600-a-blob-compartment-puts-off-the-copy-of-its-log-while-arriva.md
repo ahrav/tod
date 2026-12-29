@@ -171,8 +171,8 @@ the store row makes no note. Under the `agent` feature, `crates/tod/tests/start/
 including repeats, full pages, claims, and a held intake whose first put fails. The cursor comparison has a unit case
 in `crates/tod/src/serve/run.rs`.
 
-One case lays a kill's image, a copy of a compartment's files taken while the writing handle is open; the limit on the
-order of landing below names it. The landed cases of the first use hold a log of uncopied frames, and the case of a first
+Two cases lay a kill's image, a copy of a compartment's files taken while the writing handle is open; the limit on the
+order of landing below names both. The landed cases of the first use hold a log of uncopied frames, and the case of a first
 use inside the window opens a new handle on a sound log that a peer's connection keeps. The first use does not change.
 
 ## The limits
@@ -229,11 +229,16 @@ use inside the window opens a new handle on a sound log that a peer's connection
   repairs a log, so the same fault then leaves that span behind a refused start. A store of `Durability::NoSync` runs no
   first use.
 - **The order of landing.** This entry lands after issues #588, #598 and #608, by the lead's ruling of 28 December 2026,
-  since the hold raises what one damaged frame can drop. The case
-  `a_put_off_log_is_refused_at_its_first_use_where_later_commits_stand_behind_a_failing_frame` holds that a put-off log
-  with a failing frame and later commits behind it is refused at a first `get` and at a first nonempty `put` with its
-  bytes kept, and the case of a zeroed first block follows with the landing of issue #598. This entry promises no repair,
-  and it does not promise that every damage is detected.
+  since the hold raises what one damaged frame can drop. Its branch holds the commits of issues #587 and #598, so its pull
+  request lands behind the pull requests of those two. Two cases hold the order. Each lays a put-off log that is refused at
+  a first `get` and at a first nonempty `put` with the bytes of the log and of the main file kept, and each is red in a
+  tree without the read that it rests on:
+  - `a_put_off_log_is_refused_at_its_first_use_where_later_commits_stand_behind_a_failing_frame` rests on the walk of
+    #588, `later_commit`: one frame fails, and later commits stand behind it.
+  - `a_put_off_log_is_refused_at_its_first_use_where_its_first_block_reads_as_zeros` rests on the test of #598,
+    `not_as_written`: the log's first 4,096 bytes are zero, and two later puts stand whole behind them.
+
+  This entry promises no repair, and it does not promise that every damage is detected.
 - A copy needs room in the main file for the pages that the log adds, up to the log's own length. On a volume with no such
   room the pass behind a commit quarantines the handle, and a first use refuses the start. The log keeps the rows.
 - Read on the rig: a `get` through a log of 190 MB took 9 to 10 microseconds at the median against 3 at 1 MB, and the
