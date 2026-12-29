@@ -352,7 +352,8 @@ verdict on the root: take it as any other end below. Where the shell answers wit
 again by "Set the names", and run the command again. At every end write the status and the whole line into the deployment's
 record.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with `tod status`.
+- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with
+  the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
   reads below were not made. Go on with `tod status`.
@@ -386,8 +387,8 @@ no line: the next start removes those bytes and publishes the operation whose li
 event: a hash that stands is no proof that a read answers its bytes.
 
 **The senders' records** (not played). With no record of a sender the word passes a root that lacks a whole acknowledged
-delivery in every store alike, and so a whole copy of an earlier moment. Behind the good end above, and ahead of
-`tod status` and of every start on this root, hand it the record of each sender, one record a run:
+delivery in every store alike, and so does a whole copy of an earlier moment. Behind the good end above, and ahead of
+`tod status` and of every start on this root, hand the word the record of each sender, one record a run:
 
     tod check "${data:?}" "<record>"
 
@@ -396,42 +397,50 @@ those whose answer it never read among them. The sender takes a line from the bo
 
     jq -c '{id,feed}' "<posted body>" >> "<record>"
 
-Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
-there, until the word accounts by project. The word reads the record ahead of the root, takes the lease as above and changes
-no file. Write its status and its line of counts into the deployment's record.
+It keeps apart which of them were answered, for `absent` below. The word passes over any other member of a line, so the
+sender can write one of its own for that, such as `"answered":true`.
+
+The word reads the record ahead of the root, takes the lease as above and changes no file. Write its status and its last line
+into the deployment's record.
 
 - **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line is `done`.
-  Go on with `tod status`.
+  Go on with the next record, and then with `tod status`.
 - **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
-  each line of the record that is not `done`. Go by the classes below.
-- **Status 2 with `tod check: the record: `:** the record does not read, and the word read no file of the root. The line
-  names the first line at fault, with `long` past 4,096 bytes, `many` past 1,048,576 lines, `form`, `id` or `hash`. Correct
-  the record, or split it, and run the command again.
-- **Status 2 with `usage: tod check <root>` alone:** this `tod` takes no record.
+  each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
+- **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
+  again. `line <n>: ` names the first line at fault. `long` is a line past 4,096 bytes, and `many` a record past 1,048,576
+  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id` or `feed` twice or as no
+  text, or holds `project`. `id` is an id of no byte or of more than 256. `hash` is one of other than 64 lowercase
+  hexadecimal digits. With no line named, `no line` is an empty file, and `a read failed: <kind>` one that does not open or
+  read.
+- **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
+  shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
+  `tod` that takes no record.
 - **Any other end:** as at the run with no record.
-
-Where no sender has such a record, or the `tod` takes none, or the word gave no verdict on the record store: write into the
-deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
 
 `<n>` is the number of the line in the record. This prints the record's lines of one class, here `absent`:
 
-    tod check "${data:?}" "<record>" | sed -n 's/^line=\([0-9]*\) class=absent$/\1p/p' | sed -n -f - "<record>"
+    tod check "${data:?}" "<record>" | sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>"
 
 What each class says of sending the delivery again:
 
 - `done` and `published` are not sent: the root ended the work, or published for it.
-- `absent` and `other` are sent, behind the good end of step 7. `absent` says that no store of this root holds the id. `other`
-  says that the root holds the id with another body or another feed. A root that holds an id under the same source drops a
-  repeat of it, whatever its bytes, so such a body takes an id of its own there.
-- `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more.
-  There are two exceptions. On a paused root a bundle's `unbound` event waits for the pause to lift. And on a root that is
-  configured for the agent, an `unbound` body of another feed than a bundle's is never handled, so it is sent to a root that
-  handles that feed.
+- `absent` is sent, behind the good end of step 7: no store of this root holds the id. There is one exception, and it is a
+  stop. Where the sender read the answer 202 ahead of the copy, this copy lacks what its root had answered: take that as any
+  other end.
+- `other` is sent, behind the good end of step 7: the root holds the id with another body or another feed. A root that holds
+  an id under the same source drops a repeat of it, whatever its bytes, so such a body takes an id of its own there.
+- `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
+  and the write of an `open` one can stand at its destination already. There are two exceptions. While the store is paused, an
+  `unbound` event waits for the pause to lift. And on a root that is configured for the agent an `unbound` body is never
+  handled where it is neither a bundle nor an empty delivery of the feed `dst`, so it is sent to a root that handles it.
 - `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
   bound, or a cancel.
 
-One class is a stop here. Where the sender read the answer 202 ahead of the copy and the delivery reads `absent`, an id is
-missing: this copy lacks what its root had answered. Take that as any other end.
+Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
+there, until the word accounts by project. There, and where no sender has a record, where the `tod` takes none, or where the
+run with no record ended at `not judged: layout <n>` or at a line of an older `tod` above, write into the deployment's record
+that this comparison was not made, apart from the reads that the word did not make, and go on.
 
 The arrivals since the copy are the loss that this step states.
 

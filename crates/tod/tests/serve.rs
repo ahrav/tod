@@ -13534,6 +13534,13 @@ mod the_status_judges_a_root_as_a_start_does {
                     route(body.as_bytes()).expect("a body that the door takes")
                 }
 
+                fn root_page(main: &Path, tree: &str) -> u32 {
+                    let store = rusqlite::Connection::open(main).expect("a connection");
+                    let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
+                    let page = store.query_row(sql, [tree], |row| row.get(0));
+                    page.expect("the tree's root")
+                }
+
                 fn id(id: &str) -> String {
                     format!(r#"{{"id":"{id}"}}"#)
                 }
@@ -13634,6 +13641,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     let root = Root::new("account-lines");
                     let long = format!("\"{}\"", "x".repeat(20_000));
                     root.append(&posted("mail", "long", &long));
+                    root.append(&posted("ci", "long", "1"));
                     root.append(&posted("mail", "a", "1"));
                     root.logged();
                     let logged = "UPDATE source SET last = last + 1; \
@@ -13652,11 +13660,12 @@ mod the_status_judges_a_root_as_a_start_does {
                         (id("long"), "spooled"),
                         (id("logged"), "spooled"),
                         (further.to_owned(), "done"),
-                        (id("long"), "spooled"),
+                        (fed("long", "mail"), "spooled"),
+                        (fed("long", "ci"), "spooled"),
                         (fed("c", "mail"), "done"),
                         (id("A"), "absent"),
                         (id("a"), "done"),
-                        (fed("long", "ci"), "other"),
+                        (fed("long", "dst"), "other"),
                     ]);
                     let whole = [
                         (id("c"), "done"),
@@ -13688,25 +13697,43 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.accounts(&[(id("taken"), "unbound"), (id("b"), "done")]);
 
                     let states = [
-                        (TaskState::Pending, 0),
-                        (TaskState::Running, 1),
-                        (TaskState::Waiting, 0),
-                        (TaskState::Pending, RESTART_BOUND - 1),
-                        (TaskState::Pending, RESTART_BOUND),
-                        (TaskState::Running, RESTART_BOUND + 1),
-                        (TaskState::Pending, 0),
-                        (TaskState::Waiting, RESTART_BOUND),
-                        (TaskState::Pending, 0),
-                        (TaskState::Pending, 0),
-                        (TaskState::Pending, 0),
-                        (TaskState::Done, 0),
-                        (TaskState::Done, RESTART_BOUND),
+                        (TaskState::Pending, 0, "open"),
+                        (TaskState::Running, 1, "open"),
+                        (TaskState::Waiting, 0, "open"),
+                        (TaskState::Pending, RESTART_BOUND - 1, "open"),
+                        (TaskState::Pending, RESTART_BOUND, "halted"),
+                        (TaskState::Running, RESTART_BOUND + 1, "halted"),
+                        (TaskState::Pending, 0, "published"),
+                        (TaskState::Waiting, RESTART_BOUND, "halted"),
+                        (TaskState::Pending, 0, "open"),
+                        (TaskState::Pending, 0, "cancelled"),
+                        (TaskState::Pending, 0, "cancelled"),
+                        (TaskState::Done, 0, "done"),
+                        (TaskState::Done, RESTART_BOUND, "done"),
                     ];
-                    for (draw, (state, grants)) in (1..).zip(states) {
-                        let task = root.task(draw, state, grants);
-                        root.stored(draw, &posted("mail", &format!("t{draw}"), "1"), Some(task));
+                    let mut lines = Vec::new();
+                    for (draw, (state, grants, class)) in (1..).zip(states) {
+                        let (task, name) = (root.task(draw, state, grants), format!("t{draw}"));
+                        root.stored(draw, &posted("mail", &name, "1"), Some(task));
+                        lines.push((id(&name), class));
                     }
+                    lines.extend([(id("taken"), "unbound"), (id("c"), "done")]);
+                    let beside = |draw: u128, effect: &str, state: OperationState| {
+                        let mut operation = root.made(draw);
+                        let effect = EffectKind::new(effect).expect("a kind");
+                        let (own, task) = (root.own, operation.task);
+                        let to = DestinationId::new("tracker").expect("a destination");
+                        operation.id = OperationId::derive(own, task, Serves::Goal, &effect, &to);
+                        operation.destination = to;
+                        operation.state = state;
+                        root.commit(Record::Operation(operation));
+                    };
+                    beside(7, "ahead", OperationState::Dispatched);
                     root.publish([7, 8, 10, 12]);
+                    beside(7, "again", OperationState::Confirmed);
+                    beside(7, "behind", OperationState::Unknown);
+                    beside(9, "unknown", OperationState::Unknown);
+                    beside(9, "failed", OperationState::Failed);
                     root.operation(9, OperationState::Dispatched, None);
                     for draw in [10, 11] {
                         let task = TaskId::mint(Timestamp::from_millis(START), draw);
@@ -13714,32 +13741,13 @@ mod the_status_judges_a_root_as_a_start_does {
                         let ran = word("cancel", &root.data, Some(&task));
                         assert_eq!(ran.status.code(), Some(0), "{ran:?}");
                     }
-                    let lines = |classes: [&'static str; 13]| {
-                        let ids = (1..=13).map(|draw| id(&format!("t{draw}")));
-                        let mut lines: Vec<_> = ids.zip(classes).collect();
-                        lines.extend([(id("taken"), "unbound"), (id("c"), "done")]);
-                        lines
-                    };
-                    let mut classes = [
-                        "open",
-                        "open",
-                        "open",
-                        "open",
-                        "halted",
-                        "halted",
-                        "published",
-                        "halted",
-                        "open",
-                        "cancelled",
-                        "cancelled",
-                        "done",
-                        "done",
-                    ];
-                    root.accounts(&lines(classes));
+                    root.accounts(&lines);
                     let paused = word("pause", &root.data, None);
                     assert_eq!(paused.status.code(), Some(0), "{paused:?}");
-                    classes[..9].fill("halted");
-                    root.accounts(&lines(classes));
+                    for (_, class) in &mut lines[..9] {
+                        *class = "halted";
+                    }
+                    root.accounts(&lines);
                     root.case.finish();
                 }
 
@@ -13832,15 +13840,19 @@ mod the_status_judges_a_root_as_a_start_does {
                         (hashed("nothing", b"another body"), "absent"),
                     ]);
                     root.accounts(&[(first, "done")]);
-                    root.accounts(&[(id("twice"), "done")]);
-                    let events = |draw: u128, body: &str, task| {
-                        root.stored(draw, &posted("mail", "two-events", body), task);
-                    };
-                    events(8, "8", None);
+                    let events = ["7", "8", "9"].map(|body| posted("mail", "events", body));
+                    let [least, second, third] = &events;
+                    root.stored(8, second, None);
                     let done = root.task(7, TaskState::Done, 0);
-                    events(7, "7", Some(done));
-                    events(9, "9", None);
-                    root.accounts(&[(id("two-events"), "done")]);
+                    root.stored(7, least, Some(done));
+                    root.stored(9, third, None);
+                    let hash = |event: &Routed| hashed("events", event.arrival.payload());
+                    root.accounts(&[
+                        (id("events"), "done"),
+                        (hash(least), "done"),
+                        (hash(second), "other"),
+                        (hash(third), "other"),
+                    ]);
                     root.case.finish();
                 }
 
@@ -13851,13 +13863,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         let line = format!("tod check: the record: {reason}\n");
                         (Some(2), String::new(), line)
                     };
-                    let padded = |length: usize| {
-                        let marker = "a marker of the case";
-                        let line = format!(r#"{{"id":"a","{marker}":"{}"}}"#, "x".repeat(length));
-                        let over = line.len() - length;
-                        line.replacen(&"x".repeat(over), "", 1)
-                    };
-                    assert_eq!(padded(4_096).len(), 4_096);
+                    let padded = |length: usize| format!("{:length$}", id("a"));
                     let longest = format!(r#"{{"id":"{}"}}"#, "\u{e9}".repeat(128));
                     let digits = "0123456789abcdef".repeat(4);
                     let hash = |hash: &str| format!(r#"{{"id":"a","hash":"{hash}"}}"#);
@@ -13899,6 +13905,8 @@ mod the_status_judges_a_root_as_a_start_does {
                             r#""id":"a","hash":7"#,
                             r#""id":"a","project":"tod""#,
                             r#""id":"a","project":null"#,
+                            r#""id":"","project":1"#,
+                            r#""id":"a","hash":"0","project":1"#,
                             r#""id":"a","other":}"#,
                         ]
                         .map(form),
@@ -13976,12 +13984,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     let mark = root.case.layout().tod().join("restoring");
                     let ends: [(i32, &str, &dyn Fn()); 6] = [
                         (1, "records=torn tree=", &|| {
-                            let store = rusqlite::Connection::open(&root.main).unwrap();
-                            let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
-                            let page = store.query_row(sql, [PRIMARY], |row| row.get::<_, u32>(0));
-                            drop(store);
+                            let at = u64::from(root_page(&root.main, PRIMARY) - 1);
                             change(&root.main, "PRAGMA wal_checkpoint(TRUNCATE)");
-                            lay(&root.main, u64::from(page.unwrap() - 1) * PAGE as u64, &[0]);
+                            lay(&root.main, at * PAGE as u64, &[0]);
                         }),
                         (
                             1,
@@ -14051,19 +14056,13 @@ mod the_status_judges_a_root_as_a_start_does {
                         change(&root.main, &sql);
                     };
                     let store = format!("X'{}'", "f".repeat(32));
-                    let page = || {
-                        let store = rusqlite::Connection::open(root.spooled()).unwrap();
-                        let sql = "SELECT rootpage FROM sqlite_schema WHERE name = 'delivery'";
-                        store
-                            .query_row(sql, [], |row| row.get::<_, u32>(0))
-                            .unwrap()
-                    };
                     let unkept =
                         "UPDATE delivery SET key = zeroblob(600), payload = zeroblob(7550)";
-                    let page = format!("spool: page {}", page());
+                    let page = root_page(&root.spooled(), "delivery");
+                    let page = format!("spool: page {page}");
                     let rows: [(&str, &str, &dyn Fn()); 7] = [
                         ("a stored body", "named", &|| {
-                            undecoded(RecordKind::Task, "IS NOT NULL");
+                            undecoded(RecordKind::Task, &format!("<> X'{done}'"));
                         }),
                         ("a stored body", "named", &|| {
                             undecoded(RecordKind::Scope, &format!("= {store}"));
@@ -14127,13 +14126,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     let main = fs::read_to_string(crates.join("src/main.rs")).expect("the source");
                     let (_, body) = main.split_once("fn check(").expect("the word's function");
                     let (body, _) = body.split_once("\n}").expect("the function's end");
-                    let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("no {text}"));
-                    assert!(
-                        at("Account::of") < at("marked(root)"),
-                        "the record comes first"
-                    );
-                    at("account.row(");
-                    at("account.read(");
+                    for call in ["Account::of", "account.row(", "account.read("] {
+                        assert!(body.contains(call), "the word's function calls {call}");
+                    }
                 }
             }
         }

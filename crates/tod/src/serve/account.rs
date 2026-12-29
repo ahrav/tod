@@ -26,6 +26,7 @@ use crate::triage::route::Source;
 const LINE_BYTES: usize = 4_096;
 const LINES: usize = 1 << 20;
 
+/// `least_far` compares classes by declaration order. `NAMES` follows that order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Class {
     Absent,
@@ -39,19 +40,18 @@ enum Class {
     Done,
 }
 
-impl Class {
-    const NAMES: [&str; 9] = [
-        "absent",
-        "spooled",
-        "unbound",
-        "open",
-        "halted",
-        "published",
-        "cancelled",
-        "other",
-        "done",
-    ];
-}
+const NAMES: [&str; 9] = [
+    "absent",
+    "spooled",
+    "unbound",
+    "open",
+    "halted",
+    "published",
+    "cancelled",
+    "other",
+    "done",
+];
+const _: () = assert!(Class::Done as usize + 1 == NAMES.len());
 
 /// `Absent` marks a key lookup miss; `Other` marks a match that the line's criteria exclude.
 fn least_far(keys: [Class; 2]) -> Class {
@@ -100,16 +100,7 @@ struct Line {
     kind: Option<Option<EventKind>>,
 }
 
-impl Line {
-    fn takes(&self, kind: &[u8]) -> bool {
-        self.kind.as_ref().is_none_or(|own| {
-            own.as_ref()
-                .is_some_and(|own| own.as_str().as_bytes() == kind)
-        })
-    }
-}
-
-struct Stored {
+struct StoredEvent {
     id: EventId,
     task: Option<TaskId>,
     hash: [u8; 32],
@@ -118,7 +109,7 @@ struct Stored {
 
 #[derive(Default)]
 struct Find {
-    event: Option<Box<Stored>>,
+    event: Option<Box<StoredEvent>>,
     spooled_kinds: BTreeSet<Vec<u8>>,
 }
 
@@ -228,7 +219,7 @@ impl Account {
         }
         let least = &mut self.finds[at].event;
         if least.as_ref().is_none_or(|least| event.id < least.id) {
-            *least = Some(Box::new(Stored {
+            *least = Some(Box::new(StoredEvent {
                 id: event.id,
                 task: event.task,
                 hash: *event.payload_hash.as_bytes(),
@@ -250,18 +241,18 @@ impl Account {
             let read = self.spooled(&main, open);
             read.map_err(|why| format!("spool: {}", reason(why)))?;
         }
-        let (mut rows, mut counted) = (String::new(), [0_u64; Class::NAMES.len()]);
+        let (mut rows, mut counted) = (String::new(), [0_u64; NAMES.len()]);
         for (at, line) in self.lines.iter().enumerate() {
             let class = least_far(line.keys.map(|key| self.class(line, &self.finds[key])));
             counted[class as usize] += 1;
             if class != Class::Done {
-                let name = Class::NAMES[class as usize];
+                let name = NAMES[class as usize];
                 rows += &format!("line={} class={name}\n", at + 1);
             }
         }
         let hashed = self.lines.iter().filter(|line| line.hash.is_some()).count();
         let mut counts = format!("ids={} hashed={hashed}", self.lines.len());
-        for (name, count) in Class::NAMES.iter().zip(counted) {
+        for (name, count) in NAMES.iter().zip(counted) {
             counts += &format!(" {name}={count}");
         }
         Ok(Accounted { rows, counts })
@@ -285,15 +276,17 @@ impl Account {
 
     fn class(&self, line: &Line, find: &Find) -> Class {
         let Some(event) = &find.event else {
-            let mut kinds = find.spooled_kinds.iter();
-            return match kinds.any(|kind| line.takes(kind)) {
-                true => Class::Spooled,
-                false if find.spooled_kinds.is_empty() => Class::Absent,
-                false => Class::Other,
+            let kinds = &find.spooled_kinds;
+            return match &line.kind {
+                _ if kinds.is_empty() => Class::Absent,
+                None => Class::Spooled,
+                Some(Some(kind)) if kinds.contains(kind.as_str().as_bytes()) => Class::Spooled,
+                Some(_) => Class::Other,
             };
         };
         let hashed = line.hash.is_none_or(|hash| hash == event.hash);
-        if !hashed || !line.takes(event.kind.as_str().as_bytes()) {
+        let fed = line.kind.as_ref();
+        if !hashed || fed.is_some_and(|kind| kind.as_ref() != Some(&event.kind)) {
             return Class::Other;
         }
         let Some(task) = event.task else {

@@ -82,9 +82,9 @@ apart (`least_far`). It is `absent` where neither key finds anything, and `other
 | `other` | a find was left out, and none is left |
 | `done` | the task is `Done` |
 
-`done` is the last class. The kernel finishes a task only where each of its operations stands `Confirmed`, and the third read
-of entry 620 has passed, so what the root published for the delivery stands among the sink's whole lines. For a done task with
-no operation `done` says that its work ended.
+`done` is the last class. The kernel finishes a task only where each of its operations stands `Confirmed`. Where the root
+serves, the third read of entry 620 has passed too, so what the root published for the delivery stands among the sink's whole
+lines. For a done task with no operation `done` says that its work ended.
 
 The least far find decides because it is the one with work left. An id that is done under one source and unbound under the
 other reads `unbound`. A line with the `feed` or the `hash` of one of the two tells them apart.
@@ -150,11 +150,11 @@ compares every entry of the case's directory, the record among them, ahead of it
 
 | Case | What it holds |
 |---|---|
-| `each_line_takes_one_class_and_the_spool_is_read_with_its_log` | done, unread and absent lines; a row of the spool with a chain of pages, and one in the spool's log alone; one id twice; a repeat in the spool beside its event; further members; a full device as standard output; a root that does not serve |
-| `each_class_behind_the_event_is_decided_by_its_rows` | a taken-in event with and without the store's pause; each state of `open`; the restart bound and one below it; a confirmed and a dispatched operation; a task behind `tod cancel`; a done task with and without an operation; all of it again under `tod pause` |
+| `each_line_takes_one_class_and_the_spool_is_read_with_its_log` | done, unread and absent lines; a row of the spool with a chain of pages, and one in the spool's log alone; one id under two feeds in the spool; one id twice; a repeat in the spool beside its event; further members; a full device as standard output; a root that does not serve |
+| `each_class_behind_the_event_is_decided_by_its_rows` | a taken-in event with and without the store's pause; each state of `open`; the restart bound and one below it; a confirmed operation between two that are not, and tasks with a dispatched, an unknown and a failed one alone; a task behind `tod cancel`; a done task with and without an operation; all of it again under `tod pause` |
 | `a_body_of_another_feed_ends_unbound_on_a_root_of_both_sources` | a body of another feed, a bundle and an empty delivery, as the door routes them, ahead of the take-in and behind it |
 | `a_delivery_is_a_source_and_a_key_and_the_least_far_find_decides` | one id under both sources, each way round, with and without a feed or a hash; a feed that the id lacks and one that is no label |
-| `another_hash_is_other_and_an_equal_one_keeps_the_event_s_class` | one id posted twice with two bodies; another hash beside a row of the spool; three events of one delivery |
+| `another_hash_is_other_and_an_equal_one_keeps_the_event_s_class` | one id posted twice with two bodies; another hash beside a row of the spool; three events of one delivery, with the hash of each |
 | `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root` | each refusal on a whole root, on an absent one, under the mark and on a held root; the longest line and the longest id |
 | `a_record_holds_1_048_576_lines_and_none_more` | the bound of lines, and the order of `long` and `many` |
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
@@ -163,8 +163,9 @@ compares every entry of the case's directory, the record among them, ahead of it
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
 over each pair of classes. The cases of `crates/tod-store-sqlite/src/tests/cells.rs` hold `read_first_values` against the
-engine's rows at pages of 512 and 4,096 bytes with a log, a chain whose pointer names no page, the longest row whose first
-four values lie on its page and one byte more, and its reasons.
+engine's rows at pages of 512 and 4,096 bytes with a log, a chain whose pointer names no page, rows whose first four
+values end at the last byte that the page keeps and one byte behind it, and its reasons. A record of 19 values reads there and
+one of 20 does not, as before.
 
 Seven rows of three landed cases change with the word's line: three of `the_word_check_takes_one_root_and_is_no_command`, two
 of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` and two of
@@ -182,7 +183,9 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
 - The write of an `open` task may stand in the sink unconfirmed, where its operation is `Dispatched` or `Unknown`.
 - A pause of a scope other than the store's is not told, and such a task reads `open`.
 - The word holds two keys for each line, and one entry for each stored task and for each task that an operation names, beside
-  the entries of the walk. PEAK
+  the entries of the walk. One reading each on one host (aarch64, a release build, a root with no event) at the bound of
+  1,048,576 lines: a peak of 388 MB with ids of 14 bytes and of 912 MB with ids of 256. That is no bound on the process, and
+  each stored event that a line names adds to it.
 - With a record the word reads the spool's log once more, and it holds the lock for that read and the account.
 
 ## The sentences of landed entries that this change ends
@@ -203,7 +206,7 @@ two values.
 - "It takes `tod check <root>` too, which `cli::line` answers." And `tod check <root> <record>`.
 - "For the word status 0 is an answer: the record store is whole." With a record it also says that each line of it is `done`.
 - "For the word status 1 is also a torn root, a told pair and a root that is not judged." With a record it is also a whole root
-  that holds a line's delivery less far than `done`.
+  with a line outside `done`.
 - The row of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry`: "a full device as standard output;
   no root and two roots". The wrong lines are no value and three.
 - "`check` in `crates/tod/src/main.rs` runs these steps:". With a record its read stands ahead of the first of them.
@@ -235,11 +238,25 @@ two values.
   once." It is that reader for `read_first_values` too.
 - "It reads the trees `base` and `source` of the spool, and the table `meta` and the index of the hashes of each compartment
   that an event names." With a record it reads the spool's table `delivery` too.
+- "It holds it for the three reads as well." With a record it holds the lock for the account too.
+- "A page ends so where it does not read as its tree's, states more cells than
+  the engine admits, is reached twice, stands below the 20 levels, or holds a cell that passes into another page or that the
+  caller refuses." `read_first_values` takes a row that passes into another page where its first four values do not.
+- "`Page` is `read_cells`'s alone, and `tests/cells.rs` holds it." `read_first_values` answers it too, and the same file holds
+  that.
 - "It walks the log of the spool, and of each compartment that an event names, twice as well." With a record it walks the
   spool's log three times.
 - "It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of its body in the values that the reader hands
   over." And `KEY_COLUMN` and `DELIVERY_COLUMN`.
 - Under "What waits": "The comparison with a sender's record of its acknowledged deliveries." It waits no longer.
+
+`71-the-command-line-its-exit-statuses-and-its-lines.md`:
+
+- "Exit 2: usage, with
+  nothing on standard output and the usage line on standard error: no argument, an unknown word, a missing root, an
+  extra argument, an id where none is taken, `cancel` with no id, a malformed id, and a word or an id outside UTF-8." A
+  refused record ends at status 2 too, with nothing on standard output and a line on standard error that opens with
+  `tod check: the record: `.
 
 ## What waits
 

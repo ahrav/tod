@@ -893,19 +893,31 @@ fn a_row_whose_chain_names_no_page_hands_over_its_first_four_values() {
 
 #[test]
 fn a_row_whose_first_four_values_pass_the_bytes_kept_on_its_page_does_not_read() {
-    for (size, longest, payload) in [(512, 13, 960), (4_096, 462, 7_700)] {
-        for (key, whole) in [(longest, true), (longest + 1, false)] {
-            let made = Made::posted(size, &posted(key, payload));
-            let chained = made.pages("posted", "overflow");
-            assert!(!chained.is_empty(), "{size}: a chain");
-            let leaf = made.pages("posted", "leaf")[0];
-            let told = match whole {
-                true => Ok(made.rows(FRONT)),
-                false => Err(NotJudged::Page(leaf)),
-            };
-            assert_eq!(made.fronts(&chained), told, "{size}: a key of {key} bytes");
-            made.finish();
-        }
+    let rows = [
+        (512, 13, 960, true),
+        (512, 14, 960, false),
+        (512, 100, 508, true),
+        (512, 100, 507, false),
+        (4_096, 462, 7_700, true),
+        (4_096, 463, 7_700, false),
+        (4_096, 1_000, 4_092, true),
+        (4_096, 1_000, 4_091, false),
+    ];
+    for (size, key, payload, whole) in rows {
+        let made = Made::posted(size, &posted(key, payload));
+        let chained = made.pages("posted", "overflow");
+        assert!(!chained.is_empty(), "{size}: a chain");
+        let leaf = made.pages("posted", "leaf")[0];
+        let told = match whole {
+            true => Ok(made.rows(FRONT)),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(
+            made.fronts(&chained),
+            told,
+            "{size}: a key of {key} bytes and a payload of {payload}"
+        );
+        made.finish();
     }
 }
 
@@ -932,5 +944,26 @@ fn a_table_that_gives_no_four_values_or_that_its_caller_refuses_is_not_judged() 
     let numbers = (NUMBERS.0, NUMBERS.1 + 1);
     let other = read_first_values(&main, None, numbers, "posted", &mut |_| true);
     assert_eq!(other, Err(NotJudged::Layout(7)), "another layout");
+    made.finish();
+}
+
+#[test]
+fn a_record_of_nineteen_nulls_reads_and_one_of_twenty_is_refused() {
+    let made = Made::new(1_024, 1);
+    for (table, count, whole) in [("wide", 19, true), ("wider", 20, false)] {
+        let columns: Vec<_> = (0..count).map(|column| format!("c{column}")).collect();
+        let columns = columns.join(", ");
+        let engine = made.engine();
+        let sql = format!("CREATE TABLE {table} ({columns}); INSERT INTO {table} DEFAULT VALUES;");
+        engine.execute_batch(&sql).expect("a row of nulls");
+        engine.close().expect("a clean close");
+        let leaf = made.pages(table, "leaf")[0];
+        let row = [vec![Cell::Null; count], vec![Cell::Integer(1)]].concat();
+        let told = match whole {
+            true => Ok(vec![vec![row]]),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(made.read(&[(table, TreeKind::Rowid)]), told, "{table}");
+    }
     made.finish();
 }

@@ -78,21 +78,21 @@ fn read_named(
         return Err(NotJudged::Schema { known, other });
     }
     for (tree, (root, kind)) in roots.into_iter().enumerate() {
-        let root = (root, kind, first_values);
-        read_tree(&mut laid, root, None, &mut |cell| each_cell(tree, cell))?;
+        let named = (root, kind, first_values);
+        read_tree(&mut laid, named, None, &mut |cell| each_cell(tree, cell))?;
     }
     Ok(())
 }
 
-type Root = (u32, TreeKind, Option<usize>);
+type Tree = (u32, TreeKind, Option<usize>);
 
 fn read_tree(
     laid: &mut Laid<'_>,
-    root: Root,
+    tree: Tree,
     mut first: Option<Vec<u8>>,
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
 ) -> Judged<()> {
-    let mut left = vec![(root.0, 1)];
+    let mut left = vec![(tree.0, 1)];
     while let Some((page, depth)) = left.pop() {
         let unread = NotJudged::Page(page);
         let image = match first.take() {
@@ -100,7 +100,7 @@ fn read_tree(
             Some(first) => first,
             None => laid.image(page)?.map_err(|_| unread)?,
         };
-        let children = read_page(laid, &image, page, root, each)?;
+        let children = read_page(laid, &image, page, tree, each)?;
         left.extend(children.into_iter().map(|child| (child, depth + 1)));
     }
     Ok(())
@@ -110,7 +110,7 @@ fn read_page(
     laid: &mut Laid<'_>,
     image: &[u8],
     page: u32,
-    (root, kind, first_values): Root,
+    (root, kind, first_values): Tree,
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
 ) -> Judged<Vec<u32>> {
     let unread = NotJudged::Page(page);

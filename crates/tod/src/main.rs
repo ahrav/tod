@@ -192,10 +192,10 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Check(root, record)) => {
-            let written = check(&root, record.as_deref()).and_then(|(lines, refusal)| {
-                let put = out.write_all(lines.as_bytes()).and_then(|()| out.flush());
+            let written = check(&root, record.as_deref()).and_then(|(text, failure)| {
+                let put = out.write_all(text.as_bytes()).and_then(|()| out.flush());
                 put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))?;
-                refusal.map_or(Ok(()), |text| Err((Exit::Failed, text)))
+                failure.map_or(Ok(()), |line| Err((Exit::Failed, line)))
             });
             match written {
                 Ok(()) => Exit::Ran,
