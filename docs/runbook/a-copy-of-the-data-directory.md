@@ -261,10 +261,10 @@ delivery in every store alike. Behind the good end above, and ahead of `tod stat
 but the one start of the pending layout steps, hand the word the record of each sender, one record a run.
 
 Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
-there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. No `tod`
-of this page's revision takes a delivery on a project's path, so a root that such builds alone served holds no project. Where
-another build served `<root>`, the deployment's record of the configuration says whether a project was named. Where it does
-not say, take `<new>` as a root that holds projects.
+there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. A
+configured start of this page's revision can store projects and takes no delivery on a project's path. The deployment's
+record of the configuration says whether a project was named. Read that record whichever build served `<root>`. Where it
+does not say, take `<new>` as a root that holds projects.
 
 The record is a file that the sender writes, with one line for each delivery that it sent ahead of the copy, those whose
 answer it never read among them. The sender takes a line from the body as it posted it. The first form is for a delivery
