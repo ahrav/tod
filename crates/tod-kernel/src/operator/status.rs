@@ -1,14 +1,15 @@
 use std::collections::BTreeSet;
 
-use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
+use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
-    Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Task, Timestamp,
+    Alert, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId, Task,
+    TaskState, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
-use crate::{Kernel, KernelError, advances, unavailable, unpack};
+use crate::{Kernel, KernelError, advances, commit_error, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,14 @@ impl FleetStatus {
     }
 }
 
+const fn unheld_alert(operation: &Operation) -> Alert {
+    Alert::OperationUnheld {
+        task: operation.task,
+        onset: operation.created_at,
+        operation: operation.id,
+    }
+}
+
 impl Kernel {
     /// `status` reads the store's clock once, first, as `at`, judges every stale-intake and old-work condition
     /// at `at`, and leaves stored state unchanged. `paused_at` is the store's own scope's pause; a pause on a
@@ -180,7 +189,67 @@ impl Kernel {
             };
             standing.push(StandingAlert::new(alert, recorded));
         }
+        let unheld = self.unheld_of(sources.iter().map(|one| &one.source))?;
+        standing.extend(unheld);
         Ok(FleetStatus::new(at, paused_at, sources, standing))
+    }
+
+    pub fn unheld_alerts(&self) -> Result<Vec<StandingAlert>, KernelError> {
+        let sources = self.holding_as(&IndexEntry::Source, |(cursor, _): (SourceCursor, _)| {
+            cursor.source
+        })?;
+        self.unheld_of(&sources)
+    }
+
+    fn unheld_of<'a>(
+        &self,
+        sources: impl IntoIterator<Item = &'a SourceId>,
+    ) -> Result<Vec<StandingAlert>, KernelError> {
+        let store = &self.ports.record_store;
+        let (mut standing, mut read) = (Vec::new(), BTreeSet::new());
+        for source in sources {
+            let page = store.pending_of(source, None, PageLimit::MAX);
+            let page = page.map_err(unavailable)?;
+            for id in page.iter().filter_map(|event| event.task) {
+                if !read.insert(id) {
+                    continue;
+                }
+                let task = self.load::<Task>(&Key::Task(id))?;
+                if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
+                    continue;
+                }
+                let open = [OperationState::Intended, OperationState::Dispatched];
+                let alerts = self.select_indexed(&IndexEntry::OperationTask(id), |row| {
+                    let (operation, _) = unpack::<Operation>(row)?;
+                    let open = open.contains(&operation.state);
+                    Ok(open.then(|| unheld_alert(&operation)))
+                })?;
+                for alert in alerts {
+                    if let Some(note) = alert.id()
+                        && self.load::<Note>(&Key::Note(note))?.is_some()
+                    {
+                        standing.push(StandingAlert::new(alert, true));
+                    }
+                }
+            }
+        }
+        Ok(standing)
+    }
+
+    pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
+        let (alert, now) = (unheld_alert(operation), self.now()?);
+        let note = alert
+            .note(operation.scope, operation.compartment, now)
+            .ok_or(KernelError::OutOfRange)?;
+        if self.load::<Note>(&Key::Note(note.id))?.is_some() {
+            return Ok(());
+        }
+        self.ports
+            .blob_store
+            .put(operation.compartment, alert.text().as_bytes())
+            .map_err(unavailable)?;
+        let put = Transaction::new().put(Record::Note(note), Expect::Absent);
+        self.ports.record_store.commit(put).map_err(commit_error)
     }
 
     /// The store's own scope with its store version, `None` where no row stands at [`ScopeId::STORE`], read by

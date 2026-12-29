@@ -479,7 +479,12 @@ fn effect_request(
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))
                 }
-                Err(error) => verb(Err(error)),
+                Err(error) => {
+                    if error == KernelError::PayloadMissing {
+                        let _ = kernel.raise_unheld(&operation);
+                    }
+                    verb(Err(error))
+                }
             }
         }
     }

@@ -5,6 +5,8 @@
 mod parent_arms;
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/unheld.rs"]
+mod unheld;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -2807,6 +2809,320 @@ mod sv_22_alerts_on_a_period_of_store_time {
             Some(true),
             "the old-work alert stands at the first step"
         );
+        case.finish();
+    }
+}
+
+mod an_effect_refused_for_a_missing_payload {
+    use super::*;
+    use serde_json::{Value, json};
+    use tod::serve::endpoints::{Endpoints, Sink, handler};
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::setup::Opened;
+    use tod::serve::wire::{self, Wired};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::clock::InMemoryClock;
+    use tod_core::ports::record_store::RecordKind;
+    use tod_core::records::{AlertKind, FORM_LEVEL, TaskId, Timestamp, WorkerId};
+    use tod_kernel::{Kernel, KernelError, RequestKind, StandingAlert, Turn};
+    use unheld::Made;
+
+    type Stage = Box<dyn FnOnce() + Send>;
+
+    struct Watch {
+        clock: StoreClock,
+        opened: Arc<Opened>,
+        kernel: Kernel,
+        made: Made,
+        address: std::net::SocketAddr,
+        client: Arc<rustls::ClientConfig>,
+        passes: Mutex<Vec<(PassKind, Value)>>,
+    }
+
+    impl Watch {
+        fn unheld(&self) -> Vec<StandingAlert> {
+            let mut alerts = self.kernel.status().expect("the fleet's status").alerts;
+            alerts.retain(|one| one.alert.kind() == AlertKind::OperationUnheld);
+            alerts
+        }
+
+        fn notes(&self) -> usize {
+            support::rows(&*self.opened.records, RecordKind::Note).len()
+        }
+
+        fn health(&self) -> Value {
+            let answer = support::exchange(self.address, &self.client, &support::admitted());
+            support::document(&answer)
+        }
+
+        fn ran(&self, word: &str, task: Option<TaskId>) -> (Value, Vec<Value>) {
+            let mut asked = json!({"v": 1, "command": word});
+            if let Some(task) = task {
+                asked["task"] = task.to_string().into();
+            }
+            let asked = support::post("/v1/operator", asked.to_string().as_bytes());
+            let answer = support::exchange(self.address, &self.client, &asked);
+            let ran = support::document(&answer);
+            assert_eq!(ran["err"], json!([]), "{ran}");
+            let lines = ran["out"].as_array().expect("the lines").clone();
+            (ran["exit"].clone(), lines)
+        }
+
+        fn since(&self) -> (Vec<PassKind>, Vec<[Value; 2]>) {
+            let mut passes = self.passes.lock().unwrap_or_else(PoisonError::into_inner);
+            let passes = std::mem::take(&mut *passes).into_iter();
+            passes.map(|(did, document)| (did, told(&document))).unzip()
+        }
+    }
+
+    fn told(document: &Value) -> [Value; 2] {
+        ["status", "reason"].map(|name| document[name].clone())
+    }
+
+    fn others(document: &Value) -> Value {
+        let mut kept = document.clone();
+        let moving = [
+            "status",
+            "reason",
+            "at_ms",
+            "host_ms",
+            "store_ahead_ms",
+            "passes",
+        ];
+        for name in moving {
+            assert!(
+                kept[name].take() != Value::Null || name == "reason",
+                "{name}"
+            );
+        }
+        kept["sources"][0]["oldest_pending_age_ms"].take();
+        kept
+    }
+
+    fn landed(watch: &Watch, checked: u64, unheld: Option<String>) -> Vec<Value> {
+        let (at, event) = (watch.clock.now(), unheld::EVENT_AT);
+        let fleet = [
+            format!(
+                "status at_ms={at} paused=no paused_at_ms=- sources=1 host_ms=0 store_ahead_ms={at}"
+            ),
+            format!(
+                "source=intake state=busy position={} pending=1 oldest_pending_age_ms={} \
+                 last_good_check_age_ms={checked} last_failure_age_ms=- last_failure_kind=-",
+                START << 20,
+                at - event
+            ),
+            format!(
+                "alert kind=pending subject=intake onset_ms={} recorded=yes",
+                event + 60_000
+            ),
+        ];
+        let stores = [
+            "spool source=intake layout=1 left=1048576 unread=0 range=open append_failure_kind=- \
+             append_failure_age_ms=-"
+                .to_owned(),
+            format!(
+                "store form_level={} layout={}",
+                FORM_LEVEL.get(),
+                tod_store_sqlite::LAYOUT
+            ),
+        ];
+        let lines = fleet.into_iter().chain(unheld).chain(stores);
+        lines.map(Value::from).collect()
+    }
+
+    fn healthy() -> [Value; 2] {
+        [json!("healthy"), Value::Null]
+    }
+
+    fn degraded() -> [Value; 2] {
+        [json!("degraded"), json!("operations_unheld")]
+    }
+
+    fn refused_run() -> [PassKind; 5] {
+        [
+            PassKind::Claimed,
+            PassKind::Started,
+            PassKind::Relayed(Turn {
+                request: RequestKind::RequestEffect,
+                refused: Some(KernelError::PayloadMissing),
+                dispatched: true,
+            }),
+            PassKind::Ended(EndCause::PeerGone),
+            PassKind::Idle,
+        ]
+    }
+
+    fn looped(
+        case: &Case,
+        clock: &StoreClock,
+        made: impl FnOnce(&Opened) -> Made,
+        stages: impl FnOnce(&Arc<Watch>) -> Vec<Stage>,
+    ) -> Arc<Watch> {
+        let keys = support::keys();
+        let Wired {
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            listener,
+            lock,
+            ..
+        } = support::wired_with(case.root(), clock, &keys);
+        health.write(Status::Healthy).expect("the settled line");
+        let made = made(&opened);
+        let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports.clone(), unheld::runner()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let zero = Timestamp::from_millis(0);
+        ports.clock = Arc::new(InMemoryClock::new(zero));
+        let shown = board.shown.clone();
+        let endpoints = Endpoints {
+            producer,
+            spool: Arc::clone(&opened.spool),
+            wake: Arc::new(|| {}),
+            stops: support::no_stops(),
+            shown: shown.clone(),
+            ports: ports.clone(),
+            root: case.root().to_path_buf(),
+            sink: Sink::new(&layout, &opened),
+            settled: Arc::new(true.into()),
+        };
+        let address = listener.address();
+        let serving = listener.serve(handler(endpoints));
+        let serving = serving.expect("the workers start");
+        let watch = Arc::new(Watch {
+            clock: clock.clone(),
+            opened: Arc::new(opened),
+            kernel: Kernel::new(ports, WorkerId::mint(zero, 1).expect("a worker id")),
+            made,
+            address,
+            client: support::client(&keys, true),
+            passes: Mutex::default(),
+        });
+        let mut stages = stages(&watch).into_iter();
+        let wait = Box::new(move |_| match stages.next() {
+            Some(stage) => {
+                stage();
+                Woke::Again
+            }
+            None => Woke::Done,
+        });
+        let seen = Arc::clone(&watch);
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(Stepped::Passed(pass)) = stop {
+                let document = serde_json::from_slice(&shown.bytes()).expect("a document");
+                let mut passes = seen.passes.lock().unwrap_or_else(PoisonError::into_inner);
+                passes.push((pass.did.clone(), document));
+            }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+        assert_eq!(status, 0, "the loop ends at its last wait");
+        drop((serving, lock));
+        watch
+    }
+
+    #[test]
+    fn the_first_refused_dispatch_raises_one_alert_and_a_cancel_ends_it() {
+        let case = Case::new("serve-unheld");
+        let (clock, layout) = (StoreClock::at(START), case.layout());
+        let file = move || support::status(&layout);
+        let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+            assert_eq!(watch.unheld(), [], "no alert ahead of the first claim");
+            assert_eq!(watch.notes(), 0, "no note ahead of the first claim");
+            let sound = Arc::new(Mutex::new(Value::Null));
+            let row = watch.made.row(&*watch.opened.records);
+            let standing = [StandingAlert::new(watch.made.alert(), true)];
+            let [first, second, third, last] = [(); 4].map(|()| Arc::clone(watch));
+            let (kept, listed, before) = (Arc::clone(&sound), standing.clone(), file.clone());
+            vec![
+                Box::new(move || {
+                    let (did, words) = first.since();
+                    assert_eq!(did, refused_run(), "the run ends as landed");
+                    assert_eq!(words, vec![healthy(); 5], "no period has passed");
+                    let made = &first.made;
+                    let (scope, home) = (made.operation.scope, made.operation.compartment);
+                    let note = made
+                        .alert()
+                        .note(scope, home, Timestamp::from_millis(START));
+                    let held = made.note(&*first.opened.records);
+                    assert_eq!(held, note, "the note of the alert's id");
+                    let text = note.map(|note| first.opened.blobs.get(home, &note.body));
+                    let text = text.expect("the note").expect("a read");
+                    assert_eq!(
+                        text.as_deref(),
+                        Some(&b"tod alert v1: operation unheld"[..])
+                    );
+                    assert_eq!(first.notes(), 2, "beside the old-work alert's note");
+                    assert_eq!(first.unheld(), listed);
+                    let (exit, lines) = first.ran("status", None);
+                    assert_eq!(exit, 0);
+                    assert_eq!(lines, landed(&first, 0, Some(made.line())));
+                    *kept.lock().unwrap_or_else(PoisonError::into_inner) = first.health();
+                    first.clock.advance(30_000);
+                }),
+                Box::new(move || {
+                    let (did, words) = second.since();
+                    assert_eq!((did, words), (vec![PassKind::Idle], vec![degraded()]));
+                    let document = second.health();
+                    assert_eq!(told(&document), degraded());
+                    let sound = sound.lock().unwrap_or_else(PoisonError::into_inner);
+                    assert_eq!(others(&document), others(&sound), "every other member");
+                    assert_eq!(before(), support::healthy(), "the file's word");
+                    second.clock.advance(1);
+                }),
+                Box::new(move || {
+                    let (did, words) = third.since();
+                    assert_eq!(did, refused_run(), "a second refused dispatch");
+                    assert_eq!(words, vec![degraded(); 5], "at every pass between");
+                    assert_eq!(third.notes(), 2, "no second note");
+                    assert_eq!(third.unheld(), standing);
+                    let (exit, lines) = third.ran("cancel", Some(third.made.task));
+                    let line = format!("task id={} state=cancelled", third.made.task);
+                    assert_eq!((exit, lines), (json!(0), vec![json!(line)]));
+                    assert_eq!(third.unheld(), [], "with no pass between");
+                    let (exit, lines) = third.ran("status", None);
+                    assert_eq!((exit, lines), (json!(0), landed(&third, 1, None)));
+                    third.clock.advance(29_999);
+                }),
+                Box::new(move || {
+                    let (did, words) = last.since();
+                    assert_eq!((did, words), (vec![PassKind::Idle], vec![healthy()]));
+                    let document = last.health();
+                    assert_eq!(told(&document), healthy());
+                    assert_eq!(
+                        last.made.row(&*last.opened.records),
+                        row,
+                        "the stored operation"
+                    );
+                    assert!(
+                        last.made.note(&*last.opened.records).is_some(),
+                        "the note stands"
+                    );
+                    assert_eq!(file(), support::healthy(), "the file's word");
+                }),
+            ]
+        };
+        drop(looped(&case, &clock, unheld::plant, stages));
+        case.finish();
+    }
+
+    #[test]
+    fn a_start_over_a_root_that_holds_the_note_reads_degraded_at_its_first_pass() {
+        let case = Case::new("serve-unheld-start");
+        let clock = StoreClock::at(START);
+        let first = looped(&case, &clock, unheld::plant, |_| Vec::new());
+        assert_eq!(first.since(), (refused_run().to_vec(), vec![healthy(); 5]));
+        let made = Arc::into_inner(first).expect("the first loop's end").made;
+        let second = looped(&case, &clock, |_| made, |_| Vec::new());
+        let (did, words) = second.since();
+        assert_eq!((did, words), (vec![PassKind::Idle], vec![degraded()]));
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        drop(second);
         case.finish();
     }
 }

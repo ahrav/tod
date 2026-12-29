@@ -3,6 +3,8 @@
 
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/unheld.rs"]
+mod unheld;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -3582,6 +3584,55 @@ mod figures_of_a_pass {
         let doc = support::document(&served.exchange(&get("/v1/health")));
         assert_eq!(intake(&doc)["state"], "unreadable");
         served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_unheld_operations_keeps_the_documents_last_word() {
+        let case = Case::new("figures-unheld");
+        let clock = StoreClock::at(START);
+        let mut wired = settled(&case, &clock);
+        let made = unheld::plant(&wired.opened);
+        let calls = Calls::default();
+        let (host, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let mut ports = wire::service_ports(&wired.opened, &wired.fixed, host, entropy);
+        ports.record_store = Arc::new(Counted {
+            inner: ports.record_store,
+            calls: calls.clone(),
+        });
+        let stepper = Stepper::new(ports, unheld::runner()).expect("a worker");
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        let worker = WorkerId::mint(Timestamp::from_millis(0), 1).expect("a worker's id");
+        let ports = support::operator_ports(&wired.layout, &clock);
+        let kernel = tod_kernel::Kernel::new(ports, worker);
+        let (told, shown) = (Arc::new(Mutex::new(Vec::new())), board.shown.clone());
+        let words = Arc::clone(&told);
+        let wait: Wait = Box::new(move |_| {
+            let document: serde_json::Value =
+                serde_json::from_slice(&shown.bytes()).expect("the loop's document");
+            let mut words = words.lock().unwrap_or_else(PoisonError::into_inner);
+            words.push(document["status"].as_str().expect("a word").to_owned());
+            let failing = match words.len() {
+                1 => Some(Key::Note(made.alert().id().expect("a note id"))),
+                3 => {
+                    kernel.cancel_task(made.task).expect("the cancel");
+                    Some(Key::Task(made.task))
+                }
+                5 => return Woke::Done,
+                _ => None,
+            };
+            *calls.key.lock().unwrap_or_else(PoisonError::into_inner) = failing;
+            clock.advance(tod::serve::run::ALERTS_MS);
+            Woke::Again
+        });
+        let (wait, stops) = support::guarded(wait, support::no_stops());
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its last wait");
+        let told = told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let want = ["healthy", "healthy", "degraded", "degraded", "healthy"];
+        assert_eq!(told, want, "a failed read stands second and fourth");
+        drop(wired);
         case.finish();
     }
 }
