@@ -85,17 +85,24 @@ impl Bundles {
                 }
                 other => format!("not written: {other}"),
             })?;
-        lay(&self.directory, &name, text.as_bytes())
-            .map_err(|(step, error)| format!("{name} not written: {step}: {error}"))
+        lay(&self.directory, &name, text.as_bytes(), fs::File::sync_all)
     }
 }
 
-fn lay(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), (&'static str, io::Error)> {
-    let (mut file, other) = other_file(directory, name).map_err(|error| ("create", error))?;
-    let written = file.write_all(bytes).map_err(|error| ("write", error));
+fn lay(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    sync: fn(&fs::File) -> io::Result<()>,
+) -> Result<(), String> {
+    let line = |step, error| format!("{name} not written: {step}: {error}");
+    let (mut file, other) = other_file(directory, name).map_err(|error| line("create", error))?;
+    let written = file.write_all(bytes).map_err(|error| line("write", error));
+    let synced = written.and_then(|()| sync(&file).map_err(|error| line("sync", error)));
     drop(file);
-    let laid = written
-        .and_then(|()| fs::rename(&other, directory.join(name)).map_err(|error| ("rename", error)));
+    let laid = synced.and_then(|()| {
+        fs::rename(&other, directory.join(name)).map_err(|error| line("rename", error))
+    });
     if laid.is_err() {
         let _ = fs::remove_file(&other);
     }
@@ -115,15 +122,18 @@ fn other_file(directory: &Path, name: &str) -> io::Result<(fs::File, PathBuf)> {
     Err(taken)
 }
 
-/// `lay` renames this file to `name` once its bytes are written, so a reader of `*.json` sees a whole bundle or
-/// none.
+/// `lay` renames this file to `name` once its bytes are written and `sync` returned `Ok`, so a reader of `*.json`
+/// sees a whole bundle or none.
 fn other_name(name: &str, nth: u32) -> String {
     format!("{name}.{}-{nth}.tmp", std::process::id())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Bundles, other_name};
+    use std::path::Path;
+    use std::{fs, io};
+
+    use super::{Bundles, lay, other_name};
     use crate::report::FailureId;
 
     #[test]
@@ -142,5 +152,32 @@ mod tests {
         let reason = reason.expect_err("a refused case name");
         let own = "not written: a field of the bundle is empty or breaks the wire format";
         assert_eq!(reason, own);
+    }
+
+    #[test]
+    fn a_sync_that_fails_behind_the_bytes_gives_one_line_and_leaves_the_directory_as_it_stood() {
+        fn refused(file: &fs::File) -> io::Result<()> {
+            let len = file.metadata()?.len();
+            Err(io::Error::other(format!("refused behind {len} bytes")))
+        }
+        let name = "00000000000054f99d4d7da291ef1360.json";
+        let parent = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
+        fs::create_dir_all(parent).expect("the parent of the case's directory");
+        let directory = parent.join(format!("bundle-unsynced-{}", std::process::id()));
+        fs::create_dir(&directory).expect("the case's own directory");
+        let files = || {
+            let entries = fs::read_dir(&directory).expect("the directory lists");
+            let paths = entries.map(|entry| entry.expect("an entry").path());
+            let read = |path| (fs::read(&path).expect("the entry's bytes"), path);
+            paths.map(read).collect::<Vec<_>>()
+        };
+        let first = (lay(&directory, name, b"whole", refused), files());
+        let own = directory.join(name);
+        fs::write(&own, "other bytes").expect("a file under the bundle's name");
+        let second = (lay(&directory, name, b"whole", refused), files());
+        fs::remove_dir_all(&directory).expect("the directory is removed");
+        let line = format!("{name} not written: sync: refused behind 5 bytes");
+        assert_eq!(first, (Err(line.clone()), vec![]));
+        assert_eq!(second, (Err(line), vec![(b"other bytes".to_vec(), own)]));
     }
 }

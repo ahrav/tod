@@ -6,9 +6,14 @@ keeps its bytes: `--bundles <directory>` and `--build <text>`. Under them each f
 directory. A sender, a program outside this repository, can put the file's bytes into the `body` of an envelope of the
 feed `dst`, and the door of a configured service then routes it to `triage`.
 
-**The ruling.** The decision panel rules on the form as built at this pull request's draft: the two flags, the bundle's
-bytes and its name and, as a named point, the invariant's text. The ruling and its date are written here ahead of the
-merge, and no bundle is sent to a deployed root ahead of it.
+**The ruling.** Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `247a2bdeeb09`. One
+passed it as built, at the lead's default on each of the seven named points. The other voted for one change: the write
+reads the answer of its bytes' reaching the volume ahead of the rename. The lead took that change in, and it is built.
+The refusal of a case's name that is empty or has a space, which round 1 added under the two flags, enforces in the code
+the rule on a case's name that the panel passed; no line of the binary's own lists meets it.
+
+On the first named point, the invariant's text: a renamed case or a reworded id is a new finding of the same failure, and
+a later ticket that renames a case or rewords an id names that change in its own text.
 
 **1. The flags.** Each stands at most once and needs the other. `--bundles` names a directory that stands, and the binary
 makes none. `--build` is a text that a replay takes: 1 to 256 bytes, the first an ASCII letter or digit, each later one
@@ -59,7 +64,7 @@ the three values that the file holds. A second run of one failure writes the sam
 finding.
 
 **5. The write.** The bytes go to `<finding>.json.<process id>-<n>.tmp` in the same directory, a file that this
-write makes: `<n>` is the first number from 0 to 63 on whose name no entry of the directory holds. That file is
+write makes: `<n>` is the first number from 0 to 63 on whose name no entry of the directory holds. That file is synced,
 closed and then renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none. The
 process's id alone does not name one writer, since two containers that share the directory can give their processes one
 id, and one of them would cut the file that the other renames. A count tells them apart and no reading of a clock, since
@@ -77,15 +82,17 @@ create, the rename and the removal. A directory or a link that is replaced durin
 and one that is replaced inside a write can leave the other name in the old directory. A reader sees a whole file or none
 where the writers of the directory leave one another's other names alone.
 
-Nothing is synced, so the entry claims nothing for a power cut. The program does not read the answer of the close. A
-network file system that tells a full volume at the close alone can leave a cut file under the name, with no line.
+The write syncs the file ahead of the rename. A failed sync leaves no file of that write under the bundle's name and
+prints the line with the step `sync`; a file that stood under the name stays. The directory's entry is not synced, so a
+host's loss right behind the rename can lose the name. A file system that refuses a sync gives no file and the `sync`
+line, and the close's answer behind a sync that succeeded is not read.
 
 **6. The lines.** A written file gets no line. Where a failed run's file was not written, one line stands on standard
 output behind the failure text and opens with `tod-sim: bundle`:
 
 - `tod-sim: bundle not written: the invariant's text is over 256 bytes`
-- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `create`, `write` or `rename` and the
-  system's own words for the error. It names no directory.
+- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `create`, `write`, `sync` or `rename` and
+  the system's own words for the error. It names no directory.
 
 A failed run ends at status 1 with the file written or not.
 
