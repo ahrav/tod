@@ -111,6 +111,7 @@ pub enum OpenError {
         admitted: u64,
     },
     CommitsBehindFailingFrame,
+    FirstBlockNotAsWritten,
     /// Any other engine or filesystem error, at a named step.
     Failed {
         /// The name of the step that failed.
@@ -195,6 +196,9 @@ impl fmt::Display for OpenError {
             ),
             Self::CommitsBehindFailingFrame => f.write_str(
                 "whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root",
+            ),
+            Self::FirstBlockNotAsWritten => f.write_str(
+                "the first block of the store's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root",
             ),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }

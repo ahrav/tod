@@ -79,8 +79,9 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
-stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`, which holds
-each text of the word.
+stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md` or in
+`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`, which holds the texts on a project's
+source and on the source cursors.
 
 ## 3. A name `spool-next-<ms>`
 
