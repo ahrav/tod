@@ -9,11 +9,12 @@ use tod_core::records::{
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest, WakeContext};
 
-use super::inputs::{Bundle, Delivered, JUDGMENT_BYTES_MAX, Outcome, Projects, Snapshot};
+use super::inputs::{Bundle, Delivered, JUDGMENT_BYTES_MAX, Outcome, Snapshot};
 use super::judgment::{
     Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, operation_id, own_ids, report,
     verdict,
 };
+use super::projects::Projects;
 use super::replay::command;
 use crate::peer::document::{Act, Refusal, check};
 use crate::peer::{Course, Event, Move, finish};

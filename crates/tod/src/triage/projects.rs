@@ -1,0 +1,74 @@
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
+use tod_core::records::{Alias, Key, Scope, ScopeId, SourceId};
+
+use super::route::Source;
+
+pub(crate) const MOST: usize = 8;
+pub(crate) const CURSORS: PageLimit =
+    PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
+const PART: usize = 100;
+pub(crate) const NAME_MAX: usize = 2 * PART + 1;
+const _: () = assert!(NAME_MAX <= Alias::MAX_LEN);
+pub(crate) const LABEL: &str = "p-";
+
+pub(crate) type Projects = Vec<(ScopeId, String)>;
+
+pub(crate) fn named(text: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
+    text.split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+pub(crate) fn landed() -> [SourceId; 2] {
+    [Source::Held, Source::Triage].map(Source::id)
+}
+
+pub(crate) fn alias(scope: &Scope) -> Option<&str> {
+    let mut aliases = scope.aliases.iter().map(Alias::as_str);
+    let first = aliases.next().filter(|name| named(name))?;
+    aliases.next().is_none().then_some(first)
+}
+
+pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
+    let unread = |found: &str| PortError::new(PortErrorKind::Unavailable, found);
+    let (landed, mut scopes) = (landed(), Projects::new());
+    let page = records.records_with(&IndexEntry::Source, None, CURSORS)?;
+    let full = page.len() == CURSORS.get();
+    let cursors = page.into_iter().filter_map(|row| match row.into_record() {
+        Record::SourceCursor(cursor) => Some(cursor),
+        _ => None,
+    });
+    let (own, further): (Vec<_>, Vec<_>) =
+        cursors.partition(|cursor| landed.contains(&cursor.source));
+    let triage = own.iter().find(|cursor| cursor.source == landed[1]);
+    let triage = triage.map(|cursor| cursor.scope);
+    for cursor in further {
+        let scope = records.get(&Key::Scope(cursor.scope))?;
+        let name = match scope.as_ref().map(Versioned::record) {
+            Some(Record::Scope(scope)) if scope.parent.is_some() && scope.parent == triage => {
+                alias(scope)
+            }
+            Some(Record::Scope(scope))
+                if scope.parent.is_none() && !cursor.source.as_str().starts_with(LABEL) =>
+            {
+                continue;
+            }
+            _ => None,
+        };
+        let name = name.ok_or_else(|| {
+            let scope = cursor.scope;
+            unread(&format!(
+                "a stored project's scope {scope}, its parent or its one name did not read"
+            ))
+        })?;
+        scopes.push((cursor.scope, name.to_owned()));
+    }
+    if full || scopes.len() > MOST {
+        return Err(unread(
+            "the store holds more source cursors than a start admits",
+        ));
+    }
+    Ok(scopes)
+}

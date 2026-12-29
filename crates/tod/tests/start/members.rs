@@ -30,11 +30,8 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
     let texts = envelope("dst", "texts", &body);
     let phases = vec![
         posts(&[(SECOND, bundle("b-1", 1)), (FIRST, bundle("a-2", 2))]),
-        posts(&[
-            (FIRST, bundle("acme/beta", 1)),
-            (SECOND, bundle("acme/alpha", 2)),
-        ]),
-        posts(&[(FIRST, bundle("a-2-again", 2)), (FIRST, texts)]),
+        posts(&[(FIRST, bundle("a-1", 1)), (SECOND, bundle("b-2", 2))]),
+        posts(&[(FIRST, bundle("acme/beta", 2)), (FIRST, texts)]),
         Box::new(move |door: &Door| *kept.lock().expect("the document") = door.health()),
     ];
     let counts = service.sessions(Some(BOTH), |_, own| own, phases);
@@ -55,9 +52,9 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
     };
     assert_eq!(own("b-1"), expected("new", BETA, &[BETA]));
     assert_eq!(own("a-2"), expected("new", ALPHA, &[ALPHA]));
-    assert_eq!(own("acme/beta"), expected("repeat", ALPHA, &[ALPHA, BETA]));
-    assert_eq!(own("acme/alpha"), expected("repeat", BETA, &[ALPHA, BETA]));
-    assert_eq!(own("a-2-again"), expected("repeat", ALPHA, &[ALPHA]));
+    assert_eq!(own("a-1"), expected("repeat", ALPHA, &[ALPHA, BETA]));
+    assert_eq!(own("b-2"), expected("repeat", BETA, &[ALPHA, BETA]));
+    assert_eq!(own("acme/beta"), expected("repeat", ALPHA, &[ALPHA]));
     assert_eq!(own("texts"), expected("new", ALPHA, &[ALPHA]));
     assert_eq!(lines.len(), 6);
     let health = shown.lock().expect("the document");
@@ -81,24 +78,32 @@ fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held()
     const TURNED: &str = "acme/beta:4000000000:second acme/alpha:5000000000:first";
     let service = Service::new("members-gain");
     service.served("fixed", "acme/beta:4000000000:second", Vec::new());
-    let (ahead, keys) = (Arc::new(Mutex::new(Value::Null)), support::keys());
-    let (kept, door) = (Arc::clone(&ahead), Door::new(&keys));
-    let stops = support::stops(move |stop| {
-        if let Stop::Written(Status::Healthy) = stop {
-            *kept.lock().expect("the document") = door.health();
-        }
-    });
-    let behind: Phase<'static> = Box::new(|door| {
-        assert_eq!(named(&door.health()), [ALPHA, BETA]);
-    });
-    let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![behind]));
-    let mut host = support::host(&service.clock, wait, stops);
-    host.on_launch = configured::child("fixed");
-    let root = service.case.root();
-    let status = configured::entry(root, host, &client.program(), names(TURNED));
-    assert_eq!(status, 0);
-    client.finish();
-    assert_eq!(named(&ahead.lock().expect("the document")), [BETA]);
+    let ahead = || {
+        let (ahead, keys) = (Arc::new(Mutex::new(Value::Null)), support::keys());
+        let (kept, door) = (Arc::clone(&ahead), Door::new(&keys));
+        let stops = support::stops(move |stop| {
+            if let Stop::Written(Status::Healthy) = stop {
+                *kept.lock().expect("the document") = door.health();
+            }
+        });
+        let behind: Phase<'static> = Box::new(|door| {
+            assert_eq!(named(&door.health()), [ALPHA, BETA]);
+        });
+        let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![behind]));
+        let mut host = support::host(&service.clock, wait, stops);
+        host.on_launch = configured::child("fixed");
+        let root = service.case.root();
+        let status = configured::entry(root, host, &client.program(), names(TURNED));
+        assert_eq!(status, 0);
+        client.finish();
+        let ahead = ahead.lock().expect("the document");
+        named(&ahead)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ahead(), [BETA], "ahead of the gain");
+    assert_eq!(ahead(), [ALPHA, BETA], "over both, with nothing to gain");
     service.finish();
 }
 

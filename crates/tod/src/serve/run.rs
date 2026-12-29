@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -21,7 +20,7 @@ use super::Stops;
 use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
-use super::projects::project_sources;
+use super::projects;
 use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
 use crate::operator;
@@ -65,10 +64,18 @@ pub struct Stepper {
     sources: Vec<Source>,
     /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
     worker_sources: Vec<SourceId>,
+    stored: Vec<(String, SourceId)>,
     more: bool,
     seeking: bool,
     passes: u64,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
+}
+
+#[derive(Clone, Copy)]
+enum Parent<'a> {
+    Absent,
+    Triage(&'a Scope),
+    Unread,
 }
 
 impl Stepper {
@@ -112,6 +119,7 @@ impl Stepper {
             store: ports.record_store,
             sources,
             worker_sources,
+            stored: Vec::new(),
             more: false,
             seeking: true,
             passes: 0,
@@ -158,34 +166,30 @@ impl Stepper {
     /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
-        self.figures_of(&Source::Held.id(), None, spool, refused)
+        self.figures_of(&Source::Held.id(), Parent::Absent, spool, refused)
     }
 
-    fn stored(&self) -> Option<Vec<(String, SourceId)>> {
-        let mut stored = project_sources(&*self.store)?;
-        stored.sort_unstable();
-        Some(stored)
+    pub fn list_projects(&mut self) -> Result<(), &'static str> {
+        self.stored = projects::roster(&*self.store)?;
+        Ok(())
     }
 
-    fn projects(
-        &self,
-        known: &[(String, SourceId)],
-        spool: &IntakeSpool,
-    ) -> Vec<(String, SourceId, Figures)> {
-        if known.is_empty() {
+    fn projects(&self, spool: &IntakeSpool) -> Vec<(String, SourceId, Figures)> {
+        if self.stored.is_empty() {
             return Vec::new();
         }
         let root = root_of(&*self.store, &Source::Triage.id()).map(|(_, root)| root);
+        let parent = root.as_ref().map_or(Parent::Unread, Parent::Triage);
         let read = |(name, source): &(String, SourceId)| {
-            let figures = self.figures_of(source, root.as_ref(), spool, GateCounts::default());
+            let figures = self.figures_of(source, parent, spool, GateCounts::default());
             (name.clone(), source.clone(), figures)
         };
-        known.iter().map(read).collect()
+        self.stored.iter().map(read).collect()
     }
 
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
         let read = |source: &Source| {
-            let figures = self.figures_of(&source.id(), None, spool, refused);
+            let figures = self.figures_of(&source.id(), Parent::Absent, spool, refused);
             (*source, figures)
         };
         self.sources.iter().map(read).collect()
@@ -194,18 +198,22 @@ impl Stepper {
     fn figures_of(
         &self,
         source: &SourceId,
-        parent: Option<&Scope>,
+        parent: Parent<'_>,
         spool: &IntakeSpool,
         refused: GateCounts,
     ) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let own = scope_of(&*self.store, source)
-            .filter(|(_, scope)| scope.parent == parent.map(|parent| parent.id));
-        let own = own.map(|(cursor, scope)| {
-            let above = parent.is_some_and(|parent| parent.paused_at.is_some());
-            (cursor.pending_after_ms, above || scope.paused_at.is_some())
+        let own = scope_of(&*self.store, source).and_then(|(cursor, scope)| {
+            let above = match parent {
+                Parent::Absent => scope.parent.is_none().then_some(false),
+                Parent::Triage(root) if scope.parent == Some(root.id) => {
+                    Some(root.paused_at.is_some())
+                }
+                Parent::Triage(_) | Parent::Unread => None,
+            };
+            Some((cursor.pending_after_ms, above? || scope.paused_at.is_some()))
         });
         let (pending_after_ms, scopes_paused) = own.unzip();
         let chain = paused.zip(scopes_paused);
@@ -282,7 +290,6 @@ pub struct Board {
     pub shown: Shown,
     spool: Arc<IntakeSpool>,
     refused: Refused,
-    known: RefCell<Vec<(String, SourceId)>>,
 }
 
 impl Board {
@@ -295,15 +302,13 @@ impl Board {
         refused: Refused,
     ) -> Self {
         let listed = stepper.listed(&spool, refused());
-        let known = stepper.stored().unwrap_or_default();
-        let projects = stepper.projects(&known, &spool);
+        let projects = stepper.projects(&spool);
         let mut shown = Shown::new(health.listing(&listed, &projects));
         shown.routed = listed.len() > 1;
         Self {
             shown,
             spool,
             refused,
-            known: RefCell::new(known),
         }
     }
 
@@ -313,10 +318,7 @@ impl Board {
         for (source, figures) in &mut listed {
             self.failing(&source.id(), figures);
         }
-        if let Some(stored) = stepper.stored() {
-            self.known.replace(stored);
-        }
-        let mut projects = stepper.projects(&self.known.borrow(), &self.spool);
+        let mut projects = stepper.projects(&self.spool);
         for (_, source, figures) in &mut projects {
             self.failing(source, figures);
         }

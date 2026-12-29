@@ -34,6 +34,7 @@ use crate::peer::{Ended, Looped, Sessions};
 
 pub const ALPHA: &str = "acme/alpha";
 pub const BETA: &str = "acme/beta";
+pub const BOTH: [&str; 2] = [ALPHA, BETA];
 pub const NEW: &str = r#"{"act":"new"}"#;
 pub const START: u64 = 4_000_000_000_000;
 const CAP: Cost = Cost::from_billionths(100);
@@ -115,13 +116,13 @@ impl Root {
         opened.expect("the root opens")
     }
 
-    pub fn append(&self, posts: &[(&str, String)]) {
+    pub fn append(&self, of: &str, body: &str) {
         let spool = IntakeSpool::open(&self.case.layout().data().join(SPOOL));
-        let spool = spool.expect("the spool opens");
-        for (of, body) in posts {
-            let arrival = route(body.as_bytes()).expect("a routed body").arrival;
-            spool.append(&source(of), &arrival).expect("a delivery");
-        }
+        let arrival = route(body.as_bytes()).expect("a routed body").arrival;
+        let appended = spool
+            .expect("the spool opens")
+            .append(&source(of), &arrival);
+        appended.expect("a delivery");
     }
 
     pub fn service(&self, listed: &[&str], session: Option<&str>) -> Service {
@@ -146,7 +147,8 @@ impl Root {
         );
         let listed = listed.iter().map(|name| source(name)).collect();
         let stepper = Stepper::for_projects(ports, runner, Some(policy), listed);
-        let stepper = stepper.expect("a stepper");
+        let mut stepper = stepper.expect("a stepper");
+        stepper.list_projects().expect("the stored projects list");
         let line = args::parse(LINE.map(Into::into)).expect("the service's line");
         let region = line.region().clone();
         let health = HealthFile::new(&self.case.layout(), region, clock, Arc::new(|_| {}));
@@ -182,13 +184,17 @@ impl Root {
         records.commit(planted).expect("the planted row");
     }
 
-    pub fn scope(&self, of: &str) -> Scope {
+    pub fn cursor(&self, of: &str) -> SourceCursor {
         let cursor = self.stores().records.get(&Key::SourceCursor(source(of)));
-        let cursor = cursor.expect("a read").expect("a cursor").into_record();
-        let Record::SourceCursor(cursor) = cursor else {
-            panic!("a cursor's row: {cursor:?}");
-        };
-        let scope = self.stores().records.get(&Key::Scope(cursor.scope));
+        match cursor.expect("a read").expect("a cursor").into_record() {
+            Record::SourceCursor(cursor) => cursor,
+            other => panic!("a cursor's row: {other:?}"),
+        }
+    }
+
+    pub fn scope(&self, of: &str) -> Scope {
+        let scope = self.cursor(of).scope;
+        let scope = self.stores().records.get(&Key::Scope(scope));
         match scope.expect("a read").expect("a scope").into_record() {
             Record::Scope(scope) => scope,
             other => panic!("a scope's row: {other:?}"),
@@ -242,18 +248,14 @@ impl Service {
     }
 }
 
-pub fn made(
-    name: &str,
-    [gained, listed]: [&[&str]; 2],
-    posts: &[(&str, String)],
-) -> (Root, String) {
+pub fn made(name: &str, gained: &[&str], posts: &[(&str, String)]) -> (Root, String) {
     let (root, mut document) = (Root::new(name), String::new());
     if !gained.is_empty() {
         root.gain(gained);
     }
-    for post in posts {
-        root.append(std::slice::from_ref(post));
-        document = root.run(listed, Some(NEW));
+    for (of, body) in posts {
+        root.append(of, body);
+        document = root.run(&BOTH, Some(NEW));
     }
     (root, document)
 }

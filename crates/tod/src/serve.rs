@@ -288,6 +288,8 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
 /// `Reason::Stores` and returns the status of `down`.
+/// When `args.projects` is nonempty and `Stepper::list_projects` fails, `entry` passes the error to `down` via
+/// `wire::at_records` and returns the status from `down`.
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
@@ -370,6 +372,10 @@ fn served(
         }
     };
     stepper.jobs = jobs;
+    let named = !args.projects.is_empty();
+    if named && let Err(found) = stepper.list_projects() {
+        return down(&mut health, wire::at_records(wired.layout.data(), found));
+    }
     let settled = if wired.listener.wired() {
         Status::Healthy
     } else {
@@ -408,8 +414,9 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
-    if !args.projects.is_empty()
+    if named
         && let Err(found) = projects::gain_locked(records, (&*clock, &*entropy), &args.projects)
+            .and_then(|()| stepper.list_projects().map_err(str::to_owned))
     {
         return down(&mut health, wire::at_records(wired.layout.data(), found));
     }

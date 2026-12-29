@@ -15,7 +15,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use root::{ALPHA, BETA, bundle, made};
+use root::{ALPHA, BETA, BOTH, bundle, made};
 
 const NAMES: [&str; 3] = [
     "projects_onboarded",
@@ -30,10 +30,8 @@ fn projects(judgment: &Value) -> usize {
     names.len()
 }
 
-const BOTH: [&str; 2] = [ALPHA, BETA];
-
 fn readings(name: &str, gained: &[&str], posts: &[(&str, String)]) -> [usize; 3] {
-    let (root, document) = made(name, [gained, &BOTH], posts);
+    let (root, document) = made(name, gained, posts);
     let document: Value = serde_json::from_str(&document).expect("a document");
     let lines = root.lines();
     root.finish();

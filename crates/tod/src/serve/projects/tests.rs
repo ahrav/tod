@@ -3,12 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{Project, gain_locked as gain, judged, label};
+use crate::triage::projects::scopes;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
     Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::records::AliasSet;
 use tod_core::records::{
     Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryKey, DestinationId,
     GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
@@ -610,9 +612,35 @@ fn a_stepper_takes_triage_and_then_each_project_in_by_label_in_a_default_build()
     assert_eq!((events.len(), events.iter().all(bound)), (3, true));
 }
 
+fn plant_intake(root: &Root) {
+    let at = Timestamp::from_millis(1);
+    let id = ScopeId::mint(at, 8).expect("an id");
+    let own = CompartmentId::of(id);
+    let budget = Budget::capped_at(cost(CAP));
+    let scope = Scope::new(id, Authority::empty(), budget, own, at);
+    plant_source(root, "intake", scope);
+}
+
+fn plant_source(root: &Root, source: &str, scope: Scope) {
+    let source = SourceId::new(source).expect("a source");
+    let at = Timestamp::from_millis(1);
+    let cursor = SourceCursor::new(source, 60_000, scope.id, scope.compartment, at);
+    let pair = Transaction::new()
+        .put(Record::Scope(scope), Expect::Absent)
+        .put(Record::SourceCursor(cursor), Expect::Absent);
+    root.family.record_store().commit(pair).expect("the pair");
+}
+
+fn replace_scope(root: &Root, scope: Scope) {
+    let row = root.row(&Key::Scope(scope.id)).expect("the scope");
+    let put = Transaction::new().put(Record::Scope(scope), Expect::Version(row.version()));
+    root.family.record_store().commit(put).expect("a commit");
+}
+
 #[test]
 fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_absent_project() {
     let root = Root::new();
+    plant_intake(&root);
     let read = |fault: Fault| {
         let rig = Arc::new(Rig {
             family: Arc::clone(&root.family),
@@ -622,7 +650,7 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
             commits: Mutex::default(),
         });
         let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
-        let scopes = super::scopes(&*ports.record_store);
+        let scopes = scopes(&*ports.record_store);
         (scopes, rig.calls.load(Ordering::SeqCst))
     };
     let gets = (Method::Get, usize::MAX, Grant::Proceed);
@@ -640,27 +668,187 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
     assert_eq!(read(gets), (Ok(vec![own(B.0), own(A.0)]), 2));
     for (method, at) in [(Method::RecordsWith, 1), (Method::Get, 1), (Method::Get, 2)] {
         let (scopes, _) = read((method, at, Grant::FailBefore));
-        assert!(scopes.is_err(), "{method:?} {at}: {scopes:?}");
+        let error = scopes.expect_err("a failed read");
+        assert!(
+            !error.detail().contains("scope"),
+            "{method:?} {at}: {error}"
+        );
     }
     let (mut scope, _) = root.project(A.0);
-    let row = root
-        .row(&Key::Scope(scope.id))
-        .expect("the project's scope");
     let aliases = [A.0, B.0].map(|name| Alias::new(name).expect("an alias"));
-    scope.aliases = tod_core::records::AliasSet::new(aliases).expect("two aliases");
-    let twice = Transaction::new().put(Record::Scope(scope), Expect::Version(row.version()));
-    root.family.record_store().commit(twice).expect("a commit");
-    assert!(read(gets).0.is_err(), "a project with two names");
+    scope.aliases = AliasSet::new(aliases).expect("two aliases");
+    let id = scope.id.to_string();
+    replace_scope(&root, scope);
+    let error = read(gets).0.expect_err("a project with two names");
+    assert!(error.detail().contains(&id), "{error}");
 }
 
 #[test]
-fn the_launch_s_table_holds_all_of_eight_projects() {
+fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     let root = Root::new();
-    let named: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
-    let eight: Vec<_> = named.iter().map(|name| (name.as_str(), 1)).collect();
-    assert_eq!(root.gain(&eight).0, Ok(()));
-    let scopes = super::scopes(root.family.record_store()).expect("a table");
-    let mut names: Vec<_> = scopes.into_iter().map(|(_, name)| name).collect();
-    names.sort_unstable();
-    assert_eq!(names, named);
+    plant_intake(&root);
+    assert_eq!(root.gain(&[A, B]).0, Ok(()));
+    let foreign = |draw: u128| {
+        let at = Timestamp::from_millis(1);
+        let id = ScopeId::mint(at, draw).expect("an id");
+        let budget = Budget::capped_at(cost(CAP));
+        let scope = Scope::new(id, Authority::empty(), budget, CompartmentId::of(id), at);
+        plant_source(&root, &format!("held-{draw}"), scope);
+        id
+    };
+    let held = foreign(20);
+    let read = || scopes(root.family.record_store());
+    let (kept, other) = (root.project(A.0).0, root.project(B.0).0.id);
+    let whole = Ok(vec![(other, B.0.to_owned()), (kept.id, A.0.to_owned())]);
+    assert_eq!(
+        read(),
+        whole,
+        "a root scope under a foreign label is passed over"
+    );
+    for parent in [None, Some(held), Some(other)] {
+        for aliases in [kept.aliases.clone(), AliasSet::empty()] {
+            let mut moved = kept.clone();
+            (moved.parent, moved.aliases) = (parent, aliases);
+            replace_scope(&root, moved.clone());
+            let error = read().expect_err("a project under no triage root");
+            assert!(
+                error.detail().contains(&kept.id.to_string()),
+                "{moved:?}: {error}"
+            );
+        }
+    }
+    replace_scope(&root, kept);
+    assert_eq!(read(), whole);
+    for draw in 21..30 {
+        foreign(draw);
+    }
+    let cut = read();
+    assert!(cut.is_err(), "a page that ends ahead of a project: {cut:?}");
+}
+
+#[test]
+fn the_start_s_list_holds_each_project_by_name_and_a_root_that_a_start_refuses_gives_none() {
+    let root = Root::new();
+    plant_intake(&root);
+    let list = || super::roster(root.family.record_store());
+    assert_eq!(list(), Ok(Vec::new()));
+    let upper = ("acme/Beta", 1);
+    assert_eq!(root.gain(&[A, upper]).0, Ok(()));
+    let named = |name: &str| (name.to_owned(), root.project(name).1.source);
+    let whole = Ok(vec![named(upper.0), named(A.0)]);
+    assert_eq!(list(), whole, "the order of the names' bytes");
+    let kept = root.project(A.0).0;
+    let mut twice = kept.clone();
+    let aliases = [A.0, B.0].map(|name| Alias::new(name).expect("an alias"));
+    twice.aliases = AliasSet::new(aliases).expect("two aliases");
+    let mut orphan = kept.clone();
+    orphan.parent = None;
+    let mut other = kept.clone();
+    other.authority = Authority::empty();
+    for (scope, found) in [(twice, UNSOUND), (orphan, UNREAD), (other, UNSOUND)] {
+        replace_scope(&root, scope);
+        assert_eq!(list(), Err(found));
+    }
+    replace_scope(&root, kept.clone());
+    assert_eq!(list(), whole);
+    for at in 2..9 {
+        let name = format!("acme/p{at}");
+        let mut scope = kept.clone();
+        scope.id = ScopeId::mint(Timestamp::from_millis(1), 100 + at).expect("an id");
+        scope.scope = scope.id;
+        scope.name = tod_core::records::ScopeName::new(&label(&name)).expect("a name");
+        scope.aliases = AliasSet::new([Alias::new(&name).expect("an alias")]).expect("one");
+        let mut home = root.project(A.0).1;
+        home.source = SourceId::new(&label(&name)).expect("a source");
+        home.scope = scope.id;
+        let pair = Transaction::new()
+            .put(Record::Scope(scope), Expect::Absent)
+            .put(Record::SourceCursor(home), Expect::Absent);
+        root.family.record_store().commit(pair).expect("the pair");
+    }
+    let crowded = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
+    assert_eq!(list(), Err(crowded), "nine projects");
+}
+
+#[test]
+fn a_post_reads_the_rows_of_each_listed_project_and_no_page_of_an_index() {
+    use crate::serve::health::HealthFile;
+    use crate::serve::layout::Layout;
+    use crate::serve::run::{Board, GateCounts, Stepper};
+    use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+    let at = Timestamp::from_millis(1);
+    let binary = std::env::current_exe().expect("the test binary");
+    let place = binary.parent().expect("its directory");
+    let case = crate::stores::Scratch::new(place, "projects-post").expect("a directory");
+    let dir = case.path().join("spool");
+    let spool = Arc::new(IntakeSpool::create(&dir, at).expect("a spool"));
+    let line = "--mode shadow --port 0 --destination private --region r1".split(' ');
+    let args = crate::serve::args::parse(line.map(Into::into)).expect("a line");
+    let layout = Layout::new(std::path::Path::new("/")).expect("a layout");
+    let clock = Arc::new(InMemoryClock::new(at));
+    let health = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+    let reads = |count: usize, method: Method| {
+        let root = Root::new();
+        plant_intake(&root);
+        let named: Vec<String> = (0..count).map(|at| format!("acme/p{at}")).collect();
+        let entries: Vec<_> = named.iter().map(|name| (name.as_str(), 1)).collect();
+        assert_eq!(root.gain(&entries).0, Ok(()));
+        let rig = Arc::new(Rig {
+            family: Arc::clone(&root.family),
+            fault: (method, usize::MAX, Grant::Proceed),
+            calls: AtomicUsize::new(0),
+            act: Mutex::default(),
+            commits: Mutex::default(),
+        });
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+        let runner = Arc::new(crate::serve::peer::runner());
+        let own = projects(&entries).iter().map(Project::source).collect();
+        let mut stepper = Stepper::for_projects(ports, runner, None, own).expect("a stepper");
+        assert_eq!(stepper.list_projects(), Ok(()));
+        let refused = Box::new(GateCounts::default);
+        let board = Board::new(&stepper, &health, Arc::clone(&spool), refused);
+        let ahead = rig.calls.load(Ordering::SeqCst);
+        board.post(&stepper, &health);
+        let shown = String::from_utf8(board.shown.bytes().to_vec()).expect("a text");
+        assert_eq!(shown.matches(r#"{"name":"#).count(), count, "{shown}");
+        rig.calls.load(Ordering::SeqCst) - ahead
+    };
+    let gets = [0, 2, 8].map(|count| {
+        assert_eq!(reads(count, Method::RecordsWith), 0, "{count} projects");
+        reads(count, Method::Get)
+    });
+    assert!(gets[0] < gets[1] && gets[1] < gets[2], "{gets:?}");
+    drop(spool);
+    let files = ["", "-wal", "-shm", "-journal"].map(|end| dir.join(format!("{FILE_NAME}{end}")));
+    let files = [files.to_vec(), vec![dir.join(LOCK_FILE)]].concat();
+    let dirs = [dir, case.path().to_path_buf()];
+    case.remove(&files, &dirs)
+        .expect("the case's files are removed");
+}
+
+#[test]
+fn the_launch_s_table_holds_all_of_eight_projects_and_ends_at_a_ninth() {
+    for served in [true, false] {
+        let root = Root::new();
+        if served {
+            plant_intake(&root);
+        }
+        let named: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
+        let eight: Vec<_> = named.iter().map(|name| (name.as_str(), 1)).collect();
+        assert_eq!(root.gain(&eight).0, Ok(()));
+        let table = scopes(root.family.record_store()).expect("a table");
+        let mut names: Vec<_> = table.into_iter().map(|(_, name)| name).collect();
+        names.sort_unstable();
+        assert_eq!(names, named);
+        for ninth in 8..12 {
+            let (name, at) = (format!("acme/p{ninth}"), Timestamp::from_millis(1));
+            let mut scope = root.project(&named[0]).0;
+            scope.id = ScopeId::mint(at, 100 + ninth).expect("an id");
+            scope.scope = scope.id;
+            scope.aliases = AliasSet::new([Alias::new(&name).expect("an alias")]).expect("one");
+            plant_source(&root, &label(&name), scope);
+            let table = scopes(root.family.record_store());
+            assert!(table.is_err(), "served {served}, {name}: {table:?}");
+        }
+    }
 }

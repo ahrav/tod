@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
-use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction, Versioned,
+    CommitError, Expect, IndexEntry, Record, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
     Alias, AliasSet, Budget, ContentHash, Cost, DeliveryKey, Key, Scope, ScopeId, ScopeName,
@@ -13,15 +12,10 @@ use tod_core::records::{
 };
 
 use super::setup::{STALE_AFTER_MS, root_of};
-use crate::triage::inputs::{PROJECT_NAME_MAX, PROJECTS_MAX};
-use crate::triage::route::Source;
+use crate::triage::projects::{CURSORS, LABEL, alias, named};
+pub(super) use crate::triage::projects::{MOST, landed};
 
-pub(super) const MOST: usize = PROJECTS_MAX;
-const CURSORS: PageLimit = PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
-const PART: usize = 100;
 const WORD: usize = 64;
-const _: () = assert!(2 * PART < Alias::MAX_LEN);
-const _: () = assert!(2 * PART + 1 == PROJECT_NAME_MAX);
 
 const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
@@ -151,13 +145,6 @@ fn worded(text: &str) -> bool {
     matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
 }
 
-fn named(text: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-    let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
-    text.split_once('/')
-        .is_some_and(|(owner, name)| part(owner) && part(name))
-}
-
 fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
     let mut shares = projects.iter().map(|project| project.share);
     shares.try_fold(first, Cost::checked_add)
@@ -166,7 +153,7 @@ fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
 #[must_use]
 pub fn label(name: &str) -> String {
     let hash = ContentHash::of(name.as_bytes());
-    format!("p-{}", hex(&hash.as_bytes()[..12]))
+    format!("{LABEL}{}", hex(&hash.as_bytes()[..12]))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -175,10 +162,6 @@ fn hex(bytes: &[u8]) -> String {
 
 fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
-}
-
-pub(super) fn landed() -> [SourceId; 2] {
-    [Source::Held, Source::Triage].map(Source::id)
 }
 
 pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
@@ -214,12 +197,6 @@ pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     })
 }
 
-fn alias(scope: &Scope) -> Option<&str> {
-    let mut aliases = scope.aliases.iter().map(Alias::as_str);
-    let first = aliases.next().filter(|name| named(name))?;
-    aliases.next().is_none().then_some(first)
-}
-
 fn sound(root: &Scope, (cursor, scope): &(SourceCursor, Scope)) -> bool {
     scope.is_well_formed()
         && scope.budget.cap().billionths() > 0
@@ -250,35 +227,29 @@ fn admitted(records: &dyn RecordStore) -> Option<Listed> {
     known.then_some(listed)
 }
 
-pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
-    let named =
-        |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
-    let stored = admitted(records)?.stored.into_iter();
-    stored.map(named).collect()
+impl Listed {
+    fn named(self) -> Option<Vec<(String, SourceId)>> {
+        let named =
+            |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
+        self.stored.into_iter().map(named).collect()
+    }
 }
 
-pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Vec<(ScopeId, String)>, PortError> {
-    let (landed, mut scopes) = (landed(), Vec::new());
-    for row in records.records_with(&IndexEntry::Source, None, CURSORS)? {
-        let Record::SourceCursor(cursor) = row.into_record() else {
-            continue;
-        };
-        if landed.contains(&cursor.source) {
-            continue;
-        }
-        let scope = records.get(&Key::Scope(cursor.scope))?;
-        let name = match scope.as_ref().map(Versioned::record) {
-            Some(Record::Scope(scope)) if scope.parent.is_none() => continue,
-            Some(Record::Scope(scope)) => alias(scope),
-            _ => None,
-        };
-        let name = name.ok_or_else(|| {
-            let found = "a stored project's scope or its one name did not read";
-            PortError::new(PortErrorKind::Unavailable, found)
-        })?;
-        scopes.push((cursor.scope, name.to_owned()));
+pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
+    admitted(records)?.named()
+}
+
+pub(super) fn roster(records: &dyn RecordStore) -> Result<Vec<(String, SourceId)>, &'static str> {
+    let listed = admitted(records).ok_or(UNREAD)?;
+    if listed.stored.len() > MOST {
+        return Err(CROWDED);
     }
-    Ok(scopes)
+    if !listed.sound {
+        return Err(UNSOUND);
+    }
+    let mut stored = listed.named().ok_or(UNSOUND)?;
+    stored.sort_unstable();
+    Ok(stored)
 }
 
 pub(super) fn compared<'a>(

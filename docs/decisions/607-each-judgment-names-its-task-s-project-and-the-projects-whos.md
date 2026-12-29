@@ -36,16 +36,27 @@ with the campaign's lead).
 ## The table of the stored projects
 
 The course asks no read beside the landed one, so the launch hands it the stored projects as pairs of a scope's id and a
-name. `serve::projects::scopes` reads them at each launch, below `triage::session::launch`, whose signature stays. It
+name. `triage::projects::scopes` reads them at each launch, below `triage::session::launch`, whose signature stays. It
 reads one page of the source index and one Scope row for each cursor beside `intake` and `triage`. A root with no project
-costs the page alone.
+costs the page alone. The module stands behind no feature, so a build with no service reads the table too. It also holds
+the two bounds, 8 projects and 201 bytes of a name, which `serve::projects` and the inputs file take from it.
 
 - A failed read, a Scope row that is absent and a project with no one name each fail the snapshot, so no session starts. A
-  table that lacked the project would leave the two members out of a judgment for good.
-- A cursor whose scope has no parent is no project and is passed over. The read asks no more of a parent than that one
-  stands: a start admits no further cursor whose scope is no child of the triage root.
-- `listed` of file 605 is not used here. It reads the triage root by two further reads. It also takes a Scope row that did
-  not read for one that is no project's, and the launch must tell the two apart.
+  table that lacked the project would leave the two members out of a judgment for good. A failed read keeps the store's
+  own error. For a row at fault the error holds the scope's id.
+- A further cursor's scope is a project's only where its parent is the scope that the cursor of `triage` names. A cursor
+  whose scope has no parent is passed over where its label does not open with `p-`, which each project's label does. Each
+  other parent fails the snapshot: a project's scope with none, and a scope below any other one. So do a ninth project
+  and a full page of 11 cursors, which can end ahead of a project.
+- The rule holds for every launch, also for one whose course would only send a stored judgment again. That judgment stays
+  `Intended`, and the first launch behind the row's repair sends it.
+- `serve::projects::listed`, which ticket 605 added, is not used here. It reads the triage root by two further reads. It
+  also takes a Scope row that did not read for one that is no project's, and the launch must tell the two apart. The two
+  do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope.
+- `Snapshot::read` refuses a file whose table holds more than 8 pairs, an empty name or a name of more than 201 bytes.
+  That bounds the table's size and does not show that a name is a stored project's.
+- An `Inputs` alone converts to a `Snapshot` with an empty table, and its course writes the landed bytes. The peer builds
+  its course from `Snapshot::read`.
 
 **The inputs file.** The table is a fourth part of the one inputs file, behind the delivery, the stored judgment and the
 replay's outcome. The service writes the file for the peer that it starts from its own image, so no file of three parts
@@ -60,8 +71,9 @@ meets a newer peer. The bound `INPUTS_MAX` stays at 164,368 bytes:
 | the sum | 146,928 |
 
 An id is at most 65 bytes, sixteen numbers of three digits in brackets with their commas. The quotes, the pair's brackets
-and its two commas are 6 more. The specification has the bound grow by the table's greatest length (SD10). The landed
-bound already holds the sum, so it stays, and the assertion beside it takes the table's term.
+and its two commas are 6 more, and the charge counts one comma past the last number. The specification has the bound grow
+by the table's greatest length (SD10). The landed bound already holds the sum, so it stays, and the assertion beside it
+takes the table's term.
 
 ## The health document's member `projects`
 
@@ -69,16 +81,26 @@ On a root that holds projects the document gains a sixteenth member, last, behin
 stored project, in ascending byte order of the names. An entry holds `name` and then the ten landed members of an entry
 of `sources`, where `source` is the project's label.
 
-- The list comes from the stored rows, by `project_sources` of file 606, and never from the configuration. The first
-  document of a start that gains a project lists what the root held ahead of the gain. The document behind the settled
-  write lists the gained projects too.
+- The list comes from the stored rows, by `serve::projects::roster`, and never from the configuration. It is the start's
+  own rule: each further cursor's scope is a child of the triage root, each project holds what a gain writes, and the root
+  holds at most 8. A start reads it ahead of the first document and once more behind the gain, and keeps the second list
+  for the run. No pass reads it. The gain alone writes project rows, and the service holds the data directory's lease, so
+  the list stands. A row that a program outside the binary writes meanwhile shows at the next start.
+- The first document of a start that gains a project lists what the root held ahead of the gain. The document behind the
+  settled write lists the gained projects too.
 - The member is absent on a root with no project. It is never `null` or empty.
-- Where the stored projects do not read at a pass, the document keeps the list of the last pass that read them, since no
-  word of the binary takes a project out. Where the read for the first document fails, the member is absent until a later
-  pass reads the list.
+- The document's list is the start's. Where the stored projects do not read at one of the two reads, the start ends as a
+  failed read of the stores ends it, so a root whose projects do not read is not served.
+- `tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added. The word reads a root
+  that may have changed behind every start and shows what it finds.
 - The read of a source's figures takes a project's scope only where its parent is the triage root, and a scope of `triage`
-  or `intake` only where it has none. Any other scope reads `unreadable`. A `quiet` or `busy` entry reads `paused` where
-  the store, the triage root or the project's own scope is paused.
+  or `intake` only where it has none. Any other scope reads `unreadable`. Where the triage root does not read, each
+  project's entry reads `unreadable` with a null bound, whatever the project's own row holds. A `quiet` or `busy` entry
+  reads `paused` where the store, the triage root or the project's own scope is paused.
+- A root with no project pays no read for the member at a pass. On a root with projects the first document and each post
+  look the triage root up once and read each project's figures as they do those of an entry of `sources`. So the spool
+  statements that file 417 counts for one call of `figures` are paid again for each project, and the nine store calls a
+  pass of file 570 are those of `Stepper::figures` alone. These are counts of the code. No time was measured.
 - A failed append under a project's source shows in that project's entry, as one of `triage` shows in its row.
 - `sources`, `Figures`, the health file and `v` 1 keep their form.
 
@@ -106,6 +128,9 @@ and reads the case's two streams apart.
   mounted by its path.
 - **The planted pair.** No start of a default build registers the `triage` pair. The target plants it by one commit in the
   form that a configured set-up writes, and then calls the gain of file 605.
+- **The host.** That gain judges the data directory by the host's own reads. So each case of the target that gains a
+  project, the three measure cases among them, needs `CARGO_TARGET_TMPDIR` on XFS. On another file system
+  `cargo test -p tod -- measure::<name> --nocapture --exact` fails at the gain and prints no line.
 - **A made load (SD14).** Every reading of these tests is of a load that a test made, and each line says so. By the lead's
   ruling on OQ-S4 such a reading opens no entry. This ticket changes neither the campaign's judge nor its contract.
 
@@ -122,11 +147,27 @@ issue #533.
   from the two `accepted` figures; the figure of `triage` counts each appended job result as well." On a root with projects
   a sent bundle is read from the `accepted` of its project's entry. The `accepted` of `triage` counts what `triage` took
   ahead of the first gain and each job's result since.
+- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`, the list under "Its members": on a root with
+  projects it gains `projects`, last, behind `gate`.
+- The same file: "Only the health module builds a document's bytes, from the health file's last successful write and the
+  pass's figures." The module also takes the start's list of the stored projects. That list holds names and labels alone.
+  The figures of each entry are those of the pass that builds the document.
+- The same file, the clause of that list on `state`: "`state`, a word of the kernel's status line (`quiet`, `busy`,
+  `stale`, `unreadable`, `paused`) from `Kernel::intake_health` and the pause of the source's chain, the store's pause or
+  the pause of the scope that the intake cursor names, by `SourceState::of`, as the status line judges it". It holds for
+  an entry of `sources`. The chain of a project's entry holds the pause of the triage root too.
+- The same file: "A start whose store rows the step reads as unreadable still answers every member from the first
+  connection on." It holds, for `projects` too: a start whose stored projects do not read ahead of the first document ends
+  there, and no connection is served.
 - `570-the-source-of-the-health-document-states-the-bound-on-pendin.md`: "`pending_after_ms` is null where the cursor of
   `intake` or its scope does not read as a root scope: a read that fails, an absent row, a row of another kind, or a scope
   that `setup::intake_root` does not take, such as one with a parent." It holds for `intake` and `triage`. A project's
   entry is read through a scope whose parent is the triage root, and there the bound is null where that scope or the
   triage root does not read.
+- The file of ticket 570 above: "`old_work`: `true` where the pass read an oldest pending event and `at_ms` less that
+  event's time is more than `pending_after_ms`; `false` where that age is at or under the bound, and where nothing is
+  pending, the pass read the store's clock and `intake_health`, and the cursor with its scope read as a root scope." It
+  holds for `intake` and `triage`. A project's entry asks that its scope read as one below the triage root.
 - The file of ticket 570 above: "The top level keeps its fifteen members and the gate its two, and no landed member moves
   or changes its value." On a root with projects the top level holds sixteen. The rest holds.
 - The companion, section 2.13: "The launch writes them as one file under `inputs/`, mode 0600, in the package's own
@@ -141,10 +182,36 @@ issue #533.
   marks." The sum gains the table's 10,224 bytes.
 - The same file: "The three host reads are made in the service, and the course runs in the peer, which holds no store
   handle." The service makes a fourth read, of the stored projects.
-- `523-a-killed-run-is-finished-from-the-task-s-own-rows.md`: "**`Snapshot` holds the three reads.**" It holds the table
-  of the stored projects too, which is no row of the task's own.
+- `523-a-killed-run-is-finished-from-the-task-s-own-rows.md`: "A run that was killed at any commit is taken up by a fresh
+  run from the wake context and from three host reads of the task's own records." and "It now makes the three reads and
+  returns the words with a `Snapshot`." The launch makes a fourth read. A run that composes a judgment takes `home` and
+  `cited` from it, and a judgment that is sent again keeps its stored bytes.
+- The same file: "**`Snapshot` holds the three reads.**" It holds the table of the stored projects too, which is no row of
+  the task's own.
+- The same file: "`launch` in `crates/tod/src/triage/session.rs` returns it, and `Triage::new` takes a `Snapshot` or an
+  `Inputs`, which stands for a task with neither a stored judgment nor a replay." An `Inputs` also stands for an empty
+  table.
+- The same file: "`snapshot` reads the task's row once and calls `arrived`, `intended` and `replayed`." It calls `scopes`
+  too.
+- `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`, the ruling on OQ-B3: "A task's facts do not follow
+  the rows it writes in this increment, and the three host reads are admitted under the shared check, the task's own
+  compartment and the stated bounds." The ruling holds for the three reads.
+- `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` quotes four texts on those reads. Issue #517,
+  TR14: "Host code fixes the three host reads from the task's own records and takes typed values from them." V9: "The
+  three host reads are fixed by host code from the task's own records and give typed values to the course and the payload;
+  a session is handed the prompt alone, and no row of another task reaches a session". B22: "Three host reads, fixed by
+  host code from the task's own records, and a session that is handed the prompt alone." The companion of #517, section
+  2.9, row 4: "The host reads are fixed by host code from the task's own records; no output of a session chooses one; each
+  answers none for a row of another task or of another compartment; and a session is handed the prompt alone". Each holds
+  for the three reads as file 551 left it.
+- The fourth read stands beside those texts and under none of them. It lists source cursors and Scope rows of other scopes
+  and reads no blob. A session is handed nothing of it, and its names reach the payload of a judgment that a run composes.
+  It rests on SD10 of issue #603 and on the ruling below, which is open.
 - `522-a-judgment-is-one-operation-of-two-kinds-with-one-payload-fo.md`: "The members stand in this order." The order
   holds, and the two members stand behind each verdict's last one.
+- The same file: "`Judgment` in `crates/tod/src/triage/judgment.rs` is one enum of three variants with a derived
+  `Serialize`, and `to_vec` writes it." It holds for a task of the triage root. For a project's task `to_vec` writes
+  `Placed`, which holds that enum and the two members.
 - `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: "The health document and report lines keep their
   existing forms." That was so under its build. On a root with projects both gain members with this one.
 - `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "The health document's `sources` still lists
@@ -152,10 +219,15 @@ issue #533.
   stands from this change on.
 - The same file: "The document has no row for a project's source, so a failed append under one shows in that project's
   `spool` line of the operator's `status`." It shows there and in the project's entry.
+- The same file: "A bundle's place is read from two lines of `status`, which the label joins: `position` and `pending` in
+  the line `source=<label>`, and `left` and `unread` in the line `spool source=<label> ... project=<name>`." It holds. The
+  project's entry of the document holds `pending` and `unread` too, and `accepted`.
+- The same file: "At the handover the launch reads the task's scope row once." That holds for its check. The table's read
+  gets the Scope row of each stored project, and so that of a project's task a second time.
 
 ## The landed test line that changes
 
-`the_most_that_the_three_reads_give_stands_inside_the_file_s_bound_and_reads_back`, a case of file 551 in
+`the_most_that_the_three_reads_give_stands_inside_the_file_s_bound_and_reads_back`, a case that ticket 551 added in
 `crates/tod/src/triage/inputs.rs`: its greatest inputs gain a table of 8 names of 201 bytes. The type forces the change,
 and the case keeps its assertions.
 

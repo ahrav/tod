@@ -78,6 +78,7 @@ pub(super) enum Judgment {
     },
 }
 
+/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, then `cited`.
 #[derive(Serialize)]
 struct Placed<'a> {
     #[serde(flatten)]
@@ -335,7 +336,8 @@ mod tests {
 
     #[test]
     fn the_members_of_two_longest_names_stand_behind_the_longest_report_inside_the_bound() {
-        use crate::triage::inputs::{JUDGMENT_BYTES_MAX, PROJECT_NAME_MAX};
+        use crate::triage::inputs::JUDGMENT_BYTES_MAX;
+        use crate::triage::projects::NAME_MAX;
         use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 
         let at = Timestamp::from_millis(5);
@@ -358,7 +360,7 @@ mod tests {
             event: EventId::mint(at, 0xe2).unwrap(),
             exit: u8::MAX,
         });
-        let [first, second] = ["a", "b"].map(|name| name.repeat(PROJECT_NAME_MAX));
+        let [first, second] = ["B", "a"].map(|name| name.repeat(NAME_MAX));
         for (home, other) in [(&first, &second), (&second, &first)] {
             let written = String::from_utf8(report.payload_of(home, Some(other))).unwrap();
             let landed = String::from_utf8(report.payload()).unwrap();

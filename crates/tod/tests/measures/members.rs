@@ -9,7 +9,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::LEASE_TERM_MS;
 
-use crate::root::{ALPHA, BETA, NEW, Root, START, bundle, envelope, made, private};
+use crate::root::{ALPHA, BETA, BOTH, NEW, Root, START, bundle, envelope, made, private};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -92,14 +92,13 @@ fn each_verdict_of_a_project_ends_with_its_members_and_the_triage_root_writes_th
         ("triage", envelope("triage-empty", "null")),
         (ALPHA, bundle("alpha-9", 9)),
     ];
-    let (root, _) = made("members-forms", [&[ALPHA, BETA]; 2], &posts);
-    let both = [ALPHA, BETA];
+    let (root, _) = made("members-forms", &BOTH, &posts);
     let expected = [
         placed(&new(&root, "beta-7", 7), BETA, &[BETA]),
-        placed(&repeat(&root, "alpha-7", 7), ALPHA, &both),
+        placed(&repeat(&root, "alpha-7", 7), ALPHA, &BOTH),
         placed(&repeat(&root, "beta-7-again", 7), BETA, &[BETA]),
         placed(&new(&root, "alpha-8", 8), ALPHA, &[ALPHA]),
-        placed(&repeat(&root, "beta-8", 8), BETA, &both),
+        placed(&repeat(&root, "beta-8", 8), BETA, &BOTH),
         placed(&quiet(&root, "alpha-empty"), ALPHA, &[ALPHA]),
         repeat(&root, "triage-7", 7),
         new(&root, "triage-9", 9),
@@ -111,9 +110,25 @@ fn each_verdict_of_a_project_ends_with_its_members_and_the_triage_root_writes_th
 }
 
 #[test]
+fn names_stand_in_the_order_of_their_bytes_in_a_judgment_and_in_the_document() {
+    const UPPER: &str = "acme/Beta";
+    let (root, names) = (Root::new("members-bytes"), [ALPHA, UPPER]);
+    root.gain(&names);
+    root.append(UPPER, &bundle("b", 7));
+    root.run(&names, Some(NEW));
+    root.append(ALPHA, &bundle("a", 7));
+    let document = root.run(&names, Some(NEW));
+    assert_eq!(rows(&document, &["name"]), json!([[UPPER], [ALPHA]]));
+    let cited = placed(&repeat(&root, "a", 7), ALPHA, &[UPPER, ALPHA]);
+    assert_eq!(root.lines()[1], cited);
+    root.finish();
+}
+
+#[test]
 fn texts_that_hold_another_project_s_name_change_no_member() {
+    const GAMMA: &str = "acme/gamma";
     let root = Root::new("members-texts");
-    root.gain(&[ALPHA, BETA]);
+    root.gain(&[ALPHA, BETA, GAMMA]);
     let named = |id: &str| {
         let members = r#""home":"acme/beta","cited":["acme/beta"],"project":"acme/beta""#;
         let body = format!(
@@ -121,11 +136,11 @@ fn texts_that_hold_another_project_s_name_change_no_member() {
         );
         let envelope = envelope(id, &body);
         let envelope = envelope.strip_suffix('}').expect("an object");
-        (ALPHA, format!("{envelope},{members}}}"))
+        format!("{envelope},{members}}}")
     };
     let session = r#"{"act":"new","cause":"acme/beta\",\"home\":\"acme/beta"}"#;
-    for id in ["acme/beta", "acme/beta-again"] {
-        root.append(&[named(id)]);
+    for id in [BETA, GAMMA] {
+        root.append(ALPHA, &named(id));
         root.run(&[ALPHA, BETA], Some(session));
     }
     let lines = root.lines();
@@ -153,7 +168,7 @@ fn texts_that_hold_another_project_s_name_change_no_member() {
 fn a_stored_judgment_of_the_landed_bytes_is_resent_as_it_stands_under_a_task_of_a_project() {
     let root = Root::new("members-resend");
     root.gain(&[ALPHA]);
-    root.append(&[(ALPHA, bundle("a", 7))]);
+    root.append(ALPHA, &bundle("a", 7));
     root.run(&[ALPHA], None);
     let (task, landed) = (task(&root, "a"), new(&root, "a", 7));
     assert_eq!(task.scope, root.scope(ALPHA).id);
@@ -226,7 +241,7 @@ fn the_document_lists_the_stored_projects_last_and_by_name_whatever_the_worker_l
         &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],
     );
     drop(behind);
-    root.append(&[(BETA, bundle("b", 7))]);
+    root.append(BETA, &bundle("b", 7));
     let document = root.run(&[ALPHA, BETA], Some(NEW));
     ends(
         &document,
@@ -318,6 +333,12 @@ fn an_entry_whose_scope_or_triage_root_has_another_parent_reads_unreadable_with_
         root.put(Record::Scope(kept));
     }
     assert_eq!(read(), json!([sound, sound]));
+    for (of, parent) in [(ALPHA, None), ("triage", Some(other))] {
+        let mut moved = root.scope(of);
+        moved.parent = parent;
+        root.put(Record::Scope(moved));
+    }
+    assert_eq!(read(), json!([unread, unread]), "both faults at once");
     drop(service);
     root.finish();
 }
@@ -329,24 +350,32 @@ fn an_entry_s_figures_are_those_of_its_own_source() {
     let mut paused = root.scope("triage");
     paused.paused_at = Some(Timestamp::from_millis(START));
     root.put(Record::Scope(paused));
-    root.append(&[(BETA, envelope("b", "null"))]);
+    let mut later = root.cursor(BETA);
+    later.pending_after_ms = 90_000;
+    root.put(Record::SourceCursor(later));
+    root.append(BETA, &envelope("b", "null"));
     let mut service = root.service(&[ALPHA, BETA], None);
     let members = [
         "accepted",
         "unread",
         "pending",
         "oldest_pending_age_ms",
+        "pending_after_ms",
         "old_work",
     ];
-    let rests = json!([0, 0, 0, null, false]);
-    let taken = json!([rests, [1, 1, 0, null, false]]);
+    let rests = json!([0, 0, 0, null, 60_000, false]);
+    let taken = json!([rests, [1, 1, 0, null, 90_000, false]]);
     assert_eq!(rows(&service.shown(), &members), taken);
     service.idle();
-    let stored = json!([rests, [1, 0, 1, 0, false]]);
-    assert_eq!(rows(&service.posted(), &members), stored);
-    root.clock.advance(60_001);
-    let old = json!([rests, [1, 0, 1, 60_001, true]]);
-    assert_eq!(rows(&service.posted(), &members), old);
+    for (step, age, old) in [
+        (0, 0, false),
+        (60_001, 60_001, false),
+        (30_000, 90_001, true),
+    ] {
+        root.clock.advance(step);
+        let stored = json!([rests, [1, 0, 1, age, 90_000, old]]);
+        assert_eq!(rows(&service.posted(), &members), stored);
+    }
     drop(service);
     root.finish();
 }
