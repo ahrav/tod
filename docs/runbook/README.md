@@ -12,7 +12,7 @@ one procedure:
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
 - `a-simulation-failure-as-a-stored-event.md`: one failing run of the simulation is to be shown as one stored event on a
-  made root of each region. It is a proof with no fault ahead of it, and none of its acts is played yet.
+  made root of each region.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
