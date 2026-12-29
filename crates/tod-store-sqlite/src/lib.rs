@@ -117,6 +117,7 @@ const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
 const PAIR_FRAMES: u64 = 1 << 20;
 /// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
 pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
@@ -444,7 +445,7 @@ impl SqliteStore {
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// If `rewrite_prefix` returns `Ok(None)` or a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
-    /// With `frames == 0` and a log of at least 32 bytes, `empty_log` returns `Err(REFUSED)` before `truncate` if `whole_header` rejects the first 32 bytes, or if `numbered` returns `Ok(true)` and either their first word is neither `0x377f_0682` nor `0x377f_0683` or `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
+    /// When `not_as_written` returns `Ok(true)`, `inspect` returns `OpenError::FirstBlockNotAsWritten` with the log prefix unchanged.
     /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `open` returns `OpenError::CommitsBehindFailingFrame` before rewriting the log prefix.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
@@ -615,7 +616,7 @@ impl SqliteStore {
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
-    /// A WAL comparison failure, a `SYNC_LOG` failure, or `OpenError::CommitsBehindFailingFrame` skips explicit sidecar cleanup. For other refusals, empty-log cleanup requires `synchronous=FULL` readback, `keep == false`, a successful `PersistWal` query returning `0`, a nonempty main database path, and a successful connection close.
+    /// A WAL comparison failure, a `SYNC_LOG` failure, or `OpenError::CommitsBehindFailingFrame` skips explicit sidecar cleanup. `settle` also skips `clean_empty_log` for `OpenError::FirstBlockNotAsWritten`. For other refusals, empty-log cleanup requires `synchronous=FULL` readback, `keep == false`, a successful `PersistWal` query returning `0`, a nonempty main database path, and a successful connection close.
     ///
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
@@ -679,8 +680,9 @@ impl SqliteStore {
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
-    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error. For `frames == 0`, `numbered` returning `Ok(true)` yields the same error where the header's first word is neither `0x377f_0682` nor `0x377f_0683`, or where `page`, the big-endian word at bytes 8 to 11, is not a power of two from 512 to 65,536.
-    /// If the log and index header salts match and `later_commit` detects a later commit beyond a failing frame, `compare` returns `OpenError::CommitsBehindFailingFrame` before `rewrite_prefix` rewrites the log prefix.
+    /// `compare` reports `OpenError::setting(COMPARE)` if `index_header` fails, the 48-byte header copies differ, `header[12]` is zero, the checksum mismatches, or `word(0) != 3_007_000`. For `frames > 0`, `copied > frames`, `length < end`, or `Ok(None)` from `rewrite_prefix` yields the same error. For `length >= 32`, `whole_header` rejecting the log's first 32 bytes yields the same error.
+    /// When `not_as_written` returns `Ok(true)`, `inspect` returns `OpenError::FirstBlockNotAsWritten` with the log prefix unchanged.
+    /// If the log and index header salts match and `later_commit` detects a commit beyond a failing frame, `inspect` returns `OpenError::CommitsBehindFailingFrame` with the log prefix unchanged.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, or `first_byte` or a read of the log by `inspect` fails before `migrate`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
     /// At a positive admitted frame count, `empty_log` returns `REFUSED` before `truncate` if the log header fails its checksum or if the log salts or prefix checksum differ from their index values. If power loss can damage neighbouring bytes in a sector, rewriting the log prefix puts committed frame data in the same sector at risk.
@@ -758,6 +760,7 @@ impl SqliteStore {
                     && !keep
                     && error != OpenError::setting(COMPARE)
                     && error != OpenError::CommitsBehindFailingFrame
+                    && error != OpenError::FirstBlockNotAsWritten
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -1372,17 +1375,16 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0)
         .map_err(OpenError::io(SYNC_LOG))?;
-    if !whole_header(&head) {
-        return Err(REFUSED);
-    }
-    let [magic, page] = [0, 2].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at]));
-    let sized = (512..=65_536).contains(&page) && page.is_power_of_two();
-    if frames == 0 && (magic & !1 != 0x377f_0682 || !sized) && numbered(log, length, frame)? {
-        return Err(REFUSED);
-    }
     let salts = header.as_chunks::<8>().0[4];
-    if head[16..24] != salts {
-        return if frames == 0 { Ok(None) } else { Err(REFUSED) };
+    let other_salts = head[16..24] != salts;
+    if !whole_header(&head) || (frames > 0 && other_salts) {
+        return Err(REFUSED);
+    }
+    if not_as_written(log, end..length, frame, &head)? {
+        return Err(OpenError::FirstBlockNotAsWritten);
+    }
+    if other_salts {
+        return Ok(None);
     }
     let sum = match frames {
         0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
@@ -1394,18 +1396,61 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     Ok((frames > 0).then_some((end, salts, sum)))
 }
 
-/// `numbered` returns `Ok(true)` where bytes 0 to 3 of a whole frame, its page number, hold a value above 0.
-fn numbered(log: &File, length: u64, frame: u64) -> Result<bool, OpenError> {
-    let step = usize::try_from(frame).unwrap_or(PIECE);
-    let mut page = [0; 4];
-    for at in (32..=length.saturating_sub(frame)).step_by(step) {
-        log.read_exact_at(&mut page, at)
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
+fn not_as_written(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+) -> Result<bool, OpenError> {
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame <= behind.end {
+        log.read_exact_at(&mut first, at)
             .map_err(OpenError::io(SYNC_LOG))?;
-        if page != [0; 4] {
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
             return Ok(true);
+        }
+        at += frame;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let end = behind.end - (behind.end - at) % frame;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end).map_err(OpenError::io(SYNC_LOG))?;
+            at = byte - (byte - behind.start) % frame;
+            zeros = 0;
         }
     }
     Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+    let mut piece = vec![0; PIECE];
+    let blank = piece.clone();
+    for at in within.clone().step_by(PIECE) {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+    }
+    Ok(within.end)
 }
 
 enum OnMark {
