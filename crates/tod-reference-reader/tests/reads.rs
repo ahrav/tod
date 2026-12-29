@@ -20,6 +20,7 @@ use serde_json::json;
 use tod_reference_reader::{
     ARGUMENTS, BOUND, ENVIRONMENT, Ended, Fault, Kind, OVERRIDES, Reader, SEALED, Wait, Zeroizing,
 };
+use tod_reference_reader::{ERROR_BOUND, INTAKE_ARGUMENTS, INTAKE_MODEL, Posted};
 use tod_reference_reader::{MODEL, MODEL_PATH, OPERATOR_ARGUMENTS, OPERATOR_BOUND, Operated};
 
 const REGION: &str = "eu-north-1";
@@ -1681,4 +1682,150 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
 
 fn ended(status: Option<i32>, output: &[u8]) -> Operated {
     (status, Zeroizing::new(output.to_vec()))
+}
+
+const EVENT_BYTES: &[u8] = b"{\"v\":1,\r\n\"id\":\"\xff\"}\r\n";
+
+const EVENT_CALL: &str = "/bin/cat \"$HOME/event\" > \"{root}/event\"\n/bin/cat \"$HOME/.aws/models/tod-front/2026-12-19/service-2.json\" > \"{root}/model\"\n/bin/ls -A \"$HOME\" > \"{root}/entries\"\n";
+
+fn posted(read: Result<Posted, Fault>) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    let Ok(posted) = read else {
+        panic!("the intake child's end: {:?}", read.err());
+    };
+    (posted.status, posted.output.to_vec(), posted.error.to_vec())
+}
+
+#[test]
+fn post_hands_the_child_the_event_as_a_file_and_reads_its_error_text_from_no_name() {
+    let scratch = Scratch::new("intake-words");
+    let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/cwd /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\necho told >&2\n";
+    let client = scratch.client("client", &[report, EVENT_CALL, CALL, "exit 254\n"].concat());
+    let home = scratch.home();
+    let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
+    let ended = posted(guarded(&client, &home).post(FRONT, EVENT_BYTES));
+    written(writer);
+    assert_eq!(
+        ended,
+        (Some(254), b"the answer".to_vec(), b"told\n".to_vec())
+    );
+    let read = |name: &str| fs::read_to_string(scratch.path(name)).expect("a report");
+
+    let fixed = "tod-front intake --output json --no-cli-pager --cli-connect-timeout 2 --cli-read-timeout 30 --event fileb://event --region";
+    assert_eq!(INTAKE_ARGUMENTS.join(" "), fixed);
+    let words = format!("{fixed} {REGION} --endpoint-url {FRONT}");
+    assert_eq!(
+        read("arguments").lines().collect::<Vec<_>>().join(" "),
+        words
+    );
+    let environ = read("environ");
+    let mut held: Vec<&str> = environ.split_terminator('\0').collect();
+    held.sort_unstable();
+    let fixed = ENVIRONMENT
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"));
+    let mut fixed: Vec<String> = fixed.chain([format!("HOME={}", home.display())]).collect();
+    fixed.sort_unstable();
+    assert_eq!(held, fixed);
+
+    assert_eq!(
+        fs::read(scratch.path("event")).expect("the copy"),
+        EVENT_BYTES
+    );
+    assert_eq!(read("model"), INTAKE_MODEL, "the model of the intake");
+    assert_eq!(
+        read("entries"),
+        ".aws\nevent\n",
+        "the error text has no name"
+    );
+    let home = home.display();
+    let descriptors = format!("{home}\n/dev/null\n{home}/error (deleted)\n");
+    assert_eq!(read("descriptors"), descriptors);
+    let entries = fs::read_dir(scratch.home()).expect("the home").count();
+    assert_eq!(entries, 0, "behind the call the home holds no entry");
+}
+
+#[test]
+fn the_intake_model_holds_one_operation_with_the_event_as_its_payload() {
+    let model: serde_json::Value = serde_json::from_str(INTAKE_MODEL).expect("the model is JSON");
+    let operator: serde_json::Value = serde_json::from_str(MODEL).expect("the model is JSON");
+    assert_eq!(model["metadata"], operator["metadata"]);
+    let integer = json!({"shape": "Integer"});
+    let status = json!({"shape": "Integer", "location": "statusCode"});
+    let operations = json!({"Intake": {
+        "name": "Intake",
+        "http": {"method": "POST", "requestUri": "/v1/intake"},
+        "input": {"shape": "IntakeRequest"},
+        "output": {"shape": "IntakeAnswer"},
+    }});
+    let shapes = json!({
+        "IntakeRequest": {
+            "type": "structure",
+            "required": ["event"],
+            "members": {"event": {"shape": "Bytes"}},
+            "payload": "event",
+        },
+        "IntakeAnswer": {"type": "structure", "members": {"status": status, "v": integer}},
+        "Bytes": {"type": "blob"},
+        "Integer": {"type": "integer"},
+    });
+    assert_eq!(model["operations"], operations);
+    assert_eq!(model["shapes"], shapes);
+}
+
+#[test]
+fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
+    let scratch = Scratch::new("intake-ends");
+    let home = scratch.home();
+    let entries = || fs::read_dir(&home).expect("the home").count();
+    let post = |client: &Path| guarded(client, &home).post(FRONT, EVENT_BYTES);
+    let told = "/usr/bin/head -c 5000 /dev/zero >&2\n";
+    let long = scratch.client("client-long", &[PID, told, "exit 7\n"].concat());
+    let (status, output, error) = posted(post(&long));
+    assert_eq!((status, output.len()), (Some(7), 0));
+    assert_eq!(
+        error,
+        vec![0; 4_096],
+        "the first bytes of the error text alone"
+    );
+    assert_eq!((ERROR_BOUND, entries()), (4_096, 0));
+    let killed = scratch.client(
+        "client-killed",
+        &[PID, "echo told >&2\nkill -9 $$\n"].concat(),
+    );
+    assert_eq!(
+        posted(post(&killed)),
+        (None, Vec::new(), b"told\n".to_vec())
+    );
+    assert_eq!(entries(), 0);
+    let past = format!("/usr/bin/head -c {} /dev/zero\n", OPERATOR_BOUND + 1);
+    let past = scratch.client("client-past", &past);
+    assert_eq!(post(&past).err(), Some(Fault::Long));
+    assert_eq!(entries(), 0);
+    let absent = scratch.path("absent");
+    assert_eq!(post(&absent).err(), Some(Fault::Start));
+    let unrunnable = scratch.client("client-unrunnable", CALL);
+    fs::set_permissions(&unrunnable, fs::Permissions::from_mode(0o600)).expect("the mode");
+    assert_eq!(post(&unrunnable).err(), Some(Fault::Start));
+    assert_eq!(
+        entries(),
+        0,
+        "the model, the copy and the error text's name removed"
+    );
+    let marked = scratch.client("client-marked", MARK);
+    let wait: Wait = Box::new(|_: &Ended, _: Duration| false);
+    let late = Reader::new(marked.clone(), REGION.to_owned(), home.clone(), GUARD, wait);
+    assert_eq!(late.post(FRONT, EVENT_BYTES).err(), Some(Fault::Late));
+    assert_eq!(entries(), 0);
+    let _ = fs::remove_file(scratch.path("marker"));
+    for name in [".aws", "event", "error"] {
+        let held = scratch.own(&format!("home/{name}"));
+        fs::create_dir(&held).expect("an entry of the home");
+        assert_eq!(post(&marked).err(), Some(Fault::Home), "{name}");
+        assert_eq!(entries(), 1, "{name}: the entry stays and stands alone");
+        fs::remove_dir(&held).expect("the entry removed");
+    }
+    assert!(
+        !scratch.path("marker").exists(),
+        "no child in a home that holds an entry"
+    );
 }

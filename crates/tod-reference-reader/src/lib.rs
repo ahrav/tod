@@ -2,8 +2,8 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
 use std::marker::PhantomData;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,30 @@ pub const OPERATOR_ARGUMENTS: [&str; 10] = [
     "--region",
 ];
 
+/// The client passes `INTAKE_ARGUMENTS` before the region value.
+pub const INTAKE_ARGUMENTS: [&str; 12] = [
+    "tod-front",
+    "intake",
+    "--output",
+    "json",
+    "--no-cli-pager",
+    "--cli-connect-timeout",
+    "2",
+    "--cli-read-timeout",
+    "30",
+    "--event",
+    "fileb://event",
+    "--region",
+];
+
+const EVENT: &str = "event";
+
+/// `Reader::post` reads at most `ERROR_BOUND` bytes of the child's standard error.
+pub const ERROR_BOUND: usize = 4_096;
+
 pub const MODEL: &str = include_str!("operator-model.json");
+
+pub const INTAKE_MODEL: &str = include_str!("intake-model.json");
 
 /// `MODEL_PATH` is relative to the client's home directory.
 pub const MODEL_PATH: &str = ".aws/models/tod-front/2026-12-19/service-2.json";
@@ -122,6 +145,13 @@ type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 /// An operator child's exit status, `None` where a signal ended it, beside its output.
 pub type Operated = (Option<i32>, Zeroizing<Vec<u8>>);
 
+/// `status` is `None` where a signal ended the child.
+pub struct Posted {
+    pub status: Option<i32>,
+    pub output: Zeroizing<Vec<u8>>,
+    pub error: Zeroizing<Vec<u8>>,
+}
+
 pub struct Ended {
     output: Receiver<Output>,
     got: OnceCell<Output>,
@@ -181,7 +211,8 @@ impl Reader {
             return Err(Fault::Reference);
         }
         let words = [&ARGUMENTS[..], &[self.region.as_str(), "--name", reference]].concat();
-        let (_, _child, output) = self.run(&words, ended, Fault::Start, |_| Ok(()))?;
+        let ahead = |_: &Path| Ok(((), Stdio::null()));
+        let (_, _child, output) = self.run(&words, ended, Fault::Start, ahead)?;
         answer(&output, kind)
     }
 
@@ -189,9 +220,32 @@ impl Reader {
         let mut words = OPERATOR_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         words.extend(["--cli-input-json", request]);
-        let (_model, child, output) = self.run(&words, operated, Fault::Status, Placed::new)?;
+        let ahead = |home: &Path| Ok((Placed::new(home, MODEL)?, Stdio::null()));
+        let (_model, child, output) = self.run(&words, operated, Fault::Status, ahead)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
         Ok((status.code(), output))
+    }
+
+    /// `post` invokes the client once with the bytes of `event`.
+    pub fn post(&self, front: &str, event: &[u8]) -> Result<Posted, Fault> {
+        let mut words = INTAKE_ARGUMENTS.to_vec();
+        words.extend([self.region.as_str(), "--endpoint-url", front]);
+        let ahead = |home: &Path| {
+            let model = Placed::new(home, INTAKE_MODEL)?;
+            let copy = Copied::new(home, event).map_err(|_| Fault::Home)?;
+            let (error, child) = unnamed(&home.join("error")).map_err(|_| Fault::Home)?;
+            Ok(((model, copy, error), Stdio::from(child)))
+        };
+        let ((_model, _copy, mut error), child, output) =
+            self.run(&words, operated, Fault::Status, ahead)?;
+        let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
+        let told = error.rewind();
+        let told = told.and_then(|()| taken(error.take(ERROR_BOUND as u64), ERROR_BOUND));
+        Ok(Posted {
+            status: status.code(),
+            output,
+            error: told.map_err(|_| Fault::Status)?,
+        })
     }
 
     fn run<G>(
@@ -199,7 +253,7 @@ impl Reader {
         words: &[&str],
         end: End,
         unspawned: Fault,
-        ahead: impl FnOnce(&Path) -> Result<G, Fault>,
+        ahead: impl FnOnce(&Path) -> Result<(G, Stdio), Fault>,
     ) -> Result<(G, Held, Zeroizing<Vec<u8>>), Fault> {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
@@ -216,9 +270,9 @@ impl Reader {
         let (Ok(client), Ok(home)) = resolved else {
             return Err(Fault::Start);
         };
-        let guard = ahead(&home)?;
+        let (guard, error) = ahead(&home)?;
         let begun = Instant::now();
-        let spawned = self.command(&client, &home, words).spawn();
+        let spawned = self.command(&client, &home, words, error).spawn();
         let mut child = spawned.map_err(|_| Fault::Start)?;
         let stdout = child.stdout.take();
         let child = Held(Arc::new(Mutex::new(child)));
@@ -227,7 +281,7 @@ impl Reader {
         Ok((guard, child, output))
     }
 
-    fn command(&self, client: &Path, home: &Path, words: &[&str]) -> Command {
+    fn command(&self, client: &Path, home: &Path, words: &[&str], error: Stdio) -> Command {
         let mut command = Command::new(client);
         command.args(words);
         command.env_clear().envs(ENVIRONMENT).env("HOME", home);
@@ -235,7 +289,7 @@ impl Reader {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(error);
         command
     }
 
@@ -459,12 +513,12 @@ impl Drop for Held {
 struct Placed(PathBuf);
 
 impl Placed {
-    fn new(home: &Path) -> Result<Self, Fault> {
+    fn new(home: &Path, model: &str) -> Result<Self, Fault> {
         fs::create_dir(home.join(".aws")).map_err(|_| Fault::Home)?;
         let placed = Self(home.to_path_buf());
         let file = home.join(MODEL_PATH);
         let dir = file.parent().ok_or(Fault::Home)?;
-        let written = fs::create_dir_all(dir).and_then(|()| fs::write(&file, MODEL));
+        let written = fs::create_dir_all(dir).and_then(|()| fs::write(&file, model));
         written.map(|()| placed).map_err(|_| Fault::Home)
     }
 }
@@ -477,6 +531,32 @@ impl Drop for Placed {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+struct Copied(PathBuf);
+
+impl Copied {
+    fn new(home: &Path, event: &[u8]) -> io::Result<Self> {
+        let path = home.join(EVENT);
+        let mut file = File::create_new(&path)?;
+        let copied = Self(path);
+        file.write_all(event)?;
+        Ok(copied)
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unnamed(path: &Path) -> io::Result<(File, File)> {
+    let mut options = OpenOptions::new();
+    let kept = options.read(true).write(true).create_new(true).open(path)?;
+    fs::remove_file(path)?;
+    let child = kept.try_clone()?;
+    Ok((kept, child))
 }
 
 fn bounded(stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {

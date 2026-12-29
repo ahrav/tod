@@ -1,0 +1,37 @@
+{
+  "version": "2.0",
+  "metadata": {
+    "apiVersion": "2026-12-19",
+    "endpointPrefix": "execute-api",
+    "protocol": "rest-json",
+    "serviceFullName": "Tod front",
+    "serviceId": "tod front",
+    "signatureVersion": "v4",
+    "signingName": "execute-api"
+  },
+  "operations": {
+    "Intake": {
+      "name": "Intake",
+      "http": {"method": "POST", "requestUri": "/v1/intake"},
+      "input": {"shape": "IntakeRequest"},
+      "output": {"shape": "IntakeAnswer"}
+    }
+  },
+  "shapes": {
+    "IntakeRequest": {
+      "type": "structure",
+      "required": ["event"],
+      "members": {"event": {"shape": "Bytes"}},
+      "payload": "event"
+    },
+    "IntakeAnswer": {
+      "type": "structure",
+      "members": {
+        "status": {"shape": "Integer", "location": "statusCode"},
+        "v": {"shape": "Integer"}
+      }
+    },
+    "Bytes": {"type": "blob"},
+    "Integer": {"type": "integer"}
+  }
+}
