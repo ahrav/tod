@@ -216,14 +216,14 @@ fn pair(root: &Scope, project: &Project, id: ScopeId, now: Timestamp) -> (Source
     (cursor, scope)
 }
 
-fn admitted(records: &dyn RecordStore) -> Option<Listed> {
+pub(super) fn admitted(records: &dyn RecordStore) -> Option<Listed> {
     let (listed, landed) = (listed(records)?, landed());
     let known = listed.others.iter().all(|other| landed.contains(other));
     known.then_some(listed)
 }
 
 impl Listed {
-    fn named(self) -> Option<Vec<(String, SourceId)>> {
+    pub(super) fn named(self) -> Option<Vec<(String, SourceId)>> {
         let mut scopes = BTreeMap::new();
         let named = |(cursor, scope): (SourceCursor, Scope)| {
             let name = alias(&scope)?.to_owned();

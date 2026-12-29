@@ -95,8 +95,8 @@ pub struct Spooled {
     pub records_layout: i64,
 }
 
-/// Each entry pairs a project name with its source reading. `status` fails with `the status read failed` for `None`.
-pub type Projects = Option<Vec<(String, Spooled)>>;
+/// `projects` pairs each project name with its source reading. `status` appends one output line per `spends` entry.
+pub type Projects = Option<(Vec<(String, Spooled)>, Vec<String>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LastWord {
@@ -157,7 +157,7 @@ pub fn run_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    run_over(command, ports, beside, &Some(Vec::new()), out, err)
+    run_over(command, ports, beside, &Some(Default::default()), out, err)
 }
 
 /// When `projects` is `None`, `status` fails with `the status read failed` before calling `kernel.status()`.
@@ -227,7 +227,7 @@ fn status(
 ) -> Result<(), Failure> {
     let unread = || failure("the status read failed");
     let read = || kernel.status().map_err(|_| unread());
-    let projects = projects.as_ref().ok_or_else(unread)?;
+    let (projects, spends) = projects.as_ref().ok_or_else(unread)?;
     let mut raised = true;
     let (sources, triage) = (read()?.sources, Source::Triage.id());
     let configured = beside.spooled.is_some() && sources.iter().any(|one| one.source == triage);
@@ -258,6 +258,7 @@ fn status(
             lines.push(format!("{} project={name}", line(spooled)));
         }
         lines.push(render::store(spooled.form_level, spooled.records_layout));
+        lines.extend(spends.iter().cloned());
     }
     if let Some(word) = &beside.service {
         lines.push(render::service(word, host));

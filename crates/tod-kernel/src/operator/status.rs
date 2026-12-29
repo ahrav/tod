@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
 use tod_core::records::{
-    Alert, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Task, Timestamp,
+    Alert, AlertKind, Key, Note, Scope, ScopeId, SourceCursor, SourceId, Task, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
@@ -120,6 +120,8 @@ impl Kernel {
     /// `alerts` holds the store's pause first, then for each source stale intake before old work, then the
     /// restart alerts of a walk of `DueIndex::AtRestartBound` at `at`: one for each task whose row the walk reads at a
     /// `grants_since_step` of at least `RESTART_BOUND`, in the order each task first qualifies.
+    /// The first scope in the source's chain determines the `Alert::Budget`. `standing` includes that alert only if the
+    /// lookup finds a note at the alert's id.
     /// The walk pages through that index. A commit that moves a row across the page boundary can cause
     /// the walk to skip or reread the row.
     /// `recorded` says that the later lookup found a note at the alert's id; an id out of range reads as not
@@ -152,6 +154,7 @@ impl Kernel {
         let cursors: Vec<SourceCursor> =
             self.holding_as(&IndexEntry::Source, |(cursor, _)| cursor)?;
         let mut sources = Vec::with_capacity(cursors.len());
+        let mut capped = BTreeSet::new();
         for mut cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
             let chain = self.judged_chain(store.as_ref(), cursor.scope, &mut Vec::new())?;
@@ -169,6 +172,15 @@ impl Kernel {
                 let source = source.clone();
                 alerts.push(Alert::OldWork { source, onset });
             }
+            if let Some((scope, version)) = chain.chain.iter().flatten().next()
+                && capped.insert(scope.id)
+            {
+                alerts.push(Alert::Budget {
+                    scope: scope.id,
+                    onset: scope.created_at,
+                    version: *version,
+                });
+            }
             sources.push(SourceStatus::new(source, state, health));
         }
         alerts.extend(self.restart_alerts(at)?);
@@ -178,7 +190,9 @@ impl Kernel {
                 Some(id) => self.load::<Note>(&Key::Note(id))?.is_some(),
                 None => false,
             };
-            standing.push(StandingAlert::new(alert, recorded));
+            if recorded || alert.kind() != AlertKind::Budget {
+                standing.push(StandingAlert::new(alert, recorded));
+            }
         }
         Ok(FleetStatus::new(at, paused_at, sources, standing))
     }

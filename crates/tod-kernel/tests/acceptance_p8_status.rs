@@ -230,6 +230,99 @@ impl RecordStore for FailsAt {
     }
 }
 
+mod budget_alerts {
+    use super::*;
+    use tod_core::records::{Budget, Cost};
+    use tod_core::verbs::Lease;
+    use tod_kernel::DenialKind;
+
+    fn alert(world: &World, scope: ScopeId) -> Alert {
+        let row = world.rig.row(&Key::Scope(scope));
+        let version = row.version();
+        let Record::Scope(scope) = row.into_record() else {
+            panic!("a scope under its key")
+        };
+        Alert::Budget {
+            scope: scope.id,
+            onset: scope.created_at,
+            version,
+        }
+    }
+
+    fn denied(world: &World, lease: &Lease) {
+        let amount = Cost::from_billionths(2);
+        let answer = world
+            .rig
+            .kernel
+            .reserve_spend(lease, world.rig.correlation(), amount);
+        assert_eq!(answer, Err(KernelError::Denied(DenialKind::Budget)));
+    }
+
+    #[test]
+    fn a_budget_alert_is_listed_where_its_note_stands_and_until_its_scope_row_moves() {
+        let world = World::new(2 * STALE_AFTER_MS);
+        let lease = world.rig.leased_task("denied");
+        let scope = world.rig.scope;
+        let late = Some(world.ago(STALE_AFTER_MS + 1));
+        let [shared, stale] = ["shared", "stale"].map(|name| world.source(name, scope));
+        for source in [&world.rig.source, &stale] {
+            world.edit(source, |cursor| cursor.checked_at = late);
+        }
+        let of = |source: &SourceId| {
+            let onset = Timestamp::from_millis(world.now().as_millis() - 1);
+            let source = source.clone();
+            StandingAlert::new(Alert::StaleIntake { source, onset }, false)
+        };
+        let others = [of(&world.rig.source), of(&stale)];
+        assert!(world.rig.source < shared && shared < stale, "the order");
+        assert_eq!(world.status().alerts, others, "ahead of a denial");
+
+        denied(&world, &lease);
+        denied(&world, &lease);
+        let budget = StandingAlert::new(alert(&world, scope), true);
+        let [first, last] = others.clone();
+        let listed = [first, budget, last];
+        let commits = world.commits();
+        for word in ["behind the denials", "a second read"] {
+            assert_eq!(world.status().alerts, listed, "{word}");
+        }
+        assert_eq!(world.commits(), commits, "the read commits nothing");
+
+        let same = world.rig.row(&Key::Scope(scope)).into_record();
+        world.rig.put(same);
+        assert_eq!(world.status().alerts, others, "the scope row's new version");
+        denied(&world, &lease);
+        let again = StandingAlert::new(alert(&world, scope), true);
+        assert_eq!(world.status().alerts[1], again, "a denial at that version");
+    }
+
+    #[test]
+    fn a_budget_alert_is_listed_for_the_scope_of_a_source_and_for_no_scope_beside_or_above_it() {
+        let world = World::new(STALE_AFTER_MS);
+        let (lease, child) = world.rig.leased_apart();
+        denied(&world, &lease);
+        assert_eq!(world.status().alerts, [], "no source names the child");
+        let under = world.source("under", child);
+        let budget = StandingAlert::new(alert(&world, child), true);
+        assert_eq!(world.status().alerts, slice(&budget));
+
+        let mut row = world
+            .rig
+            .scope_record(child, Some(child), &[world.rig.scope]);
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        world.rig.put(Record::Scope(row));
+        let looped = alert(&world, child).note(child, CompartmentId::of(child), world.now());
+        world.rig.put(Record::Note(looped.expect("a note")));
+        let status = world.status();
+        assert_eq!(status.alerts, [], "a chain that the walk cannot resolve");
+        assert_eq!(find(&status, &under).state, SourceState::Quiet);
+    }
+
+    const fn slice(alert: &StandingAlert) -> &[StandingAlert] {
+        std::slice::from_ref(alert)
+    }
+}
+
 mod acceptance {
     mod p8 {
         use super::super::*;

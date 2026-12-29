@@ -1,10 +1,11 @@
 //! `reserve_spend` holds an amount against a scope's cap for a request in flight, and `settle_spend` replaces
 //! that hold by the request's charge.
 
+use tod_core::ports::model_access::ModelFault;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, RunId, Scope, ScopeId,
-    Settle, Spend, Task, TaskId, TaskState, TraceEntry,
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, PayloadRef, RunId, Scope,
+    ScopeId, Settle, Spend, Task, TaskId, TaskState, TraceEntry, TraceId,
 };
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::Lease;
@@ -245,24 +246,64 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            let charge = match self.dead_charge(task.id, run, &hold) {
+            let judged = match self.dead_charge(task.id, run, &hold) {
                 Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
                 judged => judged?,
             };
-            if let Some(charge) = charge {
-                self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
+            match judged {
+                Some((_, Some(request))) => {
+                    self.settle_unended(task.scope, &hold, lease, &request)?;
+                }
+                Some((charge, None)) => {
+                    self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
+                }
+                None => {}
             }
         }
         Ok(())
     }
 
-    /// `None` leaves the hold reserved; `Some(charge)` gives the amount to settle.
+    /// `settle_unended` settles `hold` at `hold.amount` and puts one `TraceLabel::Fault` entry at that cost in the same
+    /// commit. The entry's one input is `Key::TraceEntry(request.id)`. Where `settled_row` returns `None`,
+    /// `settle_unended` returns `Ok(())` and skips the commit. See
+    /// `docs/decisions/665-tod-status-prints-each-scope-s-spend-and-a-dead-call-s-charg.md`.
+    fn settle_unended(
+        &self,
+        scope: ScopeId,
+        hold: &Hold,
+        lease: &Lease,
+        request: &TraceEntry,
+    ) -> Result<(), KernelError> {
+        let dead = Settlement::Dead(hold, lease);
+        self.attempt(|| {
+            let Some(row) = self.settled_row(scope, &dead, hold.amount)? else {
+                return Ok(Plan::Done(()));
+            };
+            let word = ModelFault::Unknown.as_str().as_bytes();
+            let stored = self.ports.blob_store.put(request.compartment, word);
+            let entry = TraceEntry {
+                id: self.mint(TraceId::mint)?,
+                kind: TraceLabel::Fault.kind(),
+                payload_ref: PayloadRef::Stored(stored.map_err(unavailable)?),
+                cost: hold.amount,
+                inputs: vec![Key::TraceEntry(request.id)],
+                created_at: self.now()?,
+                ..request.clone()
+            };
+            let put = row.put(Record::TraceEntry(entry), Expect::Absent);
+            Ok(Plan::Commit(put, ()))
+        })
+    }
+
+    /// `None` leaves the hold reserved. In `Some((charge, request))`, `charge` is the amount to settle. `request` contains
+    /// the call's `TraceLabel::Request` entry only when the hold is at the bound and `entry` finds no end entry for any
+    /// label in `ENDS`.
     fn dead_charge(
         &self,
         task: TaskId,
         starting: RunId,
         hold: &Hold,
-    ) -> Result<Option<Cost>, KernelError> {
+    ) -> Result<Option<(Cost, Option<TraceEntry>)>, KernelError> {
         let Some((run, position)) = hold.call.filter(|(run, _)| *run != starting) else {
             return Ok(None);
         };
@@ -285,14 +326,14 @@ impl Kernel {
             return Ok(None);
         }
         let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
-        if entry(TraceLabel::Request)?.is_none() {
-            return Ok(Some(Cost::from_billionths(0)));
-        }
+        let Some(request) = entry(TraceLabel::Request)? else {
+            return Ok(Some((Cost::from_billionths(0), None)));
+        };
         for label in ENDS {
             if let Some(end) = entry(label)? {
-                return Ok(Some(end.cost.min(hold.amount)));
+                return Ok(Some((end.cost.min(hold.amount), None)));
             }
         }
-        Ok(at_bound.then_some(hold.amount))
+        Ok(at_bound.then_some((hold.amount, Some(request))))
     }
 }

@@ -935,3 +935,51 @@ fn the_launch_s_table_holds_all_of_eight_projects_and_ends_at_a_ninth() {
         }
     }
 }
+
+#[test]
+fn a_read_that_fails_at_any_place_leaves_every_spend_line_as_stored_or_ends_the_listing() {
+    use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+    let at = Timestamp::from_millis(1);
+    let binary = std::env::current_exe().expect("the test binary");
+    let place = binary.parent().expect("its directory");
+    let case = crate::stores::Scratch::new(place, "projects-spends").expect("a directory");
+    let dir = case.path().join("spool");
+    let spool = IntakeSpool::create(&dir, at).expect("a spool");
+    for (stored, gets) in [(&[][..], 5), (&[A, B][..], 9)] {
+        let root = Root::new();
+        plant_intake(&root);
+        assert_eq!(root.gain(stored).0, Ok(()));
+        let ids = stored.iter().map(|(name, _)| root.project(name).0.id);
+        for id in ids.chain([root.id]) {
+            let mut row = Spend::new(id, CompartmentId::of(root.id), at);
+            row.settled = cost(7);
+            let put = Transaction::new().put(Record::Spend(row), Expect::Absent);
+            root.family.record_store().commit(put).expect("a row");
+        }
+        let listed = |fault: Fault| {
+            let rig = counting(&root, fault);
+            let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+            let failure = |_: &SourceId| (None, None);
+            let listed = crate::serve::status::projects(&*ports.record_store, &spool, failure);
+            let spends = listed.map(|(_, spends)| spends);
+            (spends, rig.calls.load(Ordering::SeqCst))
+        };
+        for (method, calls) in [(Method::Get, gets), (Method::RecordsWith, 1)] {
+            let (whole, read) = listed((method, 0, Grant::Proceed));
+            assert_eq!(read, calls, "{method:?} over {stored:?}");
+            let lines = whole.as_deref().expect("the lines");
+            let settled = |line: &&String| line.contains(" settled_billionths=7 ");
+            assert_eq!(lines.iter().filter(settled).count(), 1 + stored.len());
+            for at in 1..=calls {
+                let (answer, _) = listed((method, at, Grant::FailBefore));
+                assert!(answer.is_none() || answer == whole, "{method:?} {at}");
+            }
+        }
+    }
+    drop(spool);
+    let files = crate::stores::engine_files(&dir, FILE_NAME);
+    let files: Vec<_> = files.chain([dir.join(LOCK_FILE)]).collect();
+    let dirs = [dir, case.path().to_path_buf()];
+    case.remove(&files, &dirs)
+        .expect("the case's files are removed");
+}
