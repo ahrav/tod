@@ -216,6 +216,12 @@ use inside the window opens a new handle on a sound log that a peer's connection
   2,476.5 ms, and one read of the health document that fell into the pass took 2,225 ms and read healthy. Senders that
   wait for their answers hide this: with 16 of them the longest post of the same pass took 300.7 ms. On the base the same
   feed held no post over 100 ms, 45.3 ms the longest, in a run 18 minutes apart.
+- The long log is the ordinary state of a service under some tens of senders. Read once from outside on `62be015734dc`, a
+  configured service under a closed loop of posting threads, two feeds of 100 s at each count: 32 threads let no pass in
+  and left a log of 43 to 45 MB behind 100 s, 128 let one pass in over 200 s with a log of 17 to 35 MB, and 400 let a
+  pass in every 6 to 8 s with a log of at most 1.3 MB. So a kill or a stop of the host inside such a feed meets the long
+  log, up to the bound behind about ten minutes, and the entry on the log's file below states what the next open costs at
+  150 and 250 MB.
 - While a run is on, the hold ends by the age of the last note and not at each take-in, as the paragraph "During a run"
   states. With no later note a due pass at the next take-in of the first source runs as landed. A note of the held source
   can put it off, and so can a note of either source that stands late behind a long step.
@@ -236,8 +242,10 @@ use inside the window opens a new handle on a sound log that a peer's connection
   `62be015734dc`, each one start of a copy of one killed root, alone on the reader's volume: to the start line 3.5 to 3.8 s
   behind a kill with the log at 150 MB and 6.6 to 7.0 s at 250 MB, on copies that no program had read, against 0.12 to
   0.14 s at 1 MB. Of it the first use takes 1.39 to 1.45 s and 2.30 to 2.64 s, so two of five readings at 250 MB stand
-  above the 2.5 s of the rig. Behind each of 47 starts on such copies, by this build and by two builds without this
-  change, every answered delivery was a stored event.
+  above the 2.5 s of the rig. A second run from outside, three rounds of this build and of one without this change in
+  turn, gave 3.73 to 3.78 s and 6.62 to 6.86 s to the start line and 2.30 to 2.35 s for the first use at 250 MB, with no
+  gap of one sign between the builds. Behind each of 47 starts on such copies, by this build and by two builds without
+  this change, every answered delivery was a stored event.
 - A first `tod status` on a root that a kill left with a long log runs the first use, as it does without this change. It
   took 3.8 to 4.0 s at 150 MB and 6.3 to 6.8 s at 250 MB on the reader's volume, ended at status 0, and a second call
   changed no file.
@@ -276,7 +284,9 @@ use inside the window opens a new handle on a sound log that a peer's connection
   every other call of the handle for its whole length, also where new posts arrive beside it.
 - Untested: a power cut; a second volume.
 - One killed root with bodies of 24 KB and a log of 250 MB was read: the first use takes 3.5 to 3.6 s and the start 7.4 to
-  7.5 s, since the copy writes 222.6 MB into the main file where bodies of 512 bytes give 62.4 MB.
+  7.5 s, since the copy writes 222.6 MB into the main file where bodies of 512 bytes give 62.4 MB. A second run gave 3.52
+  to 3.56 s for the first use and 7.44 to 7.48 s for the start, so with bodies of that size the first use stands past the
+  0.5 to 2.5 s of the rig in each reading.
 
 ## The ruling
 
