@@ -21,7 +21,8 @@ search words beside it. A session's unit hides its own root's data directory and
 and the five fixed covers. Elsewhere on the disks a session can read what the service's user can. Below a home a copy
 would rest on the unit's cover alone, and root's mode holds without it.
 `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` gives the rule for a root kept aside: below a home,
-or under another user. Ticket 553 asks for a copy "private to the service's user", and this rule is narrower.
+or under another user. Ticket 553 asks for a copy "private to the service's user". Its lead amended those words to the
+rule of this file on 29 December 2026.
 `docs/runbook/a-copy-of-the-data-directory.md` leaves the place to this file: "A deployment can name another place, whose
 home is the decision entry of the ticket that deploys." The entries inside the root kept aside and inside the copy keep
 their owner and modes, since a start refuses a store of another owner. So root moves them there and lays them back, and
