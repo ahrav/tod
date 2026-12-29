@@ -60,8 +60,9 @@ The record names no source, so each line is looked up by its id under both. A ke
 A find can be left out, and its key then finds nothing:
 
 - With `hash`, an event whose `payload_hash` differs is left out. A row of the spool holds no hash and is not compared.
-- With `feed`, an event or a row whose `kind` is not `feed.<feed>` is left out. Of several rows of one key, one row of the
-  line's feed is enough.
+- With `feed`, an event or a row whose `kind` is not `feed.<feed>` is left out. The row of the spool at the least position
+  decides for its key, as the least key does for several events: a start makes an event of that row alone and drops each later
+  one. So a line whose `feed` is that of a later row alone reads `other`.
 
 An event that is left out stands for its key all the same: a row of the spool behind it is not looked at.
 
@@ -170,6 +171,7 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `a_record_from_a_pipe_is_accounted_for_as_the_same_lines_of_a_file` | a record that can be read once alone |
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
 | `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and the order of the three; a body of another row, and each column that a body is compared with; a scope other than the store's that does not decode |
+| `the_row_at_the_least_position_decides_for_its_key` | two rows of one id with two feeds, where the reader hands over the row at the lower position last, ahead of the take-in and behind it, and the one event that the start makes |
 | `a_done_task_beside_an_operation_that_is_not_confirmed_is_not_judged` | each state but `Confirmed`, on the one operation of a done task and beside a confirmed one; a done task with no operation, one with a confirmed operation alone, and such a pair that no line names |
 | `a_row_whose_own_fields_do_not_read_is_not_judged` | a kind, a key and a source of a row of the spool that the core's constructors refuse, and a column `delivery` of an event that is null or holds no delivery id, each with a feed in the line and without one, and with a line of another id; beside them another feed, another key, a source of another name, and an event of another delivery and one of the longest id, which pass |
 | `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
@@ -196,8 +198,8 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
   this one and issue 606 brings the account by project.
 - The write of an `open` task may stand in the sink unconfirmed, where its operation is `Dispatched` or `Unknown`.
 - A pause of a scope other than the store's is not told, and such a task reads `open`.
-- Of several rows of the spool under one source and id, a start takes in the first and drops the others. A line with the feed
-  of a later row reads `spooled` ahead of that start and `other` behind it.
+- A row of the spool is told by its feed alone. Two bodies of one id under one feed both read `spooled`, and so does each line
+  with no `feed` where the key has a row, though a start takes in the first row alone.
 - An operation whose row and index entries are both absent is not seen, so a done task that lost one so reads `done`.
 - The account reads no row's position against its source's range, which the spool's own read does at the next start, and it
   does not tell a damaged text that still passes the constructors, which that read takes too where it is a key or a kind.
@@ -250,7 +252,7 @@ two values.
   `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` holds `spool: the schema page`. The others have none still.
 - "A destination outside the root is not read, and neither are the deliveries between a cursor and the acknowledged position."
   With a record the account reads the first four values of every row of the spool's table `delivery`, those deliveries among
-  them. It compares no position, so it does not say that the interval is whole.
+  them. It reads no position against its source's range, so it does not say that the interval is whole.
 - "For the three reads it opens the main file and the log of the spool and of each compartment that an event names once more,
   and the sink, in the same way." With a record it opens the spool's two files once more again.
 - "A record holds at most 19 values, the bound of the walk, and a rowid column reads as null in it." and "For a table of rowids

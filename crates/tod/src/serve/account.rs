@@ -1,7 +1,7 @@
 //! `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md` defines how `check` accounts for
 //! a sender's record.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -141,7 +141,7 @@ struct StoredEvent {
 #[derive(Default)]
 struct Find {
     event: Option<Box<StoredEvent>>,
-    spooled_kinds: BTreeSet<EventKind>,
+    first_spooled: Option<(i64, EventKind)>,
 }
 
 #[derive(Default)]
@@ -332,7 +332,7 @@ impl Account {
         let file = open(main)?.ok_or(NotJudged::Read(ErrorKind::NotFound))?;
         let log = open(&stores::beside(main, "-wal"))?;
         let mut each = |row: &[Value<'_>]| {
-            let [Blob(source), Integer(_), Blob(key), Blob(kind)] = row else {
+            let [Blob(source), Integer(position), Blob(key), Blob(kind)] = row else {
                 return false;
             };
             let kind = std::str::from_utf8(kind).map(EventKind::new);
@@ -340,7 +340,10 @@ impl Account {
                 return false;
             };
             if let Some(at) = self.keys.get(&key) {
-                self.finds[*at].spooled_kinds.insert(kind);
+                let first = &mut self.finds[*at].first_spooled;
+                if first.as_ref().is_none_or(|(least, _)| position < least) {
+                    *first = Some((*position, kind));
+                }
             }
             true
         };
@@ -349,12 +352,11 @@ impl Account {
 
     fn class(&self, line: &Line, find: &Find) -> Class {
         let Some(event) = &find.event else {
-            let kinds = &find.spooled_kinds;
-            return match &line.feed {
-                _ if kinds.is_empty() => Class::Absent,
-                Feed::Unstated => Class::Spooled,
-                Feed::Kind(kind) if kinds.contains(kind) => Class::Spooled,
-                Feed::Kind(_) | Feed::NoKind => Class::Other,
+            return match (&find.first_spooled, &line.feed) {
+                (None, _) => Class::Absent,
+                (Some(_), Feed::Unstated) => Class::Spooled,
+                (Some((_, first)), Feed::Kind(kind)) if first == kind => Class::Spooled,
+                (Some(_), Feed::Kind(_) | Feed::NoKind) => Class::Other,
             };
         };
         let hashed = line.hash.is_none_or(|hash| hash == event.hash);

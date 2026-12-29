@@ -14457,7 +14457,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         (id("logged"), "spooled"),
                         (further.to_owned(), "done"),
                         (fed("long", "mail"), "spooled"),
-                        (fed("long", "ci"), "spooled"),
+                        (fed("long", "ci"), "other"),
                         (fed("c", "mail"), "done"),
                         (id("A"), "absent"),
                         (id("a"), "done"),
@@ -15122,6 +15122,32 @@ mod the_status_judges_a_root_as_a_start_does {
                     assert!(line.starts_with("events=3 unheld=3 "), "{line}");
                     assert_eq!((landed.0, &landed.1[..]), (Some(1), ""));
                     assert_eq!(root.told(&record), landed);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn the_row_at_the_least_position_decides_for_its_key() {
+                    let root = Root::new("account-least-row");
+                    root.append(&posted("mail", "twice", "1"));
+                    root.append(&posted("ci", "twice", "1"));
+                    let least = "(SELECT min(position) FROM delivery)";
+                    let last = format!("UPDATE delivery SET rowid = 9 WHERE position = {least}");
+                    change(&root.spooled(), &last);
+                    root.accounts(&[
+                        (id("twice"), "spooled"),
+                        (fed("twice", "mail"), "spooled"),
+                        (fed("twice", "ci"), "other"),
+                    ]);
+                    assert_eq!(start(&root.case), 0, "the take-in");
+                    let mut events = support::events(&root.stores().records);
+                    events.retain(|event| event.delivery_id.key().as_str() == "twice");
+                    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+                    assert_eq!(kinds, ["feed.mail"], "the first feed's event alone");
+                    root.accounts(&[
+                        (id("twice"), "done"),
+                        (fed("twice", "mail"), "done"),
+                        (fed("twice", "ci"), "other"),
+                    ]);
                     root.case.finish();
                 }
 
