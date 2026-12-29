@@ -106,7 +106,11 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
         bundles::envelope(first, &first.name),
         bundles::envelope(first, "a second source"),
     ];
-    let ids: BTreeSet<_> = sent.iter().map(|(id, _)| id.clone()).collect();
+    let expected: BTreeSet<_> = sent
+        .iter()
+        .zip([first, second, first, first])
+        .map(|((id, _), file)| (id.clone(), file.name.clone()))
+        .collect();
     let read = Arc::new(Mutex::new(None));
     let reports = Arc::clone(&read);
     let posts = sent.into_iter().map(|(_, envelope)| -> Phase<'static> {
@@ -133,17 +137,18 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
     let records = support::open_records(&case.layout(), &clock);
     let events = support::events(&records);
     assert_eq!(events.len(), 3, "{events:?}");
-    let (mut stored, mut findings) = (BTreeSet::new(), BTreeSet::new());
+    let mut stored = BTreeSet::new();
     for event in &events {
         assert_eq!(event.delivery_id.source().as_str(), "triage");
-        stored.insert(event.delivery_id.key().as_str().to_owned());
-        findings.extend(event.subjects.iter().map(|one| format!("{one}.json")));
+        let [subject] = event.subjects.as_slice() else {
+            panic!("one subject: {event:?}")
+        };
+        stored.insert((
+            event.delivery_id.key().as_str().to_owned(),
+            format!("{subject}.json"),
+        ));
     }
-    assert_eq!(stored, ids);
-    assert_eq!(
-        findings,
-        files.iter().map(|file| file.name.clone()).collect()
-    );
+    assert_eq!(stored, expected);
 
     let read = read.lock().expect("the answer").take();
     let read = read.expect("the reports are read behind the run");
@@ -161,6 +166,10 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
     assert_eq!(again["verdict"], "repeat");
     assert_eq!(again["repeats"]["finding"], one["finding"]);
     assert_eq!(again["repeats"]["operation"], lines[0]["key"]);
+    assert_eq!(
+        read["facts"][2]["key"].as_str().expect("a fact key"),
+        lines[2]["key"]
+    );
     assert_eq!(read["facts"][2]["cost_billionths"], 0);
     drop(records);
     client.finish();

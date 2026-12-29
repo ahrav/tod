@@ -129,12 +129,30 @@ fn other_name(name: &str, nth: u32) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/bundle_directory.rs"]
+mod bundle_directory;
+
+#[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::{fs, io};
 
     use super::{Bundles, lay, other_name};
     use crate::report::FailureId;
+
+    fn scratch() -> PathBuf {
+        super::bundle_directory::create(&std::env::temp_dir(), "unsynced")
+    }
+
+    #[test]
+    fn scratch_directories_with_the_same_process_id_are_independent() {
+        let first = scratch();
+        let second = scratch();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        fs::remove_dir(second).unwrap();
+        fs::remove_dir(first).unwrap();
+    }
 
     #[test]
     fn the_other_name_of_a_write_holds_the_process_s_id_and_does_not_end_in_json() {
@@ -161,10 +179,7 @@ mod tests {
             Err(io::Error::other(format!("refused behind {len} bytes")))
         }
         let name = "00000000000054f99d4d7da291ef1360.json";
-        let parent = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
-        fs::create_dir_all(parent).expect("the parent of the case's directory");
-        let directory = parent.join(format!("bundle-unsynced-{}", std::process::id()));
-        fs::create_dir(&directory).expect("the case's own directory");
+        let directory = scratch();
         let files = || {
             let entries = fs::read_dir(&directory).expect("the directory lists");
             let paths = entries.map(|entry| entry.expect("an entry").path());

@@ -78,14 +78,23 @@ fn one(
             )
         }
     };
-    let _ = out.write_all(text.as_bytes());
-    if !text.ends_with('\n') {
-        let _ = out.write_all(b"\n");
-    }
-    if let (Some(bundles), Some(failure)) = (bundles, failure)
-        && let Err(reason) = bundles.write(name, seed, &failure)
-    {
-        let _ = writeln!(out, "tod-sim: bundle {reason}");
+    let mut diagnostics = || {
+        let _ = out.write_all(text.as_bytes());
+        if !text.ends_with('\n') {
+            let _ = out.write_all(b"\n");
+        }
+    };
+    if let Some(bundles) = bundles {
+        let _ = catch_unwind(AssertUnwindSafe(diagnostics));
+        if let Some(failure) = failure
+            && let Err(reason) = bundles.write(name, seed, &failure)
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                writeln!(out, "tod-sim: bundle {reason}")
+            }));
+        }
+    } else {
+        diagnostics();
     }
     false
 }

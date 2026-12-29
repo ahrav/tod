@@ -80,7 +80,7 @@ finding under that process id until someone clears them.
 The path of `--bundles` is judged once, ahead of the first run, and follows links. Each write resolves it again for the
 create, the rename and the removal. A directory or a link that is replaced during a run therefore takes the later files,
 and one that is replaced inside a write can leave the other name in the old directory. A reader sees a whole file or none
-where the writers of the directory leave one another's other names alone.
+where the directory path stays stable during each write and writers leave one another's temporary names alone.
 
 The write syncs the file ahead of the rename. A failed sync leaves no file of that write under the bundle's name and
 prints the line with the step `sync`; a file that stood under the name stays. The directory's entry is not synced, so a
@@ -94,14 +94,16 @@ output behind the failure text and opens with `tod-sim: bundle`:
 - `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `create`, `write`, `sync` or `rename` and
   the system's own words for the error. It names no directory.
 
-A failed run ends at status 1 with the file written or not.
+A failed run ends at status 1 after a successful write or a returned I/O error. A process with a finite file-size limit
+and the default disposition for `SIGXFSZ` can instead terminate at the write, before cleanup or a diagnostic.
 
 **7. What keeps its bytes.** A passing run writes no file and no such line, also where its report line could not be
 written. A failed run whose report line could not be written still writes its file. An error ahead of a run's report, such
 as a report of another case or seed, writes no file and no such line. A command line without the two flags writes the
 bytes and returns the status that it did before. `report::run_case` keeps its signature and what it returns. Its body
-stands in two siblings: `found` gives the run's report, and `told` writes the report's line and its failure text. The
-binary's body takes the failure id between the two. So a writer that panics on the report line changes no id: a failed
+stands in two siblings: `found` gives the run's report, and `told` writes the report line and returns any failure text
+to `cli::one`, which writes the diagnostics. Under the bundle flags a panic while writing diagnostics does not stop the
+bundle write or later runs. The binary takes the failure id between `found` and `told`. A writer that panics on the report line changes no id: a failed
 report keeps its own, and a passing one leaves no file. The id `panic` stands for a panic ahead of the report alone. The
 failure text behind such a writer's panic reads as it did before, which calls it a panic ahead of the report.
 

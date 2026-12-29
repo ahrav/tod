@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/bundle_directory.rs"]
+mod bundle_directory;
+
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -79,15 +82,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let own = format!("bundles-{name}-{}", std::process::id());
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let mut dirs = (0..16).map(|nth| root.join(format!("{own}-{nth}")));
-        let free = dirs.find(|dir| match fs::create_dir(dir) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(error) => panic!("{}: {error}", dir.display()),
-        });
-        Self(free.expect("one of 16 scratch names is free"))
+        Self(bundle_directory::create(root, name))
     }
 
     fn files(&self) -> Vec<(String, Vec<u8>)> {
@@ -177,14 +173,20 @@ fn a_run_whose_line_is_not_written_leaves_a_file_only_where_its_own_report_faile
 
 const FAULT: &str = "the writer's own fault";
 
-struct FirstFaulty {
+struct FaultyWriter {
     fault: Option<fn() -> io::Error>,
+    persistent: bool,
     kept: Vec<u8>,
 }
 
-impl Write for FirstFaulty {
+impl Write for FaultyWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.fault.take() {
+        let fault = if self.persistent {
+            self.fault
+        } else {
+            self.fault.take()
+        };
+        match fault {
             Some(fault) => Err(fault()),
             None => self.kept.write(bytes),
         }
@@ -200,7 +202,7 @@ fn a_report_line_that_is_refused_or_unwinds_leaves_the_report_s_own_file_and_no_
     let refused: fn() -> io::Error = || io::Error::other(FAULT);
     let unwound: fn() -> io::Error = || panic!("{FAULT}");
     let own = [(named(BUNDLE.as_bytes()), BUNDLE.into())];
-    for fault in [refused, unwound] {
+    for (fault, persistent) in [(refused, false), (unwound, false), (unwound, true)] {
         for (case, files) in [(PASSING, &[][..]), (FAILING, &own)] {
             let scratch = Scratch::new("faulty-writer");
             let directory = scratch.0.to_str().expect("a UTF-8 path");
@@ -208,11 +210,20 @@ fn a_report_line_that_is_refused_or_unwinds_leaves_the_report_s_own_file_and_no_
             let [bundled, plain] = [&flags[..], &flags[..2]].map(|args| {
                 let args: Vec<String> = args.iter().map(ToString::to_string).collect();
                 let (fault, kept) = (Some(fault), Vec::new());
-                let mut out = FirstFaulty { fault, kept };
-                assert_eq!(run(&[case], &args, &mut out), FAILED, "{}", case.name);
+                let mut out = FaultyWriter {
+                    fault,
+                    persistent,
+                    kept,
+                };
+                if persistent && args.len() == 2 {
+                    let plain = || run(&[case], &args, &mut out);
+                    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(plain)).is_err());
+                } else {
+                    assert_eq!(run(&[case], &args, &mut out), FAILED, "{}", case.name);
+                }
                 String::from_utf8(out.kept).expect("the output is text")
             });
-            assert!(plain.contains(FAULT), "{plain}");
+            assert!(persistent || plain.contains(FAULT), "{plain}");
             assert_eq!(bundled, plain);
             assert_eq!(scratch.files(), files, "{}", case.name);
             scratch.finish();
