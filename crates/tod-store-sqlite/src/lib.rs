@@ -1407,6 +1407,15 @@ trait Log: FileExt {
 }
 
 impl Log for File {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
     fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
         rustix::fs::seek(self, rustix::fs::SeekFrom::Data(from))
     }
@@ -1415,8 +1424,6 @@ impl Log for File {
 /// When `next_data(next)` finds data before `end`, `next_piece` returns the start of the piece containing that data.
 /// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
 /// returns `Errno::NXIO`, `next_piece` returns `end`. After any other error, it returns `next`.
-/// When a reported hole reads as zeros, `later_commit` can skip whole pieces: before calling `next_piece`,
-/// `later_commit` processes one zero piece, setting its three sums to 0 and `on_mark` to `OnMark::OwnCommit`.
 fn next_piece(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
     match log.next_data(next) {
         Ok(data) if data < end => next + data.saturating_sub(next) / each * each,

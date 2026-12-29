@@ -28,7 +28,8 @@ system for the next offset at or behind the piece's end that holds data, by a se
    seek fails an open.
 
 In the record store and in a compartment the walks take a log through the trait `Log`, which adds the seek to `FileExt`.
-Its form for `File` is the bare seek. Its default answers `ENOSYS`, so a log type with no descriptor has every piece read.
+On targets where `rustix` exposes `SeekFrom::Data`, `File` uses the bare seek. On other targets it uses the default,
+which answers `ENOSYS`. Both an unsupported target and a log type with no descriptor read every piece.
 
 ## Why an answer stands
 

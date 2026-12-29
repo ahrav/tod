@@ -16055,6 +16055,15 @@ mod commits_behind_a_failing_frame {
     }
 
     const BEHIND: u64 = 70 << 20;
+    const HAS_DATA_SEEK: bool = cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    ));
 
     type Writes<'a> = &'a [(u64, &'a [u8])];
 
@@ -16074,6 +16083,7 @@ mod commits_behind_a_failing_frame {
             let every = every.map(|at| (at, each.min((end - at) as usize)));
             let every: Vec<_> = every.collect();
             let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+            let read = if HAS_DATA_SEEK { read } else { every.clone() };
             for (asks, expected) in [(true, read), (false, every)] {
                 let log = file.try_clone().expect("the log");
                 let reads = std::cell::RefCell::default();
@@ -16174,9 +16184,19 @@ mod commits_behind_a_failing_frame {
         let file = laid(&path, &bytes);
         file.set_len(3 << 20).expect("cut the log");
         let asked = file.next_data(32 + (1 << 20));
-        assert_eq!(asked, Err(rustix::io::Errno::NXIO), "a hole to the new end");
+        let errno = if HAS_DATA_SEEK {
+            rustix::io::Errno::NXIO
+        } else {
+            rustix::io::Errno::NOSYS
+        };
+        assert_eq!(asked, Err(errno));
         let short = std::io::ErrorKind::UnexpectedEof;
-        for (asks, first, later) in [(true, Ok(END), Ok(false)), (false, Err(short), Err(short))] {
+        for asks in [true, false] {
+            let (first, later) = if asks && HAS_DATA_SEEK {
+                (Ok(END), Ok(false))
+            } else {
+                (Err(short), Err(short))
+            };
             let log = || Counted {
                 log: file.try_clone().expect("the log"),
                 asks,

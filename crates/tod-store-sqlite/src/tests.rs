@@ -12608,6 +12608,15 @@ mod directory_sync {
             }
 
             const BEHIND: u64 = 70 << 20;
+            const HAS_DATA_SEEK: bool = cfg!(any(
+                target_vendor = "apple",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "illumos",
+                target_os = "solaris"
+            ));
 
             type Writes<'a> = &'a [(u64, &'a [u8])];
 
@@ -12629,6 +12638,7 @@ mod directory_sync {
                     let every = every.map(|at| (at, each.min((end - at) as usize)));
                     let every: Vec<_> = every.collect();
                     let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+                    let read = if HAS_DATA_SEEK { read } else { every.clone() };
                     for (asks, expected) in [(true, read), (false, every)] {
                         let (log, reads) = (file.try_clone().expect("the log"), RefCell::default());
                         let log = Holed { log, asks, reads };
@@ -12716,13 +12726,22 @@ mod directory_sync {
                 let file = file.expect("open the log");
                 file.set_len(3 << 20).expect("cut the log");
                 let asked = crate::Log::next_data(&file, 32 + (1 << 20));
-                assert_eq!(asked, Err(rustix::io::Errno::NXIO), "a hole to the new end");
+                let errno = if HAS_DATA_SEEK {
+                    rustix::io::Errno::NXIO
+                } else {
+                    rustix::io::Errno::NOSYS
+                };
+                assert_eq!(asked, Err(errno));
                 let short = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                let failed = OpenError::io("sync the store's log")(short());
-                for (asks, first, later) in [
-                    (true, Ok(END), Ok(false)),
-                    (false, Err(short().kind()), Err(failed)),
-                ] {
+                for asks in [true, false] {
+                    let (first, later) = if asks && HAS_DATA_SEEK {
+                        (Ok(END), Ok(false))
+                    } else {
+                        (
+                            Err(short().kind()),
+                            Err(OpenError::io("sync the store's log")(short())),
+                        )
+                    };
                     let log = || Holed {
                         log: file.try_clone().expect("the log"),
                         asks,
@@ -12751,7 +12770,10 @@ mod directory_sync {
                 let read = thread_io("rchar").zip(before);
                 let read = read.map(|(after, before)| after - before);
                 assert_eq!(answer, Ok(None), "a log of zeros behind its header");
-                assert!(read.is_none_or(|read| read < 8 << 20), "bytes: {read:?}");
+                assert!(
+                    read.is_none_or(|read| (read < 8 << 20) == HAS_DATA_SEEK),
+                    "bytes: {read:?}"
+                );
                 drop(share);
                 remove(&dir);
             }
