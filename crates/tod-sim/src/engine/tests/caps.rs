@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::wiring::Ports;
 use tod_core::predicates::Tally;
-use tod_core::records::{Key, OperationState};
+use tod_core::records::{Key, OperationState, ScopeId};
 use tod_kernel::{PassKind, WorkerPass};
 
 use super::{
@@ -413,7 +413,10 @@ fn rungs(ctx: &SlotContext) -> Vec<Key> {
 
 fn read_row(ports: &Ports, key: &Key) {
     let held = ports.record_store.get(key).expect("a read");
-    held.expect("a stored row");
+    assert!(
+        held.is_some() || *key == Key::Scope(ScopeId::STORE),
+        "{key:?}"
+    );
 }
 
 fn read_rows(ctx: &mut SlotContext, ports: &Ports, keys: &[Key]) {
@@ -453,7 +456,11 @@ fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
         (&[&[0, 0]], 1, "a rung twice in one verb"),
         (&[&[0, 1, 2, 0, 1, 2]], 3, "the rungs twice in one verb"),
         (&[&[0, 0], &[0]], 2, "the rung in the slot's next verb"),
-        (&[&[3, 4, 5]], 0, "the sources' scopes and the root"),
+        (
+            &[&[3, 4, 5, 6]],
+            0,
+            "the root, the sources' and the store's",
+        ),
     ];
     for (verbs, credited, row) in rows {
         let (hooks, cell) = run_handle();
@@ -466,6 +473,7 @@ fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
             let others: Vec<Key> = keys.filter(|key| !scopes.contains(key)).collect();
             assert_eq!(others.len(), 3, "the root and a scope for each source");
             scopes.extend(others);
+            scopes.push(Key::Scope(ScopeId::STORE));
             for verb in verbs {
                 let read: Vec<Key> = verb.iter().map(|at| scopes[*at].clone()).collect();
                 read_rows(ctx, &ports, &read);
@@ -567,22 +575,23 @@ fn a_nested_verb_of_another_slot_leaves_the_outer_verb_s_second_read_of_a_rung_u
     const OUTER_READ: u8 = 1;
     const INNER_ENDED: u8 = 2;
     const SECOND_READ: u8 = 3;
-    for (seed, inner_reads) in [(1, 0), (1, 1), (6, 0), (6, 1)] {
+    for (seed, inner_reads) in [(1, 0), (1, 1), (1, 2), (6, 0), (6, 1), (6, 2)] {
         let (hooks, cell) = run_handle();
         let stage = Arc::new(AtomicU8::new(0));
         let reached = Arc::clone(&stage);
         let (inner_cell, seen) = (Arc::clone(&cell), Arc::clone(&stage));
         let outer = script(move |ctx| {
             let ports = wrappers(&cell, ctx, SlotId(0));
-            let rung = rungs(ctx).remove(0);
+            let rungs = rungs(ctx);
             let read = ctx.call(Verb::Intake(source(0)), None, |_| {
-                ports.record_store.get(&rung).expect("the first read");
+                ports.record_store.get(&rungs[0]).expect("the first read");
                 stage.store(OUTER_READ, Ordering::Relaxed);
                 while stage.load(Ordering::Relaxed) != INNER_ENDED {
                     let scanned = ports.record_store.scan(RecordKind::Task);
                     scanned.expect("slot 1 nests ahead of the cap");
                 }
-                ports.record_store.get(&rung).expect("the second read");
+                ports.record_store.get(&rungs[0]).expect("the second read");
+                ports.record_store.get(&rungs[1]).expect("another rung");
                 stage.store(SECOND_READ, Ordering::Relaxed);
                 Ok(())
             });
@@ -603,7 +612,7 @@ fn a_nested_verb_of_another_slot_leaves_the_outer_verb_s_second_read_of_a_rung_u
         let report = on_ladders(vec![vec![outer], vec![inner]], seed, Oracle::Off, hooks);
         let row = format!("seed {seed}, {inner_reads} nested reads");
         assert_eq!(reached.load(Ordering::Relaxed), SECOND_READ, "{row}");
-        let reads = u32::try_from(inner_reads).expect("a count") + 1;
+        let reads = u32::try_from(inner_reads).expect("a count") + 2;
         assert_eq!(credit(report), reads, "{row}");
     }
 }
@@ -614,17 +623,18 @@ fn across_the_phases(verbs: u32, fault_calls: u32) -> Report {
         let run = hold(&cell, "run").upgrade().expect("a live run");
         let ports = wrappers(&cell, ctx, SlotId(0));
         let rungs = rungs(ctx);
+        let bound = run.liveness_bound();
         if ctx.phase() == Phase::Fault {
             for _ in 0..verbs {
                 read_rows(ctx, &ports, &rungs);
             }
+            assert_eq!(run.liveness_bound(), bound, "the fault phase's reads");
             for _ in run.spent()..fault_calls {
                 let scanned = ports.record_store.scan(RecordKind::Task);
                 scanned.expect("a scan below the cap");
             }
             return Ok(Did::Idle);
         }
-        let bound = run.liveness_bound();
         read_rows(ctx, &ports, &rungs[..1]);
         assert_eq!(run.liveness_bound(), bound, "the liveness phase's bound");
         scan_to_the_cap(&ports);

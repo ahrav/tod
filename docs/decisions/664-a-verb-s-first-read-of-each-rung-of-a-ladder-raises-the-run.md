@@ -47,16 +47,16 @@ The 13 seeds are 130758, 372937, 764278, 1054142, 2699014, 2852822, 4915126, 535
 and 9110790. Each has a line in `sim/seeds.txt`, so the seed run makes 1,620 runs.
 
 **What the credit gives up.** A wrong kernel that loads each scope row of the chain twice breaks no rule of the rig, and
-the cap read it by its cost. The cap failed it on the 10 lines of row 8, by its count of calls. The credit passes 9 of
-them, and no rule takes the cap's place, so the rig reads no doubled walk of a ladder by its cost, beyond the one of those
-10 lines that still fails. A rule against a second read of a rung would fail right work, since the unchanged kernel reads a
-rung again inside one verb by right: behind a refusal by size, for one. A verb that starts again and again still ends at
-the cap, at most 1,200 calls later than ahead of this change.
+the cap read it by its cost, on the 10 lines of row 8. The credit passes 9 of them. The tenth, the size case at seed
+4915126, ends at its raised cap of 1,510 and stands in the seed list. No rule takes the place of what the cap gives up. A
+rule against a second read of a rung would fail right work, since the unchanged kernel reads a rung again inside one verb
+by right: behind a refusal by size, for one. A verb that starts again and again still ends at the cap, at most 1,200 calls
+later than ahead of this change.
 
-The bound of the liveness phase fails that kernel too, on other lines, and the credit does not reach it. At `92e8ff88`, over
-the 15 listed cases at seeds 0 to 9,215, that bound ended 11 lines of
-`sim::i4::a_bind_and_a_send_commit_under_the_stored_authority`, whose fixture lays no ladder. This is a reading of its own,
-apart from row 8, and it was not made again on this change.
+The bound of the liveness phase still fails that kernel, on 11 lines of
+`sim::i4::a_bind_and_a_send_commit_under_the_stored_authority` at seeds 0 to 9,215. That case's fixture lays no ladder, so
+the credit does not reach it. The 11 lines were read over the 15 listed cases at `92e8ff88` and again with the credit at
+`52513137`, with the same calls. This is a reading of its own, apart from row 8.
 
 **Weighed and not built.** A higher number for the cap passes the 13 seeds from 1,239 on. It says nothing of the next
 seed, and it gives the same room to a run whose verbs walk no chain. Of the 10 lines of row 8 it passes 4.
@@ -145,14 +145,14 @@ rungs and one. Each but the seventh reads the cap from the port calls of a run t
 
 - `a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call`: each rung once credits 3, a rung twice in one verb
   1, the three rungs walked twice in one verb 3, the rung again in the slot's next verb 2, and the scopes of both sources
-  with the root 0;
+  with the root and the store's own scope 0;
 - `a_rung_read_ahead_of_a_verb_or_behind_its_end_credits_nothing`;
 - `a_bind_and_a_dispatch_each_raise_the_run_s_cap_by_the_rungs_of_their_chain`: the kernel's own bind and dispatch each walk
   a chain of the source's scope, two rungs and the root and read the store's scope. Each credits 2, with the oracle off and
   with it on, where the bind holds a size window and the dispatch a watch;
 - `the_credits_of_passes_and_of_rungs_add_up_under_a_ceiling_each`: 42 started passes and 30 rungs credit 1,206;
 - `a_nested_verb_of_another_slot_leaves_the_outer_verb_s_second_read_of_a_rung_uncredited`: the nested verb reads no rung
-  in one form and the outer verb's rung in the other;
+  in one form, the outer verb's rung in the second, and in the third also a rung that the outer verb reads later;
 - `a_rung_read_in_the_liveness_phase_raises_the_cap_and_leaves_the_phase_s_bound`;
 - `a_run_with_a_rung_credit_ends_at_the_liveness_phase_s_own_bound`: at 28 calls, the bound with no credit;
 - `the_credit_of_a_run_s_rungs_stops_at_the_ceiling_across_both_phases`: the fault phase's verbs read 1,203 rungs and one
