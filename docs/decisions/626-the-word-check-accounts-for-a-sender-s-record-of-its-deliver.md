@@ -50,8 +50,9 @@ the lock.
 
 ## What a line's keys find
 
-The intake handler assigns `intake` to every admitted body on an unconfigured root. On a configured root it calls
-`triage::route::route`, which assigns `triage` to a bundle or an empty delivery of the feed `dst` and `intake` to every other admitted body.
+The intake handler assigns `intake` to every admitted body on an unconfigured root. On a configured root with no project it
+calls `triage::route::route`, which assigns `triage` to a bundle or an empty delivery of the feed `dst` and `intake` to
+every other admitted body.
 The record names no source, so each line is looked up by its id under both. A key finds the first of these that stands:
 
 1. A stored event whose column `delivery` holds the source and the id (`DeliveryId::to_bytes`). Of several events of one
@@ -344,6 +345,12 @@ two values.
 - "It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of its body in the values that the reader hands
   over." And `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN` and `AT_RESTART_BOUND_COLUMN`.
 - Under "What waits": "The comparison with a sender's record of its acknowledged deliveries." It waits no longer.
+
+`628-the-way-back-from-a-configured-root-stops-at-a-compare.md`:
+
+- "No landed line prints a key or reads a sender's record, so at the compare of the senders' ids an operator stops and sends
+  nothing again." The first half holds. The second half ends, since `tod check <root> <record>` reads a sender's record. The
+  page's own sentence at its point 4 says the same, and a later ticket of that page lays it.
 
 `71-the-command-line-its-exit-statuses-and-its-lines.md`:
 

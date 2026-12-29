@@ -330,7 +330,7 @@ but the one start of the pending layout steps, hand the word the record of each 
 
 Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
 there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. A
-configured start of this page's revision can store projects and takes no delivery on a project's path. The deployment's
+configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's
 record of the configuration says whether a project was named. Read that record whichever build served `<root>`. Where it
 does not say, take `<new>` as a root that holds projects.
 
