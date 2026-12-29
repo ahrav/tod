@@ -99,13 +99,16 @@ other reads `unbound`. A line with the `feed` or the `hash` of one of the two te
   `operation_task`, and a task's time of a due claim the column `claimable_from`, which is null for a task that has ended.
   The store's own reads judge a row the same way (`checked` in `crates/tod-store-sqlite/src/store.rs`). So the constants
   `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN` and `CLAIMABLE_FROM_COLUMN` join `KIND_COLUMN` and
-  `BODY_COLUMN`.
+  `BODY_COLUMN`. Of an event that no line names the account reads the column `delivery` alone: it has to hold a source and a
+  key that the core's constructors take, in the bytes that `DeliveryId::to_bytes` gives for them (`is_delivery`).
 - *The spool's rows.* `read_first_values` stands beside `read_cells` in the record store's adapter crate. It hands over the
   first four values of each row of one table: the source, the position, the key and the kind. It takes them from the bytes that
   a cell keeps on its own page. A row's payload can be 1 MiB in a chain of other pages, and none of them is fetched. It judges
   no row's bound or order. A row whose first four values do not lie in those bytes ends as `Page` with the page's number. On
   the spool's pages of 4,096 bytes a cell keeps 489 bytes at least, and a row of either source with the longest id and the
-  longest kind needs fewer than 360.
+  longest kind needs fewer than 360. The account takes each of these rows or refuses it (`Account::spooled`): it refuses one
+  whose source, key or kind the core's constructors refuse, and the word ends as `Page` with the page of that row, whatever
+  the lines name. A row of any source that they take, a project's among them, passes.
 - *One walk of the module.* Both functions run `read_named`, which holds the body that `read_cells` had. `read_cells` keeps
   its signature, its answers and its reasons.
 
@@ -133,11 +136,11 @@ what it holds. `hashed=0` says that the account went by the ids, and by the feed
 Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of:
 
 - `a stored body`, where the body of an event that a line names, of a task, of an operation or of the store's scope does not
-  decode, or decodes and is not that of its row;
+  decode, or decodes and is not that of its row, or where the column `delivery` of any event is null or holds no delivery id;
 - `a stored task`, where an event that a line names has a task with no row, or a task that is `Done` and has an operation in a
   state other than `Confirmed`. Item 6 of the issue decides `done` by the task's state, and this end tells rows that stand
   against each other, as a copy with pages of two moments can have them;
-- `spool: ` and a reason of the reader, as entry 620 prints it.
+- `spool: ` and a reason of the reader, as entry 620 prints it, `page <n>` for a row that the account refuses among them.
 
 Where standard output fails, the word ends at status 1 with `tod check: standard output failed`, and rows can stand ahead of
 it. No line holds an id, a hash, a feed or a path.
@@ -168,6 +171,7 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
 | `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and the order of the three; a body of another row, and each column that a body is compared with; a scope other than the store's that does not decode |
 | `a_done_task_beside_an_operation_that_is_not_confirmed_is_not_judged` | each state but `Confirmed`, on the one operation of a done task and beside a confirmed one; a done task with no operation, one with a confirmed operation alone, and such a pair that no line names |
+| `a_row_whose_own_fields_do_not_read_is_not_judged` | a kind, a key and a source of a row of the spool that the core's constructors refuse, and a column `delivery` of an event that is null or holds no delivery id, each with a feed in the line and without one, and with a line of another id; beside them another feed, another key, a source of another name, and an event of another delivery and one of the longest id, which pass |
 | `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
@@ -195,10 +199,10 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
 - Of several rows of the spool under one source and id, a start takes in the first and drops the others. A line with the feed
   of a later row reads `spooled` ahead of that start and `other` behind it.
 - An operation whose row and index entries are both absent is not seen, so a done task that lost one so reads `done`.
-- A row of the spool whose source or key is no text that the intake admits matches no line, and the word does not tell it. The
-  spool's own read ends at such a row.
+- The account reads no row's position against its source's range, which the spool's own read does at the next start, and it
+  does not tell a damaged text that still passes the constructors, which that read takes too where it is a key or a kind.
 - A body that agrees with the columns named above is taken as it stands. The account compares none of its other members with
-  the row, and it passes over an event whose column `delivery` no line names, whatever its body holds.
+  the row, and it passes over an event whose column `delivery` holds an id that no line names, whatever its body holds.
 - The word holds two keys for each line, and one entry for each stored task and for each task that an operation names, beside
   the entries of the walk. One reading each on one host (aarch64, a release build, a root with no event) at the bound of
   1,048,576 lines: a peak of 388 MB with ids of 14 bytes and of 912 MB with ids of 256. That is no bound on the process. By

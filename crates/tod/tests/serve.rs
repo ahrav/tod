@@ -15170,6 +15170,73 @@ mod the_status_judges_a_root_as_a_start_does {
                     }
                     root.case.finish();
                 }
+
+                #[test]
+                fn a_row_whose_own_fields_do_not_read_is_not_judged() {
+                    let root = Root::new("account-unread-fields");
+                    let longest = "k".repeat(256);
+                    root.stored(1, &posted("mail", &longest, "1"), None);
+                    root.append(&posted("mail", "unread", "1"));
+                    let sound = bytes_under(&root.data);
+                    let page = root_page(&root.spooled(), "delivery");
+                    let page = format!("spool: page {page}");
+                    let spool = |column: &str, value: &str| {
+                        let sql = format!("UPDATE delivery SET {column} = {value}");
+                        change(&root.spooled(), &sql);
+                    };
+                    let event = |value: &str| {
+                        let id = EventId::mint(Timestamp::from_millis(START), 1);
+                        let id = id.expect("an id");
+                        let sql =
+                            format!("UPDATE record SET delivery = {value} WHERE key = X'{id}'");
+                        change(&root.main, &sql);
+                    };
+                    let text = |text: &str| format!("CAST('{text}' AS BLOB)");
+                    let lines = [id("unread"), fed("unread", "mail"), id("nothing")];
+                    let taken: [(&dyn Fn(), [&str; 3]); 5] = [
+                        (&|| (), ["spooled", "spooled", "absent"]),
+                        (
+                            &|| spool("kind", &text("feed.ci")),
+                            ["spooled", "other", "absent"],
+                        ),
+                        (&|| spool("key", &text("Another key")), ["absent"; 3]),
+                        (&|| spool("source", &text("project-7")), ["absent"; 3]),
+                        (
+                            &|| event("X'046D61696C0162'"),
+                            ["spooled", "spooled", "absent"],
+                        ),
+                    ];
+                    for (lay, classes) in taken {
+                        root.lay("", &sound);
+                        lay();
+                        let lines: Vec<_> = lines.iter().cloned().zip(classes).collect();
+                        root.accounts(&lines);
+                    }
+                    let refused: [(&str, &dyn Fn()); 11] = [
+                        (&page, &|| spool("kind", &text("Feed.mail"))),
+                        (&page, &|| spool("kind", "X'FF'")),
+                        (&page, &|| spool("kind", "X''")),
+                        (&page, &|| spool("key", "X''")),
+                        (&page, &|| spool("key", "X'FF'")),
+                        (&page, &|| spool("source", "X''")),
+                        ("a stored body", &|| event("NULL")),
+                        ("a stored body", &|| event("X''")),
+                        ("a stored body", &|| event("X'046D61696C'")),
+                        ("a stored body", &|| event("X'046D61696C0262'")),
+                        ("a stored body", &|| event("X'046D61696C00'")),
+                    ];
+                    for (at, (reason, damage)) in refused.into_iter().enumerate() {
+                        root.lay("", &sound);
+                        damage();
+                        let row = format!("row {at}, {reason}");
+                        assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}");
+                        for line in &lines {
+                            let unjudged = refusal(&format!("not judged: {reason}"));
+                            assert_eq!(root.told(line), unjudged, "{row}: {line}");
+                        }
+                    }
+                    root.case.finish();
+                }
             }
         }
     }

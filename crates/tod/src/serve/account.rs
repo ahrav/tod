@@ -100,6 +100,24 @@ fn delivery(source: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     Some(DeliveryId::new(source, key).to_bytes())
 }
 
+/// `DeliveryId::to_bytes` prefixes each text with its varint length.
+fn behind_length(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    match bytes {
+        [len @ ..0x80, rest @ ..] => Some((usize::from(*len), rest)),
+        [low, high, rest @ ..] => Some((usize::from(low & 0x7F) | usize::from(*high) << 7, rest)),
+        _ => None,
+    }
+}
+
+fn is_delivery(bytes: &[u8]) -> bool {
+    let stated = || {
+        let (len, rest) = behind_length(bytes)?;
+        let (source, rest) = rest.split_at_checked(len)?;
+        delivery(source, behind_length(rest)?.1)
+    };
+    stated().is_some_and(|stated| stated == bytes)
+}
+
 enum Feed {
     Unstated,
     Kind(EventKind),
@@ -123,7 +141,7 @@ struct StoredEvent {
 #[derive(Default)]
 struct Find {
     event: Option<Box<StoredEvent>>,
-    spooled_kinds: BTreeSet<Vec<u8>>,
+    spooled_kinds: BTreeSet<EventKind>,
 }
 
 #[derive(Default)]
@@ -226,16 +244,18 @@ impl Account {
         let Some(kind) = kind_of(values, &read) else {
             return;
         };
-        let named = match values.get(DELIVERY_COLUMN) {
-            Some(Blob(delivery)) => self.keys.get(*delivery).copied(),
-            _ => None,
+        let stated: &[u8] = match values.get(DELIVERY_COLUMN) {
+            Some(Blob(delivery)) => delivery,
+            _ => &[],
         };
+        let named = self.keys.get(stated).copied();
         let passed_over = match kind {
             Kind::Event => named.is_none(),
             Kind::Scope => values.get(KEY_COLUMN) != Some(&Blob(&ScopeId::STORE.to_bytes())),
             _ => false,
         };
         if passed_over {
+            self.undecoded |= kind == Kind::Event && !is_delivery(stated);
             return;
         }
         let record = record_of(kind, values).ok();
@@ -315,9 +335,12 @@ impl Account {
             let [Blob(source), Integer(_), Blob(key), Blob(kind)] = row else {
                 return false;
             };
-            let named = delivery(source, key).and_then(|key| self.keys.get(&key));
-            if let Some(at) = named {
-                self.finds[*at].spooled_kinds.insert(kind.to_vec());
+            let kind = std::str::from_utf8(kind).map(EventKind::new);
+            let (Some(key), Ok(Ok(kind))) = (delivery(source, key), kind) else {
+                return false;
+            };
+            if let Some(at) = self.keys.get(&key) {
+                self.finds[*at].spooled_kinds.insert(kind);
             }
             true
         };
@@ -330,7 +353,7 @@ impl Account {
             return match &line.feed {
                 _ if kinds.is_empty() => Class::Absent,
                 Feed::Unstated => Class::Spooled,
-                Feed::Kind(kind) if kinds.contains(kind.as_str().as_bytes()) => Class::Spooled,
+                Feed::Kind(kind) if kinds.contains(kind) => Class::Spooled,
                 Feed::Kind(_) | Feed::NoKind => Class::Other,
             };
         };
