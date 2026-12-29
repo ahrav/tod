@@ -286,11 +286,12 @@ Behind the compare, and not before:
    here `data` names the root that serves, so say no `tod pause` with it.
 4. `env -u TOD_FRONT_FOR tod status "$data"`, by the `tod` of the standing unit. Good end: status 0 with `paused=no`,
    with `pending=0` on the line `source=intake` and with `unread=0` on the `spool` line. `state=stale` is no bad end
-   here, since the root stood aside. At `paused=yes` or a count above 0 stop, and hand the lines over. A paused service
-   reads healthy, answers 202 and claims no task, and whoever set the pause decides on its end. Undone work of this root
-   would run at the start, outside the compare. At any other end stop (not played). The word judges the data directory
-   alone (`judged`, `crates/tod/src/serve/wire.rs`): see that the hand-back reached `var`, `var/tod` and
-   `var/tod/client` too, which the start judges.
+   here, since the root stood aside, and neither is the line beside it that opens with `alert kind=stale subject=intake`
+   (`alert`, `crates/tod/src/render.rs`; read in the code). At `paused=yes` or a count above 0 stop, and hand the lines
+   over. A paused service reads healthy, answers 202 and claims no task, and whoever set the pause decides on its end.
+   Undone work of this root would run at the start, outside the compare. At any other end stop (not played). The word
+   judges the data directory alone (`judged`, `crates/tod/src/serve/wire.rs`): see that the hand-back reached `var`,
+   `var/tod` and `var/tod/client` too, which the start judges.
 5. Lift what keeps the standing unit off at a boot, as the record names it. Then take step 7 on the standing unit, until
    it has started healthy. Where step 7 names a cure and the same start again, do that first. Where it ends in a stop
    with the standing unit stopped, lay again what keeps that unit off at a boot, as a part of that stop, and hand over
