@@ -1221,5 +1221,18 @@ mod tests {
             untyped.replay = Some(Outcome::Untyped(job(2)));
             assert_eq!(round("inputs-untyped", untyped.clone()).1, untyped);
         }
+
+        #[test]
+        fn the_table_stands_as_the_fourth_part_behind_the_three_landed_parts() {
+            let mut inputs = Snapshot::from(None);
+            inputs.projects = vec![(scope(2), "acme/alpha".to_owned())];
+            let id = serde_json::to_string(&scope(2)).unwrap();
+            let written = String::from_utf8(inputs.clone().into_bytes()).unwrap();
+            assert_eq!(
+                written,
+                format!(r#"[null,null,null,[[{id},"acme/alpha"]]]"#)
+            );
+            assert_eq!(round("inputs-table", inputs.clone()).1, inputs);
+        }
     }
 }
