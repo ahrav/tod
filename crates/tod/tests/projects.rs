@@ -136,6 +136,19 @@ fn refused(text: &str, cap: u64, found: &str) {
     );
 }
 
+#[test]
+fn three_to_eight_entries_with_no_path_word_are_refused_as_two_are() {
+    let bare = "two entries with no path word";
+    let entries = [
+        "a/b:1", "a/c:1", "a/d:1", "a/e:1", "a/f:1", "a/g:1", "a/h:1", "a/i:1",
+    ];
+    for count in 3..=entries.len() {
+        refused(&entries[..count].join(" "), CAP, bare);
+    }
+    refused("a/b:1 a/c:1:w a/d:1 a/e:1:v a/f:1", CAP, bare);
+    refused("a/b:1:w a/c:1 a/d:1 a/e:1 a/f:1:w", CAP, bare);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_value_that_is_no_utf_8_text_is_outside_its_form() {
