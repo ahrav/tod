@@ -56,7 +56,7 @@ date into the last column.
 |---|---|---|
 | Ruling | The decision panel has ruled on the producer's form as built. | Not given. To read: the ruling with its date, in the producer's decision file. |
 | 1 | A directory that a sender reads stands, and the bundle file of act 2 can be laid into it. The runs of the simulation whose failures the deployment is to hold pass `--bundles` with it and `--build` with their commit's id. While the play runs, no other run writes into it. | Not read. To read: the listing of the directory, and the command line of those runs. |
-| 2 | The sender writes one event file for each bundle file it reads and says a line where it read none. A file it cannot parse fails no other file's send. | Not read. To read: the sender's lines, ahead of the play, for an empty directory and for one with a bundle file and a file that does not parse. |
+| 2 | The sender writes one event file for each bundle file it reads and says a line where it read none. A file it cannot parse fails no other file's send. | Not read. To read: the sender's lines, ahead of the play, for an empty directory and for one with a bundle file of another triple and a file that does not parse. Both runs use directories and a record apart from the play's, and no host copies from them. |
 | 3 | The sender's record tells an event file that was written from an event that a region took, the second by the `202` line of the carry word's record in that region. | Not read. To read, behind act 5: the sender's record for this `id`. |
 | 4 | On a host of each region the event files stand in a local directory, copied there under the identity that the host runs under. That identity may call the front's intake, operator and health paths. The front hands the three to the made root's unit alone while the play runs, and nobody else posts through it. `TOD_FRONT` and `TOD_FRONT_REGION` are set where the word runs, and `TOD_FRONT_FOR` names the made root's `<data>` where a word on that root runs. | Not read. To read: the front's target for each of the three paths, and the environment of the word. |
 | 5 | The deployment states who may write an event file where the hosts copy from. That party sends under the feed word `dst`, and "which sender may use the feed word `dst` is a deployment's condition" (the entry on the finding). | Not read. To read: that statement with its date. |
@@ -77,9 +77,10 @@ taken on a scratch copy of that commit, with the port's file of the default bran
 the simulation's files differ between the two commits by other lines too. Good end: each command ends at status 0.
 
 **Where `cargo build` fails,** take the fallback: a defect planted in a scratch copy of the default branch's head, at
-`$work/planted`, as `sim/seeds.txt` records such runs. Write down why the copy did not build, the plant and the text given
-to `--build`. The build, the seed, the invariant, the name and the hashed bytes of act 2 are then that run's, and act 3
-takes a seed that passes under the plant. Where another command fails, the play stops.
+`$work/planted`, as `sim/seeds.txt` records such runs. Write down why the copy did not build, the plant and the text
+given to `--build`. The commands of acts 1 and 3 then run there with that run's case and `--build` text. The seed and
+the verdict of act 1, and the triple, the name and the hashed bytes of act 2, are that run's too, and act 3 takes a seed
+that passes under the plant. Where another command fails, the play stops.
 
 Then the run, in the copy:
 
@@ -175,10 +176,10 @@ sender's host:
     cat "<event file>"
     sha256sum "<event file>"
 
-Good end: the sender names one new event of the feed `dst`, its record holds one line for it, and one event file more
-stands. The file holds the seven members, with `v` the number 1, `feed` `dst` and a `body` that is an object, no text, of
-the bundle's four members with equal values and no fifth. Write down the `id` and the SHA-256. At any other end the play
-stops.
+Good end: the sender names one new event of the feed `dst`, its record holds one line for it, and one event file more of
+that feed stands. The file holds the seven members, with `v` the number 1, `feed` `dst` and a `body` that is an object,
+no text, of the bundle's four members with equal values and no fifth. Write down the `id` and the SHA-256. At any other
+end the play stops.
 
 ## Act 5. The carry, in each region (the operator)
 
@@ -214,8 +215,9 @@ did not take the event in: the play stops here, the figures are written down, an
 
 ## Act 8. Once (the operator)
 
-*Not played.* Run the sender a second time. Good end: its line says that it read the bundle file, it names no new event of
-the feed `dst`, and the list and the SHA-256 of its event files are those of act 4. Then, on each host:
+*Not played.* Run the sender a second time. Good end: it ends as in act 4, no line says that it read no bundle file, it
+names no new event of the feed `dst`, no new event file holds that feed, and the event file of act 4 keeps its SHA-256.
+Then, on each host:
 
     sha256sum "${events:?}.carried"
     tod carry "$events"; echo $?
