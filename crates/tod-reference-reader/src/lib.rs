@@ -68,9 +68,6 @@ pub const INTAKE_ARGUMENTS: [&str; 12] = [
     "--region",
 ];
 
-/// `Reader::post` reads at most `ERROR_BOUND` bytes of the child's standard error.
-pub const ERROR_BOUND: usize = 4_096;
-
 pub const MODEL: &str = include_str!("operator-model.json");
 
 pub const INTAKE_MODEL: &str = include_str!("intake-model.json");
@@ -140,17 +137,8 @@ impl Fault {
 
 type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 
-/// An operator child's exit status, `None` where a signal ended it, beside its output.
+/// `operate` and `post` return the child's exit code and output. The code is `None` if a signal terminates the child.
 pub type Operated = (Option<i32>, Zeroizing<Vec<u8>>);
-
-/// `status` is `None` where a signal ended the child.
-pub struct Posted {
-    pub status: Option<i32>,
-    pub output: Zeroizing<Vec<u8>>,
-    /// `error` holds the first `ERROR_BOUND` bytes of the child's standard error, or all bytes if shorter. A read failure
-    /// leaves `error` empty.
-    pub error: Zeroizing<Vec<u8>>,
-}
 
 pub struct Ended {
     output: Receiver<Output>,
@@ -211,8 +199,7 @@ impl Reader {
             return Err(Fault::Reference);
         }
         let words = [&ARGUMENTS[..], &[self.region.as_str(), "--name", reference]].concat();
-        let ahead = |_: &Path| Ok(((), Stdio::null()));
-        let (_, _child, output) = self.run(&words, ended, Fault::Start, ahead)?;
+        let (_, _child, output) = self.run(&words, ended, Fault::Start, |_| Ok(()))?;
         answer(&output, kind)
     }
 
@@ -220,7 +207,7 @@ impl Reader {
         let mut words = OPERATOR_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         words.extend(["--cli-input-json", request]);
-        let ahead = |home: &Path| Ok((Placed::new(home, MODEL)?, Stdio::null()));
+        let ahead = |home: &Path| Placed::new(home, MODEL);
         let (_model, child, output) = self.run(&words, operated, Fault::Status, ahead)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
         Ok((status.code(), output))
@@ -232,24 +219,17 @@ impl Reader {
     ///
     /// `post` returns `Fault::Home` or `Fault::Start` before the client starts. After `Fault::Long` or `Fault::Status`,
     /// the front may hold the event.
-    pub fn post(&self, front: &str, event: &[u8]) -> Result<Posted, Fault> {
+    pub fn post(&self, front: &str, event: &[u8]) -> Result<Operated, Fault> {
         let mut words = INTAKE_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         let ahead = |home: &Path| {
             let model = Placed::new(home, INTAKE_MODEL)?;
             let copy = Copied::new(home, event).map_err(|_| Fault::Home)?;
-            let (error, child) = unnamed(&home.join("error")).map_err(|_| Fault::Home)?;
-            Ok(((model, copy, error), Stdio::from(child)))
+            Ok((model, copy))
         };
-        let ((_model, _copy, error), child, output) =
-            self.run(&words, operated, Fault::Status, ahead)?;
+        let (_placed, child, output) = self.run(&words, operated, Fault::Status, ahead)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
-        let told = taken(error.take(ERROR_BOUND as u64), ERROR_BOUND);
-        Ok(Posted {
-            status: status.code(),
-            output,
-            error: told.unwrap_or_default(),
-        })
+        Ok((status.code(), output))
     }
 
     fn run<G>(
@@ -257,7 +237,7 @@ impl Reader {
         words: &[&str],
         end: End,
         unspawned: Fault,
-        ahead: impl FnOnce(&Path) -> Result<(G, Stdio), Fault>,
+        ahead: impl FnOnce(&Path) -> Result<G, Fault>,
     ) -> Result<(G, Held, Zeroizing<Vec<u8>>), Fault> {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
@@ -274,9 +254,9 @@ impl Reader {
         let (Ok(client), Ok(home)) = resolved else {
             return Err(Fault::Start);
         };
-        let (guard, error) = ahead(&home)?;
+        let guard = ahead(&home)?;
         let begun = Instant::now();
-        let spawned = self.command(&client, &home, words, error).spawn();
+        let spawned = self.command(&client, &home, words).spawn();
         let mut child = spawned.map_err(|_| Fault::Start)?;
         let stdout = child.stdout.take();
         let child = Held(Arc::new(Mutex::new(child)));
@@ -285,7 +265,7 @@ impl Reader {
         Ok((guard, child, output))
     }
 
-    fn command(&self, client: &Path, home: &Path, words: &[&str], error: Stdio) -> Command {
+    fn command(&self, client: &Path, home: &Path, words: &[&str]) -> Command {
         let mut command = Command::new(client);
         command.args(words);
         command.env_clear().envs(ENVIRONMENT).env("HOME", home);
@@ -293,7 +273,7 @@ impl Reader {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(error);
+            .stderr(Stdio::null());
         command
     }
 
@@ -542,7 +522,9 @@ struct Copied(PathBuf);
 impl Copied {
     fn new(home: &Path, event: &[u8]) -> io::Result<Self> {
         let path = home.join("event");
-        let mut file = private(&path)?;
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&path)?;
         let copied = Self(path);
         file.write_all(event)?;
         Ok(copied)
@@ -553,19 +535,6 @@ impl Drop for Copied {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
-}
-
-fn private(path: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    options.write(true).create_new(true).mode(0o600);
-    options.open(path)
-}
-
-fn unnamed(path: &Path) -> io::Result<(File, File)> {
-    let child = private(path)?;
-    let kept = File::open(path);
-    fs::remove_file(path)?;
-    Ok((kept?, child))
 }
 
 fn bounded(stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {

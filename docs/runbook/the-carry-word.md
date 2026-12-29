@@ -32,11 +32,10 @@ Good end: status 0 with one line on standard output that ends with `left=0`:
     carry files=<n> retired=<n> posted=<n> accepted=<n> refused=<n> left=0
 
 `retired` counts the files that an earlier pass retired, `posted` the calls made, `accepted` the answers of 202 and
-`refused` the answers of 400 and the files above 1,048,576 bytes. Compare `files` with the count that the sender wrote:
-`files=0` at a wrong directory is also status 0. Where `refused` is above 0, read step 2. Where every
-file of a first pass through a front is refused, suspect the front ahead of the sender: one that hands the service
-another body than it was sent gives a 400 for each file. Put the front right, then take step 3. The word
-removes no event file. Run it again at any time: a retired file is not posted again while its bytes stand.
+`refused` the files above 1,048,576 bytes, which are not posted. A file that the front refused counts in `left`. Compare
+`files` with the count that the sender wrote: `files=0` at a wrong directory is also status 0. Where `refused` is above 0,
+read step 2. The word removes no event file. Run it again at any time: a retired file is not posted again while its bytes
+stand.
 
 A pass takes the files one at a time, in the order of their paths' bytes, and starts the client once a post. It also
 reads each retired file, so its time grows with the directory. The sender decides when a retired file leaves the
@@ -46,7 +45,7 @@ At status 1, find the text here and do its act:
 
 | Text behind `tod carry: ` | The counts line | Act |
 |---|---|---|
-| `the front or the service answered with a refusal or an error` | printed | At least one file met an answer other than 202 and the door's 400. The pass went on, at one call for each file that it could post. Read the front's own log and the service's health, then run the word again. The event may stand at the service: a repeat stores no second event, and each repeat that the service stores takes a position of the spool. Where every pass leaves the same files, read whether the front admits this host's identity. With a client of another version than 2.38.0, read whether it writes the line under "What was measured" at a 400: with another line, each refused file is left. |
+| `the front or the service answered with a refusal or an error` | printed | At least one file met an answer other than a 202. The pass went on, at one call for each file that it could post. Read the front's own log and the service's health, then run the word again. The event may stand at the service: a repeat stores no second event, and each repeat that the service stores takes a position of the spool. Where every pass leaves the same files, take "A file that the front refuses". |
 | `no answer was read` | printed | A call ended with no answer, and the pass made no further call. The event may stand at the service, and a repeat stores no second event, so run the word again. Where each pass ends so, look at the host ahead of any file: the client also ends so where it finds no credential of the host and where it refuses the word's words or model. The client reads no profile, no credential file and no variable of your shell, so a call that works in your shell proves nothing here. Read that the host has its identity, that `/usr/bin/aws --version` prints 2.38.0, and that the front is in reach. The counts do not name a file at fault. Move a file out only where other evidence shows that this file alone ends the call, and keep it to post later. |
 | `the client sent nothing` | printed | No call was made for the last file left. Read the names by the second command of "Which files are left": a name that is no UTF-8 or holds a control character is never posted, so have the sender rename it. A file that left or did not read is the sender's to put right. Where the names are sound, read that `/usr/bin/aws` runs and that `/var/tmp` has room and takes a new directory. |
 | `the record did not take a line` | printed | The record's file system failed a write or a sync. The file's event may stand at the service. Read the space and the health of that file system, then run the word again: it posts the file again. |
@@ -71,6 +70,23 @@ the pass. A file whose bytes changed behind its line is posted again and stands 
 stands on two rows of the first list. The second command ends at status 1 with no line where every name prints. It shows a
 backslash in a name as `\\`, and such a name is sound.
 
+### A file that the front refuses
+
+A refused file stays in the directory. Each pass posts it again, at one call, and ends at status 1. The line is the first
+text of the table where that file is the last one left. The word does not say which refusal it met. Where every file stays,
+suspect the front ahead of the sender: read whether it admits this host's identity, and whether it hands the service the
+body that it was sent.
+
+Where single files stay while others are accepted, find each one by the first command of "Which files are left". Read it
+against the event's form, which `docs/decisions/219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` gives
+under `POST /v1/intake`: the service answers 400 to a body that it will never take. Then do one of two acts, while no pass
+runs:
+
+- Take the file out of the directory, and keep it for its sender.
+- Correct what the front refuses: have the sender write the file anew, or put the front right. The next pass posts it.
+
+Good end: the next pass ends with `left=0`.
+
 ## 2. The record
 
 The record is the file `$events.carried`, beside the directory. Read the entry and its parent first, and the lines only
@@ -82,14 +98,12 @@ where the entry is a regular file:
 Line 1 is `tod-carry 1 <address> <region>`. Each later line is `<outcome> <token> <path>`:
 
 - `202`: an answer of status 202 with `v` 1 retired the file. The token is the BLAKE3 digest of its bytes.
-- `400`: the client's line of a 400 with no message retired the file as refused. The token is that digest. "What was
-  measured" says which other answers give that line.
 - `over`: the file is above 1,048,576 bytes and was not posted. The token is its length in bytes.
 
-The last line of a path rules. A refused file is the sender's to correct: with other bytes it is a new file, and the next
-pass posts it. Where a file comes again under an `id` that the intake took before, the kernel keeps the first event of that
-`id` in its source. On a service configured for the agent the body picks the source, so a corrected body that goes to the
-other source is a second event under the same `id`.
+The last line of a path rules. A file that the front refused has no line for that refusal. A file above the bound is the
+sender's to correct: with 1,048,576 bytes or fewer the next pass posts it. Where a file comes again under an `id` that the
+intake took before, the kernel keeps the first event of that `id` in its source. On a service configured for the agent the
+body picks the source, so a corrected body that goes to the other source is a second event under the same `id`.
 
 At `the record did not read`, the entry or the host is at fault:
 
@@ -99,17 +113,18 @@ At `the record did not read`, the entry or the host is at fault:
   group or by others, or has a second name (a count above 1 behind its mode). The word trusts no such record. Find out
   who made it so. A line that the word did not write can retire a file that no service took, so take step 3 unless you
   know that each line is the word's. Where you know it, give the file this user, mode 0600 and its one name.
-- A line has another form, or a whole line holds bytes that are no UTF-8. Correct that one line where you can, ahead of
-  step 3, which posts every file again.
+- A line has another form or another outcome, a whole line holds bytes that are no UTF-8, or a line is longer than 8,260
+  bytes with its line end, also where its line end is missing. Correct that one line where you can, ahead of step 3, which
+  posts every file again.
 - The file system takes no lock, the parent cannot be read, or the host is none that "Set the names" admits.
 
-The word changes no byte of a record that it refuses. An entry that holds no line feed at all is no record: the word
-makes it anew.
+The word changes no byte of a record that it refuses. An entry of at most 8,260 bytes that holds no line feed at all is
+no record: the word makes it anew.
 
 ## 3. A record that no longer fits
 
 Take this step where the root behind the front was made anew or lost answered events to a power cut, where the directory
-is to go to another front, where a front spoiled the bodies of a pass, or where a record cannot be corrected.
+is to go to another front, where a front spoiled bodies that the service took, or where a record cannot be corrected.
 
 The next pass posts every file again. Each repeat that the service stores takes a position of the spool, which holds
 1,048,576 in all, and behind the last one every post is answered 503. So count the files first by
@@ -167,25 +182,12 @@ A record that step 3 moved away is kept as long as its deployment is of interest
 - **The client apart from the word:** on 29 December 2026, version 2.38.0 on one host (aarch64) with the word's words and
   model against a loopback peer over plain HTTP, with made credentials, one run a row. Bodies of five forms arrived equal
   by `cmp`, one of them of 1,048,576 bytes. The client ended at 0 for 202 and 200, at 254 for 400, 403, 429, 502, 503 and
-  504, and at 255 for a closed connection and a read timeout. A 400 with 0 bytes gave the one line that the word takes as
-  a refusal:
-
-      aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):
-
-  A 400 with a message and a 400 with an error type in a header gave other lines, which leave the file. The line does not
-  prove who answered: the client takes the code from a header or from the body ahead of the HTTP status, so any answer
-  outside 200 to 299 whose code reads 400 and that has no message gives it too. Measured so: 400 with `{}`, with
-  `{"error":"x"}` and with one line feed; 403 with 400 in the body's `code`, `Code` or `__type` and in the headers
-  `x-amzn-errortype` and `x-amzn-query-error`; 302 and 503 with 400 in the body's `code`. The service answers none of them.
-  Where a layer ahead of it answers a refusal of its own in such a form, the word retires the file, so read `refused` at
-  each pass and the record's `400` lines against the service's own count.
-
+  504, and at 255 for a closed connection and a read timeout. Each row at 254 leaves its file.
 - **The commands of this page:** on 29 December 2026 on one host (aarch64), in a made directory: "Set the names", "Which
   files are left", step 2, step 3 with its way back and with a lock held, and the cleanup of a made directory.
 - **A sync that fails:** a run of the binary with an injected failure of the record's sync ended at `the record did not take
   a line` with the line cut off, and the next pass wrote it.
 
-*Not played:* the word whole with the platform's client, a front of a deployment, whether a front hands the service a body
-with no content type unchanged, the same for bytes that are no UTF-8, what a deployment's layers ahead of the service
-answer for a refusal of their own, the host's own identity, a power cut, the cleanup behind a killed pass, and a client of
-another version.
+*Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a front of
+a deployment; whether a front hands the service a body with no content type unchanged; the same for bytes that are no
+UTF-8; the host's own identity; a power cut; the cleanup behind a killed pass; and a client of another version.

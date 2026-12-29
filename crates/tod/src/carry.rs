@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,6 @@ use crate::serve::endpoints::object;
 use crate::serve::setup::SINK_FLAGS;
 use crate::{load, stores};
 
-const REFUSED_LINE: &[u8] = b"aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):\n";
-
 const UNNAMED: &str = "no front is named";
 const UNLISTED: &str = "the directory did not read";
 const UNRECORDED: &str = "the record did not read";
@@ -30,9 +28,12 @@ const UNREAD: &str = "no answer was read";
 const UNSENT: &str = "the client sent nothing";
 const UNWRITTEN: &str = "the record did not take a line";
 
-const ERROR: &[u8] = b"aws: [ERROR]: ";
 const SUFFIX: &str = ".json";
 const FORM: &str = "tod-carry 1 ";
+
+const PIECE: usize = 4_096;
+/// `LINE` admits the line end and a listed path: a directory of 4,094 bytes, `/`, and a name of 4,095 bytes.
+const LINE: usize = "202  \n".len() + 64 + 4_094 + 1 + 4_095;
 
 pub fn carry(
     directory: &Path,
@@ -63,7 +64,7 @@ fn pass(
     let front = forward::front(values).ok_or(UNNAMED)?;
     let directory = directory.canonicalize().map_err(|_| UNLISTED)?;
     let files = listed(&directory).map_err(|_| UNLISTED)?;
-    let mut record = Record::open(&directory, &front)?;
+    let mut record = Record::open(&directory, &front, &files)?;
     let post = poster(client, front);
     let (mut retired, mut posted, mut accepted, mut refused) = (0, 0, 0, 0);
     let (mut last, mut ended) = (None, None);
@@ -91,7 +92,6 @@ fn pass(
         posted += usize::from(!matches!(end, End::Above | End::Unsent));
         let (outcome, count) = match end {
             End::Accepted => ("202", &mut accepted),
-            End::Refused => ("400", &mut refused),
             End::Above => ("over", &mut refused),
             End::Answered => {
                 last = Some(ANSWERED);
@@ -171,45 +171,34 @@ impl Event {
 
 struct Record {
     file: File,
-    ruling: HashMap<String, Option<String>>,
+    ruling: Ruling,
 }
 
 impl Record {
-    fn open(directory: &Path, front: &Front) -> Result<Self, &'static str> {
+    fn open(directory: &Path, front: &Front, files: &[OsString]) -> Result<Self, &'static str> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).create(true).mode(0o600);
         let file = opened(&mut options, &stores::beside(directory, ".carried"));
-        let mut file = file.and_then(private).map_err(|_| UNRECORDED)?;
+        let file = file.and_then(private).map_err(|_| UNRECORDED)?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNRECORDED,
         })?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|_| UNRECORDED)?;
-        let whole = bytes.iter().rposition(|byte| *byte == b'\n');
-        let whole = whole.map_or(0, |at| at + 1);
-        let text = str::from_utf8(&bytes[..whole]).map_err(|_| UNRECORDED)?;
-        let mut lines = text.split_terminator('\n');
-        let first = lines.next();
-        if let Some(line) = first
-            && named(line).ok_or(UNRECORDED)? != *front
-        {
-            return Err(ANOTHER);
-        }
-        let ruling = lines.map(ruled).collect::<Option<_>>().ok_or(UNRECORDED)?;
+        let head = format!("{FORM}{} {}\n", front.address, front.region);
+        let bounds = [PIECE, LINE.max(head.len())];
+        let (whole, ruling) = read(&file, bounds, front, files)?;
         let mut record = Self { file, ruling };
-        let line = first.is_none().then_some(front);
-        let made = record.make(directory, whole as u64, line);
+        let made = record.make(directory, whole, &head);
         made.map_err(|_| UNRECORDED)?;
         Ok(record)
     }
 
-    fn make(&mut self, directory: &Path, whole: u64, first: Option<&Front>) -> io::Result<()> {
+    fn make(&mut self, directory: &Path, whole: u64, head: &str) -> io::Result<()> {
         self.file.set_permissions(Permissions::from_mode(0o600))?;
         self.file.set_len(whole)?;
-        match first {
-            Some(Front { address, region }) => self.write(&format!("{FORM}{address} {region}\n")),
-            None => self.file.sync_all(),
+        match whole {
+            0 => self.write(head),
+            _ => self.file.sync_all(),
         }?;
         File::open(directory.join(".."))?.sync_all()
     }
@@ -248,26 +237,57 @@ fn opened(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     }
 }
 
+type Ruling = HashMap<String, Option<String>>;
+
+fn read(
+    record: impl Read,
+    [piece, bound]: [usize; 2],
+    front: &Front,
+    files: &[OsString],
+) -> Result<(u64, Ruling), &'static str> {
+    let mut record = BufReader::with_capacity(piece, record);
+    let (mut whole, mut ruling, mut line) = (0, Ruling::new(), Vec::new());
+    loop {
+        line.clear();
+        let mut bounded = record.by_ref().take(bound as u64 + 1);
+        let read = bounded.read_until(b'\n', &mut line);
+        let read = read.ok().filter(|read| *read <= bound).ok_or(UNRECORDED)?;
+        let Some(text) = line.strip_suffix(b"\n") else {
+            return Ok((whole, ruling));
+        };
+        let text = str::from_utf8(text).map_err(|_| UNRECORDED)?;
+        if whole > 0 {
+            let (path, digest) = ruled(text).ok_or(UNRECORDED)?;
+            let listed = files.binary_search_by_key(&path.as_ref(), OsString::as_os_str);
+            if listed.is_ok() {
+                ruling.insert(path.to_owned(), digest.map(str::to_owned));
+            }
+        } else if named(text).ok_or(UNRECORDED)? != *front {
+            return Err(ANOTHER);
+        }
+        whole += read as u64;
+    }
+}
+
 fn named(line: &str) -> Option<Front> {
     let (address, region) = line.strip_prefix(FORM)?.split_once(' ')?;
     forward::front([Some(address.into()), Some(region.into())])
 }
 
-fn ruled(line: &str) -> Option<(String, Option<String>)> {
+fn ruled(line: &str) -> Option<(&str, Option<&str>)> {
     let (outcome, rest) = line.split_once(' ')?;
     let (token, path) = rest.split_once(' ')?;
     let digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
     let digest = match outcome {
-        "202" | "400" if token.len() == 64 && token.bytes().all(digit) => Some(token.to_owned()),
+        "202" if token.len() == 64 && token.bytes().all(digit) => Some(token),
         "over" if token.parse::<u64>().ok()?.to_string() == token => None,
         _ => return None,
     };
-    plain(path).then(|| (path.to_owned(), digest))
+    plain(path).then_some((path, digest))
 }
 
 enum End {
     Accepted,
-    Refused,
     Above,
     Answered,
     Unread,
@@ -286,16 +306,11 @@ fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
             posted = Some(reader.post(&front.address, event));
             Ok::<(), io::Error>(())
         });
-        let posted = match posted {
-            None | Some(Err(Fault::Start | Fault::Home)) => return End::Unsent,
-            Some(Err(_)) => return End::Unread,
-            Some(Ok(posted)) => posted,
-        };
-        match posted.status {
-            Some(0) if accepted(&posted.output) => End::Accepted,
-            Some(forward::REFUSED) if refused(&posted.error) => End::Refused,
-            Some(0 | forward::REFUSED) => End::Answered,
-            _ => End::Unread,
+        match posted {
+            None | Some(Err(Fault::Start | Fault::Home)) => End::Unsent,
+            Some(Ok((Some(0), output))) if accepted(&output) => End::Accepted,
+            Some(Ok((Some(0 | forward::REFUSED), _))) => End::Answered,
+            Some(_) => End::Unread,
         }
     }
 }
@@ -315,8 +330,147 @@ fn accepted(output: &[u8]) -> bool {
     object(output).is_some_and(|told: Answer| (told.status, told.answer.v) == (202, 1))
 }
 
-fn refused(error: &[u8]) -> bool {
-    let lines = error.split_inclusive(|byte| *byte == b'\n');
-    let mut told = lines.filter(|line| line.starts_with(ERROR));
-    told.next() == Some(REFUSED_LINE) && told.next().is_none()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "tod-carry 1 https://front.invalid/stage test-1\n";
+
+    struct Source<R> {
+        bytes: R,
+        largest: usize,
+        taken: usize,
+    }
+
+    impl<R: Read> Read for Source<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let taken = self.bytes.read(buffer)?;
+            self.largest = self.largest.max(buffer.len());
+            self.taken += taken;
+            Ok(taken)
+        }
+    }
+
+    type Found = (Result<(u64, Ruling), &'static str>, usize, usize);
+
+    fn found(bytes: impl Read, piece: usize, files: &[&str]) -> Found {
+        let front = Front {
+            address: "https://front.invalid/stage".to_owned(),
+            region: "test-1".to_owned(),
+        };
+        let files: Vec<OsString> = files.iter().map(OsString::from).collect();
+        let mut source = Source {
+            bytes,
+            largest: 0,
+            taken: 0,
+        };
+        let read = read(&mut source, [piece, LINE], &front, &files);
+        (read, source.largest, source.taken)
+    }
+
+    fn accepted(digit: char, path: &str) -> String {
+        format!("202 {} {path}\n", digit.to_string().repeat(64))
+    }
+
+    fn rulings<const N: usize>(due: [(&str, Option<char>); N]) -> Ruling {
+        let digest = |digit: char| digit.to_string().repeat(64);
+        due.map(|(path, digit)| (path.to_owned(), digit.map(digest)))
+            .into()
+    }
+
+    #[test]
+    fn a_read_in_pieces_keeps_the_newest_ruling_of_each_listed_path() {
+        let record = [
+            HEAD,
+            &accepted('1', "a.json"),
+            &accepted('2', "b.json"),
+            &accepted('3', "\u{e9}/\u{e9}.json"),
+            "over 1048577 c.json\n",
+            &accepted('4', "a.json"),
+            &accepted('5', "b.json"),
+            &accepted('6', "c.json"),
+            "over 1048578 c.json\n",
+        ]
+        .concat();
+        let whole = record.len() as u64;
+        for piece in [1, 7, 16, PIECE] {
+            let files = ["a.json", "c.json", "d.json", "\u{e9}/\u{e9}.json"];
+            let kept = [
+                ("a.json", Some('4')),
+                ("c.json", None),
+                ("\u{e9}/\u{e9}.json", Some('3')),
+            ];
+            let (read, largest, taken) = found(record.as_bytes(), piece, &files);
+            assert_eq!(read, Ok((whole, rulings(kept))), "{piece}");
+            assert_eq!((largest, taken), (piece, record.len()));
+            let (read, ..) = found(record.as_bytes(), piece, &["b.json"]);
+            let due = rulings([("b.json", Some('5'))]);
+            assert_eq!(read, Ok((whole, due)), "the control: a listing of b.json");
+        }
+    }
+
+    #[test]
+    fn what_a_read_keeps_of_many_lines_follows_the_listing() {
+        let mut record = HEAD.to_owned();
+        for at in 0..10_000 {
+            record += &accepted('7', &format!("{}.json", at % 5_000));
+        }
+        let whole = record.len() as u64;
+        let (read, largest, taken) = found(record.as_bytes(), 16, &["17.json", "x.json"]);
+        assert_eq!(read, Ok((whole, rulings([("17.json", Some('7'))]))));
+        assert_eq!((largest, taken), (16, record.len()));
+        let names: Vec<String> = (0..5_000).map(|at| format!("{at}.json")).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        let (read, ..) = found(record.as_bytes(), 16, &names);
+        let kept = read.map(|(_, ruling)| ruling.len());
+        assert_eq!(kept, Ok(5_000), "the control: a listing of each path");
+    }
+
+    #[test]
+    fn a_complete_line_of_an_unlisted_path_is_validated() {
+        let good = accepted('1', "b.json");
+        for (outcome, due) in [("202", Ok(1)), ("400", Err(UNRECORDED))] {
+            let line = good.replacen("202", outcome, 1);
+            let record = [HEAD, &line, &accepted('2', "a.json")].concat();
+            let (read, ..) = found(record.as_bytes(), 16, &["a.json"]);
+            assert_eq!(read.map(|(_, ruling)| ruling.len()), due, "{outcome}");
+        }
+    }
+
+    #[test]
+    fn a_line_past_the_bound_ends_the_read_within_one_piece_of_it() {
+        assert_eq!(LINE, 8_260);
+        for head in ["", HEAD] {
+            let long = head.as_bytes().chain(io::repeat(b'x').take(1 << 20));
+            let due = (Err(UNRECORDED), 16, head.len() + 8_272);
+            assert_eq!(found(long, 16, &[]), due, "517 pieces of the long line");
+        }
+        let path = "x".repeat(8_185);
+        for (path, due) in [
+            (format!("{path}.json"), Ok(HEAD.len() + LINE)),
+            (format!("{path}x.json"), Err(UNRECORDED)),
+        ] {
+            let record = HEAD.to_owned() + &accepted('1', &path);
+            let (read, ..) = found(record.as_bytes(), 16, &[]);
+            let whole = read.map(|(whole, _)| whole as usize);
+            assert_eq!(whole, due, "a path of {} bytes", path.len());
+        }
+    }
+
+    #[test]
+    fn a_tail_with_no_line_end_is_no_part_of_the_whole_lines() {
+        let whole = HEAD.to_owned() + &accepted('1', "a.json");
+        for (whole, kept) in [("", 0), (HEAD, 0), (whole.as_str(), 1)] {
+            for (tail, read) in [(1, true), (17, true), (LINE, true), (LINE + 1, false)] {
+                let mut record = whole.as_bytes().to_vec();
+                record.resize(whole.len() + tail - 1, b'x');
+                record.push(0xc3);
+                let due = read.then_some((whole.len() as u64, kept));
+                let (read, ..) = found(record.as_slice(), 16, &["a.json"]);
+                let read = read.map(|(whole, ruling)| (whole, ruling.len()));
+                assert_eq!(read, due.ok_or(UNRECORDED), "a tail of {tail} bytes");
+            }
+        }
+    }
 }

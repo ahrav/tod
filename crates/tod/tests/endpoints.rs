@@ -4472,10 +4472,11 @@ mod held_words_go_through_the_front {
 
             fn client(&self, reply: impl Fn(&[u8]) -> Told + Send + Sync + 'static) -> Client {
                 let root = self.front.dir.root().to_path_buf();
+                let scratch = self.front.scratch.root().to_path_buf();
                 let marker = format!("{}\n", self.front.marker);
                 Client {
                     program: root.join("carrier"),
-                    scratch: self.front.scratch.root().to_path_buf(),
+                    scratch: scratch.clone(),
                     deadline: LIMIT,
                     wait: Box::new(move |ended, deadline| {
                         assert_eq!(deadline, LIMIT);
@@ -4494,7 +4495,16 @@ mod held_words_go_through_the_front {
                         fs::write(root.join("output"), output).expect("the client's output");
                         writeln!(pipe, "{status}").expect("the client's end");
                         drop(pipe);
-                        ended.within(Duration::MAX)
+                        let ended = ended.within(Duration::MAX);
+                        let mut files = Vec::new();
+                        support::files_under(&scratch, &mut files);
+                        assert_eq!(files.len(), 2, "the model and the copy: {files:?}");
+                        for file in files {
+                            let held = fs::read(&file).expect("a file of the home");
+                            let held = String::from_utf8_lossy(&held);
+                            assert!(!held.contains(marker.trim_end()), "{}", file.display());
+                        }
+                        ended
                     }),
                 }
             }
@@ -4637,65 +4647,65 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
-        fn a_400_of_the_door_retires_its_file_as_refused() {
-            let (sender, case) = (Sender::new(), Case::new("carry-refused"));
+        fn a_refusal_leaves_its_file_and_the_next_pass_posts_it_again() {
+            fn told(status: u16, body: &str) -> Told {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                coded(body["code"].as_str().unwrap_or(&status.to_string()))
+            }
+            const BYTES: &[u8] = b"no event\xff";
+            let case = Case::new("carry-refused");
             let served = Served::new(&case, &StoreClock::at(START), quiet());
-            let bytes = b"no event\xff";
-            sender.file("a.json", bytes);
-            let (address, client) = (served.address, Arc::clone(&served.client));
-            let door = move |sent: &[u8]| {
-                let answer = support::exchange(address, &client, &post("/v1/intake", sent));
-                assert_eq!((sent, answer.as_slice()), (&bytes[..], REFUSED));
-                coded("400")
-            };
-            assert_eq!(
-                sender.ran(sender.client(door)),
-                ran([1, 0, 1, 0, 1, 0], None)
-            );
-            let record = HEAD.to_owned() + &line("400", bytes, "a.json");
-            assert_eq!(sender.recorded(), record);
-            assert_eq!(sender.pass(0, taken), ran([1, 1, 0, 0, 0, 0], None));
-            assert_eq!(sender.recorded(), record);
+            let rows = [
+                ("the door's 400", 400, ""),
+                ("a 400 with an empty object", 400, "{}"),
+                ("a 403 with the code 400", 403, r#"{"code":"400"}"#),
+                ("a 503 with the code 400", 503, r#"{"code":"400"}"#),
+            ];
+            for (name, status, body) in rows {
+                assert_eq!(told(status, body), coded("400"), "{name}: the same line");
+                let sender = Sender::new();
+                sender.file("a.json", BYTES);
+                sender.file("b.json", b"b");
+                let record = HEAD.to_owned() + &line("202", b"b", "b.json");
+                for due in [[2, 0, 2, 1, 0, 1], [2, 1, 1, 0, 0, 1]] {
+                    let (address, client) = (served.address, Arc::clone(&served.client));
+                    let client = sender.client(move |sent| {
+                        if sent != BYTES {
+                            return taken(sent);
+                        }
+                        if body.is_empty() {
+                            let sent = post("/v1/intake", sent);
+                            assert_eq!(support::exchange(address, &client, &sent), REFUSED);
+                        }
+                        told(status, body)
+                    });
+                    let due = ran(due, Some(REFUSED_TEXT));
+                    assert_eq!(sender.ran(client), due, "{name}");
+                    assert_eq!(sender.recorded(), record, "{name}: no line for the file");
+                }
+                assert_eq!(sender.front.starts(), 3, "{name}: two calls for the file");
+                let due = ran([2, 1, 1, 1, 0, 0], None);
+                assert_eq!(sender.pass(1, taken), due, "the control: a 202 retires it");
+                sender.finish();
+            }
             served.close();
             case.finish();
-            sender.finish();
         }
 
         #[test]
         fn every_other_outcome_leaves_its_file_and_an_end_with_no_answer_ends_the_pass() {
-            fn told(text: &str) -> Told {
-                let refusal = String::from_utf8(coded("400")?.2).expect("UTF-8");
-                Some((
-                    "254",
-                    Vec::new(),
-                    text.replace("{400}", &refusal).into_bytes(),
-                ))
-            }
             fn ending(status: &'static str) -> Told {
                 let accepted = br#"{"status":202,"answer":{"v":1}}"#;
                 Some((status, accepted.to_vec(), coded("400")?.2))
             }
             type Row = (&'static str, fn() -> Told);
-            let answers: [Row; 15] = [
+            let answers: [Row; 13] = [
                 ("403", || coded("403")),
                 ("429", || coded("429")),
                 ("503", || coded("503")),
                 ("a front's own 400", || coded("BadRequestException")),
-                ("a 400 with a message", || {
-                    let line = String::from_utf8(coded("400")?.2).expect("UTF-8");
-                    Some((
-                        "254",
-                        Vec::new(),
-                        line.replace(":\n", ": no\n").into_bytes(),
-                    ))
-                }),
-                ("a 400 inside a message", || {
-                    told(
-                        "aws: [ERROR]: An error occurred (403) when calling the Intake operation: {400}",
-                    )
-                }),
-                ("a 400 ahead of another error", || {
-                    told("{400}aws: [ERROR]: another error\n")
+                ("no text at status 254", || {
+                    Some(("254", Vec::new(), Vec::new()))
                 }),
                 ("200", || answered(br#"{"status":200,"answer":{"v":1}}"#)),
                 ("v 2", || answered(br#"{"status":202,"answer":{"v":2}}"#)),
@@ -4798,38 +4808,10 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
-        fn a_door_line_that_differs_by_white_space_leaves_its_file() {
-            fn spaced(end: &str) -> Told {
-                let line = String::from_utf8(coded("400")?.2).expect("UTF-8");
-                Some(("254", Vec::new(), line.replace(":\n", end).into_bytes()))
-            }
-            let rows = [
-                ("a space", ": \n"),
-                ("a tab", ":\t\n"),
-                ("a carriage return", ":\r\n"),
-            ];
-            let sender = Sender::new();
-            sender.file("a.json", b"a");
-            for (name, end) in rows {
-                let found = sender.ran(sender.client(move |_| spaced(end)));
-                let due = ran([1, 0, 1, 0, 0, 1], Some(REFUSED_TEXT));
-                assert_eq!(found, due, "{name} ahead of the line's end");
-                assert_eq!(sender.recorded(), HEAD, "{name}: no line for the file left");
-            }
-            let door = sender.pass(1, |_| coded("400"));
-            assert_eq!(
-                door,
-                ran([1, 0, 1, 0, 1, 0], None),
-                "the control: the door's own line retires the file"
-            );
-            sender.finish();
-        }
-
-        #[test]
         fn the_clients_text_stands_in_no_stream_of_the_process() {
             let (_, module) = module_path!().split_once("::").expect("the module's path");
             for case in [
-                "a_400_of_the_door_retires_its_file_as_refused",
+                "a_refusal_leaves_its_file_and_the_next_pass_posts_it_again",
                 "every_other_outcome_leaves_its_file_and_an_end_with_no_answer_ends_the_pass",
             ] {
                 let binary = std::env::current_exe().expect("the test binary");
@@ -5077,6 +5059,10 @@ mod held_words_go_through_the_front {
             assert_eq!(sender.pass(1, taken), ran([2, 1, 1, 1, 0, 0], None));
             let changed = whole + &line("202", b"changed", "b.json");
             assert_eq!(sender.recorded(), changed);
+            let long = [changed.as_bytes(), &[b'x'; 8_260]].concat();
+            fs::write(sender.record(), long).expect("a cut line of more than one piece");
+            assert_eq!(sender.pass(0, taken), ran([2, 2, 0, 0, 0, 0], None));
+            assert_eq!(sender.recorded(), changed, "the long tail cut off");
             fs::remove_file(sender.record()).expect("the record moved away");
             assert_eq!(sender.pass(2, taken), ran([2, 0, 2, 2, 0, 0], None));
             assert_eq!(sender.mode(), 0o600, "a record made where none stood");
@@ -5124,6 +5110,49 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn the_longest_path_that_an_open_takes_is_posted_once_and_a_longer_one_is_left() {
+            let sender = Sender::new();
+            let top = sender.events.join("t".repeat(200));
+            let mut path = top.clone();
+            let left = |path: &Path| 4_095 - path.as_os_str().len();
+            while left(&path) > 256 {
+                path.push("d".repeat(200));
+            }
+            path.push("f".repeat(left(&path) - 6) + ".json");
+            assert_eq!(path.as_os_str().len(), 4_095);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("the directories");
+            fs::write(&path, b"a").expect("an event file");
+            assert_eq!(sender.pass(1, taken), ran([1, 0, 1, 1, 0, 0], None));
+            let listed = path.strip_prefix(&sender.events).expect("a listed path");
+            let record = HEAD.to_owned() + &line("202", b"a", listed.to_str().expect("UTF-8"));
+            assert_eq!(sender.recorded(), record);
+            assert_eq!(sender.pass(0, taken), ran([1, 1, 0, 0, 0, 0], None));
+            fs::rename(&top, sender.events.join("t".repeat(201))).expect("one byte more");
+            let due = ran([1, 0, 0, 0, 0, 1], Some(NOTHING));
+            assert_eq!(sender.pass(0, taken), due, "listed, and no open takes it");
+            assert_eq!(sender.recorded(), record);
+            sender.finish();
+        }
+
+        #[test]
+        fn a_front_longer_than_the_bound_of_a_line_reads_its_own_record() {
+            let sender = Sender::new();
+            sender.file("big.json", &vec![b'x'; BOUND + 1]);
+            let address = format!("{ADDRESS}/{}", "x".repeat(8_260));
+            for due in [[1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 0, 0]] {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let names = [Some(address.clone().into()), Some(REGION.into())];
+                let client = sender.client(taken);
+                let exit = carry(&sender.events, names, client, &mut out, &mut err);
+                let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
+                assert_eq!((exit, out, err), ran(due, None));
+            }
+            let due = unrun("the record did not read");
+            assert_eq!(sender.pass(0, taken), due, "a pass under a shorter front");
+            sender.finish();
+        }
+
+        #[test]
         fn a_record_of_another_form_another_front_or_another_pass_makes_no_call() {
             const UNRECORDED: &str = "the record did not read";
             let sender = Sender::new();
@@ -5143,6 +5172,9 @@ mod held_words_go_through_the_front {
                 String::new(),
                 format!("202 {digest}"),
                 format!("200 {digest} a.json"),
+                format!("400 {digest} a.json"),
+                format!("202 {} gone.json", &digest[1..]),
+                format!("202 {digest} {}.json", "x".repeat(8_186)),
                 format!("202 {} a.json", digest.to_uppercase()),
                 format!("202 {} a.json", &digest[1..]),
                 format!("202  {digest} a.json"),
@@ -5162,6 +5194,9 @@ mod held_words_go_through_the_front {
                 "tod-carry 1 https://front.invalid/stage\n",
             ] {
                 stands(first.as_bytes(), UNRECORDED);
+            }
+            for ahead in [HEAD, ""] {
+                stands(&[ahead.as_bytes(), &[b'x'; 8_261]].concat(), UNRECORDED);
             }
             for (one, other) in [("/stage", "/other"), ("test-1", "test-2")] {
                 let cut = HEAD.replace(one, other) + "202";
