@@ -1423,6 +1423,9 @@ fn the_operator_s_status_shows_the_reservation_of_a_call_in_flight_and_its_charg
     let (client, [mut called, mut gate]) = waiting(&keys);
     let (door, kept) = (Door::new(&keys), Kept::default());
     let mut calls = called.try_clone().expect("the pipe");
+    let open = gate
+        .try_clone()
+        .expect("a gate that stays open to a late reader");
     let asking = std::thread::spawn(move || {
         let (mut seen, mut word) = (Vec::new(), [0]);
         while seen.len() < 2 && calls.read_exact(&mut word).is_ok() && word == *b"\n" {
@@ -1440,6 +1443,7 @@ fn the_operator_s_status_shows_the_reservation_of_a_call_in_flight_and_its_charg
     let root = service.case.root();
     let status = configured::entry(root, host, &client.program(), names);
     assert_eq!(status, 0);
+    drop(open);
     called.write_all(b"x").expect("a word that ends the thread");
     let mut seen = asking.join().expect("the lines of each call");
     seen.extend(taken(&kept));

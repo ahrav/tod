@@ -103,6 +103,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_put: Mutex::new(None),
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
@@ -184,6 +185,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_put: Mutex::new(None),
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
@@ -391,6 +393,8 @@ fn loses_its_settle(hand: &mut Hand) {
 struct PutLog {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
+    /// The next `put` of the armed bytes fails, once.
+    fail_put: Mutex<Option<&'static [u8]>>,
     fail_get: AtomicBool,
     /// `fail_get` takes precedence and leaves `miss_get` armed. The next `get` or `get_within` that reaches
     /// `miss_get` consumes the flag and answers that the store holds no blob.
@@ -444,6 +448,15 @@ impl PutLog {
 impl BlobStore for PutLog {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         locked(&self.puts).push(bytes.to_vec());
+        if locked(&self.fail_put)
+            .take_if(|armed| *armed == bytes)
+            .is_some()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "an armed failure of put",
+            ));
+        }
         self.inner.put(compartment, bytes)
     }
 
@@ -3207,38 +3220,6 @@ mod dead_holds {
         }
     }
 
-    /// `Unput` refuses the put of the class word `unknown`.
-    struct Unput(Arc<dyn BlobStore>);
-
-    impl BlobStore for Unput {
-        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-            if bytes == b"unknown" {
-                return Err(PortError::new(PortErrorKind::Unavailable, "a refused put"));
-            }
-            self.0.put(compartment, bytes)
-        }
-
-        fn get(
-            &self,
-            compartment: CompartmentId,
-            hash: &ContentHash,
-        ) -> Result<Option<Vec<u8>>, PortError> {
-            self.0.get(compartment, hash)
-        }
-    }
-
-    fn unputting(world: &World, hand: &mut Hand, policy: &ProviderPolicy) {
-        let own = world.rig.ports.worker();
-        own.clock().set(world.rig.observer().now().unwrap());
-        let mut ports = own.ports();
-        ports.record_store = hand.store.clone();
-        ports.blob_store = Arc::new(Unput(ports.blob_store.clone()));
-        let limits = RunLimits::new(64, LONG, PageLimit::new(16).unwrap());
-        let sources = vec![world.rig.source.clone()];
-        let worker = Worker::new(ports, hand.runner.clone(), sources, limits).unwrap();
-        hand.worker = worker.with_provider(policy.clone(), Cost::from_billionths(0));
-    }
-
     #[test]
     fn a_settle_at_the_bound_that_fails_ends_the_pass_with_each_hold_and_no_entry() {
         let name = "a_settle_at_the_bound_that_fails_ends_the_pass_with_each_hold_and_no_entry";
@@ -3262,7 +3243,7 @@ mod dead_holds {
             let mut third = caller(&world, &policy, &[]);
             let store = third.store.clone();
             if leg == "put" {
-                unputting(&world, &mut third, &policy);
+                *locked(&third.puts.fail_put) = Some(b"unknown");
             }
             assert_eq!(third.did(), PassKind::Claimed);
             if leg == "clock" {
@@ -3299,6 +3280,29 @@ mod dead_holds {
             requests.sort_unstable();
             assert_eq!(named, requests.iter().collect::<Vec<_>>(), "{leg}");
         }
+    }
+
+    #[test]
+    fn the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it() {
+        let name = "the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + draws.between(0, 1 << 20));
+        let cut = world.task("cut");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let run = run_of(&world, cut);
+        world.rig.kernel.cancel_task(cut).unwrap();
+        world.at(START + 60_000);
+        let starts = world.task("starts");
+        let _second = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (quote(&bodies[0]), vec![]));
+        let faults = entries(&world, cut, TraceLabel::Fault);
+        let seen: Vec<_> = faults.iter().map(|one| (one.run, one.cost)).collect();
+        assert_eq!(seen, [(run, Cost::from_billionths(quote(&bodies[0])))]);
+        assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
     }
 
     #[test]

@@ -95,7 +95,6 @@ pub struct Spooled {
     pub records_layout: i64,
 }
 
-/// `projects` pairs each project name with its source reading. `status` appends one output line per `spends` entry.
 pub type Projects = Option<(Vec<(String, Spooled)>, Vec<String>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

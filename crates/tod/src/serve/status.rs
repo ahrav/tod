@@ -1,12 +1,13 @@
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
-use tod_core::records::{Cost, FORM_LEVEL, Key, Position, Scope, ScopeId, SourceId};
+use tod_core::records::{FORM_LEVEL, Key, Position, Scope, SourceId};
 use tod_intake_spool::IntakeSpool;
 
 use super::health::Failure;
 use super::run::POSITIONS;
 use super::setup::{read_root_of, source};
 use crate::operator::{Projects, Spooled};
+use crate::triage::projects::alias;
 use crate::triage::route::Source;
 
 pub const LOW: u64 = POSITIONS / 2;
@@ -44,15 +45,12 @@ pub fn projects(
     failure: impl Fn(&SourceId) -> Failure,
 ) -> Projects {
     let (listed, triage) = (super::projects::admitted(records)?, Source::Triage.id());
-    let capped = |scope: &Scope| (scope.id, scope.budget.cap());
-    let scopes = listed.stored.iter().map(|(_, scope)| capped(scope));
-    let scopes: Vec<_> = scopes.collect();
     let named = listed.named()?;
     let root = read_root_of(records, &triage).ok()?;
-    let root = root.map(|(_, root)| spend(records, &triage, capped(&root)));
-    let own = named.iter().zip(scopes).map(|((name, source), scope)| {
-        let line = spend(records, source, scope)?;
-        Some(format!("{line} project={name}"))
+    let root = root.map(|(_, root)| spend(records, &triage, &root));
+    let own = listed.stored.iter().map(|(cursor, scope)| {
+        let line = spend(records, &cursor.source, scope)?;
+        Some(format!("{line} project={}", alias(scope)?))
     });
     let spends = root.into_iter().chain(own).collect::<Option<_>>()?;
     let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
@@ -60,22 +58,19 @@ pub fn projects(
 }
 
 /// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.
-fn spend(
-    records: &dyn RecordStore,
-    source: &SourceId,
-    (scope, cap): (ScopeId, Cost),
-) -> Option<String> {
-    let row = records.get(&Key::Spend(scope)).ok()?;
+fn spend(records: &dyn RecordStore, source: &SourceId, scope: &Scope) -> Option<String> {
+    let row = records.get(&Key::Spend(scope.id)).ok()?;
     let (settled, sum) = match row.map(Versioned::into_record) {
         None => (0, 0),
         Some(Record::Spend(row)) => (row.settled.billionths(), row.sum()?.billionths()),
         Some(_) => return None,
     };
     Some(format!(
-        "spend source={} scope={scope} settled_billionths={settled} reserved_billionths={} cap_billionths={}",
+        "spend source={} scope={} settled_billionths={settled} reserved_billionths={} cap_billionths={}",
         crate::render::escape(source.as_str()),
+        scope.id,
         sum - settled,
-        cap.billionths()
+        scope.budget.cap().billionths()
     ))
 }
 

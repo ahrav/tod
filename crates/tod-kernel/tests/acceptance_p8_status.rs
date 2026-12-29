@@ -273,15 +273,20 @@ mod budget_alerts {
             let source = source.clone();
             StandingAlert::new(Alert::StaleIntake { source, onset }, false)
         };
-        let others = [of(&world.rig.source), of(&stale)];
+        let source = world.rig.source.clone();
+        let threshold = world.cursor(&source).pending_after_ms;
+        world.pending(&source, "old", world.ago(threshold + 1));
+        let onset = world.ago(1);
+        let old = StandingAlert::new(Alert::OldWork { source, onset }, false);
+        let others = [of(&world.rig.source), old, of(&stale)];
         assert!(world.rig.source < shared && shared < stale, "the order");
         assert_eq!(world.status().alerts, others, "ahead of a denial");
 
         denied(&world, &lease);
         denied(&world, &lease);
         let budget = StandingAlert::new(alert(&world, scope), true);
-        let [first, last] = others.clone();
-        let listed = [first, budget, last];
+        let [first, old, last] = others.clone();
+        let listed = [first, old, budget, last];
         let commits = world.commits();
         for word in ["behind the denials", "a second read"] {
             assert_eq!(world.status().alerts, listed, "{word}");
@@ -293,7 +298,7 @@ mod budget_alerts {
         assert_eq!(world.status().alerts, others, "the scope row's new version");
         denied(&world, &lease);
         let again = StandingAlert::new(alert(&world, scope), true);
-        assert_eq!(world.status().alerts[1], again, "a denial at that version");
+        assert_eq!(world.status().alerts[2], again, "a denial at that version");
     }
 
     #[test]
@@ -304,7 +309,7 @@ mod budget_alerts {
         assert_eq!(world.status().alerts, [], "no source names the child");
         let under = world.source("under", child);
         let budget = StandingAlert::new(alert(&world, child), true);
-        assert_eq!(world.status().alerts, slice(&budget));
+        assert_eq!(world.status().alerts, [budget]);
 
         let mut row = world
             .rig
@@ -316,10 +321,6 @@ mod budget_alerts {
         let status = world.status();
         assert_eq!(status.alerts, [], "a chain that the walk cannot resolve");
         assert_eq!(find(&status, &under).state, SourceState::Quiet);
-    }
-
-    const fn slice(alert: &StandingAlert) -> &[StandingAlert] {
-        std::slice::from_ref(alert)
     }
 }
 

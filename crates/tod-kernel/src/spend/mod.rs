@@ -251,8 +251,9 @@ impl Kernel {
                 judged => judged?,
             };
             match judged {
-                Some((_, Some(request))) => {
-                    self.settle_unended(task.scope, &hold, lease, &request)?;
+                Some((charge, Some(request))) => {
+                    let dead = Settlement::Dead(&hold, lease);
+                    self.settle_unended(task.scope, &dead, charge, &request)?;
                 }
                 Some((charge, None)) => {
                     self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
@@ -263,20 +264,19 @@ impl Kernel {
         Ok(())
     }
 
-    /// `settle_unended` settles `hold` at `hold.amount` and puts one `TraceLabel::Fault` entry at that cost in the same
-    /// commit. The entry's one input is `Key::TraceEntry(request.id)`. Where `settled_row` returns `None`,
+    /// `settle_unended` commits the `charge` settlement and the `ModelFault::Unknown` trace entry for `request`
+    /// atomically. The entry's one input is `Key::TraceEntry(request.id)`. Where `settled_row` returns `None`,
     /// `settle_unended` returns `Ok(())` and skips the commit. See
     /// `docs/decisions/665-tod-status-prints-each-scope-s-spend-and-a-dead-call-s-charg.md`.
     fn settle_unended(
         &self,
         scope: ScopeId,
-        hold: &Hold,
-        lease: &Lease,
+        dead: &Settlement<'_>,
+        charge: Cost,
         request: &TraceEntry,
     ) -> Result<(), KernelError> {
-        let dead = Settlement::Dead(hold, lease);
         self.attempt(|| {
-            let Some(row) = self.settled_row(scope, &dead, hold.amount)? else {
+            let Some(row) = self.settled_row(scope, dead, charge)? else {
                 return Ok(Plan::Done(()));
             };
             let word = ModelFault::Unknown.as_str().as_bytes();
@@ -285,7 +285,7 @@ impl Kernel {
                 id: self.mint(TraceId::mint)?,
                 kind: TraceLabel::Fault.kind(),
                 payload_ref: PayloadRef::Stored(stored.map_err(unavailable)?),
-                cost: hold.amount,
+                cost: charge,
                 inputs: vec![Key::TraceEntry(request.id)],
                 created_at: self.now()?,
                 ..request.clone()

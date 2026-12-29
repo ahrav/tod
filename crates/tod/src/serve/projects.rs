@@ -223,14 +223,14 @@ pub(super) fn admitted(records: &dyn RecordStore) -> Option<Listed> {
 }
 
 impl Listed {
-    pub(super) fn named(self) -> Option<Vec<(String, SourceId)>> {
+    pub(super) fn named(&self) -> Option<Vec<(String, SourceId)>> {
         let mut scopes = BTreeMap::new();
-        let named = |(cursor, scope): (SourceCursor, Scope)| {
-            let name = alias(&scope)?.to_owned();
+        let named = |(cursor, scope): &(SourceCursor, Scope)| {
+            let name = alias(scope)?.to_owned();
             let own = *scopes.entry(name.clone()).or_insert(scope.id) == scope.id;
-            own.then_some((name, cursor.source))
+            own.then(|| (name, cursor.source.clone()))
         };
-        self.stored.into_iter().map(named).collect()
+        self.stored.iter().map(named).collect()
     }
 }
 

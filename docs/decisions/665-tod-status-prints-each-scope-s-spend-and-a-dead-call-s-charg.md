@@ -29,7 +29,8 @@ spend source=<label> scope=<scope id> settled_billionths=<n> reserved_billionths
 
 - `<scope id>` is the text of 32 hexadecimal digits that a budget alert's line prints as its subject.
 - A root with no `triage` pair prints none of them, and so does a root that no service made. Every landed line keeps its
-  bytes and its place.
+  bytes and its place. A damaged store whose `triage` cursor names no sound root scope, and which holds no project, counts as
+  a root with no pair.
 - A read of a row that fails, and a row whose spend and holds sum past the range of an unsigned 64-bit integer, end the word
   with `tod status: the status read failed` at status 1 and nothing on standard output. A project that does not read, or a
   failed read of the root's cursor or scope, ends it in the same way.
@@ -75,7 +76,7 @@ alert kind=budget subject=<scope id> onset_ms=<the scope's creation> recorded=ye
   its making: the operator's pause and resume write the store's own scope.
 - A cursor whose chain the kernel cannot resolve gets no budget alert, and neither does a scope that no cursor names.
 
-## The roads on which a hold is settled at its whole amount
+## The roads on which a hold can be settled at its whole amount
 
 | The road | What the record gains |
 |---|---|
@@ -105,7 +106,8 @@ at the version read, under the starting lease's fence, and one `TraceEntry` unde
 
 - **One commit or none.** Where the put of the word, the read of the clock or the commit fails, or the fence refuses, the
   hold stands with no entry and the pass ends, as at a failed settle. The next start of the scope runs the pass again. Where
-  the row moved, the plan is made again from a fresh read.
+  the row moved, the plan is made again from a fresh read. A commit whose outcome is unknown ends the pass too, and it leaves
+  both the settled row and the entry or neither.
 - **The id is not the call's `fault` id.** A first worker that returns behind the bound still stores its answer at the call's
   own ids, so its answer is kept and no charge changes
   (`acceptance::p5::a_first_worker_that_settles_behind_the_bound_changes_no_charge`).
@@ -166,6 +168,9 @@ In `71-the-operator-s-value-types-stand-in-the-kernel.md`:
 
 - "`alerts` holds the pause's alert first, then each source's stale-intake and old-work alerts in name order." Behind a
   source's own alerts stands the budget alert of its scope, where the note stands and no earlier source gave it.
+- "then, for each condition that holds, a read of the note at its id, where an id out of range reads as not recorded." The note
+  of a budget alert is read for the scope of each cursor with no condition ahead of it. An alert of that kind with no note, or
+  with an id out of range, is left out.
 
 In `79-the-budget-alert-and-the-refusal-denied-budget.md`:
 
@@ -185,6 +190,17 @@ In `241-a-dead-run-s-hold-is-left-standing.md`:
 - "So a reader classes a dead call from the trace alone: a `request` entry with no terminal entry may have been sent and
   billed, by at most its quote." It stands until a start settles the hold. Behind that settle an entry of the kind `fault`
   names the `request` as its input and holds the charge, at an id that is none of the call's own.
+
+In `241-a-provider-answer-is-stored-up-to-1-048-577-bytes.md`:
+
+- "Such an entry reads the same as a lost reply: both are a `fault` named `unknown`, charged the hold." The entry of a dead
+  call is a third `fault` with that word and that charge. Its id and its one input tell it apart.
+
+In `337-one-stand-at-the-restart-bound-keeps-one-note-and-one-alert.md`:
+
+- "The line keeps its bytes, `alert kind=restarts subject=<task id> onset_ms=<the task's creation time> recorded=yes|no`, and
+  states neither the count nor the time of the next grant; a figure in it returns with a ticket that changes `status`." This
+  ticket changes `status` and adds no such figure, so the figure stays open.
 
 In `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`:
 
@@ -221,6 +237,8 @@ In `528-what-the-mutation-runs-of-ticket-528-added.md`:
 
 In `563-a-call-s-end-entry-commits-with-the-settle-of-its-hold.md`:
 
+- "`Kernel::settled_row` in `crates/tod-kernel/src/spend/mod.rs` plans the row for the end commit and for `settle_applied`
+  alike." It plans the row for `Kernel::settle_unended` as well.
 - "A run's start still clears it at the entry's cost, so `Kernel::clear_dead_holds` and its class stay as they are." The class
   *settle lost* stands. The class *end unknown* gains its entry at the bound.
 - "In the last two the scope can pay the charge while the trace holds the `request` entry alone." It stands: the settle alone
@@ -250,10 +268,16 @@ In `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`:
   empty list, so on a root with projects it prints no project's `spool` line." It passes two empty lists, so it prints no
   `spend` line either.
 
+In `607-each-judgment-names-its-task-s-project-and-the-projects-whos.md`:
+
+- "`tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added." `replace-spool` alone keeps
+  it. `tod status` reads the same list by the two functions under it, `admitted` and `Listed::named`, since it needs each
+  project's scope beside its source. So it still gives no list where two scopes carry one name.
+
 In `627-a-first-configured-start-takes-a-fresh-root-a-typed-drain-an.md`:
 
 - "The first configured start stores `TOD_SPEND_CAP` for the life of the root, and the word prints no cap." The word prints the
-  cap of the root and of each project. It still prints nothing on a root that no configured start made, so what a unit is to
+  cap of the root and of each project. It still prints no cap on a root that no configured start made, so what a unit is to
   receive is compared with the record ahead of its first start, as that file says.
 - "`TOD_SPEND_CAP` is the deployment's bound on money and is meant to hold across a restore, and no operator's word prints a
   root's spend or carries it onto a laid root." The word prints the spend of a root. No word carries it onto a laid root.
@@ -266,7 +290,8 @@ This change writes no page of `docs/runbook/`. A later ticket of its pages takes
   the time of that read alone." The word at that point prints `cap_billionths=` in its line `spend source=triage`, so the
   cap that the root stored can be compared with the record there.
 - `a-start-refused-by-the-word-rows.md`, step 6: "No operator's word prints a root's spend or carries it onto a laid root." Its
-  first half ends. The spend of the root moved aside and that of the laid root can both be read by the word.
+  first half ends. The word prints the spend of the laid root. It prints that of the root moved aside only where that root
+  opens, and the page's lines say on which refused roots no word is run.
 - `a-first-configured-start-on-a-fresh-root.md`, point 10: "**Alerts** are read beside a running service at the operator's
   endpoint." It stands, and a budget alert is among them. No page names that alert yet.
 
@@ -274,7 +299,7 @@ This change writes no page of `docs/runbook/`. A later ticket of its pages takes
 
 - `dead_holds` of `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the entry member by member with a kill at its
   commit, the four roads that gain none, a failed put, a failed clock and a refused fence, a row that moved, two holds at one
-  position, and the sum over a scope.
+  position, a settle by another task's start, and the sum over a scope.
 - `budget_alerts` of `crates/tod-kernel/tests/acceptance_p8_status.rs` holds where the alert is listed and where it is not.
 - `crates/tod/tests/start/intake_paths.rs` holds the lines on both roads, a call held open by the client, rows that do not
   read, a call denied at a share, and a root with no `triage` pair.
@@ -283,6 +308,17 @@ This change writes no page of `docs/runbook/`. A later ticket of its pages takes
 
 No case stands under a judged prefix. One landed case changed: `the_word_status_lists_each_project_of_a_stopped_root_and_raises_its_alert`
 of `crates/tod/tests/start/projects.rs` counts four lines with a project's label, where it counted three.
+
+## Rustdoc that this entry holds
+
+The builders' comment check refused the wordings of four comments, so this entry holds what they leave out.
+
+- `Kernel::status`: `alerts` holds a source's budget alert behind its old work, where the note stands, and once for each scope.
+- `operator::Projects`: the first list pairs each project's name with its source reading. The second holds the `spend` lines,
+  which `status` prints where `Beside::spooled` is set. `None` ends the word with `the status read failed`.
+- `Kernel::clear_dead_holds`: a failed put of the class word ends the pass, as a failed read or commit does.
+- `serve::status::projects` reads the root by `read_root_of` behind the listing's own read of it. The listing takes a failed
+  read of the root for an absent one, which would leave out the root's line with status 0 on a root with no project.
 
 ## The ruling
 
