@@ -27,9 +27,9 @@ in this crate goes to `tests/support/` in the same way.
 **Each writer of `each_end_of_an_operator_child_reads_as_its_status_or_its_fault` has a pipe that no earlier child has
 open.** The case of `crates/tod-reference-reader/tests/reads.rs` plays six rows and one later answer through the pipe
 `pipes/operator`. In the fifth row the output passes `OPERATOR_BOUND`, so the reader takes the bound and one byte and
-kills the shell that it started. The shell's `cat` is a child of the shell, which the reader does not reap. It can live
-on for a moment with the pipe open and take bytes of the sixth row's writer. The sixth row then reads fewer bytes than
-its writer sent, and its verdict `Fault::Long` is lost.
+kills the shell that it started. That kill reaches the shell alone. The shell's `cat`, which is no child of the reader,
+can live on for a moment with the pipe open and take bytes of the sixth row's writer. The sixth row then reads fewer
+bytes than its writer sent, and its verdict `Fault::Long` is lost.
 
 The case unlinks the name `pipes/operator` and makes a new pipe there ahead of each writer. An earlier `cat` keeps the
 pipe that it opened, and the name gives the new one. The stand-in's text, `OPERATOR_BOUND` and every expected value stay
@@ -57,6 +57,8 @@ first passage is on `Play::call`:
   sets the count to `2^32 - 2` at place 1, makes call `2^32 - 1` and requires `(1 << 32) | u32::MAX`.
 - Ticket 663 is the ticket of its own. `playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32`
   runs. It sets the count to `u32::MAX` and requires the panic at the next call.
+- Both cases keep their names, by which the entry of ticket 645 finds them. Each name is older than the bound: call
+  `2^32 - 1` is the last one below bit 32, and call `2^32`, the first to reach it, is the one refused.
 - The tool's rows of the refusal are `>` as `==`, as `<` and as `>=`. The first two fail the case of the refusal, and the
   third fails the case of the last call.
 

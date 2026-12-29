@@ -220,6 +220,7 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        #[cfg(target_os = "linux")]
         "fault full" => {
             let mut kept = Vec::new();
             let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -252,13 +253,14 @@ fn child() {
         }
         #[cfg(target_os = "linux")]
         "fault behind a full settle" => {
-            let held = Mutex::new((0_u8, None, Vec::new(), 0));
+            let held = Mutex::new((0_u8, None, Vec::new(), 0_isize));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+                let (clears, kept, filling, at_clear) = &mut *held;
                 match stop {
                     Stop::Cleared => {
-                        held.0 += 1;
-                        if held.0 == 2 {
+                        *clears += 1;
+                        if *clears == 2 {
                             let file = layout
                                 .data()
                                 .join("records")
@@ -268,16 +270,16 @@ fn child() {
                             connection
                                 .execute("DELETE FROM meta", [])
                                 .expect("the meta row is deleted");
-                            held.1 = Some(connection);
-                            held.2 = filled();
+                            *kept = Some(connection);
+                            *filling = filled();
                         }
-                        if held.0 >= 2 {
+                        if *clears >= 2 {
                             println!("\n@cleared full={}", full());
-                            held.3 = files();
+                            *at_clear = open_non_sockets();
                         }
                     }
-                    Stop::Written(_) if held.0 >= 2 => {
-                        println!("\n@written free={}", held.3 - files());
+                    Stop::Written(_) if *clears >= 2 => {
+                        println!("\n@written free={}", *at_clear - open_non_sockets());
                     }
                     _ => {}
                 }
@@ -352,6 +354,8 @@ fn child() {
                 Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
                     let set = setrlimit(7, &[0, limit[1]]) == 0;
                     lowered.store(set, std::sync::atomic::Ordering::SeqCst);
+                    // A soft descriptor limit of 0 leaves existing descriptors open and prevents new allocations.
+                    // Opening `/dev/null` tests whether the limit took effect.
                     let refused = std::fs::File::open("/dev/null").is_err();
                     println!("\n@cleared full={refused}");
                 }
@@ -560,26 +564,34 @@ fn filled() -> Vec<std::fs::File> {
     full
 }
 
+#[cfg(target_os = "linux")]
 const TABLE: usize = 256;
 
-/// `links` can inspect `/proc/self/fd` even when the descriptor table is full.
+/// `links` calls `read_link` directly on each numbered path under `/proc/self/fd` below `TABLE`, so it can inspect
+/// those descriptors even when the table is full.
+#[cfg(target_os = "linux")]
 fn links() -> Vec<std::path::PathBuf> {
     let link = |number| std::fs::read_link(format!("/proc/self/fd/{number}")).ok();
     (0..TABLE).filter_map(link).collect()
 }
 
-/// `full` allows one unreadable descriptor link per listener worker in its exhaustion test.
+/// `full` allows one unreadable descriptor link per listener worker in its exhaustion test. At the descriptor limit
+/// `TABLE`, which `capped` sets, it can return true with up to `WORKERS` free descriptor slots.
+#[cfg(target_os = "linux")]
 fn full() -> bool {
     TABLE - links().len() <= tod_listener_https::WORKERS
 }
 
+/// A listener worker that accepts a connection gains a socket, so `open_non_sockets` stays independent of the
+/// connections that arrive between two readings.
 #[cfg(target_os = "linux")]
-fn files() -> isize {
+fn open_non_sockets() -> isize {
     let socket = |link: &std::path::Path| link.to_string_lossy().starts_with("socket:");
     links().iter().filter(|link| !socket(link)).count() as isize
 }
 
-/// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
+/// `capped` limits `command` to `TABLE` open descriptors so `filled` reaches exhaustion within that bound and `links`
+/// inspects every number below the limit.
 #[cfg(target_os = "linux")]
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
