@@ -86,6 +86,10 @@ build that holds it.
   feature.
 - The same file: "The gate's command keeps its words, and the guide's sentence on it changes." The guide's command for
   the target `start` now names the features `agent` and `test-no-unit`.
+- The same file: "The gate's two nextest commands for the package `tod` build that binary with two feature sets at one
+  path, so they run one after the other in one target directory, never at one time." The guide now holds four feature
+  sets for that binary: the default one, `agent` with `test-no-unit`, `test-no-unit` alone and `agent` alone. The reason
+  holds for the four.
 - `545-a-session-of-a-real-program-runs-in-one-unit-behind-four-con.md`, the row "| the test variable at `1` | #513's
   hosting, whatever unit settings its words hold; no `names` frame is written or expected |". It holds under the feature
   for words with no unit settings. In every other build the variable at `1` reads as the next row, "any other value or
@@ -117,6 +121,9 @@ build that holds it.
   it." Each stands under the feature.
 - The same file, a limit: "A process that can start `tod peer` can set it and leave the unit settings out. The peer then
   hosts a session with no unit, as before this ticket." The limit ends in a build that ships.
+
+Decision files of other tickets also speak of a session under the test variable. What they say of it holds under the
+feature.
 
 **The nine assertions.** Earlier changes removed them from cases that the reads of packages 7 and 9 judge. The count is
 five assertions of package 7, rows 1 to 5, and four lines of package 9, row 6. Each is back as it stood, in the names of
