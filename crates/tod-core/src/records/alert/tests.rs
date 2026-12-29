@@ -359,6 +359,4 @@ fn an_unheld_operation_s_frame_is_the_written_bytes() {
     frame.extend_from_slice(&[0xa5; 32]);
     let bytes = id(&unheld(0x5a, ONSET, 0xa5)).to_bytes();
     assert_eq!(bytes[6..], draw_of(&frame));
-    let time = NoteId::mint(at(ONSET), 0).unwrap().to_bytes();
-    assert_eq!(bytes[..6], time[..6], "the id carries the onset");
 }

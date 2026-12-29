@@ -32,7 +32,8 @@ It looks notes up at the ids of its own five kinds, so it lists nothing for this
 and the service runs that caller. Behind the answer `PayloadMissing` the relay calls `Kernel::raise_unheld`. That function
 looks for the note, puts the text into the compartment's blob store and commits the note alone under `Expect::Absent`, with no
 fence and no check. Where the note stands it writes nothing. The relay drops its answer, so a failed put or commit changes
-neither the run's answer nor its end, and the next refused dispatch raises the note.
+neither the run's answer nor its end, and the next refused dispatch raises the note. A failure that quarantines the store's
+handle ends the loop as any store fault does, and the next refused dispatch then comes behind a restart.
 
 Reasons:
 
@@ -45,11 +46,11 @@ Reasons:
 
 ## The read
 
-`Kernel::unheld_alerts` answers the standing alerts of this kind. For each source cursor it reads the page of the first 64
-pending events by id, the earliest taken in first. It reads each task that such an event is bound to once, and passes over an
-absent task and one stored `Cancelled`. Of each other task it reads the operations by `IndexEntry::OperationTask`, and lists
-each one stored `Intended` or `Dispatched` whose note stands. An alert leaves the list where its operation is settled or its
-task is cancelled, with no wait for the event's retiring.
+`Kernel::unheld_alerts` answers the standing alerts of this kind, each as recorded. For each source cursor it reads the page
+of the first 64 pending events by id, the earliest taken in first. It reads each task that such an event is bound to once, and
+passes over an absent task and one stored `Cancelled`. Of each other task it reads the operations by
+`IndexEntry::OperationTask`, and lists each one stored `Intended` or `Dispatched` whose note stands. An alert leaves the list
+where its operation is settled or its task is cancelled, with no wait for the event's retiring.
 
 `Kernel::status` makes the same read over the cursors that it has read, behind the restart alerts. A status still makes one
 read of the source index and none of the claimable index. A failed read ends the status as a failed walk does.
@@ -73,9 +74,11 @@ last. While the list holds an alert and the file's last write reads `healthy`, t
 - *The file keeps its words and its reasons.* It reads `healthy`, and so does the `service` line of `tod status`.
 - *One reason.* Where the file reads `unhealthy` or `starting`, the document reads the file's word and reason.
 - *The word follows the read.* It starts at the first read behind the first refused dispatch, or at the first pass of a start
-  over a root that holds the note. It ends at the first read behind the settle or the cancel. It trails by a period and one
-  idle wait of 5 s at most. `tod status` reads the state at once.
-- *A read that fails keeps the document's last word.*
+  over a root that holds the note. It ends at the first read behind the settle or the cancel. It trails by a period,
+  the pass under way and one idle wait of 5 s, and by one more period for each failed read. `tod status` reads the state at
+  once.
+- *A read that fails keeps the document's last word.* A failure that quarantines the store's handle ends the loop as any store
+  fault does, and the file and the document then read `unhealthy` with `stores`.
 
 No reader in the repository stops or restarts on the document's `status`. The front relays the body unparsed, `tod status` and
 the runbook's steps read the file, and the deployment's cases and one page of the stress fixture read `healthy` on sound roots.
@@ -94,7 +97,8 @@ whose payload is not held". The kind of the line is `unheld`. The words are one 
   events; for each bound task one read of it and one paged read of its operations; a note's read for each of those stored
   `Intended` or `Dispatched`; in the loop, a read of the source index. No time is measured.
 - The alert tells a dispatch that was refused. It reads no payload, so an operation that no run has tried to send is a matter
-  of ticket 653's check alone. A step or a registration refused for an event's payload raises nothing here.
+  of ticket 653's check alone. An operation whose payload came back stays listed until a dispatch settles it or its task is
+  cancelled. A step or a registration refused for an event's payload raises nothing here.
 - The put of the text and the commit of the note are two acts. Where the commit fails, the text can stand in the blob store
   with no note that names it. The next refusal puts the same bytes again.
 
@@ -170,7 +174,7 @@ Each quoted text keeps its bytes where it stands. They were found by the words `
   operation. The service's own standard error still prints none.
 - The same file: "the alerts' raising and the health document's figures are reads that the document already shows as
   `unreadable`, and the cursor's reads reach the loop as an idle step." It stands for those reads. A failed read of the
-  unheld alerts shows nowhere in the document, which keeps its last word.
+  unheld alerts that leaves the store's handle usable shows nowhere in the document, which keeps its last word.
 - `419-the-tasks-at-the-restart-bound-are-a-third-due-entry.md`: "`Kernel::status` and the two reads of `tod status` keep
   their code: each read is one page where fewer than 64 due tasks stand at the bound, where it was one page for every 64 due
   claimable tasks." It stands for the walk of the restart alerts. Each status now also makes the read of the unheld alerts.

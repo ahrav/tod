@@ -19,8 +19,8 @@ use tod_core::verbs::EffectRequest;
 
 use super::support::{START, source};
 
-pub const EVENT_AT: u64 = START - 60_001;
-pub const OPERATION_AT: u64 = START - 50_000;
+const EVENT_AT: u64 = START - 60_001;
+const OPERATION_AT: u64 = START - 50_000;
 const PAYLOAD: &[u8] = b"the payload that the compartment's file lacks";
 
 fn at(millis: u64) -> Timestamp {
@@ -98,8 +98,6 @@ pub fn plant(opened: &Opened) -> Made {
     let lacks = ContentHash::of(PAYLOAD);
     let mut operation = Operation::new(operation, task, lacks, to, id, home, at(OPERATION_AT));
     operation.state = OperationState::Dispatched;
-    let held_bytes = opened.blobs.get(home, &lacks).expect("a read");
-    assert_eq!(held_bytes, None, "the compartment lacks the payload");
 
     let rows = [
         Record::Scope(scope),

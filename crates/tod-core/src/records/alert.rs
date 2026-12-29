@@ -174,6 +174,7 @@ impl Alert {
     /// The alert's note in `scope` and `compartment`, the subject's, at the store's time `at`: the derived id,
     /// the hash of the kind's text as `body`, the subject's key as its one source and no subject id. `None`
     /// where the id is `None`. The caller puts the text into that compartment's blob store before the commit.
+    /// An unheld alert's note uses the operation's `scope` and `compartment`.
     #[must_use]
     pub fn note(&self, scope: ScopeId, compartment: CompartmentId, at: Timestamp) -> Option<Note> {
         let body = ContentHash::of(self.text().as_bytes());

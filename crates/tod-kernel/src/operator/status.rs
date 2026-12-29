@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
     Alert, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId, Task,
-    TaskState, Timestamp,
+    TaskId, TaskState, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
@@ -189,8 +189,7 @@ impl Kernel {
             };
             standing.push(StandingAlert::new(alert, recorded));
         }
-        let unheld = self.unheld_of(sources.iter().map(|one| &one.source))?;
-        standing.extend(unheld);
+        standing.extend(self.unheld_of(sources.iter().map(|one| &one.source))?);
         Ok(FleetStatus::new(at, paused_at, sources, standing))
     }
 
@@ -208,32 +207,34 @@ impl Kernel {
         let store = &self.ports.record_store;
         let (mut standing, mut read) = (Vec::new(), BTreeSet::new());
         for source in sources {
-            let page = store.pending_of(source, None, PageLimit::MAX);
-            let page = page.map_err(unavailable)?;
-            for id in page.iter().filter_map(|event| event.task) {
-                if !read.insert(id) {
-                    continue;
-                }
-                let task = self.load::<Task>(&Key::Task(id))?;
-                if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
-                    continue;
-                }
-                let open = [OperationState::Intended, OperationState::Dispatched];
-                let alerts = self.select_indexed(&IndexEntry::OperationTask(id), |row| {
-                    let (operation, _) = unpack::<Operation>(row)?;
-                    let open = open.contains(&operation.state);
-                    Ok(open.then(|| unheld_alert(&operation)))
-                })?;
-                for alert in alerts {
-                    if let Some(note) = alert.id()
-                        && self.load::<Note>(&Key::Note(note))?.is_some()
-                    {
-                        standing.push(StandingAlert::new(alert, true));
-                    }
+            let first_page = store.pending_of(source, None, PageLimit::MAX);
+            let first_page = first_page.map_err(unavailable)?;
+            for task in first_page.iter().filter_map(|event| event.task) {
+                if read.insert(task) {
+                    standing.extend(self.unheld_of_task(task)?);
                 }
             }
         }
         Ok(standing)
+    }
+
+    fn unheld_of_task(&self, id: TaskId) -> Result<Vec<StandingAlert>, KernelError> {
+        let task = self.load::<Task>(&Key::Task(id))?;
+        if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
+            return Ok(Vec::new());
+        }
+        let open = [OperationState::Intended, OperationState::Dispatched];
+        self.select_indexed(&IndexEntry::OperationTask(id), |row| {
+            let (operation, _) = unpack::<Operation>(row)?;
+            let alert = unheld_alert(&operation);
+            match alert.id().filter(|_| open.contains(&operation.state)) {
+                Some(note) => {
+                    let note = self.load::<Note>(&Key::Note(note))?;
+                    Ok(note.map(|_| StandingAlert::new(alert, true)))
+                }
+                None => Ok(None),
+            }
+        })
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {

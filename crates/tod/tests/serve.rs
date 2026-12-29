@@ -2823,7 +2823,7 @@ mod an_effect_refused_for_a_missing_payload {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::record_store::RecordKind;
-    use tod_core::records::{AlertKind, FORM_LEVEL, TaskId, Timestamp, WorkerId};
+    use tod_core::records::{AlertKind, TaskId, Timestamp, WorkerId};
     use tod_kernel::{Kernel, KernelError, RequestKind, StandingAlert, Turn};
     use unheld::Made;
 
@@ -2855,7 +2855,7 @@ mod an_effect_refused_for_a_missing_payload {
             support::document(&answer)
         }
 
-        fn ran(&self, word: &str, task: Option<TaskId>) -> (Value, Vec<Value>) {
+        fn ran(&self, word: &str, task: Option<TaskId>) -> Vec<Value> {
             let mut asked = json!({"v": 1, "command": word});
             if let Some(task) = task {
                 asked["task"] = task.to_string().into();
@@ -2863,9 +2863,12 @@ mod an_effect_refused_for_a_missing_payload {
             let asked = support::post("/v1/operator", asked.to_string().as_bytes());
             let answer = support::exchange(self.address, &self.client, &asked);
             let ran = support::document(&answer);
-            assert_eq!(ran["err"], json!([]), "{ran}");
-            let lines = ran["out"].as_array().expect("the lines").clone();
-            (ran["exit"].clone(), lines)
+            assert_eq!(
+                (&ran["exit"], &ran["err"]),
+                (&json!(0), &json!([])),
+                "{ran}"
+            );
+            ran["out"].as_array().expect("the lines").clone()
         }
 
         fn since(&self) -> (Vec<PassKind>, Vec<[Value; 2]>) {
@@ -2877,57 +2880,6 @@ mod an_effect_refused_for_a_missing_payload {
 
     fn told(document: &Value) -> [Value; 2] {
         ["status", "reason"].map(|name| document[name].clone())
-    }
-
-    fn others(document: &Value) -> Value {
-        let mut kept = document.clone();
-        let moving = [
-            "status",
-            "reason",
-            "at_ms",
-            "host_ms",
-            "store_ahead_ms",
-            "passes",
-        ];
-        for name in moving {
-            assert!(
-                kept[name].take() != Value::Null || name == "reason",
-                "{name}"
-            );
-        }
-        kept["sources"][0]["oldest_pending_age_ms"].take();
-        kept
-    }
-
-    fn landed(watch: &Watch, checked: u64, unheld: Option<String>) -> Vec<Value> {
-        let (at, event) = (watch.clock.now(), unheld::EVENT_AT);
-        let fleet = [
-            format!(
-                "status at_ms={at} paused=no paused_at_ms=- sources=1 host_ms=0 store_ahead_ms={at}"
-            ),
-            format!(
-                "source=intake state=busy position={} pending=1 oldest_pending_age_ms={} \
-                 last_good_check_age_ms={checked} last_failure_age_ms=- last_failure_kind=-",
-                START << 20,
-                at - event
-            ),
-            format!(
-                "alert kind=pending subject=intake onset_ms={} recorded=yes",
-                event + 60_000
-            ),
-        ];
-        let stores = [
-            "spool source=intake layout=1 left=1048576 unread=0 range=open append_failure_kind=- \
-             append_failure_age_ms=-"
-                .to_owned(),
-            format!(
-                "store form_level={} layout={}",
-                FORM_LEVEL.get(),
-                tod_store_sqlite::LAYOUT
-            ),
-        ];
-        let lines = fleet.into_iter().chain(unheld).chain(stores);
-        lines.map(Value::from).collect()
     }
 
     fn healthy() -> [Value; 2] {
@@ -3034,11 +2986,10 @@ mod an_effect_refused_for_a_missing_payload {
         let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
             assert_eq!(watch.unheld(), [], "no alert ahead of the first claim");
             assert_eq!(watch.notes(), 0, "no note ahead of the first claim");
-            let sound = Arc::new(Mutex::new(Value::Null));
             let row = watch.made.row(&*watch.opened.records);
             let standing = [StandingAlert::new(watch.made.alert(), true)];
             let [first, second, third, last] = [(); 4].map(|()| Arc::clone(watch));
-            let (kept, listed, before) = (Arc::clone(&sound), standing.clone(), file.clone());
+            let (listed, before) = (standing.clone(), file.clone());
             vec![
                 Box::new(move || {
                     let (did, words) = first.since();
@@ -3059,19 +3010,12 @@ mod an_effect_refused_for_a_missing_payload {
                     );
                     assert_eq!(first.notes(), 2, "beside the old-work alert's note");
                     assert_eq!(first.unheld(), listed);
-                    let (exit, lines) = first.ran("status", None);
-                    assert_eq!(exit, 0);
-                    assert_eq!(lines, landed(&first, 0, Some(made.line())));
-                    *kept.lock().unwrap_or_else(PoisonError::into_inner) = first.health();
                     first.clock.advance(30_000);
                 }),
                 Box::new(move || {
                     let (did, words) = second.since();
                     assert_eq!((did, words), (vec![PassKind::Idle], vec![degraded()]));
-                    let document = second.health();
-                    assert_eq!(told(&document), degraded());
-                    let sound = sound.lock().unwrap_or_else(PoisonError::into_inner);
-                    assert_eq!(others(&document), others(&sound), "every other member");
+                    assert_eq!(told(&second.health()), degraded(), "the answer of 200");
                     assert_eq!(before(), support::healthy(), "the file's word");
                     second.clock.advance(1);
                 }),
@@ -3081,19 +3025,20 @@ mod an_effect_refused_for_a_missing_payload {
                     assert_eq!(words, vec![degraded(); 5], "at every pass between");
                     assert_eq!(third.notes(), 2, "no second note");
                     assert_eq!(third.unheld(), standing);
-                    let (exit, lines) = third.ran("cancel", Some(third.made.task));
+                    let mut lines = third.ran("status", None);
+                    let old = lines[2].as_str().expect("a line");
+                    assert!(old.starts_with("alert kind=pending "), "{old}");
+                    assert_eq!(lines.remove(3), third.made.line());
                     let line = format!("task id={} state=cancelled", third.made.task);
-                    assert_eq!((exit, lines), (json!(0), vec![json!(line)]));
+                    assert_eq!(third.ran("cancel", Some(third.made.task)), [line]);
                     assert_eq!(third.unheld(), [], "with no pass between");
-                    let (exit, lines) = third.ran("status", None);
-                    assert_eq!((exit, lines), (json!(0), landed(&third, 1, None)));
+                    assert_eq!(third.ran("status", None), lines, "every other line");
                     third.clock.advance(29_999);
                 }),
                 Box::new(move || {
                     let (did, words) = last.since();
                     assert_eq!((did, words), (vec![PassKind::Idle], vec![healthy()]));
-                    let document = last.health();
-                    assert_eq!(told(&document), healthy());
+                    assert_eq!(told(&last.health()), healthy());
                     assert_eq!(
                         last.made.row(&*last.opened.records),
                         row,
