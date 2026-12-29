@@ -127,12 +127,17 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
   start that a judgment of points 2 to 4 refuses has raised nothing where no layout step was pending.
 - The same file: "By the entry a start that is refused behind the record store's open has raised the store." It holds for
   a start that is refused behind the record store's `fold`: at `release`, at the spool's `fold`, at the connections
-  writer, the client's directory, the listener, the gate or the agent's set-up.
+  writer, the client's directory, the listener, the gate or the agent's set-up. A start that the record store's own later
+  step, `fold`, refuses can stand on either side of the raise's commit. Its line opens as a refusal of the record store's
+  open does and so does not tell the store's level. The rule above, to treat the root as raised whatever the start
+  answered, stays the operator's act.
 - `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`: "A start that is refused behind the record store's
   open, at the spool, the blob root or the listener, or that is killed behind the raise's commit, has raised the store, so
   the copy of the data directory is taken ahead of the first start attempt." It holds for the listener and for a kill
-  behind the raise's commit. A start refused by the spool's open or by the blob root leaves the level. The copy is still
-  taken ahead of the first start attempt.
+  behind the raise's commit. A start refused by the spool's open or by the blob root leaves the level. A start that the
+  record store's own later step, `fold`, refuses can stand on either side of that commit, and its line opens as a refusal
+  of the record store's open does and so does not tell the store's level. The copy is still taken ahead of the first
+  start attempt.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "That write stands ahead of each refusal behind
   the open, the listener's and the descriptor check's among them." It holds for the client's directory, the listener, the
   gate and the agent's set-up. The registration and the stored cap are judged ahead of that write.
@@ -212,7 +217,10 @@ Where one root holds both faults of a pair, another line prints first than befor
 - None of the six measures times an open in two steps, so their readings say nothing of that cost. The time of a start and
   of `tod status` is a row that a host owes.
 - A start on a record store below the binary's layout runs that store's second step ahead of the registration.
-- A second step that fails is refused behind the writes ahead of it, the sink's first.
+- A second step that fails is refused behind the writes ahead of it, the sink's first. A failed `fold` of the record store
+  can have committed its own raise and layout steps ahead of the error, so the failed step's own writes can stand too. So
+  a start that this step refuses can stand on either side of the raise's commit, and its line opens as a refusal of the
+  record store's open does and so does not tell the store's level.
 - `tod status` passes a root whose spool has no lock file, since a word opens no producer. A start refuses that root.
 - On a volume that loses writes, a first step can judge bytes that the device does not hold, since no step has synced the
   logs yet.
