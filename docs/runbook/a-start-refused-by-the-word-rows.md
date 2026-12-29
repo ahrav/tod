@@ -40,21 +40,36 @@ until the copy is laid.
   `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
   for the cursor of `intake` or for that of `triage`. The act is the same for both, the copy aside and then the stop.
 
-At each of them set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
+**Two more lines end there, read in the code and not played.** Each names a log that the refusal kept:
+
+- A start, `tod status` or `tod replace-spool` ends with
+  `spool: <data>/spool: whole commits stand in the spool's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
+  (`CommitsBehindFailingFrame`, `crates/tod-intake-spool/src/error.rs`;
+  `docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`). The log is `spool/spool.db-wal`.
+- A start, `tod status` or `tod replace-spool` ends with
+  `stores: <data>: the record store's adapter refused the store: whole commits stand in the store's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root`
+  (`CommitsBehindFailingFrame`, `crates/tod-store-sqlite/src/error.rs`;
+  `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`). `tod pause`, `tod resume` and
+  `tod cancel` end with the same line without `stores: <data>: `. The log is `records/store.db-wal`.
+
+At each of the five set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
 they were refused, so it is not the deployment's own copy that step 6 asks for. Say no closing `tod status`, and run no
 word and no start of any build on this root, with the copy taken too:
 
 - A build older than the refusal undoes what it kept. Where it reaches the first use of that compartment, it comes up
   healthy without the blobs behind the frame and empties the compartment's log. Behind the line on the cursor it is
-  refused by the same line, and it has emptied the spool's log by then. `tod version` can print the same line for two
-  builds.
+  refused by the same line, and it has emptied the spool's log by then. Behind the line on the spool's log and behind the
+  one on the record store's log it empties that log at its first word that opens that store, so the copy of the data
+  directory comes ahead of a word of any build. `tod version` can print the same line for two builds.
 - A `tod status` at status 0 and a start that reads healthy clear neither of the first two lines: both open the
   compartment of the intake's root scope alone.
 
 What the copy holds: behind the first line the compartment's log and file keep their bytes. A start, `tod status` and
 `tod replace-spool` open the spool ahead of that line, so by then the spool's log is empty. The frames of a sound log stand
-in `spool.db`, and the copy holds the spool as that word left it. `tod pause` opens no spool.
+in `spool.db`, and the copy holds the spool as that word left it. `tod pause` opens no spool. Behind the line on the
+spool's log that log and `spool.db` keep their bytes, and behind the line on the record store's log that log and `store.db`
+keep theirs.
 
 ## Set the names
 
@@ -298,8 +313,11 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
-  `crates/tod-blob-fs/src/write.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
-  the health file reads `unhealthy`, with the reason `spool` for the first line and `stores` for the second.
+  `crates/tod-blob-fs/src/write.rs`), `whole commits stand in the spool's log behind a frame that fails` (`compare`,
+  `crates/tod-intake-spool/src/lib.rs`) or `whole commits stand in the store's log behind a frame that fails` (`inspect`,
+  `crates/tod-store-sqlite/src/lib.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
+  the health file reads `unhealthy`, with the reason `spool` for the first and the third line and `stores` for the second
+  and the fourth.
 - It ends with one of these eight lines, each read at a refused start behind a fault that the measurement laid (measured
   at `c3beb43abe59`): stop, and name first the files that stand behind it here.
   - `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
@@ -891,7 +909,12 @@ of a store's index, none of which a play of these lines met
 (`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); "Three lines end at the copy aside", whose
 first and third lines rest on cases of `the_status_judges_a_root_as_a_start_does` (`crates/tod/tests/serve.rs`), the
 third for the cursor of `triage` on a case of `crates/tod/tests/start/root.rs`, and whose second line is read in the
-code; the text with code 5 in step 5, which rests on a case of the spool's adapter
+code; the two lines behind that list, on the spool's log and on the record store's log, whose forms at a start and
+`tod status`, and for the second at `tod pause`, `tod resume` and `tod cancel`, stand in the landed cases
+`s11_the_status_and_a_start_refuse_a_spool_log_with_answered_appends_behind_a_failing_frame` and
+`s10_each_word_and_a_start_refuse_a_log_with_commits_behind_a_failing_frame` (`crates/tod/tests/serve.rs`), and whose
+forms at `tod replace-spool` are read in the code alone; the text with code 5 in step 5, which rests on a case of the
+spool's adapter
 beside a holder, the operand `spool.db` of the two `fuser` commands there, and the second of the two; in step 5 too the
 listing that looks for `spool.lock`, the one retry where no row of the read of the holders names a process, as in steps 3
 and 4, and the read of
