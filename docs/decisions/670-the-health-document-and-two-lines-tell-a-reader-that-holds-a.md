@@ -39,13 +39,13 @@ standard error takes one line at its begin and one at its end.
    `operations_unheld`, which issue #660 adds. That one stands until a cancel and would hide each held pass, whose reader
    ends without the service. The order has a cost once #660 joins. A compartment that a put with no second try left held
    stays held behind the reader's end, until its next commit. Over a file that reads `healthy`, such a state hides
-   `operations_unheld` at each post where any listed source or project reads `unread` above 0. The change that lands
-   second holds the order by a case.
+   `operations_unheld` at each post where any listed source or project reads `unread` above 0. The case where
+   `log_pass_held` and `operations_unheld` both stand is laid by whichever of issues #660 and #670 lands second.
 5. **The lines.** They go through `said`, the service's writer of standard error, behind the post of the pass's
    document:
 
-   - `tod serve: blobs: compartment <32 hex digits>: its log stands at its cut's length and a connection outside the service holds the pass: no new payload is taken in until it ends`
-   - `tod serve: blobs: compartment <32 hex digits>: the pass ran and the take-in goes on`
+   - `tod serve: blobs: compartment <32 hex digits>: a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands`
+   - `tod serve: blobs: compartment <32 hex digits>: the service no longer reports a held pass`
 
    The first is written at the pass in which the document's word begins, and the second at the pass in which it ends,
    for each compartment that the word covers. A compartment that joins or leaves while the word stands takes its line
@@ -75,7 +75,7 @@ text was never stored before.
 - On a fault the loop writes `unhealthy` with the reason `stores` and posts one last document (`ended`,
   `crates/tod/src/serve/run.rs`). It is built by item 2 from the held compartments that the last step read, none ahead of
   the first reading, and from figures that it samples anew. It prints no begin line and no end line, since the process
-  ends there and an end line would say that a pass ran. The step before it can still have printed one, and the service
+  ends there. The step before it can still have printed one, and the service
   still prints the fault's own line. Where the write of `unhealthy` succeeds, that document reads `unhealthy` with
   `stores`. Where it fails and the file's last successful write is `healthy`, a held compartment beside a listed source
   or project with `unread` above 0 gives `degraded`. The last reading is kept there, and no new one taken, so that one
@@ -90,6 +90,12 @@ text was never stored before.
   So a compartment that a put with no second try left held gives the word and both lines again behind the reader's
   end, each time that a post finds a delivery of any listed source unread. That lasts until the next commit of that
   compartment.
+- A compartment can be held while no delivery waits. A run puts payloads into it too: a model call's request and its
+  answer, an effect's payload, a tool's input and a question's text. Each such put with a new payload is then refused
+  while the reader stays, under a document that reads `healthy` and with no line. A run's read loses nothing, since it
+  puts no payload. The peer of a session ends its run with no step behind such a refusal, and the task is granted again.
+  So a claim of the task can pay its model calls again: those that were answered ahead of the refusal, and the one whose
+  answer was the refused put. A request whose own put is refused is not sent.
 - A refused put waits up to the handle's busy timeout, 5 s, so the first document with the word stands behind that
   wait and the rest of its pass.
 - No code of the repository stops or restarts on the document's `status` or on a line of standard error. An operator who
@@ -152,7 +158,9 @@ Every landed entry keeps its bytes. Each sentence is quoted whole.
     gives no word and no line, a pass that puts nothing keeps the state, and the loop's own refused put begins it. The
     loop then ends beside a held compartment and prints no end line.
   - `a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end`: the word and both lines behind a step whose
-    read of the store's pause fails and behind a paused one, and a stop that is asked beside a held compartment.
+    read of the store's pause fails and behind a paused one, and a stop that is asked beside a held compartment. It also
+    holds the end line where the word ends and its compartment is still held: the last unread delivery there is a repeat
+    whose payload is stored.
   - `a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end`: the last document of a fault, with the write of
     `unhealthy` made and with it failed.
 
@@ -162,6 +170,17 @@ change's head by a session that built none of it. The change's description holds
 
 ## The ruling
 
-The decision panel rules on one point ahead of the landing: the word `degraded` for this change and for issue #660
-alike, the reason `log_pass_held` with its order beside `operations_unheld`, and that no alert is stored. The ruling
-joins this entry with its date.
+The decision panel ruled on 29 December 2026 that the form is admitted as built: the word `degraded` for this change and
+for issue #660 alike, the reason `log_pass_held` with its place in the order, the condition on `unread`, and that no alert
+is stored. It admitted the two lines in the words of item 5, which replace those of issue #670:
+
+- **The begin line.** What it knows is the last refused pass, so it tells that try and claims no present hold.
+  Unrelated traffic can bring the line behind the reader's end.
+- **The end line.** What it knows is that the service no longer reports a held pass, so it claims no pass and no
+  take-in. The line can stand while a delivery still waits, where the read of `unread` failed at that pass, or while its
+  compartment is still held.
+
+## What a later ticket may take
+
+A later ticket may print the lines by the held set and not by the document's word, or pair the held compartment with the
+source whose delivery is unread. Until then the limits above that name those states stay.

@@ -560,8 +560,8 @@ fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
 
 #[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
 fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
-    let begun = "its log stands at its cut's length and a connection outside the service holds the pass: no new payload is taken in until it ends";
-    let ended = "the pass ran and the take-in goes on";
+    let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
+    let ended = "the service no longer reports a held pass";
     let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
     let begins = now.iter().filter(|at| !told.contains(at));
     let ends = told.iter().filter(|at| !now.contains(at));
@@ -739,12 +739,12 @@ mod tests {
         let [a, b] = [a, b].map(CompartmentId::of);
         let begun = |digit| {
             format!(
-                "blobs: compartment 0000000000000000000000000000000{digit}: its log stands at its cut's length and a connection outside the service holds the pass: no new payload is taken in until it ends"
+                "blobs: compartment 0000000000000000000000000000000{digit}: a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands"
             )
         };
         let ended = |digit| {
             format!(
-                "blobs: compartment 0000000000000000000000000000000{digit}: the pass ran and the take-in goes on"
+                "blobs: compartment 0000000000000000000000000000000{digit}: the service no longer reports a held pass"
             )
         };
         let mut told = Vec::new();

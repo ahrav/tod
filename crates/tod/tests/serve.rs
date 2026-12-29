@@ -3912,8 +3912,8 @@ mod a_reader_that_holds_the_pass_of_a_compartments_log {
     fn lines(records: &dyn RecordStore) -> [String; 2] {
         let scope = support::registered(records);
         [
-            "its log stands at its cut's length and a connection outside the service holds the pass: no new payload is taken in until it ends",
-            "the pass ran and the take-in goes on",
+            "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands",
+            "the service no longer reports a held pass",
         ]
         .map(|text| format!("tod serve: blobs: compartment {scope}: {text}\n"))
     }
@@ -4057,7 +4057,7 @@ mod a_reader_that_holds_the_pass_of_a_compartments_log {
     fn a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end() {
         let name = "a_reader_that_holds_the_pass_of_a_compartments_log::a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end";
         if support::role().is_some() {
-            return served(&[], 9, |held, pass| {
+            return served(&[], 11, |held, pass| {
                 let (layout, clock) = (&held.layout, &held.clock);
                 let records = support::open_records(layout, clock);
                 let commit = |record, expect| {
@@ -4065,9 +4065,16 @@ mod a_reader_that_holds_the_pass_of_a_compartments_log {
                     records.commit(row).expect("the store's scope row");
                 };
                 match pass {
-                    1 => {
-                        held.commits(b"the first use");
-                        commit(misshapen(), Expect::Absent);
+                    1 | 6 => {
+                        let expect = if pass == 1 {
+                            held.commits(b"the first use");
+                            Expect::Absent
+                        } else {
+                            let paused = records.get(&Key::Scope(ScopeId::STORE));
+                            let paused = paused.expect("a read").expect("the paused row");
+                            Expect::Version(paused.version())
+                        };
+                        commit(misshapen(), expect);
                         support::append(layout, &["a"]);
                         held.begin();
                         held.refused(b"a put that nothing tries again");
@@ -4076,22 +4083,25 @@ mod a_reader_that_holds_the_pass_of_a_compartments_log {
                         held.say("COMMIT");
                         held.commits(b"a commit with no step");
                     }
-                    3 => {
+                    3 | 7 => {
                         let planted = records.get(&Key::Scope(ScopeId::STORE));
                         let planted = planted.expect("a read").expect("the planted row");
                         let canonical = Scope::store(Timestamp::from_millis(START));
                         commit(Record::Scope(canonical), Expect::Version(planted.version()));
                         support::pause(layout, clock);
-                        held.begin();
+                        if pass == 3 {
+                            held.begin();
+                        }
                     }
                     4 => held.say("COMMIT"),
-                    6 => {
-                        held.begin();
+                    8 => {
+                        let still = "the repeat of a stored payload ends no hold";
+                        assert_eq!(held.handle.pass_held(), [held.at], "{still}");
                         support::append(layout, &["b"]);
                     }
                     _ => {}
                 }
-                pass == 7
+                pass == 9
             });
         }
         let case = Case::new("serve-pass-held-paused");
@@ -4110,7 +4120,11 @@ mod a_reader_that_holds_the_pass_of_a_compartments_log {
             &ended,
             &healthy(5, 6, "paused"),
             &begun,
-            &degraded(7, 7, "paused"),
+            &degraded(7, 7, "unread"),
+            &ended,
+            &healthy(8, 8, "paused"),
+            &begun,
+            &degraded(9, 9, "paused"),
             "@end 0 \"degraded\" \"log_pass_held\" 1\n",
         ];
         assert_eq!(stderr(&ran), told.concat());
