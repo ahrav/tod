@@ -15832,16 +15832,21 @@ mod directory_sync {
                 remove(&dir);
                 assert_eq!(frames(&files), 1, "the leaf's one image");
                 files.log.extend_from_within(frame(0)..frame(1));
-                let higher = page_of(&files, 0) + 1;
-                files.log[frame(1)..frame(1) + 4].copy_from_slice(&higher.to_be_bytes());
+                let first = page_of(&files, 0);
                 let leaf = &mut files.log[frame(1) + 24..];
                 let row = payload_of(leaf, 0);
                 let key = row + usize::from(leaf[row]) + 1;
                 leaf[key] ^= 1;
-                files.seal(1, 0);
-                let read = counts(&newer, &files.log);
-                let place = "another key on the higher page";
-                assert_eq!((read.found, read.ahead), (1, 1), "{place}: {read:?}");
+                for (second, expected) in [(first + 1, (1, 1)), (first - 1, (0, 0))] {
+                    files.log[frame(1)..frame(1) + 4].copy_from_slice(&second.to_be_bytes());
+                    files.seal(1, 0);
+                    let read = counts(&newer, &files.log);
+                    assert_eq!(
+                        (read.found, read.ahead),
+                        expected,
+                        "frame pages: {first}, {second}"
+                    );
+                }
             }
 
             type Versions = BTreeMap<(i64, Vec<u8>), i64>;
