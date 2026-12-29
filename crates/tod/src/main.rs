@@ -468,7 +468,8 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         _ => None,
     };
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;
-    let accounted = account.zip(across.as_ref());
+    let refusal = across.as_ref().and_then(across::Found::refusal);
+    let accounted = account.zip(across.as_ref()).filter(|_| refusal.is_none());
     let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
     let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
@@ -481,7 +482,7 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
-        if let Some(refusal) = across.refusal() {
+        if let Some(refusal) = refusal {
             return Err(failed(refusal));
         }
         let whole = format!(

@@ -448,18 +448,23 @@ another build served the root or the copy, the deployment's record of the config
 Where it does not say, take the root as one that holds projects.
 
 The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
-those whose answer it never read among them. The sender takes a line from the body as it posted it. Where it read the answer
-202 ahead of the copy, the line says so:
+those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
+copy. Keep the path printed by `mktemp` as `<record>`:
 
-    jq -c '{id,feed,status:202}' "<posted body>" >> "<record>"
+    record=$(mktemp "<private directory>/sender.XXXXXXXX") || exit 1
+    printf '%s\n' "$record"
+
+For each posted body, in send order, run exactly one extraction. Where the sender read the answer 202 ahead of the copy:
+
+    jq -cse 'if length == 1 then .[0] | {id,feed,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
 
 Every other delivery takes the plain line, whether its answer was another one, came later or was never read:
 
-    jq -c '{id,feed}' "<posted body>" >> "<record>"
+    jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
 
 The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text. Where a
-sender marked none, write into the deployment's record that its answers were not compared. A body that does not open, or a
-`jq` that is not there, adds no line, and the word says nothing of a delivery that the record lacks. So count the lines with
+sender marked none, write into the deployment's record that its answers were not compared. If any extraction fails, leave the
+partial record unused. Correct the cause and start with a fresh record from the first delivery. After all extractions succeed, count the lines with
 `wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
 
 The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
@@ -479,8 +484,8 @@ that this prints is the word's status, and `tail -n 1 "<told>"` prints its last 
 beside the two paths. Keep the two files with it and change neither, since the rows hold no more than the numbers of the
 record's lines. The word reads the record ahead of the root, takes the lease as above and changes no file.
 
-- **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line is `done`.
-  Go on with the next record, and then with `tod status`.
+- **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line matched a
+  done task. Apply the identity check below before withholding any delivery. Then go on with the next record and `tod status`.
 - **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
   each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
 - **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
@@ -515,6 +520,12 @@ below:
 line that the first prints is the stop at `absent` below. A line that the second prints holds a mark of another form: settle
 with the sender what it read ahead of the copy, and act on that. Neither shows a delivery with no mark or with one of another
 name.
+
+**Identity check, at status 0 and at status 1 with counts.** Compare the original posted bodies across senders and records,
+including split parts, before using a class to send or withhold a delivery. One `dst` bundle and a `dst` envelope with `body:1`
+can share an id but route to `triage` and `intake` respectively. If only the bundle is present and done, both lines of `id` and
+`feed` read `done`. For such a collision, use independent delivery evidence that identifies the source and body. If it does
+not settle each delivery, stop before sending or withholding either one and record the unresolved ids for the operator.
 
 A line of `id` and `feed` does not tell two bodies of one feed apart. Of the bodies that a sender posted under one id and that
 go to one source, a root takes in the one that its service stored first, whatever their feeds, and drops the others. A later

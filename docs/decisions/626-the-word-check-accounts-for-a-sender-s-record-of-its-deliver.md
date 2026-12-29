@@ -50,8 +50,8 @@ the lock.
 
 ## What a line's keys find
 
-`triage::route::route` picks the source of a delivery: `intake` for every body on a root served with no configuration. On a
-configured root it is `triage` for a bundle and for an empty delivery of the feed `dst`, and `intake` for every other body.
+The intake handler assigns `intake` to every admitted body on an unconfigured root. On a configured root it calls
+`triage::route::route`, which assigns `triage` to a bundle or an empty delivery of the feed `dst` and `intake` to every other admitted body.
 The record names no source, so each line is looked up by its id under both. A key finds the first of these that stands:
 
 1. A stored event whose column `delivery` holds the source and the id (`DeliveryId::to_bytes`). Of several events of one
@@ -91,7 +91,10 @@ the word as not judged. Where the root serves, the third read of entry 620 has p
 delivery stands among the sink's whole lines. For a done task with no operation `done` says that its work ended.
 
 The least far find decides because it is the one with work left. An id that is done under one source and unbound under the
-other reads `unbound`. A line with the `feed` or the `hash` of one of the two tells them apart.
+other reads `unbound`. A feed distinguishes the two finds only if their kinds differ. A hash distinguishes events with
+different stored hashes but cannot exclude a spool row. Even status 0 can match another body of the same id and feed:
+a `dst` bundle and a non-bundle, nonempty `dst` delivery can have different sources. The runbooks require an identity check
+before acting on the classes, including `done`.
 
 ## The reads
 
@@ -122,7 +125,7 @@ other reads `unbound`. A line with the `feed` or the `hash` of one of the two te
 - *One walk of the module.* Both functions run `read_named`, which holds the body that `read_cells` had. `read_cells` keeps
   its signature, its answers and its reasons.
 
-Where the root serves, the account opens the spool's main file and its log beneath the lock's descriptor, as the second read
+Where the root serves and the three reads find no refusal, the account opens the spool's main file and its log beneath the lock's descriptor, as the second read
 does, ahead of the second look at the files. On a root with no spool and no sink it reads the record store alone.
 
 ## The order and the lines

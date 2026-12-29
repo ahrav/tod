@@ -13217,7 +13217,7 @@ mod the_status_judges_a_root_as_a_start_does {
             "opened?;",
             "if journal {\n        return Err(unjudged(\"a rollback journal\"));\n    }",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
-            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),\n        _ => None,\n    };\n    let across = across.transpose().map_err(|reason| unjudged(&reason))?;\n    let accounted = account.zip(across.as_ref());\n    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),\n        _ => None,\n    };\n    let across = across.transpose().map_err(|reason| unjudged(&reason))?;\n    let refusal = across.as_ref().and_then(across::Found::refusal);\n    let accounted = account.zip(across.as_ref()).filter(|_| refusal.is_none());\n    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
         fn step(part: &str) -> &'static str {
@@ -14593,6 +14593,13 @@ mod the_status_judges_a_root_as_a_start_does {
                     let [unread, handled] = sent("held-in-the-spool");
                     root.append(&unread);
                     root.stored(5, &handled, Some(done));
+                    let held = posted("dst", "same-feed", "1");
+                    let same_feed = posted("dst", "same-feed", BUNDLE);
+                    assert_eq!(
+                        [held.source, same_feed.source],
+                        [Source::Held, Source::Triage]
+                    );
+                    root.stored(6, &same_feed, Some(done));
                     let hash = |id: &str, posted: &Routed| hashed(id, posted.arrival.payload());
                     let both = |id: &str, feed: &str, posted: &Routed| {
                         let feed = format!(r#"{{"feed":"{feed}","#);
@@ -14627,6 +14634,8 @@ mod the_status_judges_a_root_as_a_start_does {
                         (both("held-in-the-spool", "dst", &handled), "done"),
                         (both("held-in-the-spool", "dst", &unread), "other"),
                         (both("held-in-the-spool", "ci", &unread), "other"),
+                        (fed("same-feed", "dst"), "done"),
+                        (hash("same-feed", &held), "other"),
                     ]);
                     root.case.finish();
                 }
@@ -14655,6 +14664,8 @@ mod the_status_judges_a_root_as_a_start_does {
                         (hashed("nothing", b"another body"), "absent"),
                     ]);
                     root.accounts(&[(first, "done")]);
+                    let projected = fed("twice", "mail");
+                    root.accounts(&[(projected.clone(), "done"), (projected, "done")]);
                     let events = ["7", "8", "9"].map(|body| posted("mail", "events", body));
                     let [least, second, third] = &events;
                     root.stored(8, second, None);
@@ -15222,12 +15233,25 @@ mod the_status_judges_a_root_as_a_start_does {
                     let row = "line=1 class=absent\n";
                     assert_eq!((sound.0, &sound.1[..]), (Some(1), row), "the control");
                     change(&root.blobs(), "DELETE FROM blob");
-                    let landed = said(&root.case, &root.data);
+                    use support::watch::{CLOSE_NOWRITE, OPEN, during};
+                    let spool = [root.spooled()];
+                    let (landed, base_reads) =
+                        during(root.case.root(), &spool, OPEN | CLOSE_NOWRITE, || {
+                            said(&root.case, &root.data)
+                        });
                     let line = landed.2.strip_prefix("tod check: ");
                     let line = line.expect("the word's line");
                     assert!(line.starts_with("events=3 unheld=3 "), "{line}");
                     assert_eq!((landed.0, &landed.1[..]), (Some(1), ""));
-                    assert_eq!(root.told(&record), landed);
+                    let (with_record, reads) =
+                        during(root.case.root(), &spool, OPEN | CLOSE_NOWRITE, || {
+                            root.told(&record)
+                        });
+                    assert_eq!(with_record, landed);
+                    assert_eq!(
+                        reads, base_reads,
+                        "a refused root needs no further spool read"
+                    );
                     root.case.finish();
                 }
 
