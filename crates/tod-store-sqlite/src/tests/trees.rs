@@ -1058,6 +1058,38 @@ fn edit_main(main: &Path, edit: &str) {
     closed.expect("a clean close");
 }
 
+#[test]
+fn read_cells_matches_the_signed_application_id_exactly() {
+    let dir = fresh("trees-application-id");
+    fs::create_dir(&dir).expect("make the root");
+    let path = dir.join(FILE_NAME);
+    edit_main(
+        &path,
+        "PRAGMA journal_mode=WAL; CREATE TABLE sample(value); PRAGMA application_id=-1;",
+    );
+    let main = File::open(path).expect("the main file");
+    let read = |id| {
+        crate::read_cells(
+            &main,
+            None,
+            (id, 0),
+            &[("sample", crate::TreeKind::Rowid)],
+            &mut |_, _| true,
+        )
+    };
+    assert_eq!(read(-1), Ok(()));
+    for alias in [-1 + (1_i64 << 32), -1 - (1_i64 << 32)] {
+        assert_eq!(
+            read(alias),
+            Err(NotJudged::Header {
+                at: 68,
+                found: u32::MAX
+            })
+        );
+    }
+    remove(&dir);
+}
+
 fn raised(from: &Path) -> std::path::PathBuf {
     let dir = fresh("trees-raised");
     drop(SqliteStore::create(&dir, clock()).expect("create"));

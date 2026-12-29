@@ -555,14 +555,21 @@ impl Lock {
 /// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
 pub type Stamp = (u64, u64, i64, i64);
 
+pub(crate) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(|at| Some((at.ino(), at.len(), at.ctime(), at.ctime_nsec()))),
+    }
+}
+
 /// `stamps` reads metadata for `main`, its `-wal` name and its `-shm` name, in that order. When the final path
 /// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
 pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 3]> {
-    let stamp = |suffix| match fs::symlink_metadata(beside(main, suffix)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(|at| Some((at.ino(), at.len(), at.ctime(), at.ctime_nsec()))),
-    };
-    Ok([stamp("")?, stamp("-wal")?, stamp("-shm")?])
+    Ok([
+        stamp(main)?,
+        stamp(&beside(main, "-wal"))?,
+        stamp(&beside(main, "-shm"))?,
+    ])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.

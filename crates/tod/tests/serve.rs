@@ -13009,7 +13009,11 @@ mod the_status_judges_a_root_as_a_start_does {
             #[test]
             fn each_stored_cursor_is_read_against_the_positions_of_its_own_source() {
                 let root = Root::new("across-sources");
-                let other = SourceId::new("alpha").expect("a source");
+                change(
+                    &root.spooled(),
+                    "PRAGMA journal_mode=DELETE; PRAGMA page_size=512; VACUUM; PRAGMA journal_mode=WAL",
+                );
+                let other = SourceId::new(&"a".repeat(SourceId::MAX_LEN)).expect("a source");
                 let spool = root.spool();
                 for id in ["x", "y"] {
                     let append = spool.append(&other, &support::arrival(id));

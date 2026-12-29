@@ -201,12 +201,12 @@ fn lay<'f>(
     let number = |at: usize| four(&first, at).unwrap_or(0);
     for (at, own) in HEADER {
         let found = number(at.into());
-        let wanted = match at {
-            16 => u32::from_be_bytes([word[0], word[1], 2, 2]),
-            68 => application_id as u32,
-            _ => own,
+        let matches = match at {
+            16 => found == u32::from_be_bytes([word[0], word[1], 2, 2]),
+            68 => i64::from(found.cast_signed()) == application_id,
+            _ => found == own,
         };
-        if found != wanted {
+        if !matches {
             return Err(NotJudged::Header { at, found });
         }
     }

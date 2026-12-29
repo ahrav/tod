@@ -240,7 +240,23 @@ fn a_page_that_does_not_read_as_its_tree_s_ends_as_not_judged_with_its_number() 
             (image[at], image[at + 1]) = (0x80 | by, 0);
         }
     };
-    let rows: [(&str, u32, Edit<'_>, u32); 16] = [
+    let rows: [(&str, u32, Edit<'_>, u32); 17] = [
+        (
+            "an incomplete interior rowid",
+            plain,
+            &|image| {
+                let slot = (0..two(image, 3))
+                    .map(|i| 12 + 2 * i)
+                    .max_by_key(|slot| two(image, *slot))
+                    .expect("an interior cell");
+                let at = two(image, slot);
+                let last = image.len() - 5;
+                image.copy_within(at..at + 4, last);
+                image[last + 4] = 0x80;
+                image[slot..slot + 2].copy_from_slice(&(last as u16).to_be_bytes());
+            },
+            plain,
+        ),
         (
             "a table's interior page as an index's",
             plain,
@@ -409,7 +425,7 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
             let at = TREES.iter().position(|(name, _)| *name == tree);
             let at = at.expect("a tree");
             let read = made.read(&TREES[at..=at]);
-            if whole {
+            if whole || tree == "keyed" {
                 let rows = made.rows(ENGINE[at]);
                 let read = read.expect("a known file").remove(0);
                 assert_eq!(sorted(read), sorted(rows), "{tree}: {length} bytes");
@@ -424,6 +440,61 @@ fn a_cell_reads_up_to_the_most_bytes_that_the_engine_keeps_on_its_page() {
             }
             made.finish();
         }
+    }
+}
+
+#[test]
+fn long_source_keys_read_from_index_pages_and_their_log_frames() {
+    let made = Made::new(512, 90);
+    made.write_and_keep_the_log(
+        "UPDATE keyed SET name = CAST(printf('%0256d', last) AS BLOB), last = 1 << 60, acked = 1 << 59",
+    );
+    let read = made
+        .read(&TREES[1..2])
+        .expect("overflow in the laid-over tree")
+        .remove(0);
+    assert_eq!(sorted(read), sorted(made.rows(ENGINE[1])));
+    made.finish();
+}
+
+#[test]
+fn a_chain_must_supply_exactly_the_declared_payload() {
+    let made = Made::new(512, 1);
+    made.engine()
+        .execute_batch("UPDATE keyed SET name = zeroblob(256)")
+        .expect("a long record");
+    let pages = made.pages("keyed", "overflow");
+    assert_eq!(pages.len(), 1);
+    let leaf = made.pages("keyed", "leaf")[0];
+    let read = || made.read(&TREES[1..2]);
+    assert_eq!(read().expect("one overflow page")[0], made.rows(ENGINE[1]));
+    made.page(pages[0], |image| {
+        image[..4].copy_from_slice(&pages[0].to_be_bytes())
+    });
+    assert_eq!(read(), Err(NotJudged::Page(leaf)));
+    made.finish();
+}
+
+#[test]
+fn overflow_beyond_a_source_record_or_in_a_separate_index_is_refused() {
+    for (tree, sql) in [
+        (
+            1,
+            "UPDATE keyed SET name = zeroblob(257), last = 1 << 60, acked = 1 << 59",
+        ),
+        (1, "UPDATE keyed SET name = zeroblob(1090)"),
+        (2, "UPDATE hashed SET hash = zeroblob(256)"),
+    ] {
+        let made = Made::new(512, 1);
+        made.engine()
+            .execute_batch(sql)
+            .expect("an oversized record");
+        let leaf = made.pages(TREES[tree].0, "leaf")[0];
+        assert_eq!(
+            made.read(&TREES[tree..=tree]).map(|_| ()),
+            Err(NotJudged::Page(leaf))
+        );
+        made.finish();
     }
 }
 

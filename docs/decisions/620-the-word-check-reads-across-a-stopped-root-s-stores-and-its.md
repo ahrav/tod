@@ -52,6 +52,12 @@ A record holds at most 19 values, the bound of the walk, and a rowid column read
 row's id stands behind the record's values, as one value more. A table without rowids and an index hand over the record's
 values alone, and the rowid of an index entry is part of its record.
 
+On a small page a spool source record can extend onto one overflow page. For a table without rowids, the reader joins the
+local bytes to that page before decoding the record. The largest supported overflow record holds a 256-byte source name,
+two eight-byte positions and a five-byte header. The overflow page comes from the same laid-over file, must end the chain,
+and counts toward the same one-fetch limit. Other tree kinds require the entire record to fit on the tree page. An interior
+cell of a rowid table must contain both the child pointer and the complete separator rowid.
+
 It ends as not judged, with the reasons of `NotJudged`:
 
 - `Layout` with the number at another layout.
@@ -92,7 +98,8 @@ root holds them.
 hash in another compartment's file holds nothing. Every stored event is read, a handled one too. The file has to be its
 compartment's own: the word reads its table `meta` ahead of the index, and takes a hash only behind one row with the
 compartment's 16 bytes. Another compartment's bytes, a second row, a hash with no such row ahead of it, and an entry of the
-index that is no hash of 32 bytes beside a rowid are `page <n>`.
+index that is no hash of 32 bytes beside a rowid are `page <n>`. If the file exists but both `meta` and the index are empty,
+the word reports `blobs: a read failed: invalid data`: it cannot establish which compartment owns the file.
 
 *Positions.* The word takes each stored cursor by its own source's name, with no fixed list. A source with no row in the
 spool takes the position of the table `base` for its last and its acknowledged position. The word calls `covered` itself, the
@@ -173,6 +180,10 @@ members that a pass holds at 0 equal the counts that the case takes on the copy 
 | `a_receipt_above_the_sink_s_whole_lines_or_on_two_operations_is_refused` | the sink cut at a line's end and inside its last line; a lost line behind a later publish |
 | `receipts_are_numbers_a_part_line_alone_passes_and_the_first_class_is_named` | ten receipts over nine lines; a part line of no confirmed operation; three classes on one root |
 | `a_root_that_a_read_across_does_not_judge_ends_with_its_reason` | a stored body, the spool or the sink, a receipt, a failed open of a log of each store and of the sink, another layout of each store, another compartment's file under an event's compartment, a second row of `meta`, of `base` and of a source, a page that does not read; each beside a control. A reason ahead of a class, a torn walk ahead of the reads, and a root that does not serve |
+| `the_first_reason_is_told_where_two_reads_do_not_judge_a_root` | a missing sink takes precedence over a blob layout error; a missing spool base takes precedence over a missing receipt |
+| `a_reason_of_the_third_read_is_told_ahead_of_the_class_of_the_second` | an invalid receipt or unreadable sink takes precedence over a cursor mismatch |
+| `a_file_of_another_application_id_and_a_spool_of_another_layout_are_not_judged` | the complete `blobs: the first page` and `spool: the first page` refusals for a different application id, and `spool: layout 2` for a different layout |
+| `a_name_made_in_the_spool_s_directory_moves_the_look_at_the_files` | creating or removing an entry changes the spool directory's stamp |
 | `the_reads_across_have_one_caller_by_the_sources` | the one call of each function, and what the two looks read. `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources` holds the reads ahead of the second look |
 
 The unit cases of `across.rs` hold the sink's count over a reader that hands out small pieces, the forms of a receipt, a full
@@ -181,8 +192,8 @@ and `a read failed: <kind>` for a failed look at the spool. Those of `crates/tod
 `read_cells` against the engine's rows at four page sizes, each reason, the most bytes that a cell keeps on a leaf and on an
 interior page, the most cells of a page and the most levels of a tree beside the engine's answer, the rows of the schema with
 a row of another type for each kind of tree, and the reads: one walk of a log and each page fetched at most once.
-`each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what `read_trees` hands over. The word's own lines for `the
-first page`, `the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and neither has a
+`each_counted_row_is_handed_over_with_its_kind_and_its_body` holds what `read_trees` hands over. The word's own lines for
+`the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and neither has a
 file that changes while the word reads.
 
 ## Limits

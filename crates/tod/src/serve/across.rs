@@ -33,9 +33,14 @@ type Payloads = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
 /// `stamps` returns stamps in order: `own`, each file in `mains`, the `blobs` and `spool` directories, then the sink.
 /// Making or removing a file in `blobs` changes that directory's stamp.
 pub fn stamps(own: Stamps, data: &Path, mains: &[PathBuf]) -> io::Result<Vec<Stamps>> {
-    let beside = [BLOBS, SPOOL, SINK].map(|name| data.join(name));
-    let others = mains.iter().chain(&beside).map(|path| stores::stamps(path));
-    std::iter::once(Ok(own)).chain(others).collect()
+    let stores = mains.iter().map(|path| stores::stamps(path));
+    let single = [BLOBS, SPOOL, SINK]
+        .into_iter()
+        .map(|name| Ok([stores::stamp(&data.join(name))?, None, None]));
+    std::iter::once(Ok(own))
+        .chain(stores)
+        .chain(single)
+        .collect()
 }
 
 #[must_use]
@@ -183,7 +188,7 @@ fn payloads(
         let main = &named(&compartment);
         let trees = &[("meta", Rowid), ("sqlite_autoindex_blob_1", Index)];
         let (own, mut due) = (compartment.scope().to_bytes(), true);
-        cells(main, COMPARTMENT, trees, open, &mut |tree, row| match row {
+        let present = cells(main, COMPARTMENT, trees, open, &mut |tree, row| match row {
             [Null, Blob(id), Integer(1)] if tree == 0 && *id == own => std::mem::take(&mut due),
             [Blob(hash), Integer(_)] if tree == 1 && !due => {
                 owed.remove(*hash);
@@ -191,6 +196,9 @@ fn payloads(
             }
             _ => false,
         })?;
+        if present && due {
+            return Err(NotJudged::Read(ErrorKind::InvalidData));
+        }
         for (events, pending) in owed.into_values() {
             found.unheld += events;
             found.pending += pending;
@@ -205,12 +213,13 @@ fn cells(
     trees: &[(&str, TreeKind)],
     open: Open<'_>,
     each: &mut dyn FnMut(usize, &[Value<'_>]) -> bool,
-) -> Result<(), NotJudged> {
+) -> Result<bool, NotJudged> {
     let Some(file) = open(main)? else {
-        return Ok(());
+        return Ok(false);
     };
     let log = open(&stores::beside(main, "-wal"))?;
-    read_cells(&file, log.as_ref(), application_id_and_layout, trees, each)
+    read_cells(&file, log.as_ref(), application_id_and_layout, trees, each)?;
+    Ok(true)
 }
 
 fn positions(
@@ -437,6 +446,14 @@ mod tests {
             root.expect("the tree's root")
         };
         assert_eq!(read(), Ok(0), "the file as made");
+        run("DELETE FROM blob", "blob");
+        assert_eq!(read(), Ok(1), "the compartment holds no payload");
+        run("DELETE FROM meta", "meta");
+        assert_eq!(
+            read(),
+            Err(NotJudged::Read(ErrorKind::InvalidData)),
+            "the file has no compartment row"
+        );
         let entry = format!(
             "DROP TABLE meta; CREATE TABLE meta (x); INSERT INTO meta (rowid, x) VALUES (2, x'{hash}');
              ALTER TABLE meta ADD COLUMN y; INSERT INTO meta (rowid, y) VALUES (1, x'{own}');
@@ -557,6 +574,14 @@ mod tests {
         fs::write(&held, "a compartment").expect("a file");
         let look = || stamps([None; 3], &data, &mains).expect("each stamp");
         let log = |main: &Path| stores::beside(main, "-wal");
+        for name in [BLOBS, SPOOL, SINK] {
+            for suffix in ["-wal", "-shm"] {
+                let other = stores::beside(&data.join(name), suffix);
+                let ahead = look();
+                fs::write(&other, "unrelated").expect("a sibling file");
+                assert_eq!(look(), ahead, "{} is outside the walk", other.display());
+            }
+        }
         for file in [&absent, &log(&held), &spool, &log(&spool), &data.join(SINK)] {
             let ahead = look();
             assert_eq!(look(), ahead, "no change");

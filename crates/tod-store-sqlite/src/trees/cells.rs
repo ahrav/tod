@@ -5,6 +5,9 @@ use super::{DEPTH, INDEX_INTERIOR, INDEX_LEAF, TABLE_INTERIOR, TABLE_LEAF};
 use super::{Judged, Laid, NotJudged, fields, four, lay, packed, pointers, varint};
 
 const SCHEMA: u32 = 1;
+// The spool source record has a five-byte header, a source ID and two integer positions.
+const SOURCE_MOST: usize = 5 + tod_core::records::SourceId::MAX_LEN + 2 * 8;
+const _: () = assert!(SOURCE_MOST <= 512 - 4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeKind {
@@ -66,18 +69,20 @@ fn read_tree(
             Some(first) => first,
             None => laid.image(page)?.map_err(|_| unread)?,
         };
-        let children = read_page(&image, page, (root, kind), each).ok_or(unread)?;
+        let children = read_page(laid, &image, page, (root, kind), each)?;
         left.extend(children.into_iter().map(|child| (child, depth + 1)));
     }
     Ok(())
 }
 
 fn read_page(
+    laid: &mut Laid<'_>,
     image: &[u8],
     page: u32,
     (root, kind): (u32, TreeKind),
     each: &mut dyn FnMut(&[Value<'_>]) -> bool,
-) -> Option<Vec<u32>> {
+) -> Judged<Vec<u32>> {
+    let unread = NotJudged::Page(page);
     let rows = kind == TreeKind::Rowid;
     let at = if page == SCHEMA { 100 } else { 0 };
     let (interior, most) = match (image[at], rows) {
@@ -85,29 +90,62 @@ fn read_page(
         (TABLE_INTERIOR, true) => (true, 0),
         (INDEX_LEAF, false) => (false, (image.len() - 12) * 64 / 255 - 23),
         (INDEX_INTERIOR, false) => (true, (image.len() - 12) * 64 / 255 - 23),
-        _ => return None,
+        _ => return Err(unread),
     };
     let (array, ahead) = if interior { (12, 4) } else { (8, 0) };
-    let cells = pointers(image, at, image[at], array)?;
+    let cells = pointers(image, at, image[at], array).ok_or(unread)?;
     // Page 1 can be an interior page with zero cells.
     let may_be_empty = page == SCHEMA || (page == root && !interior);
     if (cells.is_empty() && !may_be_empty) || cells.len() > (image.len() - 8) / 6 {
-        return None;
+        return Err(unread);
     }
     let mut children = Vec::from_iter(four(image, at + 8).filter(|_| interior));
     for cell in cells {
         if interior {
-            children.push(four(image, cell)?);
+            children.push(four(image, cell).ok_or(unread)?);
         }
         if interior && rows {
+            varint(image, cell + ahead).ok_or(unread)?;
             continue;
         }
-        let (size, end) = packed(image, cell + ahead)?;
-        let (id, from) = if rows { varint(image, end)? } else { (0, end) };
-        let size = usize::try_from(size).ok().filter(|size| *size <= most)?;
-        let mut values = fields(image.get(from..from + size)?)?;
+        let (size, end) = packed(image, cell + ahead).ok_or(unread)?;
+        let (id, from) = if rows {
+            varint(image, end).ok_or(unread)?
+        } else {
+            (0, end)
+        };
+        let size = usize::try_from(size).map_err(|_| unread)?;
+        let chain;
+        let payload = if size <= most {
+            image.get(from..from + size).ok_or(unread)?
+        } else if kind == TreeKind::WithoutRowid && size <= SOURCE_MOST {
+            chain = source_payload(laid, &image[from..], size, unread)?;
+            &chain
+        } else {
+            return Err(unread);
+        };
+        let mut values = fields(payload).ok_or(unread)?;
         values.extend(rows.then_some(Integer(id.cast_signed())));
-        each(&values).then_some(())?;
+        each(&values).then_some(()).ok_or(unread)?;
     }
-    Some(children)
+    Ok(children)
+}
+
+fn source_payload(
+    laid: &mut Laid<'_>,
+    cell: &[u8],
+    size: usize,
+    unread: NotJudged,
+) -> Judged<Vec<u8>> {
+    // A source record fits in one overflow page, so SQLite keeps minLocal bytes on the tree page.
+    let kept = (laid.size - 12) * 32 / 255 - 23;
+    let next = four(cell, kept).ok_or(unread)?;
+    let mut payload = laid.image(next)?.map_err(|_| unread)?;
+    if four(&payload, 0) != Some(0) {
+        return Err(unread);
+    }
+    payload.copy_within(4..4 + size - kept, kept);
+    payload[..kept].copy_from_slice(&cell[..kept]);
+    payload.truncate(size);
+    Ok(payload)
 }
