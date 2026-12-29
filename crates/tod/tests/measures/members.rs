@@ -268,6 +268,7 @@ fn an_entry_s_state_reads_the_pause_of_the_triage_root_and_of_its_own_scope() {
         ("intake", "quiet", "quiet"),
     ] {
         pause(of, at);
+        assert_eq!(root.scope(of).paused_at, at, "the pause of {of} is laid");
         ends(
             &service.posted(),
             &[entry(ALPHA, alpha, 0), entry(BETA, beta, 0)],
@@ -289,32 +290,6 @@ fn a_listing_that_stops_reading_leaves_the_projects_that_the_last_one_read() {
     root.put(Record::Scope(scope));
     let listed = tod::serve::projects::project_sources(&root.stores().records);
     assert_eq!(listed, None, "the listing does not read");
-    ends(
-        &service.posted(),
-        &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],
-    );
-    drop(service);
-    root.finish();
-}
-
-#[test]
-fn a_start_whose_first_listing_does_not_read_shows_no_project_until_a_pass_reads() {
-    let root = Root::new("members-unread-start");
-    root.gain(&[ALPHA, BETA]);
-    let named = |names: &[&str]| {
-        let mut scope = root.scope(ALPHA);
-        let aliases = names.iter().map(|name| Alias::new(name).expect("an alias"));
-        scope.aliases = AliasSet::new(aliases).expect("the aliases");
-        root.put(Record::Scope(scope));
-    };
-    named(&[ALPHA, "acme/other"]);
-    let listed = tod::serve::projects::project_sources(&root.stores().records);
-    assert_eq!(listed, None, "the listing does not read");
-    let service = root.service(&[ALPHA, BETA], None);
-    for document in [service.shown(), service.posted()] {
-        assert!(document.ends_with(&format!("],{GATE}}}")), "{document}");
-    }
-    named(&[ALPHA]);
     ends(
         &service.posted(),
         &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],

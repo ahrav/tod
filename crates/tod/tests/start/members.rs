@@ -1,3 +1,7 @@
+use tod::serve::health::HealthFile;
+use tod::serve::run::Stepper;
+use tod_core::records::{Alias, AliasSet};
+
 use super::*;
 
 fn judgments(lines: &[String]) -> Vec<Value> {
@@ -142,5 +146,42 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
         }),
     ];
     service.served("fixed", BOTH, phases);
+    service.finish();
+}
+
+#[test]
+fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_holds_projects() {
+    const UNSOUND: &str = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under \
+        the triage root writes";
+    let service = Service::new("members-unlisted");
+    service.served("fixed", BOTH, Vec::new());
+    let mut scope = service.scope(&label(ALPHA));
+    let aliases = [ALPHA, "acme/other"].map(|name| Alias::new(name).expect("an alias"));
+    scope.aliases = AliasSet::new(aliases).expect("two aliases");
+    put(&service.records(), Record::Scope(scope));
+    let layout = service.case.layout();
+
+    let role = "none|acme/alpha:5000000000 acme/beta:4000000000";
+    let ran = support::spawn("projects::child", role, service.case.root(), &support::LINE);
+    let records = layout.data().join(tod::stores::RECORDS);
+    let line = format!("tod serve: stores: {}: {UNSOUND}\n", records.display());
+    assert_eq!(String::from_utf8(ran.stderr).expect("UTF-8"), line);
+    assert_eq!(ran.status.code(), Some(1));
+    let out = String::from_utf8(ran.stdout).expect("UTF-8");
+    assert!(!out.contains(tod::serve::STARTED), "{out}");
+    assert_eq!(support::status(&layout), support::unhealthy("stores"));
+
+    let ports = support::operator_ports(&layout, &service.clock);
+    let (clock, runner) = (ports.clock.clone(), Arc::new(tod::serve::peer::runner()));
+    let sources = [ALPHA, BETA].map(|name| source(&label(name)));
+    let stepper = Stepper::for_projects(ports, runner, None, sources.into());
+    let mut stepper = stepper.expect("a stepper");
+    assert_eq!(stepper.list_projects(), Err(UNSOUND));
+    let line = tod::serve::args::parse(support::line()).expect("the service's line");
+    let health = HealthFile::new(&layout, line.region().clone(), clock, support::no_stops());
+    let board = support::board(&stepper, &health, &Arc::new(service.spool()));
+    let document: Value = serde_json::from_slice(&board.shown.bytes()).expect("a document");
+    assert_eq!(document.get("projects"), None, "{document}");
+    drop((board, stepper));
     service.finish();
 }
