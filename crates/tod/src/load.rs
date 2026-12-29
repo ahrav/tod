@@ -172,6 +172,8 @@ mod workloads {
     struct Draws(Arc<Mutex<VecDeque<u8>>>);
 
     impl Draws {
+        /// `prepare` fills the queue up to `count` draws of 16 bytes. If the device falls short, `prepare` truncates
+        /// the queue to its earlier length and returns `Word::Workload`.
         fn prepare(&self, device: &mut impl io::Read, count: usize) -> Result<(), Word> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
             let (len, bytes) = (draws.len(), count * 16);
@@ -583,6 +585,24 @@ mod workloads {
             assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
             case.remove(&[kept], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");
+        }
+
+        #[test]
+        fn a_top_up_keeps_the_unused_draws_and_a_short_one_leaves_the_queue_as_it_stood() {
+            use std::io::{Cursor, Read};
+
+            use super::{Draws, Word};
+
+            let mut device = Cursor::new((1..=63).collect::<Vec<u8>>());
+            let (mut draws, mut first) = (Draws::default(), [0; 16]);
+            draws.prepare(&mut device, 2).unwrap();
+            draws.read_exact(&mut first).unwrap();
+            assert_eq!(first.to_vec(), (1..=16).collect::<Vec<u8>>());
+            draws.clone().prepare(&mut device, 2).unwrap();
+            assert_eq!(draws.prepare(&mut device, 3), Err(Word::Workload));
+            let mut left = Vec::new();
+            draws.read_to_end(&mut left).unwrap();
+            assert_eq!(left, (17..=48).collect::<Vec<u8>>());
         }
     }
 }

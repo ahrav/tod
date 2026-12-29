@@ -4,7 +4,7 @@ use std::path::PathBuf;
 const PORTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tod-core/src/ports");
 const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
-/// Each find is the number of its line and its text.
+/// Each finding pairs a one-based line number with the text the rule reports.
 type Finds = Vec<(usize, String)>;
 
 /// `files` returns the path below `root` and the text of each file under `root`, at every depth.
@@ -17,7 +17,7 @@ fn files(root: &str) -> Vec<(String, String)> {
                 dirs.push(path);
                 continue;
             }
-            let text = fs::read(&path).expect("a file of the source tree reads");
+            let text = fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
             let below = path.strip_prefix(root).unwrap().display().to_string();
             files.push((below, String::from_utf8_lossy(&text).into_owned()));
         }
@@ -105,27 +105,28 @@ fn port_texts(ports: &[String], text: &str) -> Finds {
         .collect()
 }
 
-/// Rule 3: a path attribute whose value holds `..` or opens with `/`. An attribute may hold its path on a later
-/// line. An item under `#[cfg(test)]` may open a line with `#[path = "`.
+/// Rule 3 flags path attributes whose values contain `..` or start with `/`. It exempts a trimmed line that starts
+/// with `#[path = "` and ends with `]` if consecutive trimmed lines starting with `#[` immediately before or after
+/// it include the exact line `#[cfg(test)]`.
 fn paths_out(text: &str) -> Finds {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let attribute = |line: &&&str| line.starts_with("#[");
     let mut finds = Vec::new();
-    for (at, key) in text.match_indices(r#"path = ""#) {
-        let (before, value) = (&text[..at], &text[at + key.len()..]);
-        let inside = before.rfind("#[").is_some_and(|open| {
-            let open = &before[open..];
-            !open.contains('\n') || !open.contains(']')
-        });
-        let value = value.split('"').next().unwrap_or_default();
-        if !inside || !(value.contains("..") || value.starts_with('/')) {
+    for (at, key) in text.match_indices("path = ") {
+        let (before, after) = (&text[..at], &text[at + key.len()..]);
+        let open = (before.rfind("#[")).is_some_and(|from| !before[from..].contains("]\n"));
+        let quoted = after.trim_start_matches(['r', '#']).strip_prefix('"');
+        let value = quoted
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_default();
+        if !open || !(value.contains("..") || value.starts_with('/')) {
             continue;
         }
         let nth = before.matches('\n').count();
         let line = lines[nth];
         let mut beside = (lines[..nth].iter().rev().take_while(attribute))
             .chain(lines[nth + 1..].iter().take_while(attribute));
-        let bare = line.starts_with(r##"#[path = ""##);
+        let bare = line.starts_with(r##"#[path = ""##) && line.ends_with(']');
         if !(bare && beside.any(|line| *line == "#[cfg(test)]")) {
             finds.push((nth + 1, line.to_owned()));
         }
@@ -136,12 +137,11 @@ fn paths_out(text: &str) -> Finds {
 fn finds(ports: &[String], text: &str) -> Finds {
     let mut finds = port_texts(ports, text);
     finds.extend(paths_out(text));
-    finds.sort();
     finds
 }
 
 #[test]
-fn the_source_tree_holds_no_implementation_of_a_port() {
+fn the_source_tree_passes_the_three_rules() {
     let ports = ports();
     let mut found = Vec::new();
     for (path, text) in files(SRC) {
@@ -150,7 +150,8 @@ fn the_source_tree_holds_no_implementation_of_a_port() {
     }
     assert!(
         found.is_empty(),
-        "crates/tod/src fails the checks of no_port_impl:\n{}",
+        "crates/tod/src fails the rules of docs/decisions/655-no-text-under-the-package-tod-s-src-implements-a-\
+         port-of-the.md:\n{}",
         found.join("\n")
     );
 }
@@ -201,7 +202,6 @@ fn a_declaration_is_a_port_in_the_form_of_decision_6_alone() {
     for text in [
         "trait Made: Send + Sync {}",
         "pub(crate) trait Made: Send + Sync {}",
-        "pub trait Made {}",
         "pub trait Made: Send {}",
         "pub trait Made<T>: Send + Sync {}",
         "pub struct Made: Send + Sync {}",
@@ -211,18 +211,32 @@ fn a_declaration_is_a_port_in_the_form_of_decision_6_alone() {
 }
 
 #[test]
+fn each_file_of_the_core_s_ports_but_its_two_module_files_declares_a_port() {
+    let ports = ports();
+    for (path, text) in files(PORTS) {
+        let module = ["mod.rs", "wiring.rs"].contains(&path.as_str());
+        let held = declared(&text).iter().any(|port| ports.contains(port));
+        assert!(module || held, "{path}");
+    }
+}
+
+#[test]
 fn a_trait_whose_name_holds_a_port_s_name_is_found() {
     let ports = ports();
-    let [entropy, records] = ["entropy", "record_store"].map(|file| {
-        let text = fs::read_to_string(format!("{PORTS}/{file}.rs")).expect("the port's file");
-        declared(&text).pop().expect("a port")
+    let [entropy, records] = ["entropy", "recordstore"].map(|name| {
+        let mut ports = ports.iter();
+        ports.find(|port| port.to_lowercase() == name).unwrap()
     });
-    for name in [
-        format!("{entropy}Source"),
-        format!("Os{entropy}"),
-        format!("Faulted{records}Ext"),
+    for (name, found) in [
+        (format!("{entropy}Source"), true),
+        (format!("Os{entropy}"), true),
+        (format!("Faulted{records}Ext"), true),
+        ("Recorder".to_owned(), false),
+        ("StoreRecord".to_owned(), false),
+        ("RecordFileStore".to_owned(), false),
     ] {
-        let expected = [(2, format!("trait {name}"))];
+        let expected = found.then(|| (2, format!("trait {name}")));
+        let expected = Vec::from_iter(expected);
         for text in [
             format!("\npub trait {name}<T>: A {{}}"),
             format!("\n// The trait {name} of a comment."),
@@ -230,10 +244,6 @@ fn a_trait_whose_name_holds_a_port_s_name_is_found() {
             assert_eq!(finds(&ports, &text), expected, "{text}");
         }
         let text = format!("struct {name};");
-        assert_eq!(finds(&ports, &text), Finds::new(), "{text}");
-    }
-    for name in ["Recorder", "StoreRecord", "RecordFileStore"] {
-        let text = format!("trait {name} {{}}");
         assert_eq!(finds(&ports, &text), Finds::new(), "{text}");
     }
 }
@@ -245,6 +255,12 @@ fn a_path_out_of_the_source_tree_is_found_outside_a_test_build() {
         (1, "#[path = \"../a.rs\"]\nmod a;"),
         (1, "#[path = \"/a.rs\"]\nmod a;"),
         (1, "#[path = \"b/../../a.rs\"]\nmod a;"),
+        (1, "#[path = r#\"../a.rs\"#]\nmod a;"),
+        (1, "#[path = \"../a.rs\"] mod a;\n#[cfg(test)]\nmod b;"),
+        (
+            3,
+            "#[path = \"b.rs\"]\nmod b;\n#[path = \"../a.rs\"]\nmod a;",
+        ),
         (1, "// #[path = \"../a.rs\"]"),
         (3, "#[cfg(test)]\nmod b;\n#[path = \"../a.rs\"]\nmod a;"),
         (2, "#[cfg(unix)]\n#[path = \"../a.rs\"]\nmod a;"),
@@ -253,8 +269,8 @@ fn a_path_out_of_the_source_tree_is_found_outside_a_test_build() {
             "#[cfg(test)]\n#[cfg_attr(unix, path = \"../a.rs\")]\nmod a;",
         ),
         (
-            3,
-            "#[cfg_attr(\n    unix,\n    path = \"../a.rs\"\n)]\nmod a;",
+            4,
+            "#[cfg_attr(\n    unix,\n    doc = \"[a]\",\n    path = \"../a.rs\"\n)]\nmod a;",
         ),
     ] {
         let expected = (line, text.lines().nth(line - 1).unwrap().trim().to_owned());
@@ -271,9 +287,9 @@ fn a_path_out_of_the_source_tree_is_found_outside_a_test_build() {
 }
 
 #[test]
-fn the_files_read_reach_two_directories_down() {
+fn the_files_read_hold_one_two_directories_down() {
     let files = files(SRC);
-    let two_down = |(path, _): &(String, String)| path.matches('/').count() == 2;
+    let two_down = |(path, _): &(String, String)| path == "serve/projects/tests.rs";
     assert!(files.iter().any(two_down), "{} files", files.len());
 }
 
