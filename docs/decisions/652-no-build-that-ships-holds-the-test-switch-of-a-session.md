@@ -13,7 +13,8 @@ ruling and its date enter this paragraph before the pull request leaves draft. F
 
 - *The feature.* `test-no-unit` lists no item, and no feature names it, `default` and `agent` among them. The parameter
   `test` stays in every build and reads a constant `false` without the feature.
-- *The refusal of a release build.* The library holds a `compile_error!` under the feature with debug assertions off.
+- *The refusal of a release build.* The library holds a `compile_error!` under the feature with debug assertions off, and
+  a case of `tests/features.rs` pins its text.
 - *The conduct without the feature.* The variable changes nothing.
 - *The assertions that do not come back.* There is none: each of the nine below is back.
 
@@ -36,11 +37,14 @@ word in `cli.rs`, a pair of the agent's environment in `session.rs`, and a value
 `serve/agent.rs`. The closed list of environment reads in `tests/serve.rs` and `tests/serve_parts.rs` keeps its entry for
 the variable. Those cases read the source text, where the read stands once under the feature's `cfg`.
 
-**What a test that needs the switch does.** Its target or its case names the feature, and it builds with debug
-assertions.
+**What a test that needs the switch does.** Its case names the feature by one `ignore` attribute, and it builds with
+debug assertions. No target requires the feature, so the cases that need no switch go on running on the features of the
+build that ships.
 
-- The target `start` requires the feature beside `agent`. So no command of the guide runs its cases in a build that
-  holds `agent` alone, which is the set a deployment ships. The unit's path holds no line under the feature.
+- The target `start` requires `agent` alone of the two. Each of its 20 cases that needs the switch shows as ignored
+  without the feature: 1 in `tests/start/bodies.rs`, 2 in `crossing.rs`, 1 in `no_result.rs`, 2 in `peer_loop.rs`, 4 in
+  `session_unit.rs`, 6 in `triage_arm.rs` and 4 in `wired.rs`. The other 175 run under `agent` alone, the set that a
+  deployment ships. The section "Checks" of `AGENTS.md` runs the target on two lines, one for each set of features.
 - The target `link` stays in the default run. Each of its 31 cases that needs the switch shows as ignored without the
   feature: 16 in `tests/link.rs`, 7 in `tests/link/placed.rs` and 8 in `tests/link/terminal_order.rs`. The section
   "Checks" of `AGENTS.md` runs them on a line of its own.
@@ -49,7 +53,13 @@ assertions.
   option, with an inputs file, and with an inputs file beside a whole unit. In the default run the peer's three lines
   answer by the line of a build with no runner. The line of `AGENTS.md` that builds with `agent` names the target
   `link`, so they reach the runner there. The last one ends at its absent inputs file and starts no unit.
-- `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` holds the manifest.
+- `a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settings_too` in the same file holds the rule at
+  six values of the variable, `1` among them, and on a line of `tod peer` with unit settings alone.
+- `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` holds the manifest's feature, and
+  `no_test_target_requires_the_test_switch` holds that no target requires it.
+- `the_library_refuses_the_test_switch_where_debug_assertions_are_off` in the same file pins the source text of the
+  refusal in `src/lib.rs`. It builds no release build: `cargo build --release -p tod --features test-no-unit` shows that
+  the text refuses one.
 
 **What was weighed.** The parameter `test` and its arms could stand under the feature too. That form needs two call forms
 in `main.rs` for each word, a gated parameter in both forms of `peer::host::run`, and gated variants of `Ended` with
@@ -106,9 +116,8 @@ build that holds it.
   the variable at `1` with no read of its own, so the link admits every session that it starts." It hands it under the
   feature.
 - The same file: "The gate's command keeps its words, and the guide's sentence on it changes." The guide's command for
-  the target `start` now names the features `agent` and `test-no-unit`. The reading of the same words in
-  `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`, "The target `start` requires the feature
-  `agent`, and the guide's command names it.", gains the second feature too.
+  the target `start` under `agent` keeps its words here too. A second command beside it names `agent` and
+  `test-no-unit`, for the cases that need the switch.
 - The same file: "The gate's two nextest commands for the package `tod` build that binary with two feature sets at one
   path, so they run one after the other in one target directory, never at one time." The guide now holds four feature
   sets for that binary: the default one, `agent` with `test-no-unit`, `test-no-unit` alone and `agent` alone. The reason
