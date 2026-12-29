@@ -441,8 +441,8 @@ play". A row is one run where it gives no count:
 - **The removal of a copy aside (Cleanup): 1 act, good.** The operand of `flock` and of `rm` was the recorded path, typed
   out.
 
-*The third play:* ten command lines of this page, played twice at `1333f162246f` on one host with XFS, in a unit of the
-user's manager with no root's rights. Each play is one run, and no figure is a bound:
+*The third play:* ten of the fourteen command lines of this page, played twice at `1333f162246f` on one host with XFS, in
+a unit of the user's manager with no root's rights. Each play is one run, and no figure is a bound:
 
 - **The ten ended as stated, 10 of 10.** "Set the names"; the read of the holders of point 1; the copy of point 2; the
   read back and the word of point 3, whose `"$data"` held no guard then; and of point 4 the name of `new`, the `mkdir`
