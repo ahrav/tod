@@ -46,23 +46,23 @@ to 30 ms at 1 MB.
    what that puts off there.
 6. **The caller.** `run` of `crates/tod/src/serve/run.rs` calls `arrivals` on the handle that the kernel's port writes
    through, at three places. Each place notes on its own signal, behind the puts of the step whose arrivals it notes.
-   - *At the top of a pass, for a moved cursor of the worker's first source.* `run` reads that cursor's position ahead of
-     each step and keeps the last reading that answered. A different position above the spool's base signals intake.
-     The loop reads the cached base once at startup. A step behind which the loop does not read the position is noted here: one that does not
-     read idle, one that is midway and one with a full page of a held source.
+   - *At the top of a pass, for a moved cursor of a source of the worker.* `run` reads each such cursor's position ahead
+     of each step and keeps each source's last reading that answered. A different position above the spool's base signals
+     intake. The loop reads the cached base once at startup. A step behind which the loop does not read the position is
+     noted here: one that does not read idle, one that is midway and one with a full page of a held source.
    - *Directly behind the step, for a held source's take-in that consumed a delivery.* `Stepper::step` keeps whether the
      answer of the take-in that it already makes counts a delivery, stored or repeated. A page of repeats counts, since it
      moves the cursor and stores nothing. What the top of the pass noted does not bear on this note.
-   - *Behind an idle step, ahead of the wait, where the first source's cursor moved and the step made no held note.* The
-     reading is the one that the loop made there before to judge whether deliveries stand behind the page. It becomes the
-     last reading that answered, so the pass behind the wait does not note the same move again.
+   - *Behind an idle step, ahead of the wait, where a cursor of a source of the worker moved and the step made no held
+     note.* The reading is the one that the loop made there before to judge whether deliveries stand behind the page. It
+     becomes the last reading that answered, so the pass behind the wait does not note the same move again.
 
    So a pass whose top notes a move of the first source and whose step takes a held source's delivery in makes two notes,
    the second behind that delivery's puts. An idle step that takes both sources in makes one, since its two notes would
-   carry nearly the same instant. One move of the first source's cursor gives one note at most. The first reading of a
-   position, an unchanged position and a failed reading make no note. No store is read more often than before: the
-   position is read once at the top of a pass, and once behind an idle step that is not midway and has no full page of a
-   held source.
+   carry nearly the same instant. One move of a cursor gives one note at most, and one pass's move of the cursors of
+   several sources of the worker is one note. The first reading of a position, an unchanged position and a failed
+   reading make no note. No store is read more often than before: the position is read once at the top of a pass, and
+   once behind an idle step that is not midway and has no full page of a held source.
 
    The draft of this entry held this sentence here: "Where the top of a pass made a note, the held take-in of that pass
    makes none, and where the held take-in made one, the reading behind the same idle step makes none." Its second half
@@ -77,9 +77,11 @@ to 30 ms at 1 MB.
    reads make more chunks. A note of earlier arrivals can still hold these puts.
 
 **The two sources.** The worker's first source is `intake` on an unconfigured service and `triage` on a configured one,
-whose held source is `intake`. So an arrival under each source of a service is noted, also where one pass notes both. No
-run writes into the compartment of `intake` on a configured service, so a put-off copy there lands behind the next
-arrival's first chunk.
+whose held source is `intake`. On a root with projects the worker lists each project's source behind `triage`, and each
+such source has its own page of 64 arrivals beside the two that rule 6 counts. The loop keeps one position and one last
+reading for each source of the worker, and one pass's move of several of them is one note. So an arrival under each
+source of a service is noted, also where one pass notes both. No run writes into the compartment of `intake` on a
+configured service, so a put-off copy there lands behind the next arrival's first chunk.
 
 **During a run** the worker takes in its first source at most once per 1,000 ms of the store's clock. The handle uses its
 steady clock to measure from the last note to the due reading. If the clocks advance together, the handle records the
@@ -98,7 +100,7 @@ still runs before a write.
 
 ## The sentences of issue 600 that these places widen
 
-Both stand in item 6 of the issue's scope and are for the decision panel to judge with the form as built.
+Both stand in item 6 of the issue's scope, and the decision panel ruled on them with the form as built.
 
 | Sentence of the issue | What holds now |
 |---|---|
@@ -108,7 +110,7 @@ Both stand in item 6 of the issue's scope and are for the decision panel to judg
 The last sentence of that item is "The call is one pass late, so a burst's first chunk is not covered." A move of the first
 source's cursor is still noted one pass late where the loop does not read the position behind the step, and later where a
 reading fails. The first chunk is not covered, and it is no bound: rule 6 states by source what one step leaves uncovered.
-The count of notes is a point for the panel too: one pass can make two, one for each source.
+The panel ruled on the count of notes too: one pass can make two, one for each source.
 
 ## The sentences that read anew
 
@@ -191,14 +193,21 @@ use inside the window opens a new handle on a sound log that a peer's connection
   This entry adds that row to the ones that issue 600's box 8 lists, read outside the lane on the base and on the head: a
   worker level with the feed, no gap of 250 ms while the log grows, a pause above 250 ms with no backlog and no other write
   into the compartment, then the posts again, each post timed from its intended time, with the length of the pass behind the
-  first chunk. It is owed on an unconfigured service and on one configured for the agent, there through the service's loop
-  with the posts under `intake` and a run of `triage` on. The log stays under the bound in both. Until it is read, the
-  effect on a post's time is not measured on either form.
-- **The commits of the owed rows.** Each row of boxes 7 and 8 names the two commits that it was read on. A row of the landing
-  form is read on the head behind its forward step and on the default branch's commit that this head holds. There the start
-  of box 7 holds the reads of issues #588 and #598 and the read back of #608, and both sides of box 8 hold the turn at the
-  spool's gate as issue #590 landed it. A row read on an earlier pair is a preview of that form. Box 8 lets the decision
-  panel rule on the form without the rows.
+  first chunk. It was read on an unconfigured service and is owed on one configured for the agent, there through the
+  service's loop with the posts under `intake` and a run of `triage` on. The log stays under the bound in both. Read
+  outside the lane on `62be015734dc` against `aa7b66c22500`, which differ by this change alone, on an unconfigured service.
+  Through a burst of 86,400 posts whose senders wait for their answers, in three lays of each build in turn, no second of
+  this build held a post over 100 ms and 112 seconds of the base did in each lay; the longest post took 38.4 to 40.6 ms
+  against 207.5 to 312.1 ms, and the log reached 189 MB against 1.1 MB. For the row above, one run of each build under a
+  trace of the sync calls: behind a pause with the log at 118 MB the pass behind the first chunk took 1,947.6 ms, and 150
+  of the 2,848 posts of the next 30 s took over 100 ms, 738.0 ms the longest; on the base none took over 9.2 ms. The row
+  on a service configured for the agent is owed.
+- **The commits of the rows of boxes 7 and 8.** Box 7 is read whole on `62be015734dc`, with no failing row. Box 8 is read
+  in the rows that the entry above states; its other rows and its day come behind them. Each row of boxes 7 and 8 names
+  the two commits that it was read on. A row of the landing form is read on the head behind its forward step and on the
+  default branch's commit that this head holds. There the start of box 7 holds the reads of issues #588 and #598 and the
+  read back of #608, and both sides of box 8 hold the turn at the spool's gate as issue #590 landed it. A row read on an
+  earlier pair is a preview of that form. Box 8 lets the decision panel rule on the form without the rows.
 - While a run is on, the hold ends by the age of the last note and not at each take-in, as the paragraph "During a run"
   states. With no later note a due pass at the next take-in of the first source runs as landed. A note of the held source
   can put it off, and so can a note of either source that stands late behind a long step.
@@ -215,7 +224,18 @@ use inside the window opens a new handle on a sound log that a peer's connection
   kill reads it whole from the volume, as the set-up reads each log it finds; the rig did not read that. The adapter's
   first use over a kept file of 150 and 250 MB took 24 and 26 ms from the cache and 238 and 135 ms from the volume,
   against 15 and 42 ms at 1 MB, with neither of the reads that issues #588 and #598 ask for. On the rig a read of every
-  frame behind the admitted count took 46 to 127 ms and 451 to 1,033 ms more, one reading each.
+  frame behind the admitted count took 46 to 127 ms and 451 to 1,033 ms more, one reading each. Read outside the lane on
+  `62be015734dc`, each one start of a copy of one killed root, alone on the reader's volume: to the start line 3.5 to 3.8 s
+  behind a kill with the log at 150 MB and 6.6 to 7.0 s at 250 MB, on copies that no program had read, against 0.12 to
+  0.14 s at 1 MB. Of it the first use takes 1.39 to 1.45 s and 2.30 to 2.64 s, so two of five readings at 250 MB stand
+  above the 2.5 s of the rig. Behind each of 47 starts on such copies, by this build and by two builds without this
+  change, every answered delivery was a stored event.
+- A first `tod status` on a root that a kill left with a long log runs the first use, as it does without this change. It
+  took 3.8 to 4.0 s at 150 MB and 6.3 to 6.8 s at 250 MB on the reader's volume, ended at status 0, and a second call
+  changed no file.
+- A clean stop of the service that meets an uncopied log copies it in its last close. Read once each from outside, from the
+  signal to the end of the process, it took 1.4 to 2.1 s at a log of up to 250 MiB and 3.2 s inside the pass that follows a
+  burst, against 0.11 to 0.14 s without this change behind a burst whose log was copied.
 - The set-up drops the cached pages of a compartment's file and of its log ahead of the open. So the first use behind a
   kill copies into a cold file, where a write of one 512-byte page first reads its block of 4,096 bytes. The hash index
   scatters its pages over the whole file, so the blocks that one copy touches grow in number with the main file. Issue #608
@@ -246,8 +266,18 @@ use inside the window opens a new handle on a sound log that a peer's connection
   no log. Behind a kill at 150 and 250 MB every answered put read back in 24 of 24 opens.
 - The pass runs on the thread of the loop and under the handle's lock, as landed. So the one long pass holds the loop and
   every other call of the handle for its whole length, also where new posts arrive beside it.
-- Untested: a post's time on the built form, beside the long pass above all; a power cut; a second volume; a row of
-  another size.
+- Untested: a power cut; a second volume.
+- One killed root with bodies of 24 KB and a log of 250 MB was read: the first use takes 3.5 to 3.6 s and the start 7.4 to
+  7.5 s, since the copy writes 222.6 MB into the main file where bodies of 512 bytes give 62.4 MB.
+
+## The ruling
+
+Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `62be015734dc`. At the first asking one
+passed it as built, and the other waited for two rows of box 8: a post's time through a burst on both builds, and the row
+that this entry adds. Both rows were read from outside, and at the second asking both seats passed the form as built, with
+the widened sentences of item 6, the count of notes, the trade of one long pass for none inside a burst, and the join with
+the change of issue 606 by one position a source. It stands without the day of box 8 and the row on a service configured
+for the agent, which are owed; a failing row returns to the panel.
 
 No part of this entry: a bound on the loop's turn at the spool's gate, the passes of the spool and of the record store, a
 setting for the window, and a pass with no write behind it.
