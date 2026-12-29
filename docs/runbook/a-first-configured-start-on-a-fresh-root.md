@@ -373,6 +373,8 @@ waits for the recorded word of whoever owns the deployment.
 - **A drain** is read on the row `triage` of the document of the running service, at `unread` 0 and `pending` 0. The
   word on a stopped root is no such read, and its `spool` line is of `intake` alone: on 15 of 216 stops of one timing
   it read drained with a bundle undone (played, three bundles a stop and sessions about 60 ms apart).
+  A root that holds projects has bundles that this row does not count: its drain is the reading of act 3 of point 2 of
+  `the-way-back-from-a-configured-root.md`, on every project's own lines.
 - **The row `intake`** reads `busy` with `pending` above 0 for good once a body of another feed is held (played, two
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
