@@ -7,10 +7,17 @@ tests and this entry, and changes no production line. The tool is cargo-mutants 
 row reads `line:column: change` in the file of `src/` that its table or its sentence names, at the ticket's base
 `aa7b66c22`, where the tool lists 1,150 mutants of the four files. Each of the 51 rows stands there with its text: in
 `lib.rs` 2 to 59 lines lower than at the run's commit, in `store.rs` 1 or 2 lines lower, and in the other two files in
-place.
+place. The seven timed-out rows of the 51 are those of that run. Two rows more, `lib.rs:1430:23` and `1430:47`, are of a
+line that landed behind its commit with issue 598.
 
-**Counts.** Before: 44 missed and 7 timed out, by that run. The pull request's text takes the run's caught and unviable
-counts for the four files, and the four counts of the lane's probe at the head.
+**Counts.** Before: 44 missed and 7 timed out, by that run. The run at `c68eefe9b67e` is recorded for these files by its
+44 missed and 7 timed-out mutants alone, so its caught and unviable counts are not stated. The run at `7fcdff5f946f`, by
+a session that built none of the cases, read 1,150 mutants: 1,009 caught, 26 missed, 4 timed out and 111 that did not
+compile. In its form a mutant's cases end at the first failure. The earlier run, at the draft's head `d2d57cc0d01d`,
+read 1,150 mutants: 1,007 caught, 26 missed, 6 timed out and 111 that did not compile. It was made in two halves: that
+of `lib.rs` in nextest's default form, which starts no further case behind a failure and waits for the cases that still
+run, and that of the three other files in the form that ends at the first failure. In both runs the missed mutants are
+the 23 equal builds and the 3 limits of this entry and no other, and each of the 18 rows with a case is caught.
 
 **Cases, 18 missed rows.** Each case passes on the unchanged code and failed with its row laid by hand. The unit tests
 hold all of them: `repair.rs` those of `index_owner_only` and `repair_mode`, `src/tests/trees.rs` the landed one, and
@@ -61,6 +68,10 @@ Five of these cases need a sentence beside their text.
   peer locks that file from the authorizer's call for the reading, which stands ahead of the schema's load. The
   case clears the connection's busy handler ahead of that commit, so the reading ends with no call of `poll`.
 
+Under `lib.rs:2181:33` of `repair_mode` the earlier run read `the_repair_refuses_a_pipe` red beside
+`the_repair_refuses_a_file_whose_owner_changed_between_the_two_reads`, and in the later run the case of the two owners
+failed first.
+
 **Equal builds, 23 missed rows.** No caller that the code or its contract admits tells the two builds apart. The
 configuration takes no entry and no skip attribute for them, by "Report equivalent mutants in the raw count", so the
 tool lists each as missed. Each row was laid by hand and both builds gave the same answers on the inputs named here. For
@@ -84,7 +95,8 @@ builds.
 | `rows.rs` | `longest_key` | `47:5: replace longest_key -> usize with 0` and `with 1` | 2 | that block is its one caller, and 64 or 65 bytes stay within `LOCAL`, 489 | the same two row reads |
 
 On a Linux target of another arm the `&` row of that arm of `READ_FLAGS` is live, and `lib.rs:130:12: replace | with &`
-is equal in its place.
+is equal in its place. Both runs were made on `aarch64` and none on another target, where such a change is a mutant like
+any other and is not judged here.
 
 **Limits, 3 missed rows.** No seam of the code lets a case lay the fault.
 
@@ -94,10 +106,12 @@ is equal in its place.
 | `store.rs` | `poll` | `136:39: replace < with <=` | a clock reading equal to the wait | `poll` takes its wait as a value and reads the system's clock inside its handler; a wait of zero parts the builds only where two readings are equal |
 | `store.rs` | `checkpoint` | `332:54: replace < with <=` | a clock reading equal to the wait | `checkpoint` reads the system's clock at its entry and in its handler, as `poll` does |
 
-**Timed out, 7 rows.** A timeout stands outside the missed count, as "What the mutation runs of ticket 215 added" counts
-it, and no case is written for one: nextest bounds no case of this package, so a landed case that waits runs to the
-tool's bound whatever a new case answers. Each row was laid by hand, and the cases named here still ran behind 120
-seconds.
+**Timed out, 9 rows.** Seven are those of the run at `c68eefe9b67e`, and the two of `not_as_written` are of the line
+that landed behind that commit with issue 598. A timeout stands outside the missed count, as "What the mutation runs of
+ticket 215 added" counts it, and no case is written for one: nextest bounds no case of this package, so in a form that
+waits for the cases that still run, a landed case that has started and waits runs to the tool's bound whatever a new
+case answers. A run that ends at the first failure ends such a mutant where a case fails ahead of the loop. Each of the
+seven rows was laid by hand, and the cases named here still ran behind 120 seconds.
 
 | File | Function | Row | The loop that the change leaves open |
 |---|---|---|---|
@@ -106,8 +120,17 @@ seconds.
 | `lib.rs` | `MAX_FRAMES` | `95:50: replace - with +` | the piece loop of `later_commit`. `a_log_past_the_frame_bound_is_refused_ahead_of_the_directory_handle` makes a sparse log of 143,863,823,112 bytes, which the raised bound admits; `past_zeros` reads it to its end, and `later_commit` then takes the checksum of each frame |
 | `lib.rs` | `MAX_FRAMES` | `95:55: replace + with *` | the same loop, in the same case |
 | `lib.rs` | `SqliteStore::enter_by` | `540:22: replace \|= with &=` | the same loop, in the same case: the log's group bit no longer refuses the open, and the log of one byte less is read |
+| `lib.rs` | `not_as_written` | `1430:23: replace - with /` | the frame loop of `not_as_written`: behind a run of zero frames the changed line sets the place of the next read near the log's start, at byte 1 where the frames start at byte 32, so the loop reads the same part of the log again |
+| `lib.rs` | `not_as_written` | `1430:47: replace % with +` | the same loop: the next read stands one frame behind the start of the frames that the function reads, near the log's start where the engine admits none, so the loop reads the same frames again |
 | `store.rs` | `poll` | `133:18: replace == with !=` | the engine's retry of a held lock: each call of the handler behind the first starts the wait anew, so `an_as_found_open_of_an_old_store_beside_a_filled_log_under_a_held_write_lock_fails_busy` waits without end |
 | `store.rs` | `checkpoint` | `332:35: replace && with \|\|` | the engine's retry of a held lock and, beside it, the loop of `checkpoint` over an uncounted answer: a patient pass never gives up, as in `a_busy_step_answers_busy_leaves_the_store_usable_and_runs_again` |
+
+The forms read these rows as follows. `layout.rs:326:17`, both rows, `lib.rs:95:50` and `lib.rs:1430:23` timed out in
+both runs. `lib.rs:540:22` and `lib.rs:1430:47` timed out in the earlier run and are caught in the later one, by a case
+that fails first. `store.rs:133:18` and `332:35` are caught in both, by the landed
+`a_handle_of_create_or_open_waits_for_a_held_lock_and_answers_busy_at_its_wait`. `lib.rs:95:55` is caught in both, by
+`the_fourth_step_sets_no_page_limit_where_the_connection_s_own_limit_equals_it`, a case of this ticket; with every case
+run it reaches the bound.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 replaces a function's body, an operator, and a match arm
 or guard. On the group's lines it changes no number, such as the 512 of `read_files` and the 4,062 of `MAX_FRAMES` in
