@@ -12243,6 +12243,63 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
     }
+
+    #[test]
+    fn s11_the_status_and_a_start_refuse_a_spool_log_with_answered_appends_behind_a_failing_frame()
+    {
+        const FRAME: u64 = 4_120;
+        let case = Case::new("status-judged-spool-failing-frame");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let spool = data.join("spool");
+        let main = spool.join(tod_intake_spool::FILE_NAME);
+        let log = log_of(&main);
+        let handle = tod_intake_spool::IntakeSpool::open(&spool).expect("the spool");
+        let mut ends = Vec::new();
+        let ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        for id in ids {
+            let appended = handle.append(&support::source(), &support::arrival(id));
+            appended.expect("the append returns");
+            ends.push(fs::metadata(&log).expect("the log").len());
+        }
+        let image = [&main, &log].map(|file| fs::read(file).expect("a file of the image"));
+        drop(handle);
+        assert!(ends[4] >= ends[3] + 2 * FRAME, "the fifth: {ends:?}");
+        let byte = usize::try_from(ends[3] + FRAME + 124).expect("a place");
+        let mut changed = image[1].clone();
+        changed[byte] ^= 1;
+        let lay = |bytes: &[u8]| {
+            for (file, bytes) in [(&main, image[0].as_slice()), (&log, bytes)] {
+                fs::write(file, bytes).expect("a file is laid");
+                mode(file, 0o600);
+            }
+        };
+        let kept = || {
+            let files = [&main, &log].map(|file| fs::read(file).expect("a laid file"));
+            files == [image[0].clone(), changed.clone()]
+        };
+        lay(&changed);
+        let text = "whole commits stand in the spool's log behind a frame that fails; copy the data \
+                    directory aside with the service stopped and run no word on this root";
+        let judged = format!("spool: {}: {text}", spool.display());
+        let ran = status(&case);
+        let found = (ran.status.code(), stderr(&ran));
+        assert_eq!(found, (Some(1), format!("{FAILED}{judged}\n")));
+        assert!(kept(), "the status changed the log or the spool file");
+        assert_eq!(refused(&case, "spool"), judged);
+        assert!(kept(), "a start changed the log or the spool file");
+        lay(&image[1]);
+        assert_eq!(start(&case), 0, "a start takes the ten deliveries in");
+        support::delivered(&case.layout(), &StoreClock::at(START), &ids);
+        lay(&changed);
+        assert_eq!(status(&case).status.code(), Some(1), "behind the take-in");
+        assert!(kept(), "the status changed a file behind the take-in");
+        assert_eq!(start(&case), 1, "behind the take-in");
+        let unhealthy = support::unhealthy("spool");
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        assert!(kept(), "a start changed a file behind the take-in");
+        case.finish();
+    }
 }
 
 mod a_seeking_pass_over_the_file_store {

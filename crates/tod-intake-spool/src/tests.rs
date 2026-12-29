@@ -1,4 +1,5 @@
 mod admission;
+mod failing_frame;
 mod held_log;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
@@ -6360,6 +6361,46 @@ pub(super) mod recorded {
                 Err(std::io::Error::from_raw_os_error(armed.2))
             }
             _ => Ok(()),
+        }
+    }
+
+    pub(crate) mod unnoted {
+        /// Each entry holds a call, its offset, its length and the count of calls that `POSITIONED` held ahead of it.
+        type Walked = Option<Vec<(&'static str, u64, usize, usize)>>;
+
+        thread_local! {
+            pub(crate) static WALKED: std::cell::RefCell<Walked> =
+                const { std::cell::RefCell::new(None) };
+            pub(crate) static SEEK_FAULT: std::cell::Cell<Option<rustix::io::Errno>> =
+                const { std::cell::Cell::new(None) };
+        }
+
+        pub(crate) fn seek(
+            log: &std::fs::File,
+            to: rustix::fs::SeekFrom,
+        ) -> rustix::io::Result<u64> {
+            match SEEK_FAULT.get() {
+                Some(armed) => Err(armed),
+                None => rustix::fs::seek(log, to),
+            }
+        }
+
+        pub(crate) trait FileExt {
+            fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+        }
+
+        impl FileExt for std::fs::File {
+            fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+                use super::super::{POSITIONED, lock_at};
+                let armed = WALKED.with_borrow(Option::is_some);
+                let call = if armed { lock_at("read") } else { "read" };
+                super::fault("read", offset)?;
+                std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
+                let noted = POSITIONED.with_borrow(|calls| calls.as_ref().map_or(0, Vec::len));
+                let walked = (call, offset, buf.len(), noted);
+                WALKED.with_borrow_mut(|calls| calls.as_mut().map(|calls| calls.push(walked)));
+                Ok(())
+            }
         }
     }
 
@@ -13489,13 +13530,16 @@ fn a_first_open_refuses_a_log_whose_earlier_page_differs_behind_a_whole_last_fra
     let (log, image) = (log_of(&dir), copy.clone());
     let stop = once(move || overwrite(&log, &image));
     let open = stepped(&dir, false, || {}, stop);
-    refused_open(
-        &dir,
-        open,
-        (&main, &copy),
-        &[arrival("first")],
-        "a changed byte in the page of a's first frame",
+    assert_eq!(
+        (open.opened.map(drop), open.record),
+        (Err(REFUSAL), vec![("BEGIN", 0), ("ROLLBACK", 0)]),
+        "a changed byte in the page of a's first frame: the comparison refuses the open with no sync and no checkpoint"
     );
+    assert!(files(&dir) == (main.clone(), copy.clone()), "both files");
+    let later = IntakeSpool::open(&dir).map(drop);
+    let refused = Err(OpenError::CommitsBehindFailingFrame);
+    assert_eq!(later, refused, "the later open, whose index lacks a and b");
+    assert!(files(&dir) == (main, copy), "both files behind it");
     case.remove();
 }
 
