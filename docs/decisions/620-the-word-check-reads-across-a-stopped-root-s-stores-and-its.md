@@ -121,10 +121,10 @@ A root with no entry `spool` and no entry `sink.jsonl` does not serve. The secon
 ## The files
 
 Each file of a read is opened beneath the lock's own descriptor, as the record store's two are, and has to be a regular file.
-The two looks at the record store's three names now cover more (`across::stamps`): the main file, the log and the index file
-of every store that the word lists, the directories `blobs` and `spool`, and `sink.jsonl`. A file made or removed in one of
-the two directories moves the directory's time of change, so a compartment's file that a read finds absent is covered. A name
-in `blobs` or `spool` that no read opens moves it too, and the word then ends as not judged.
+The two looks at the record store's four names now cover more (`across::stamps`): the main file, the log, the index file and
+the rollback journal of every store that the word lists, the directories `blobs` and `spool`, and `sink.jsonl`. A file made
+or removed in one of the two directories moves the directory's time of change, so a compartment's file that a read finds
+absent is covered. A name in `blobs` or `spool` that no read opens moves it too, and the word then ends as not judged.
 
 A file made behind the word's list and ahead of the first look has no stamp of its own, and no comparison of a pair read it.
 So ahead of the first read, behind the look at the spool and the sink, the word ends as `a file changed under the walk` where
@@ -252,14 +252,21 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   members more, and a refusal by one of the three reads is a further end at status 1.
 - "A file that changed under the walk is told ahead of what the walk answered." It is. A main file that the list lacks is told
   ahead of the three reads too, and a change between the two looks is told behind their reasons.
+- "A journal of the record store that appears between the two looks is a file that changed under the walk." It is, and so is
+  a journal of each other listed store that appears behind step 5.
 - The row of `the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources`: "the walk's answer used
   behind the second look alone". The word looks at the answer ahead of the second look to decide whether the three reads run,
   and a reason of theirs ends the word there. A torn walk or a failed one makes none of them. Its answer is told behind the
   second look alone, as is a refusal by the three reads, and a changed file is told ahead of both. The case holds the order
   of the source and changes no file.
+- "An entry of the spool or of a compartment that changes between step 5 and the four reads goes unseen too, since the second
+  look reads the record store's names alone." The second look reads the four names of every listed store, so a change that
+  moves an entry's inode, length or time of change is told.
 - "A program that puts a link or another directory at one of them behind the list goes unseen: step 5 and the four reads then
   read what stands there." Both looks stamp the names `blobs` and `spool`, so one that moves either between the looks is
   told. One that stands there from the first look to the second goes unseen.
+- "So does a journal that is laid beside the spool's or a compartment's main file behind step 5." The second look reads that
+  name too, so such a journal is told as a file that changed under the walk.
 - "Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the word refuses every root ahead of the lock." It does, so none
   of the three reads runs there.
 - "For each pair of a row and an index that owes the row an entry, the walk holds one entry of a map, 29 to 57 bytes by the
