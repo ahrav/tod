@@ -15030,6 +15030,100 @@ mod the_status_judges_a_root_as_a_start_does {
                         assert!(body.contains(call), "the word's function calls {call}");
                     }
                 }
+
+                #[test]
+                fn a_hash_is_compared_in_each_digit_and_beside_a_feed() {
+                    let root = Root::new("account-hash-digit");
+                    let own = support::arrival("a");
+                    let hash = support::hex(ContentHash::of(own.payload()).as_bytes());
+                    let turned = |at: usize| {
+                        let mut digits = hash.clone().into_bytes();
+                        digits[at] = if digits[at] == b'0' { b'1' } else { b'0' };
+                        String::from_utf8(digits).expect("digits")
+                    };
+                    let line = |hash: &str| format!(r#"{{"id":"a","hash":"{hash}"}}"#);
+                    let both = |feed: &str, hash: &str| {
+                        format!(r#"{{"id":"a","feed":"{feed}","hash":"{hash}"}}"#)
+                    };
+                    root.accounts(&[
+                        (line(&hash), "done"),
+                        (line(&turned(0)), "other"),
+                        (line(&turned(1)), "other"),
+                        (line(&turned(62)), "other"),
+                        (line(&turned(63)), "other"),
+                        (both("mail", &hash), "done"),
+                        (both("ci", &hash), "other"),
+                        (both("mail", &turned(63)), "other"),
+                    ]);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_record_that_its_owner_cannot_write_is_read() {
+                    let root = Root::new("account-read-only");
+                    let whole = said(&root.case, &root.data).1;
+                    let record = root.case.root().join("kept");
+                    fs::write(&record, id("a")).expect("the record");
+                    mode(&record, 0o400);
+                    let counts = "absent=0 spooled=0 unbound=0 open=0 halted=0 published=0 cancelled=0 other=0";
+                    let whole = format!("{} ids=1 hashed=0 {counts} done=1\n", whole.trim_end());
+                    let told = ran(&root.case, &[&root.data, &record], Stdio::piped());
+                    assert_eq!(told, (Some(0), whole, String::new()));
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_bundle_in_the_spool_beside_a_held_event_of_its_id_is_spooled() {
+                    let root = Root::bare("account-bundle-row");
+                    let mail = posted("mail", "shared", "\"b\"");
+                    let bundle = posted("dst", "shared", BUNDLE);
+                    assert_eq!([mail.source, bundle.source], [Source::Held, Source::Triage]);
+                    root.stored(1, &mail, None);
+                    root.append(&bundle);
+                    root.accounts(&[
+                        (id("shared"), "spooled"),
+                        (fed("shared", "mail"), "unbound"),
+                        (fed("shared", "dst"), "spooled"),
+                        (fed("shared", "mai"), "other"),
+                        (fed("shared", "ds"), "other"),
+                        (fed("shared", "mail2"), "other"),
+                        (fed("nowhere", "Not a label"), "absent"),
+                    ]);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_stored_body_is_told_ahead_of_a_stored_task() {
+                    let root = Root::new("account-first-reason");
+                    let absent = TaskId::mint(Timestamp::from_millis(START), 99);
+                    root.stored(2, &posted("mail", "unnamed", "1"), absent);
+                    let task = refusal("not judged: a stored task");
+                    assert_eq!(root.told(id("unnamed")), task, "the control");
+                    let kind = RecordKind::Task.code();
+                    let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+                    change(&root.main, &sql);
+                    assert_eq!(said(&root.case, &root.data).0, Some(0), "no record");
+                    let body = refusal("not judged: a stored body");
+                    assert_eq!(root.told(id("unnamed")), body);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_root_that_the_three_reads_refuse_prints_no_row_of_the_account() {
+                    let root = Root::new("account-refused-reads");
+                    let record = [id("nothing"), id("a")].join("\n");
+                    let sound = root.told(&record);
+                    let row = "line=1 class=absent\n";
+                    assert_eq!((sound.0, &sound.1[..]), (Some(1), row), "the control");
+                    change(&root.blobs(), "DELETE FROM blob");
+                    let landed = said(&root.case, &root.data);
+                    let line = landed.2.strip_prefix("tod check: ");
+                    let line = line.expect("the word's line");
+                    assert!(line.starts_with("events=3 unheld=3 "), "{line}");
+                    assert_eq!((landed.0, &landed.1[..]), (Some(1), ""));
+                    assert_eq!(root.told(&record), landed);
+                    root.case.finish();
+                }
             }
         }
     }

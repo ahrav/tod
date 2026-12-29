@@ -1043,3 +1043,61 @@ fn a_record_of_nineteen_nulls_reads_and_one_of_twenty_is_refused() {
     }
     made.finish();
 }
+
+#[test]
+fn a_surplus_of_the_most_bytes_of_a_leaf_is_kept_and_one_byte_more_is_not() {
+    let rows = [
+        (512, 100, 858, true),
+        (512, 100, 859, false),
+        (4_096, 1_000, 7_126, true),
+        (4_096, 1_000, 7_127, false),
+    ];
+    for (size, key, payload, whole) in rows {
+        let made = Made::posted(size, &posted(key, payload));
+        let chained = made.pages("posted", "overflow");
+        assert!(!chained.is_empty(), "{size}: a chain");
+        let leaf = made.pages("posted", "leaf")[0];
+        let told = match whole {
+            true => Ok(made.rows(FRONT)),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(
+            made.fronts(&chained),
+            told,
+            "{size}: a key of {key} bytes and a payload of {payload}"
+        );
+        made.finish();
+    }
+}
+
+#[test]
+fn the_first_four_values_are_the_engine_s_where_a_log_stands_at_the_read() {
+    for (size, step) in [(512, 13), (4_096, 97)] {
+        let lengths = (0..3 * size).step_by(step);
+        let rows: String = lengths.map(|length| posted(4, length)).collect();
+        let made = Made::posted(size, &rows);
+        let later = [
+            posted(4, 5 * size),
+            "UPDATE posted SET kind = CAST('feed.dst' AS BLOB) WHERE position % 9 = 0;".to_owned(),
+            "DELETE FROM posted WHERE position % 7 = 0;".to_owned(),
+        ];
+        made.write_and_keep_the_log(&later.concat());
+        let engine = sorted(made.rows(FRONT));
+        let frames = fs::metadata(made.log()).expect("the log").len();
+        assert!(frames > 32, "{size}: a log with frames stands at the read");
+        let read = made.fronts(&[]).expect("a known file");
+        assert_eq!(sorted(read), engine, "{size}: beside a log");
+        let main = File::open(&made.main).expect("the main file");
+        let mut alone = Vec::new();
+        let read = read_first_values(&main, None, NUMBERS, "posted", &mut |values| {
+            alone.push(values.iter().map(owned).collect());
+            true
+        });
+        assert_ne!(
+            read.map(|()| sorted(alone)),
+            Ok(engine),
+            "{size}: the main file alone"
+        );
+        made.finish();
+    }
+}
