@@ -1996,14 +1996,17 @@ fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
 fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
     #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
-    use tests::recorded::FileExt;
+    use tests::recorded::{FileExt, unnoted::seek};
     let mut piece = vec![0; PIECE];
-    let blank = piece.clone();
-    for at in within.clone().step_by(PIECE) {
+    let (blank, each, mut at) = (piece.clone(), PIECE as u64, within.start);
+    while at < within.end {
         let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
         let read = &mut piece[..left];
         log.read_exact_at(read, at)?;
@@ -2011,6 +2014,12 @@ fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> 
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
+        at += each;
+        at = match seek(log, rustix::fs::SeekFrom::Data(at)) {
+            Ok(data) if data < within.end => at + data.saturating_sub(at) / each * each,
+            Ok(_) | Err(rustix::io::Errno::NXIO) => within.end,
+            Err(_) => at,
+        };
     }
     Ok(within.end)
 }

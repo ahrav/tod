@@ -12540,6 +12540,7 @@ mod directory_sync {
                         unreachable!("the walk writes nothing")
                     }
                 }
+                impl crate::Log for Pieces {}
                 let frames = format!("P{}F", "f".repeat(598));
                 let (mut log, sums) = made(false, FRAME, &frames);
                 log.extend([7; 100]);
@@ -12566,6 +12567,96 @@ mod directory_sync {
                     failed,
                     "a failed read of the second piece"
                 );
+            }
+
+            struct Holed {
+                log: File,
+                asks: bool,
+                reads: RefCell<Vec<(u64, usize)>>,
+            }
+
+            impl FileExt for Holed {
+                fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    self.reads.borrow_mut().push((at, into.len()));
+                    self.log.read_exact_at(into, at).map(|()| into.len())
+                }
+
+                fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                    unreachable!("the walk writes nothing")
+                }
+            }
+
+            impl crate::Log for Holed {
+                fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+                    let asked = self.asks.then(|| self.log.next_data(from));
+                    asked.unwrap_or(Err(rustix::io::Errno::INVAL))
+                }
+            }
+
+            const BEHIND: u64 = 70 << 20;
+
+            type Writes<'a> = &'a [(u64, &'a [u8])];
+
+            fn over_a_hole<T: std::fmt::Debug + PartialEq>(
+                path: &std::path::Path,
+                each: usize,
+                walk: impl Fn(&Holed, std::ops::Range<u64>) -> T,
+            ) -> impl Fn(u64, Writes<'_>, T, &[u64]) {
+                move |end, writes, answer, read| {
+                    let start = BEHIND - 66 * each as u64;
+                    fs::write(path, [7; 32]).expect("make the log");
+                    let file = File::options().read(true).write(true).open(path);
+                    let file = file.expect("open the log");
+                    file.set_len(end + (1 << 20)).expect("set the length");
+                    for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                        file.write_all_at(bytes, at).expect("write the log");
+                    }
+                    let every = (start..end).step_by(each);
+                    let every = every.map(|at| (at, each.min((end - at) as usize)));
+                    let every: Vec<_> = every.collect();
+                    let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+                    for (asks, expected) in [(true, read), (false, every)] {
+                        let (log, reads) = (file.try_clone().expect("the log"), RefCell::default());
+                        let log = Holed { log, asks, reads };
+                        assert_eq!(walk(&log, start..end), answer, "to {end}; asks: {asks}");
+                        assert_eq!(log.reads.into_inner(), expected, "to {end}; asks: {asks}");
+                    }
+                }
+            }
+
+            #[test]
+            fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
+                const DATA: u64 = BEHIND + 100 * FRAME as u64;
+                const MIB: u64 = 1 << 20;
+                let dir = fresh("passed-hole");
+                fs::create_dir(&dir).expect("make the directory");
+                let path = log(&dir);
+                let passes = over_a_hole(&path, 1 << 20, |log, within| {
+                    crate::past_zeros(log, within).expect("read the log")
+                });
+                let zeros = &[vec![0; 1 << 20], vec![8]].concat();
+                passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+                passes(DATA, &[], DATA, &[0]);
+                passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+                passes(DATA + MIB + 1, &[(DATA, zeros)], DATA + MIB, &[0, 66, 67]);
+                let (made, _) = made(false, FRAME, "XFFxFF");
+                let head = made.first_chunk().expect("the log's header");
+                let span = (1 << 20) / FRAME * FRAME;
+                let passes = over_a_hole(&path, span, |log, behind| {
+                    crate::later_commit(log, behind, FRAME as u64, head, [0, 0])
+                });
+                let commits = &made[at(3)..];
+                passes(
+                    DATA + commits.len() as u64,
+                    &[(DATA, commits)],
+                    Ok(true),
+                    &[0, 66],
+                );
+                passes(DATA, &[], Ok(false), &[0]);
+                let failing = (BEHIND - (65 * span + FRAME) as u64, &made[at(0)..at(1)]);
+                let chained = (BEHIND, &made[at(1)..at(2)]);
+                passes(DATA, &[failing, chained], Ok(false), &[0, 1, 66]);
+                remove(&dir);
             }
 
             #[test]
@@ -12886,6 +12977,8 @@ mod directory_sync {
                         unreachable!("the test writes nothing")
                     }
                 }
+
+                impl crate::Log for Firsts {}
 
                 #[test]
                 fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {

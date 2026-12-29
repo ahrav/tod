@@ -685,6 +685,7 @@ name = "tod-blob-fs"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "tod-core",
 ]
 
@@ -800,6 +801,7 @@ name = "tod-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "tod-core",
 ]
 

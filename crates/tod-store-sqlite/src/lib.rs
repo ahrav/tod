@@ -1394,13 +1394,39 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
     Ok((frames > 0).then_some((end, salts, sum)))
 }
 
+/// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
+/// EOF. When the default `next_data` returns `Errno::NOSYS`, `behind_zeros` returns the offset `next`.
+trait Log: FileExt {
+    fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
+        Err(rustix::io::Errno::NOSYS)
+    }
+}
+
+impl Log for File {
+    fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+        rustix::fs::seek(self, rustix::fs::SeekFrom::Data(from))
+    }
+}
+
+/// When `next_data(next)` finds data before `end`, `behind_zeros` returns the start of the piece containing that data.
+/// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
+/// returns `Errno::NXIO`, `behind_zeros` returns `end`. After any other error, it returns `next`.
+/// A hole reads as zeros, so skipping its whole pieces keeps the results of `past_zeros` and `later_commit`.
+fn behind_zeros(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
+    match log.next_data(next) {
+        Ok(data) if data < end => next + data.saturating_sub(next) / each * each,
+        Ok(_) | Err(rustix::io::Errno::NXIO) => end,
+        Err(_) => next,
+    }
+}
+
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
 /// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
 /// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
 /// next nonzero byte. If the remaining bytes are all zero, the scan ends.
 fn not_as_written(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: u64,
     header: &[u8; 32],
@@ -1436,10 +1462,10 @@ fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
-fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<u64> {
     let mut piece = vec![0; PIECE];
-    let blank = piece.clone();
-    for at in within.clone().step_by(PIECE) {
+    let (blank, mut at) = (piece.clone(), within.start);
+    while at < within.end {
         let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
         let read = &mut piece[..left];
         log.read_exact_at(read, at)?;
@@ -1447,6 +1473,7 @@ fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
+        at = behind_zeros(log, at + PIECE as u64, within.end, PIECE as u64);
     }
     Ok(within.end)
 }
@@ -1463,7 +1490,7 @@ enum OnMark {
 /// if the failing frame has `mark` set, two otherwise.
 /// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
 fn later_commit(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: u64,
     header: &[u8; 32],
@@ -1476,7 +1503,8 @@ fn later_commit(
     let mut piece = vec![0; span];
     let (mut stored_sum, mut computed_sum, mut carried_sum) = (sum, sum, sum);
     let mut on_mark = OnMark::Ignore;
-    for at in (behind.start..end).step_by(span) {
+    let (blank, mut at) = (vec![0; span], behind.start);
+    while at < end {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
         log.read_exact_at(&mut piece, at)
             .map_err(OpenError::io(SYNC_LOG))?;
@@ -1505,6 +1533,10 @@ fn later_commit(
                 OnMark::LaterCommit if mark => return Ok(true),
                 _ => {}
             }
+        }
+        at += span as u64;
+        if piece == blank[..piece.len()] {
+            at = behind_zeros(log, at, end, span as u64);
         }
     }
     Ok(false)

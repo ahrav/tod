@@ -460,7 +460,7 @@ fn rewrite(
 /// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
 /// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
 /// For any `admitted` value, `compare` checks `not_as_written` after validating `head` and before `later_commit`.
-pub(crate) fn compare<L: FileExt + Borrow<File>>(
+pub(crate) fn compare<L: Log + Borrow<File>>(
     log: &L,
     index: Option<[u8; 100]>,
     page: u32,
@@ -558,7 +558,7 @@ enum OnMark {
 ///
 /// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
 pub(crate) fn later_commit(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: usize,
     head: &[u8; 32],
@@ -570,7 +570,8 @@ pub(crate) fn later_commit(
     let mut buffer = vec![0; piece];
     let mut held = [sum; 3];
     let mut on_mark = OnMark::Ignore;
-    for at in behind.clone().step_by(piece) {
+    let (blank, mut at) = (vec![0; piece], behind.start);
+    while at < behind.end {
         let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
         let read = &mut buffer[..left / frame * frame];
         log.read_exact_at(read, at)?;
@@ -598,6 +599,10 @@ pub(crate) fn later_commit(
                 _ => {}
             }
         }
+        at += piece as u64;
+        if *read == blank[..read.len()] {
+            at = behind_zeros(log, at, behind.end, piece as u64);
+        }
     }
     Ok(false)
 }
@@ -606,13 +611,39 @@ fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
     checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
 }
 
+/// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
+/// EOF. When the default `next_data` returns `Errno::NOSYS`, `behind_zeros` returns the offset `next`.
+pub(crate) trait Log: FileExt {
+    fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
+        Err(rustix::io::Errno::NOSYS)
+    }
+}
+
+impl Log for File {
+    fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+        rustix::fs::seek(self, rustix::fs::SeekFrom::Data(from))
+    }
+}
+
+/// When `next_data(next)` finds data before `end`, `behind_zeros` returns the start of the piece containing that data.
+/// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
+/// returns `Errno::NXIO`, `behind_zeros` returns `end`. After any other error, it returns `next`.
+/// A hole reads as zeros, so skipping its whole pieces keeps the results of `past_zeros` and `later_commit`.
+fn behind_zeros(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
+    match log.next_data(next) {
+        Ok(data) if data < end => next + data.saturating_sub(next) / each * each,
+        Ok(_) | Err(rustix::io::Errno::NXIO) => end,
+        Err(_) => next,
+    }
+}
+
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
 /// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
 /// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
 /// next nonzero byte. If the remaining bytes are all zero, the scan ends.
 pub(crate) fn not_as_written(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: usize,
     header: &[u8; 32],
@@ -647,10 +678,10 @@ pub(crate) fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
-fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+pub(crate) fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<u64> {
     let mut piece = vec![0; PIECE];
-    let blank = piece.clone();
-    for at in within.clone().step_by(PIECE) {
+    let (blank, mut at) = (piece.clone(), within.start);
+    while at < within.end {
         let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
         let read = &mut piece[..left];
         log.read_exact_at(read, at)?;
@@ -658,6 +689,7 @@ fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
+        at = behind_zeros(log, at + PIECE as u64, within.end, PIECE as u64);
     }
     Ok(within.end)
 }

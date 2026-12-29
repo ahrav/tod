@@ -15446,7 +15446,7 @@ mod commits_behind_a_failing_frame {
     use super::scratch::Scratch;
     use super::{compartment, created, fresh, made_store, numbered, open};
     use crate::file::sidecar;
-    use crate::write::{checksum, compare, later_commit};
+    use crate::write::{Log, checksum, compare, later_commit, past_zeros};
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
@@ -15924,6 +15924,8 @@ mod commits_behind_a_failing_frame {
         }
     }
 
+    impl Log for Unread {}
+
     #[test]
     fn a_failed_read_behind_the_count_fails_the_step_ahead_of_its_first_write() {
         const SYNC: &str = "sync the compartment's log";
@@ -16003,6 +16005,7 @@ mod commits_behind_a_failing_frame {
 
     struct Counted {
         log: File,
+        asks: bool,
         reads: std::cell::RefCell<Vec<(u64, usize)>>,
     }
 
@@ -16028,12 +16031,80 @@ mod commits_behind_a_failing_frame {
         assert!(rest > 0 && rest < piece, "a second piece of {rest} bytes");
         let log = Counted {
             log: laid(&path, &bytes),
+            asks: false,
             reads: std::cell::RefCell::default(),
         };
         let walked = later_commit(&log, 32..bytes.len() as u64, FRAME, &head, sums[0]);
         assert!(matches!(walked, Ok(false)), "sound frames alone");
         let reads = log.reads.into_inner();
         assert_eq!(reads, [(32, piece), (32 + piece as u64, rest)], "the reads");
+        dir.finish();
+    }
+
+    impl Log for Counted {
+        fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+            let asked = self.asks.then(|| self.log.next_data(from));
+            asked.unwrap_or(Err(rustix::io::Errno::INVAL))
+        }
+    }
+
+    const BEHIND: u64 = 70 << 20;
+
+    type Writes<'a> = &'a [(u64, &'a [u8])];
+
+    fn over_a_hole<T: std::fmt::Debug + PartialEq>(
+        path: &PathBuf,
+        each: usize,
+        walk: impl Fn(&Counted, Range<u64>) -> std::io::Result<T>,
+    ) -> impl Fn(u64, Writes<'_>, T, &[u64]) {
+        move |end, writes, answer, read| {
+            let start = BEHIND - 66 * each as u64;
+            let file = laid(path, &[7; 32]);
+            file.set_len(end + (1 << 20)).expect("set the length");
+            for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                file.write_all_at(bytes, at).expect("write the log");
+            }
+            let every = (start..end).step_by(each);
+            let every = every.map(|at| (at, each.min((end - at) as usize)));
+            let every: Vec<_> = every.collect();
+            let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+            for (asks, expected) in [(true, read), (false, every)] {
+                let log = file.try_clone().expect("the log");
+                let reads = std::cell::RefCell::default();
+                let log = Counted { log, asks, reads };
+                let walked = walk(&log, start..end).expect("read the log");
+                assert_eq!(walked, answer, "to {end}; asks: {asks}");
+                assert_eq!(log.reads.into_inner(), expected, "to {end}; asks: {asks}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
+        const DATA: u64 = BEHIND + 100 * FRAME as u64;
+        const MIB: u64 = 1 << 20;
+        let dir = fresh("a_passed_hole");
+        let path = dir.made_file(dir.join("log"));
+        let passes = over_a_hole(&path, 1 << 20, past_zeros);
+        let zeros = &[vec![0; 1 << 20], vec![8]].concat();
+        passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+        passes(DATA, &[], DATA, &[0]);
+        passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+        passes(DATA + MIB + 1, &[(DATA, zeros)], DATA + MIB, &[0, 66, 67]);
+        let (made, _) = made(false, "RFFrFF");
+        let head = made.first_chunk().expect("the log's header");
+        let span = (1 << 20) / FRAME * FRAME;
+        let passes = over_a_hole(&path, span, |log, behind| {
+            later_commit(log, behind, FRAME, head, (0, 0))
+        });
+        let commits = &made[place(3)..];
+        let end = DATA + commits.len() as u64;
+        passes(end, &[(DATA, commits)], true, &[0, 66]);
+        passes(DATA, &[], false, &[0]);
+        let ahead = BEHIND - (65 * span + FRAME) as u64;
+        let failing = (ahead, &made[place(0)..place(1)]);
+        let chained = (BEHIND, &made[place(1)..place(2)]);
+        passes(DATA, &[failing, chained], false, &[0, 1, 66]);
         dir.finish();
     }
 
@@ -16110,7 +16181,7 @@ mod a_first_block_not_as_written {
     use super::scratch::Scratch;
     use super::{SYNCED, compartment, created, entry_at, fresh, made_store, numbered, open};
     use crate::file::sidecar;
-    use crate::write::{checksum, compare, not_as_written};
+    use crate::write::{Log, checksum, compare, not_as_written};
     use crate::{Durability, ErrorClass, Fault};
 
     const FRAME: usize = 536;
@@ -16511,6 +16582,8 @@ mod a_first_block_not_as_written {
         }
     }
 
+    impl Log for Firsts {}
+
     #[test]
     fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
         const MAGIC: u32 = 0x377f_0682;
@@ -16789,6 +16862,8 @@ mod a_first_block_not_as_written {
         }
     }
 
+    impl Log for Unread {}
+
     #[track_caller]
     fn fails_at_the_logs_sync(refused: fn(usize) -> bool) {
         const LOG_SYNC: &str = "sync the compartment's log";
@@ -16852,6 +16927,8 @@ mod a_first_block_not_as_written {
                 unreachable!("the test writes nothing")
             }
         }
+
+        impl Log for Parts {}
 
         let mut log = vec![0; 32 + 2 * 536];
         log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());

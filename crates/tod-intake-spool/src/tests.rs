@@ -14763,6 +14763,45 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn past_zeros_passes_a_hole_and_answers_as_where_the_seek_fails() {
+        use recorded::unnoted::SEEK_FAULT;
+        use std::os::unix::fs::FileExt;
+        const MIB: u64 = 1 << 20;
+        const DATA: u64 = 70 * MIB + 400_000;
+        let mut case = case("first-block-hole");
+        let path = case.file(case.path().join("log"));
+        let passes = |end: u64, writes: &[(u64, &[u8])], answer: u64, read: &[u64]| {
+            let start = 4 * MIB;
+            std::fs::write(&path, [7; 32]).expect("make the log");
+            let file = File::options().read(true).write(true).open(&path);
+            let file = file.expect("open the log");
+            file.set_len(end + MIB).expect("set the length");
+            for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                file.write_all_at(bytes, at).expect("write the log");
+            }
+            let every = (start..end).step_by(1 << 20);
+            let every = every.map(|at| ("read", at, MIB.min(end - at) as usize));
+            let every: Vec<_> = every.collect();
+            let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+            for (fault, expected) in [(None, read), (Some(rustix::io::Errno::INVAL), every)] {
+                SEEK_FAULT.set(fault);
+                drop(positioned());
+                let walked = super::super::past_zeros(&file, start..end);
+                SEEK_FAULT.set(None);
+                let walked = walked.expect("read the log");
+                assert_eq!(walked, answer, "to {end}; a failed seek: {fault:?}");
+                assert_eq!(positioned(), expected, "to {end}; a failed seek: {fault:?}");
+            }
+        };
+        let zeros = &[vec![0; 1 << 20], vec![8]].concat();
+        passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+        passes(DATA, &[], DATA, &[0]);
+        passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+        passes(DATA + MIB + 1, &[(DATA, zeros)], DATA + MIB, &[0, 66, 67]);
+        case.remove();
+    }
+
+    #[test]
     fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
         const PIECE: usize = 1 << 20;
         let mut case = case("first-block-piece-end");
