@@ -9,8 +9,14 @@ base. The ticket adds test lines and this entry. Places are those of `c68eefe9b6
 
 **The tool and its counts.** The tool is cargo-mutants 27.1.0 with `.cargo/mutants.toml`, each mutant judged by the
 tests of `tod-core`. It generates 846 mutants of the file at `c68eefe9b67e`, of which 58 are missed and 6 time out,
-and 861 with this ticket's lines. The baseline caught and unviable counts and all four counts for the independent
-run at the head remain unreported. Listing the generated mutants gives no verdict on them.
+and 861 with this ticket's lines. The run at `8cc315be89f2` generated 861 mutants: 694 caught, 14 missed, 1 timed out
+and 152 unviable. A session that built none of the cases made it, in the form that ends a mutant's cases at once at the
+first failure, by `--max-fail=1:immediate`. The earlier run at the draft's head `da5eb94910ec`, by another such session,
+generated 869 mutants: 700 caught, 14 missed, 3 timed out and 152 unviable. It took the default form of nextest, which
+starts no further case behind a failure and waits for the cases that still run. In both runs the missed mutants are the
+14 equal builds of this entry and no other, and each of the 47 rows with a case is caught. The run at `c68eefe9b67e` is
+recorded for this file by its 58 missed and 6 timed-out mutants alone, so its caught and unviable counts are not stated.
+Listing the generated mutants gives no verdict on them.
 The cases below were each seen red over their mutants laid by hand.
 
 **The cases, by function.** An assertion on a fixture stands inside the suite's helper and reads values that the
@@ -88,11 +94,15 @@ for ticket 63.
   rests on the order that `TOD_SEED` draws: an order that starts with the cancel, the default seed 0 among them, leaves
   the wait open and fails the case, and an order that settles the wait ahead of the cancel runs the loop.
   `conformance::record_store::in_memory` fails under both, and the run still waits for the tests in the loop.
+  Both rows end at the bound in the default form of nextest, where the cases that still run are waited for, and both are
+  caught in the form that ends at once at the first failure, where `395:9` fails `conformance::record_store::in_memory`
+  and `395:20` fails `invariant::i3::first_settlement_wins` at seed 0.
 - `longest_note` (3), `4432:30`, `4433:23` and `4433:38`: the change leaves the function's own `while` tens of thousands
   of turns, each of which adds one subject and encodes the whole note. The two assertions ahead of it end the call
   first.
 - `exact_time_reads` (1), `5240:27: delete !`: the change leaves open the search for an unused time, which then steps
-  through the range up to `u64::MAX - 1` for a time that a stored record holds.
+  through the range up to `u64::MAX - 1` for a time that a stored record holds. This row, `5282:27` at `8cc315be89f2`,
+  timed out in both runs.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 generates no mutant inside the arguments of a macro.
 An operator inside `assert!`, `assert_eq!` or `matches!` is one that no run changes, in the suites and in the
