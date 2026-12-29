@@ -910,8 +910,9 @@ with XFS, 108 acts a play, in a unit of the user's manager with `Restart=on-fail
 was the play's test program over the service's entry, with no root's rights.
 
 - **The seven steps and the start limit (steps 1 to 7).** The later play. Each of the 40 commands of the seven steps ended
-  as its line states, on a fed root that starts healthy; no start refused by the word `rows` was played. The commands of
-  `tod status`, `tod pause`, `tod resume` and `tod cancel` held `"$data"` then. The first holders command of step 5, then
+  as its line states, on a fed root that starts healthy; no start refused by the word `rows` was played, and `tod check` was
+  not played. The commands of `tod status`, `tod pause`, `tod resume` and `tod cancel` held `"$data"` then. The first
+  holders command of step 5, then
   without the path `spool.db`, ended at status 0 beside a holder of `<root>/var/tod`, with both processes named at that
   path. Under the manager's limit of 5 starts in 10 s one start beside a holder ended at status 0, the program ran five
   times, each run was refused with `tod serve: another process holds the root`, and the unit failed with
@@ -968,8 +969,9 @@ was the play's test program over the service's entry, with no root's rights.
 - **The pages played again (steps 1 to 7).** Played at `92a9c3140e05` by an outside operator, on the default release
   build of the merge base `1fd9b06ac0a4`, which starts no session: one host, XFS with `reflink=1`, one unit of the
   user's manager with `Restart=on-failure`, a fresh root fed 445 posts, no root's rights, one run a row. Of 234 acts 208
-  ended at the good end and 26 at another worded end. The read of the holders ended at status 0 in both forms beside a
-  plain holder, and at status 1 with no line beside a holder in a private user namespace. The one retry behind a read that
+  ended at the good end and 26 at another worded end; `tod check` was not played. The read of the holders ended at status 0
+  in both forms beside a plain holder, and at status 1 with no line beside a holder in a private user namespace. The one
+  retry behind a read that
   named no process was run at steps 3 and 5. One start beside a holder ran five times, each run refused. The next was at
   the start limit, and the one behind `reset-failed` read `healthy` twice. The command of step 5 made `spool/spool.lock`,
   and the start entered. `tod status: the stores did not open` was read under the mark and with the data directory absent.
