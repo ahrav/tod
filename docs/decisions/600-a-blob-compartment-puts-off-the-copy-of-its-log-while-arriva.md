@@ -189,7 +189,7 @@ use inside the window opens a new handle on a sound log that a peer's connection
 - A compartment that gets no write behind the window keeps its log uncopied until its next write outside a window, the
   bound, the last close or a first use. A pause alone starts no copy. Where the worker is level with the feed and nothing
   else writes into the compartment, that next write can be the first chunk of the next arrivals. The whole copy then runs
-  behind that chunk, on the thread of the loop and beside the posts of that feed. No row of this entry reads a post there.
+  behind that chunk, on the thread of the loop and beside the posts of that feed. No row of the rig reads a post there.
   This entry adds that row to the ones that issue 600's box 8 lists, read outside the lane on the base and on the head: a
   worker level with the feed, no gap of 250 ms while the log grows, a pause above 250 ms with no backlog and no other write
   into the compartment, then the posts again, each post timed from its intended time, with the length of the pass behind the
