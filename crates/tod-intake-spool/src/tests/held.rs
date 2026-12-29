@@ -5,12 +5,16 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Intake;
+use tod_core::records::Timestamp;
 
 use super::scratch::Scratch;
-use super::{BASE, arrival, at, case, positioned, source, spool};
+use super::{BASE, arrival, at, case, other, positioned, source, spool};
 use crate::{FILE_NAME, IntakeSpool, Lock, OpenError, Share, connect, sidecar, sleep_to_retry};
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
@@ -204,19 +208,48 @@ static INSIDE: Barrier = Barrier::new(2);
 static LEAVE: Barrier = Barrier::new(2);
 
 fn stopped(log: &File) -> std::io::Result<()> {
-    INSIDE.wait();
-    LEAVE.wait();
+    if !thread::panicking() {
+        INSIDE.wait();
+        LEAVE.wait();
+    }
     failed(log)
 }
 
 #[test]
-fn a_fold_beside_a_running_one_answers_behind_it_and_runs_the_step_that_failed() {
+fn a_write_and_a_fold_beside_a_running_fold_answer_behind_it_and_the_fold_runs_the_failed_step() {
     let mut case = case("held-two-folds");
     let dir = killed(&mut case);
     let mut first = IntakeSpool::open_sole_held(&dir).expect("a held handle");
     let second = IntakeSpool::open_sole(&dir).expect("a joining handle");
     first.log_sync = stopped;
     let share = Share::take(&dir.join(FILE_NAME)).expect("a share of the file");
+    let hour = Duration::from_secs(3_600);
+    let set = second.lock().as_ref().map(|kept| kept.busy_timeout(hour));
+    set.expect("an open handle").expect("no wait that ends");
+    let before = main_and_log(&dir);
+    let refusal = PortError::new(
+        PortErrorKind::Unavailable,
+        "begin the write failed with code 5",
+    );
+    for acknowledges in [false, true] {
+        thread::scope(|scope| {
+            let failing = scope.spawn(|| first.fold());
+            INSIDE.wait();
+            let waiting = scope.spawn(|| match acknowledges {
+                true => second.ack(&source("one"), at(BASE + 1)),
+                false => second.append(&source("one"), &arrival("b")).map(drop),
+            });
+            let queued = || share.with(|entry| entry.queue.len() + entry.acks) > 0;
+            while !queued() && !waiting.is_finished() {
+                thread::yield_now();
+            }
+            LEAVE.wait();
+            assert_eq!(failing.join().expect("the fold"), Err(SYNC));
+            let written = waiting.join().expect("the write");
+            assert_eq!(written, Err(refusal.clone()), "an ack: {acknowledges}");
+        });
+        assert!(main_and_log(&dir) == before, "an ack: {acknowledges}");
+    }
     thread::scope(|scope| {
         let failing = scope.spawn(|| first.fold());
         INSIDE.wait();
@@ -252,5 +285,116 @@ fn a_changed_log_is_refused_by_a_held_open_and_by_a_fold_and_keeps_its_bytes() {
     let refused = IntakeSpool::open_sole_held(&dir).map(drop);
     assert_eq!(refused, Err(mismatch), "the first step");
     assert!(main_and_log(&dir) == [main, log]);
+    case.remove();
+}
+
+#[test]
+fn a_held_spool_makes_no_replacement_and_makes_one_behind_the_fold() {
+    let mut case = case("held-replacement");
+    let dir = killed(&mut case);
+    let before = main_and_log(&dir);
+    let next = case.spool("next");
+    let now = Timestamp::from_millis(super::NOW + 2);
+    let held = IntakeSpool::open_sole_held(&dir).expect("a held handle");
+    let joiner = IntakeSpool::open_sole(&dir).expect("a joining handle");
+    let (step, code) = ("begin the write", 5);
+    for handle in [&held, &joiner] {
+        let made = handle.replacement(&next, now).map(drop);
+        assert_eq!(made, Err(OpenError::Failed { step, code }));
+    }
+    assert!(!next.exists(), "no directory is made");
+    assert!(main_and_log(&dir) == before);
+    assert_eq!(held.fold(), Ok(()));
+    let made = joiner.replacement(&next, now).expect("a successor");
+    drop((made, held, joiner));
+    case.remove();
+}
+
+fn deny_the_rollback(handle: &IntakeSpool) {
+    let mut slot = handle.lock();
+    let connection = slot.as_mut().expect("an open handle");
+    let denied = connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Transaction {
+            operation: TransactionOperation::Rollback,
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    denied.expect("install the authorizer");
+}
+
+#[test]
+fn a_fold_whose_rollback_fails_closes_its_handle_and_a_joiner_s_fold_passes() {
+    let (step, code) = ("empty the spool's log", 23);
+    let mut case = case("held-stuck");
+    let dir = killed(&mut case);
+    let before = main_and_log(&dir);
+    let stuck = IntakeSpool::open_sole_held(&dir).expect("a held handle");
+    deny_the_rollback(&stuck);
+    assert_eq!(stuck.fold(), Err(OpenError::Failed { step, code }));
+    assert!(stuck.is_dead());
+    drop(stuck);
+    assert!(
+        main_and_log(&dir) == before,
+        "behind the only handle's drop"
+    );
+
+    let stuck = IntakeSpool::open_sole_held(&dir).expect("a held handle");
+    let joiner = IntakeSpool::open_sole(&dir).expect("a joining handle");
+    deny_the_rollback(&stuck);
+    assert_eq!(stuck.fold(), Err(OpenError::Failed { step, code }));
+    assert_eq!((stuck.is_dead(), joiner.is_dead()), (true, false));
+    assert!(joiner.append(&source("one"), &arrival("b")).is_err());
+    assert_eq!(joiner.fold(), Ok(()), "beside the closed handle");
+    assert_eq!(main_and_log(&dir)[1].len(), 0, "the log is empty");
+    let appended = joiner.append(&source("one"), &arrival("b"));
+    assert_eq!(appended, Ok(at(BASE + 2)));
+    drop((stuck, joiner));
+    case.remove();
+}
+
+/// A held handle whose `fold` ended busy beside a reader at the log's end. The reader has closed.
+fn held_back(case: &mut Scratch) -> (IntakeSpool, PathBuf) {
+    let dir = killed(case);
+    let held = IntakeSpool::open_sole_held(&dir).expect("a held handle");
+    let wait = Duration::from_millis(20);
+    let set = held.lock().as_ref().map(|kept| kept.busy_timeout(wait));
+    set.expect("an open handle").expect("a short wait");
+    let before = main_and_log(&dir);
+    let reader = other(&dir, wait);
+    let kept = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    let kept = reader.set_db_config(kept, true);
+    kept.expect("the close copies nothing");
+    let pinned = reader.execute_batch("BEGIN; SELECT count(*) FROM delivery");
+    pinned.expect("a snapshot at the log's end");
+    let (step, code) = ("empty the spool's log", 5);
+    assert_eq!(held.fold(), Err(OpenError::Failed { step, code }));
+    drop(reader);
+    let left = main_and_log(&dir);
+    assert!(left[0] != before[0], "the pass copied the log's frames");
+    assert!(left[1] == before[1], "the log keeps its bytes");
+    (held, dir)
+}
+
+#[test]
+fn a_fold_that_a_reader_held_back_keeps_the_hold_and_a_later_one_passes() {
+    let mut case = case("held-busy");
+    let (held, dir) = held_back(&mut case);
+    let refused = held.append(&source("one"), &arrival("b"));
+    assert!(refused.is_err() && !held.is_dead(), "{refused:?}");
+    assert_eq!(held.fold(), Ok(()));
+    assert_eq!(main_and_log(&dir)[1].len(), 0, "the log is empty");
+    let appended = held.append(&source("one"), &arrival("b"));
+    assert_eq!(appended, Ok(at(BASE + 2)));
+    drop(held);
+    case.remove();
+}
+
+#[test]
+fn a_handle_whose_fold_a_reader_held_back_changes_nothing_at_its_drop() {
+    let mut case = case("held-busy-drop");
+    let (held, dir) = held_back(&mut case);
+    let left = main_and_log(&dir);
+    drop(held);
+    assert!(main_and_log(&dir) == left);
     case.remove();
 }

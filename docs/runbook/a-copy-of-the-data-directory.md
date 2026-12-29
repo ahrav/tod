@@ -39,12 +39,15 @@ it before then. These lines give no other way to take a copy:
   the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
   A copy taken then holds less than one taken ahead of the first word. A build that judges the cursor ahead of the
   spool's open (`first_steps`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line, for the cursor of
-  `intake` and for that of `triage`. The line names no source, and the act is the same for both: the copy aside, then the
+  `intake` and for that of `triage`. The line names no source, and the act is the same for each: the copy aside, then the
   stop. A word or a start of an earlier build on that root empties the spool's log all the same. From ticket 623 on, a
-  word or a start that this line or a later judgment refuses, such as one of a blob compartment's log, keeps each main file
-  and each log as found, where no layout step was pending at the start, and an index can change
-  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). The order here stays: stop, copy,
-  then the first word.
+  start, `tod status` or `tod replace-spool` that this line or a later judgment ahead of the stores' writes refuses, such
+  as one of a blob compartment's log, keeps each main file and each log as found, where no layout step was pending at the
+  start, and an index can change
+  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That holds for the cursor of a
+  stored project too, whose line is the same. A `tod pause` can also end with the line of a compartment's log. It keeps
+  that compartment's files, and by then it has copied the record store's log into its main file. The order here stays:
+  stop, copy, then the first word.
 
 ## 2. The copy
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tod_core::ports::record_store::{IndexEntry, Record, RecordStore};
 use tod_core::records::{SourceId, Timestamp};
-use tod_intake_spool::{FILE_NAME, LOCK_FILE};
+use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
 
 use super::layout::SPOOL;
 use super::run::POSITIONS;
@@ -51,46 +51,16 @@ pub fn replace(
         .map_err(ended)
 }
 
-pub fn replaceable(root: &Path, opened: Handles<'_>, now: Timestamp) -> bool {
-    let Some(listed) = super::projects::listed(opened.records) else {
-        return false;
-    };
-    let spool = opened.spool;
-    let projects = listed.stored.into_iter().map(|(cursor, _)| cursor.source);
-    let sources: Vec<_> = super::projects::landed()
-        .into_iter()
-        .chain(projects)
-        .collect();
-    let drained = |source| {
-        spool
-            .last(source)
-            .is_ok_and(|last| spool.acked(source) == Ok(last))
-    };
-    let left: Result<Vec<_>, _> = sources.iter().map(|source| spool.left(source)).collect();
-    let retired = root.join(format!("{SPOOL}-retired-{}", now.as_millis()));
-    sources.iter().all(drained)
-        && left.is_ok_and(|left| left.iter().any(|left| *left != POSITIONS))
-        && stands(&retired).is_ok_and(|taken| !taken)
+pub fn replaceable(root: &Path, handles: Handles<'_>, now: Timestamp) -> bool {
+    judged(root, (handles.records, handles.spool), now).is_ok()
 }
 
-fn replaced(
+fn judged(
     root: &Path,
-    opened: Opened,
+    (records, spool): (&dyn RecordStore, &IntakeSpool),
     now: Timestamp,
-    exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<String, String> {
-    // Locals drop in reverse order of declaration, so `lease` outlives each handle that `Arc::into_inner` returns.
-    // If `Arc::into_inner` returns `None`, the remaining owners control the handle's lifetime.
-    let lease = opened.lease;
-    let (Some(records), Some(blobs), Some(spool), Some(sink)) = (
-        Arc::into_inner(opened.records),
-        Arc::into_inner(opened.blobs),
-        Arc::into_inner(opened.spool),
-        Arc::into_inner(opened.sink),
-    ) else {
-        return Err("another owner shares a handle of the root; nothing was made".to_owned());
-    };
-    let ahead = read(&spool, None, None);
+) -> Result<(u64, u64, [String; 2]), String> {
+    let ahead = read(spool, None, None);
     let (Some(left), Some(last), Some(acked)) = (ahead.left, ahead.last, ahead.acked) else {
         return Err("the source's positions did not read".to_owned());
     };
@@ -150,6 +120,27 @@ fn replaced(
     if taken {
         return Err(format!("an entry stands at {retired}; nothing was made"));
     }
+    Ok((left, last, [next, retired]))
+}
+
+fn replaced(
+    root: &Path,
+    opened: Opened,
+    now: Timestamp,
+    exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<String, String> {
+    // Locals drop in reverse order of declaration, so `lease` outlives each handle that `Arc::into_inner` returns.
+    // If `Arc::into_inner` returns `None`, the remaining owners control the handle's lifetime.
+    let lease = opened.lease;
+    let (Some(records), Some(blobs), Some(spool), Some(sink)) = (
+        Arc::into_inner(opened.records),
+        Arc::into_inner(opened.blobs),
+        Arc::into_inner(opened.spool),
+        Arc::into_inner(opened.sink),
+    ) else {
+        return Err("another owner shares a handle of the root; nothing was made".to_owned());
+    };
+    let (left, last, [next, retired]) = judged(root, (&records, &spool), now)?;
     let made = spool
         .replacement(&root.join(&next), now)
         .map_err(|error| format!("the library made no replacement at {next}: {error}"))?;

@@ -36,7 +36,8 @@ until the copy is laid.
   than that of the intake's root scope.
 - A start, `tod status` or `tod replace-spool` ends with
   `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
-  for the cursor of `intake` or for that of `triage`. The act is the same for both, the copy aside and then the stop.
+  for the cursor of `intake`, for that of `triage` or for that of a stored project. The act is the same for each, the copy
+  aside and then the stop.
 
 At each of them set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
@@ -51,7 +52,9 @@ word and no start of any build on this root, with the copy taken too:
   compartment of the intake's root scope alone.
 
 What the copy holds: behind the first line the compartment's log and file keep their bytes. From ticket 623 on, a start,
-`tod status` and `tod replace-spool` keep the spool's log at that line too. An earlier build opens the spool ahead of that
+`tod status` and `tod replace-spool` keep the spool's log at that line too, and an index can change
+(`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That rests on cases of
+`crates/tod/tests/service/refused_root.rs` and was not played on a host. An earlier build opens the spool ahead of that
 line, so by then the spool's log is empty. The frames of a sound log stand in `spool.db`, and the copy holds the spool as
 that word left it. `tod pause` opens no spool.
 
@@ -262,7 +265,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   that proves no lease.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
-  `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
+  `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
   `crates/tod-blob-fs/src/write.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
   the health file reads `unhealthy`, with the reason `spool` for the first line and `stores` for the second.
 - It is the line below, at this word: an older binary left the store short of a layout step, which the word refuses and a

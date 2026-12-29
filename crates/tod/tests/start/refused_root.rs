@@ -2,7 +2,9 @@
 mod kept_files;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
@@ -15,10 +17,11 @@ use tod::serve::run::Woke;
 use tod::serve::setup::Handles;
 use tod::serve::stop::Stop;
 use tod::serve::wire;
-use tod::stores::RECORDS;
+use tod::stores::{BLOBS, RECORDS};
+use tod_core::ports::intake::Intake;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
-    Alias, AliasSet, Budget, Cost, GoalVersion, Key, Scope, SourceId, Timestamp,
+    Alias, AliasSet, Budget, Cost, GoalVersion, Key, Position, Scope, SourceId, Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
@@ -91,15 +94,23 @@ fn part(case: &Case, part: &str) -> PathBuf {
     case.layout().data().join(part)
 }
 
-fn killed_life(case: &Case, ids: &[&str]) {
-    life("refused_root::child", case, ids);
+fn triage() -> SourceId {
+    SourceId::new("triage").expect("a source")
 }
 
-fn life(child: &str, case: &Case, ids: &[&str]) {
+fn killed_life(case: &Case, ids: &[&str]) {
+    life(
+        "refused_root::child",
+        case,
+        &[triage(), support::source()],
+        ids,
+    );
+}
+
+fn life(child: &str, case: &Case, sources: &[SourceId], ids: &[&str]) {
     let spool = IntakeSpool::open(&part(case, SPOOL)).expect("the case's handle");
-    let triage = SourceId::new("triage").expect("a source");
     for id in ids {
-        for source in [&triage, &support::source()] {
+        for source in sources {
             let last = spool.append(source, &support::arrival(id));
             last.expect("a delivery");
         }
@@ -143,8 +154,9 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
     for (older, found) in [(RECORDS, above), (SPOOL, past)] {
         let case = killed("refused-triage-lives");
         let kept = files(&part(&case, older));
-        killed_life(&case, &["b", "c"]);
+        life("refused_root::child", &case, &[triage()], &["b", "c"]);
         lay(&kept);
+        frame_each_log(&case);
         let laid = laid(&case);
         let line = format!("spool: {}: {found}", part(&case, SPOOL).display());
         laid.refuses_the_words(&line);
@@ -233,7 +245,7 @@ fn a_replacement_refused_by_a_taken_retired_name_keeps_each_file() {
     let now = Timestamp::from_millis(START + 2);
     let answer = laid(&case).around("a taken retired name", || {
         let lease = tod::stores::lock(&root).expect("the root's lease");
-        let judge = |held: Handles<'_>| replaceable(&root, held, now);
+        let judge = |handles: Handles<'_>| replaceable(&root, handles, now);
         let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
         replace(&root, opened, now, |_, _| panic!("an exchange"))
     });
@@ -382,7 +394,7 @@ fn k5_a_start_that_the_sink_refuses_stores_no_connection_row() {
 fn killed_with_projects(name: &str) -> Case {
     let (case, child) = (Case::new(name), "refused_root::child_with_both_projects");
     killed_at_its_first_wait(child, &case);
-    life(child, &case, &["a"]);
+    life(child, &case, &[triage(), support::source()], &["a"]);
     remove_connections(&case);
     std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
     case
@@ -467,6 +479,8 @@ fn a_start_refused_at_the_registration_by_a_project_s_scope_keeps_each_file() {
     let another = GoalVersion::INITIAL.successor().expect("a version");
     replanted(&case, |scope| scope.goal_version = another);
     let found = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
+    let line = format!("stores: {}: {found}", part(&case, RECORDS).display());
+    laid(&case).refuses_the_words(&line);
     refused_by_a_project(&case, &both(), found);
     replanted(&case, |scope| scope.goal_version = GoalVersion::INITIAL);
     serves(&case, &both());
@@ -482,58 +496,104 @@ fn a_listener_s_refusal_is_named_ahead_of_a_project_s_and_keeps_each_file() {
     case.finish();
 }
 
-#[test]
-fn child_whose_intake_cursor_is_damaged_in_the_walk() {
-    let Some((_, words)) = support::role() else {
+fn row_of(key: &Key) -> String {
+    let (kind, bytes) = (key.kind().code(), support::hex(&key.to_bytes()));
+    format!("kind = {kind} AND key = x'{bytes}'")
+}
+
+fn damaged(data: &Path, row: &str) {
+    let main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let sql = format!("UPDATE record SET body = x'00' WHERE {row}");
+    assert_eq!(run_keeping(&main, &sql), 1, "{row}");
+}
+
+/// The child makes `damage` with its role at the second `Stop::Cleared`, in the walk of a source's deliveries, and
+/// compares the files as they stood behind it.
+fn damaged_in_the_walk(names: Names, damage: fn(&Path, &str)) {
+    let Some((role, words)) = support::role() else {
         return;
     };
     let layout = Layout::new(&here()).expect("the case root resolves");
-    let main = layout
-        .data()
-        .join(RECORDS)
-        .join(tod_store_sqlite::FILE_NAME);
     let (clears, laid) = (AtomicUsize::new(0), Arc::new(OnceLock::new()));
-    let damaged = Arc::clone(&laid);
+    let behind = Arc::clone(&laid);
     let stops = support::stops(move |stop| {
         if let Stop::Cleared = stop
             && clears.fetch_add(1, Ordering::SeqCst) == 1
         {
-            let sql = format!(
-                "UPDATE record SET body = x'00' WHERE kind = {} AND instr(key, CAST('intake' AS BLOB)) > 0",
-                RecordKind::SourceCursor.code()
-            );
-            assert_eq!(run_keeping(&main, &sql), 1, "the cursor of intake");
-            assert!(damaged.set(Laid::at(layout.data())).is_ok(), "one damage");
+            damage(layout.data(), &role);
+            let laid = Laid::at(layout.data()).aged();
+            assert!(behind.set(laid).is_ok(), "one damage");
         }
     });
     let host = support::host(&StoreClock::at(START), support::done_at_first_wait(), stops);
-    let status = ended(words, host, with_projects(&both()));
-    let laid = laid.get().expect("a walk of intake's deliveries");
-    laid.stands("a start whose rows stop reading");
+    let status = ended(words, host, names);
+    let laid = laid.get().expect("a walk of deliveries");
+    laid.stands_unwritten("a start whose rows stop reading");
     std::process::exit(i32::from(status));
+}
+
+#[test]
+fn child_with_both_projects_whose_row_is_damaged_in_the_walk() {
+    damaged_in_the_walk(with_projects(&both()), damaged);
+}
+
+#[test]
+fn child_with_no_configuration_whose_row_is_damaged_in_the_walk() {
+    damaged_in_the_walk(Names::default(), damaged);
+}
+
+/// Lays a delivery of `source` between its acknowledged position and its stored cursor, so a start walks it.
+fn walked(case: &Case, child: &str, source: &SourceId) {
+    let dir = part(case, SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let last = spool.append(source, &support::arrival("b"));
+    last.expect("a delivery");
+    close_keeping(&dir, spool);
+    let unread = files(&dir);
+    killed_at_its_first_wait(child, case);
+    lay(&unread);
+    frame_each_log(case);
+    laid(case);
 }
 
 #[test]
 fn a_start_whose_projects_stop_reading_behind_the_registration_keeps_each_file() {
     let case = killed_with_projects("refused-unread");
-    let dir = part(&case, SPOOL);
-    let spool = IntakeSpool::open(&dir).expect("the case's handle");
-    let last = spool.append(&support::source(), &support::arrival("b"));
-    last.expect("a delivery");
-    close_keeping(&dir, spool);
-    let unread = files(&dir);
-    killed_at_its_first_wait("refused_root::child_with_both_projects", &case);
-    lay(&unread);
-    frame_each_log(&case);
-    laid(&case);
-    let child = "refused_root::child_whose_intake_cursor_is_damaged_in_the_walk";
+    let child = "refused_root::child_with_both_projects";
+    walked(&case, child, &support::source());
+    let child = "refused_root::child_with_both_projects_whose_row_is_damaged_in_the_walk";
+    let row = row_of(&Key::SourceCursor(support::source()));
     let found = "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
-    ends_with(&case, child, found);
+    ends_with(&case, (child, &row), found);
     case.finish();
 }
 
-fn ends_with(case: &Case, child: &str, found: &str) {
-    let ran = support::spawn(child, "changed", case.root(), &LINE);
+#[test]
+fn k11_a_start_whose_stored_cap_stops_reading_behind_the_registration_keeps_each_file() {
+    let case = killed("refused-unread-cap");
+    let records = support::open_records(&case.layout(), &StoreClock::at(START));
+    let (cursor, scope) = configured::registered(&records, "triage");
+    drop(records);
+    std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
+    walked(&case, "refused_root::child", &support::source());
+    let stood = Laid::of(&case);
+    let child = "refused_root::child_with_no_configuration_whose_row_is_damaged_in_the_walk";
+    let unread = format!("{OTHER_CAP}unread");
+    for (key, found) in [
+        (Key::Scope(scope.id), unread.as_str()),
+        (
+            Key::SourceCursor(cursor.source),
+            "unavailable: a stored record is damaged",
+        ),
+    ] {
+        stood.lay();
+        ends_with(&case, (child, &row_of(&key)), found);
+    }
+    case.finish();
+}
+
+fn ends_with(case: &Case, (child, role): (&str, &str), found: &str) {
+    let ran = support::spawn(child, role, case.root(), &LINE);
     let line = format!(
         "tod serve: stores: {}: {found}\n",
         part(case, RECORDS).display()
@@ -574,7 +634,7 @@ fn a_start_that_a_project_refuses_never_serves_where_the_stored_share_moves_to_i
     let case = killed_with_projects("refused-moved");
     laid(&case);
     let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
-    ends_with(&case, child, SHARE);
+    ends_with(&case, (child, "changed"), SHARE);
     assert_eq!(connections(&case), 0);
     serves(&case, &format!("{ALPHA} {OTHER_BETA}"));
     case.finish();
@@ -590,4 +650,179 @@ fn replace_spool_refused_by_an_unacknowledged_delivery_of_a_project_keeps_each_f
     );
     let case = undrained(killed_with_projects("refused-project-delivery"), &source);
     replace_spool_ends_with(case, &line);
+}
+
+#[test]
+fn a_word_whose_first_judgment_refused_exchanges_no_spool_whose_log_stands() {
+    let case = killed("refused-first-judgment");
+    let root = case.layout().data().to_path_buf();
+    let now = Timestamp::from_millis(START + 2);
+    let through_a_file = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let answer = laid(&case).around("a refusal by the first judgment", || {
+        let lease = tod::stores::lock(&root).expect("the root's lease");
+        let judge = |handles: Handles<'_>| {
+            assert!(replaceable(&root, handles, now), "the root's own names");
+            replaceable(&through_a_file, handles, now)
+        };
+        let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
+        replace(&root, opened, now, |_, _| panic!("an exchange"))
+    });
+    let text = format!(
+        "the library made no replacement at spool-next-{}: begin the write failed with code 5 found=-",
+        START + 2
+    );
+    assert_eq!(answer, Err(text));
+    case.finish();
+}
+
+#[test]
+fn a_word_whose_source_cursors_stop_reading_keeps_each_file() {
+    let case = killed("refused-unread-cursors");
+    laid(&case);
+    let root = case.layout().data().to_path_buf();
+    let now = Timestamp::from_millis(START + 2);
+    let stood = OnceLock::new();
+    let lease = tod::stores::lock(&root).expect("the root's lease");
+    let judge = |handles: Handles<'_>| {
+        assert!(replaceable(&root, handles, now), "the cursors as laid");
+        damaged(&root, &row_of(&Key::SourceCursor(support::source())));
+        assert!(stood.set(Laid::at(&root).aged()).is_ok(), "one damage");
+        replaceable(&root, handles, now)
+    };
+    let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
+    let answer = replace(&root, opened, now, |_, _| panic!("an exchange"));
+    let answer = answer.expect_err("a refusal");
+    let text = "the source cursors did not read: ";
+    assert!(answer.starts_with(text), "{answer}");
+    let stood = stood.get().expect("the judgment ran");
+    stood.stands_unwritten("a word whose cursors do not read");
+    case.finish();
+}
+
+fn recursored(case: &Case, name: &str, position: Position) {
+    let records = support::open_records(&case.layout(), &StoreClock::at(START));
+    let (mut cursor, _) = configured::registered(&records, &label(name));
+    cursor.position = position;
+    let row = records.get(&Key::SourceCursor(cursor.source.clone()));
+    let version = row.expect("a read").expect("the cursor").version();
+    let moved = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+    records.commit(moved).expect("the moved cursor");
+    close_keeping(&part(case, RECORDS), records);
+}
+
+#[test]
+fn replace_spool_over_a_spool_that_a_project_alone_used_empties_each_log() {
+    let case = Case::new("passed-project-alone");
+    killed_at_its_first_wait("refused_root::child_with_both_projects", &case);
+    let dir = part(&case, SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let source = SourceId::new(&label("acme/alpha")).expect("a source");
+    let last = spool.append(&source, &support::arrival("a"));
+    let last = last.expect("a delivery");
+    spool.ack(&source, last).expect("the acknowledgement");
+    close_keeping(&dir, spool);
+    recursored(&case, "acme/alpha", last);
+    frame_each_log(&case);
+    laid(&case);
+    let ran = word("replace-spool", case.layout().data());
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    let line = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(line.contains(" retired=spool-retired-"), "{line}");
+    let left = Laid::of(&case);
+    let logs = left.logs();
+    assert!(logs.iter().all(|(_, length)| *length == 0), "{logs:?}");
+    case.finish();
+}
+
+#[test]
+fn a_root_refused_by_a_project_s_position_keeps_each_file() {
+    let case = killed_with_projects("refused-project-position");
+    let past = Position::new(BASE + 1).expect("a position");
+    recursored(&case, "acme/beta", past);
+    let found = format!(
+        "the stored cursor {} stands past the last position {BASE}",
+        BASE + 1
+    );
+    let line = format!("spool: {}: {found}", part(&case, SPOOL).display());
+    let laid = laid(&case);
+    laid.refuses_the_words(&line);
+    laid.refuses_two_starts(&case, &line, || start_with(&case, &both()));
+    case.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_that_the_projects_refuse_closes_each_held_store_ahead_of_the_lease() {
+    use support::watch::{CLOSE_NOWRITE, CLOSE_WRITE, Queue};
+    let case = killed_with_projects("refused-close-order");
+    let data = case.layout().data().to_path_buf();
+    let laid = laid(&case);
+    let logs = laid.logs().into_iter();
+    let mains = logs.map(|(log, _)| log.to_str().and_then(|name| name.strip_suffix("-wal")));
+    let mains: Vec<PathBuf> = mains.map(|main| main.expect("a name").into()).collect();
+    let mut watched = vec![data.clone()];
+    watched.extend([RECORDS, BLOBS, SPOOL].map(|part| data.join(part)));
+    let mut events = Vec::new();
+    laid.around("a start in process", || {
+        let mut queue = Queue::new(watched, CLOSE_WRITE | CLOSE_NOWRITE);
+        assert!(!started(&case, configured::names()), "the stored projects");
+        events = queue.drain();
+    });
+    let health = support::status(&case.layout());
+    assert_eq!(health, support::unhealthy("stores"));
+    let last = |at: &Path| {
+        let closes = |(dir, _, name): &(PathBuf, u32, String)| dir.join(name) == *at;
+        events.iter().rposition(closes).expect("a close")
+    };
+    for main in mains {
+        assert!(last(&main) < last(&data), "{}: {events:?}", main.display());
+    }
+    case.finish();
+}
+
+fn replaced_root(data: &Path, away: &str) {
+    let (root, away) = (data.join(BLOBS), data.join(away));
+    std::fs::rename(&root, &away).expect("the blob root moves away");
+    let made = DirBuilder::new().mode(0o700).create(&root);
+    made.expect("a directory at its path");
+    for (at, _) in files(&away) {
+        let name = at.file_name().expect("a file's name");
+        std::fs::copy(&at, root.join(name)).expect("a file of the replacement");
+    }
+}
+
+#[test]
+fn child_whose_blob_root_is_replaced_in_the_walk() {
+    damaged_in_the_walk(configured::names(), replaced_root);
+}
+
+#[test]
+fn a_start_whose_blob_root_is_replaced_ahead_of_a_held_read_keeps_each_file() {
+    let case = killed("refused-replaced-blobs");
+    std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
+    walked(&case, "refused_root::child", &triage());
+    let child = "refused_root::child_whose_blob_root_is_replaced_in_the_walk";
+    let ran = support::spawn(child, "blobs-away", case.root(), &LINE);
+    let line = format!(
+        "tod serve: stores: {}: the blob of no bytes does not read back: unavailable: sync the root failed: \
+         other error, code 0\n",
+        part(&case, BLOBS).display()
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    case.finish();
+}
+
+#[test]
+fn a_sink_that_does_not_open_is_named_ahead_of_a_project_s_refusal_and_keeps_each_file() {
+    let case = killed_with_projects("refused-sink-ahead");
+    let sink = part(&case, SINK);
+    let found = "the destination file could not be opened: Permission denied (os error 13)";
+    let line = format!("sink: {}: {found}", sink.display());
+    let mut laid = laid(&case);
+    laid.masked = Some((sink, 0o400));
+    let start = || start_with(&case, &format!("{ALPHA} {OTHER_BETA}"));
+    laid.refuses_two_starts(&case, &line, start);
+    assert_eq!(connections(&case), 0);
+    case.finish();
 }

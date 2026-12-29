@@ -75,19 +75,18 @@ impl FsBlobStore {
         {
             return Err(quarantined(fault));
         }
-        let holding = state.holding.as_ref();
-        let compared = holding.map(|compared| compared.contains(&compartment));
+        let compared = state.holding.as_ref();
+        let held = compared.is_some();
+        let compared = compared.is_some_and(|compared| compared.contains(&compartment));
         let mut passed = false;
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
-                let owed = self.durability == Durability::Full
-                    && !entry.used
-                    && compared != Some(true)
-                    && self.compare_root().is_ok();
-                let used = match compared {
-                    _ if !owed => Ok(()),
-                    None => self.first_use(compartment, entry, &self.sync),
-                    Some(_) => self.compare_held(compartment, entry),
+                let owed = self.durability == Durability::Full && !entry.used && !compared;
+                let used = match owed.then(|| self.compare_root()) {
+                    Some(Err(fault)) if held => Err(fault.usable()),
+                    Some(Ok(())) if held => self.compare_held(compartment, entry),
+                    Some(Ok(())) => self.first_use(compartment, entry, &self.sync),
+                    Some(Err(_)) | None => Ok(()),
                 };
                 passed = owed && used.is_ok();
                 used.and_then(|()| {

@@ -9,14 +9,30 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::config::DbConfig;
 
 use crate::support::{self, Case, Ran};
 
-/// The length of an index that the engine made for a log of at most 4,062 frames: one region of 32 KiB.
+/// SQLite's `WALINDEX_PGSZ`, the size of one index region. A log of at most `HASHTABLE_NPAGE_ONE`, 4,062, frames has an
+/// index of one region.
 const INDEX: usize = 32_768;
+
+fn past() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+
+pub fn age(at: &Path) {
+    let file = OpenOptions::new().write(true).open(at);
+    let set = file.and_then(|file| file.set_modified(past()));
+    set.expect("a past last write");
+}
+
+pub fn is_aged(at: &Path) -> bool {
+    let written = fs::metadata(at).and_then(|found| found.modified());
+    written.expect("a file's time") == past()
+}
 
 fn page_size() -> usize {
     const AT_PAGESZ: usize = 6;
@@ -100,8 +116,6 @@ impl Laid {
             .collect()
     }
 
-    /// Asserts that each file but an index holds the bytes it was laid with, an absent log equal to a log of 0
-    /// bytes, and that beside each log with bytes its index stands by name at `INDEX` bytes.
     pub fn stands(&self, what: &str) {
         let found = files(&self.data);
         let changing = |at: &Path| {
@@ -133,22 +147,36 @@ impl Laid {
         }
     }
 
-    fn written(&self) -> Vec<(&Path, SystemTime)> {
+    fn kept(&self) -> impl Iterator<Item = &Path> {
         let kept = |(at, bytes): &(&PathBuf, &Vec<u8>)| {
             let changing = self.changing.as_ref();
             !changing.is_some_and(|dir| at.starts_with(dir))
                 && !named(at, "-shm")
                 && !bytes.is_empty()
         };
-        let kept = self.files.iter().filter(kept);
-        let written = |at: &Path| fs::metadata(at).and_then(|found| found.modified());
-        kept.map(|(at, _)| (at.as_path(), written(at).expect("a file's time")))
-            .collect()
+        self.files.iter().filter(kept).map(|(at, _)| at.as_path())
+    }
+
+    pub fn aged(self) -> Self {
+        self.kept().for_each(age);
+        self
+    }
+
+    pub fn stands_unwritten(&self, what: &str) {
+        self.stands(what);
+        for at in self.kept() {
+            assert!(is_aged(at), "{what}: the last write of {}", at.display());
+        }
+    }
+
+    pub fn lay(&self) {
+        lay(&self.files);
     }
 
     /// Lays the root, runs `run` and asserts that the root stands as laid.
     pub fn around<T>(&self, what: &str, run: impl FnOnce() -> T) -> T {
         lay(&self.files);
+        self.kept().for_each(age);
         self.again(what, run)
     }
 
@@ -157,13 +185,11 @@ impl Laid {
         if let Some((at, bits)) = &self.masked {
             mode(at, *bits);
         }
-        let before = self.written();
         let ran = run();
         if let Some((at, _)) = &self.masked {
             mode(at, 0o600);
         }
-        self.stands(what);
-        assert_eq!(self.written(), before, "{what}: the last writes");
+        self.stands_unwritten(what);
         ran
     }
 

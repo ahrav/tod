@@ -162,6 +162,7 @@ pub fn wire(
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+        // When both bindings remain in scope, Rust drops `producer` before `opened`.
         |(opened, entropy, producer, differs)| {
             let client = layout.client().display();
             layout
@@ -322,27 +323,27 @@ fn open(
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let held = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
-    let (data, records) = (layout.data(), &held.stores.records);
+    let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let (data, records) = (layout.data(), &steps.stores.records);
     let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     if records.layout_pending() {
-        held.fold(data)?;
+        steps.fold(data)?;
     }
-    let scope = registered_in(data, held.handles(), &BTreeSet::new(), Some(health))?.scope();
+    let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
     let compared = |_| projects::compared(records, &args.projects).err();
     let differs = args.agent.as_ref().and_then(compared);
     if differs.is_some() {
-        let destination = held.sink(data, |_| Ok(()))?;
-        return Ok((held.opened(destination), entropy, producer, differs));
+        let destination = steps.sink(data, |_| Ok(()))?;
+        return Ok((steps.opened(destination), entropy, producer, differs));
     }
-    let destination = held.sink(data, FileDestination::repair)?;
-    held.write(data)?;
-    store_admitted(records, &held.stores.blobs, scope, &[INTAKE, TRACKER])
+    let destination = steps.sink(data, FileDestination::repair)?;
+    steps.write(data)?;
+    store_admitted(records, &steps.stores.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, data.display()))?;
-    Ok((held.opened(destination), entropy, producer, None))
+    Ok((steps.opened(destination), entropy, producer, None))
 }
 
 #[cfg(feature = "listener-https")]
@@ -383,13 +384,13 @@ pub fn judged_where(
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
     let open_stores = crate::stores::open_held_as_found_on;
-    let held = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
-    registered_in(&data, held.handles(), &Publish::new(), None)?;
-    let destination = held.sink(&data, |_| Ok(()))?;
-    if writes(held.handles()) {
-        held.write(&data)?;
+    let steps = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
+    registered_in(&data, steps.handles(), &Publish::new(), None)?;
+    let destination = steps.sink(&data, |_| Ok(()))?;
+    if writes(steps.handles()) {
+        steps.write(&data)?;
     }
-    Ok(held.opened(destination))
+    Ok(steps.opened(destination))
 }
 
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;

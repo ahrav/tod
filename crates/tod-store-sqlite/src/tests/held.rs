@@ -279,3 +279,60 @@ fn a_changed_log_is_refused_by_a_held_open_and_by_a_fold_and_keeps_its_bytes() {
     assert!(main_and_log(&dir) == before, "the store file and the log");
     remove(&dir);
 }
+
+#[test]
+fn a_held_open_refuses_whole_commits_behind_a_failing_frame_and_keeps_its_bytes() {
+    let dir = killed("held-later-commits");
+    for _ in 0..3 {
+        run_keeping(&dir, "UPDATE meta SET clock_mark = clock_mark + 1");
+    }
+    let sound = fs::read(file(&dir, "-wal")).expect("the log");
+    let frames = (sound.len() - 32) / FRAME;
+    let marked = |frame: &usize| sound[32 + frame * FRAME + 4..][..4] != [0; 4];
+    let marks: Vec<_> = (0..frames).filter(marked).collect();
+    assert!(marks.len() > 3, "{marks:?} of {frames}");
+    for frame in [0, marks[0] + 1] {
+        let mut changed = sound.clone();
+        changed[32 + frame * FRAME + 124] ^= 1;
+        fs::write(file(&dir, "-wal"), &changed).expect("the changed log");
+        let before = main_and_log(&dir);
+        for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+            let refused = held(&dir, clock()).map(drop);
+            assert_eq!(
+                refused,
+                Err(OpenError::CommitsBehindFailingFrame),
+                "{frame}"
+            );
+            assert!(main_and_log(&dir) == before, "frame {frame}");
+        }
+    }
+    remove(&dir);
+}
+
+const FRAME: usize = 4_120;
+
+/// The `fold` waits out its bound of 5,000 ms once, since the reader ends behind the call.
+#[test]
+fn a_fold_that_a_reader_held_back_closes_the_handle_and_its_drop_changes_nothing() {
+    let dir = killed("held-busy");
+    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let before = main_and_log(&dir);
+    let reader = connect(&dir);
+    let kept = reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    kept.expect("the close copies nothing");
+    let pinned = reader.execute_batch("BEGIN; SELECT count(*) FROM record");
+    pinned.expect("a snapshot at the log's end");
+    let (step, class, code) = ("empty the store's log", ErrorClass::Busy, 5);
+    let busy = OpenError::Failed { step, class, code };
+    assert_eq!(store.fold(), Err(busy));
+    drop(reader);
+    let left = main_and_log(&dir);
+    assert!(left[0] != before[0], "the pass copied the log's frames");
+    assert!(left[1] == before[1], "the log keeps its bytes");
+    assert!(store.fold().is_err(), "a second call over a closed handle");
+    assert!(store.get(&subject(1).key()).is_err(), "a closed handle");
+    assert_eq!(store.commit(put(2)), Err(CommitError::Unavailable));
+    drop(store);
+    assert!(main_and_log(&dir) == left, "behind the drop");
+    remove(&dir);
+}

@@ -760,6 +760,10 @@ impl IntakeSpool {
         let (share, owed) = (Some(share), Owed::Stood);
         let folded = empty_log(&mut connection.db, share, &self.path, owed, &self.log_sync);
         connection.file(|entry| entry.holding = folded.is_err());
+        if !connection.is_autocommit() {
+            *slot = None;
+            self.dead.store(true, Ordering::Relaxed);
+        }
         folded
     }
 
@@ -1213,7 +1217,10 @@ impl IntakeSpool {
                 earlier: Timestamp::from_millis(earlier),
             });
         }
-        Share::take(&self.path).map(Share::clear).transpose()?;
+        let share = Share::take(&self.path).map(Share::clear).transpose()?;
+        let free = share.is_none_or(|share| !share.holding());
+        let (step, code) = (WRITE, 5);
+        free.then_some(()).ok_or(OpenError::Failed { step, code })?;
         Self::create(dir, now)
     }
 

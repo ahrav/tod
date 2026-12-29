@@ -3,6 +3,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use rusqlite::config::DbConfig;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::records::{CompartmentId, ContentHash};
@@ -268,5 +269,144 @@ fn a_changed_log_is_refused_by_a_held_read_and_by_a_release_and_keeps_its_bytes(
     }
     drop(store);
     assert!(file_and_log(&file) == changed);
+    dir.finish();
+}
+
+#[test]
+fn a_held_read_under_a_replaced_root_is_refused_ahead_of_a_release_and_keeps_both_files() {
+    let (dir, root, file) = killed("held_replaced");
+    let before = file_and_log(&file);
+    let store = open(&root);
+    store.hold();
+    let away = dir.join("away");
+    made_store(&dir, &away, &[at()]);
+    fs::rename(&root, &away).expect("the root moves away");
+    dir.made_dir(&away);
+    dir.owner_dir(&root);
+    for entry in fs::read_dir(&away).expect("the moved root lists") {
+        let from = entry.expect("an entry").path();
+        let name = from.file_name().expect("an entry's name");
+        fs::copy(&from, root.join(name)).expect("a file of the replacement");
+    }
+    let refusal = unavailable("sync the root failed: other error, code 0");
+    for hash in [FIRST, SECOND].map(ContentHash::of) {
+        assert_eq!(store.get(at(), &hash), Err(refusal.clone()));
+        let within = store.get_within(at(), &hash, 64);
+        assert_eq!(within, Err(refusal.clone()));
+    }
+    assert_eq!(store.fault(), None);
+    drop(store);
+    let moved = away.join(file.file_name().expect("the file's name"));
+    assert!(file_and_log(&moved) == before, "the moved root");
+    assert!(file_and_log(&file) == before, "the replacement");
+    dir.finish();
+}
+
+#[test]
+fn a_held_store_that_syncs_nothing_compares_no_root() {
+    let dir = fresh("held_no_sync");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[at()]);
+    let store = created(&dir, &root, Durability::NoSync);
+    store.put(at(), SECOND).expect("a put");
+    store.hold();
+    let away = dir.join("away");
+    made_store(&dir, &away, &[at()]);
+    fs::rename(&root, &away).expect("the root moves away");
+    dir.made_dir(&away);
+    dir.owner_dir(&root);
+    read_held(&store, at());
+    drop(store);
+    dir.finish();
+}
+
+/// Changes a page byte of the frame at index `frame` of the log.
+fn change_a_page_byte(file: &Path, frame: usize) {
+    let [_, mut log] = file_and_log(file);
+    log[32 + frame * FRAME + 124] ^= 1;
+    lay(&sidecar(file, "-wal"), &log);
+}
+
+const FRAME: usize = 536;
+
+#[test]
+fn a_held_read_refuses_whole_puts_behind_a_failing_frame_and_keeps_its_bytes() {
+    let line = "whole commits stand in this compartment's log behind a frame that fails; copy the data \
+                directory aside with the service stopped and run no word on this root";
+    let (dir, root, file) = killed("held_later_puts");
+    let store = open(&root);
+    for byte in 1..=4 {
+        store.put(at(), &[byte; 40]).expect("a put of the case");
+    }
+    let names = SUFFIXES.map(|suffix| sidecar(&file, suffix));
+    let stood = names.each_ref().map(|at| fs::read(at).expect("a file"));
+    drop(store);
+    let marked = |frame: &usize| stood[1][32 + frame * FRAME + 4..][..4] != [0; 4];
+    let marks: Vec<_> = (0..(stood[1].len() - 32) / FRAME).filter(marked).collect();
+    assert_eq!(marks.len(), 4, "one mark for each put: {marks:?}");
+    for frame in [0, marks[0] + 1] {
+        for (at, bytes) in names.iter().zip(&stood) {
+            lay(at, bytes);
+        }
+        change_a_page_byte(&file, frame);
+        let before = file_and_log(&file);
+        let store = open(&root);
+        store.hold();
+        let read = store.get(at(), &ContentHash::of(FIRST));
+        assert_eq!(read, Err(unavailable(line)), "frame {frame}");
+        let step = "find no whole commit behind a frame that fails";
+        assert_eq!(store.fault().map(|fault| fault.step), Some(step));
+        drop(store);
+        assert!(file_and_log(&file) == before, "frame {frame}");
+    }
+    dir.finish();
+}
+
+/// A held store whose `release` ended busy beside a reader at the log's end. The reader has closed.
+fn held_back(name: &str) -> (Scratch, FsBlobStore, PathBuf) {
+    let (dir, root, file) = killed(name);
+    let store = open(&root);
+    store.hold();
+    read_held(&store, at());
+    let wait = std::time::Duration::from_millis(20);
+    let mut state = store.lock();
+    super::set_wait(state.open.get_mut(&at()).expect("the compartment"), wait);
+    drop(state);
+    let before = file_and_log(&file);
+    let reader = super::open_file(&file).expect("a further connection");
+    let kept = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    reader
+        .set_db_config(kept, true)
+        .expect("the close copies nothing");
+    let pinned = reader.execute_batch("BEGIN; SELECT count(*) FROM blob");
+    pinned.expect("a snapshot at the log's end");
+    let busy = "empty the compartment's log failed: busy error, code 5";
+    assert_eq!(store.release(), Err(unavailable(busy)));
+    drop(reader);
+    let left = file_and_log(&file);
+    assert!(left[0] != before[0], "the pass copied the log's frames");
+    assert!(left[1] == before[1], "the log keeps its bytes");
+    (dir, store, file)
+}
+
+#[test]
+fn a_release_that_a_reader_held_back_keeps_the_hold_and_a_later_one_passes() {
+    let (dir, store, file) = held_back("held_busy");
+    assert_eq!(store.fault(), None);
+    let refusal = unavailable("a held store puts nothing ahead of its release");
+    assert_eq!(store.put(at(), SECOND), Err(refusal));
+    assert_eq!(store.release(), Ok(()));
+    assert_eq!(file_and_log(&file)[1].len(), 0, "the log is empty");
+    assert_eq!(store.put(at(), FIRST), Ok(ContentHash::of(FIRST)));
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_store_whose_release_a_reader_held_back_changes_nothing_at_its_drop() {
+    let (dir, store, file) = held_back("held_busy_drop");
+    let left = file_and_log(&file);
+    drop(store);
+    assert!(file_and_log(&file) == left);
     dir.finish();
 }

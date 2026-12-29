@@ -154,7 +154,7 @@ fn main() -> ExitCode {
             let command = Command::Status { root };
             let failed = |text: String| (Exit::Failed, text);
             let now = tod_store_sqlite::system_clock();
-            let judge = |held: Handles<'_>| replace::replaceable(command.root(), held, now);
+            let judge = |handles: Handles<'_>| replace::replaceable(command.root(), handles, now);
             let answer = match leased(&command, &judge) {
                 Ok(Leased::Served(opened)) => {
                     let exchange = tod_host_os::exchange::names;

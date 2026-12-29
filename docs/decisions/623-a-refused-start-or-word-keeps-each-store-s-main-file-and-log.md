@@ -18,10 +18,15 @@ the root as found.
 
 1. As landed: the mask, the file size limit, the lease, the checks of the parts, `drop_logs` and `read_pairs`.
 2. The first steps (`first_steps` of `crates/tod/src/serve/setup.rs`): the blob root and the record store, then the fault
-   of the record store's handle and that of the blob root; the spool; the sink's flags, its pin and its state. At a start
-   the producer's handle then joins the spool, and the record store's second step runs where a layout step is pending.
-3. The registration (`registered_in` of `crates/tod/src/serve/wire.rs`), for `triage` where the pair stands and then for
-   `intake`. Each source cursor that the record store holds is judged by both lines of the position.
+   of the record store's handle and that of the blob root; the check of entry
+   `588-the-cursor-is-judged-against-the-spool-s-last-position-ahead.md`, for `intake` and then `triage`; the spool; the
+   sink's flags, its pin and its state. At a start the producer's handle then joins the spool, and the record store's
+   second step runs where a layout step is pending. The check of entry 588 compares a stored cursor with the last position
+   alone. It passes over a source whose cursor or root scope is absent or not well formed, and over each project.
+3. The registration (`registered_in` of `crates/tod/src/serve/wire.rs`), for `triage` where the pair stands, then for each
+   stored project, and then for `intake`. More than 8 projects are refused ahead of `triage`, and a scope or cursor that no
+   gain writes ahead of the first project. Each source cursor that the record store holds is judged by both lines of the
+   position.
 4. At a start, the stored cap (`capped`). Behind it, at a start with an agent configuration, the first comparison of
    `TOD_PROJECTS` with the stored projects; see "The configured projects".
 5. The writes, by two calls. `Held::sink` makes a start's repair of the sink and the open of the destination. Behind it
@@ -31,15 +36,14 @@ the root as found.
    does not read, the word ends at status 1 with its own line and `Held::write` does not run. `Held::write` makes the
    record store's `fold`, with the raise of the form level at a start; the blob store's `release`; the spool's `fold`. A
    failure is refused with the landed text of its step. That of `release` has the line of the blob of no bytes.
-6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up and the first
-   `healthy`, as landed.
+6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up with the
+   second comparison of the projects, the gain of a project and the first `healthy`, as landed.
 
 `set_up`, `set_up_named` and `judge` run points 2 and 5 for their other callers. `judge_as_found` left with its last
-caller. `tod pause`, `resume`
-and `cancel`, and `tod status` on a root that is no service's, open the record store by its two steps with the handle's
-fault read between them. An entry that names `judge_with` or `judge_as_found` as the road of a start or of `tod status`
-now means `first_steps` and then the two calls of point 5, and one that names `set_up_named` as the road of a start means
-`set_up_held`.
+caller. `tod pause`, `resume` and `cancel`, and `tod status` and `tod replace-spool` on a root that is no service's,
+open the record store by its two steps with the handle's fault read between them. An entry that names `judge_with` or
+`judge_as_found` as the road of a start or of `tod status` now means `first_steps` and then the two calls of point 5,
+and one that names `set_up_named` as the road of a start means `set_up_held`.
 
 **A check that a later change adds to a first-use step stands in the first step.**
 
@@ -68,10 +72,12 @@ or cursor no gain writes is said at the registration (point 3), and its case obs
 do not read needs a change behind the registration's listing, which its case makes at `Stop::Cleared`, in the walk of
 `intake`'s deliveries.
 
-No case reaches the value `unread` of the cap's line any more, so that value is a refusal with no case.
+The value `unread` of the cap's line, for a scope of `triage` that does not read, needs a change at that place too, and so
+does the line for a cursor of `triage` that does not read. A case makes both there. No root at rest reaches either.
 
 The gain's own refusals (row 6 of the order in entry 605) stand behind the writes, as landed. The triage root's spend and
-a failed commit are two of them.
+a failed commit are two of them. The library's `projects::gain` opens a stopped root by `wire::judged`, so each of its
+refusals behind that open stands behind the writes too.
 
 **The word and a project's source.** `tod replace-spool` refuses a project's unacknowledged delivery since entry 605.
 `replaceable` judges the source of each stored project beside `intake` and `triage`, so that refusal stands ahead of
@@ -105,12 +111,15 @@ An absent log and a log of 0 bytes are read as equal by the cases, and by the ro
 | Store | First step | Second step | A write on a held handle |
 |---|---|---|---|
 | Record store | `SqliteStore::open_held`, `open_held_as_found` | `fold` | `commit` answers `CommitError::Unavailable` |
-| Spool | `IntakeSpool::open_sole_held` | `fold` | `append` and an advancing `ack` of each handle on the file answer `Unavailable`, `begin the write failed with code 5` |
+| Spool | `IntakeSpool::open_sole_held` | `fold` | `append`, an advancing `ack` and `replacement` of each handle on the file answer `begin the write failed with code 5`, the first two as `Unavailable` |
 | Blob store | `FsBlobStore::hold` | `release` | `put` and a batch of a payload answer `Unavailable`, `a held store puts nothing ahead of its release` |
 
 **The same type, with a refusal at run time.** A held handle has the type of an open one, since landed cases pin the
 signature that takes both. The refusal exists because a put on a held blob store would mark the compartment as synced
-behind a comparison alone. It quarantines nothing, and the handle writes once the second step has passed.
+behind a comparison alone. It quarantines nothing, and the handle writes once the second step has passed. The record
+store's and the blob store's refusals bind the held handle alone, and the spool's binds each handle on the file. A
+`commit` on a held handle is refused ahead of the check of its transaction. A repeated `ack` and an empty batch answer
+`Ok`. Code 5 is also the code of a busy write lock.
 
 **A second step that fails** undoes no write that it or an earlier step made, and its store stays held:
 
@@ -118,14 +127,21 @@ behind a comparison alone. It quarantines nothing, and the handle writes once th
   behind a failed `fold` too, beside a rollback that left its transaction open. The `fold` can fail ahead of the raise's
   commit or behind it. On a handle with a fault it answers an error, writes nothing and leaves the handle reading.
 - The spool's handle stays open, and the next `fold` runs the step again. It syncs a log of 0 bytes, which a pass leaves
-  where its last sync failed. `fold` holds the file's gate, so a second `fold` and a write wait for a running one.
+  where its last sync failed. `fold` holds the file's gate, so a second `fold` and a write wait for a running one. A
+  handle whose `ROLLBACK` failed closes, since its open transaction would keep the file's write lock. The file stays held,
+  and the `fold` of a joined handle can pass.
 - The blob store's `release` stops at the first compartment that fails. A `release` on a handle with a fault answers that
   fault and writes nothing. A held read that failed with no fault, such as a busy one, does not stop it.
 
-**`release` compares the root.** For each open compartment that owes its first use, `release` compares the kept handle of
-the root with the entry at its path, and answers `sync the root` where they differ. A `get` under a replaced root still
-answers its payload, by entry 348. So a start or a word whose blob root was replaced behind the registration's read is
-refused with the line of the blob of no bytes. The comparison and the step are two calls.
+A `TRUNCATE` pass that another reader holds back fails the step as busy. It can have copied frames into the main file by
+then, and the log keeps its bytes. The failed handle's drop copies nothing more.
+
+**`release` and a held read compare the root.** For each open compartment that owes its first use, `release` compares the
+kept handle of the root with the entry at its path, and answers `sync the root` where they differ. A held read that owes
+its comparison of the log compares the root first and answers the same. So a blob root that was replaced ahead of the
+registration's read is refused there, ahead of the writes, and one replaced behind that read at `release`, each with the
+line of the blob of no bytes. Every other `get` under a replaced root still answers its payload, by entry 348. The
+comparison and the step are two calls.
 
 **One comparison for each hold.** A held blob store compares a compartment's log at the first read that owes it, and
 `release` compares it again.
@@ -137,6 +153,13 @@ of the log for both steps. `compare` of the first two adds the write back and th
 first comparison of the projects refuses. A start that a second step or that writer refuses drops the producer and the
 stores ahead of the data directory's lease. A `tod replace-spool` that one of its own judgments refuses has an opened
 value whose stores are still held, and drops it behind its line.
+
+**No replacement of a held spool.** One function, `judged` of `crates/tod/src/serve/replace.rs`, holds the word's
+judgments and their texts. `replaceable` calls it ahead of `Held::write`, and the word calls it again behind the
+withheld or the passed writes, where it says its line. Where a read failed at the first call and passes at the second,
+no judgment refuses there. The spool is still held, so `replacement` refuses, and the word ends at status 1 with `the
+library made no replacement at spool-next-<ms>: begin the write failed with code 5`. It makes no name and exchanges
+none. The spool's `fold` is the last call of `Held::write`, so an exchange follows only where every second step passed.
 
 **When the word reads its clock.** `tod replace-spool` reads the time of its names ahead of the lease, since the judgment
 of the retired name needs it. It read that time behind the stores' open before. So the names `spool-next-<ms>` and
@@ -177,20 +200,24 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
   start that a judgment of points 2 to 4 refuses has raised nothing where no layout step was pending.
 - The same file: "By the entry a start that is refused behind the record store's open has raised the store." It holds for
   a start that is refused behind the record store's `fold`: at `release`, at the spool's `fold`, at the connections
-  writer, the client's directory, the listener, the gate or the agent's set-up. A start that the record store's own later
+  writer, the client's directory, the listener, the gate, the agent's set-up or the gain of a project. A start that the
+  first comparison of the projects refuses runs no `fold`, so it leaves the level, also where it says the line of the
+  client's directory, the listener, the gate or the agent's set-up. A start that the record store's own later
   step, `fold`, refuses can stand on either side of the raise's commit. Its line opens as a refusal of the record store's
   open does and so does not tell the store's level. The rule above, to treat the root as raised whatever the start
   answered, stays the operator's act.
 - `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`: "A start that is refused behind the record store's
   open, at the spool, the blob root or the listener, or that is killed behind the raise's commit, has raised the store, so
-  the copy of the data directory is taken ahead of the first start attempt." It holds for the listener and for a kill
+  the copy of the data directory is taken ahead of the first start attempt." It holds for the listener, where the first
+  comparison of the projects passed, and for a kill
   behind the raise's commit. A start refused by the spool's open or by the blob root leaves the level. A start that the
   record store's own later step, `fold`, refuses can stand on either side of that commit, and its line opens as a refusal
   of the record store's open does and so does not tell the store's level. The copy is still taken ahead of the first
   start attempt.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "That write stands ahead of each refusal behind
   the open, the listener's and the descriptor check's among them." It holds for the client's directory, the listener, the
-  gate and the agent's set-up. The registration and the stored cap are judged ahead of that write.
+  gate, the agent's set-up and the gain of a project, where the first comparison of the projects passed. The registration
+  and the stored cap are judged ahead of that write.
 - `550-the-agent-s-names-the-construction-site-and-its-working-figu.md`: "`wire::wire` calls it behind the bind, so the
   descriptor check reads a table that holds the stores, the spool and the listener, and ahead of the comparison of the
   stored cap." It holds up to the word "listener". The comparison of the stored cap now stands ahead of the bind.
@@ -203,11 +230,16 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
   behind the first comparison of the projects; the rest hold their places.
 - The same file: "On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`, in this order:"
   The order of the lines holds, and each is said at that place. The start also makes the comparison ahead of its writes.
+- `588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`: "Now: it also reads the whole frames behind
+  those N, once, and writes none of them." A start reads them twice, in the held read and in `release`.
 
 ### Ended
 
-All five are of `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`.
+The first is of `588-the-cursor-is-judged-against-the-spool-s-last-position-ahead.md`. The other five are of
+`550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`.
 
+- "**A word that is refused behind the spool's open for another reason has emptied the spool's log.**" A word that a
+  judgment ahead of the writes refuses keeps the spool's log.
 - "The refusal also stands behind the reads of the keys, the bind and the runner's descriptor check, so a fault of one of
   them is named first." The refusal of a root of `intake` alone stands ahead of all three and is named first.
 - "The start compares the stored cap with the configured one after the bind and the descriptor check." It compares them
@@ -235,7 +267,8 @@ All five are of `550-a-service-configured-for-the-agent-holds-two-sources-and-an
 - `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`: "A compartment's log keeps its bytes until a call
   names the compartment, and the spool's until the next start opens it, so each word on a stopped root can walk those logs
   again, and each start a compartment's, up to 256 MiB for each such compartment." Each log also keeps its bytes behind a
-  refused start or word, so the next one walks it again.
+  start, a `tod status` or a `tod replace-spool` that a judgment ahead of the writes refuses, so the next one walks it
+  again.
 
 ### Standing
 
@@ -268,20 +301,28 @@ Where one root holds both faults of a pair, another line prints first than befor
 ## The limits
 
 - A start or a word that passes writes what it wrote before. `tod status` at status 0 still copies each log into its main
-  file. So do `tod cancel` of an unknown id, `tod pause` and `tod resume`, for the record store alone.
+  file. So do `tod cancel` of an unknown id, `tod pause` and `tod resume`, for the record store alone. The words that open
+  the record store alone copy its log also where they end at status 1 behind that open, as a `tod pause` does at a line of
+  a compartment's log. `tod status` on a root that serves copies each log too where it ends at status 1 behind its opens:
+  its own read, an alert's record or standard output failed.
 - A start that passes, and `tod status` and `tod replace-spool` on a root that serves, pay one more read of each log's
   admitted prefix and one more run of the record store's checks. `tod pause`, `resume` and `cancel`, `tod status` on a root
   that is no service's and each other open of the two stores pay both for the record store alone. The added read grows
-  with the admitted prefix, and the record store's checks also read the log behind it. Beside an empty log the checks run
-  twice all the same. No bound is stated for either.
+  with the admitted prefix. In the record store, and in each compartment that a held read names, the checks can also read
+  the whole frames of the log behind that prefix, so there the read can grow with the log's length. Beside an empty log
+  the record store's checks run twice all the same. No bound is stated for any of these.
 - None of the six measures times an open in two steps, so their readings say nothing of that cost. The time of a start and
   of `tod status` is a row that a host owes.
 - A start on a record store below the binary's layout runs that store's second step ahead of the registration.
-- Two kinds of the word's own lines end `tod replace-spool` at status 1 behind the writes. One is a refusal by
+- Three kinds of the word's own lines end `tod replace-spool` at status 1 behind a write. One is a refusal by
   `IntakeSpool::replacement` and each line behind that call. The library judges the word's time against the spool's
-  creation inside the call that makes the new spool, and entry 491 leaves that floor to the library. The other needs a
+  creation inside the call that makes the new spool, and entry 491 leaves that floor to the library. The second needs a
   fault or a change between two reads: a root that does not list, a root that is no longer the leased directory, or a
-  handle that another owner shares.
+  handle that another owner shares. The third is `the root is no data directory of a service`, on a root of a record store
+  and a blob store alone. As before this change, it stands behind the record store's `fold`, and no other store is
+  written.
+- No case makes a position or a range of the spool fail to read in the word's first judgment. A stored cursor and a
+  retired name that do not read have a case each.
 - A second step that fails is refused behind the writes ahead of it, the sink's first. A failed `fold` of the record store
   can have committed its own raise and layout steps ahead of the error, so the failed step's own writes can stand too. So
   a start that this step refuses can stand on either side of the raise's commit, and its line opens as a refusal of the

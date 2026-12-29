@@ -4,9 +4,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tod::serve::Stops;
 use tod::serve::layout::{SINK, SPOOL};
 use tod::serve::stop::Stop;
+use tod::serve::{References, Stops};
 use tod::stores::{BLOBS, RECORDS};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{CompartmentId, Key, Position, ScopeId, SourceCursor, SourceId, Timestamp};
@@ -14,7 +14,7 @@ use tod_intake_spool::{IntakeSpool, LOCK_FILE};
 use tod_store_sqlite::SqliteStore;
 
 use super::kept_files::{
-    Laid, close_keeping, files, killed_at_its_first_wait, lay, run_keeping, word,
+    Laid, age, close_keeping, files, is_aged, killed_at_its_first_wait, lay, run_keeping, word,
 };
 use crate::support::{self, Case, LINE, START, StoreClock};
 
@@ -420,9 +420,15 @@ fn changing(log: PathBuf) -> Stops {
 }
 
 fn start_with(root: &Path, words: Vec<OsString>, stops: Stops) -> u8 {
+    start_over(root, words, stops, support::references())
+}
+
+fn start_over(root: &Path, words: Vec<OsString>, stops: Stops, references: References) -> u8 {
     let clock = StoreClock::at(START);
     let host = support::host(&clock, support::done_at_first_wait(), stops);
-    support::entry(words, root, host)
+    let stand_in = support::StandIn::serving(&support::keys());
+    let (client, names) = (stand_in.program(), Default::default());
+    tod::serve::entry(words, root, host, references, client, names)
 }
 
 #[test]
@@ -482,7 +488,10 @@ fn a_failed_second_step_is_refused_and_leaves_the_logs_behind_it() {
             let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
             [log.clone(), main.expect("a UTF-8 name").into()]
         });
-        let read = |at: PathBuf| (at.clone(), fs::read(at).expect("a file of a later store"));
+        let read = |at: PathBuf| {
+            age(&at);
+            (at.clone(), fs::read(at).expect("a file of a later store"))
+        };
         let behind: Vec<_> = behind.map(read).collect();
         let child = "service::refused_root::changing_child";
         let ran = support::spawn(child, log, case.root(), &LINE);
@@ -496,7 +505,7 @@ fn a_failed_second_step_is_refused_and_leaves_the_logs_behind_it() {
         assert_eq!(emptied, [failing > 0, failing > 1, false], "{lengths:?}");
         for (at, bytes) in behind {
             assert!(
-                fs::read(&at).is_ok_and(|now| now == bytes),
+                is_aged(&at) && fs::read(&at).is_ok_and(|now| now == bytes),
                 "{}",
                 at.display()
             );
@@ -509,11 +518,15 @@ fn a_failed_second_step_is_refused_and_leaves_the_logs_behind_it() {
 #[test]
 fn a_start_refused_behind_its_first_write_closes_each_store_ahead_of_the_lease() {
     use crate::support::watch::{CLOSE_NOWRITE, CLOSE_WRITE, Queue};
-    for reason in ["stores", "connections"] {
+    for reason in ["stores", "connections", "listener"] {
         let case = unacknowledged("refused-close-order");
         let [records, blobs, spool] = [RECORDS, BLOBS, SPOOL].map(|part| data(&case).join(part));
+        let mut references = support::references();
         let stops = if reason == "stores" {
             changing(records.join("store.db-wal"))
+        } else if reason == "listener" {
+            references.key = None;
+            support::no_stops()
         } else {
             let kind = tod_core::ports::record_store::RecordKind::Connection.code();
             let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
@@ -528,7 +541,7 @@ fn a_start_refused_behind_its_first_write_closes_each_store_ahead_of_the_lease()
         ];
         let watched = vec![data(&case), records, blobs, spool];
         let mut queue = Queue::new(watched, CLOSE_WRITE | CLOSE_NOWRITE);
-        let status = start_with(case.root(), support::line(), stops);
+        let status = start_over(case.root(), support::line(), stops, references);
         let events = queue.drain();
         let health = support::status(&case.layout());
         assert_eq!((status, health), (1, support::unhealthy(reason)));
@@ -544,4 +557,70 @@ fn a_start_refused_behind_its_first_write_closes_each_store_ahead_of_the_lease()
         }
         case.finish();
     }
+}
+
+#[test]
+fn k3_whole_puts_behind_a_failing_frame_of_the_compartment_keep_each_main_file_and_each_log() {
+    const FRAME: usize = 536;
+    let case = killed("refused-later-puts");
+    let main = compartment(&case);
+    for _ in 0..3 {
+        assert_eq!(run_keeping(&main, "UPDATE meta SET id = id"), 1);
+    }
+    let log = PathBuf::from(format!("{}-wal", main.to_str().expect("a UTF-8 name")));
+    let sound = fs::read(&log).expect("the compartment's log");
+    let marked = |frame: &usize| sound[32 + frame * FRAME + 4..][..4] != [0; 4];
+    let marks: Vec<_> = (0..(sound.len() - 32) / FRAME).filter(marked).collect();
+    assert!(marks.len() > 3, "{marks:?}");
+    let found = "the blob of no bytes does not read back: unavailable: whole commits stand in this compartment's \
+                 log behind a frame that fails; copy the data directory aside with the service stopped and run no \
+                 word on this root";
+    fs::write(data(&case).join(SINK), br#"{"key":"torn"#).expect("a part line");
+    for frame in [0, marks[0] + 1] {
+        let mut changed = sound.clone();
+        changed[32 + frame * FRAME + 124] ^= 1;
+        fs::write(&log, changed).expect("the changed log");
+        refused(&case, &laid(&case), &at(&case, "stores", BLOBS, found));
+    }
+    case.finish();
+}
+
+#[test]
+fn reading_child() {
+    let Some((main, words)) = support::role() else {
+        return;
+    };
+    let root = std::env::current_dir().expect("the child's working directory");
+    let clears = AtomicUsize::new(0);
+    let stops = support::stops(move |stop| {
+        if let Stop::Cleared = stop
+            && clears.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            let reader = rusqlite::Connection::open(&main).expect("a reader");
+            let pinned = reader.execute_batch("BEGIN; SELECT count(*) FROM record");
+            pinned.expect("a snapshot at the log's end");
+            std::mem::forget(reader);
+        }
+    });
+    std::process::exit(i32::from(start_with(&root, words, stops)));
+}
+
+/// The start waits out the record store's bound of 5,000 ms once, since the reader ends with the start's process.
+#[test]
+fn a_start_whose_first_second_step_a_reader_holds_back_leaves_the_later_stores() {
+    let case = unacknowledged("refused-held-back-step");
+    let records = data(&case).join(RECORDS);
+    let main = records.join(tod_store_sqlite::FILE_NAME);
+    let main = main.to_str().expect("a UTF-8 name");
+    let mut laid = laid(&case);
+    laid.changing = Some(records);
+    let child = "service::refused_root::reading_child";
+    let start = || support::spawn(child, main, case.root(), &LINE);
+    let ran = laid.around("a start beside a reader", start);
+    let found = "the record store's adapter refused the store: empty the store's log failed: busy error, code 5";
+    let line = format!("tod serve: stores: {}: {found}\n", data(&case).display());
+    assert_eq!((ran.status.code(), crate::stderr(&ran)), (Some(1), line));
+    let health = support::status(&case.layout());
+    assert_eq!(health, support::unhealthy("stores"));
+    case.finish();
 }
