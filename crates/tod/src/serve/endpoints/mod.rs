@@ -17,8 +17,8 @@ use tod_listener_https::{Action, Admission, Answer, Code, Handler};
 
 use super::Stops;
 use super::health::Shown;
-use super::projects::Project;
 use super::run::Wake;
+use super::wire::Gated;
 
 pub struct Endpoints {
     /// The intake's handler appends through `producer`.
@@ -36,13 +36,10 @@ pub struct Endpoints {
 
 /// The returned `Handler` answers every `Action::ProjectIntake(place)` with `unavailable()`.
 pub fn handler(endpoints: Endpoints) -> Handler {
-    handler_for(endpoints, Vec::new())
+    handler_for(endpoints, Gated::default())
 }
 
-/// `projects` must follow the order of the `words` that built the gate, since `Action::ProjectIntake(place)` selects
-/// `projects[place]`. For a `place` outside `projects`, the handler reads the declared body and returns
-/// `unavailable()`.
-pub fn handler_for(endpoints: Endpoints, projects: Vec<Project>) -> Handler {
+pub fn handler_for(endpoints: Endpoints, projects: Gated) -> Handler {
     Box::new(move |admission, body| match admission.action() {
         Action::Intake | Action::ProjectIntake(_) | Action::Operator
             if !endpoints.settled.load(Ordering::Acquire) =>

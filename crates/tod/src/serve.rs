@@ -397,7 +397,7 @@ fn served(
         sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled_flag.clone(),
     };
-    let handler = endpoints::handler_for(endpoints, args.projects.clone());
+    let handler = endpoints::handler_for(endpoints, wired.projects);
     let address = wired.listener.address();
     let serving = match wired.listener.serve(handler) {
         Ok(serving) => serving,

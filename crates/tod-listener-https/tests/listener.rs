@@ -1772,7 +1772,7 @@ mod ls_1_one_bind_site {
             calls,
             [
                 "let listener = bound(args, &reader, &reads.references)?;",
-                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Refusal> {",
+                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<(Bound, Gated), Refusal> {",
             ],
             "the wiring's one `bound(` is its own function, which binds through `Listener::bind`"
         );

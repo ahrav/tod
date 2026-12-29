@@ -32,10 +32,11 @@ their form. The order of the gate's judgments and its one refusal stand, so the 
 
 ## The door
 
-`serve` hands the door the same list in the same order, so the place in the action is the place in the list. A place that
-the door's list does not hold reads 503 with 0 bytes behind the read of the body, and the door appends nothing. That
-lookup cannot tell a list of the same length in another order. The service holds one configured list, from which it builds
-both the gate's words and the door's projects.
+One value, `serve::wire::Gated`, holds the door's projects: the service makes it beside the gate from the one configured
+list, in the pass that takes the gate's words, and the door alone takes it. So the place in the action is the place in the
+list. A place that the door's list does not hold reads 503 with 0 bytes behind the read of the body, and the door appends
+nothing. `endpoints::handler` passes the empty value, so behind a gate that was built with words it answers 503 on each
+project's path. Beside an unwired gate the service makes the list and leaves it full, and that gate admits no request.
 
 | Body on a project's path | Source | Key |
 |---|---|---|
@@ -303,13 +304,6 @@ acknowledge the deliveries, stop it, and retry replace-spool`.
   path can hold a cancel at each wake.
 - What waited under `triage` at the first gain ends under the triage root, with a report line of the landed bytes, and
   spends under that root's own cap (SL6 of file 605).
-- **The door's list and the gate.** The service builds both from one configured list inside the package's `serve`, and no
-  type pairs the two. Two cases are red where their order differs:
-  `door::each_project_s_path_refuses_the_landed_set_and_each_body_binds_under_its_own_project` and
-  `intake_paths::the_wired_gate_admits_each_project_s_path_and_no_text_of_the_service_holds_a_word`. A gate with no project
-  refuses a project's path itself. A handler that was built with no project, behind a gate that was built with words, answers
-  503 on each project's path and appends nothing. A type that pairs the two is left to a later ticket, and no ticket names
-  it yet.
 - **Two equal words.** `Gate::for_projects` takes the first of two equal words. A start refuses both forms of a repeated
   path ahead of it, with `two entries with no path word` and with `one path word twice`.
 

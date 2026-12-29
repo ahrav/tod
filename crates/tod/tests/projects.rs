@@ -1,6 +1,7 @@
 #![cfg(all(feature = "intake-spool", feature = "destination-file"))]
 
 use std::ffi::OsStr;
+use std::path::Path;
 
 use tod::serve::projects::{judged, label};
 use tod_core::records::{Cost, DeliveryKey};
@@ -135,6 +136,19 @@ fn refused(text: &str, cap: u64, found: &str) {
     );
 }
 
+#[test]
+fn three_to_eight_entries_with_no_path_word_are_refused_as_two_are() {
+    let bare = "two entries with no path word";
+    let entries = [
+        "a/b:1", "a/c:1", "a/d:1", "a/e:1", "a/f:1", "a/g:1", "a/h:1", "a/i:1",
+    ];
+    for count in 3..=entries.len() {
+        refused(&entries[..count].join(" "), CAP, bare);
+    }
+    refused("a/b:1 a/c:1:w a/d:1 a/e:1:v a/f:1", CAP, bare);
+    refused("a/b:1:w a/c:1 a/d:1 a/e:1 a/f:1:w", CAP, bare);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_value_that_is_no_utf_8_text_is_outside_its_form() {
@@ -156,6 +170,33 @@ fn a_held_key_is_the_label_and_the_digits_of_the_id_s_hash() {
     let key = read[0].held_key(&DeliveryKey::new("t-1").expect("a delivery id"));
     let digits = "84a59a741c8e3ad2f08ef2b7b42dd62d97b80915b0ffb7aab6b3037fb6c2ba27";
     assert_eq!(key.as_str(), format!("p-e34aecf15fe84f1e11c304b7/{digits}"));
+}
+
+fn naming(dir: &Path, text: &str) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("a listing") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            found.extend(naming(&path, text));
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file");
+        let count = source.matches(text).count();
+        if count > 0 {
+            found.push((path.display().to_string(), count));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_door_s_list_is_declared_and_made_once_in_the_file_that_builds_the_gate_alone() {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let wire = sources.join("serve/wire.rs").display().to_string();
+    assert_eq!(naming(&sources, "Gated("), [(wire.clone(), 2)]);
+    for text in ["struct Gated(Vec<", "(bound, Gated(list))"] {
+        assert_eq!(naming(&sources, text), [(wire.clone(), 1)], "{text}");
+    }
 }
 
 #[cfg(not(feature = "agent"))]
