@@ -10,7 +10,9 @@ use tod::serve::run::{Faults, GateCounts, Stepped, Stepper, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::service_ports;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
-use tod_core::records::{Alert, Event, EventStatus, Key, SourceId, Timestamp, WorkerId};
+use tod_core::records::{
+    Alert, Event, EventStatus, Key, Position, ScopeId, ScopeName, SourceId, Timestamp, WorkerId,
+};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{Kernel, PassKind};
 
@@ -469,10 +471,36 @@ fn notes_at_waits(
     then: &'static [Sent],
     late: &'static [Sent],
 ) -> [u64; 3] {
+    notes_with(name, &[], ahead, then, late)
+}
+
+fn gained(records: &dyn RecordStore, project: &str) {
+    let (mut cursor, mut scope) = configured::registered(records, "triage");
+    let id = ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id");
+    (scope.parent, scope.id, scope.scope) = (Some(scope.id), id, id);
+    scope.name = ScopeName::new(project).expect("a scope's name");
+    cursor.source = SourceId::new(project).expect("a source");
+    (cursor.scope, cursor.position) = (id, Position::START);
+    let rows = Transaction::new()
+        .put(Record::Scope(scope), Expect::Absent)
+        .put(Record::SourceCursor(cursor), Expect::Absent);
+    records.commit(rows).expect("the project's rows");
+}
+
+fn notes_with(
+    name: &str,
+    projects: &[&str],
+    ahead: &[Sent],
+    then: &'static [Sent],
+    late: &'static [Sent],
+) -> [u64; 3] {
     configured::close_inherited();
     let case = Case::new(name);
     let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
     let mut wired = wired.expect("the configured root wires");
+    for project in projects {
+        gained(&*wired.opened.records, project);
+    }
     sent(&wired.producer, ahead);
     let settled = wired.health.write(Status::Healthy);
     settled.expect("the settled line");
@@ -480,7 +508,12 @@ fn notes_at_waits(
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let made = wired.agent.as_ref().expect("the site's three values");
     let runner = wired.fixed.runner.clone();
-    let stepper = Stepper::under(ports, runner, Some(made.policy.clone())).expect("a stepper");
+    let policy = Some(made.policy.clone());
+    let listed = projects
+        .iter()
+        .map(|one| SourceId::new(one).expect("a source"));
+    let stepper = Stepper::for_projects(ports, runner, policy, listed.collect());
+    let stepper = stepper.expect("a stepper");
     let faults = Faults::of(&wired.opened, &wired.producer);
     let board = support::board(&stepper, &wired.health, &wired.opened.spool);
     let read = Arc::new(Mutex::new(Vec::new()));
@@ -513,7 +546,7 @@ fn notes_at_waits(
     assert_eq!(status, 0, "{name}");
     let unsent = *unsent.lock().expect("the rows");
     assert!(unsent.is_empty(), "{name}: never sent: {unsent:?}");
-    for source in ["triage", "intake"] {
+    for source in ["triage", "intake"].iter().chain(projects) {
         let (cursor, _) = configured::registered(&*wired.opened.records, source);
         let last = wired.opened.spool.last(&cursor.source);
         let last = last.expect("the spool's last position");
@@ -574,6 +607,26 @@ fn a_configured_service_makes_one_note_of_an_arrival_under_each_of_its_sources()
             (taken - settled, rested - settled),
             (notes, notes),
             "{name}: the notes by the next wait and none behind it"
+        );
+    }
+}
+
+#[test]
+fn a_reading_that_finds_one_or_both_sources_of_the_worker_moved_makes_one_note() {
+    const PROJECT: &str = "p-e34aecf15fe84f1e11c304b7";
+    const OWN: [Sent; 1] = [(PROJECT, "a")];
+    const BOTH: [Sent; 2] = [("triage", "a"), (PROJECT, "a")];
+    let rows: [(&str, &[Sent], &'static [Sent]); 3] = [
+        ("start-note-project", &[], &OWN),
+        ("start-note-both-claiming-step", &[], &BOTH),
+        ("start-note-both-idle-step", &BOTH, &BOTH),
+    ];
+    for (name, ahead, then) in rows {
+        let [settled, taken, rested] = notes_with(name, &[PROJECT], ahead, then, &[]);
+        assert_eq!(
+            (taken - settled, rested - settled),
+            (1, 1),
+            "{name}: one note by the next wait and none behind it"
         );
     }
 }
