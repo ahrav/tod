@@ -9680,8 +9680,9 @@ mod cq_17_a_root_has_one_owning_process {
         } else {
             mode(0o700);
             assert_eq!(denied, Ok(()), "the case's own open of data at mode 0300");
-            eprintln!(
-                "passed over: data at mode 0300: this process opens a directory of mode 0300"
+            support::waived(
+                "data-mode-0300",
+                "a_command_meets_the_lease_of_its_own_root_alone: this process opens a directory of mode 0300",
             );
         }
         let absent = command("status", &case.root().join("absent"));
