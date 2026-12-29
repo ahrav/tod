@@ -78,7 +78,9 @@ last. While the list holds an alert and the file's last write reads `healthy`, t
 - *The word follows the read.* It starts at the first read behind the first refused dispatch, or at the first pass of a start
   over a root that holds the note. It ends at the first read behind the settle or the cancel. It trails by a period,
   the pass under way and one idle wait of 5 s, and by as much again for each failed read. `tod status` reads the state at
-  once.
+  once. So behind a cancel through the operator endpoint `tod status` lacks the task's `kind=unheld` lines at once, and the
+  document keeps the word until the first pass that stands 30,000 ms or more behind the loop's last read. The request wakes the
+  loop, but a pass inside the period makes no read.
 - *A read that fails keeps the document's last word.* A failure that quarantines the store's handle ends the loop as any store
   fault does, and the file and the document then read `unhealthy` with `stores`.
 
