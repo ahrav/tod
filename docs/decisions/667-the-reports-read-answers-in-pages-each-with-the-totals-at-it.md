@@ -165,15 +165,23 @@ one worker kept for posts, and that worker alone. It chose pages alone, two vote
 A worker kept for posts returns to the panel where one of these holds:
 
 - a post waits over 100 ms beside eight readers that walk pages;
-- the 95th percent of a post's acknowledgement passes 250 ms under 16 senders and eight readers;
 - a counted row of the capacity run shows a post behind occupied workers.
 
 A worse wait of an ending session, or a worse resident memory, goes to the interval of the table or to an index of trace
 entries.
 
-The form as built goes to the panel once more at the draft, with five points: the page's form with its cursor, its limit
-and its totals; the answer with no query; each refusal; the table's three rules with the figures 10 s and 20; and the
-front's relay. This section takes that ruling with its date before the pull request leaves draft.
+The panel ruled on the form as built at commit `4c7b8561af03` on 29 December 2026 too. Five points are admitted as built:
+the page's form with its cursor, its limit and its totals; the answer with no query; each refusal; the table's three
+rules with the figures 10 s and 20; and the front's relay. A cost that reads `null` is no zero. The ruling sets what
+follows:
+
+- A session that built none of this reads the row of one sender beside eight readers that walk pages. It gives the count
+  of requests in flight at each late post, so that the scan's hold of the store's one handle is told from held workers.
+- Where a post of that row waits over 100 ms, the panel is asked on the worker kept for posts, and on an index of trace
+  entries beside it, as a change of its own ahead of this one's merge. The merge waits for that asking and for no build,
+  since the kept worker changes no line of this change.
+- Where the 95th percent of a post's acknowledgement passes 250 ms under 16 senders and eight readers, the form returns
+  to the panel.
 
 ## Limits
 
@@ -199,6 +207,8 @@ front's relay. This section takes that ruling with its date before the pull requ
   gives, is 68 MB, which the handler holds twice while it writes the body.
 - **A host clock that steps back holds new lines at `null`.** The store's time then stands still until the clock has caught
   up, and a line created at the time of a scan is not covered by it.
+- **A `null` cost is no zero:** a measure that sums the costs of the lines counts the `null`s and asks again, and takes
+  none of them as 0.
 - **A walk's first page waits for the count of what was appended since the last count.** Behind a start that is the whole
   sink, and each first page beside it waits too.
 
@@ -234,10 +244,10 @@ Of `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
 - "Both grow with the store's count of trace entries, whatever the count of report lines." This holds for the read that
   scans.
 - "An index of trace entries by task waits for a deployment whose reports read passes a stated time." It waits for
-  one of the two readings that "The ruling" names for it: a worse wait of an ending session, or a worse resident memory.
-- "No time is stated yet: the deployment's stress stage reads it (limit L13)." No bar is stated for either reading yet. A
-  post that waits behind a scan brings the worker kept for posts back to the panel, which can take up the table's interval
-  or the index with it.
+  one of the three readings that "The ruling" names for it: a post that waits over 100 ms beside eight readers, a worse
+  wait of an ending session, or a worse resident memory.
+- "No time is stated yet: the deployment's stress stage reads it (limit L13)." No bar is stated for the last two yet. A
+  post over 100 ms brings the worker kept for posts back to the panel, with the index beside it.
 - "**Up to eight reads at a time contend with the loop for the handle,** one for each worker of the listener, and the
   handle's lock keeps no order among them." They still do, by their row reads. One of them at most scans.
 - "Damage in an old trace entry is such a fault: a start does not read it, and each reports read over a sink with a line
