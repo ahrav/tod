@@ -98,6 +98,19 @@ fn read_root_of(
     Ok(root.then_some((cursor, scope)))
 }
 
+pub(super) fn scope_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(of.clone())).ok()??;
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        return None;
+    };
+    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
+    let Record::Scope(scope) = scope.into_record() else {
+        return None;
+    };
+    let own = scope.id == cursor.scope && scope.id != ScopeId::STORE && scope.is_well_formed();
+    own.then_some((cursor, scope))
+}
+
 pub(super) fn check_cursor(spool: &Path, cursor: Position, last: Position) -> Result<(), Refusal> {
     if cursor > last {
         let (stored, last) = (cursor.get(), last.get());
