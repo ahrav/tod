@@ -410,3 +410,67 @@ fn a_store_whose_release_a_reader_held_back_changes_nothing_at_its_drop() {
     assert!(file_and_log(&file) == left);
     dir.finish();
 }
+
+#[test]
+fn a_held_read_refuses_a_log_that_differs_from_a_reader_s_index_and_keeps_its_bytes() {
+    let (dir, root, file) = killed("held_behind_an_index");
+    let [main, sound] = file_and_log(&file);
+    let reader = super::open_file(&file).expect("a further connection");
+    let kept = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    reader
+        .set_db_config(kept, true)
+        .expect("the close copies nothing");
+    let counted = reader.execute_batch("SELECT count(*) FROM blob");
+    counted.expect("the reader's index counts the log's frames");
+    let (mut marked, mut torn) = (sound.clone(), sound.clone());
+    marked[32 + 7] ^= 1;
+    torn[24] ^= 0xff;
+    let short = sound[..sound.len() - 1].to_vec();
+    let logs = [
+        ("another mark in the first frame", marked),
+        ("another sum in the header", torn),
+        ("a log without its last byte", short),
+    ];
+    for (what, log) in logs {
+        lay(&sidecar(&file, "-wal"), &log);
+        let store = open(&root);
+        store.hold();
+        let read = store.get(at(), &ContentHash::of(FIRST));
+        let read = read.expect_err(what);
+        assert_eq!(read.kind(), PortErrorKind::Unavailable, "{what}");
+        let step = "compare the log with the engine's index";
+        assert!(read.to_string().contains(step), "{what}: {read}");
+        drop(store);
+        assert!(file_and_log(&file) == [main.clone(), log], "{what}");
+    }
+    drop(reader);
+    dir.finish();
+}
+
+#[test]
+fn a_held_read_beside_a_writer_is_refused_busy_and_keeps_its_bytes() {
+    let (dir, root, file) = killed("held_beside_a_writer");
+    let writer = super::open_file(&file).expect("a further connection");
+    let kept = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    writer
+        .set_db_config(kept, true)
+        .expect("the close copies nothing");
+    let locked = writer.execute_batch("BEGIN IMMEDIATE");
+    locked.expect("the writer holds the write lock");
+    let before = file_and_log(&file);
+    let store = open(&root);
+    store.hold();
+    let mut state = store.lock();
+    let entry = store
+        .opened(&mut state, at())
+        .expect("the compartment opens");
+    super::set_wait(entry.expect("the compartment"), std::time::Duration::ZERO);
+    drop(state);
+    let busy = "empty the compartment's log failed: busy error, code 5";
+    let read = store.get(at(), &ContentHash::of(FIRST));
+    assert_eq!(read, Err(unavailable(busy)));
+    drop(store);
+    assert!(file_and_log(&file) == before);
+    drop(writer);
+    dir.finish();
+}

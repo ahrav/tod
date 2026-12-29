@@ -13,8 +13,9 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::Intake;
 use tod_core::records::Timestamp;
 
+use super::recorded::{CHANGE, Change};
 use super::scratch::Scratch;
-use super::{BASE, arrival, at, case, other, positioned, source, spool};
+use super::{BASE, PROBED, READ_LOCKED, arrival, at, case, other, positioned, source, spool};
 use crate::{FILE_NAME, IntakeSpool, Lock, OpenError, Share, connect, sidecar, sleep_to_retry};
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
@@ -396,5 +397,45 @@ fn a_handle_whose_fold_a_reader_held_back_changes_nothing_at_its_drop() {
     let left = main_and_log(&dir);
     drop(held);
     assert!(main_and_log(&dir) == left);
+    case.remove();
+}
+
+#[test]
+fn a_held_open_refuses_a_log_read_that_differs_from_the_index_and_keeps_its_bytes() {
+    let mismatch = OpenError::Failed {
+        step: "compare the log with the engine's index",
+        code: 0,
+    };
+    let mut case = case("held-behind-an-index");
+    let dir = killed(&mut case);
+    let before = main_and_log(&dir);
+    let reads = [
+        ("another sum in the header", (0, Change::Flip(24))),
+        ("another mark in the first frame", (32, Change::Flip(7))),
+    ];
+    for (what, read) in reads {
+        CHANGE.set(Some(read));
+        let refused = IntakeSpool::open_sole_held(&dir).map(drop);
+        CHANGE.set(None);
+        assert_eq!(refused, Err(mismatch.clone()), "{what}");
+        assert!(main_and_log(&dir) == before, "{what}");
+    }
+    case.remove();
+}
+
+#[test]
+fn a_held_open_reads_the_log_under_the_write_lock() {
+    let mut case = case("held-locked");
+    let dir = killed(&mut case);
+    PROBED.set(Some(dir.clone()));
+    drop(positioned());
+    let held = IntakeSpool::open_sole_held(&dir);
+    PROBED.set(None);
+    let calls = positioned();
+    let held = held.expect("a held handle");
+    assert!(calls.len() > 1, "the header and a frame: {calls:?}");
+    let locked = calls.iter().all(|(call, ..)| *call == READ_LOCKED);
+    assert!(locked, "{calls:?}");
+    drop(held);
     case.remove();
 }

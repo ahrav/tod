@@ -336,3 +336,66 @@ fn a_fold_that_a_reader_held_back_closes_the_handle_and_its_drop_changes_nothing
     assert!(main_and_log(&dir) == left, "behind the drop");
     remove(&dir);
 }
+
+#[test]
+fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
+    let refusal = OpenError::Failed {
+        step: "compare the log with the engine's index",
+        class: ErrorClass::Other,
+        code: 0,
+    };
+    let dir = killed("held-behind-an-index");
+    let sound = fs::read(file(&dir, "-wal")).expect("the log");
+    let refused = |what: &str, log: &[u8]| {
+        fs::write(file(&dir, "-wal"), log).expect("the changed log");
+        let before = main_and_log(&dir);
+        for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+            assert_eq!(
+                held(&dir, clock()).map(drop),
+                Err(refusal.clone()),
+                "{what}"
+            );
+            assert!(main_and_log(&dir) == before, "{what}");
+        }
+    };
+    let mut other = sound.clone();
+    other[0] ^= 1;
+    let sum = crate::checksum([0, 0], &other[..24], other[3] & 1 == 1);
+    other[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+    refused("another first word ahead of numbered frames", &other);
+    fs::write(file(&dir, "-wal"), &sound).expect("the sound log");
+    let reader = connect(&dir);
+    let kept = reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    kept.expect("the close copies nothing");
+    let counted = reader.execute_batch("SELECT count(*) FROM record");
+    counted.expect("the reader's index counts the log's frames");
+    let mut marked = sound.clone();
+    marked[32 + 7] ^= 1;
+    refused("another mark in the first frame", &marked);
+    refused("a log without its last byte", &sound[..sound.len() - 1]);
+    drop(reader);
+    remove(&dir);
+}
+
+#[test]
+fn a_handle_that_is_not_held_names_the_rollback_once_its_connection_closed() {
+    let detail = "this handle closed its connection after a rollback left its transaction open";
+    let dir = killed("held-not-named");
+    let opens = [
+        ("an open handle", SqliteStore::open as fn(&Path, _) -> _),
+        ("a folded handle", SqliteStore::open_held),
+    ];
+    for (what, open) in opens {
+        let store = open(&dir, clock()).expect(what);
+        assert_eq!(store.fold(), Ok(()), "{what}");
+        let closed = store
+            .raw()
+            .connection
+            .take()
+            .map(rusqlite::Connection::close);
+        assert!(matches!(closed, Some(Ok(()))), "{what}");
+        let read = store.get(&subject(1).key()).expect_err(what);
+        assert_eq!(read.detail(), detail, "{what}");
+    }
+    remove(&dir);
+}
