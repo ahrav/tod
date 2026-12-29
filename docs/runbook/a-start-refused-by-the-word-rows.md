@@ -252,7 +252,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
    says that the process that wrote the health file has ended, and `at_age_ms` is the age of its last write. By the code
    (`beside`, `crates/tod/src/serve/health.rs`) a health file that stands and does not read prints
    `service status=- reason=- pid=- process=- at_age_ms=-`, and an absent one prints no `service` line. The good end stays
-   status 0 at both, and the next start writes the file anew.
+   status 0 at both. The next start that successfully writes `starting` replaces or creates the file. A refusal at the
+   root lock returns before that write and leaves the file as it was (`wire`, `crates/tod/src/serve/wire.rs`).
 
 **The line of a refusal,** at this word and at the start of step 7, is read so:
 
@@ -473,16 +474,17 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
 - **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record on which side of the
   copy the arrival stands whose task the cancel names. The arrival's time is when this root, or a root that its data was
   copied from, first took the delivery in. A later sending of the same delivery is folded into that arrival (`take_chunk`,
-  `crates/tod-kernel/src/intake/mod.rs`), and a time read too late lets the cancelled work run. The start of the sender's
-  first sending, answered or not, is never behind the arrival: that is the time to read. A recorded time of the arrival
+  `crates/tod-kernel/src/intake/mod.rs`), and a time read too late lets the cancelled work run. Read the start of the
+  first sending that could have reached the service. A recorded time of the arrival
   does not show the side by itself, since it can be that of a later sending. The time in a copy's name does not either: it
   is set ahead of the stop. No line of these pages and no code gives a command that names the delivery of a task.
-  - **The arrival is behind the copy:** a good end, since the laying took the arrival and its task together. It is so only
-    where the record shows each of these five:
+  - **The arrival is behind the copy:** the laid root holds neither the arrival nor its task. Check the five facts below,
+    then check redelivery before counting this cancel as a good end:
     1. The delivery's key, which is the `id` of the posted body, with the source that took it in, beside the task id.
-    2. The start of the first sending of that delivery to this root or to any root that its data was copied from, directly
-       or through other copies (`a-copy-of-the-data-directory.md`, point 4), and that no earlier sending can stand. The time
-       of an answer, of a timeout, of a closed connection or of a later sending is not that start.
+    2. The start of the earliest attempt that could have reached this root or any root that its data was copied from,
+       directly or through other copies (`a-copy-of-the-data-directory.md`, point 4). Account for all earlier attempts.
+       Exclude one only if the record proves its request never reached the service, such as a connection refused before
+       any request was sent. Count an unanswered request, a timeout or a lost response wherever receipt is uncertain.
     3. That start behind the end of the copy's read back (the same page, point 3), by more than the rounding of the two times
        and the error that each clock had when it wrote its time. Each time is in UTC or holds its offset. A comparison of the
        clocks at this recovery does not show that error.
@@ -492,10 +494,11 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
        behind it, as far as the record gives that start: no service answered then. A first sending with no answer in that
        time does not break this.
 
-    Then hand the task id of the cancel, the delivery's key and its source to whoever owns the deployment at once, ahead of
-    the next cancel and of step 7 (not played). The cancel covers no later sending: the laid root takes that delivery in as
-    new, under another task id. This hand-over holds back no sender. One that sends the delivery again behind the start, by
-    itself too, has it run, so that owner needs the key ahead of the start.
+    Give the deployment operator the task id, delivery key and source before the next cancel (not played). The restored
+    root would accept the same delivery as new and could run it under a new task id. Count this as a good end only when
+    the deployment confirms that redelivery of this key is blocked at every sender or at intake, including queued and
+    in-flight retries, and will stay blocked until reconciliation. Notification alone does not block a retry. If the
+    deployment cannot confirm that protection, keep the unit stopped and take "The stop of a cancel".
   - **The arrival is ahead of the copy, or the record lacks one of the five:** "The stop of a cancel", whatever the others
     show (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
 - **Any other end:** lay the mark again and stop, with "The hand-over of a stop" below. This cancel is still to be said: it
@@ -525,7 +528,8 @@ played). Hand over:
 - Whether the list of the cancels is complete, whether the store was paused at the refusal, each as known or as one that
   you cannot tell, and the end of each `tod pause` and `tod resume` said on the laid root. A pause that failed is still to
   be said too.
-- Each cancel with the key and the source of its delivery that you handed over at a good end, once more.
+- Each missing task id with the key and source you handed over, and whether redelivery is blocked. Keep any such block
+  in place until reconciliation.
 - At the line of the pending layout steps: that its one start is barred while a cancel is unsaid, the store was paused at
   the refusal or you cannot tell. This build refuses each word on that store until a start runs the steps, and no line
   gives another way to say the cancels there.
@@ -584,9 +588,12 @@ id together, in this order:
 
     journalctl -r -o cat --since "${from:?}" -u <unit>
 
-The refusal is the newest line that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`;
-`-o short-iso` in the place of `-o cat` prints the time of each line with its offset. Behind step 5, read it as step 5 says;
-a failed check then takes steps 1 and 6.
+`from` includes the whole second. An earlier invocation can have printed a refusal in the same second, even with no clock
+change. Identify the invocation before acting on a line: read the manager's start boundary and the emitting process's pid
+with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
+that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
+the refusal is the newest that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`. Behind
+step 5, read it as step 5 says; a failed check then takes steps 1 and 6.
 
 `from` names no zone. So in the hour that a clock repeats at the end of summer time this window can open an hour off.
 Opened early, it holds the lines of an earlier start. Opened late, it lacks lines of this one. In one zone `systemd` 252

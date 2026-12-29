@@ -8,25 +8,26 @@ with its commit and its setting.
 **The cancel, step 6.** On a laid root `tod cancel` ends at status 1 with `no task stands at the id` for an id that was
 never a task, for a task bound behind the copy and for a task whose arrival came behind the copy (`cancel`,
 `crates/tod/src/operator.rs`). The line does not tell the three apart, so the operator reads it against the deployment's
-record of the cancel. An arrival behind the copy makes it a good end: the laying took the arrival and its task together,
+record of the cancel. For an arrival behind the copy, the laying took the arrival and its task together,
 so the laid root holds neither. The cancel covers no later sending of that delivery, which the laid root takes in as new,
 under another task id. So the cancel goes with the key of the delivery and its source to whoever owns the deployment at
-once, ahead of the start. That hand-over holds back no sender.
+once, ahead of the start. Count the cancel as a good end only when the deployment confirms that redelivery of the key is
+blocked at every sender or at intake, including queued and in-flight retries, until reconciliation. If the deployment
+cannot confirm that protection, keep the unit stopped. Notification alone does not block a retry.
 
-Two ends stay a stop. One is an arrival ahead of the copy: the laid root can hold it without its task, and a start can bind
-it to a new task id that the cancel does not name. The other is a record that does not show the side.
+Even with redelivery blocked, stop if the arrival preceded the copy: the laid root can hold it without its task, and a
+start can bind it to a new task id that the cancel does not name. Also stop if the record does not show the side.
 
 The arrival's time is when this root, or a root that its data was copied from, first took the delivery in, since a later
 sending of it is folded into that arrival (`take_chunk`, `crates/tod-kernel/src/intake/mod.rs`). A time read too late lets
-the cancelled work run. The start of the sender's first sending, answered or not, is never behind the arrival. So the
-record shows an arrival behind the copy only where it shows each of these five, and a record that lacks one ends in the
-stop, whatever the others show:
+the cancelled work run. The earliest sending that could have reached the service started no later than the arrival. The
+record shows an arrival behind the copy only where it shows each of these five:
 
 1. The delivery's key, which is the `id` of the posted body (`arrival`, `crates/tod/src/serve/endpoints/intake.rs`), with
    the source that took it in, beside the task id.
-2. The start of the first sending of that delivery to this root or to any root that its data was copied from, directly or
-   through other copies, and that no earlier sending can stand. The time of an answer, of a timeout, of a closed connection
-   or of a later sending is not that start.
+2. The start of the earliest attempt that could have reached this root or any root that its data was copied from, directly
+   or through other copies. Account for all earlier attempts. Exclude one only if the record proves its request never reached
+   the service, such as a connection refused before any request was sent. A timeout or a lost response does not prove this.
 3. That start behind the end of the copy's read back, by more than the rounding of the two times and the error that each
    clock had when it wrote its time. Each time is in UTC or holds its offset. A comparison of the clocks at the recovery
    does not show that error.
@@ -39,8 +40,8 @@ stop, whatever the others show:
 The record of the copy holds the time of the end of the read back. The time in a copy's name is set ahead of the stop, so a
 copy can hold an arrival of a later time. Ticket 630 adds the arrival's time to the record of a cancel, in
 `docs/runbook/a-copy-of-the-data-directory.md`. That time does not show the side by itself, since it can be that of a later
-sending: for the good end the record has to hold the five. No line and no code gives a command that names the delivery of a
-task. The rule was not played.
+sending. The five facts establish the side of the copy; the redelivery check also has to pass before restart. No line and
+no code gives a command that names the delivery of a task. The rule was not played.
 
 **The lock file, step 5.** A start on a root with no `spool/spool.lock` ends with
 `hold the live spool failed with code 0`, the line that a holder of the spool also gives. A start opens the spool twice
