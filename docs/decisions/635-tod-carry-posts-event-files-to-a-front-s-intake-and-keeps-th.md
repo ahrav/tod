@@ -33,9 +33,9 @@ or to a directory is passed over and not counted. A directory that does not read
 
 The word reads each file at its turn, through an open that refuses a link and returns at once on a pipe. The opened
 descriptor has to name the listed path in `/proc/self/fd`, so a directory that became a link behind the listing hands the
-word no file from outside. A path that is
-no UTF-8 or holds a control character, and a file that is gone or does not read, is left and counted with no call. A
-line feed in a name would otherwise write a second line into the record, which could rule another file.
+word no file from outside. A path that is no UTF-8 or holds a control character, and a file that is gone or does not
+read, is left and counted with no call. A line feed in a name would otherwise write a second line into the record, which
+could rule another file.
 
 ## The call
 
@@ -81,10 +81,18 @@ writes another line, each 400 leaves its file and the next pass posts it again: 
 is lost.
 
 The line does not prove that the door wrote the answer. The client takes the code from an error type header or from the
-body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So a 400
-with the body `{}` and a 403 with the body `{"code":"400"}` give the same line, as measured, and retire the file. The
-door's own 400, 403 and 503 hold 0 bytes and stay apart. The client's status and output hold nothing else that tells
-such an answer of a layer ahead of the door from the door's, so this stands as a limit.
+body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So two other
+answers write the same line and retire the file, as measured with `{}`, `{"error":"x"}` and `{"code":"400"}`:
+
+- An answer of status 400 with a JSON body that has no message and no error type. This is inside the sender's rule, which
+  reads the status and asks no layer's name: a 400 says that this body is not taken as sent, whoever writes it.
+- An answer of another status whose JSON body carries `code` 400, with no message and no error type, such as a 403. This
+  is the limit. The door's 403 and 503 hold 0 bytes, and the front of this repository relays the host's answer and writes
+  502 with no body of its own.
+
+Where a layer ahead of the door answers its own refusal in the second form, the word retires the file as refused, so the
+operator of such a deployment reads `refused` at each pass and the record's `400` lines against the door's own count. The
+client's status and output hold nothing else that tells such an answer from the door's.
 
 ## The rule
 
@@ -182,7 +190,8 @@ The word opens no entry of a data directory, takes no lease and binds no socket.
   with the word's words and model against a loopback peer.
 
 Not measured: the same call over the network to a deployment's front; whether a front hands the door a body with no
-content type unchanged; the same for bytes that are no UTF-8; a client of another version than 2.38.0.
+content type unchanged; the same for bytes that are no UTF-8; what a deployment's layers ahead of the door answer for a
+refusal of their own; a client of another version than 2.38.0. No deployment's front was measured.
 
 ## The sentences this decision narrows
 
