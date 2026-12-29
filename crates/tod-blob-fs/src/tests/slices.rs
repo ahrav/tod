@@ -322,6 +322,75 @@ fn a_long_copy_is_synced_by_ranges_between_the_puts_and_then_the_log_is_let_go()
     case.reads_all();
 }
 
+#[test]
+fn a_long_batch_between_two_slices_begins_no_second_copy() {
+    let mut case = Case::new("slices_over", Durability::Full);
+    PEER.set(Some(case.peer()));
+    assert_eq!(case.put(LARGE), Ok(()));
+    let copied = case.stand();
+    assert!(copied.unsynced(), "{copied:?}");
+    assert_eq!(case.put(LARGE), Ok(()));
+    assert_eq!(calls(), ranges(0..2), "one slice");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (1, copied.mark), "{stand:?}");
+    assert_eq!(stand.salts, copied.salts, "the batch appends");
+    assert!(i64::from(stand.frames - stand.mark) >= LONG, "{stand:?}");
+    for turn in 1..4 {
+        assert_eq!(case.put(100), Ok(()));
+        assert_eq!(calls(), ranges(2 * turn..2 * turn + 2), "turn {turn}");
+    }
+    case.store().arrivals();
+    assert_eq!(case.put(100), Ok(()));
+    let ended = [ranges(8..9), vec![main_synced(true)]].concat();
+    assert_eq!(calls(), ended, "the first copy's sync");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (1, stand.frames), "a second copy");
+    PEER.set(None);
+    case.reads_all();
+}
+
+#[test]
+fn each_pass_but_a_copy_runs_at_the_stores_level() {
+    use std::sync::{Arc, Mutex};
+
+    let mut case = Case::new("slices_levels", Durability::Full);
+    case.store.as_mut().expect("the handle").range = None;
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let (seen, mut level) = (Arc::clone(&passes), "2".to_owned());
+    case.hook(move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name,
+            pragma_value: Some(value),
+        } = context.action
+        {
+            match (pragma_name, value) {
+                ("synchronous", set) => level = set.to_owned(),
+                ("wal_checkpoint", "FULL" | "TRUNCATE") => {
+                    let mut seen = seen.lock().expect("the passes");
+                    seen.push([value.to_owned(), level.clone()]);
+                }
+                _ => {}
+            }
+        }
+        Authorization::Allow
+    });
+    let ran = || std::mem::take(&mut *passes.lock().expect("the passes"));
+    assert_eq!(case.put(LARGE), Ok(()));
+    assert!(case.stand().unsynced(), "a copy");
+    assert_eq!(ran(), [["FULL", "OFF"]], "the copy");
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(ran(), [["FULL", "2"]], "the pass that ends the round");
+    assert_eq!(case.put(LARGE / 2), Ok(()));
+    assert_eq!(ran(), [["FULL", "2"]], "a pass short of a copy");
+    let mut state = case.store().lock();
+    (state.bound, state.threshold) = (1, 1);
+    drop(state);
+    assert_eq!(case.put(100), Ok(()));
+    let cut = ["TRUNCATE", "2"];
+    assert_eq!(ran(), [cut, cut], "at the bound and from half of it on");
+    case.reads_all();
+}
+
 fn sized(frames: i64) -> usize {
     let whole = |frames: i64| usize::try_from(frames).expect("a count") * 508;
     let mut case = Case::new("slices_sized", Durability::NoSync);
@@ -390,6 +459,49 @@ fn the_pass_at_the_bound_and_a_close_sync_the_main_file_and_clear_the_word_first
 }
 
 #[test]
+fn a_connection_that_turned_its_put_back_syncs_its_copy_ahead_of_its_close() {
+    use rusqlite::hooks::TransactionOperation::{Rollback, Unknown};
+
+    for (name, stuck) in [("slices_stuck", true), ("slices_turned_back", false)] {
+        let mut case = Case::new(name, Durability::Full);
+        assert_eq!(case.put(LARGE), Ok(()));
+        assert!(case.stand().unsynced(), "{name}: a copy");
+        case.hook(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Transaction { operation }
+                if operation == Unknown || (stuck && operation == Rollback) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        });
+        let main = case.main.clone();
+        let closing = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Close(_) = event {
+                let Stand { word, log, .. } = Stand::of(&main);
+                let frames = log > 32;
+                CALLS.with_borrow_mut(|calls| calls.push(Call::Close { word, frames }));
+            }
+        };
+        let mut state = case.store().lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        let codes = TraceEventCodes::SQLITE_TRACE_CLOSE;
+        let traced = entry.connection.trace_v2(codes, Some(closing));
+        traced.expect("a trace of the close");
+        drop(state);
+        let answer = case.put(100).map_err(|(kind, _)| kind);
+        assert_eq!(answer, Err(PortErrorKind::OutcomeUnknown), "no COMMIT");
+        case.rows.pop();
+        let closed = case.store().lock().open.is_empty();
+        assert_eq!(closed, stuck, "{name}: the put closes a stuck connection");
+        drop(case.store.take());
+        let (word, frames) = (0, true);
+        let ended = [main_synced(false), Call::Close { word, frames }];
+        assert_eq!(calls(), ended, "{name}");
+        case.reads_all();
+    }
+}
+
+#[test]
 fn a_first_use_that_finds_the_word_gives_up_nothing_and_writes_nothing() {
     for (name, fails, adopts) in [
         ("slices_found", "", false),
@@ -436,6 +548,49 @@ fn a_first_use_that_finds_the_word_gives_up_nothing_and_writes_nothing() {
         assert!(bytes(&case.main) == laid, "{name}: behind the last close");
         case.reads_all();
     }
+}
+
+#[test]
+fn a_handle_refused_over_the_word_works_again_behind_the_setters_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut case = Case::new("slices_refused", Durability::Full);
+    let peer = case.peer();
+    assert!(!held(&peer) && case.stand().log == 0, "an empty log");
+    let next = case.handle();
+    let connection = open_file(&case.main).expect("a connection");
+    next.adopt(at(), connection).expect("adopt it");
+    drop(peer);
+    case.store.as_mut().expect("the handle").range = None;
+    assert_eq!(case.put(LARGE), Ok(()));
+    let stored = ContentHash::of(&case.rows[1]);
+    let begun = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&begun);
+    let hook = move |context: AuthContext<'_>| {
+        if let AuthAction::Transaction { .. } = context.action {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        Authorization::Allow
+    };
+    let mut state = next.lock();
+    let entry = state.open.get_mut(&at()).expect("the compartment is open");
+    entry.connection.authorizer(Some(hook)).expect("the hook");
+    drop(state);
+    let read = || {
+        let read = next.get(at(), &stored);
+        let read = read.map(|row| row.is_some());
+        read.map_err(|error| error.detail().to_owned())
+    };
+    assert_eq!(read(), Err(HELD.to_owned()), "the setter's copy");
+    assert_eq!(begun.load(Ordering::SeqCst), 0, "no transaction");
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(case.stand().word, 0, "the setter's sync");
+    assert_eq!(read(), Ok(true), "the same handle");
+    let close = next.lock().open[&at()].connection.db_config(NO_PASS);
+    assert_eq!(close, Ok(false), "its close copies, as at its admission");
+    drop(next);
+    case.reads_all();
 }
 
 #[test]
