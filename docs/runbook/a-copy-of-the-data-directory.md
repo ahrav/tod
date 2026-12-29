@@ -127,15 +127,23 @@ Write into the deployment's record, for step 6: the two ends of point 1, the sta
 its flush, and the end of this command with its time. For as long as the copy is kept, write down there each `tod pause`,
 `tod resume` and `tod cancel` said since the copy, one that the running service took too, with its time, its end and the
 task id of a cancel. Where none was said, write that down: step 6 needs the cancels and whether the store was paused.
-Write each of these times in UTC, by this host's clock.
+Write each of these times in UTC, by this host's clock. Beside the end of this command write the error that this host's
+clock had at that time, as far as the deployment knows it, and write that it is not known where it is not: no landed
+line reads it.
 
 For each cancel write down too the time of the arrival whose task it names: when this root first took in the delivery
-that the task came from. No landed line gives a command that reads that time: take it, in UTC, from the deployment's
-record of the sender, and write beside it whose clock gave it. Write that none is known where that record does not tie the
-delivery to the task id, or where a retry, a late answer or the two clocks leave open on which side of the end of this
-read back it falls. The time in the copy's name is no such bound: the unit can take deliveries in behind it. Step 6 reads
-the arrival's time where it gives a rule for it. Where it gives none, or no time is known, its stop at
-`no task stands at the id` stands.
+that the task came from. Beside the task id write the delivery's key, which is the `id` of the posted body, with the
+source that took it in, and the start of the sender's first sending of that delivery, its earliest attempt, answered or
+not, in UTC or with its offset, with whose clock gave it and that clock's error at that time, as far as it is known: no
+landed line reads any of these. Where step 6 reads an arrival, it reads that start and not a recorded time of the
+arrival alone, since such a time can be that of a later sending. No landed line gives a command that reads that time:
+take it, in UTC, from the deployment's record of the sender, and write beside it whose clock gave it. Write that none is
+known where that record does not tie the delivery to the task id, or where a retry, a late answer or the two clocks leave
+open on which side of the end of this read back it falls. The time in the copy's name is no such bound: the unit can take
+deliveries in behind it. Step 6 reads the arrival's time where it gives a rule for it. Where it gives none, or no time is
+known, its stop at `no task stands at the id` stands. Where the data of this root was itself laid from a copy of another
+root, directly or through other copies (point 4), write that down: for step 6 the sendings to that root count as sendings
+of the delivery.
 
 Keep the copy as it was read. Say no word of `tod` on it and start nothing on it, since a word can rewrite its files
 (step 3). Write down anything else that wrote to it: from then on it is not the copy that step 6 asks for. No landed line
@@ -419,6 +427,7 @@ names, none of them one of the ten command lines; a read of the holders with roo
 manager; a host restart, a second host, a second volume or one without `reflink=1`; a refusal at the word of point 3 by
 any line but `are not of one life`, and the acts behind it, the refusals of point 1 with `stands past the last position`
 and `stands above the stored cursor` among them; `rsync -a`, `tar` and a copy without the lease (measured above); a
-pause, resume or cancel at status 0; a bad end of the flush or of the room check; a root without `spool.lock`; the time of
-a read back on a fed root; a root configured for the agent; both roots serving; a dangling symbolic link at the copy's
-name; the room that a kept copy by reference takes later.
+pause, resume or cancel at status 0; the read of a sender's first sending and of a clock's error; a bad end of the flush
+or of the room check; a root without `spool.lock`; the time of a read back on a fed root; a root configured for the
+agent; both roots serving; a dangling symbolic link at the copy's name; the room that a kept copy by reference takes
+later.
