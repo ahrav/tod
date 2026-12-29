@@ -50,9 +50,12 @@ read the unit's main process without root's rights), or status 0 with the row of
 with a process: end it, and run the command again. At a mount point at `<data>/spool`, and at a line that a name does not
 exist, stop.
 
-Behind that good end, where `tod status` read `range=open`, the word has not run in this recovery and no name
-`spool-next-<ms>` stands, the root is outside this page: do not run the word, and start the unit by step 7 of
-`a-start-refused-by-the-word-rows.md`, with its two reads (played; the row "The pages played again" of that file).
+Behind that good end, on a root served with no configuration, where `tod status` read `range=open`, which is the range of
+its one source, the word has not run in this recovery and no name `spool-next-<ms>` stands, the root is outside this page:
+do not run the word, and start the unit by step 7 of `a-start-refused-by-the-word-rows.md`, with its two reads (played; the
+row "The pages played again" of that file). On a configured root `range=open` reads the source `intake` alone (`read`,
+`crates/tod/src/serve/status.rs`), so run the word of step 2, whose judgment reads each source (`replaced`,
+`crates/tod/src/serve/replace.rs`) and ends at its own line where nothing is to replace (not played).
 
 ## 2. The word
 
