@@ -161,7 +161,12 @@ of its dead call. The sums still differ in five cases:
   damaged page or record keeps that fault. So the first `status` over a damaged spend row ends with the failed read, and the
   loop then ends the service `unhealthy` with `stores`, as it does behind each damaged row that it or an endpoint reads.
   Ahead of this change such a row was met at the scope's next call or run start, and the root's row also at a start of the
-  service that gains a project.
+  service that gains a project. A scope that runs no more has neither a call nor a run start, so nothing else met its row:
+  for example that of the triage root on a root that holds projects, once the root's own tasks have ended. Now each `status`
+  at the endpoint meets it and ends the service at status 1. A start that gains no project reads no spend row and serves
+  again, so a unit with a restart policy whose monitor asks the word restarts at each ask until the store is restored. The
+  word then prints no line and does not name the row: standard error holds `tod status: the status read failed` alone, and
+  the service's own last line names the record store.
 - **The lines judge a row by its form alone.** The listing reads one page of 11 source cursors, as the `spool` lines do, and a
   start refuses a root with more than 8 projects. A spend row in another compartment than its scope's is printed as it
   stands, where `Kernel::reserve_spend` refuses each call of that scope.
@@ -332,7 +337,8 @@ In `627-a-first-configured-start-takes-a-fresh-root-a-typed-drain-an.md`:
 
 ## The runbook's sentences that the lines end
 
-This change writes no page of `docs/runbook/`. A later ticket of its pages takes these:
+This change adds one entry at the end of the list in `docs/runbook/README.md`: a service whose document reads `healthy` and
+that writes no report is asked `tod status`. It changes no page of a procedure. A later ticket of the pages takes these:
 
 - `a-first-configured-start-on-a-fresh-root.md`, point 8: "The word prints no cap, and act 4 tells what the unit was to receive at
   the time of that read alone." The word at that point prints `cap_billionths=` in its line `spend source=triage`, so the
@@ -341,7 +347,8 @@ This change writes no page of `docs/runbook/`. A later ticket of its pages takes
   first half ends. The word prints the spend of the laid root. It prints that of the root moved aside only where that root
   opens, and the page's lines say on which refused roots no word is run.
 - `a-first-configured-start-on-a-fresh-root.md`, point 10: "**Alerts** are read beside a running service at the operator's
-  endpoint." It stands, and a budget alert is among them. No page names that alert yet.
+  endpoint." It stands, and a budget alert is among them. The new entry of the README names that alert, and no page of a
+  procedure does yet.
 - `a-first-start-that-raises-the-record-store.md`, step 1: "No command of `tod` makes that call or reads a row's holds (`Line`,
   `crates/tod/src/cli.rs`), so these lines give none." Its first half stands. `tod status` reads a row's holds and prints
   their sum as `reserved_billionths=`.
@@ -374,7 +381,7 @@ The builders' comment check refused the wordings of four comments, so this entry
 
 ## The ruling
 
-As built: the form in this pull request goes to the decision panel at the draft with four points. They are the lines of `tod
-status`, the listing of the budget alert by its note, what the settle of a dead call at the bound commits with the entry at an
-id of its own, and that the health document gains no member and no reason that reads the cap. No line lands ahead of that
-ruling, and this file takes it with its date.
+The decision panel ruled on 29 December 2026 that the four points are admitted as built: the lines of `tod status`, the
+listing of the budget alert by its note, what the settle of a dead call at the bound commits with the entry at an id of its
+own, and that the health document gains no member and no reason that reads the cap. The merge waits for an outside reading of
+a line with a project's name and of the alert at a cap. A failing one of the two returns the form to the panel.
