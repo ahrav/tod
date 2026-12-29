@@ -218,6 +218,7 @@ fn configured(side: &Path) -> Names {
         text(std::env::var(REGION_UNITS).unwrap_or_else(|_| UNITS.to_string())),
         text(PRICE_IN.to_string()),
         text(PRICE_OUT.to_string()),
+        None,
     ]
 }
 
