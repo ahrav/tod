@@ -30,6 +30,7 @@ const _: () = assert!(matches!(GOAL, [.., b'\n']));
 pub enum Unlaunched {
     Read(PortError),
     Publish,
+    ReadGrant,
     Session(session::Unlaunched),
     Files(ErrorKind),
 }
@@ -91,10 +92,7 @@ impl Launcher {
     }
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
-        let published = self.publishes_to_the_sink_alone(task);
-        if !published.map_err(Unlaunched::Read)? {
-            return Err(Unlaunched::Publish);
-        }
+        self.granted(task)?;
         let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
@@ -111,19 +109,24 @@ impl Launcher {
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
 
-    /// `publishes_to_the_sink_alone` returns `Ok(false)` for an absent task row, an absent scope row and a scope that
-    /// `publishes_alone` refuses.
-    fn publishes_to_the_sink_alone(&self, task: TaskId) -> Result<bool, PortError> {
-        let row = |key| self.records.get(&key);
+    fn granted(&self, task: TaskId) -> Result<(), Unlaunched> {
+        let row = |key| self.records.get(&key).map_err(Unlaunched::Read);
         let task = row(Key::Task(task))?.map(Versioned::into_record);
         let Some(Record::Task(task)) = task else {
-            return Ok(false);
+            return Err(Unlaunched::Publish);
         };
         let scope = row(Key::Scope(task.scope))?.map(Versioned::into_record);
         let Some(Record::Scope(scope)) = scope else {
-            return Ok(false);
+            return Err(Unlaunched::Publish);
         };
-        Ok(publishes_alone(&scope.authority, &sink()))
+        if !publishes_alone(&scope.authority, &sink()) {
+            return Err(Unlaunched::Publish);
+        }
+        let own = Authority::empty().with_read(task.compartment);
+        if scope.authority != own.with_publish(sink()) {
+            return Err(Unlaunched::ReadGrant);
+        }
+        Ok(())
     }
 }
 
