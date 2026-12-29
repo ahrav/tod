@@ -7,9 +7,14 @@ use tod_core::ports::failure_bundles::{BundleError, MAX_BUILD_LEN, MAX_INVARIANT
 
 use crate::report::FailureId;
 
+const OTHER_NAMES_MAX: u32 = 64;
+
+/// `Bundle::new` returns `name` as `{finding}.json` for the build, the seed and the invariant that `text` holds.
 #[derive(Debug)]
 pub struct Bundle {
+    /// The file's basename.
     pub name: String,
+    /// The file's whole contents.
     pub text: String,
 }
 
@@ -22,13 +27,21 @@ impl Bundle {
         seed: u64,
         failure: &FailureId,
     ) -> Result<Self, BundleError> {
+        if !is_case_name(case) {
+            return Err(BundleError::Malformed);
+        }
         let invariant = format!("{case} {failure}");
         let name = format!("{}.json", finding(build, seed, &invariant)?);
-        let [build, invariant] = [build, &*invariant].map(|text| Value::from(text).to_string());
-        let text =
-            format!(r#"{{"build":{build},"seed":{seed},"invariant":{invariant},"artifacts":[]}}"#);
+        let [json_build, json_invariant] = [build, &*invariant].map(Value::from);
+        let text = format!(
+            r#"{{"build":{json_build},"seed":{seed},"invariant":{json_invariant},"artifacts":[]}}"#
+        );
         Ok(Self { name, text })
     }
+}
+
+fn is_case_name(case: &str) -> bool {
+    !case.is_empty() && !case.contains(' ')
 }
 
 pub(crate) struct Bundles {
@@ -37,7 +50,7 @@ pub(crate) struct Bundles {
 }
 
 impl Bundles {
-    pub(crate) fn judged(directory: &str, build: &str) -> Result<Self, String> {
+    pub(crate) fn judged(directory: &str, build: &str, cases: &[&str]) -> Result<Self, String> {
         let named = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
         let first = build.starts_with(|c: char| c.is_ascii_alphanumeric());
         if !first || build.len() > MAX_BUILD_LEN || !build.bytes().all(named) {
@@ -53,6 +66,11 @@ impl Bundles {
                 "--bundles {directory}: the path names no directory"
             ));
         }
+        if let Some(case) = cases.iter().find(|case| !is_case_name(case)) {
+            return Err(format!(
+                "--bundles: the case name {case:?} is empty or holds a space"
+            ));
+        }
         Ok(Self {
             directory: directory.into(),
             build: build.to_owned(),
@@ -61,8 +79,11 @@ impl Bundles {
 
     pub(crate) fn write(&self, case: &str, seed: u64, failure: &FailureId) -> Result<(), String> {
         let Bundle { name, text } =
-            Bundle::new(&self.build, case, seed, failure).map_err(|_| {
-                format!("not written: the invariant's text is over {MAX_INVARIANT_LEN} bytes")
+            Bundle::new(&self.build, case, seed, failure).map_err(|error| match error {
+                BundleError::TooLong => {
+                    format!("not written: the invariant's text is over {MAX_INVARIANT_LEN} bytes")
+                }
+                other => format!("not written: {other}"),
             })?;
         lay(&self.directory, &name, text.as_bytes())
             .map_err(|(step, error)| format!("{name} not written: {step}: {error}"))
@@ -70,15 +91,7 @@ impl Bundles {
 }
 
 fn lay(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), (&'static str, io::Error)> {
-    let mut nth = 0;
-    let (mut file, other) = loop {
-        let other = directory.join(other_name(name, nth));
-        match fs::File::create_new(&other) {
-            Ok(file) => break (file, other),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => nth += 1,
-            Err(error) => return Err(("create", error)),
-        }
-    };
+    let (mut file, other) = other_file(directory, name).map_err(|error| ("create", error))?;
     let written = file.write_all(bytes).map_err(|error| ("write", error));
     drop(file);
     let laid = written
@@ -89,6 +102,19 @@ fn lay(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), (&'static str, 
     laid
 }
 
+fn other_file(directory: &Path, name: &str) -> io::Result<(fs::File, PathBuf)> {
+    let mut taken = io::ErrorKind::AlreadyExists.into();
+    for nth in 0..OTHER_NAMES_MAX {
+        let other = directory.join(other_name(name, nth));
+        match fs::File::create_new(&other) {
+            Ok(file) => return Ok((file, other)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken)
+}
+
 /// `lay` renames this file to `name` once its bytes are written, so a reader of `*.json` sees a whole bundle or
 /// none.
 fn other_name(name: &str, nth: u32) -> String {
@@ -97,14 +123,24 @@ fn other_name(name: &str, nth: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::other_name;
+    use super::{Bundles, other_name};
+    use crate::report::FailureId;
 
     #[test]
     fn the_other_name_of_a_write_holds_the_process_s_id_and_does_not_end_in_json() {
         let name = "00000000000054f99d4d7da291ef1360.json";
         let other = other_name(name, 0);
-        let own = format!("{name}.{}-", std::process::id());
-        assert!(other.starts_with(&own), "{other}");
+        assert_eq!(other, format!("{name}.{}-0.tmp", std::process::id()));
         assert!(!other.ends_with(".json"), "{other}");
+    }
+
+    #[test]
+    fn a_case_name_that_a_bundle_refuses_does_not_read_as_a_text_over_the_bound() {
+        let (directory, build) = ("an absent directory".into(), "b".to_owned());
+        let bundles = Bundles { directory, build };
+        let reason = bundles.write("a b", 7, &FailureId::Panic);
+        let reason = reason.expect_err("a refused case name");
+        let own = "not written: a field of the bundle is empty or breaks the wire format";
+        assert_eq!(reason, own);
     }
 }

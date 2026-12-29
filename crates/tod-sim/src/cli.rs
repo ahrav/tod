@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::bundle::Bundles;
 use crate::engine::panic_text;
-use crate::report::{Case, FailureId, duplicate, replay, run_found};
+use crate::report::{Case, FailureId, duplicate, found, replay, told};
 use crate::seed::parse_seed;
 
 /// Every run passed.
@@ -31,7 +31,7 @@ pub const SEED_FILE_BOUND: usize = 64 * 1024;
 /// Runs the command line `args`, the arguments after the program's name, over `cases`, writes each run's
 /// report line to `out`, and returns the exit status: `PASSED`, `FAILED` or `REFUSED`. Where the arguments are
 /// refused, `out` holds the reason, its control characters escaped, and `USAGE`, and no case runs. Every seed and case runs, also after a
-/// failure.
+/// failure. With `--bundles` and `--build`, a failed run can write a bundle file in the `--bundles` directory.
 pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
     let (seeds, chosen, bundles) = match plan(cases, args) {
         Ok(plan) => plan,
@@ -60,15 +60,16 @@ fn one(
     bundles: Option<&Bundles>,
     out: &mut dyn Write,
 ) -> bool {
-    let mut failure = None;
+    let mut failure = Some(FailureId::Panic);
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        run_found(cases, name, Ok(seed), &mut failure, out)
+        let report = found(cases, name, Ok(seed)).inspect_err(|_| failure = None)?;
+        failure = report.failure.as_ref().map(|failure| failure.id.clone());
+        told(report, out)
     }));
     let text = match ran {
         Ok(Ok(_)) => return true,
         Ok(Err(text)) => text,
         Err(payload) => {
-            failure = Some(FailureId::Panic);
             let said = panic_text(payload);
             format!(
                 "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {said}\n\
@@ -147,7 +148,7 @@ fn plan(cases: &[Case], args: &[String]) -> Result<Plan, String> {
     };
     let bundles = match (directory, build) {
         (None, None) => None,
-        (Some(directory), Some(build)) => Some(Bundles::judged(directory, build)?),
+        (Some(directory), Some(build)) => Some(Bundles::judged(directory, build, &chosen)?),
         (Some(_), None) => return Err("--bundles needs --build".to_owned()),
         (None, Some(_)) => return Err("--build needs --bundles".to_owned()),
     };

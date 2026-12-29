@@ -1,12 +1,14 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use tod_core::ports::failure_bundles::finding;
+use tod_core::ports::failure_bundles::{BundleError, finding};
+use tod_sim::bundle::Bundle;
 use tod_sim::cli::{FAILED, PASSED, REFUSED, USAGE, run};
 use tod_sim::report::{Case, Failure, FailureId, Report};
 
@@ -14,9 +16,13 @@ const BUILD: &str = "0123456789abcdef0123456789abcdef01234567";
 const SEED: &str = "9007199254740993";
 
 fn failed(case: &'static str, seed: u64) -> Report {
+    failed_by("I6.c", case, seed)
+}
+
+fn failed_by(clause: &str, case: &'static str, seed: u64) -> Report {
     let mut report = Report::new(case, seed);
     report.failure = Some(Failure {
-        id: FailureId::Clause("I6.c".to_owned()),
+        id: FailureId::Clause(clause.to_owned()),
         detail: "a stale lease's commit applied".to_owned(),
     });
     report
@@ -32,6 +38,26 @@ const TWIN: Case = Case {
     name: "made::twin",
     invariant: 6,
     run: |seed, _| failed(TWIN.name, seed),
+};
+const ESCAPED: Case = Case {
+    name: "made::\\\u{1}",
+    invariant: 6,
+    run: |seed, _| failed(ESCAPED.name, seed),
+};
+const SPLIT: Case = Case {
+    name: "a",
+    invariant: 6,
+    run: |seed, _| failed_by("b c", SPLIT.name, seed),
+};
+const SPACED: Case = Case {
+    name: "a b",
+    invariant: 6,
+    run: |seed, _| failed_by("c", SPACED.name, seed),
+};
+const NAMELESS: Case = Case {
+    name: "",
+    invariant: 6,
+    run: |seed, _| failed(NAMELESS.name, seed),
 };
 const PASSING: Case = Case {
     name: "made::passing",
@@ -53,10 +79,15 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let name = format!("bundles-{name}-{}", std::process::id());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::create_dir(&dir).expect("a new scratch directory");
-        Self(dir)
+        let own = format!("bundles-{name}-{}", std::process::id());
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let mut dirs = (0..16).map(|nth| root.join(format!("{own}-{nth}")));
+        let free = dirs.find(|dir| match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => panic!("{}: {error}", dir.display()),
+        });
+        Self(free.expect("one of 16 scratch names is free"))
     }
 
     fn files(&self) -> Vec<(String, Vec<u8>)> {
@@ -101,7 +132,12 @@ fn named(bytes: &[u8]) -> String {
 #[test]
 fn a_failed_run_leaves_one_file_under_the_finding_of_the_three_values_it_holds() {
     let panicked = BUNDLE.replace(r#"\"quoted\" I6.c"#, "panicking panic");
-    for (case, bytes) in [(FAILING, BUNDLE), (PANICKING, &panicked)] {
+    let escaped = BUNDLE.replace(r#"\"quoted\""#, r"\\\u0001");
+    for (case, bytes) in [
+        (FAILING, BUNDLE),
+        (PANICKING, &panicked),
+        (ESCAPED, &escaped),
+    ] {
         let scratch = Scratch::new("one");
         let (status, out) = scratch.run(&[case], BUILD);
         assert_eq!(status, FAILED, "{out}");
@@ -139,6 +175,79 @@ fn a_run_whose_line_is_not_written_leaves_a_file_only_where_its_own_report_faile
     scratch.finish();
 }
 
+const FAULT: &str = "the writer's own fault";
+
+struct FirstFaulty {
+    fault: Option<fn() -> io::Error>,
+    kept: Vec<u8>,
+}
+
+impl Write for FirstFaulty {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.fault.take() {
+            Some(fault) => Err(fault()),
+            None => self.kept.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_report_line_that_is_refused_or_unwinds_leaves_the_report_s_own_file_and_no_bundle_line() {
+    let refused: fn() -> io::Error = || io::Error::other(FAULT);
+    let unwound: fn() -> io::Error = || panic!("{FAULT}");
+    let own = [(named(BUNDLE.as_bytes()), BUNDLE.into())];
+    for fault in [refused, unwound] {
+        for (case, files) in [(PASSING, &[][..]), (FAILING, &own)] {
+            let scratch = Scratch::new("faulty-writer");
+            let directory = scratch.0.to_str().expect("a UTF-8 path");
+            let flags = ["--seed", SEED, "--bundles", directory, "--build", BUILD];
+            let [bundled, plain] = [&flags[..], &flags[..2]].map(|args| {
+                let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+                let (fault, kept) = (Some(fault), Vec::new());
+                let mut out = FirstFaulty { fault, kept };
+                assert_eq!(run(&[case], &args, &mut out), FAILED, "{}", case.name);
+                String::from_utf8(out.kept).expect("the output is text")
+            });
+            assert!(plain.contains(FAULT), "{plain}");
+            assert_eq!(bundled, plain);
+            assert_eq!(scratch.files(), files, "{}", case.name);
+            scratch.finish();
+        }
+    }
+}
+
+#[test]
+fn a_report_of_another_case_behind_a_failed_run_leaves_no_second_file_and_no_bundle_line() {
+    let scratch = Scratch::new("misnamed");
+    let cases = [FAILING, MISNAMED];
+    let ran = scratch.run(&cases, BUILD);
+    assert_eq!(ran, driven(&cases, &["--seed", SEED]));
+    let bytes = BUNDLE.as_bytes();
+    assert_eq!(scratch.files(), [(named(bytes), bytes.to_vec())]);
+    scratch.finish();
+}
+
+#[test]
+fn each_seed_of_a_list_that_fails_leaves_the_file_of_its_own_seed() {
+    let scratch = Scratch::new("list");
+    let directory = scratch.0.to_str().expect("a UTF-8 path");
+    let list = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/seeds/order.txt");
+    let flags = ["--seeds", list, "--bundles", directory, "--build", BUILD];
+    let (status, out) = driven(&[FAILING, PASSING], &flags);
+    assert_eq!(status, FAILED, "{out}");
+    let mut files = ["5", "6"].map(|seed| {
+        let bytes = BUNDLE.replace(SEED, seed).into_bytes();
+        (named(&bytes), bytes)
+    });
+    files.sort();
+    assert_eq!(scratch.files(), files);
+    scratch.finish();
+}
+
 #[test]
 fn a_second_run_of_one_failure_replaces_the_read_only_file_under_its_name() {
     let scratch = Scratch::new("twice");
@@ -147,12 +256,49 @@ fn a_second_run_of_one_failure_replaces_the_read_only_file_under_its_name() {
     scratch.run(&[FAILING], BUILD);
     fs::write(&own, "other bytes").expect("the first run's file");
     fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).expect("the file's mode");
-    let left = format!("{}.{}-0.tmp", named(bytes), std::process::id());
-    fs::write(scratch.0.join(&left), "left").expect("another writer's file");
-    scratch.run(&[FAILING], BUILD);
-    let files = [(named(bytes), bytes.to_vec()), (left, b"left".to_vec())];
+    let left = others(0..2);
+    for (name, bytes) in &left {
+        fs::write(scratch.0.join(name), bytes).expect("another writer's file");
+    }
+    let ran = scratch.run(&[FAILING], BUILD);
+    assert_eq!(ran, driven(&[FAILING], &["--seed", SEED]));
+    let files = [vec![(named(bytes), bytes.to_vec())], left].concat();
     assert_eq!(scratch.files(), files);
     scratch.finish();
+}
+
+fn others(taken: std::ops::Range<u32>) -> Vec<(String, Vec<u8>)> {
+    let (name, id) = (named(BUNDLE.as_bytes()), std::process::id());
+    let other = |nth| {
+        (
+            format!("{name}.{id}-{nth}.tmp"),
+            format!("left {nth}").into(),
+        )
+    };
+    let mut others: Vec<_> = taken.map(other).collect();
+    others.sort();
+    others
+}
+
+#[test]
+fn a_write_takes_the_free_one_of_64_other_names_and_gives_one_line_where_all_are_taken() {
+    let name = named(BUNDLE.as_bytes());
+    let written = driven(&[FAILING], &["--seed", SEED]);
+    for (taken, expected, bytes) in [
+        (1..64, written.clone(), BUNDLE),
+        (0..63, written, BUNDLE),
+        (0..64, unwritten("create", 17), "other bytes"),
+    ] {
+        let scratch = Scratch::new("taken");
+        fs::write(scratch.0.join(&name), "other bytes").expect("a file under the bundle's name");
+        for (name, bytes) in others(taken.clone()) {
+            fs::write(scratch.0.join(name), bytes).expect("another writer's file");
+        }
+        assert_eq!(scratch.run(&[FAILING], BUILD), expected, "{taken:?}");
+        let own = vec![(name.clone(), bytes.into())];
+        assert_eq!(scratch.files(), [own, others(taken)].concat());
+        scratch.finish();
+    }
 }
 
 fn unwritten(step: &str, code: i32) -> (u8, String) {
@@ -181,7 +327,23 @@ fn a_file_that_is_not_made_or_not_renamed_gives_one_line_and_leaves_no_other_nam
 }
 
 #[test]
-fn a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name() {
+fn a_directory_that_refuses_a_listing_takes_a_file() {
+    let scratch = Scratch::new("unlisted");
+    let set = |mode| fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode));
+    set(0o300).expect("the directory's mode");
+    let listed = fs::read_dir(&scratch.0).map(drop);
+    let ran = scratch.run(&[FAILING], BUILD);
+    set(0o700).expect("a red run leaves a directory that can be emptied");
+    let refused = listed.expect_err("the directory refuses a listing");
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(ran, driven(&[FAILING], &["--seed", SEED]));
+    let bytes = BUNDLE.as_bytes();
+    assert_eq!(scratch.files(), [(named(bytes), bytes.to_vec())]);
+    scratch.finish();
+}
+
+#[test]
+fn a_file_whose_bytes_are_refused_gives_one_line_and_leaves_the_directory_as_it_stood() {
     const LIMITED: &str = "TOD_SIM_BUNDLES_LIMITED";
     if let Some(directory) = std::env::var_os(LIMITED) {
         let ran = Scratch(directory.into()).run(&[FAILING], BUILD);
@@ -189,17 +351,24 @@ fn a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name() {
         return;
     }
     let scratch = Scratch::new("limited");
-    let own = "a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name";
-    let ran = Command::new("/bin/sh")
-        .args(["-c", "trap '' XFSZ && ulimit -f 0 && exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().expect("the test binary's path"))
-        .args(["--exact", own])
-        .env(LIMITED, &scratch.0)
-        .output()
-        .expect("the shell runs");
-    let out = String::from_utf8_lossy(&ran.stdout);
-    assert!(ran.status.success() && out.contains("1 passed"), "{ran:?}");
+    let own = "a_file_whose_bytes_are_refused_gives_one_line_and_leaves_the_directory_as_it_stood";
+    let run_limited = || {
+        let ran = Command::new("/bin/sh")
+            .args(["-c", "trap '' XFSZ && ulimit -f 0 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", own])
+            .env(LIMITED, &scratch.0)
+            .output()
+            .expect("the shell runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && out.contains("1 passed"), "{ran:?}");
+    };
+    run_limited();
     assert_eq!(scratch.files(), []);
+    let standing = (named(BUNDLE.as_bytes()), b"other bytes".to_vec());
+    fs::write(scratch.0.join(&standing.0), &standing.1).expect("a file under the bundle's name");
+    run_limited();
+    assert_eq!(scratch.files(), [standing]);
     scratch.finish();
 }
 
@@ -209,6 +378,7 @@ fn two_cases_that_fail_at_one_seed_with_one_failure_id_leave_two_files() {
     let twin = BUNDLE.replace(r#"\"quoted\""#, "twin");
     let (status, out) = scratch.run(&[FAILING, TWIN], BUILD);
     assert_eq!(status, FAILED, "{out}");
+    assert_eq!(out, driven(&[FAILING, TWIN], &["--seed", SEED]).1);
     let mut files = [BUNDLE, &twin].map(|bytes| (named(bytes.as_bytes()), bytes.into()));
     files.sort();
     assert_eq!(scratch.files(), files);
@@ -296,6 +466,53 @@ fn an_invariant_s_text_of_256_bytes_leaves_a_file_and_one_of_257_bytes_one_line(
         assert_eq!(ran, (FAILED, format!("{plain}{line}")));
         assert_eq!(scratch.files().len(), files, "{bytes} bytes");
         scratch.finish();
+    }
+}
+
+#[test]
+fn a_chosen_case_whose_name_is_empty_or_holds_a_space_is_refused_under_the_flags_alone() {
+    let scratch = Scratch::new("spaced");
+    let directory = scratch.0.to_str().expect("a UTF-8 path");
+    let flags = ["--bundles", directory, "--build", BUILD];
+    for case in [SPACED, NAMELESS] {
+        let cases = [SPLIT, case];
+        let absent = [&["--seeds", "an absent file"][..], &flags].concat();
+        let reason = format!(
+            "--bundles: the case name {:?} is empty or holds a space",
+            case.name
+        );
+        let refused = (REFUSED, format!("tod-sim: {reason}\n{USAGE}\n"));
+        assert_eq!(driven(&cases, &absent), refused);
+        assert_eq!(scratch.run(&cases, BUILD), refused);
+        assert_eq!(scratch.files(), []);
+        assert_eq!(driven(&cases, &["--seed", SEED]).0, FAILED);
+    }
+    let chosen = [&["--seed", SEED, "--case", SPLIT.name][..], &flags].concat();
+    let ran = driven(&[SPLIT, SPACED], &chosen);
+    assert_eq!(ran, driven(&[SPLIT], &["--seed", SEED]));
+    let bytes = BUNDLE.replace(r#"made::\"quoted\" I6.c"#, "a b c");
+    assert_eq!(
+        scratch.files(),
+        [(named(bytes.as_bytes()), bytes.into_bytes())]
+    );
+    scratch.finish();
+}
+
+#[test]
+fn a_bundle_takes_a_build_of_any_text_and_no_case_name_that_is_empty_or_holds_a_space() {
+    let new = |build, case, clause: &str| {
+        let failure = FailureId::Clause(clause.to_owned());
+        Bundle::new(build, case, 7, &failure)
+    };
+    let bundle = new("a \"b\\", "a", "b c").expect("a bundle");
+    let text = r#"{"build":"a \"b\\","seed":7,"invariant":"a b c","artifacts":[]}"#;
+    assert_eq!(
+        (&*bundle.name, &*bundle.text),
+        (&*named(text.as_bytes()), text)
+    );
+    for (case, clause) in [("a b", "c"), ("", "a b c")] {
+        let refused = new(BUILD, case, clause).expect_err("a refused case name");
+        assert_eq!(refused, BundleError::Malformed, "{case:?}");
     }
 }
 
