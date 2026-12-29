@@ -145,17 +145,26 @@ lock's steps starts a measure case as a child, with the variable naming a made r
 | `a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error` | 2, 2 and 1 from the health document and the sink's lines, and the same from three children, with the streams apart and joined |
 | `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task; nineteen counted tasks, where one left-out task that counts as a wait of 0 moves the value |
 | `the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds` | the rank at eleven and at twenty tasks, and the rounding |
+| `the_rank_counts_each_task_with_an_event_and_a_wait_though_it_be_of_no_time` | 19 at nineteen counted tasks, with a cancelled task and an event bound to no task beside them; 18 with a wait of no time, and the same with a task that no event names; 19 with a task that has an event and a first run and no row |
 | `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, a second span; two events bound to no task beside them; two tasks from ahead of the window that never ran, and two whose first runs stand behind its end |
 | `an_arrival_within_60_s_of_the_largest_time_is_late_for_no_time` | two unclaimed tasks 1 s ahead of the largest time |
+| `two_tasks_late_one_behind_the_other_share_no_second` | 0 for two tasks, one late from the instant at which the other's first run stands |
 | `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s; 0 for both values while the pause stands, with two events 90 s ahead of the last and none bound |
 | `a_task_bound_ahead_of_a_standing_pause_waits_through_it_to_the_last_event` | 90 and 30 for two tasks that wait under a pause, with a later event bound to no task |
 | `a_root_with_no_project_reads_0_for_each_measure_and_names_the_absent_kind` | the seven lines of such a root, and a root with no `triage` cursor |
 | `a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts` | a project's scope under another parent and a scope below `triage` with no cursor; a payload that is no JSON, one with neither member, one with three names, and a part line |
+| `a_judgment_whose_line_lacks_its_newline_alone_is_left_out` | 1 and 0 for the two values of the judgments, where the sink's last line lacks its newline and no other byte |
+| `each_judgment_counts_whatever_stands_behind_it_and_with_no_home` | two judgments of one payload with three names in `cited` and no `home`, each counted, and a judgment of one name behind them |
+| `each_cursor_whose_scope_stands_one_step_below_triage_is_a_project` | a cursor whose scope stands two steps below `triage` is left out; two cursors of one scope count as two |
 | `a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log` | each limit and one byte past it; the record store and two compartments above; a further file of `blobs` that is no compartment's |
+| `an_index_file_adds_no_byte_and_a_compartment_counts_once_by_its_log_alone` | the record store and a compartment at their limits, each with an index file of 32,768 bytes beside it; a compartment whose log alone passes the limit |
 | `a_case_with_the_variable_unset_passes_and_prints_no_line` | the seven names |
 | `no_case_changes_a_byte_beneath_the_root_it_reads` | the names and bytes of every file ahead of the first child and behind each, on a store at rest with no log and on one whose log holds a commit; no index file made; that commit is read |
+| `no_case_makes_and_removes_a_name_beneath_the_root_it_reads` | the inode, the length and the change time of the root and of each entry beneath it, ahead of the first child and behind each |
 | `a_held_root_refuses_each_case_with_the_word_s_line` | the seven names, and `tod check` of the built binary |
+| `a_case_holds_the_root_until_its_last_read` | the case of `hot_bytes_over_limit` under `PTRACE_TRACEME`, stepped by its system calls: once the root's lock is free, a line outside the sink's form and a compartment past its limit are laid, and the value stays 0; a further run is refused, and one with the sink's own lines back reads 1 |
 | `a_root_under_the_mark_of_a_restore_refuses_each_case` | a mark beside the root, beside a link and beside a link's target, each with the root free and held; an absent root; the word's own line on each |
+| `a_mark_or_another_root_laid_behind_the_lock_refuses_the_case` | the case of `projects_onboarded` on a link to the root, under the same tracer: at the first stop at which the lock is held, a mark laid beside the root, a mark laid beside the link, or another directory put in the root's place; each is refused |
 | `the_reader_takes_the_lock_by_the_steps_of_the_word_in_their_order_by_the_sources` | six steps of the lock, each once and in one order, in the text of the reader and of `check` |
 | `a_store_cut_short_and_a_sink_line_outside_its_form_refuse_each_case` | the seven names on both |
 | `a_stored_claim_refuses_the_case_of_the_relationships_alone` | the refusal, and six lines |
@@ -221,10 +230,10 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 - It reads nothing across the stores and the sink. `tod check` does, so a copy is read by that word first.
 - A copy that an operator took under a running service can read and give a value.
 - The host needs procfs, as `tod check` does.
-- No case holds that the lock lasts to the last read. `Stopped::read` borrows the lock, and its paths go through the lock's
-  descriptor, so a build that drops the lock ahead of the reads does not compile or fails its opens.
-- The looks behind the lock are held by the order of the source's text alone. No case lays a mark between the lock and those
-  looks, and a mark laid behind the last of them is not seen.
+- No case sees an engine connection that opens the record store as immutable and drops its errors. It changes no byte and no
+  value.
+- Two cases hold the looks behind the lock, one by the order of the sources and one by behavior. A mark laid behind the last of
+  those looks is not seen.
 
 ## The ruling
 
