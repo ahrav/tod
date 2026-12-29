@@ -5,7 +5,10 @@
 A whole copy of `<data>` is to be taken. For the deployment's own copy, which step 6 asks for, and for the copy ahead of
 a start that raises the record store (`a-first-start-that-raises-the-record-store.md`), take points 1 to 3. For the data
 directory of a new root, take point 4, which says when to take the first three. Points 5 and 6 are rules for every copy.
-A whole copy holds the three stores, `records/`, `blobs/` and `spool/`, and the file `sink.jsonl`.
+A whole copy holds every entry of `<data>`: the three stores, `records/`, `blobs/` and `spool/`, and the file
+`sink.jsonl`. It also holds, where `<data>` has them, `sandbox/`, which a service configured for the agent makes
+(`agent_dirs`, `crates/tod/src/serve/wire.rs`), and each `spool-retired-<ms>` and `spool-next-<ms>` of
+`the-replacement-word.md`.
 
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status*, *the read of the holders* and *stop*. *The first
 procedure* is `a-start-refused-by-the-word-rows.md`, and *step N* a step of it.
@@ -44,11 +47,13 @@ it before then. These lines give no other way to take a copy:
   stop. A word or a start of an earlier build on that root empties the spool's log all the same. A later refusal of the
   build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by then the spool's log
   is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file keep their bytes.
-- Behind a refusal that ends with
+
+  Behind a refusal that ends with
   `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
-  `crates/tod/src/serve/wire.rs`) the word had changed files of the three stores ahead of the line (measured with the
-  words of `1336a6f62aa1` and `c68eefe9b67e`). A copy taken then does not hold the files as they stood ahead of the word.
-  At this line stop (step 5).
+  `crates/tod/src/serve/wire.rs`) the word had changed files of the three stores ahead of the line. That was measured
+  with the word of `c68eefe9b67e` on clones by reference of a running root whose service was configured for the agent, and
+  with that of `1336a6f62aa1` on two copies by `rsync -a`. A copy taken then does not hold the files as they stood ahead
+  of the word. At this line take no new copy, keep one that stands, and stop (step 5).
 
 ## 2. The copy
 
@@ -62,14 +67,21 @@ copy with a new `at`.
 
 "A copy of a spool directory carries `spool.lock` or a new empty file of that name."
 (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`). The command copies `spool/spool.lock` where
-`<data>` holds it, so make no new file in that copy. The command does not copy a root that a service holds (step 3). For
-`rsync -a` and `tar` these lines give no command. "What was measured" holds the rows of their copies, taken without the
-lease under a running service, each a copy that point 5 discards.
+`<data>` holds it. In either case make no file in a kept copy (point 3). Where `<data>` holds none, neither does the copy:
+write that into its record. The new empty file then belongs to the root that is to start. It is made ahead of that start
+and, in a new root, behind the read back of point 4: a regular file of mode 0600 with no second hard link (the same
+entry). Without it the second of a start's two opens of the spool is refused (`open`, `crates/tod/src/serve/wire.rs`),
+while `tod status` opens the spool once and can read status 0. No landed line gives a command that looks for the name or
+makes the file: read a listing of the directory `spool`.
+
+The command does not copy a root that a service holds (step 3). For `rsync -a` and `tar` these lines give no command.
+"What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
+point 5 discards.
 
 A copy or a backup of a few hundred megabytes on the service's volume held up the service's posts, where it was written
 while the service was up or stood unflushed when the service started. The longest post took 0.4 to 1.3 s, in three rows
-of one run each. Those rows rest on one size, one host and one volume, on a build that is not the shipped binary, and
-their cause is not traced.
+of one run each. Those rows rest on one size, one host and one volume, on a file copied with no reflink and on a build
+that is not the shipped binary, and their cause is not traced.
 
 The copy stands beside `<data>` on the same volume, so a loss of that volume takes both. A deployment can name another
 place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3) the copy can
@@ -100,10 +112,15 @@ Write into the deployment's record, for step 6: the two ends of point 1, the sta
 its flush, and the end of this command with its time. For as long as the copy is kept, write down there each `tod pause`,
 `tod resume` and `tod cancel` said since the copy, one that the running service took too, with its time, its end and the
 task id of a cancel. Where none was said, write that down: step 6 needs the cancels and whether the store was paused.
-For each cancel write down too the time of the arrival whose task it names. No landed line gives a command that reads
-that time: take it, in UTC, from the deployment's record of the sender, or write that none is known. Step 6 reads the
-time where it gives a rule for it. Where it gives none, or no time is known, its stop at `no task stands at the id`
-stands.
+Write each of these times in UTC, by this host's clock.
+
+For each cancel write down too the time of the arrival whose task it names: when this root first took in the delivery
+that the task came from. No landed line gives a command that reads that time: take it, in UTC, from the deployment's
+record of the sender, and write beside it whose clock gave it. Write that none is known where that record does not tie the
+delivery to the task id, or where a retry, a late answer or the two clocks leave open on which side of the end of this
+read back it falls. The time in the copy's name is no such bound: the unit can take deliveries in behind it. Step 6 reads
+the arrival's time where it gives a rule for it. Where it gives none, or no time is known, its stop at
+`no task stands at the id` stands.
 
 Keep the copy as it was read. Say no word of `tod` on it and start nothing on it, since a word can rewrite its files
 (step 3). Write down anything else that wrote to it: from then on it is not the copy that step 6 asks for. No landed line
@@ -217,10 +234,11 @@ this start" of step 7.
 ## 5. A copy that is discarded
 
 A copy taken under a running service is discarded, whatever `tod status` reads on it, and so is one that points 2 to 4
-discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its mark stays.
+or point 6 discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its mark stays.
 
-A set of clones by reference of a running root is such a copy: the word of `c68eefe9b67e` refused 139 of 363 such sets
-("What was measured").
+A set of clones by reference of a running root is such a copy, whatever its service is configured for. The word of
+`c68eefe9b67e` refused 139 of 363 such sets of a root whose service was configured for the agent, and 0 of 32 taken under
+a service with no configuration, at a slower take-in. Each count is of its own setting ("What was measured").
 
 The stop ahead of the copy is the one guard of the copy, its flush and its read back. The lease of the command keeps the
 service and a word of `tod` off while `cp` runs, and no other program (step 3).
@@ -239,9 +257,10 @@ is laid into a data directory that stands. Status 0 behind a put-back says nothi
 were laid.
 
 A copy is written to a name that is absent, as the commands of points 2 and 4 test. A second pass onto an earlier copy is
-no copy unless the tool removes what the source lacks, and these lines give no command for such a tool. `cp`, `tar` and
-`rsync -a` remove no file of the directory that they write into: record what a second pass of theirs left as discarded
-(point 5; "What was measured").
+no copy unless the tool removes what the source lacks, and these lines give no command for such a tool. Removal alone does
+not show such a pass whole, since a tool can pass over a file that changed: it owes the stop of point 1 and the read back
+of point 3, as every copy does. `cp`, `tar` and `rsync -a` remove no file of the directory that they write into: record
+what a second pass of theirs left as discarded (point 5; "What was measured").
 
 ## Cleanup
 
@@ -326,16 +345,17 @@ ran the service's library entry by a test program of their own.
 commit that it names. A test program of the measurement ran the service's library entry, but where a row names another
 program. One run a row, and no figure is a bound:
 
-- **Copies without the lease under a running service (point 2).** The torn copies here are of tools run with no lock. At
-  `1336a6f62aa1`, 8 of 68 copies by `rsync -a` read status 0 and started with 30 or 244 events left pending for good,
-  their payload in no blob file of the copy, and 0 of 184 by `cp` and `tar` did. `rsync` reads `blobs/` ahead of
-  `records/` and `spool/`. At `c68eefe9b67e`, of 388 copies by `cp -a`, `rsync -a` and `tar` that the word passed, 46 held
-  a confirmed operation whose line the copied sink lacks, since each reads `sink.jsonl` ahead of the stores.
+- **Copies without the lease under a running service (point 2).** The torn copies here are of tools run with no lock on
+  `<data>`, so without the lease. At `1336a6f62aa1`, 8 of 68 copies by `rsync -a` read status 0 and started with 30 or
+  244 events left pending for good, their payload in no blob file of the copy, and 0 of 184 by `cp` and `tar` did. `rsync`
+  reads `blobs/` ahead of `records/` and `spool/`. At `c68eefe9b67e`, of 388 copies by `cp -a`, `rsync -a` and `tar` that
+  the word passed, 46 held a confirmed operation whose line the copied sink lacks, since each reads `sink.jsonl` ahead of
+  the stores.
 - **The command of point 2.** At `a61af22a016d`, on a build with the feature `agent`, each root once. On a root with a
   running service it ended at status 1 on the lease, opened 0 files of the data directory and made no directory. On a
   stopped copy of a root whose service was configured for the agent and was killed, it carried all 19 names with equal
   types, sizes and sums, an empty log and `spool.lock` among them. Unread: the command while a service starts or stops
-  under it, and a volume that does not honour the lock.
+  under it, and a volume that does not honour the lease on `<data>`.
 - **What a copy cost the posts of a service (point 2).** At `a61af22a016d`, three rows. A scratch program called the
   service's library entry with a made client, on an engine that calls `fdatasync` at a main file's sync and at a log's; it
   is not the shipped binary. One XFS volume; a root of 352,340 events under 64 posts a second of 512 bytes; the kernel's
@@ -347,6 +367,7 @@ program. One run a row, and no figure is a bound:
     100 ms, the longest 461.4 ms. No post took over 11 ms in the 34 s between.
   - A copy with a sync on it: inside the sync of 1,691 ms, 27 posts took over 100 ms, the longest 1,277.3 ms.
   - Unread: another size; a copy under a lowered I/O class or to a second file system; which sync of the service waits.
+    The rows do not say how many posts each window held or how the client paced them.
 - **Clones by reference of a running root (points 1 and 5).** At `c68eefe9b67e`, on a root whose service was configured
   for the agent, the word refused 139 of 363 sets by the line of point 1 that names the acknowledged position. The spool
   stood 1 to 6 positions ahead, and 9 in one set, and the word had changed eight or nine files of the three stores ahead
@@ -356,10 +377,10 @@ program. One run a row, and no figure is a bound:
 - **A second pass onto an earlier copy (point 6).** 38 roots, each once, with the word and the starts of `1336a6f62aa1`;
   the service under the first pass was of that commit on 21 roots and of `113fb88ee126` on 17. A second pass of `cp`,
   `tar` or `rsync -a` left the earlier copy's log and index beside the final main file, and the word and the start refused
-  36 of 36. `rsync -a --delete` left 2 of 2 whole.
+  36 of 36. `rsync -a --delete` left 2 of 2 whole; the row names no comparison of bytes.
 
-**Not played:** the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`, but for the ten command lines of the
-third play; the word of point 3 with its guard; a read of the holders with root's rights; a host restart; a kill; a
-refusal at the word of point 3, one that holds `are not of one life` among them, and the acts behind it; a pause, resume
-or cancel at status 0; a bad end of the flush or of the room check; the time of a read back on a fed root; the room that
-a kept copy by reference takes later.
+**Not played:** the lines of "The state" and of points 1 to 6 that changed behind `dc315488ed94`, none of them one of the
+ten command lines as the third play typed them; the word of point 3 with its guard; a read of the holders with root's
+rights; a host restart; a kill; a refusal at the word of point 3, one that holds `are not of one life` among them, and
+the acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read
+back on a fed root; the room that a kept copy by reference takes later.
