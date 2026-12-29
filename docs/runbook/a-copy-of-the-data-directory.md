@@ -214,19 +214,35 @@ next start removes those bytes and publishes the operation whose line they began
 until then `tod status` leaves them in place. And the word compares no payload of a record other than an event: a hash that
 stands is no proof that a read answers its bytes.
 
-The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
-Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played). Make it
-behind each end above that goes on with "Which root serves": the good end, the line with nothing behind `indexes=14`, and
-the read that is no gate. Make it ahead of the start of the new unit, and open no store by hand for it. Take the deliveries
-that each sender records as acknowledged ahead of the copy, and match them by source and id, not by a count, with a record
-of what this copy holds. The words of `tod` that this page runs print positions and counts and no delivery's id, so that
-record is one that the deployment keeps itself.
+**The senders' records** (not played). With no record of a sender the word passes a root that lacks a whole acknowledged
+delivery in every store alike. Behind the good end above, and ahead of the start of the new unit, hand it the record of each
+sender, one record a run:
 
-- **Each id is accounted for,** as a stored event or as a delivery that stands unread in the spool: write down the record
-  that you used, and go on.
-- **An id is missing:** the record rules out a stored event and an unread delivery both. Take that as any other end.
-- **You cannot tell,** since no such record stands or it does not tell an unread delivery from an absent one: write into the
-  deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
+    tod check "${new:?}/var/tod/data" "<record>"
+
+The record is a file that the sender writes, with one line for each delivery that it sent ahead of the copy, those whose
+answer it never read among them. The sender takes a line from the body as it posted it:
+
+    jq -c '{id,feed}' "<posted body>" >> "<record>"
+
+Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
+there, until the word accounts by project. Write the status and the line of counts into the deployment's record. Step 6 of
+the first procedure says what each end is. Status 0 says that each line is `done`. At status 1 with a last line that opens
+with `tod check: ids=`, one line `line=<n> class=<class>` stands ahead of it for each line of the record that is not `done`,
+and `sed -n '<n>p' "<record>"` prints that line of the record. Where `<new>` serves, the classes say of sending the delivery
+again:
+
+- `done` and `published` are not sent.
+- `absent` and `other` are sent, once the new unit has started healthy. A root that holds an id under the same source drops a
+  repeat of it, whatever its bytes, so a body that reads `other` takes an id of its own there.
+- `spooled`, `open` and `unbound` wait for the start of the new unit, or are sent where this root starts no more. A bundle's
+  `unbound` event on a paused root waits for the pause to lift. On a root that is configured for the agent, an `unbound`
+  body of another feed than a bundle's is never handled, so it is sent to a root that handles that feed.
+- `halted` and `cancelled` are settled first by whoever operates the deployment.
+
+Where the sender read the answer 202 ahead of the copy and the delivery reads `absent`, an id is missing: take that as any
+other end. Where no sender has such a record, or the `tod` takes none, or the word gave no verdict on the record store: write
+into the deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
 
 Point 5 holds whatever this word reads.
 

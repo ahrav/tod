@@ -17,11 +17,11 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{across, replace, status, wire};
+use tod::serve::{account::Account, across, replace, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_store_sqlite::{TreeFault, Trees};
+use tod_store_sqlite::{TreeFault, Trees, Value};
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -191,10 +191,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Check(root)) => {
-            let written = check(&root).and_then(|line| {
-                let put = writeln!(out, "{line}").and_then(|()| out.flush());
-                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))
+        Ok(Line::Check(root, record)) => {
+            let written = check(&root, record.as_deref()).and_then(|(lines, refusal)| {
+                let put = out.write_all(lines.as_bytes()).and_then(|()| out.flush());
+                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))?;
+                refusal.map_or(Ok(()), |text| Err((Exit::Failed, text)))
             });
             match written {
                 Ok(()) => Exit::Ran,
@@ -342,7 +343,9 @@ const fn class_name(class: TreeFault) -> &'static str {
 }
 
 // A source-based test in `crates/tod/tests/serve.rs` enforces the order of `check`'s steps.
-fn check(root: &Path) -> Result<String, (Exit, String)> {
+fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>), (Exit, String)> {
+    let account = record.map(Account::of).transpose();
+    let mut account = account.map_err(|why| (Exit::Usage, format!("the record: {why}")))?;
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
         let clause = kind.map(|kind| format!(": {}", stores::Error::Root(kind)));
@@ -407,12 +410,20 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
     let log = open(&stores::beside(&main, "-wal"))?;
     let mut stored = across::Stored::default();
-    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
+    let mut each_row = |row: &[Value<'_>]| {
+        stored.row(row);
+        if let Some(account) = &mut account {
+            account.row(row);
+        }
+    };
+    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);
     let across = match &walked {
         Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
         _ => None,
     };
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;
+    let accounted = account.zip(across.as_ref());
+    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
     if stamps()? != ahead {
         return Err(unjudged("a file changed under the walk"));
     }
@@ -424,9 +435,17 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         if let Some(refusal) = across.refusal() {
             return Err(failed(refusal));
         }
-        return Ok(format!(
+        let whole = format!(
             "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
-        ));
+        );
+        let Some(accounted) = accounted else {
+            return Ok((format!("{whole}\n"), None));
+        };
+        let accounted = accounted.map_err(|reason| unjudged(&reason))?;
+        return Ok(match accounted.rows.is_empty() {
+            true => (format!("{whole} {}\n", accounted.counts), None),
+            false => (accounted.rows, Some(accounted.counts)),
+        });
     };
     let tree = match first.tree() {
         "record" => "table",

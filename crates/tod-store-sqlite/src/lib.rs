@@ -55,8 +55,9 @@ use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
-pub use trees::{BODY_COLUMN, FirstFault, KIND_COLUMN, NotJudged, TreeFault, Trees, Value};
-pub use trees::{TreeKind, read_cells, read_trees};
+pub use trees::{BODY_COLUMN, DELIVERY_COLUMN, KEY_COLUMN, KIND_COLUMN};
+pub use trees::{FirstFault, NotJudged, TreeFault, TreeKind, Trees, Value};
+pub use trees::{read_cells, read_first_values, read_trees};
 
 /// Each handle's `now` readings stay nondecreasing when this clock steps back. `now` calls the clock before
 /// it takes the handle's lock.
