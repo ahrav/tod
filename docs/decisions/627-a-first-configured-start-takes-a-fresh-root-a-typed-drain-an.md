@@ -15,9 +15,11 @@ figure is a bound.
 - **The drain is read behind the stop, by the word, and the transfer waits for `pending=0` and `unread=0` of `intake`
   (point 5).** No landed line gives a command that reads the health document, and beside a running service the word
   ends at status 3. The word's status alone does not tell a drain. Played: behind a stop ahead of the drain it ended at
-  status 0 with 3, 2, 2 and 3 acknowledged ids that had no done task, 4 of 4. At another count the operator starts the
-  standing unit again, stops it, takes a new copy and reads again. A paused root, and a repeat that lowers neither
-  count, end in a stop, since neither would reach 0 and 0 by a further repeat. These two stops were not played.
+  status 0 with 3, 2, 2 and 3 acknowledged ids that had no done task, 4 of 4. At another count the operator, with the
+  senders still stopped, starts the standing unit again, stops it, takes a new copy and reads again. Played once in
+  each of the 4, with the wait read on the document. A paused root ends in a stop, since a paused store claims no task.
+  A repeat that lowers neither count ends in one too: that is a bound of choice, since a task can rest longer than a
+  repeat takes. These two stops were not played.
 - **The operator stops at the compare (point 7).** No landed line prints a key or reads a sender's record, so at the
   compare of the senders' ids an operator stops and sends nothing again. No first configured start is taken ahead of
   it. Played: without the compare 3 answers that a sender had not read were 3 second tasks, in each of 3 plays; with
@@ -39,9 +41,10 @@ figure is a bound.
   deployment's bound on money and is meant to hold across a restore, and no operator's word prints a root's spend or
   carries it onto a laid root. So the operator pauses the root and leaves the resume to whoever owns the deployment. At
   the line of the pending layout steps the word prints no source, and that row's one start would stand ahead of the
-  pause, so on a configured root the line counts as any other end (read in the page, not played). Played: 3 of 3 undone
-  sessions ran again, in four plays; the provider was called for 43,060 billionths of a dollar above the cap, in three;
-  paused, no call came in 40 s, in two; `tod resume` behind that pause ran the two sessions again, in one.
+  pause, so on a configured root the line counts as any other end (read in step 6 and in the code, not played). Played:
+  3 of 3 undone sessions ran again, in four plays; the provider was called for 43,060 billionths of a dollar above the
+  cap, in three; paused, no call came in 40 s, in two; `tod resume` behind that pause ran the two sessions again, in
+  one.
 
 ## The entry's sentences, with what holds now
 
