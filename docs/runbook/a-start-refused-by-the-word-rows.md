@@ -874,7 +874,9 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
-  answered 202 through a hold of 600 s and handled behind its end.
+  answered 202 through a hold of 600 s and handled behind its end. For the log of a compartment of the blob store at its
+  bound of 256 MiB, while a delivery stands unread, the document's `status` `degraded` with the `reason` `log_pass_held`
+  and one line of standard error that names the compartment tell it (`turned`, `crates/tod/src/serve/run.rs`).
 - **The question (step 2).** Of 18 layings of a newer main file beside an older log, every check passed in 7 of the 7 where
   the later life had not made the main file longer; in 3 of those 7 the later life only repeated old keys. Where it had
   made the file longer, the engine told 11 of 11: the statement ended at status 11 in 9, and in 2 the statement passed,

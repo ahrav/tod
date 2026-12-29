@@ -8903,7 +8903,7 @@ mod first_use {
         use std::time::{Duration, Instant, SystemTime};
 
         use rusqlite::config::DbConfig;
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
         use rusqlite::{Connection, ErrorCode, OpenFlags};
         use tod_core::port_error::PortErrorKind;
         use tod_core::ports::blob_store::BlobStore;
@@ -9729,6 +9729,89 @@ mod first_use {
         }
 
         #[test]
+        fn a_compartment_is_held_from_a_put_refused_at_the_bound_to_its_next_commit() {
+            let [low, high] = [98, 99].map(compartment);
+            let (dir, root) = stored("held_from_the_bound_to_a_commit", high, STORED);
+            let store = open(&root);
+            dir.made_database(store.path(low));
+            let put_by = |store: &FsBlobStore, at, n| {
+                let answer = store.put(at, &numbered(n, 1_500));
+                answer.map(drop).map_err(|error| error.kind())
+            };
+            let put = |at, n| put_by(&store, at, n);
+            let refused = Err(PortErrorKind::Unavailable);
+            assert_eq!((put(low, 0), put(high, 0)), (Ok(()), Ok(())));
+            for entry in store.lock().open.values_mut() {
+                set_wait(entry, Duration::ZERO);
+            }
+            let peers = [low, high].map(|at| open_file(&store.path(at)).expect("open a peer"));
+            let [low_peer, high_peer] = &peers;
+            let say = |peer: &Connection, sql| peer.execute_batch(sql).expect("the peer's word");
+            const READ: &str = "BEGIN; SELECT count(*) FROM blob;";
+
+            say(high_peer, "BEGIN IMMEDIATE");
+            assert_eq!(put(high, 1), refused, "a busy `BEGIN`");
+            assert_eq!(store.pass_held(), [], "a busy `BEGIN` below the bound");
+            say(high_peer, "ROLLBACK");
+            say(high_peer, READ);
+            store.lock().threshold = 2;
+            assert_eq!(put(high, 1), Ok(()));
+            assert_eq!(store.pass_held(), [], "a held-back pass below the bound");
+            let first_use = open(&root);
+            let entry = first_use.opened(&mut first_use.lock(), high).map(|entry| {
+                set_wait(entry.expect("the file stands"), Duration::ZERO);
+            });
+            assert_eq!(entry, Ok(()));
+            assert_eq!(put_by(&first_use, high, 2), refused, "a first use");
+            assert_eq!(first_use.pass_held(), [], "a held-back first use");
+            drop(first_use);
+
+            let mut state = store.lock();
+            (state.threshold, state.bound) = (crate::write::THRESHOLD, 1);
+            drop(state);
+            assert_eq!(put(high, 2), refused);
+            assert_eq!([store.pass_held(), store.pass_held()], [[high]; 2]);
+            assert_eq!(put(high, 0), Ok(()), "a stored payload");
+            assert_eq!(store.pass_held(), [high], "nothing was written");
+            assert_eq!(put(low, 2), Ok(()), "the other compartment's commit");
+            assert_eq!(store.pass_held(), [high]);
+            say(low_peer, READ);
+            assert_eq!(put(low, 3), refused);
+            assert_eq!(store.pass_held(), [low, high], "in ascending order");
+            say(high_peer, "COMMIT");
+            store.lock().bound = crate::write::LOG_BOUND;
+            assert_eq!(put(high, 2), Ok(()), "a commit below the bound");
+            assert_eq!(store.pass_held(), [low], "the commit ends its own alone");
+            store.lock().bound = 1;
+
+            say(low_peer, "COMMIT");
+            let denied = |context: AuthContext<'_>| match context.action {
+                AuthAction::Insert { .. } => Authorization::Deny,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            };
+            let mut state = store.lock();
+            let entry = state.open.get_mut(&low).expect("the compartment is open");
+            let hooked = entry.connection.authorizer(Some(denied));
+            hooked.expect("install the authorizer");
+            drop(state);
+            assert_eq!(put(low, 3), refused);
+            let kept = store.lock().open.contains_key(&low);
+            assert!(!kept && store.fault().is_some(), "a retired connection");
+            assert_eq!(store.pass_held(), [low], "no put committed");
+            assert_eq!(
+                [put(low, 3), put(high, 3)],
+                [refused; 2],
+                "a quarantined handle"
+            );
+            assert_eq!(store.pass_held(), [low]);
+            drop((store, peers));
+            dir.finish();
+        }
+
+        #[test]
         fn a_locked_reading_behind_a_commit_leaves_the_handle_usable() {
             let at = compartment(99);
             let (dir, root) = stored("a_locked_reading_behind_a_commit", at, STORED);
@@ -9981,6 +10064,7 @@ mod first_use {
                 (locked.kind(), locked.detail()),
                 (PortErrorKind::Unavailable, LOCKED)
             );
+            assert_eq!(store.pass_held(), [at], "a locked pass at the bound");
             assert_eq!(
                 store.fault(),
                 None,
@@ -10005,6 +10089,7 @@ mod first_use {
                 Ok(ContentHash::of(&second)),
                 "behind the sibling's end the same put passes the bound"
             );
+            assert_eq!(store.pass_held(), []);
             assert_eq!(
                 store.get(at, &ContentHash::of(&second)),
                 Ok(Some(second.clone()))
@@ -10032,6 +10117,7 @@ mod first_use {
                 (PortErrorKind::Unavailable, INTERRUPTED),
                 "a failed restore behind a locked pass answers as the restore's error"
             );
+            assert_eq!(store.pass_held(), [], "a pass whose error quarantines");
             let fault = store
                 .fault()
                 .expect("the failed restore quarantines the handle");
