@@ -134,7 +134,7 @@ as a child, with the variable naming a made root, stopped, or unset.
 | Case | What it holds |
 |---|---|
 | `a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error` | 2, 2 and 1 from the health document and the sink's lines, and the same from three children, with the streams apart and joined |
-| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task; one with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task |
+| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task |
 | `the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds` | the rank at eleven and at twenty tasks, and the rounding |
 | `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, a second span; two tasks from ahead of the window that never ran, and two whose first runs stand behind its end |
 | `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s; 0 while the pause stands |

@@ -113,15 +113,14 @@ fn the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run() {
     let delay = |value| prints(&data, "contention_delay_s", value);
     delay("0");
     let mut load = Load::new(&root);
-    load.ran(AT, AT + 90_000);
-    load.plant();
-    delay("90");
     let own = load.ran(AT + 30_000, AT + 200_000);
     load.event(Some(own), AT);
     load.event(Some(own), AT + 20_000);
     load.entry(own, "checkpoint", AT + 90_000);
     load.entry(own, "checkpoint", AT + 150_000);
     load.entry(own, "request", AT + 10_000);
+    load.plant();
+    delay("90");
     let start = AT + 30_000 - DAY;
     let early = load.ran(start - 1, AT);
     load.event(Some(early), start);
