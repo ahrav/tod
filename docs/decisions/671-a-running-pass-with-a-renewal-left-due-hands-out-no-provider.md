@@ -1,11 +1,13 @@
 # A running pass with a renewal left due hands out no provider call
 Area: Worker loop
 
-A *renewal left due* is one that a running pass asked for and that the store refused in that pass, as busy or as
-unavailable. Such a pass takes nothing in (#276), and before this entry it still relayed its run's request. The
-service's loop is one thread, so no source is checked while a call runs. One refused renewal between two long calls
-joined them: on a made clock, with calls of 44,999 ms, a source read 89,998 ms old against its bound of 60,000 ms, and
-two stale alerts were stored for a sound service (#671).
+A *renewal left due* is one that a running pass asked for and that the store answered in that pass as busy or as
+unavailable. This entry calls both answers a refusal. By the port's contract an unavailable commit may have applied. The
+worker then keeps its old lease all the same, so the renewal is still due by that lease. Such a pass takes nothing in
+(#276), and before this entry it still relayed its run's request. The service's loop is one thread, so no source is
+checked while a call runs. One refused renewal between two long calls joined them: on a made clock, with calls of
+44,999 ms, a source read 89,998 ms old against its bound of 60,000 ms, and two stale alerts were stored for a sound
+service (#671).
 
 This entry makes that pass keep a provider call back, has the build hold the time between two checks of a source, and
 replaces the rule for a cursor's bound where a service is configured for the agent.
@@ -30,9 +32,10 @@ later by one wait between two passes for each refused renewal. In the service's 
 
 **The two other forms.** Each changes a judged case, so neither is taken:
 
-- *A take-in in the pass of the refused renewal.* `renewal_refused_for_now_is_due_again` and
-  `held_run_takes_in_at_its_bound_and_in_no_pass_before` hold that pass to the renewal's own commit attempts.
-- *No relay at all in that pass.* `renewal_refused_for_now_is_due_again` asks that the pass relay a read.
+- *A take-in in the pass of the refused renewal.* `renewal_refused_for_now_is_due_again` holds that pass to the
+  renewal's own commit attempts, and `held_run_takes_in_at_its_bound_and_in_no_pass_before` holds the cursor's row as it
+  stood, its version included.
+- *No relay at all in that pass.* Both cases ask that the pass relay a read.
 
 ## The sum that the build holds
 
@@ -83,7 +86,8 @@ The landed files keep their bytes. Each sentence is quoted whole.
   adds one more step." and "Under the specification's C10 (a pass at least every 10,000 ms), with seeking passes at the
   same rate, a bound above 31,000 ms plus the longest pass serves, but for unknown submits and refused renewals." and
   "The service of #216 keeps the rule: its bound is 60,000 ms and its longest wait between two passes is 5,000 ms."
-  New: the rule stands for a service with no agent configuration. For a configured one the sum above takes its place.
+  New: the rule stands for a service with no agent configuration. For a configured one the sum above takes its place,
+  within the limit on a stored bound below.
 
 **`606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`**
 
@@ -112,13 +116,27 @@ The landed files keep their bytes. Each sentence is quoted whole.
 ## Limits
 
 - **A wait behind a refused renewal.** Each pass of a refused renewal behind a call adds one wait of the loop, up to
-  5,000 ms, to the age of each source's check, as #276's entry says. The sum holds no such wait. With one, the age is
-  53,937 ms where the next pass renews. Where that next pass ends the run, it is 63,937 ms by the stated bound on an end,
-  which is over the stale bound. By reading the code, an end under the service's launch reaches 6,000 ms, which makes
-  59,937 ms.
+  5,000 ms, to the age of the check of each source that the worker lists, as #276's entry says. In a configured service
+  those are `triage` and each project's source, and the figures here are theirs. The loop itself tries `intake` at the
+  top of each step, whatever the renewal answers. The sum holds no such wait. With one, the age is 53,937 ms where the
+  next pass renews. Where that next pass ends the run, it is 63,937 ms by the stated bound on an end, which is over the
+  stale bound. By reading the code, an end under the service's launch reaches 6,000 ms, which makes 59,937 ms: `finish`
+  of the child-process runner gives its first attempt the default grace and the reap, 2,000 ms each, and a second attempt
+  the reap alone.
 - **A take-in that fails.** `taken_at` moves in every pass that runs the take-in, so one that fails between two calls
-  joins them as before. One that fails in a seeking pass joins the calls of two runs in the same way. Both are read from
-  the code, and no case was run.
+  joins them as before. One that fails in a seeking pass joins the calls of two runs in the same way. Both hold for the
+  sources that the worker lists, are read from the code, and no case was run.
+- **The clocks of the sum.** The call's deadline, the reap and an end of a run count the monotonic clock. The take-in's
+  age, the spared age and the stale bound count the store's time. The sum compares intervals over clocks that advance
+  together, and it is no bound on the age that `status` prints. A forward step of the system's clock by X raises that
+  age by `max(0, X - D)`, where the store stood ahead of the host by D (file 368). A reap whose first 250 polls take
+  longer than `REAP_MS` is bounded by those polls (file 568).
+- **A stored bound.** The assertions read the constant `STALE_AFTER_MS`. A seeking pass spares a check, and a source
+  reads `stale`, by the `stale_after_ms` that the source's cursor stored at its registration. No start compares the two
+  or writes the stored one again. The constant has been 60,000 ms since it was introduced, and each registration stores
+  it, so the sum describes each root registered so far. With the other four figures as they are, it holds for each stored
+  bound of 58,921 ms or more. A later change of the constant leaves a registered cursor at its old bound, and one root
+  can then hold two figures, so that change has to treat the stored cursors too.
 - **The lease under a long call.** A running task's lease has expired by 30 s into a long call. What guards the answer
   is the lease's fencing token.
 - **A kill of the service alone** leaves the client's call running.

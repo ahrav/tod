@@ -35,8 +35,10 @@ const MIDWAY_PASSES: usize = 64;
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
-/// A running pass that is past its deadline and renewal checks takes in when its first clock reading is at least
-/// `TAKE_IN_MS` past `Worker::taken_at` and `renewal_due(now, lease)` is false.
+/// A running pass takes in when its first clock reading `now` is before the run's deadline and at least `TAKE_IN_MS`
+/// past `Worker::taken_at`, and `renewal_due(now, lease)` is false for the lease that the worker holds after the
+/// pass's renewal check. A successful renewal supplies that lease. `KernelError::Contended` and
+/// `KernelError::Unavailable` keep the original lease, which is still due.
 pub const TAKE_IN_MS: u64 = 1_000;
 
 /// `seek` starts a later round while the store's clock stands less than `SEEK_BOUND_MS` past the pass's reading.
@@ -86,7 +88,8 @@ pub enum PassKind {
     Claimed,
     /// The runner accepted the run.
     Started,
-    /// The phase stays as it was.
+    /// The phase stays as it was. A running pass whose `renewal_due` is still true after its renewal check also
+    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered.
     Quiet,
     Relayed(Turn),
     /// The run or the wake ended, and the next pass seeks.
