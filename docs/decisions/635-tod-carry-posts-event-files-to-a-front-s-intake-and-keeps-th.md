@@ -13,9 +13,8 @@ a signing proxy, and that weighing stands for this word.
 Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `851c01b6bb7a`. One passed it as built.
 The other voted for one change: no file is retired on the client's error line, since answers that are not the door's 400
 bring the client to that line too. "A refusal leaves its file" lists the answers measured. The lead took the change in,
-and it is built: a refusal leaves its file, and the word reads no error text of the client. The read of the record by
-lines with a bound on one line, and the accepted end as round 1 of the review panel left it, stand behind that vote and go
-to the panel in a short second asking at the head that holds them.
+and it is built: a refusal leaves its file, and the word reads no error text of the client. The panel's second asking
+read both on 29 December 2026 and named one change, which is built: the longer bound holds for line 1 alone.
 
 ## The word, the front and the caller
 
