@@ -1,5 +1,7 @@
 //! `docs/decisions/609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md` describes the table and index walks.
 
+mod cells;
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -9,16 +11,18 @@ use std::os::unix::fs::FileExt;
 
 use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
 
+pub use cells::{TreeKind, read_cells};
+
 use crate::layout::APPLICATION_ID;
-use crate::rows::{four, integer, leaf, page_at, pointers, varint};
+use crate::rows::{four, integer, leaf, pointers, varint};
 use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk, whole_header};
 
 const PAGE: usize = 4_096;
 /// SQLite's `BTCURSOR_MAX_DEPTH`.
 const DEPTH: usize = 20;
-/// `LOCK_PAGE` is SQLite's `PAGER_SJ_PGNO` at 4,096 bytes, the page that holds byte 2^30. `Reader::image` counts it as
-/// unread.
-const LOCK_PAGE: u32 = (1 << 30) / PAGE as u32 + 1;
+/// `LOCK_BYTE` is SQLite's `PENDING_BYTE`. `Laid::image` answers `Unread` for the page that holds it, SQLite's
+/// `PAGER_SJ_PGNO`.
+const LOCK_BYTE: u64 = 1 << 30;
 const TABLE_LEAF: u8 = 13;
 const TABLE_INTERIOR: u8 = 5;
 const INDEX_LEAF: u8 = 10;
@@ -35,6 +39,9 @@ const CELLS_MOST: usize = (PAGE - 8) / 6;
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
 const PRIMARY: usize = 1;
+/// `KIND_COLUMN` and `BODY_COLUMN` index a row's kind code and body in the values that `read_trees` hands to `each_row`.
+pub const KIND_COLUMN: usize = 0;
+pub const BODY_COLUMN: usize = 17;
 
 const TREES: [(&str, &[usize]); 15] = [
     ("record", &[]),
@@ -55,7 +62,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;
@@ -129,7 +136,6 @@ impl Trees {
     }
 }
 
-/// `NotJudged` explains why `read_trees` could not judge any trees.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotJudged {
     PageSize(u32),
@@ -141,11 +147,12 @@ pub enum NotJudged {
     /// The log's length in bytes.
     Log(u64),
     Read(ErrorKind),
-    /// `known` counts `TREES` entries with a nonzero root from page 1.
+    /// Each schema row that gives an expected tree its root adds 1 to `known`. A row that the reader rejects adds 1 to `other`.
     Schema {
         known: usize,
         other: usize,
     },
+    Page(u32),
 }
 
 impl From<io::Error> for NotJudged {
@@ -156,27 +163,29 @@ impl From<io::Error> for NotJudged {
 
 type Judged<T> = Result<T, NotJudged>;
 
-/// `read_trees` uses positional reads for page images from `main` or `log`.
-pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
+/// `lay` returns the laid-over file and the image of its page 1.
+fn lay<'f>(
+    main: &'f File,
+    log: Option<&'f File>,
+    (application_id, layout): (i64, i64),
+    takes: fn(usize) -> bool,
+) -> Judged<(Laid<'f>, Vec<u8>)> {
     let mut word = [0; 2];
     main.read_exact_at(&mut word, 16)?;
-    check_page_size(word)?;
+    let size = page_size(word);
+    if !takes(size) {
+        return Err(NotJudged::PageSize(size as u32));
+    }
     let length = main.metadata()?.len();
-    let mut reader = Reader {
+    let mut reader = Laid {
         main,
-        main_count: length / PAGE as u64,
+        main_count: length / size as u64,
         log,
         frame_at: HashMap::new(),
-        page_count: length.div_ceil(PAGE as u64),
+        page_count: length.div_ceil(size as u64),
         seen: HashSet::new(),
-        owed: TREES.map(|_| HashMap::new()),
-        found: Trees {
-            counts: [0; 6],
-            first: None,
-            pages: 0,
-            frames: 0,
-            rows: 0,
-        },
+        size,
+        counts: [0; 2],
     };
     if let Some(log) = log {
         let held = log.metadata()?;
@@ -186,7 +195,7 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
         if held.len() > LOG_HEADER {
             #[cfg(test)]
             seam::note(seam::Read::Walk);
-            let walked = walk(log, PAGE as u64, PAIR_FRAMES).ok_or(NotJudged::Log(held.len()))?;
+            let walked = walk(log, size as u64, PAIR_FRAMES).ok_or(NotJudged::Log(held.len()))?;
             #[cfg(test)]
             seam::note(seam::Read::Header);
             let mut header = [0; 32];
@@ -200,17 +209,26 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
             reader.frame_at.extend(walked.valid.frames);
         }
     }
-    let first = reader.image(TABLE, 1)?;
-    let first = first.ok_or(NotJudged::Read(ErrorKind::UnexpectedEof))?;
-    check_page_size([first[16], first[17]])?;
+    let first = reader.image(1)?;
+    let first = first.map_err(|_| NotJudged::Read(ErrorKind::UnexpectedEof))?;
+    let stated = page_size([first[16], first[17]]);
+    if stated != size {
+        return Err(NotJudged::PageSize(stated as u32));
+    }
     let number = |at: usize| four(&first, at).unwrap_or(0);
-    for (at, wanted) in HEADER {
+    for (at, own) in HEADER {
         let found = number(at.into());
-        if found != wanted {
+        let matches = match at {
+            16 => found == u32::from_be_bytes([word[0], word[1], 2, 2]),
+            52 => found == own || application_id != APPLICATION_ID,
+            68 => i64::from(found.cast_signed()) == application_id,
+            _ => found == own,
+        };
+        if !matches {
             return Err(NotJudged::Header { at, found });
         }
     }
-    if i64::from(number(60)) != LAYOUT {
+    if i64::from(number(60)) != layout {
         return Err(NotJudged::Layout(number(60)));
     }
     let (at, found) = (28, number(28));
@@ -221,7 +239,31 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
         }
         reader.page_count = count;
     }
-    for (tree, root) in roots(&first, reader.page_count)?.into_iter().enumerate() {
+    Ok((reader, first))
+}
+
+/// `read_trees` uses positional reads for page images from `main` or `log`. It hands the values of each table row that
+/// it counts in `Trees::rows` to `each_row`.
+pub fn read_trees(
+    main: &File,
+    log: Option<&File>,
+    each_row: &mut dyn FnMut(&[Value<'_>]),
+) -> Judged<Trees> {
+    let (laid, first) = lay(main, log, (APPLICATION_ID, LAYOUT), |size| size == PAGE)?;
+    let mut reader = Reader {
+        laid,
+        each_row,
+        owed: TREES.map(|_| HashMap::new()),
+        found: Trees {
+            counts: [0; 6],
+            first: None,
+            pages: 0,
+            frames: 0,
+            rows: 0,
+        },
+    };
+    let roots = roots(&first, reader.laid.page_count)?;
+    for (tree, root) in roots.into_iter().enumerate() {
         reader.visit(tree, root, None)?;
         for owed in std::mem::take(&mut reader.owed[tree]).into_values() {
             if !owed.reached {
@@ -229,14 +271,14 @@ pub fn read_trees(main: &File, log: Option<&File>) -> Judged<Trees> {
             }
         }
     }
+    [reader.found.pages, reader.found.frames] = reader.laid.counts;
     Ok(reader.found)
 }
 
-fn check_page_size(word: [u8; 2]) -> Judged<()> {
+fn page_size(word: [u8; 2]) -> usize {
     match u16::from_be_bytes(word) {
-        4_096 => Ok(()),
-        1 => Err(NotJudged::PageSize(65_536)),
-        size => Err(NotJudged::PageSize(size.into())),
+        1 => 65_536,
+        size => size.into(),
     }
 }
 
@@ -282,7 +324,7 @@ fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum Value<'p> {
+pub enum Value<'p> {
     Null,
     Integer(i64),
     Text(&'p [u8]),
@@ -426,13 +468,48 @@ struct Owed {
 
 const _: () = assert!(size_of::<((i64, u64), Owed)>() == 24);
 
-struct Reader<'f> {
+/// `Laid` reads the main file with valid log frames overlaid. `counts[0]` counts page images read from the main file;
+/// `counts[1]` counts those read from the log.
+struct Laid<'f> {
     main: &'f File,
     main_count: u64,
     log: Option<&'f File>,
     frame_at: HashMap<u32, u64>,
     page_count: u64,
     seen: HashSet<u32>,
+    size: usize,
+    counts: [u64; 2],
+}
+
+impl Laid<'_> {
+    /// `image` answers `Unread` for a page outside the laid-over file and `Twice` for a page that it answered before.
+    fn image(&mut self, page: u32) -> Judged<Result<Vec<u8>, TreeFault>> {
+        let frame = self.log.zip(self.frame_at.get(&page).copied());
+        let number = u64::from(page);
+        let held = frame.is_some() || number <= self.main_count;
+        let lock = LOCK_BYTE / self.size as u64 + 1;
+        if [0, lock].contains(&number) || number > self.page_count || !held {
+            return Ok(Err(TreeFault::Unread));
+        }
+        if !self.seen.insert(page) {
+            return Ok(Err(TreeFault::Twice));
+        }
+        #[cfg(test)]
+        seam::note(match frame {
+            Some(_) => seam::Read::Frame(page),
+            None => seam::Read::Main(page),
+        });
+        let (file, at) = frame.unwrap_or((self.main, (number - 1) * self.size as u64));
+        self.counts[usize::from(frame.is_some())] += 1;
+        let mut image = vec![0; self.size];
+        file.read_exact_at(&mut image, at)?;
+        Ok(Ok(image))
+    }
+}
+
+struct Reader<'f> {
+    laid: Laid<'f>,
+    each_row: &'f mut dyn FnMut(&[Value<'_>]),
     owed: [HashMap<(i64, u64), Owed>; TREES.len()],
     found: Trees,
 }
@@ -444,29 +521,9 @@ impl Reader<'_> {
         self.found.first = Some(self.found.first.map_or(fault, |first| first.min(fault)));
     }
 
-    fn image(&mut self, tree: usize, page: u32) -> Judged<Option<[u8; PAGE]>> {
-        let frame = self.log.zip(self.frame_at.get(&page).copied());
-        let number = u64::from(page);
-        let held = frame.is_some() || number <= self.main_count;
-        if [0, LOCK_PAGE].contains(&page) || number > self.page_count || !held {
-            self.fault(tree, page, TreeFault::Unread, 1);
-            return Ok(None);
-        }
-        if !self.seen.insert(page) {
-            self.fault(tree, page, TreeFault::Twice, 1);
-            return Ok(None);
-        }
-        #[cfg(test)]
-        seam::note(match frame {
-            Some(_) => seam::Read::Frame(page),
-            None => seam::Read::Main(page),
-        });
-        let (file, at, count) = match frame {
-            Some((log, at)) => (log, at, &mut self.found.frames),
-            None => (self.main, (number - 1) * PAGE as u64, &mut self.found.pages),
-        };
-        *count += 1;
-        Ok(Some(page_at(file, at)?))
+    fn image(&mut self, tree: usize, page: u32) -> Judged<Option<Vec<u8>>> {
+        let image = self.laid.image(page)?;
+        Ok(image.map_err(|class| self.fault(tree, page, class, 1)).ok())
     }
 
     /// `visit` returns `true` where the search for the upper bound of `page` leaves the subtree of `page` at its right end.
@@ -537,6 +594,7 @@ impl Reader<'_> {
             return Ok(());
         };
         self.found.rows += 1;
+        (self.each_row)(&values);
         let value = |column: &usize| values.get(*column).copied().unwrap_or(Value::Null);
         for (tree, (_, columns)) in TREES.iter().enumerate().skip(PRIMARY) {
             if tree == PRIMARY || value(&columns[0]) != Value::Null {
@@ -584,7 +642,7 @@ impl Reader<'_> {
         if size != kept
             && let Some(page) = next.filter(|page| *page != 0)
         {
-            if self.seen.contains(&page) {
+            if self.laid.seen.contains(&page) {
                 self.fault(TABLE, page, TreeFault::Twice, 1);
             }
             return Ok(None);

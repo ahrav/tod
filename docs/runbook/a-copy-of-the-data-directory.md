@@ -183,7 +183,7 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
 The copy is the one that step 6 asks for only where its own record holds the good ends of points 1 to 3 and, as the last
 end of this word, status 0.
 
-From that word on "no read of a copy tells one that stopped ahead of its logs" (step 6), and the record alone does.
+From that word on "no read of a copy is sure to tell one that stopped ahead of its logs" (step 6), and the record alone does.
 
 ## 4. A copy into a new root
 
@@ -255,7 +255,7 @@ It prints nothing until it ends, and it keeps the root's lock for its whole time
 at `7b9af6d35b9f` on a warm cache, the word took 4.2 ms over 3,007 rows, 10.8 ms over 10,007, 29 ms over 30,007 and 5.9 s
 over 2,620,515 (1.0 GB), and 11.5 s on a copy written with direct output. Its memory grows with the rows of the record
 store: the peak was 3.9 MB at 10,007 rows, 5.9 MB at 30,007 and 263 MB at 2,620,515, about 100 bytes for each row more. Each
-figure is a reading of one host and no bound.
+figure is a reading of one host and no bound, by a `tod` that held no read across the stores and the sink.
 
 An end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every
 end write the status and the whole line into the deployment's record. This command lays the mark again where an end below
@@ -274,8 +274,12 @@ so whatever starts the new unit stays held off beside it. Any other end of eithe
 lost `var/tod` among them: keep both units held off, record the path and the end, and take no further copy until whoever
 owns the deployment has answered, since nothing shows that this root has a mark that lasts.
 
-- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Status 0 says that
-  the record store's trees are whole and does not say that a start admits the root. Go on with `tod status` below.
+- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
+  file. Status 0 says that the record store's trees are whole and that the reads below found no fault across the stores and
+  the sink, and does not say that a start admits the root. Go on with `tod status` below.
+- **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
+  `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
+  reads below were not made. Go on with `tod status` below.
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
   of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
@@ -292,9 +296,8 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   have run on, and not as a discarded copy, with that reading and the time of this end. Hand it over as at status 3, with
   both units stopped and whatever starts them held off.
 
-  Two ends of the reads across the stores, which a later ticket adds behind the walk, come to this branch too (neither is
-  played): a line of the word with `serves=0`, and a delivery that a sender records as acknowledged ahead of the copy and
-  that this root lacks.
+  Two ends of the reads across the stores behind the walk come to this branch too (neither is played): a line of the word
+  with `serves=0`, and a delivery that a sender records as acknowledged ahead of the copy and that this root lacks.
 
   Where the line is `tod check: not judged: a rollback journal`, `tod status` on a root with no mark names the same fault by
   one of three texts, by the store that the journal stands beside: the record store, a compartment or the spool (read at
@@ -304,12 +307,38 @@ owns the deployment has answered, since nothing shows that this root has a mark 
       tod status: the stores did not open: stores: <data>/blobs: the blob of no bytes does not read back: refused: the compartment's file: Unsupported { check: "refuse a rollback journal" }
       tod status: the stores did not open: spool: <data>/spool: find the spool file without a rollback journal failed with code 0
 
-Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
-nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
-whatever this word reads.
+Step 6 of the first procedure says what the good end of this word tells. The word walks the record store alone. Behind the
+walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor and
+each receipt of an operation confirmed to `private` (not played). With `serves=0` on its line the root holds neither a spool
+nor a sink: take that as any other end. `pending_unheld` on the line counts the pending events whose payload is not held, so
+it is 0 at every good end.
 
-Behind the good end of `tod check`, and behind its end that is no gate, say `tod status` on the new data directory, by the
-same `tod`, as step 6 does on a laid root (not played behind `tod check`):
+The good end leaves two things open (not played). A sink of a later moment than the record store passes: `lines` above
+`receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An operation that
+was sent and not yet confirmed shows either as well, so neither is a stop. A `part` above 0 at the good end is no line: the
+next start removes those bytes and publishes the operation whose line they began, where its row stands `Dispatched`, and
+until then `tod status` leaves them in place. And the word compares no payload of a record other than an event: a hash that
+stands is no proof that a read answers its bytes.
+
+The word is handed no record of a sender, so a root that lacks a whole acknowledged delivery in every store alike passes.
+Until a word makes that comparison it is the operator's act, and no line here gives a command for it (not played). Make it
+behind each end above that goes on with `tod status` below: the good end, the line with nothing behind `indexes=14`, and
+the read that is no gate. Make it ahead of the start of the new unit, and open no store by hand for it. Take the deliveries
+that each sender records as acknowledged ahead of the copy, and match them by source and id, not by a count, with a record
+of what this copy holds. The words of `tod` that this page runs print positions and counts and no delivery's id, so that
+record is one that the deployment keeps itself.
+
+- **Each id is accounted for,** as a stored event or as a delivery that stands unread in the spool: write down the record
+  that you used, and go on.
+- **An id is missing:** the record rules out a stored event and an unread delivery both. Take that as any other end.
+- **You cannot tell,** since no such record stands or it does not tell an unread delivery from an absent one: write into the
+  deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
+
+Point 5 holds whatever this word reads.
+
+Behind the good end of `tod check`, behind the line with nothing behind `indexes=14`, and behind its end that is no gate,
+say `tod status` on the new data directory, by the same `tod`, as step 6 does on a laid root (not played behind
+`tod check`):
 
     env -u TOD_FRONT_FOR tod status "${new:?}/var/tod/data"
 
@@ -335,7 +364,8 @@ each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
 
-- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. No line of that start uses the
+- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. Ahead of that start make the
+  comparison with the senders above, whichever end of `tod check` led here (not played). No line of that start uses the
   `at` that "Set the names" prints for `<new>`. Write into the deployment's record that `<new>` serves from this start,
   with the start's time in UTC, and that the unit of `<root>` stays stopped.
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
@@ -377,8 +407,8 @@ nor the size of the store bounds what they miss. A refusal seen on one try is no
 
 Where a line holds `are not of one life` and the first procedure leads to step 6, the act is the whole directory of one
 copy: step 6 as it stands, behind the stop of point 3. No file of a store is moved or removed by hand. No file of a copy
-is laid into a data directory that stands. Status 0 behind a put-back says nothing of the blob store where single files
-were laid.
+is laid into a data directory that stands. Status 0 of `tod status` behind a put-back says nothing of the blob store where
+single files were laid.
 
 A copy is written to a name that is absent. Before the copy in point 2 or 4, check the destination's parent directory
 for the name itself: `test ! -e` also passes for a dangling symbolic link. If the name exists, leave it alone and take
