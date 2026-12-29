@@ -6,7 +6,10 @@ use tod_core::ports::failure_bundles::finding;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, SubjectId};
 use tod_intake_spool::IntakeSpool;
+use tod_sim::bundle::Bundle;
+use tod_sim::report::FailureId;
 
+use crate::bundles;
 use crate::configured::{self, Door, Phase};
 use crate::intake_paths::held_key;
 use crate::support::{self, Case, START, StoreClock};
@@ -257,4 +260,28 @@ fn keyed(name: &str, arrival: &Arrival) -> Arrival {
     let key = DeliveryKey::new(&key).expect("a key");
     let (kind, payload) = (arrival.kind().clone(), arrival.payload().to_vec());
     Arrival::new(key, kind, Vec::new(), payload)
+}
+
+#[test]
+fn a_bundle_of_the_simulation_stands_under_triage_with_its_sender_s_key_and_its_file_s_finding() {
+    const BUILD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SEED: u64 = 9_007_199_254_740_993;
+    let failure = FailureId::Clause("I6.c".to_owned());
+    let bundle = Bundle::new(BUILD, "sim::i6::case", SEED, &failure).expect("a bundle");
+    let (_, envelope) = bundles::envelope(&bundle, &bundle.name);
+    let (case, clock) = (Case::new("start-bundle"), StoreClock::at(START));
+    let (stored, layout, body) = (Stored::default(), case.layout(), envelope.clone());
+    let read = Arc::clone(&stored);
+    let phase: Phase<'static> = Box::new(move |door: &Door| {
+        door.accept(body.as_bytes());
+        let found = ["triage", "intake"].map(|source| (source, appended(&layout, source)));
+        read.lock().expect("the case's rows").extend(found);
+    });
+    configured::served(&case, &clock, "fixed", configured::names(), vec![phase]).finish();
+    case.finish();
+    let found = finding(BUILD, SEED, "sim::i6::case I6.c").expect("a finding");
+    assert_eq!(format!("{found}.json"), bundle.name);
+    let arrival = arrival(&("bundle", envelope, "triage", vec![found]), true);
+    let stored = stored.lock().expect("the case's rows");
+    assert_eq!(*stored, [("triage", vec![arrival]), ("intake", vec![])]);
 }
