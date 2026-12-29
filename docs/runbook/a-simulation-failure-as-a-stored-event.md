@@ -6,9 +6,7 @@ One failing run of the repository's simulation is to be shown as one stored even
 in each region. This page is a proof and no recovery. It holds eight acts, taken in the order 1 to 5, then 7, 8 and 6:
 act 6 reads a copy of the stopped root, behind every send.
 
-**No act of this page is played.** Each act says so until the play writes its reads there. The decision file
-`docs/decisions/636-a-page-of-eight-acts-carries-one-failing-run-to-a-stored-eve.md` names the two drafts that the
-page's lines were read on.
+**No act of this page is played.** Each act says so until the play writes its reads there.
 
 - *The producer* is the pair of flags `--bundles` and `--build` of `tod-sim`
   (`docs/decisions/634-a-failed-run-of-the-simulation-leaves-one-bundle-file-named.md`).
@@ -129,7 +127,8 @@ every model call: the loop of a paused store takes arrivals in and claims no tas
    the feature `agent`, and its environment holds the agent's names
    (`docs/decisions/550-the-agent-s-names-the-construction-site-and-its-working-figu.md`).
 2. Start the unit by step 7 and read it as started healthy. This start makes the root. Then set `data`.
-3. Stop the unit by step 1. Pause the stopped root, and start the unit again by step 7:
+3. Stop the unit by step 1. Pause the stopped root, and start the unit again by step 7. Say no pause through the front:
+   one that reaches another root would pause that root.
 
        env -u TOD_FRONT_FOR tod pause "${data:?}"
 
@@ -292,7 +291,9 @@ The bundle file in the sender's directory, the event file at the sender and the 
 
 ## What was measured
 
-Nothing of the play. *Read ahead of it,* on 29 December 2026 on one host (aarch64, `sqlite3` 3.40.0, `b3sum` 1.8.9):
+Nothing of the play. The lines of the producer were read at `247a2bdeeb09`, those of the carry word at `851c01b6bb7a`,
+each the head of an open draft, and every other line at `bafeda5c614d`. *Run ahead of the play,* on 29 December 2026 on
+one host (aarch64, `sqlite3` 3.40.0, `b3sum` 1.8.9):
 
 - **The lines of act 1:** `git apply --check` took the producer's four files on the tree of the commit that `commit` names.
   The copy was not built.
