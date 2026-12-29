@@ -1009,3 +1009,36 @@ fn the_goal_file_says_where_the_record_stands_and_that_its_values_are_a_sender_s
         assert!(goal.contains(clause), "{clause}");
     }
 }
+
+#[test]
+fn a_task_whose_scope_reads_another_set_than_its_own_compartment_is_not_launched() {
+    let service = Service::new("start-launch-reads-own");
+    let layout = service.0.layout();
+    let (own, id) = (CompartmentId::of(scope()), scope());
+    let further = ScopeId::mint(AT, 2).expect("a time inside the id range");
+    let further = CompartmentId::of(further);
+    let sets: [&[CompartmentId]; 4] = [&[own, further], &[further], &[], &[own]];
+    let launched = sets.map(|reads| {
+        let stores = stored(&["private"], STORED);
+        let row = stores.0.get(&Key::Scope(id)).expect("a read");
+        let row = row.expect("the scope's row");
+        let (version, Record::Scope(mut scope)) = (row.version(), row.into_record()) else {
+            panic!("a scope");
+        };
+        let sink = Authority::empty().with_publish(self::id("private"));
+        scope.authority = reads.iter().copied().fold(sink, Authority::with_read);
+        let put = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        stores.0.commit(put).expect("the changed scope");
+        let launcher = launcher_over(configured::names(), &layout, stores);
+        let launched = launcher.launch(task()).map(drop);
+        let made = service.places().map(|place| place.exists());
+        assert_eq!(made, [launched.is_ok(); 3], "{reads:?}");
+        launched
+    });
+    let refused = Err(Unlaunched::ReadGrant);
+    assert_eq!(
+        launched,
+        [refused.clone(), refused.clone(), refused, Ok(())]
+    );
+    service.finish();
+}

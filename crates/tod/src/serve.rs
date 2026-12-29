@@ -14,7 +14,10 @@ pub mod layout;
 pub mod peer;
 #[cfg_attr(
     not(all(feature = "host-os", feature = "listener-https")),
-    allow(dead_code, reason = "`wire` alone reads the stored projects")
+    allow(
+        dead_code,
+        reason = "`wire` and `served` alone compare the stored projects"
+    )
 )]
 pub mod projects;
 pub mod replace;
@@ -283,12 +286,14 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
 ///
 /// If `args::parse` fails, `entry` attempts to write `args::USAGE` to stderr and returns 2 before accessing
-/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::new` fails, `entry` returns the status
-/// of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
+/// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::for_projects` fails, `entry` returns the
+/// status of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
 /// `Reason::Stores` and returns the status of `down`.
+/// When `args.projects` is nonempty and `Stepper::list_projects` fails, `entry` passes the error to `down` via
+/// `wire::at_records` and returns the status from `down`.
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
@@ -358,7 +363,9 @@ fn served(
         (made.on_ready)(host.wake.clone());
         made.policy
     });
-    let mut stepper = match Stepper::under(ports.clone(), runner, policy) {
+    let sources = args.projects.iter().map(projects::Project::source);
+    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, sources.collect())
+    {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);
@@ -369,6 +376,10 @@ fn served(
         }
     };
     stepper.jobs = jobs;
+    let named = !args.projects.is_empty();
+    if named && let Err(found) = stepper.list_projects() {
+        return down(&mut health, wire::at_records(wired.layout.data(), found));
+    }
     let settled = if wired.listener.wired() {
         Status::Healthy
     } else {
@@ -385,7 +396,7 @@ fn served(
     let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
     let (clock, entropy) = (ports.clock.clone(), ports.entropy.clone());
     let settled_flag = Arc::new(AtomicBool::new(false));
-    let handler = endpoints::handler(Endpoints {
+    let endpoints = Endpoints {
         producer: wired.producer,
         spool: wired.opened.spool.clone(),
         wake: host.wake,
@@ -395,7 +406,8 @@ fn served(
         root: root.to_path_buf(),
         sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled_flag.clone(),
-    });
+    };
+    let handler = endpoints::handler_for(endpoints, wired.projects);
     let address = wired.listener.address();
     let serving = match wired.listener.serve(handler) {
         Ok(serving) => serving,
@@ -406,16 +418,26 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
-    if !args.projects.is_empty()
-        && let Err(found) = projects::gain_locked(records, (&*clock, &*entropy), &args.projects)
-    {
-        return down(&mut health, wire::at_records(wired.layout.data(), found));
+    let mut roster_changed = false;
+    if named {
+        match projects::gain_roster_locked(records, (&*clock, &*entropy), &args.projects) {
+            Ok(roster) => {
+                roster_changed = roster != stepper.stored;
+                stepper.stored = roster;
+            }
+            Err(found) => return down(&mut health, wire::at_records(wired.layout.data(), found)),
+        }
     }
     if let Err(error) = health.write(settled) {
         return said(rooted(wired.layout.health().display(), error));
     }
-    settled_flag.store(true, Ordering::Release);
-    board.post(&stepper, &health);
+    if roster_changed {
+        board.post(&stepper, &health);
+        settled_flag.store(true, Ordering::Release);
+    } else {
+        settled_flag.store(true, Ordering::Release);
+        board.post(&stepper, &health);
+    }
     let receipt = announcer.release();
     let status = run::run(
         stepper,

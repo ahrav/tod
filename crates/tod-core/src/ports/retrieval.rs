@@ -2096,6 +2096,47 @@ mod tests {
     }
 
     #[test]
+    fn a_lag_that_omits_a_delete_serves_the_write_before_it_as_behind() {
+        let port = InMemoryRetrieval::default();
+        let who = identities()[0];
+        let bind = request(who, &[1], &["notes"], &[Operation::Read]);
+        let BindAnswer::Bound(offer) = port.bind(&bind).2 else {
+            panic!("expected a binding")
+        };
+        let bound = bind.take(offer).unwrap();
+        let entry = |key: &str| super::Entry {
+            workspace: who.workspace(),
+            source: source("notes"),
+            key: MemoryKey::new(key).unwrap(),
+            content: Content::new(b"text".to_vec()),
+            readers: [who.principal()].into(),
+            provenance: Provenance::new("notes").unwrap(),
+        };
+        let (gone, kept) = (entry("gone"), entry("kept"));
+        port.record(gone.clone());
+        let revision = port.record(kept.clone());
+        port.delete(who.workspace(), gone.source, gone.key);
+        port.fault(who.workspace(), source("notes"), super::Fault::Lag);
+        let read = ReadRequest {
+            call: call(2, 100),
+            binding: bound.id().clone(),
+            source: kept.source,
+            key: kept.key,
+            expected: revision.clone(),
+        };
+        assert_eq!(
+            port.read(&read).2,
+            ReadAnswer::Content(Served {
+                content: kept.content,
+                revision,
+                provenance: kept.provenance,
+                freshness: Freshness::Behind(View::new("v2").unwrap())
+            }),
+            "the lag omits the delete, the third of three writes, and serves the second as behind"
+        );
+    }
+
+    #[test]
     fn accept_names_the_call_and_the_binding_then_the_version_then_the_deadline() {
         let [identity, ..] = identities();
         let asked = request(identity, &[1, 2], &["notes"], &[Operation::Find]);
@@ -2253,6 +2294,15 @@ mod tests {
         assert_eq!(asked.take(granted), None, "RC-2 row 5: a source not asked");
     }
 
+    #[test]
+    fn a_binding_states_the_version_it_was_made_at() {
+        let asked = request(identities()[0], &[1, 2], &["notes"], &[Operation::Find]);
+        for version in [1, 2] {
+            let bound = binding(&asked, "b-7", version).unwrap();
+            assert_eq!(bound.version(), version);
+        }
+    }
+
     macro_rules! bounds {
         ($($name:ident),+) => {$({
             let max = $name::MAX_LEN;
@@ -2364,6 +2414,41 @@ mod tests {
         assert!(
             message.contains("Content(") && !message.contains(marker),
             "RC-9 row 2: {message}"
+        );
+    }
+
+    #[test]
+    fn each_debug_text_names_its_type_or_variant_and_the_fields_it_shows() {
+        let (content, revision) = (Content::new(b"text".to_vec()), Revision::new("r1").unwrap());
+        let claim = ClaimId::mint(Timestamp::from_millis(1), 1).unwrap();
+        let memory = Hit::Memory(
+            source("notes"),
+            MemoryKey::new("style").unwrap(),
+            revision.clone(),
+        );
+        let served = Served {
+            content: content.clone(),
+            revision,
+            provenance: Provenance::new("notes").unwrap(),
+            freshness: Freshness::Unstated,
+        };
+        let refused = BindAnswer::Refused(super::Refusal::Scope);
+        let shown = [
+            format!("{content:?}"),
+            format!("{:?}", Hit::Record(Key::Claim(claim), 3)),
+            format!("{memory:?}"),
+            format!("{served:?}"),
+            format!("{:?}", Reply::bind(call(1, 100).id, refused)),
+        ];
+        assert_eq!(
+            shown,
+            [
+                "Content(4 bytes)",
+                "Record(.., 3)",
+                r#"Memory(SourceName("notes"), .., Revision("r1"))"#,
+                r#"Served(Content(4 bytes), Revision("r1"), Unstated, ..)"#,
+                "Reply(CorrelationId(1), ..)",
+            ]
         );
     }
 
@@ -2502,6 +2587,28 @@ mod tests {
             records,
             files: vec![("fixture".into(), file)],
         }
+    }
+
+    #[test]
+    fn playback_keeps_the_case_bits_when_the_call_ordinal_reaches_bit_32() {
+        let set = playback_set(serde_json::json!([{"id":"b"}]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        play.calls = u128::from(u32::MAX);
+        let id = play.call(set.steps().next().unwrap()).id;
+        assert_eq!(u128::from_be_bytes(id.to_bytes()), 1 << 32);
+    }
+
+    #[test]
+    #[ignore = "case 1 reuses its first request id at call 2^32 + 1"]
+    fn playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32() {
+        let set = playback_set(serde_json::json!([{"id":"b"}]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        let step = set.steps().next().unwrap();
+        let first = play.call(step).id;
+        play.calls = 1 << 32;
+        assert_ne!(play.call(step).id, first);
     }
 
     #[test]

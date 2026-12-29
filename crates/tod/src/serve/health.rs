@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
+use tod_core::records::SourceId;
 
 use super::Stops;
 use super::args::Region;
@@ -419,6 +421,15 @@ struct Document<'a> {
     passes: u64,
     sources: Vec<Source<'a>>,
     gate: Gate,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<Project<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct Project<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    source: Source<'a>,
 }
 
 #[derive(serde::Serialize)]
@@ -433,6 +444,23 @@ struct Source<'a> {
     unread: Option<u64>,
     pending_after_ms: Option<u64>,
     old_work: Option<bool>,
+}
+
+impl<'a> Source<'a> {
+    fn of(source: &'a str, figures: &Figures) -> Self {
+        Self {
+            source,
+            state: figures.state,
+            accepted: figures.accepted,
+            pending: figures.pending,
+            oldest_pending_age_ms: figures.oldest_pending_age_ms,
+            append_failure_kind: figures.append_failure_kind,
+            append_failure_age_ms: figures.append_failure_age_ms,
+            unread: figures.unread,
+            pending_after_ms: figures.pending_after_ms,
+            old_work: figures.old_work,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -454,10 +482,14 @@ impl HealthDocument {
 impl HealthFile {
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
-        self.listing(&[(route::Source::Held, *figures)])
+        self.listing(&[(route::Source::Held, *figures)], &[])
     }
 
-    pub(super) fn listing(&self, sources: &[(route::Source, Figures)]) -> HealthDocument {
+    pub(super) fn listing(
+        &self,
+        sources: &[(route::Source, Figures)],
+        projects: &[(&str, &SourceId, Figures)],
+    ) -> HealthDocument {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
         let reason = reason(status, self.written);
@@ -476,22 +508,19 @@ impl HealthFile {
             paused: figures.paused,
             leases_held: figures.leases_held,
             passes: figures.passes,
-            sources: Vec::from_iter(sources.iter().map(|(source, figures)| Source {
-                source: source.name(),
-                state: figures.state,
-                accepted: figures.accepted,
-                pending: figures.pending,
-                oldest_pending_age_ms: figures.oldest_pending_age_ms,
-                append_failure_kind: figures.append_failure_kind,
-                append_failure_age_ms: figures.append_failure_age_ms,
-                unread: figures.unread,
-                pending_after_ms: figures.pending_after_ms,
-                old_work: figures.old_work,
-            })),
+            sources: Vec::from_iter(
+                sources
+                    .iter()
+                    .map(|(source, figures)| Source::of(source.name(), figures)),
+            ),
             gate: Gate {
                 refused_direct: figures.refused_direct,
                 refused_verified: figures.refused_verified,
             },
+            projects: Vec::from_iter(projects.iter().map(|(name, source, figures)| Project {
+                name,
+                source: Source::of(source.as_str(), figures),
+            })),
         };
         HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
     }
@@ -500,7 +529,7 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    route: Arc<std::sync::Mutex<[Route; 2]>>,
+    route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
 }
@@ -511,7 +540,8 @@ struct Route {
     since_ms: Option<u64>,
 }
 
-type Failure = (Option<PortErrorKind>, Option<u64>);
+/// `Failure` pairs one source's `kind` with its `since_ms` timestamp, in that order.
+pub type Failure = (Option<PortErrorKind>, Option<u64>);
 
 impl Shown {
     #[must_use]
@@ -526,19 +556,20 @@ impl Shown {
 
     /// Both return values reflect the same route snapshot.
     #[must_use]
-    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
-        let route = held(&self.route)[route::Source::Held as usize];
+    pub fn failure(&self, source: &SourceId) -> Failure {
+        let route = held(&self.route).get(source).copied().unwrap_or_default();
         (route.kind, route.since_ms)
     }
 
-    pub(super) fn fail(&self, source: route::Source, kind: Option<PortErrorKind>) {
-        held(&self.route)[source as usize].kind = kind;
+    pub(super) fn fail(&self, source: &SourceId, kind: Option<PortErrorKind>) {
+        held(&self.route).entry(source.clone()).or_default().kind = kind;
     }
 
     /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
     /// `route.kind` is `None`, `sample` clears `route.since_ms`.
-    pub(super) fn sample(&self, source: route::Source, at_ms: Option<u64>) -> Failure {
-        let route = &mut held(&self.route)[source as usize];
+    pub(super) fn sample(&self, source: &SourceId, at_ms: Option<u64>) -> Failure {
+        let mut routes = held(&self.route);
+        let route = routes.entry(source.clone()).or_default();
         route.since_ms = route.kind.and(route.since_ms.or(at_ms));
         (route.kind, route.since_ms)
     }

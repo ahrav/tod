@@ -19,7 +19,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   stands on another file system, the process's mask holds no bit of 0700, the process holds no file size limit, its
   hard limit of core files is above 1 byte, `/proc` is mounted without `hidepid`, `/proc/sys/fs/leases-enable` reads 1
   and the process holds no capability: the cases of `tod load concurrent` run the service's set-up on the host's own
-  reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, one case runs it under `/dev/shm` to read the
+  reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, the cases of the target `measures` of `tod` that
+  gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, so
+  `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where that directory stands on XFS, one
+  case runs the set-up under `/dev/shm` to read the
   refusal of a directory off XFS, two cases read the core limit that a start lowers, one case reads the state of a child
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with
@@ -58,6 +61,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
   the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
   agent configuration behaves as in the default build
+- `cargo nextest run --locked -p tod --no-default-features --lib`, the library's own cases in a build with no feature,
+  among them those of the launch's read of the stored projects, which each build makes
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`
