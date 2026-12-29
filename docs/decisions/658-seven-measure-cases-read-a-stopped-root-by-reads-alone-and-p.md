@@ -228,9 +228,26 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 ## The ruling
 
-As built: the form goes to the decision panel at the draft, by the lead. Its named points are the member `absent`, the
-first run in the place of a claim's time, the pauses and stops, what a first burst reaches, the refusals, the changed
-landed lines and the two limits. The other form of the limits is 409,600,000 bytes, the budget of the bench measure
-`hot_bytes` for both stores together. The fixed mix fills 382,185,472 of it, and no reading of a store stands behind it.
+The decision panel ruled on 29 December 2026, on the form as built at `19a8c7d96c6b`: the seven values are admitted as built.
+The points of the ruling stand in the order of the pull request's description:
 
-The ruling with its date is added here ahead of the ready mark.
+1. A record kind that the root does not hold reads 0 with the member `absent`. A root that holds a claim is refused.
+2. The first run stands in the place of a claim's time.
+3. A pause and a stop count as waits. A task that was bound ahead of a pause and not yet claimed waits through it, up to the
+   last stored event, also where the pause still stands at the stop. An event with no correlation that is taken in under a
+   standing pause has no task and gives no wait.
+4. An ordinary first burst reaches the bounds of both values of the waits with nothing wrong.
+5. An unclaimed task waits to the last stored event, and no value reads the time of the stop.
+6. The two limits are the lengths under "The two limits". The other form was 409,600,000 bytes, the budget of the bench measure
+   `hot_bytes` for both stores together. The fixed mix fills 382,185,472 of it, and no reading of a store stands behind it.
+7. The printed line, the refusals and the changed landed lines stand as this file has them.
+
+The panel read point 3 in words that left out the task bound ahead of a standing pause. The words were corrected behind the
+ruling, and the reading of a pause is the one that the panel admitted.
+
+**A grade decides nothing by itself.** A grade of an entry measure opens no package and passes no milestone by itself, since a
+ruling of the panel stands behind each.
+
+**A day of few tasks gives its longest wait.** With fewer than twenty counted tasks in the window, the rank `ceil(0.95 n)` is
+`n`, so `contention_delay_s` is the longest wait of them. The printed line does not say so. A member with the count of those
+tasks would take the reader, its mount and the module `measure` past their bound of 320 lines of code.
