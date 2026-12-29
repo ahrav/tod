@@ -33,16 +33,17 @@ only where the record names every program that can reach the root and each of th
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
 
-- The first word at status 0 changes files of `<data>` (played; the row "`tod status` on a stopped root" of the first
-  procedure names them).
+- The first word at status 0 that opens the stores changes files of `<data>` (played with `tod status`; the row
+  "`tod status` on a stopped root" of the first procedure names them). `tod check` opens no store and changes none.
 - Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` an earlier build had emptied
   the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
-  A copy taken then holds less than one taken ahead of the first word. A build that judges the cursor ahead of the
-  spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line, for the cursor of
-  `intake` and for that of `triage`. The line names no source, and the act is the same for both: the copy aside, then the
-  stop. A word or a start of an earlier build on that root empties the spool's log all the same. A later refusal of the
-  build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by then the spool's log
-  is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file keep their bytes.
+  A copy taken then holds less than one taken ahead of the first word that opens the stores. A build that judges the
+  cursor ahead of the spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line,
+  for the cursor of `intake` and for that of `triage`. The line names no source, and the act is the same for both: the
+  copy aside, then the stop. A word or a start of an earlier build on that root empties the spool's log all the same. A
+  later refusal of the build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by
+  then the spool's log is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file
+  keep their bytes.
 
 ## 2. The copy
 
@@ -77,7 +78,8 @@ a fed root. "Set the names" of the first procedure says what to do where the she
 - **Status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
   write it down, and take points 1 and 2 again.
 - **Any other end,** or a word or a start that ran between the copy and this command: stop, and keep the copy. Behind
-  the first word this command tells nothing of it: it then ended at status 1 on a copy that had read status 0 (played).
+  the first word that opens the stores this command tells nothing of it: it then ended at status 1 on a copy that had read
+  status 0 (played).
 
 Write into the deployment's record, for step 6: the two ends of point 1, the status and the path of the copy, the end of
 its flush, and the end of this command with its time. For as long as the copy is kept, write down there each `tod pause`,
@@ -102,8 +104,8 @@ configuration loaded by the manager. If the record does not identify it, stop. U
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-- **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
-  check 1 of step 5 alone looks for a damaged page.
+- **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy: check 1
+  of step 5, and `tod check` on the record store, alone look for a damaged page.
 - **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. A line that holds
   `are not of one life` takes the first procedure from its start. In these three cases begin here again at point 1, with
   a new `at` and a record of its own, ahead of a further word:
@@ -150,8 +152,19 @@ Then, as the user that the service runs as:
 
 Good end: status 0. Any other end: stop. The last directory is the mark of step 6, act 1: while it stands, a start and
 `tod status` on this root are refused. It bars no start that was under way ahead of it, and a restart of the host ahead of
-the good end of the flush can lose it. Where the host restarted ahead of step 7, take step 1 on both units, lay the mark
-again where it is gone, record the path as discarded, and take this point again with another `<new>`.
+the good end of the flush can lose it. Write into the deployment's record when you lay the mark and when you take it away:
+the rule of the next paragraph reads that record.
+
+**Where the host restarted** behind this command and ahead of step 7 (not played), take step 1 on both units, and keep
+whatever starts either of them held off. Then lay the mark again by the command that `tod check` below gives for it, and
+read its end:
+
+- **`File exists`, and the deployment's record shows that the mark was laid once and never taken away, and no start on this
+  root:** record the path as discarded, and take this point again with another `<new>`.
+- **Status 0, or `File exists` with any other record:** a start can have run on this root. So it is where the restart lost the
+  mark, where you had taken it away ahead of the restart, also where it stands again, and where the record shows a start or
+  cannot show that the mark stayed in place. Act as at status 3 of `tod check` below.
+- **Any other end:** keep the root, stop with both units held off, and take no further copy.
 
 Then take point 2 on `"$new/var/tod"`. Open the flush session by
 `: "${new:?}" && xfs_io -r "$new/var/tod"`, with `new` set in that terminal first. For the room, compare
@@ -168,8 +181,90 @@ other end: stop.
 
     : "${new:?}" && rmdir "$new/var/tod/restoring"
 
-This name holds no time: where point 2, step 3 or point 3 asks for a new `at`, record the path as discarded, leave its
-mark standing or lay it again where it is gone, and take this point again with another `<new>`.
+Where `<new>` is to serve (below), say `tod check` on the new data directory between the mark's removal and the start, and
+ahead of every word that opens the stores. Use the `tod` that the new unit starts, by the path that its own unit
+configuration names (these lines are not played):
+
+    tod check "${new:?}/var/tod/data"
+
+It prints nothing until it ends, and it keeps the root's lock for its whole time. Let it end: no time counts as hung. Read
+at `7b9af6d35b9f` on a warm cache, the word took 4.2 ms over 3,007 rows, 10.8 ms over 10,007, 29 ms over 30,007 and 5.9 s
+over 2,620,515 (1.0 GB), and 11.5 s on a copy written with direct output. Its memory grows with the rows of the record
+store: the peak was 3.9 MB at 10,007 rows, 5.9 MB at 30,007 and 263 MB at 2,620,515, about 100 bytes for each row more. Each
+figure is a reading of one host and no bound.
+
+An end by a signal, whatever the shell prints for it, is no verdict on the root: take it as any other end below. At every
+end write the status and the whole line into the deployment's record. This command lays the mark again where an end below
+asks for it, once the new unit is stopped:
+
+    : "${new:?}" && mkdir "$new/var/tod/restoring"
+
+Good end: status 0. Where it answers `File exists`, an entry stands at that name already and is the mark: leave it as it is.
+At either of the two, make the entry durable, and read the end of this command too (neither of the two was played here):
+
+    : "${new:?}" && xfs_io -r -c fsync "$new/var/tod"
+
+Good end: status 0 with no line. Behind it the mark outlasts a restart of the host; ahead of it a restart can bring this
+root back with no mark. Go on then with the act that sent you here. The mark bars no start that was under way ahead of it,
+so whatever starts the new unit stays held off beside it. Any other end of either command, `No such file or directory` for a
+lost `var/tod` among them: keep both units held off, record the path and the end, and take no further copy until whoever
+owns the deployment has answered, since nothing shows that this root has a mark that lasts.
+
+- **Good end:** status 0 with one line that opens with `check records=whole`. The word changed no file. Status 0 says that
+  the record store's trees are whole and does not say that a start admits the root. Go on with `tod status` below.
+- **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
+  Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
+  of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
+  have run there. Keep the directory, and keep both units stopped, with whatever starts them held off. Hand the path to
+  whoever owns the deployment. Only once they have accounted for what that root may have taken in and run, take this point
+  again with another `<new>`.
+- **`tod check: not judged: layout <n>`,** or a `tod` of the new unit that holds no such word, which answers at status 2
+  with a line that opens with `usage: tod status`: this read is no gate for the root. Record the line, and that the word did
+  not walk the record store: the read back above stands, and behind the line on the layout the comparison of each main file
+  with its log too. Go on with `tod status` below.
+- **Any other end:** stop the new unit by step 1, since a start that waited for the lease can have come up behind the word,
+  and write down the first reading of that step (not played behind this word). It shows the unit at one instant, and does not
+  show that no start ran. Then lay the mark again, and stop. The mark was away, so record the path as a root that a start may
+  have run on, and not as a discarded copy, with that reading and the time of this end. Hand it over as at status 3, with
+  both units stopped and whatever starts them held off.
+
+  Two ends of the reads across the stores, which a later ticket adds behind the walk, come to this branch too (neither is
+  played): a line of the word with `serves=0`, and a delivery that a sender records as acknowledged ahead of the copy and
+  that this root lacks.
+
+  Where the line is `tod check: not judged: a rollback journal`, `tod status` on a root with no mark names the same fault by
+  one of three texts, by the store that the journal stands beside: the record store, a compartment or the spool (read at
+  `7913a4c131c1` on a scratch root, with a journal of mode 0600, and in no play):
+
+      tod status: the stores did not open: stores: <data>: the record store's adapter refused the store: refuse a rollback journal beside the store file failed: other error, code 0
+      tod status: the stores did not open: stores: <data>/blobs: the blob of no bytes does not read back: refused: the compartment's file: Unsupported { check: "refuse a rollback journal" }
+      tod status: the stores did not open: spool: <data>/spool: find the spool file without a rollback journal failed with code 0
+
+Step 6 of the first procedure says what the good end of this word leaves unread. It judges the record store alone, and
+nothing across the stores and the sink. A copy taken under a running service can differ there and pass, so point 5 holds
+whatever this word reads.
+
+Behind the good end of `tod check`, and behind its end that is no gate, say `tod status` on the new data directory, by the
+same `tod`, as step 6 does on a laid root (not played behind `tod check`):
+
+    env -u TOD_FRONT_FOR tod status "${new:?}/var/tod/data"
+
+It compares each main file with its log as a start does, and opens the stores (`judge_as_found`,
+`crates/tod/src/serve/setup.rs`). Its first run at status 0 folds the logs, so from then on the root is no longer as laid, and
+the read back above tells nothing of it. Write its status and its lines into the deployment's record.
+
+- **Good end:** status 0. Go on with "Which root serves".
+- **The line of step 5 that names the pending layout steps:** the store loses nothing at this refusal, and the act is a
+  start. Go on with "Which root serves". Where `<new>` serves, act as step 6 says at that line, with the names set for
+  `<new>` as the start below has them: check 1 of step 5 to its good end first, then the one start. A bad end of that check
+  is any other end here, and so is this line where step 6 counts it as one.
+- **Any other end,** status 3 among them: act as at any other end of `tod check` above.
+
+The name `<new>/var/tod/data` holds no time: where point 2, step 3 or point 3 asks for a new `at`, take step 1 on both
+units. Record the path as discarded only where its mark stood throughout, by the deployment's record, and that record shows
+no start on this root: leave the mark standing then, and take this point again with another `<new>`. Where the mark was away
+at any time, or the record shows a start or does not say, a start can have run on this root: act as at status 3 of
+`tod check` above.
 
 **Which root serves.** The two roots hold one state at the copy. Where both serve, an unfinished task can run in both, and
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
@@ -195,8 +290,8 @@ this start" of step 7.
 
 ## 5. A copy that is discarded
 
-A copy taken under a running service is discarded, whatever `tod status` reads on it, and so is one that points 2 to 4
-discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its mark stays.
+A copy taken under a running service is discarded, whatever `tod status` or `tod check` reads on it, and so is one that
+points 2 to 4 discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its mark stays.
 
 The stop ahead of the copy is the one guard of the copy, its flush and its read back. The lease of the command keeps the
 service and a word of `tod` off while `cp` runs, and no other program (step 3).
@@ -282,7 +377,10 @@ ran the service's library entry by a test program of their own.
   healthy with 40 of 960 named blobs absent and no line. The first procedure's row "Five failed layings", at
   `7ca134c7b9d6`.
 
-**Not played:** the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of the holders with root's
-rights; a host restart; a kill; a refusal at the word of point 3, one that holds `are not of one life` among them, and the
+**Not played:** `tod check` and its ends, with the first reading of step 1 and the `tod status` of point 4 behind it; the two
+commands that lay a mark again and make it durable; the rule of a host restart at the mark of a new root; the lines of points
+1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of
+the holders with root's rights; a host restart; a kill; a refusal at the word of point 3, one that holds
+`are not of one life` among them, and the
 acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read
 back on a fed root; the room that a kept copy by reference takes later.
