@@ -130,6 +130,7 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_REGION_UNITS"),
                 std::env::var_os("TOD_PRICE_IN"),
                 std::env::var_os("TOD_PRICE_OUT"),
+                std::env::var_os("TOD_PROJECTS"),
             ];
             return ExitCode::from(tod::serve::start(words, &root, values, agent));
         }
