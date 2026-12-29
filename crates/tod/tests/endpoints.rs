@@ -40,6 +40,8 @@ use support::{Case, LINE, PRINCIPAL, START, StoreClock, declared, post};
 
 #[path = "endpoints/facts.rs"]
 mod facts;
+#[path = "endpoints/pages.rs"]
+mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
 
@@ -305,6 +307,15 @@ impl Read for Upload {
 type Script = Arc<Mutex<Option<Upload>>>;
 type Scripted = (Upload, tod_listener_https::Code, Vec<u8>);
 
+#[derive(Clone)]
+struct Turned(Arc<Mutex<std::time::Instant>>);
+
+impl Turned {
+    fn advance(&self, millis: u64) {
+        *self.0.lock().expect("the clock") += std::time::Duration::from_millis(millis);
+    }
+}
+
 struct Served {
     serving: Option<Serving>,
     address: SocketAddr,
@@ -316,6 +327,7 @@ struct Served {
     health: HealthFile,
     board: Board,
     calls: Calls,
+    turned: Turned,
     hold: Hold,
     reads: Receiver<(u64, u64)>,
     settled: Arc<AtomicBool>,
@@ -363,6 +375,11 @@ impl Served {
             calls: calls.clone(),
         });
         let settled = Arc::new(AtomicBool::new(true));
+        let turned = Turned(Arc::new(Mutex::new(std::time::Instant::now())));
+        let (mut sink, read) = (Sink::new(&layout, &opened), turned.clone());
+        let made = std::time::Instant::now();
+        assert!((sink.clock)() >= made, "the shipped clock runs");
+        sink.clock = Arc::new(move || *read.0.lock().expect("the clock"));
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
             spool: Arc::clone(&opened.spool),
@@ -371,7 +388,7 @@ impl Served {
             shown: board.shown.clone(),
             ports,
             root: case.root().to_path_buf(),
-            sink: Sink::new(&layout, &opened),
+            sink,
             settled: Arc::clone(&settled),
         });
         let hold: Hold = Arc::default();
@@ -419,6 +436,7 @@ impl Served {
             health,
             board,
             calls,
+            turned,
             hold,
             reads,
             settled,
@@ -1585,11 +1603,25 @@ mod ep_13_reports_complete_lines {
 
     fn reports(served: &Served) -> serde_json::Value {
         let document = support::document(&served.exchange(&get("/v1/reports")));
-        assert_eq!(members(&document), ["facts", "reports", "v"]);
+        assert_eq!(
+            members(&document),
+            ["cutoff", "facts", "next", "reports", "v"]
+        );
         document
     }
 
     pub(super) fn listed(lines: &[&[u8]], facts: &[&str]) -> Vec<u8> {
+        let bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+        page(lines, facts, (lines.len(), bytes), "null")
+    }
+
+    pub(super) fn page(
+        lines: &[&[u8]],
+        facts: &[&str],
+        (count, bytes): (usize, usize),
+        next: &str,
+    ) -> Vec<u8> {
+        let totals = format!(r#"],"cutoff":{{"lines":{count},"bytes":{bytes}}},"next":{next}}}"#);
         let lines = lines.join(&b","[..]);
         let facts = facts.join(",");
         [
@@ -1597,7 +1629,7 @@ mod ep_13_reports_complete_lines {
             &lines,
             br#"],"facts":["#,
             facts.as_bytes(),
-            b"]}",
+            totals.as_bytes(),
         ]
         .concat()
     }
@@ -2246,7 +2278,10 @@ mod the_posts_wait_for_the_settled_write {
         let listed = support::exchange(address, &client, &get("/v1/reports"));
         assert_eq!(
             support::document(&listed),
-            serde_json::json!({"v": 1, "reports": [], "facts": []})
+            serde_json::json!({
+                "v": 1, "reports": [], "facts": [],
+                "cutoff": {"lines": 0, "bytes": 0}, "next": null,
+            })
         );
         child.feed(b"pass\n");
         let line = line_of(&mut child, tod::serve::STARTED);

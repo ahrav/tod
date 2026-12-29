@@ -45,6 +45,7 @@ fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_it
     let (case, clock) = (Case::new("start-crossing"), StoreClock::at(START));
     let (keys, read) = (support::keys(), Arc::new(Mutex::new(None)));
     let (client, reports) = (Client::new(&keys), Arc::clone(&read));
+    let store = clock.clone();
     let phases: Vec<Phase<'static>> = vec![
         Box::new(|door: &Door| {
             for body in [HELD, BUNDLE] {
@@ -52,6 +53,7 @@ fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_it
             }
         }),
         Box::new(move |door: &Door| {
+            store.advance(1);
             *reports.lock().expect("the answer") = Some(door.reports());
         }),
     ];
@@ -117,11 +119,13 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
         Box::new(move |door: &Door| door.accept(envelope.as_bytes()))
     });
     let mut phases: Vec<_> = posts.collect();
+    let (case, clock) = (Case::new("start-two-failures"), StoreClock::at(START));
+    let store = clock.clone();
     phases.push(Box::new(move |door: &Door| {
+        store.advance(1);
         *reports.lock().expect("the answer") = Some(door.reports());
     }));
 
-    let (case, clock) = (Case::new("start-two-failures"), StoreClock::at(START));
     let keys = support::keys();
     let client = Client::new(&keys);
     let wait = configured::wait(&keys, phases);

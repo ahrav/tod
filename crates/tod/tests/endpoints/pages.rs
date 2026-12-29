@@ -1,0 +1,439 @@
+use super::ep_13_reports_complete_lines::{listed, page};
+use super::facts::{deliver, entry, fact, key, lines, operation, put, task};
+use super::*;
+use tod_core::records::Operation;
+
+fn asked(query: &str) -> Vec<u8> {
+    get(&format!("/v1/reports{query}"))
+}
+
+fn read(served: &Served, query: &str) -> (Vec<u64>, (u64, u64), Option<String>) {
+    let document = support::document(&served.exchange(&asked(query)));
+    let listed = document["reports"].as_array().expect("a list");
+    let facts = document["facts"].as_array().expect("a list");
+    assert_eq!(listed.len(), facts.len(), "one fact a line");
+    let numbers = listed.iter().map(|line| line["n"].as_u64());
+    let cutoff = &document["cutoff"];
+    let [count, bytes] = ["lines", "bytes"].map(|name| cutoff[name].as_u64().expect("a count"));
+    let next = match &document["next"] {
+        serde_json::Value::Null => None,
+        next => Some(next.as_str().expect("a cursor").to_owned()),
+    };
+    let numbers = numbers.map(|number| number.expect("a line of the feed"));
+    (numbers.collect(), (count, bytes), next)
+}
+
+fn append(served: &Served, bytes: &[u8]) {
+    let mut sink = std::fs::OpenOptions::new();
+    let sink = sink.append(true).open(served.layout.data().join(SINK));
+    sink.and_then(|mut sink| sink.write_all(bytes))
+        .expect("the sink's own append");
+}
+
+fn numbered(numbers: std::ops::Range<u64>) -> Vec<u8> {
+    let line = |n| format!("{{\"key\":\"{n:064x}\",\"n\":{n},\"pad\":\"twelve bytes\"}}\n");
+    let lines: String = of(numbers).into_iter().map(line).collect();
+    lines.into_bytes()
+}
+
+fn of(numbers: std::ops::Range<u64>) -> Vec<u64> {
+    numbers.map(|n| n + 1_000_000).collect()
+}
+
+#[test]
+fn a_walk_reads_each_line_of_its_cutoff_once_beside_a_feed_and_an_idle_poll_reads_none() {
+    let case = Case::new("ep-pages-walk");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let line = numbered(0..1).len() as u64;
+    append(&served, &numbered(0..1_100));
+    append(&served, b"{\"torn");
+    let cutoff = (1_100, 1_100 * line);
+    let two = numbered(0..2);
+    let facts = [0, 1].map(|n| {
+        format!(
+            r#"{{"key":"{:064x}","at_ms":null,"cost_billionths":null}}"#,
+            n + 1_000_000
+        )
+    });
+    let facts = facts.each_ref().map(String::as_str);
+    let next = format!("\"{}.{}.1100\"", 2 * line, 1_100 * line);
+    let whole = page(&lines(&two), &facts, (1_100, two.len() * 550), &next);
+    let answer = served.exchange(&asked("?limit=2"));
+    assert_eq!(support::parts(&answer).2, whole, "a page's bytes");
+    for (first, size) in [
+        ("", 256),
+        ("?limit=100", 100),
+        ("?cursor=0&limit=1024", 1_024),
+    ] {
+        let fed = std::fs::read(served.layout.data().join(SINK)).expect("the sink");
+        let (mut walked, mut query, mut pages) = (Vec::new(), first.to_owned(), 0);
+        loop {
+            let (numbers, totals, next) = read(&served, &query);
+            assert_eq!(totals, cutoff, "{first}: page {pages}");
+            assert!(numbers.len() <= size, "{first}: page {pages}");
+            walked.extend(numbers);
+            pages += 1;
+            append(&served, b"\":0}\n{\"torn");
+            let Some(next) = next else { break };
+            assert_eq!(
+                walked.len(),
+                pages * size,
+                "{first}: a page with a next is full"
+            );
+            query = format!("?cursor={next}&limit={size}");
+        }
+        assert_eq!(walked, of(0..1_100), "{first}");
+        std::fs::write(served.layout.data().join(SINK), fed).expect("the feed's lines go");
+    }
+
+    let sink = std::fs::OpenOptions::new()
+        .write(true)
+        .open(served.layout.data().join(SINK));
+    sink.and_then(|sink| sink.set_len(cutoff.1))
+        .expect("the torn tail goes");
+    let behind = format!("?cursor={}", cutoff.1);
+    let idle = (vec![], cutoff, None);
+    assert_eq!(read(&served, &behind), idle, "an idle poll");
+    append(&served, &numbered(1_100..1_103));
+    let grown = (1_103, 1_103 * line);
+    assert_eq!(read(&served, &behind), (of(1_100..1_103), grown, None));
+    let last = format!("?cursor={}.{}.1100&limit=1", 1_099 * line, cutoff.1);
+    assert_eq!(
+        read(&served, &last),
+        (of(1_099..1_100), cutoff, None),
+        "an earlier walk's page"
+    );
+
+    let long = format!(
+        "{{\"n\":7,\"pad\":\"{}\"}}\n{{\"n\":8}}\n",
+        "a".repeat(200_000)
+    );
+    append(&served, long.as_bytes());
+    let end = grown.1 + long.len() as u64;
+    let next = format!("{}.{end}.1105", end - 8);
+    let first = read(&served, &format!("?cursor={}&limit=1", grown.1));
+    assert_eq!(
+        first,
+        (vec![7], (1_105, end), Some(next.clone())),
+        "a line of many chunks"
+    );
+    assert_eq!(
+        read(&served, &format!("?cursor={next}")),
+        (vec![8], (1_105, end), None)
+    );
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn each_refused_number_reads_400_with_no_store_call_and_an_unreadable_sink_503_ahead_of_it() {
+    let case = Case::new("ep-pages-refused");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let line = numbered(0..1).len() as u64;
+    append(&served, &numbered(0..3));
+    append(&served, b"{\"torn\":1");
+    let (end, length, most) = (3 * line, 3 * line + 9, u64::MAX);
+    let refused = [
+        "limit=0".to_owned(),
+        "limit=1025".to_owned(),
+        format!("limit={most}"),
+        "limit=0&cursor=0".to_owned(),
+        "cursor=1".to_owned(),
+        format!("cursor={}", line - 1),
+        format!("cursor={}", line + 1),
+        format!("cursor={length}"),
+        format!("cursor={}", length + 1),
+        format!("cursor={most}"),
+        format!("cursor=0.{}.3", end - 1),
+        format!("cursor=0.{}.3", end + 1),
+        format!("cursor=0.{length}.3"),
+        format!("cursor=0.{}.3", length + 1),
+        format!("cursor=0.{most}.3"),
+        format!("cursor={most}.{most}.{most}"),
+        format!("cursor=1.{end}.3"),
+        format!("cursor={}.{line}.1", 2 * line),
+        format!("cursor={}.0.0", line),
+        format!("cursor={most}.{end}.3"),
+    ];
+    let calls = served.calls.count();
+    for query in &refused {
+        assert_eq!(
+            served.exchange(&asked(&format!("?{query}"))),
+            REFUSED,
+            "{query}"
+        );
+    }
+    assert_eq!(served.calls.count(), calls, "no store call");
+
+    for (query, numbers, cutoff) in [
+        ("limit=1024", 0..3, (3, end)),
+        (&format!("cursor={end}"), 0..0, (3, end)),
+        (&format!("cursor={line}"), 1..3, (3, end)),
+        ("cursor=0.0.0", 0..0, (0, 0)),
+        (&format!("cursor=0.{line}.{most}"), 0..1, (most, line)),
+        (&format!("cursor={line}.{line}.7"), 0..0, (7, line)),
+    ] {
+        let page = (of(numbers), cutoff, None);
+        assert_eq!(read(&served, &format!("?{query}")), page, "{query}");
+    }
+
+    let sink = served.layout.data().join(SINK);
+    std::fs::remove_file(&sink).expect("the sink goes");
+    for query in ["", "?limit=0", "?cursor=1"] {
+        assert_eq!(
+            served.exchange(&asked(query)),
+            support::UNAVAILABLE,
+            "{query}"
+        );
+    }
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_sink_shorter_than_its_count_is_counted_anew() {
+    let case = Case::new("ep-pages-shorter");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let line = numbered(0..1).len() as u64;
+    append(&served, &numbered(0..5));
+    assert_eq!(read(&served, "").1, (5, 5 * line));
+    let sink = std::fs::OpenOptions::new()
+        .write(true)
+        .open(served.layout.data().join(SINK));
+    sink.and_then(|sink| sink.set_len(2 * line))
+        .expect("a shorter sink");
+    assert_eq!(read(&served, ""), (of(0..2), (2, 2 * line), None));
+    append(&served, &numbered(2..3));
+    assert_eq!(read(&served, ""), (of(0..3), (3, 3 * line), None));
+    served.close();
+    case.finish();
+}
+
+fn bytes_read() -> u64 {
+    let counts = std::fs::read_to_string("/proc/self/io").expect("the process's counts");
+    let count = counts.lines().find_map(|line| line.strip_prefix("rchar: "));
+    count.expect("the bytes read").parse().expect("a count")
+}
+
+#[test]
+fn a_page_makes_the_same_calls_and_reads_the_same_bytes_over_a_hundred_times_the_lines() {
+    const CHUNK: u64 = 64 * 1024;
+    let mut work = Vec::new();
+    for lines in [300, 30_000] {
+        let case = Case::new("ep-pages-work");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        append(&served, &numbered(0..lines));
+        assert_eq!(
+            read(&served, "?limit=1").1.0,
+            lines,
+            "the table and the count stand"
+        );
+        let line = numbered(0..1).len() as u64;
+        let (last, end) = ((lines - 200) * line, lines * line);
+        for query in [
+            "?limit=200".to_owned(),
+            format!("?cursor={last}&limit=200"),
+            format!("?cursor={last}.{end}.{lines}"),
+        ] {
+            let (calls, bytes) = (served.calls.count(), bytes_read());
+            assert_eq!(read(&served, &query).0.len(), 200, "{query}");
+            let bytes = bytes_read() - bytes;
+            work.push((served.calls.count() - calls, bytes));
+        }
+        served.close();
+        case.finish();
+    }
+    let (few, many) = work.split_at(3);
+    for ((calls, small), (more, large)) in few.iter().zip(many) {
+        assert_eq!((calls, more), (&200, &200), "one row a line");
+        assert!(small.abs_diff(*large) < CHUNK, "{small} and {large} bytes");
+    }
+}
+
+fn uncovered(operation: &Operation) -> String {
+    let (key, at) = (key(operation), operation.created_at.as_millis());
+    format!(r#"{{"key":"{key}","at_ms":{at},"cost_billionths":null}}"#)
+}
+
+struct Table {
+    served: Served,
+    clock: StoreClock,
+    old: Operation,
+    new: Operation,
+}
+
+impl Table {
+    fn new(case: &Case) -> Self {
+        let clock = StoreClock::at(START);
+        let served = Served::new(case, &clock, quiet());
+        let [old, new] = [(2, START - 1), (3, START)]
+            .map(|(draw, created)| operation("report", task(draw), created));
+        let rows = [&old, &new].map(|row| Record::Operation(row.clone()));
+        let table = Self {
+            served,
+            clock,
+            old,
+            new,
+        };
+        put(table.records(), rows);
+        deliver(
+            &table.served.layout.data().join(SINK),
+            &[&table.old, &table.new],
+        );
+        table
+    }
+
+    fn records(&self) -> &dyn RecordStore {
+        &*self.served.opened.as_ref().expect("the stores").records
+    }
+
+    fn charge(&self, draw: u128, task: TaskId, cost: u64) {
+        put(self.records(), [entry(draw, task, 20, "output", cost)]);
+    }
+
+    fn expected(&self, facts: [String; 2]) -> Vec<u8> {
+        let sink = std::fs::read(self.served.layout.data().join(SINK)).expect("the sink");
+        listed(&lines(&sink), &facts.each_ref().map(String::as_str))
+    }
+
+    fn reads(&self, row: &str, scans: bool, facts: [String; 2]) {
+        let calls = self.served.calls.count();
+        let answer = self.served.exchange(&asked(""));
+        assert_eq!(support::parts(&answer).2, self.expected(facts), "{row}");
+        let made = self.served.calls.count() - calls;
+        assert_eq!(made, if scans { 4 } else { 2 }, "{row}");
+    }
+}
+
+#[test]
+fn a_line_shows_its_cost_behind_the_scan_that_covers_it_and_a_charge_at_the_next_scan() {
+    let case = Case::new("ep-pages-table");
+    let table = Table::new(&case);
+    let (old, new, turned) = (&table.old, &table.new, table.served.turned.clone());
+    table.charge(10, new.task, 5);
+    table.reads(
+        "no entry, and a line of the scan's start",
+        true,
+        [fact(old, 0), uncovered(new)],
+    );
+    table.charge(11, old.task, 7);
+    table.clock.advance(1);
+    turned.advance(9_999);
+    table.reads("ahead of 10 s", false, [fact(old, 0), uncovered(new)]);
+    turned.advance(1);
+    table.reads("at 10 s", true, [fact(old, 7), fact(new, 5)]);
+    table.reads("behind that scan", false, [fact(old, 7), fact(new, 5)]);
+
+    let slow = turned.clone();
+    let holds: CommitStop = Box::new(move || slow.advance(3_000));
+    *table.served.calls.scanned.lock().expect("the hook") = Some(holds);
+    turned.advance(10_000);
+    table.reads("a scan of 3 s", true, [fact(old, 7), fact(new, 5)]);
+    table.charge(12, old.task, 1);
+    turned.advance(59_999);
+    table.reads(
+        "ahead of 60 s behind its end",
+        false,
+        [fact(old, 7), fact(new, 5)],
+    );
+    turned.advance(1);
+    table.reads("at 60 s behind its end", true, [fact(old, 8), fact(new, 5)]);
+    table.served.close();
+    case.finish();
+}
+
+#[test]
+fn a_failed_scan_answers_503_leaves_the_table_and_counts_as_the_last_scan() {
+    let case = Case::new("ep-pages-failed");
+    let table = Table::new(&case);
+    let (old, new, turned) = (&table.old, &table.new, table.served.turned.clone());
+    let fails = [
+        ("a failed scan", Calls::fail_scan as fn(&Calls)),
+        ("a failed read of the time", Calls::fail_now),
+    ];
+    let failed = |row: &str, fail: fn(&Calls)| {
+        fail(&table.served.calls);
+        assert_eq!(
+            table.served.exchange(&asked("")),
+            support::UNAVAILABLE,
+            "{row}"
+        );
+    };
+    failed("a failed first scan", Calls::fail_scan);
+    table.reads("no table stands", false, [uncovered(old), uncovered(new)]);
+    turned.advance(10_000);
+    table.charge(10, old.task, 7);
+    table.reads("the first table", true, [fact(old, 7), uncovered(new)]);
+    table.charge(11, old.task, 1);
+    for (row, fail) in fails {
+        turned.advance(10_000);
+        failed(row, fail);
+        table.reads(row, false, [fact(old, 7), uncovered(new)]);
+        turned.advance(9_999);
+        table.reads(row, false, [fact(old, 7), uncovered(new)]);
+        turned.advance(1);
+    }
+    table.reads(
+        "10 s behind the failed scans",
+        true,
+        [fact(old, 8), uncovered(new)],
+    );
+
+    let panics: CommitStop = Box::new(|| panic!("a planted panic"));
+    *table.served.calls.scanned.lock().expect("the hook") = Some(panics);
+    turned.advance(10_000);
+    table.charge(12, old.task, 1);
+    assert_eq!(table.served.exchange(&asked("")), b"", "a scan that panics");
+    table.reads("behind the panic", false, [fact(old, 8), uncovered(new)]);
+    turned.advance(10_000);
+    table.reads("10 s behind it", true, [fact(old, 9), uncovered(new)]);
+    table.served.close();
+    case.finish();
+}
+
+#[test]
+fn a_read_beside_a_held_scan_answers_ahead_of_it() {
+    let case = Case::new("ep-pages-held");
+    let table = Table::new(&case);
+    let (old, new) = (&table.old, &table.new);
+    let beside = |row: &str, standing: [String; 2], scanned: [String; 2]| {
+        let (enters, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let clock = table.clock.clone();
+        let holds: CommitStop = Box::new(move || {
+            clock.advance(1);
+            enters.send(()).expect("the case waits for the scan");
+            let _ = released.recv();
+        });
+        *table.served.calls.scanned.lock().expect("the hook") = Some(holds);
+        let (address, client) = (table.served.address, table.served.client.clone());
+        let held = std::thread::spawn(move || support::exchange(address, &client, &asked("")));
+        entered
+            .recv_timeout(support::DEADLINE)
+            .expect("the scan starts");
+        table.served.turned.advance(100_000);
+        table.reads(row, false, standing);
+        drop(release);
+        let answer = held.join().expect("the scanning read");
+        assert_eq!(
+            support::parts(&answer).2,
+            table.expected(scanned),
+            "{row}: the scan's own read"
+        );
+    };
+    table.charge(10, old.task, 7);
+    beside(
+        "no table stands",
+        [uncovered(old), uncovered(new)],
+        [fact(old, 7), uncovered(new)],
+    );
+    table.charge(11, old.task, 1);
+    table.served.turned.advance(2_000_000);
+    beside(
+        "a table stands",
+        [fact(old, 7), uncovered(new)],
+        [fact(old, 8), fact(new, 0)],
+    );
+    table.served.close();
+    case.finish();
+}
