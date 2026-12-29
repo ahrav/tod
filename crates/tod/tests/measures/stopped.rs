@@ -12,7 +12,7 @@ use tod_core::records::{Claim, ClaimId, RunId, Statement, SubjectId, Timestamp};
 use tod_store_sqlite::FILE_NAME;
 
 use crate::root::{BETA, BOTH, Root, START};
-use crate::{NAMES, of_two_projects, prints, ran, refuses};
+use crate::{NAMES, of_two_projects, outcome, prints, refuses};
 
 const HELD: &str = "tod check: the root is not stopped: another process holds its lease";
 const UNOPENED: &str = "tod check: the stores did not open";
@@ -38,6 +38,7 @@ fn logged(data: &Path, commit: impl FnOnce()) {
 }
 
 #[cfg(feature = "listener-https")]
+#[track_caller]
 fn word_ends(root: &Path, status: i32, line: &str) {
     let mut word = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
     let ran = word.arg("check").arg(root).output().expect("the word runs");
@@ -66,7 +67,7 @@ fn beneath(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 #[test]
 fn a_case_with_the_variable_unset_passes_and_prints_no_line() {
     for measure in NAMES {
-        assert_eq!(ran(measure, None), (true, String::new()), "{measure}");
+        assert_eq!(outcome(measure, None), (true, String::new()), "{measure}");
     }
 }
 
@@ -75,25 +76,26 @@ fn no_case_changes_a_byte_beneath_the_root_it_reads() {
     let root = Root::new("stopped-bytes");
     let data = root.data();
     root.gain(&BOTH);
-    let unchanged = || {
+    let unchanged = |state: &str| {
         let ahead = beneath(&data);
         for measure in NAMES {
-            assert!(ran(measure, Some(&data)).0, "{measure}");
-            assert!(beneath(&data) == ahead, "{measure} changed the root");
+            assert!(outcome(measure, Some(&data)).0, "{measure}, {state}");
+            let now = beneath(&data);
+            assert!(now == ahead, "{measure} changed the root, {state}");
         }
         ahead
     };
     change(&data, "PRAGMA wal_checkpoint(TRUNCATE)");
-    let rested = unchanged();
+    let rested = unchanged("at rest");
     let [log, index] = ["-wal", "-shm"].map(|suffix| beside(&main_file(&data), suffix));
     assert!(!rested.contains_key(&log), "a store at rest has no log");
     let mut moved = root.scope(BETA);
     moved.parent = None;
     logged(&data, || root.put(Record::Scope(moved)));
     fs::remove_file(&index).expect("the index file goes");
-    let logged = unchanged();
+    let with_log = unchanged("with a commit in the log");
     let main = main_file(&data);
-    assert!(logged[&main] == rested[&main], "the commit is in the log");
+    assert!(with_log[&main] == rested[&main], "the commit is in the log");
     assert!(!index.exists(), "no index file is made");
     prints(&data, "projects_onboarded", "1");
     root.finish();
@@ -124,13 +126,21 @@ fn a_root_under_the_mark_of_a_restore_refuses_each_case() {
         link.with_file_name("restoring"),
     ];
     for (mark, named) in [(&marks[0], &data), (&marks[0], &link), (&marks[1], &link)] {
+        eprintln!("{} under the mark {}", named.display(), mark.display());
         prints(named, "projects_onboarded", "0");
         File::create(mark).expect("the mark");
-        for measure in NAMES {
-            assert_eq!(refuses(named, measure), UNOPENED, "{measure}");
-        }
-        #[cfg(feature = "listener-https")]
-        word_ends(named, 1, UNOPENED);
+        let refused = || {
+            for measure in NAMES {
+                assert_eq!(refuses(named, measure), UNOPENED, "{measure}");
+            }
+            #[cfg(feature = "listener-https")]
+            word_ends(named, 1, UNOPENED);
+        };
+        refused();
+        let lock = stores::lock(&data).expect("the root's lock");
+        eprintln!("the same with the root held");
+        refused();
+        drop(lock);
         fs::remove_file(mark).expect("the mark goes");
     }
     let absent = root.place().join("absent");
@@ -142,11 +152,36 @@ fn a_root_under_the_mark_of_a_restore_refuses_each_case() {
 }
 
 #[test]
+fn the_reader_takes_the_lock_by_the_steps_of_the_word_in_their_order_by_the_sources() {
+    let steps = [
+        "READ_FLAGS == 0",
+        "if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {",
+        "let lock = stores::lock(root)",
+        "if marked(root) || !lock.stands(root) {",
+        "read_link(",
+        "if marked(&named) {",
+    ];
+    for (source, head) in [
+        (include_str!("reader.rs"), "\nfn lock("),
+        (include_str!("../../src/main.rs"), "\nfn check("),
+    ] {
+        let (_, body) = source.split_once(head).expect("the function");
+        let (body, _) = body.split_once("\n}\n").expect("its end");
+        let found = steps.iter().flat_map(|step| body.match_indices(step));
+        let mut found: Vec<_> = found.collect();
+        found.sort_unstable();
+        let found: Vec<_> = found.into_iter().map(|(_, step)| step).collect();
+        assert_eq!(found, steps, "{head}");
+    }
+}
+
+#[test]
 fn a_store_cut_short_and_a_sink_line_outside_its_form_refuse_each_case() {
     let (root, _) = of_two_projects("stopped-unread");
     let data = root.data();
     change(&data, "PRAGMA wal_checkpoint(TRUNCATE)");
     let all = |reason: &str| {
+        eprintln!("a root that is refused by {reason}");
         for measure in NAMES {
             let told = refuses(&data, measure);
             assert_eq!(told, format!("{UNREAD}{reason}"), "{measure}");
@@ -196,9 +231,10 @@ fn a_stored_claim_refuses_the_case_of_the_relationships_alone() {
 fn a_root_that_does_not_read_is_refused_with_its_reason() {
     let (root, _) = of_two_projects("stopped-reasons");
     let data = root.data();
-    let told = |reason: &str| {
-        let told = refuses(&data, "projects_onboarded");
-        assert_eq!(told, format!("{UNREAD}{reason}"));
+    let told = |probe: &str, reason: &str| {
+        eprintln!("the probe: {probe}");
+        let refusal = refuses(&data, "projects_onboarded");
+        assert_eq!(refusal, format!("{UNREAD}{reason}"), "{probe}");
     };
     change(&data, "PRAGMA wal_checkpoint(TRUNCATE)");
     let main = main_file(&data);
@@ -219,15 +255,17 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
         ),
     ] {
         change(&data, sql);
-        told(reason);
+        told(sql, reason);
         fs::write(&main, &whole).expect("the main file");
     }
     let log = beside(&main, "-wal");
     symlink("store.db", &log).expect("a link at the log's name");
-    told(LINKED);
-    fs::remove_file(&log).expect("the link goes");
+    told("a link at the log's name", LINKED);
     fs::remove_file(&main).expect("the main file goes");
-    told("no record store");
+    let none = "no record store";
+    told("no main file beside a link at the log's name", none);
+    fs::remove_file(&log).expect("the link goes");
+    told("no main file", none);
     fs::write(&main, &whole).expect("the main file");
     let sink = data.join(SINK);
     let lines = fs::read_to_string(&sink).expect("the sink's lines");
@@ -236,38 +274,50 @@ fn a_root_that_does_not_read_is_refused_with_its_reason() {
     fs::write(&sink, format!("{lines}{third}\n")).expect("a line of the form");
     prints(&data, "projects_onboarded", "2");
     let payload = r#""payload":""#;
+    let (byte, upper) = ([payload, "7b"].concat(), [payload, "7B"].concat());
+    assert!(third.contains(&byte), "a payload that opens with a brace");
+    let ended = r#"","payload_hash""#;
     for line in [
         String::new(),
         last.to_owned(),
         third.replace(r#""key""#, r#""kei""#),
         third.replace(r#""key":""#, r#""key":"00"#),
         third.replace(r#""destination":""#, r#""destination":"0"#),
-        third.replace(payload, &format!("{payload}0")),
+        third.replace(ended, &format!("0{ended}")),
         third.replace(payload, &format!("{payload}00")),
-        third.replace(payload, &format!("{payload}7B")),
+        third.replace(&byte, &upper),
         format!("{third} "),
     ] {
         fs::write(&sink, format!("{lines}{line}\n")).expect("a further line");
-        told("line 3 of the sink stands outside its form");
+        told(&line, "line 3 of the sink stands outside its form");
     }
     let linked = data.join(BLOBS).join(format!("{}.db", "0a".repeat(16)));
     symlink("LAYOUT", &linked).expect("a link at a compartment's name");
     fs::write(&sink, &lines).expect("the sink's own lines");
-    told("a read failed: invalid input parameter");
+    let other = "a read failed: invalid input parameter";
+    told("a link at a compartment's name", other);
     fs::remove_file(&linked).expect("the link goes");
     fs::remove_file(&sink).expect("the sink goes");
-    told("the sink: a read failed: entity not found");
+    let absent = "a read failed: entity not found";
+    told("no sink", &format!("the sink: {absent}"));
+    fs::create_dir(&sink).expect("a directory at the sink's name");
+    told(
+        "a directory at the sink's name",
+        &format!("the sink: {other}"),
+    );
+    fs::remove_dir(&sink).expect("the directory goes");
     fs::write(&sink, lines).expect("the sink");
-    for (part, reason) in [
-        (BLOBS, "a read failed: entity not found"),
-        (RECORDS, "no record store"),
-    ] {
-        fs::rename(data.join(part), data.join("aside")).expect("a part goes");
-        told(reason);
-        symlink("aside", data.join(part)).expect("a link at its name");
-        told(LINKED);
-        fs::remove_file(data.join(part)).expect("the link goes");
-        fs::rename(data.join("aside"), data.join(part)).expect("the part is back");
+    for (part, reason) in [(BLOBS, absent), (RECORDS, none)] {
+        let at = data.join(part);
+        fs::rename(&at, data.join("aside")).expect("a part goes");
+        told(&format!("no {part}"), reason);
+        symlink("aside", &at).expect("a link at its name");
+        told(&format!("a link at {part}"), LINKED);
+        fs::remove_file(&at).expect("the link goes");
+        File::create(&at).expect("a file at its name");
+        told(&format!("a file at {part}"), other);
+        fs::remove_file(&at).expect("the file goes");
+        fs::rename(data.join("aside"), &at).expect("the part is back");
     }
     prints(&data, "projects_onboarded", "2");
     root.finish();

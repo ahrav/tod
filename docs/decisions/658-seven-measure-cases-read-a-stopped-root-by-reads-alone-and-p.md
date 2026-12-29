@@ -81,13 +81,14 @@ entry, and a task that was cancelled ahead of a run.
 run's checkpoint entry ahead of the submit. So a wait reads a little above the true wait to the claim, and it ends at a first
 wake whose submit was refused.
 
-**A pause and a stop count as waits, once they have ended.** No stored row times either, so a wait that spans one
-holds it whole. A pause that still stands when the service stops is not read. An event with no correlation that is taken in
-under it is bound to no task until the pause ends (`Kernel::bind_plan`), and an event with no task gives no wait. A root
-whose only events came in under a standing pause reads 0 for both values of the waits.
+**A pause and a stop count as waits.** No stored row times either, so a wait that spans one holds it whole. A task that was
+bound ahead of a pause and not yet claimed waits through it, up to the last stored event, also where the pause still stands
+at the stop. An event with no correlation that is taken in under a standing pause is bound to no task until the pause ends
+(`Kernel::bind_plan`). It moves that end, and an event with no task gives no wait. A root whose only events came in under a
+standing pause reads 0 for both values of the waits.
 
 **A task is late** from 60,000 ms behind its arrival up to its first run. 60 s is the plan's contention figure. A second in
-which three tasks are late counts once.
+which three tasks are late counts once. An arrival within 60,000 ms of the largest time is late for no time.
 
 **What an ordinary first burst reaches.** With one session at a time both values of the waits come to the contract's bounds,
 60 and 1, with nothing wrong. By arithmetic: ten bundles that arrive together, with sessions of 60 s one behind another, give
@@ -107,7 +108,9 @@ reading of ticket 607, a repeat whose report stands under another project.
 behind a park; the time behind the last stored event, for `runs_over_host` and, where a task has no first run, for
 `contention_delay_s`, so ten bundles that arrive in one commit at a service that then claims none read 0; a part
 line of the sink; a payload that is no JSON or holds neither member, which names no project; and allocated blocks,
-since a copy keeps lengths alone.
+since a copy keeps lengths alone. The root stores later times than its last event, a source's `checked_at` and a
+checkpoint's own among them. Neither wait ends at one of them where a task has no first run, so a backlog that stands
+behind the last arrival reads low.
 
 ## The two limits
 
@@ -123,31 +126,40 @@ events, inside the run in which `hot_bytes` counts the allocated bytes, 382,185,
 store's main file. The second is the greatest of the four compartments' sums. No log stood beside a store at that run's end.
 
 They are the largest stores on which the six bench measures were taken. A root past one of them stands outside what was
-measured. That says nothing of a loss of speed at that size. The constants stand in `reader.rs`, and a change of the fixed mix
-or of a store's layout asks a new reading.
+measured. That says nothing of a loss of speed at that size, and it can come from the log alone. A store's log keeps its
+greatest length while the store is open, also where a full checkpoint has copied its frames into the main file, until a
+truncating checkpoint or the last close. So a root behind a kill can read above a limit where the same rows behind a clean
+stop do not.
+
+The constants stand in `reader.rs`, and a change of the fixed mix or of a store's layout asks a new reading. An assertion
+beside them stops the build of the target where the mix's count of events or the record store's layout is another one. It
+reads no size of a payload, no other constant of the mix and no layout of a compartment, and it shows neither length.
 
 ## The cases
 
-They stand in `crates/tod/tests/measures.rs` and in `values.rs` and `stopped.rs` of its directory. Each starts a measure case
-as a child, with the variable naming a made root, stopped, or unset.
+They stand in `crates/tod/tests/measures.rs` and in `values.rs` and `stopped.rs` of its directory. Each but the case of the
+lock's steps starts a measure case as a child, with the variable naming a made root, stopped, or unset.
 
 | Case | What it holds |
 |---|---|
 | `a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error` | 2, 2 and 1 from the health document and the sink's lines, and the same from three children, with the streams apart and joined |
-| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task |
+| `the_delay_reads_the_window_s_tasks_from_the_first_event_to_the_first_run` | one task with three events, three runs and an entry of another kind, stored out of the order of their times; an arrival 1 ms ahead of the window with a later event inside, and one at the window's first bound; four tasks left out; an unclaimed task; nineteen counted tasks, where one left-out task that counts as a wait of 0 moves the value |
 | `the_delay_of_twenty_tasks_is_the_wait_at_rank_19_in_whole_seconds` | the rank at eleven and at twenty tasks, and the rounding |
-| `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, a second span; two tasks from ahead of the window that never ran, and two whose first runs stand behind its end |
-| `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s; 0 while the pause stands |
+| `the_shared_time_counts_once_the_time_in_which_two_or_more_tasks_are_late` | one late task, a wait of 60 s, two and three late tasks, a second span; two events bound to no task beside them; two tasks from ahead of the window that never ran, and two whose first runs stand behind its end |
+| `an_arrival_within_60_s_of_the_largest_time_is_late_for_no_time` | two unclaimed tasks 1 s ahead of the largest time |
+| `each_judged_bundle_of_the_service_has_a_first_run_and_a_pause_stands_in_its_wait` | the entries that the service itself writes, for two judged bundles behind a pause of 90 s; 0 for both values while the pause stands, with two events 90 s ahead of the last and none bound |
+| `a_task_bound_ahead_of_a_standing_pause_waits_through_it_to_the_last_event` | 90 and 30 for two tasks that wait under a pause, with a later event bound to no task |
 | `a_root_with_no_project_reads_0_for_each_measure_and_names_the_absent_kind` | the seven lines of such a root, and a root with no `triage` cursor |
 | `a_moved_scope_and_a_payload_that_names_no_project_leave_the_other_counts` | a project's scope under another parent and a scope below `triage` with no cursor; a payload that is no JSON, one with neither member, one with three names, and a part line |
 | `a_store_counts_from_one_byte_past_its_limit_by_its_file_and_its_log` | each limit and one byte past it; the record store and two compartments above; a further file of `blobs` that is no compartment's |
 | `a_case_with_the_variable_unset_passes_and_prints_no_line` | the seven names |
 | `no_case_changes_a_byte_beneath_the_root_it_reads` | the names and bytes of every file ahead of the first child and behind each, on a store at rest with no log and on one whose log holds a commit; no index file made; that commit is read |
 | `a_held_root_refuses_each_case_with_the_word_s_line` | the seven names, and `tod check` of the built binary |
-| `a_root_under_the_mark_of_a_restore_refuses_each_case` | a mark beside the root, beside a link and beside a link's target; an absent root; the word's own line on each |
+| `a_root_under_the_mark_of_a_restore_refuses_each_case` | a mark beside the root, beside a link and beside a link's target, each with the root free and held; an absent root; the word's own line on each |
+| `the_reader_takes_the_lock_by_the_steps_of_the_word_in_their_order_by_the_sources` | six steps of the lock, each once and in one order, in the text of the reader and of `check` |
 | `a_store_cut_short_and_a_sink_line_outside_its_form_refuse_each_case` | the seven names on both |
 | `a_stored_claim_refuses_the_case_of_the_relationships_alone` | the refusal, and six lines |
-| `a_root_that_does_not_read_is_refused_with_its_reason` | a body and a kind that do not decode, a fault, an absent main file, nine lines outside the sink's form beside one of the form, an absent sink, an absent `blobs` and `records`, and a link at each of them, at the log and at a compartment |
+| `a_root_that_does_not_read_is_refused_with_its_reason` | a body and a kind that do not decode, a fault, an absent main file, alone and beside a link at the log's name, nine lines outside the sink's form beside one of the form, an absent sink and a directory at its name, an absent `blobs` and `records`, a link and a file at each of them, and a link at the log and at a compartment |
 
 ## The sentences of landed entries that this change ends
 
@@ -172,6 +184,10 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   The measure cases gain none and need no file system.
 - "On another file system `cargo test -p tod -- measure::<name> --nocapture --exact` fails at the gain and prints no line."
   It passes with the variable unset, and with a root it prints the line on any file system.
+- "The case writes a newline to standard output and flushes it before writing the measure record to standard error." and
+  "Standard error contains exactly one line, and a reader that joins both streams sees the record at a line's start." Both
+  hold where the variable names a root that reads. With the variable unset the case writes to neither stream. On a refused
+  root it panics ahead of both writes, so standard error holds the panic's lines and no measure record.
 - "Every reading of these tests is of a load that a test made, and each line says so." A line holds no such mark. A test's own
   root moves no measure, and the judge names a copy of a deployed one.
 
@@ -179,19 +195,36 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 - "The word is the one caller of `read_trees`." It is the one caller in the crates' sources. The measure cases are test code
   and call it too.
+- "This is that word, and it is the one caller." The same holds.
+
+`620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`:
+
+- "The change adds one parameter to `read_trees`, whose one caller is the word." The same holds.
+
+## The landed test lines that change
+
+- The three cases of ticket 607 in the module `measure` return at once with the variable unset. With it set they read the
+  named root and print the line with no member `made`. Four cases stand beside them.
+- `a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error` hands each child its made
+  root and expects the new line. It keeps its reading of 2, 2 and 1.
+- `one_default_build_target_holds_the_case_of_each_measure_of_the_projects` in `crates/tod/tests/features.rs` lists seven
+  names and counts 7 cases, from three and 3. Its check of one default target stays.
 
 ## Limits
 
 - A case holds every decoded row and the sink's bytes in memory, and nothing bounds its time.
-- It runs neither the four reads of a pair nor the refusal of a rollback journal, which `tod check` makes. A root that the
-  word refuses by one of them can give a value here.
+- Behind the lock it leaves out four steps of `tod check`: the list of a start's main files, the first look at the listed
+  pairs, the four reads of a pair and the refusal of a rollback journal. A root that the word refuses by one of them can
+  give a value here, where the files that the case reads pass its own checks. Such are a root that its group or others can
+  write to, one whose `spool` is no directory, and one with a link at an index file.
 - It compares no file with an earlier look at it. The lock keeps a start and each word off, and no other program.
 - It reads nothing across the stores and the sink. `tod check` does, so a copy is read by that word first.
 - A copy that an operator took under a running service can read and give a value.
 - The host needs procfs, as `tod check` does.
-- No case holds that the lock lasts to the last read, or that a mark laid behind the lock is read. `Stopped::read` borrows the
-  lock, and its paths go through the lock's descriptor, so a build that drops the lock ahead of the reads does not compile or
-  fails its opens.
+- No case holds that the lock lasts to the last read. `Stopped::read` borrows the lock, and its paths go through the lock's
+  descriptor, so a build that drops the lock ahead of the reads does not compile or fails its opens.
+- The looks behind the lock are held by the order of the source's text alone. No case lays a mark between the lock and those
+  looks, and a mark laid behind the last of them is not seen.
 
 ## The ruling
 

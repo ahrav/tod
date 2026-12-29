@@ -20,6 +20,10 @@ const WINDOW_MS: u64 = 86_400_000;
 const LATE_MS: u64 = 60_000;
 const RECORDS_LIMIT: u64 = 58_277_888;
 const COMPARTMENT_LIMIT: u64 = 82_993_664;
+const _: () = assert!(
+    tod::mix::EVENTS == 100_000 && tod_store_sqlite::LAYOUT == 4,
+    "both limits are lengths of the fixed mix at record layout 4: read them again"
+);
 const HELD: &str = "tod check: the root is not stopped: another process holds its lease";
 const UNOPENED: &str = "tod check: the stores did not open";
 
@@ -70,8 +74,11 @@ fn lock(root: &Path) -> Result<Lock, String> {
         Unlocked::Held => HELD.to_owned(),
         Unlocked::Failed(kind) => failed(kind),
     })?;
+    if marked(root) || !lock.stands(root) {
+        return Err(UNOPENED.to_owned());
+    }
     let named = fs::read_link(lock.path()).map_err(|error| failed(error.kind()))?;
-    if marked(root) || !lock.stands(root) || marked(&named) {
+    if marked(&named) {
         return Err(UNOPENED.to_owned());
     }
     Ok(lock)
@@ -108,10 +115,10 @@ fn decoded(values: &[Value<'_>]) -> Option<Record> {
 }
 
 fn walk(main: &Path) -> Result<Vec<Record>, String> {
+    let file = present(open(main, Metadata::is_file))?.ok_or("no record store")?;
     let log = present(open(&stores::beside(main, "-wal"), Metadata::is_file))?;
-    let main = present(open(main, Metadata::is_file))?.ok_or("no record store")?;
     let (mut rows, mut undecoded) = (Vec::new(), false);
-    let trees = read_trees(&main, log.as_ref(), &mut |values| match decoded(values) {
+    let trees = read_trees(&file, log.as_ref(), &mut |values| match decoded(values) {
         Some(row) => rows.push(row),
         None => undecoded = true,
     });
@@ -141,8 +148,9 @@ fn payload(line: &str, ordinal: usize) -> Option<Vec<u8>> {
     let (destination, line) = line.split_once(r#"","payload":""#)?;
     let (payload, line) = line.split_once(r#"","payload_hash":""#)?;
     let (hash, receipt) = line.split_once(r#"","receipt":""#)?;
-    let (payload, _) = (bytes(payload)?, bytes(destination)?);
+    let payload = bytes(payload)?;
     let formed = bytes(key)?.len() == 32
+        && bytes(destination).is_some()
         && bytes(hash)? == ContentHash::of(&payload).as_bytes()
         && receipt == format!("line-{ordinal}\"}}\n");
     formed.then_some(payload)
@@ -266,7 +274,8 @@ impl Stopped {
         let (window, waits) = self.window_and_waits();
         let mut edges = Vec::new();
         for wait in waits {
-            let span = window.start.max(wait.start + LATE_MS)..window.end.min(wait.end);
+            let late = wait.start.saturating_add(LATE_MS);
+            let span = window.start.max(late)..window.end.min(wait.end);
             if !span.is_empty() {
                 edges.extend([(span.start, 1), (span.end, -1)]);
             }

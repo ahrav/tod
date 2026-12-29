@@ -22,7 +22,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, the cases of the target `measures` of `tod` that
   gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, while
   `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where `TOD_MEASURE_ROOT` names a stopped
-  root, one case runs the set-up under `/dev/shm` to read the
+  root, and each command of this list runs with that variable unset, since each of the seven cases takes the named root's
+  lock alone and fails on a held lock or on a path that is no stopped root, one case runs the set-up under
+  `/dev/shm` to read the
   refusal of a directory off XFS, two cases read the core limit that a start lowers, one case reads the state of a child
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with

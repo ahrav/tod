@@ -146,7 +146,8 @@ fn measure_command(measure: &str, root: Option<&Path>) -> Command {
     command
 }
 
-fn ran(measure: &str, root: Option<&Path>) -> (bool, String) {
+#[track_caller]
+fn outcome(measure: &str, root: Option<&Path>) -> (bool, String) {
     let ran = measure_command(measure, root).output();
     let ran = ran.expect("the case runs");
     let output = String::from_utf8(ran.stdout).unwrap();
@@ -158,12 +159,12 @@ fn ran(measure: &str, root: Option<&Path>) -> (bool, String) {
 #[track_caller]
 fn prints(root: &Path, measure: &str, value: &str) {
     let line = format!("tod-measure {{\"measure\": \"{measure}\", \"value\": {value}}}\n");
-    assert_eq!(ran(measure, Some(root)), (true, line), "{measure}");
+    assert_eq!(outcome(measure, Some(root)), (true, line), "{measure}");
 }
 
 #[track_caller]
 fn refuses(root: &Path, measure: &str) -> String {
-    let (passed, errors) = ran(measure, Some(root));
+    let (passed, errors) = outcome(measure, Some(root));
     assert!(!passed && !errors.contains("tod-measure"), "{errors}");
     let (_, told) = errors.split_once(" panicked at ").expect("a panic");
     let told: Vec<_> = told.lines().skip(1).collect();
