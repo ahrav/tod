@@ -411,6 +411,51 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_the_other_tree_s_form_in_a_compartment_s_file_is_not_judged() {
+        let case = scratch("across-forms");
+        let data = case.path().join("data");
+        let stores = stores::create(&data).expect("the stores");
+        let at = Timestamp::from_millis(1 << 40);
+        let compartment = CompartmentId::of(ScopeId::mint(at, 1).expect("an id"));
+        let hash = stores.blobs.put(compartment, b"one").expect("a payload");
+        drop(stores);
+        let held = data.join(BLOBS).join(format!("{}.db", compartment.scope()));
+        let read = || {
+            let owed = HashMap::from([(*hash.as_bytes(), (1, 0))]);
+            let stored = BTreeMap::from([(compartment, owed)]);
+            let mut found = Found::default();
+            let read = payloads(&|_| held.clone(), stored, &opened, &mut found);
+            read.map(|()| found.unheld)
+        };
+        let hex = |bytes: &[u8]| String::from_iter(bytes.iter().map(|byte| format!("{byte:02x}")));
+        let (own, hash) = (hex(&compartment.scope().to_bytes()), hex(hash.as_bytes()));
+        let run = |sql: &str, tree: &str| {
+            let engine = rusqlite::Connection::open(&held).expect("a connection of the case");
+            engine.execute_batch(sql).expect("the case's statements");
+            let root = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
+            let root = engine.query_row(root, [tree], |row| row.get::<_, u32>(0));
+            root.expect("the tree's root")
+        };
+        assert_eq!(read(), Ok(0), "the file as made");
+        let entry = format!(
+            "DROP TABLE meta; CREATE TABLE meta (x); INSERT INTO meta (rowid, x) VALUES (2, x'{hash}');
+             ALTER TABLE meta ADD COLUMN y; INSERT INTO meta (rowid, y) VALUES (1, x'{own}');
+             DELETE FROM blob"
+        );
+        let meta = run(&entry, "meta");
+        assert_eq!(read(), Err(NotJudged::Page(meta)), "an entry's form");
+        let row = format!(
+            "DELETE FROM meta; DROP TABLE blob; CREATE TABLE blob (x, y, UNIQUE (x, y));
+             INSERT INTO blob (rowid, y) VALUES (1, x'{own}')"
+        );
+        let index = run(&row, "sqlite_autoindex_blob_1");
+        assert_eq!(read(), Err(NotJudged::Page(index)), "the row's form");
+        fs::remove_dir_all(&data).expect("the root goes");
+        let made = [case.path().to_path_buf()];
+        case.remove(&[], &made).expect("the case's directory goes");
+    }
+
+    #[test]
     fn a_full_and_drained_spool_covers_the_cursor_at_its_last_position_alone() {
         let case = scratch("across-full");
         let dir = case.path().join("spool");
@@ -448,6 +493,49 @@ mod tests {
                 "a cursor at the last position"
             );
         }
+        fs::remove_dir_all(&dir).expect("the spool goes");
+        let made = [case.path().to_path_buf()];
+        case.remove(&[], &made).expect("the case's directory goes");
+    }
+
+    #[test]
+    fn a_base_s_tree_with_no_row_or_with_a_row_of_a_source_s_form_is_not_judged() {
+        let case = scratch("across-base-row");
+        let dir = case.path().join("spool");
+        let source = SourceId::new("intake").expect("a source");
+        let spool = IntakeSpool::create(&dir, Timestamp::from_millis(1 << 40));
+        let spool = spool.expect("a spool");
+        let base = spool.last(&source).expect("the base").get();
+        let base = i64::try_from(base).expect("a position");
+        drop(spool);
+        let main = dir.join(tod_intake_spool::FILE_NAME);
+        let read = || positions(&main, &[], &opened, &mut Found::default());
+        let run = |sql: &str| {
+            let engine = rusqlite::Connection::open(&main).expect("a connection of the case");
+            engine.execute_batch(sql).expect("the case's statements");
+        };
+        assert_eq!(read(), Ok(()), "the spool as made");
+        run("DELETE FROM base");
+        let rowless = Err(NotJudged::Read(ErrorKind::InvalidData));
+        assert_eq!(read(), rowless, "no base's row");
+        let plain = "DROP TABLE base; CREATE TABLE base (name, last);";
+        run(&format!(
+            "{plain} INSERT INTO base (rowid, last) VALUES (1, {base})"
+        ));
+        assert_eq!(read(), Ok(()), "the base's row alone");
+        let (acked, last) = (base + 1, base + 2);
+        run(&format!(
+            "INSERT INTO base (rowid, name, last) VALUES ({acked}, x'6f', {last})"
+        ));
+        let read = read();
+        assert!(matches!(read, Err(NotJudged::Page(_))), "{read:?}");
+        run(&format!(
+            "DELETE FROM base; DROP TABLE source; CREATE TABLE other (name, last);
+             CREATE INDEX source ON other (name, last); INSERT INTO other (rowid, last) VALUES (1, {base});
+             PRAGMA writable_schema = ON; UPDATE sqlite_schema SET type = 'table' WHERE name = 'source'"
+        ));
+        let read = positions(&main, &[], &opened, &mut Found::default());
+        assert!(matches!(read, Err(NotJudged::Page(_))), "{read:?}");
         fs::remove_dir_all(&dir).expect("the spool goes");
         let made = [case.path().to_path_buf()];
         case.remove(&[], &made).expect("the case's directory goes");

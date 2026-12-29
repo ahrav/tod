@@ -450,6 +450,49 @@ fn a_size_one_past_the_most_over_a_record_of_the_most_bytes_does_not_read() {
 }
 
 #[test]
+fn a_table_s_leaf_keeps_a_record_of_the_most_bytes_and_none_longer() {
+    for (length, stated, whole) in [(984, 0x5c, true), (985, 0x5d, false)] {
+        let made = Made::new(1_024, 8);
+        let engine = made.engine();
+        let long = format!("INSERT INTO plain VALUES (1, printf('%.*c', {length}, 'n'))");
+        engine.execute_batch(&long).expect("the long row");
+        engine.close().expect("a clean close");
+        let rows = made.read(&TREES[..1]).map(|read| read[0].len());
+        assert_eq!(rows, Ok(9), "{length}: the engine's record reads");
+        let mut longer = Vec::new();
+        for leaf in made.pages("plain", "leaf") {
+            made.page(leaf, |image| {
+                let at = two(image, 8);
+                if two(image, 3) != 1 || image[at..at + 2] != [0x87, stated] {
+                    return;
+                }
+                assert!(at > 10 && two(image, 5) == at, "{length}: room ahead");
+                image.copy_within(at..at + 7, at - 1);
+                image[at] += 1;
+                image[at + 5] += 2;
+                image[at + 6] = b'n';
+                let head = u16::try_from(at - 1).expect("a place on the page");
+                image[5..7].copy_from_slice(&head.to_be_bytes());
+                image[8..10].copy_from_slice(&head.to_be_bytes());
+                longer.push(leaf);
+            });
+        }
+        assert_eq!(longer.len(), 1, "{length}: the long row stands alone");
+        let read = made.read(&TREES[..1]);
+        if whole {
+            let rows = read.expect("a record of the most bytes").remove(0);
+            let long =
+                |row: &&Vec<Cell>| matches!(&row[1], Cell::Text(text) if text.len() == length + 1);
+            assert_eq!((rows.len(), rows.iter().filter(long).count()), (9, 1));
+        } else {
+            let read = read.map(|read| read[0].len());
+            assert_eq!(read, Err(NotJudged::Page(longer[0])), "990 bytes");
+        }
+        made.finish();
+    }
+}
+
+#[test]
 fn an_index_s_interior_page_keeps_a_cell_of_the_most_bytes_and_none_longer() {
     let made = Made::new(1_024, 200);
     let sound = fs::read(&made.main).expect("the main file");
