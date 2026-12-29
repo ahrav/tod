@@ -618,6 +618,24 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_answer_prints_its_note_and_its_length_and_no_content() {
+        let at = Timestamp::from_millis(1_800_000_000_000);
+        let note = super::NoteId::mint(at, 1).expect("a note id inside the range");
+        let kept = Kept {
+            note,
+            reference: Locator::new("deploys\napi").expect("a resource"),
+            observed: at,
+            window: None,
+            revision: None,
+            bytes: b"canary-41".to_vec(),
+        };
+        assert_eq!(
+            format!("{kept:?}"),
+            format!("Kept {{ note: {note:?}, length: 9, .. }}")
+        );
+    }
+
+    #[test]
     fn a_cut_that_leaves_nothing_takes_no_part() {
         let at = Timestamp::from_millis(1_800_000_000_000);
         let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");

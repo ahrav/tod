@@ -469,6 +469,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_one_byte_past_the_limit_is_refused_under_a_smaller_stated_size() {
+        let path = fresh("limit");
+        std::fs::write(&path, vec![7; (1 << 20) + 1]).unwrap();
+        let answer = read_model(&path, 0);
+        std::fs::remove_file(&path).unwrap();
+        let answer = answer.map(|bytes| bytes.len());
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
     fn the_four_stored_runs_give_their_lines() {
         assert_eq!(read(0, &format!("{COMPLETED}{STATES}")), "pass");
         assert_eq!(read(1, VIOLATION), "FAIL violation of q_inv");
