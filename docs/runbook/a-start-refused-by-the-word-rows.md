@@ -52,9 +52,10 @@ until the copy is laid.
   `docs/decisions/577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`). `tod pause`, `tod resume` and
   `tod cancel` end with the same line without `stores: <data>: `. The log is `records/store.db-wal`.
 
-**Three more lines end there.** The forms of the record store and of a compartment were each played once on a copy, by an
-operator session that built none of these lines, and the form of the spool was read in the code alone. Each names a log
-that the refusal kept (`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`):
+**Four more lines end there.** The forms of the record store and of a compartment were each played once on a copy, by an
+operator session that built none of these lines, and the form of the spool and the last entry were read in the code
+alone. Each names a log that the refusal kept
+(`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`):
 
 - A start, `tod status` or `tod replace-spool` ends with
   `stores: <data>: the record store's adapter refused the store: the first block of the store's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
@@ -67,8 +68,16 @@ that the refusal kept (`docs/decisions/598-an-open-refuses-a-log-whose-first-blo
   `stores: <data>/blobs: the blob of no bytes does not read back: unavailable: the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
   (`NOT_AS_WRITTEN`, `crates/tod-blob-fs/src/write.rs`). The log is that of a registered source's compartment,
   `blobs/<compartment>.db-wal`, and the line does not name the compartment.
+- A service that came up ends with
+  `tod serve: stores: <data>/blobs: find the log's first block as it was written failed: other error, code 0`
+  (`FIRST_BLOCK`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment,
+  which the line does not name. Over such a log of the store's own compartment, a `tod pause` of a store that is not
+  paused ends with
+  `tod pause: a store is unavailable: unavailable: the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
+  (`NOT_AS_WRITTEN`, the same file; `unavailable`, `crates/tod/src/operator.rs`). This entry was read in the code alone
+  and played on no host.
 
-At each of the eight set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
+At each of the nine set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
 they were refused, so it is not the deployment's own copy that step 6 asks for. Say no closing `tod status`, and run no
 word and no start of any build on this root, with the copy taken too:
@@ -345,11 +354,15 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
   `crates/tod-blob-fs/src/write.rs`), `whole commits stand in the spool's log behind a frame that fails` (`compare`,
   `crates/tod-intake-spool/src/lib.rs`), `whole commits stand in the store's log behind a frame that fails` (`inspect`,
-  `crates/tod-store-sqlite/src/lib.rs`) or `does not stand as it was written` (`inspect`,
+  `crates/tod-store-sqlite/src/lib.rs`), `does not stand as it was written` (`inspect`,
   `crates/tod-store-sqlite/src/lib.rs`; `compare`, `crates/tod-intake-spool/src/lib.rs`; `compare`,
-  `crates/tod-blob-fs/src/write.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
-  the health file reads `unhealthy`, with the reason `spool` for the first and the third line and `stores` for the second
-  and the fourth.
+  `crates/tod-blob-fs/src/write.rs`) or `find the log's first block as it was written` (`compare`,
+  `crates/tod-blob-fs/src/write.rs`; `Faults::named`, `crates/tod/src/serve/run.rs`): take "Three lines end at the copy
+  aside" of "The state". Behind a start so refused the health file reads `unhealthy`, with the reason `spool` for the
+  first and the third line and `stores` for the second and the fourth. For the lines on a log's first block the reason is
+  `spool` where the log is the spool's, and `stores` where it is the record store's or a compartment's
+  (`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`, "The refusals"; and
+  `unhealthy`, `crates/tod/src/serve/run.rs`, behind a service that came up).
 - It ends with one of these eight lines, each read at a refused start behind a fault that the measurement laid (measured
   at `c3beb43abe59`): stop, and name first the files that stand behind it here.
   - `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
