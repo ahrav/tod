@@ -1231,6 +1231,74 @@ fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none(
     case.finish();
 }
 
+#[cfg(not(feature = "test-no-unit"))]
+#[test]
+fn a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settings_too() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let inputs = ["--inputs", "/absent/0123456789abcdef0123456789abcdef"];
+    let unit = [
+        "--wrap",
+        "/absent/w",
+        "--hide",
+        "/absent/h",
+        "--cover",
+        "/absent/c",
+    ];
+    let lines = [("link", &[][..]), ("peer", &inputs), ("peer", &unit)];
+    let answered = |value: Option<&[u8]>| {
+        lines.map(|(word, options)| {
+            let mut tod = Command::new(env!("CARGO_BIN_EXE_tod"));
+            tod.args([word, "/absent/s", "/absent/p"]).args(options);
+            tod.args(["--", "/bin/true"]).env_remove(VARIABLE);
+            tod.envs(value.map(|value| (VARIABLE, OsStr::from_bytes(value))));
+            tod.stdin(Stdio::null());
+            tod.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let ran = Child::grouped(tod, word).ended();
+            let errors = String::from_utf8(ran.stderr).expect("a text");
+            (errors, ran.stdout, ran.status.code())
+        })
+    };
+    let none = answered(None);
+    for value in [&b"1"[..], b"0", b"true", b"1 ", b"\xff", b""] {
+        assert_eq!(answered(Some(value)), none, "{value:?}");
+    }
+    let [.., (errors, _, status)] = none;
+    let line = if cfg!(feature = "runner-child") {
+        ""
+    } else {
+        "tod peer: this build holds no child-process runner\n"
+    };
+    assert_eq!((&*errors, status), (line, Some(1)), "unit settings");
+}
+
+#[cfg(all(feature = "agent", not(feature = "test-no-unit")))]
+#[test]
+fn a_build_without_the_test_switch_refuses_the_variables_name_in_a_value_of_the_agent() {
+    use tod::serve::agent::{Names, judged};
+
+    let values = [
+        ("TOD_AGENT", "/opt/agent"),
+        ("TOD_AGENT_ENV", "LANG=C"),
+        ("TOD_UNIT_WRAP", "/usr/bin/wrap"),
+    ];
+    let given = |at: usize, held: &str| {
+        let mut names = Names::default();
+        for (name, (_, value)) in names.iter_mut().zip(values) {
+            *name = Some(value.into());
+        }
+        names[at].as_mut().expect("a value").push(held);
+        judged(names)
+    };
+    for (at, (key, _)) in values.into_iter().enumerate() {
+        let admitted = Err("agent: TOD_MODEL: absent".to_owned());
+        assert_eq!(given(at, " A=1"), admitted, "{key}");
+        let refused = Err(format!("agent: {key}: outside its form"));
+        assert_eq!(given(at, &format!(" A={VARIABLE}=1")), refused);
+    }
+}
+
 #[test]
 fn a_refused_link_opens_no_prompt_that_would_block_it() {
     let case = Case::new("link-refused-prompt");

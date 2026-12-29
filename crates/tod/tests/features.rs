@@ -199,6 +199,20 @@ fn the_test_switch_is_a_feature_of_its_own() {
 }
 
 #[test]
+fn the_test_start_alone_requires_the_test_switch() {
+    let mut targets = targets(include_str!("../Cargo.toml")).expect("the manifest reads");
+    targets.retain(|(_, items)| items.iter().any(|item| item == "test-no-unit"));
+    let requiring: Vec<_> = targets.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(requiring, ["start"]);
+}
+
+#[test]
+fn the_library_refuses_the_test_switch_where_debug_assertions_are_off() {
+    let refusal = "\n#[cfg(all(feature = \"test-no-unit\", not(debug_assertions)))]\ncompile_error!(\"the feature test-no-unit builds with debug assertions alone\");\n";
+    assert!(include_str!("../src/lib.rs").contains(refusal));
+}
+
+#[test]
 fn the_dependency_entry_stays_one_optional_line() {
     let base = "[dependencies]\ntod-core = { path = \"../tod-core\" }\ntod-runner-child = { path = \"../tod-runner-child\", optional = true }\n\n[features]\nrunner-child = [\"dep:tod-runner-child\"]\n";
     assert!(optional_alone(base));
