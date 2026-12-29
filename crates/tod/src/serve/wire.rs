@@ -91,6 +91,7 @@ pub struct Wired {
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
     pub listener: Bound,
+    pub projects: Gated,
     /// The service locks `var/tod` before its first health-file write. Keeping `lock` last holds that lock
     /// while `Wired` drops the opened handles and their lease.
     pub lock: Lock,
@@ -203,7 +204,7 @@ pub fn wire(
         },
     );
     match started {
-        Ok((opened, entropy, listener, producer, agent)) => Some(Wired {
+        Ok((opened, entropy, (listener, projects), producer, agent)) => Some(Wired {
             layout,
             health,
             producer: Arc::new(producer),
@@ -214,6 +215,7 @@ pub fn wire(
             entropy,
             reader,
             listener,
+            projects,
             lock,
         }),
         Err(refusal) => {
@@ -255,9 +257,19 @@ fn said(entry: impl Display, found: impl Display) -> Option<Wired> {
     None
 }
 
+/// `Gated` holds the configured projects in the order of the `words` that `bound` hands to `Gate::for_projects`.
+#[derive(Default)]
+pub struct Gated(Vec<projects::Project>);
+
+impl Gated {
+    pub fn get(&self, place: usize) -> Option<&projects::Project> {
+        self.0.get(place)
+    }
+}
+
 /// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
 #[cfg(feature = "listener-https")]
-fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Refusal> {
+fn bound(args: &Args, reader: &Reader, references: &References) -> Result<(Bound, Gated), Refusal> {
     let absent = |name| Refusal::new(Reason::Listener, name, "absent");
     let key = references.key.as_ref().ok_or_else(|| absent(KEY))?;
     let chain = references.chain.as_ref().ok_or_else(|| absent(CHAIN))?;
@@ -267,11 +279,12 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
     };
     let key = read(key, Kind::Sealed, Reason::Listener, KEY)?;
     let chain = read(chain, Kind::Plain, Reason::Listener, CHAIN)?;
+    let (words, list): (Vec<_>, _) = args.projects.iter().map(|p| (p.word(), p.clone())).unzip();
     let gate = match &references.anchor {
         None => Gate::unwired(),
         Some(anchor) => {
             let bundle = read(anchor, Kind::Plain, Reason::Gate, "the anchor reference")?;
-            Gate::anchored(&bundle).map_err(|error| {
+            Gate::for_projects(&bundle, &words).map_err(|error| {
                 Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"))
             })?
         }
@@ -297,6 +310,7 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
     };
     Listener::new(&key, &chain, gate)
         .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
+        .map(|bound| (bound, Gated(list)))
         .map_err(failed)
 }
 

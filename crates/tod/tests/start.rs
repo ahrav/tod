@@ -14,6 +14,8 @@ use tod::descriptors::{self, Refusal};
 mod agent;
 #[path = "start/bodies.rs"]
 mod bodies;
+#[path = "start/bundles.rs"]
+mod bundles;
 #[path = "start/calls.rs"]
 mod calls;
 #[path = "start/configuration.rs"]
@@ -28,6 +30,8 @@ mod deliveries;
 mod door;
 #[path = "start/held_run.rs"]
 mod held_run;
+#[path = "start/intake_paths.rs"]
+mod intake_paths;
 #[path = "start/launch.rs"]
 mod launch;
 #[path = "start/names.rs"]

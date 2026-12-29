@@ -10,8 +10,8 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DestinationId, GoalVersion, Hold,
-    Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
+    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryKey, DestinationId,
+    GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
 };
 use tod_core::verbs::Lease;
 use tod_sim::ports::{
@@ -41,8 +41,9 @@ fn cost(billionths: u64) -> Cost {
     Cost::from_billionths(billionths)
 }
 fn projects(entries: &[(&str, u64)]) -> Vec<Project> {
-    let entry = |(name, share): &(&str, u64)| format!("{name}:{share}");
-    let text = entries.iter().map(entry).collect::<Vec<_>>().join(" ");
+    let entries = entries.iter().enumerate();
+    let entries = entries.map(|(at, (name, share))| format!("{name}:{share}:w{at}"));
+    let text = entries.collect::<Vec<_>>().join(" ");
     let text = (!text.is_empty()).then_some(OsStr::new(&text));
     judged(text, cost(u64::MAX)).expect("a text in its form")
 }
@@ -555,4 +556,56 @@ fn a_gain_gives_a_project_the_compartment_and_the_authority_that_the_triage_root
         (elsewhere, elsewhere)
     );
     assert_eq!(scope.authority, own.authority);
+}
+
+#[test]
+fn a_stepper_takes_triage_and_then_each_project_in_by_label_in_a_default_build() {
+    use crate::serve::run::Stepper;
+    use tod_core::ports::intake::Arrival;
+    use tod_core::records::EventKind;
+    let root = Root::new();
+    assert_eq!(root.gain(&[A, B]).0, Ok(()));
+    let rig = Arc::new(Rig {
+        family: Arc::clone(&root.family),
+        fault: (Method::Commit, 1, Grant::Proceed),
+        calls: AtomicUsize::new(0),
+        act: Mutex::default(),
+        commits: Mutex::default(),
+    });
+    let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+    let own = projects(&[A, B]).iter().map(Project::source).collect();
+    let runner = Arc::new(crate::serve::peer::runner());
+    let stepper = Stepper::for_projects(ports, runner, None, own);
+    let mut stepper = stepper.expect("a stepper");
+    let labels = ["triage", &label(B.0), &label(A.0)];
+    let order = labels.map(|name| SourceId::new(name).expect("a source"));
+    for source in order.iter().rev() {
+        let key = DeliveryKey::new("one").expect("a key");
+        let kind = EventKind::new("feed.dst").expect("a kind");
+        let arrival = Arrival::new(key, kind, Vec::new(), b"one".to_vec());
+        root.family.intake().push(source, arrival);
+    }
+    for _ in 0..32 {
+        stepper.step();
+    }
+    let commits = rig.commits.lock().expect("the commits");
+    let mut taken = Vec::new();
+    for commit in commits.iter() {
+        let Keys::Puts(keys) = &commit.keys else {
+            panic!("a commit's puts");
+        };
+        for key in keys {
+            if let Key::SourceCursor(source) = key
+                && !taken.contains(source)
+            {
+                taken.push(source.clone());
+            }
+        }
+    }
+    assert_eq!(taken, order, "the label of {} stands first", B.0);
+    let events = root.family.record_store().scan(RecordKind::Event);
+    let events = events.expect("a scan");
+    let bound =
+        |row: &Versioned| matches!(row.record(), Record::Event(event) if event.task.is_some());
+    assert_eq!((events.len(), events.iter().all(bound)), (3, true));
 }
