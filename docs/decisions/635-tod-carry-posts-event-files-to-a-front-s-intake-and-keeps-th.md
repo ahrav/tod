@@ -82,17 +82,18 @@ is lost.
 
 The line does not prove that the door wrote the answer. The client takes the code from an error type header or from the
 body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So two other
-answers write the same line and retire the file, as measured with `{}`, `{"error":"x"}` and `{"code":"400"}`:
+answers write the same line and retire the file:
 
-- An answer of status 400 with a JSON body that has no message and no error type. This is inside the sender's rule, which
-  reads the status and asks no layer's name: a 400 says that this body is not taken as sent, whoever writes it.
-- An answer of another status whose JSON body carries `code` 400, with no message and no error type, such as a 403. This
-  is the limit. The door's 403 and 503 hold 0 bytes, and the front of this repository relays the host's answer and writes
-  502 with no body of its own.
+- An answer of status 400 with a body that has no message, and with no error type. Measured with `{}`, `{"error":"x"}` and
+  one line feed.
+- An answer of another status whose JSON body carries `code` 400, with no message and no error type. Measured with
+  `{"code":"400"}` and `{"code":400}` behind a 403.
 
-Where a layer ahead of the door answers its own refusal in the second form, the word retires the file as refused, so the
-operator of such a deployment reads `refused` at each pass and the record's `400` lines against the door's own count. The
-client's status and output hold nothing else that tells such an answer from the door's.
+Both are limits. The sender's rule retires an event at a 400 and leaves it at "an answer of the front's own", and the
+client's status, output and error text do not tell whose answer it was. The door's 400, 403 and 503 hold 0 bytes. The
+front of this repository relays the host's answer and writes 502 with no body of its own. Where a layer ahead of the door
+answers its own refusal in one of the two forms, the word retires the file as refused, so the operator of such a
+deployment reads `refused` at each pass and the record's `400` lines against the door's own count.
 
 ## The rule
 
@@ -218,6 +219,10 @@ Each is quoted whole, and each landed file keeps its bytes. Entry 381 is
 - `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "Standard input and standard error are the null
   device: the child holds both descriptors, so no file that it opens later takes their numbers." Narrowed: the child of
   `post` holds a file with no name as its standard error, so the reason stands for it too.
+- `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "Every other outcome (503, 403, an answer of the
+  front's own, a timeout, a closed connection) leaves the event with the sender, which sends it again under the same `id`
+  to the same deployment." Narrowed for this sender: an answer of a layer ahead of the door in one of the two forms that
+  "The client's error text" names retires the file.
 
 An entry that counts the binary's words, the reads of the environment in `main` or the names of
 `the_sources_read_the_environment_by_the_closed_list_alone` counts this word's beside them. That list gains two rows,

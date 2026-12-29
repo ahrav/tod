@@ -97,10 +97,10 @@ is kept as long as its deployment is of interest.
 
       aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):
 
-  A 400 with a message and a 400 with an error type in a header gave other lines, which leave the file. Four bodies with
-  no message gave that one line too, so the word retires the file: `{}` and `{"error":"x"}` behind a 400, and
-  `{"code":"400"}` and `{"code":400}` behind a 403. The service answers none of them. Where a layer ahead of it answers a
-  refusal of its own in the form of the last two, read `refused` at each pass and the record's `400` lines against the
+  A 400 with a message and a 400 with an error type in a header gave other lines, which leave the file. Five bodies with
+  no message gave that one line too, so the word retires the file: `{}`, `{"error":"x"}` and one line feed behind a 400,
+  and `{"code":"400"}` and `{"code":400}` behind a 403. The service answers none of them. Where a layer ahead of it
+  answers a refusal of its own in such a form, read `refused` at each pass and the record's `400` lines against the
   service's own count.
 
 *Not played:* the word whole with the platform's client, a front of a deployment, what a deployment's layers ahead of the

@@ -4608,7 +4608,7 @@ mod held_words_go_through_the_front {
                 Some((status, accepted.to_vec(), coded("400")?.2))
             }
             type Row = (&'static str, fn() -> Told);
-            let answers: [Row; 11] = [
+            let answers: [Row; 14] = [
                 ("403", || coded("403")),
                 ("429", || coded("429")),
                 ("503", || coded("503")),
@@ -4631,6 +4631,13 @@ mod held_words_go_through_the_front {
                 }),
                 ("200", || answered(br#"{"status":200,"v":1}"#)),
                 ("v 2", || answered(br#"{"status":202,"v":2}"#)),
+                ("no v", || answered(br#"{"status":202}"#)),
+                ("a 400's text at status 0", || {
+                    Some(("0", Vec::new(), coded("400")?.2))
+                }),
+                ("a 202's output at status 254", || {
+                    Some(("254", taken(b"")?.1, coded("403")?.2))
+                }),
                 ("no object", || answered(b"[202,1]")),
                 ("no JSON", || answered(b"no answer")),
             ];
@@ -4762,7 +4769,8 @@ mod held_words_go_through_the_front {
             let mut record = File::create(sender.record()).expect("a record");
             record.write_all(HEAD.as_bytes()).expect("its first line");
             let filler = line("202", b"x", "x.json");
-            while record.write_all(filler.as_bytes()).is_ok() {}
+            let mut writes = (0..1_000).map(|_| record.write_all(filler.as_bytes()));
+            assert!(writes.any(|written| written.is_err()), "the limit stands");
             let due = ran([2, 0, 1, 0, 0, 2], Some("the record did not take a line"));
             assert_eq!(sender.pass(1, taken), due);
             assert!(!sender.recorded().contains("a.json\n"));
@@ -4949,7 +4957,7 @@ mod held_words_go_through_the_front {
             drop(held);
             let record = sender.record();
             let client = sender.client(move |sent| {
-                let second = File::open(&record).expect("the record").try_lock();
+                let second = File::open(&record).expect("the record").try_lock_shared();
                 assert!(
                     matches!(second, Err(fs::TryLockError::WouldBlock)),
                     "{second:?}"
