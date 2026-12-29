@@ -12,6 +12,7 @@ use tod_core::records::{
     CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
+use tod_core::run::RunRequest;
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
@@ -34,7 +35,9 @@ const MIDWAY_PASSES: usize = 64;
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
-const TAKE_IN_MS: u64 = 1_000;
+/// A running pass that is past its deadline and renewal checks takes in when its first clock reading is at least
+/// `TAKE_IN_MS` past `Worker::taken_at` and `renewal_due(now, lease)` is false.
+pub const TAKE_IN_MS: u64 = 1_000;
 
 /// `seek` starts a later round while the store's clock stands less than `SEEK_BOUND_MS` past the pass's reading.
 const SEEK_BOUND_MS: u64 = LEASE_TERM_MS / 6;
@@ -350,11 +353,11 @@ impl Worker {
                     self.take_in();
                     match self.kernel.now() {
                         Ok(later) if later >= deadline => Err(EndCause::Deadline),
-                        Ok(_) => self.run(lease, run, rule),
+                        Ok(_) => self.run(now, lease, run, rule),
                         Err(_) => Ok(PassKind::Quiet),
                     }
                 } else {
-                    self.run(lease, run, rule)
+                    self.run(now, lease, run, rule)
                 };
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
@@ -582,8 +585,11 @@ impl Worker {
         })
     }
 
+    /// If `renewal_due(now, lease)` is true and `seq` is at most `self.limits.turns`, `run` leaves a
+    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`.
     fn run(
         &self,
+        now: Timestamp,
         lease: &Lease,
         run: CorrelationId,
         rule: &mut relay::Rule,
@@ -601,6 +607,13 @@ impl Worker {
         };
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
+        }
+        if matches!(
+            request,
+            RunRequest::ProviderCall(_) | RunRequest::ModelCall(_)
+        ) && renewal_due(now, lease)
+        {
+            return Ok(PassKind::Quiet);
         }
         let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
         let answered = self.runner.answer(run, lease.task, seq, reply);

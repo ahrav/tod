@@ -393,6 +393,16 @@ waits for the recorded word of whoever owns the deployment.
 
       tod peer: task <id> ended with no result: call-recover
 
+- **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
+  with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
+  source's `last_good_check_age_ms` rising. A new delivery is answered 202 and waits in the spool. On a root with
+  projects the line `spool source=<label> ... project=<name>` of that `status` counts a bundle in `unread`, and the
+  document's member `projects` does not show it, since the document is of the loop's last pass. With no project a bundle
+  waits under `triage`, for which `status` prints no `unread`. One call turns no source `stale`, so a source that reads
+  so has another cause, such as lease renewals that the store refused
+  (`docs/decisions/671-a-running-pass-with-a-renewal-left-due-hands-out-no-provider.md`). Read in one run on one host:
+  the oldest check was 44,050 ms old at the most, in 240 readings under a call of 44 s. Not played: a real provider, a
+  loaded host, and a kill or a stop inside a call.
 - **Alerts** are read beside a running service at the operator's endpoint. Its command: no line. The deployment's
   record names what calls it.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
