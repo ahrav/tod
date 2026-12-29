@@ -41,8 +41,10 @@ can take in another event, so a figure written down at a stop is old by the clea
 
 **A stop at a pause that may no longer stand begins with the unit.** From point 4 of "The made roots and the pause" on,
 a read shows it by `paused=no`, by `paused` `false`, by another `paused_at_ms` than point 3 wrote down, or, behind the
-post, by a row `triage` with `pending` 0 beside `unread` 0. Behind the post it also holds where neither `tod status` nor
-the health document gives the pause. The made root can then claim the event's task and start a session. So stop the made
+post, by a `triage` row with the three figures `accepted=1, pending=0, unread=0` in the same document. A paused
+document with all three at zero can precede the post: take the reread of act 5. Behind the post the stop also holds
+where neither `tod status` nor the health document gives the pause. The made root can then claim the event's task and
+start a session. So stop the made
 root's own unit at once, the one of point 1 there, by step 1 on its host, ahead of the handover and of every other read.
 That needs nobody's word and removes nothing. Such an answer proves neither a lifted pause nor a session, and it can
 also be another root's: stop no other unit for it. Hold off whatever starts the unit until the cleanup's count has
@@ -89,7 +91,7 @@ in no output that is kept. Of an environment that holds one read the names alone
 
 | | What has to stand | The read |
 |---|---|---|
-| Ruling | The decision panel has ruled on the producer's form as built. | Not read. To read: the ruling with its date, in the producer's decision file on the default branch. |
+| Ruling | The decision panel has ruled on the producer's form as built. | Ruled on 29 December 2026, in the producer's decision file landed by #641. The invariant is the case name, one space and the failure id. The file is synced before rename. |
 | 1 | A directory that a sender reads stands, and the bundle file of act 2 can be laid into it. The runs of the simulation whose failures the deployment is to hold pass `--bundles` with it and `--build` with their commit's id. While the play runs, no other run writes into it. | Not read. To read: the listing of the directory, and the command line of those runs. |
 | 2 | The sender writes one event file for each bundle file it reads and says a line where it read none. A file it cannot parse fails no other file's send. | Not read. To read, ahead of the play, the sender's status and lines for three runs: over an empty directory; over one with a bundle file of another triple and a file that does not parse; and over that directory again, with the same record and the file that does not parse taken out. The third is a run with nothing new, and act 8 compares with its status. The runs use directories and a record apart from the play's, and no host copies from them. The deployment makes them, writes the other bundle by hand and removes what they leave. |
 | 3 | The sender's record tells an event file that was written from an event that a region took, the second by the `202` line of the carry word's record in that region. | Not read. To read, behind act 5: the sender's record for this `id`. |
@@ -186,11 +188,11 @@ where step 7 leaves it as it runs, since it runs with no pause there.
 **Ahead of point 1,** with nothing made, read the ruling and the conditions 1, 2 and 5, and that the deployment's
 command for the signed health call stands. Then read this host, with the `tod` that the unit is to start:
 
-    env sqlite3 -init /dev/null :memory: "CREATE TABLE probe (a INTEGER) STRICT; SELECT writefile('/dev/null', x'00');" < /dev/null
+    env sqlite3 -init /dev/null :memory: "CREATE TABLE probe (a INTEGER) STRICT; SELECT writefile('/dev/null', x'00'); SELECT hex(json_extract(CAST(readfile('/dev/null') AS TEXT) || '{\"id\":\"A\"}', '$.id'));" < /dev/null
     /usr/bin/aws --version
     tod carry; echo $?
 
-Good end: the line `1` at status 0; a version; and `usage: tod carry <directory>` at status 2, which says that this
+Good end: the lines `1` and `41` at status 0; a version; and `usage: tod carry <directory>` at status 2, which says that this
 `tod` has the word. On the sender's host `b3sum --no-names /dev/null` prints 64 digits. Read here too what the points 1
 and 2 of the page of a copy ask of a host, for act 6: root's rights for the read of the holders, `uname -r`, XFS under
 `<made root>`, and `help syncfs` in `xfs_io`. At any other end cure the host and read again: nothing is made yet.
@@ -302,9 +304,10 @@ earlier change and keep off no later one: condition 4 does that. Only behind bot
 - The record holds two lines: `tod-carry 1 <address> <region>`, with the two values of point 4, and
   `202 <digest> <path>` with the BLAKE3 digest of act 4. The word takes the digest from the bytes that it posts
   (`Event::read`, `crates/tod/src/carry.rs`), so equal digests say that act 4's bytes were posted. Write the digest
-  down, and the record's SHA-256 into the deployment's record.
+  down as `digest`, and the record's SHA-256 into the deployment's record.
 - The row `triage` of the health document reads `accepted` 1: a post reached this root. The document is of the loop's
-  last pass, so where it reads 0, read it once more, with the row `intake`.
+  last pass, so where it reads 0, read it once more, with the row `intake`. If the second sample still shows zero,
+  stop with intake unconfirmed. Those zeros alone do not show that the pause lifted. Do not post again.
 
 This is the first call of the word over the network to a deployment's front. Write down the client's version and each
 end that was not the good one. At another end read the cause in the table of step 1 of `the-carry-word.md`, and take
@@ -317,8 +320,9 @@ says what follows. By the code, a second post takes a second position of the spo
 
 Of the files that the word posts, the record holds the accepted ones alone. A file that the door refuses gets no line
 and stays in the directory: each later pass posts it again, and says so by its text and its status, until an operator
-takes the file out. The play takes no such pass. The word's text at that end is owed here: a later step of the lane
-quotes it from the word as built.
+takes the file out. The play takes no such pass. For one such file, with the client and cleanup otherwise successful,
+the carry draft at `9c0eec250014` prints `tod carry: the front or the service answered with a refusal or an error`
+on standard error and exits at status 1. Check that quote against the landed build before the play.
 
 Then bring each region's `202` line to the sender's record as the deployment does it, and read condition 3 there.
 
@@ -340,8 +344,9 @@ time, read its status by `echo $?` directly behind it, list them again, and take
 
     sha256sum "<event file>"
 
-Write down the status and the lines. Good end: the status is the one that the third run of condition 2 gave, no line
-says that the sender read no bundle file, and it names no new event of the feed `dst`. The second listing holds no event
+Write down the status and the lines. If the sender archived the bundle, compare its status and line with the
+empty-directory run of condition 2. If the bundle still stands, compare with the third run of condition 2 instead.
+In both cases it names no new event of the feed `dst`. The second listing holds no event
 file of that feed that the first lacks, and the sum is the SHA-256 of act 4. A new file of another feed is no failure.
 The sender's record still holds one line that names the event as written. The regions' `202` lines, which act 5 brought
 there, are counted apart. At any other end the play stops. Then, on each region's host, take the `find` of act 5 to its
@@ -349,8 +354,13 @@ good end again, and read the record:
 
     sha256sum "${events:?}.carried"
 
-Good end: the record's SHA-256 of act 5. At another sum, or with no record, the play stops ahead of the word, which
-would post the event again. Only behind that good end:
+Good end: the record's SHA-256 of act 5. At another sum, or with no record, stop. Keep the local directory unchanged
+between this check and the word. Compare the single file's relative path with the path in the verified record too:
+
+    relative=$(find "${events:?}" -type f -name '*.json' -printf '%P\n') && receipt=$(tail -n +2 -- "$events.carried") && test "$receipt" = "202 ${digest:?} $relative"
+
+Good end: status 0. At any other end stop before the word: even with the same bytes, a renamed file is due for a post.
+Only behind that good end:
 
     tod carry "${events:?}"; echo $?
     sha256sum "$events.carried"
@@ -376,8 +386,8 @@ stay behind it, so from here on it is a copy to read and none to lay. Never read
 
     copy="${data:?}-aside-${at:?}" && test -f "$copy/records/store.db" && test -f "$copy/spool/spool.db" && test -d "$copy/blobs" && echo "$copy"
 
-Take the first command of "Ahead of point 1" in this shell: status 0 with the line `1`. It holds the check of step 4 and
-adds `writefile`. At any other end the play stops. Then set the bytes of act 4's `id`, from the event file of act 5:
+Take the first command of "Ahead of point 1" in this shell: status 0 with `1` and `41`. It checks STRICT tables,
+the shell's file functions and the JSON extraction of an ID. At any other end the play stops. Then set the bytes of act 4's `id`, from the event file of act 5:
 
     finding="<the name of act 2, less .json>"
     id_hex=$(env sqlite3 -init /dev/null -noheader -list :memory: "SELECT hex(json_extract(CAST(readfile('/dev/stdin') AS TEXT), '$.id'));" < "<the event file below events>") && test -n "$id_hex" && echo "$id_hex"
@@ -408,7 +418,7 @@ that ends at another status than 0 has read nothing: the play stops.
    At any other end the play stops, and the root and the copy are kept.
 2. The counts:
 
-       env sqlite3 -readonly -init /dev/null -noheader -list "${copy:?}/records/store.db" "SELECT count(*) FROM record WHERE kind = 2; SELECT count(*) FROM record WHERE kind = 3;" < /dev/null
+       counts=$(env sqlite3 -readonly -init /dev/null -noheader -list "${copy:?}/records/store.db" "SELECT count(*) FROM record WHERE kind = 2; SELECT count(*) FROM record WHERE kind = 3;" < /dev/null) && printf '%s\n' "$counts"
 
    Good end: two lines, `1` and `0`. The first is the number of rows that read 1 printed. No task was bound, so no
    session ran.
@@ -471,7 +481,13 @@ until whoever owns the deployment has said so on record. Each path is typed out 
    stop ahead of act 6 or inside its head, or behind a start since, take the head of act 6 now with a new `at`, the
    front and the starter first. A discarded copy is none to count on, whatever its files read. Then take reads 1 to 3 of
    act 6 to status 0. Where act 5 laid no event file on this host, set `id_hex=00` in the place of its command: each row
-   is then another caller's.
+   is then another caller's. In the same shell, check the second count of read 2 before considering either end or any
+   exception below:
+
+       test "$(printf '%s\n' "${counts:?}" | tail -n 1)" = 0
+
+   Continue only at status 0. If the task count is not zero, keep the root and every copy, leave the unit stopped and hand over the count.
+   Evidence that accounts for the post does not release a root that holds a task.
 
    Go on at one of two ends:
    - *Each post is accounted for.* Each word of acts 5 and 8 on this host ended at status 0 with its `carry` line. Read
@@ -525,7 +541,7 @@ until whoever owns the deployment has said so on record. Each path is typed out 
    deployment.
 4. **The directory of act 5 (the operator),** `stage`, with the event file, the record and what read 4 of act 6 wrote:
 
-       gone="<recorded absolute path>" && case "$gone" in /*/play-??????) ;; *) false ;; esac && find "$gone" -maxdepth 2 -type f \( -name '*.json' -o -name events.carried -o -name payload \) -delete && find "$gone" -type d -empty -delete && test ! -e "$gone"
+       gone="<recorded absolute path>" && case "$gone" in /*/play-??????) ;; *) false ;; esac && (cd -- "$gone" && find . -type f \( -path './events/*.json' -o -path './events.carried' -o -path './stored-??????/payload' \) -delete) && find "$gone" -type d -empty -delete && test ! -e "$gone"
 
    What a killed pass left under `/var/tmp` goes by "Cleanup" of `the-carry-word.md`.
 5. **The scratch copy (the lane),** in the clone:
@@ -562,7 +578,7 @@ run a row. A later change of a command here, of the producer's lines or of a sto
 - **The `cmp` of act 2,** on a file made by hand: status 0, and status 1 with one line end more. No producer wrote it.
 - **The first half of the command of point 4:** with both names exported it printed two lines, and with one of them
   unset it ended at status 1 ahead of `tod`. No status word ran there.
-- **The reads of act 6,** as they stand here, on copies of 16 roots that the service's own code wrote. Scratch cases
+- **The SQL reads of act 6,** on copies of 16 roots that the service's own code wrote. Scratch cases
   over the test harness of `crates/tod/tests/start/configured.rs` at `0b3753719519` started a configured service, paused
   it, posted to its door and let the loop take the posts in. They are no act of the play: no front, no sender, no word
   and no unit was there. The event file and `events.carried` were made by hand, the record with the digest that `b3sum`
@@ -595,7 +611,8 @@ run a row. A later change of a command here, of the producer's lines or of a sto
     a name beside `tod`; at another path, an empty one and one with a space; at a held root; and at a listing that
     failed. A made table in the place of `/proc/self/mountinfo` stopped it for a mount at `var` and for one below it.
     With `rm` it removed one made `var` and nothing beside it. No root of a service was removed.
-  - Point 4 ended at status 0 with the directory gone, and at status 1 with a file of another name left.
+  - The earlier point 4 ended at status 0 with a flat event directory gone, and at status 1 with a file of another
+    name left. The command above also removed a scratch stage whose sole JSON file stood below `events/dst/`.
   - Point 5 ended at status 0 with the directory gone and no copy listed: with a bundle, with no `bundles`, with both
     trees and with neither. Where `git` failed, with the tree left standing and with the tree gone, it ended at status
     128 and the bundle stayed. The name `tree` kept its value. At a parent's path, a path cut short and an empty value
