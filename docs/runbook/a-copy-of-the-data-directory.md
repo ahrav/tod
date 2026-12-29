@@ -83,9 +83,13 @@ while the service was up or stood unflushed when the service started. The longes
 of one run each. Those rows rest on one size, one host and one volume, on a file copied with no reflink and on a build
 that is not the shipped binary, and their cause is not traced.
 
-The copy stands beside `<data>` on the same volume, so a loss of that volume takes both. A deployment can name another
-place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3) the copy can
-hold the very blocks of `<data>`:
+The copy stands beside `<data>` on the same volume, so a loss of that volume takes both. On a root whose service is
+configured for the agent, a session's unit hides `<data>` and no copy beside it (`Unit::words`,
+`crates/tod-sandbox-unit/src/unit.rs`). Ahead of a start with no pause, keep such a copy below `/home` or `/root`, which
+that unit covers, or where the service's user cannot read it
+(`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played). A deployment can
+name another place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3)
+the copy can hold the very blocks of `<data>`:
 
 - A fault in a shared block is in both, and `diff` can read one block twice.
 - The copy takes its room later. Each shared block that the service writes anew takes a new one, for each kept copy up to
