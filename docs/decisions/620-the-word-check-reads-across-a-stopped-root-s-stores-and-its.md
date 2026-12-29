@@ -235,17 +235,18 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
 
 - "`tod check <root>` judges a stopped root's record store and leaves the root as it found it." It also compares the root's
   stores and its sink with each other.
-- "It reads the inode, the length and the time of change of the record store's main file, of its log and of its index file
-  (`stores::stamps`)." It reads those of the files and directories under "The files" as well.
-- "It reads the three names of step 5 again. Where one moved, the root is not judged." It reads all of them again, behind the
-  last of the three reads.
+- "It reads the inode, the length and the time of change of the record store's main file, of its log, of its index file and of
+  its rollback journal (`stores::stamps`)." It reads those of the files and directories under "The files" as well.
+- "It reads the four names of step 5 again." and "Where one moved or differs, the root is not judged." It reads all of them
+  again, behind the last of the three reads.
 - "No other store's files are compared." They are.
-- "The word opens the two files for reading, with no engine." It opens the main file and the log of the spool and of each
-  compartment that an event names, and the sink, in the same way.
+- "The word opens files for reading alone, with no engine: in step 5 each present main file, log and index file of a listed
+  pair, and in step 7 the two files of the walk." For the three reads it opens the main file and the log of the spool and of
+  each compartment that an event names once more, and the sink, in the same way.
 - "It holds the lock for the four reads and the walk." It holds it for the three reads as well.
 - "It passes a whole copy of an earlier moment and a root that lacks whole files." It refuses a root that lacks the file of an
   event's compartment, and does not judge one that lacks the spool or the sink alone. The rest holds.
-- The row "| not judged | 1 | `tod check: not judged: ` and one of `no record store`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |". The forms under "The lines" join it.
+- The row "| not judged | 1 | `tod check: not judged: ` and one of `no record store`, `a rollback journal`, `page size <n>`, `layout <n>`, `the first page`, `the schema page`, `the log`, `a read failed: <kind>` and `a file changed under the walk` |". The forms under "The lines" join it.
 - "The line of a whole root goes to standard output, and every other line goes to standard error with nothing on standard
   output." That holds. The row of a whole root, "`check records=whole pages=<n> frames=<n> rows=<n> indexes=14`", has eleven
   members more, and a refusal by one of the three reads is a further end at status 1.
@@ -256,11 +257,11 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   and a reason of theirs ends the word there. A torn walk or a failed one makes none of them. Its answer is told behind the
   second look alone, as is a refusal by the three reads, and a changed file is told ahead of both. The case holds the order
   of the source and changes no file.
-- "A program that puts a link or another directory at one of them behind the list, and undoes it ahead of the second look or
-  has it stand from the first look on, goes unseen." It holds for `records`. Both looks stamp the names `blobs` and `spool`,
-  so one that moves either between the looks is told.
-- "Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the opens of the four reads and of step 7 follow a link and can
-  wait on a pipe." So do the opens of the three reads.
+- "A program that puts a link or another directory at one of them behind the list goes unseen: step 5 and the four reads then
+  read what stands there." Both looks stamp the names `blobs` and `spool`, so one that moves either between the looks is
+  told. One that stands there from the first look to the second goes unseen.
+- "Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the word refuses every root ahead of the lock." It does, so none
+  of the three reads runs there.
 - "For each pair of a row and an index that owes the row an entry, the walk holds one entry of a map, 29 to 57 bytes by the
   reckoning of entry 609." The word holds the entries of the payloads under "Limits" beside them.
 - "It reads no page of the spool or of a compartment beyond the four reads of each pair." It reads the trees `base` and
@@ -289,12 +290,14 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   `page_at` serves the landed `rows` read alone. `pointers`, `integer`, `varint` and `four` serve `read_cells` too.
 - "A third reader of pages, or a layout step that changes both, brings one shared reader." `read_cells` is the third, and it
   shares `Laid` with the walk. The `rows` read stays apart.
-- "Its message names what to look at: the list of names and columns, the count of columns, the types that a record can hold,
-  their order, and which rows owe an entry." It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of
-  its body in the values that the reader hands over.
-- The row "| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged` |". It holds each reason that
-  `read_trees` answers. `Page` is `read_cells`'s alone, and `tests/cells.rs` holds it.
-- "Three reads call the reader once and are held to their error alone". They are.
+- "Its message names what to look at: the list of names and columns, the place of the primary key's index in it, the count of
+  columns, the two assertions on the lengths of an entry and of a row, the types that a record can hold, their order, the
+  rowid that ends an entry, which rows owe an entry, and the cases' own list of indexes." It also names `KIND_COLUMN` and
+  `BODY_COLUMN`, the places of a row's kind and of its body in the values that the reader hands over.
+- The row "| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged`; beside the header's words and the schema's rows, whether the engine reads the same file; and one damaged text of the schema, which passes |".
+  It holds each reason that `read_trees` answers. `Page` is `read_cells`'s alone, and `tests/cells.rs` holds it.
+- "Three reads call the reader once and are held to their error: a directory in the place of the main file, a device in the
+  place of the log, which is not walked, and a log past the bound on frames." They are.
   `each_counted_row_is_handed_over_with_its_kind_and_its_body` calls it once too, and is held to the rows.
 
 `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`:

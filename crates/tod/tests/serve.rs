@@ -12728,7 +12728,10 @@ mod the_status_judges_a_root_as_a_start_does {
             let behind_the_lock = (libc::SYS_statx, "/restoring", marks + 1);
             let (stood, calls) = stepped(&case, &data, &[]);
             assert_eq!(stood, whole, "the control");
-            let listed = last(&calls, libc::SYS_statx, "/spool");
+            let opened =
+                |(call, path): &Called| *call == libc::SYS_openat && path.ends_with("/records");
+            let opened = calls.iter().position(opened).expect("the open of records");
+            let listed = last(&calls[..opened], libc::SYS_statx, "/spool");
             let end = (libc::SYS_exit_group, "", 1);
             let rows: [(&str, &PathBuf, [Act<'_>; 2]); 4] = [
                 (
@@ -13008,7 +13011,10 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!((whole.0, another.0), (Some(0), Some(0)));
             assert_ne!(whole, another, "the two stores read otherwise");
             let last = |call, tail| last(&calls, call, tail);
-            let listed = last(libc::SYS_statx, "/spool");
+            let opened =
+                |(call, path): &Called| *call == libc::SYS_openat && path.ends_with("/records");
+            let opened = calls.iter().position(opened).expect("the open of records");
+            let listed = self::last(&calls[..opened], libc::SYS_statx, "/spool");
             let main_opens = last(libc::SYS_openat, FILE_NAME);
             let log_opens = last(libc::SYS_openat, "store.db-wal");
             let second_look = last(libc::SYS_statx, FILE_NAME);
