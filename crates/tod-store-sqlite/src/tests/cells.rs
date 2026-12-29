@@ -8,8 +8,9 @@ use rusqlite::types::Value as Cell;
 use rusqlite::{Connection, ErrorCode};
 
 use super::{fresh, remove};
+use crate::read_first_values;
 use crate::trees::seam::{READS, Read};
-use crate::{NotJudged, TreeKind, Value, checksum, frame_sum, read_cells, read_first_values};
+use crate::{NotJudged, TreeKind, Value, checksum, frame_sum, read_cells};
 
 const NUMBERS: (i64, i64) = (0x546F_6454, 7);
 const TREES: [(&str, TreeKind); 4] = [
