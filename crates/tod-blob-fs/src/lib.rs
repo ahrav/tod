@@ -85,6 +85,9 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that
 //! admission found beside no log or an empty one and that only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers.
+//! The last-close checkpoint applies to an ordinary reader. Dropping a held store interrupts each connection before close.
+//! With close cleanup enabled and an empty WAL at admission, the held last close leaves uncopied peer frames in the WAL.
+//! SQLite can remove the WAL and index if the WAL is empty or a peer's `FULL` checkpoint has already copied every frame into the compartment's file.
 //! A checkpoint that reports a failed file sync fails the put and quarantines the handle. On an adopted
 //! connection, the caller's progress handler can mask that failure with `SQLITE_INTERRUPT`. The handle then
 //! stays usable: the put returns `Ok` after a commit, or `Unavailable` at first use or at the log bound.
@@ -309,6 +312,16 @@ struct State {
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.holding.is_some() {
+            for entry in self.open.values() {
+                entry.connection.get_interrupt_handle().interrupt();
+            }
+        }
+    }
 }
 
 struct Compartment {

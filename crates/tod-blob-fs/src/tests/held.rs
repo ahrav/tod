@@ -207,6 +207,66 @@ fn failed_at_an_empty_log(log: &File) -> std::io::Result<()> {
 }
 
 #[test]
+fn a_held_empty_log_sync_failure_refuses_the_read_and_quarantines_the_store() {
+    let (dir, root) = super::stored("held_empty_sync", at(), FIRST);
+    let mut store = open(&root);
+    store.hold();
+    store.sync = failed_at_an_empty_log;
+    let read = store.get(at(), &ContentHash::of(FIRST));
+    let found = "sync the compartment's log failed: I/O error, code 22";
+    assert_eq!(read, Err(unavailable(found)));
+    assert!(store.fault().is_some());
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_held_last_close_after_empty_log_admission_keeps_pending_frames_and_cleans_a_fully_copied_log()
+{
+    for (writes, full) in [(false, false), (true, false), (true, true)] {
+        let (dir, root) = super::stored("held_empty_close", at(), FIRST);
+        let store = open(&root);
+        let file = store.path(at());
+        store.hold();
+        assert_eq!(
+            store.get(at(), &ContentHash::of(FIRST)),
+            Ok(Some(FIRST.to_vec()))
+        );
+        let [initial, empty] = file_and_log(&file);
+        assert!(empty.is_empty());
+        if writes {
+            let peer = open(&root);
+            peer.put(at(), SECOND).expect("the peer commits");
+            if full {
+                let (busy, frames, copied): (i64, i64, i64) = peer.lock().open[&at()]
+                    .connection
+                    .query_one("PRAGMA wal_checkpoint(FULL)", [], |row| row.try_into())
+                    .expect("the peer checkpoints");
+                assert!(busy == 0 && frames > 0 && copied == frames);
+            }
+        }
+        let wal = sidecar(&file, "-wal");
+        let [main, log] = file_and_log(&file);
+        assert_eq!(main != initial, full);
+        assert_eq!(!log.is_empty(), writes);
+        drop(store);
+        assert!(
+            fs::read(&file).expect("the closed file") == main,
+            "the held close copies no frame"
+        );
+        if writes && !full {
+            assert_eq!(fs::read(&wal).expect("the peer's log"), log);
+        } else {
+            assert!(!wal.exists() && !sidecar(&file, "-shm").exists());
+        }
+        if writes {
+            read_held(&open(&root), at());
+        }
+        dir.finish();
+    }
+}
+
+#[test]
 fn a_release_whose_sync_fails_quarantines_the_store_and_its_drop_changes_nothing() {
     type Sync = fn(&File) -> std::io::Result<()>;
     let syncs: [(Sync, bool); 2] = [(failed_sync, false), (failed_at_an_empty_log, true)];

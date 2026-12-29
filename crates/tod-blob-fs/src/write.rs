@@ -255,7 +255,7 @@ impl FsBlobStore {
         let path = self.path(compartment);
         let log = log_entry(&sidecar(&path, "-wal"), |path| File::open(path))?.map_err(failed)?;
         if log.read_at(&mut [0; 1], 0).map_err(failed)? == 0 {
-            return Ok(());
+            return (self.sync)(&log).map_err(failed);
         }
         let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
         let step = rewrite(&entry.connection, &log, index, None, failed);
@@ -708,6 +708,9 @@ fn retire(state: &mut State, compartment: CompartmentId) -> bool {
     }
     let stuck = !entry.connection.is_autocommit();
     if stuck {
+        if state.holding.is_some() {
+            entry.connection.get_interrupt_handle().interrupt();
+        }
         state.open.remove(&compartment);
     }
     stuck
