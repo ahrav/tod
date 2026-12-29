@@ -1,6 +1,8 @@
 //! `tod` requires the feature closure seeded by `default` and the kept targets' `required-features` to be
 //! disjoint from the child-process runner's feature and crate names, and the test `start` to be the one target
 //! whose `required-features` reach them.
+//!
+//! The `test-no-unit` feature is an independent opt-in switch.
 
 use std::collections::BTreeSet;
 
@@ -184,6 +186,63 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
         "the descriptor check's test is the one target that requires the runner"
     );
     assert!(optional_alone(manifest), "{:?}", runner_entries(manifest));
+}
+
+#[test]
+fn the_test_switch_is_a_feature_of_its_own() {
+    const SWITCH: &str = "test-no-unit";
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version=1", "--no-deps", "--frozen"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("metadata JSON");
+    let packages = metadata["packages"].as_array().expect("packages");
+    let tod = packages.iter().find(|p| p["name"] == "tod").expect("tod");
+    let features = tod["features"].as_object().expect("features");
+    assert_eq!(features[SWITCH], serde_json::json!([]));
+    for (name, items) in features {
+        assert!(
+            !items
+                .as_array()
+                .expect("feature list")
+                .iter()
+                .any(|item| item == SWITCH),
+            "{name}: {items}"
+        );
+    }
+    for dep in tod["dependencies"].as_array().expect("dependencies") {
+        if dep["name"] == "tod" {
+            assert!(
+                !dep["features"]
+                    .as_array()
+                    .expect("dependency features")
+                    .iter()
+                    .any(|item| item == SWITCH),
+                "{dep}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_test_target_requires_the_test_switch() {
+    let mut targets = targets(include_str!("../Cargo.toml")).expect("the manifest reads");
+    targets.retain(|(_, items)| items.iter().any(|item| item == "test-no-unit"));
+    let requiring: Vec<_> = targets.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(requiring, Vec::<&str>::new());
+}
+
+#[test]
+fn the_librarys_source_holds_the_refusal_of_the_test_switch_without_debug_assertions() {
+    let refusal = "\n#[cfg(all(feature = \"test-no-unit\", not(debug_assertions)))]\ncompile_error!(\"the feature test-no-unit builds with debug assertions alone\");\n";
+    assert!(include_str!("../src/lib.rs").contains(refusal));
 }
 
 #[test]

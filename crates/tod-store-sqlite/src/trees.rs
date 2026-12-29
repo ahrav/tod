@@ -11,7 +11,7 @@ use std::os::unix::fs::FileExt;
 
 use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
 
-pub use cells::{TreeKind, read_cells};
+pub use cells::{TreeKind, read_cells, read_first_values};
 
 use crate::layout::APPLICATION_ID;
 use crate::rows::{four, integer, leaf, pointers, varint};
@@ -42,6 +42,17 @@ const PRIMARY: usize = 1;
 /// `KIND_COLUMN` and `BODY_COLUMN` index a row's kind code and body in the values that `read_trees` hands to `each_row`.
 pub const KIND_COLUMN: usize = 0;
 pub const BODY_COLUMN: usize = 17;
+/// `read_trees` hands `each_row` the record's key at `KEY_COLUMN`.
+pub const KEY_COLUMN: usize = 1;
+/// `read_trees` hands `each_row` the record's `delivery` at `DELIVERY_COLUMN`, or `Null` if the record has no delivery.
+pub const DELIVERY_COLUMN: usize = 3;
+/// `read_trees` hands `each_row` `operation_task` at `OPERATION_TASK_COLUMN`.
+pub const OPERATION_TASK_COLUMN: usize = 8;
+/// `read_trees` hands `each_row` `claimable_from` at `CLAIMABLE_FROM_COLUMN`.
+pub const CLAIMABLE_FROM_COLUMN: usize = 14;
+/// `read_trees` hands `each_row` `at_restart_bound` at `AT_RESTART_BOUND_COLUMN`. `STEP_4` of `layout.rs` adds the column,
+/// so rows written before `STEP_4` can end before `AT_RESTART_BOUND_COLUMN`.
+pub const AT_RESTART_BOUND_COLUMN: usize = 18;
 
 const TREES: [(&str, &[usize]); 15] = [
     ("record", &[]),
@@ -62,7 +73,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN`, `AT_RESTART_BOUND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;
@@ -336,14 +347,16 @@ fn packed(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 fn fields(record: &[u8]) -> Option<Vec<Value<'_>>> {
+    let (values, whole) = leading(record, COLUMNS)?;
+    whole.then_some(values)
+}
+
+fn leading(record: &[u8], count: usize) -> Option<(Vec<Value<'_>>, bool)> {
     let (header, mut next) = packed(record, 0)?;
     let mut from = usize::try_from(header).ok()?;
     let types = record.get(..from)?;
-    let mut values = Vec::with_capacity(types.len().saturating_sub(next).min(COLUMNS));
-    while next < types.len() {
-        if values.len() == COLUMNS {
-            return None;
-        }
+    let mut values = Vec::with_capacity(types.len().saturating_sub(next).min(count));
+    while next < types.len() && values.len() < count {
         let (kind, behind) = packed(types, next)?;
         let length = match kind {
             0 | 8 | 9 => 0,
@@ -363,7 +376,8 @@ fn fields(record: &[u8]) -> Option<Vec<Value<'_>>> {
         });
         (next, from) = (behind, end);
     }
-    (from == record.len()).then_some(values)
+    let whole = next >= types.len() && from == record.len();
+    Some((values, whole))
 }
 
 fn digest<'p>(columns: impl Iterator<Item = Value<'p>>) -> u64 {
