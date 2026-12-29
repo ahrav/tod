@@ -27,8 +27,14 @@ fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
 }
 
+#[cfg(feature = "test-no-unit")]
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(feature = "test-no-unit"))]
+const fn in_test() -> bool {
+    false
 }
 
 fn hosted(

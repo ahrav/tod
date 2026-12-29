@@ -496,9 +496,12 @@ fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no
     let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
     let unit = format!("tod peer: task {} ended with no result: unit\n", task());
     for (value, output, line) in [
+        #[cfg(feature = "test-no-unit")]
         (Some("1"), &[][..], REFUSED),
-        (None, &asked, &unit),
-        (Some("0"), &asked, &unit),
+        #[cfg(not(feature = "test-no-unit"))]
+        (Some("1"), asked.as_slice(), unit.as_str()),
+        (None, asked.as_slice(), unit.as_str()),
+        (Some("0"), asked.as_slice(), unit.as_str()),
     ] {
         let expected = (Some(1), output.to_vec(), line.to_owned());
         assert_eq!(built(&UNSTARTED, value), expected, "{value:?}");
@@ -515,13 +518,17 @@ fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_i
         )
     };
     unread(|absent, fifo| {
-        for inputs in [absent, fifo] {
-            let refused = (Some(1), Vec::new(), REFUSED.to_owned());
-            assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+        if cfg!(feature = "test-no-unit") {
+            for inputs in [absent, fifo] {
+                let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+                assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+            }
         }
         let host = format!("tod peer: task {NAME} ended with no result: host\n");
         let read = (Some(1), Vec::new(), host);
         assert_eq!(launched(absent, None), read, "the read outside a test");
+        #[cfg(not(feature = "test-no-unit"))]
+        assert_eq!(launched(absent, Some("1")), read, "the variable at 1");
     });
 }
 
@@ -565,6 +572,7 @@ fn listed(root: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_that_refuses_a_units_settings_leaves_both_roots_as_the_launch_made_them() {
     unread(|absent, _| {
         for inputs in [&[][..], &["--inputs", absent]] {
@@ -607,6 +615,7 @@ impl Drop for Writer<'_> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_the_open_of_a_fifo() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let scratch = Scratch::new(root, "unit-inputs-unopened").expect("a scratch directory");
