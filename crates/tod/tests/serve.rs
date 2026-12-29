@@ -3077,6 +3077,70 @@ mod an_effect_refused_for_a_missing_payload {
         drop(second);
         case.finish();
     }
+
+    #[test]
+    fn a_paused_root_of_both_sources_tells_each_operation_and_follows_the_cancel() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::{
+            Alert, CompartmentId, EffectKind, OperationId, Serves, SourceCursor, SourceId,
+        };
+        let case = Case::new("serve-unheld-paused");
+        let clock = StoreClock::at(START);
+        let plant = |opened: &Opened| {
+            let made = unheld::plant(opened);
+            let first = &made.operation;
+            let (scope, home) = (first.scope, first.compartment);
+            let (at, mut second) = (Timestamp::from_millis(START), first.clone());
+            let kind = EffectKind::new("label").expect("an effect kind");
+            let to = &first.destination;
+            second.id = OperationId::derive(home, first.task, Serves::Goal, &kind, to);
+            second.created_at = at;
+            let triage = SourceId::new("triage").expect("a source");
+            let triage = SourceCursor::new(triage, 60_000, scope, CompartmentId::of(scope), at);
+            let mut rows = vec![Record::SourceCursor(triage)];
+            for one in [first, &second] {
+                let alert = Alert::OperationUnheld {
+                    task: one.task,
+                    onset: one.created_at,
+                    operation: one.id,
+                };
+                rows.extend(alert.note(scope, home, at).map(Record::Note));
+            }
+            rows.push(Record::Operation(second));
+            let rows = rows.into_iter().fold(Transaction::new(), |rows, row| {
+                rows.put(row, Expect::Absent)
+            });
+            opened.records.commit(rows).expect("the noted operations");
+            made
+        };
+        let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+            watch.ran("pause", None);
+            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            let listed = |watch: &Watch| {
+                let mut lines = watch.ran("status", None);
+                lines.retain(|line| line.as_str().is_some_and(|line| line.contains("=unheld ")));
+                lines.len()
+            };
+            vec![
+                Box::new(move || {
+                    assert_eq!(told(&first.health()), degraded(), "at a paused step");
+                    assert_eq!(listed(&first), 2, "a line for each operation");
+                    first.ran("cancel", Some(first.made.operation.task));
+                    assert_eq!(listed(&first), 0, "behind the cancel");
+                    first.clock.advance(29_999);
+                }),
+                Box::new(move || {
+                    assert_eq!(told(&second.health()), degraded(), "inside the period");
+                    second.clock.advance(1);
+                }),
+                Box::new(move || assert_eq!(told(&last.health()), healthy())),
+            ]
+        };
+        let watch = looped(&case, &clock, plant, stages);
+        assert_eq!(watch.since(), (vec![], vec![]), "each step stood paused");
+        drop(watch);
+        case.finish();
+    }
 }
 
 mod sv_23_the_loop_exits_on_a_stores_fault {

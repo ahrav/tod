@@ -3623,6 +3623,66 @@ mod figures_of_a_pass {
         drop(wired);
         case.finish();
     }
+
+    #[test]
+    fn the_unheld_operations_are_read_once_a_period_whatever_the_other_alerts_answer() {
+        let case = Case::new("figures-unheld-period");
+        let clock = StoreClock::at(START);
+        let mut wired = settled(&case, &clock);
+        support::pause(&wired.layout, &clock);
+        let made = unheld::plant(&wired.opened);
+        let own = made.operation.clone();
+        let note = made
+            .alert()
+            .note(own.scope, own.compartment, own.created_at);
+        let note = Record::Note(note.expect("a note"));
+        let put = Transaction::new().put(note, Expect::Absent);
+        wired.opened.records.commit(put).expect("the note");
+        let notes = support::rows(&*wired.opened.records, RecordKind::Note).len();
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        calls.fail_get(Key::SourceCursor(support::source()));
+        let (seen, shown) = (Arc::new(Mutex::new(Vec::new())), board.shown.clone());
+        let passes = Arc::clone(&seen);
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&shown.bytes()).expect("the loop's document");
+                let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
+                passes.push((
+                    calls.count.swap(0, Ordering::SeqCst),
+                    document["reason"].clone(),
+                ));
+            }
+        });
+        let (records, mut waits) = (Arc::clone(&wired.opened.records), 0);
+        let wait: Wait = Box::new(move |_| {
+            waits += 1;
+            if waits == 2 {
+                let (mut settled, held) = (own.clone(), made.row(&*records));
+                settled.state = tod_core::records::OperationState::Failed;
+                let expect = Expect::Version(held.version());
+                let put = Transaction::new().put(Record::Operation(settled), expect);
+                records.commit(put).expect("the settled operation");
+            }
+            if waits < 3 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its last wait");
+        let behind = support::rows(&*wired.opened.records, RecordKind::Note).len();
+        assert_eq!(behind, notes, "the old work's note did not land");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let [(_, first), second, third] = &seen[..] else {
+            panic!("three passes: {seen:?}");
+        };
+        assert_eq!(first, "operations_unheld", "at the first pass");
+        assert_eq!(second, third, "no read of the operation inside the period");
+        drop(wired);
+        case.finish();
+    }
 }
 
 mod held_words_go_through_the_front {

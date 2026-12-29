@@ -240,6 +240,146 @@ fn a_task_behind_64_pending_events_of_its_source_is_listed_once_the_page_holds_i
     );
 }
 
+struct Once(RunRequest);
+
+impl ScriptedPeer for Once {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        match reply {
+            None => PeerMove::Ask(self.0.clone()),
+            Some(_) => PeerMove::Exit,
+        }
+    }
+}
+
+fn started(world: &World, ports: tod_core::ports::wiring::Ports, asked: RunRequest) -> Worker {
+    let runner = InMemoryRunner::default();
+    runner.on_submit(Box::new(move |_| Box::new(Once(asked.clone()))));
+    let limits = RunLimits::new(200, 600_000, PageLimit::MAX);
+    let sources = vec![world.rig.source.clone()];
+    let mut worker = Worker::new(ports, Arc::new(runner), sources, limits).unwrap();
+    assert_eq!(worker.pass().did, PassKind::Claimed);
+    assert_eq!(worker.pass().did, PassKind::Started);
+    worker
+}
+
+fn effect() -> RunRequest {
+    let kind = EffectKind::new("comment").unwrap();
+    let effect = EffectRequest::new(kind, tracker(), b"an absent payload".to_vec());
+    RunRequest::RequestEffect(effect)
+}
+
+fn relayed(request: RequestKind, refused: Option<KernelError>) -> PassKind {
+    PassKind::Relayed(Turn {
+        dispatched: request == RequestKind::RequestEffect,
+        request,
+        refused,
+    })
+}
+
+#[test]
+fn a_dispatch_refused_for_any_other_cause_raises_no_note() {
+    use KernelError::{
+        Contended, LeaseLost, OutOfRange, OutcomeUnknown, TaskCancelled, Unavailable,
+    };
+    let causes = [
+        Contended,
+        LeaseLost,
+        OutOfRange,
+        OutcomeUnknown,
+        TaskCancelled,
+        Unavailable,
+    ];
+    for cause in causes {
+        let world = World::new();
+        let (rig, store, task) = (&world.rig, &world.store, world.task(|_| {}));
+        let alert = world.operation(task, "comment", OperationState::Dispatched);
+        let Alert::OperationUnheld { operation, .. } = alert else {
+            panic!("{alert:?}");
+        };
+        let (own, mut row) = (Key::Operation(operation), rig.operation(operation));
+        let (mut ports, _) = rig.worker_ports();
+        ports.record_store = store.clone();
+        if cause == OutOfRange {
+            for _ in 0..18 {
+                rig.put(Record::Operation(row.clone()));
+            }
+            ports.record_store = NoScan::capped(rig.worker_store(), 20);
+        }
+        let held = ports.blob_store.put(row.compartment, b"an absent payload");
+        held.expect("the payload is held");
+        let blobs = Counted::under(&mut ports);
+        let mut worker = started(&world, ports, effect());
+        let (other, clock) = (rig.other_worker(), rig.worker_store());
+        store.after_get(own.clone(), || {});
+        let mut did = relayed(RequestKind::RequestEffect, Some(cause.clone()));
+        match cause {
+            Contended => {
+                let made = store.commit_attempts().len();
+                store.refuse_attempt_after(made, CommitError::Conflict(own));
+            }
+            LeaseLost => {
+                store.after_get(own, move || {
+                    clock.advance(LEASE_TERM_MS + 1);
+                    other.claim(task).unwrap();
+                });
+                did = PassKind::Ended(EndCause::LeaseLost);
+            }
+            OutcomeUnknown => {
+                row.state = OperationState::Unknown;
+                store.after_get(own, peer_put(rig, Record::Operation(row)));
+                did = relayed(RequestKind::RequestEffect, None);
+            }
+            TaskCancelled => {
+                store.after_get(own, move || other.cancel_task(task).unwrap());
+                did = PassKind::Ended(EndCause::Cancelled);
+            }
+            Unavailable => locked(&blobs.faults).push(PortErrorKind::Unavailable),
+            _ => {}
+        }
+        assert_eq!(worker.pass().did, did);
+        let note = Key::Note(alert.id().unwrap());
+        assert_eq!(rig.observer().get(&note), Ok(None), "{did:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_task_is_off_both_reads_while_its_event_pends() {
+    let world = World::new();
+    let source = world.rig.source.clone();
+    let task = world.task(|task| task.state = TaskState::Cancelled);
+    world.noted(task, "comment", OperationState::Dispatched);
+    let event = world.event(&source, Some(task));
+    assert_eq!(world.rig.kernel.unheld_alerts(), Ok(vec![]), "the loop's");
+    let status = world.rig.kernel.status().unwrap();
+    assert_eq!(status.alerts, [], "the status's");
+    assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+}
+
+#[test]
+fn a_step_or_a_wait_refused_for_an_event_s_payload_raises_no_note() {
+    use tod_core::verbs::{Step, StepEnd};
+    for request in [RequestKind::CommitStep, RequestKind::RegisterWait] {
+        let world = World::new();
+        let (rig, task) = (&world.rig, world.task(|_| {}));
+        let alert = world.operation(task, "comment", OperationState::Dispatched);
+        let event = world.event(&rig.source, Some(task));
+        let asked = if request == RequestKind::CommitStep {
+            let step = Step::new(vec![event], vec![], vec![], StepEnd::Continue);
+            RunRequest::CommitStep(step)
+        } else {
+            let (mut row, job) = (rig.event(event), rig.correlation());
+            row.correlation_id = Some(job);
+            rig.put(Record::Event(row));
+            RunRequest::RegisterWait(wait_on(job, u64::MAX))
+        };
+        let mut worker = started(&world, rig.worker_ports().0, asked);
+        let missing = relayed(request, Some(KernelError::PayloadMissing));
+        assert_eq!(worker.pass().did, missing);
+        let note = Key::Note(alert.id().unwrap());
+        assert_eq!(rig.observer().get(&note), Ok(None), "{missing:?}");
+    }
+}
+
 #[derive(Clone, Default)]
 struct Asking(Arc<Mutex<Vec<RunReply>>>);
 
