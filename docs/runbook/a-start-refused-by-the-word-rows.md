@@ -25,6 +25,35 @@ line on the log, and a later start can print `index` in its place. `tod version`
 Where you cannot say which build refused, or which build a command runs, run no `tod` and start no service on that root
 until the copy is laid.
 
+**Three lines end at the copy aside.** Each names a log that the refusal kept:
+
+- A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
+  `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
+  `crates/tod-blob-fs/src/write.rs`).
+- A service that came up ends with
+  `tod serve: stores: <data>/blobs: find no whole commit behind a frame that fails failed: other error, code 0`
+  (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
+  than that of the intake's root scope.
+- A start, `tod status` or `tod replace-spool` ends with
+  `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
+  for the cursor of `intake` or for that of `triage`. The act is the same for both, the copy aside and then the stop.
+
+At each of them set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
+Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
+they were refused, so it is not the deployment's own copy that step 6 asks for. Say no closing `tod status`, and run no
+word and no start of any build on this root, with the copy taken too:
+
+- A build older than the refusal undoes what it kept. Where it reaches the first use of that compartment, it comes up
+  healthy without the blobs behind the frame and empties the compartment's log. Behind the line on the cursor it is
+  refused by the same line, and it has emptied the spool's log by then. `tod version` can print the same line for two
+  builds.
+- A `tod status` at status 0 and a start that reads healthy clear neither of the first two lines: both open the
+  compartment of the intake's root scope alone.
+
+What the copy holds: behind the first line the compartment's log and file keep their bytes. A start, `tod status` and
+`tod replace-spool` open the spool ahead of that line, so by then the spool's log is empty. The frames of a sound log stand
+in `spool.db`, and the copy holds the spool as that word left it. `tod pause` opens no spool.
+
 ## Set the names
 
     data=$(realpath -e "<root>/var/tod/data") && at=$(date -u +%Y%m%dT%H%M%SZ) && test -d "$data/records" && echo "$data $at"
@@ -225,12 +254,16 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   first path of the command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
-  `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`).
-  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" <file> <file>-wal` names
-  it. End it, and run the word or the start again.
-- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`registered_in`,
-  `crates/tod/src/serve/wire.rs`): stop. Behind a start so refused the health file reads `unhealthy` with the reason
-  `spool`.
+  `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`),
+  `read the application id, the layout number and the base failed with code 5` (`CHECK`, the same file).
+  With root's rights `fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" <file> <file>-wal`
+  names it. End it, and run the word or the start again. The last text needs a spool's log that holds bytes, on a host
+  that proves no lease.
+- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
+  `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
+  `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
+  `crates/tod-blob-fs/src/write.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
+  the health file reads `unhealthy`, with the reason `spool` for the first line and `stores` for the second.
 - It is the line below, at this word: an older binary left the store short of a layout step, which the word refuses and a
   start runs (`validate`, `crates/tod-store-sqlite/src/lib.rs`).
 
@@ -616,7 +649,11 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
 **Not measured:** the longer texts of `index` and `tail`, a refusal that says that a store's log does not stand on the
 volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
 of a store's index, none of which a play of these lines met
-(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); any read of the
+(`docs/decisions/564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`); "Three lines end at the copy aside", whose
+first and third lines rest on cases of `the_status_judges_a_root_as_a_start_does` (`crates/tod/tests/serve.rs`), the
+third for the cursor of `triage` on a case of `crates/tod/tests/start/root.rs`, and whose second line is read in the
+code; the text with code 5 in step 5, which rests on a case of the spool's adapter
+beside a holder, and the operand `spool.db` of the `fuser` command there; any read of the
 holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
 the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the

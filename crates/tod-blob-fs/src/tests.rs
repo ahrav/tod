@@ -15430,3 +15430,1438 @@ fn the_kept_statements_of_a_lazily_opened_compartment_run_with_no_compile_past_t
     drop(store);
     dir.finish();
 }
+
+mod commits_behind_a_failing_frame {
+    use std::fs::{self, File};
+    use std::ops::Range;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use rusqlite::config::DbConfig;
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash};
+
+    use super::scratch::Scratch;
+    use super::{compartment, created, fresh, made_store, numbered, open};
+    use crate::file::sidecar;
+    use crate::write::{checksum, compare, later_commit};
+    use crate::{Durability, ErrorClass, Fault};
+
+    const FRAME: usize = 536;
+    const PAGE_BYTE: usize = 124;
+    const STORED_SUM: usize = 16;
+    const STEP: &str = "find no whole commit behind a frame that fails";
+    const FIRST_BLOCK: &str = "find the log's first block as it was written";
+    const LINE: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
+    const QUARANTINED: &str = "the handle is quarantined by its first fault: find no whole commit behind a frame that fails failed: other error, code 0";
+
+    fn place(frame: usize) -> usize {
+        32 + frame * FRAME
+    }
+
+    fn past() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    /// A kill's image of one compartment: `logs` holds the log ahead of the first put and behind each one, and `ends`
+    /// the frame count at the same moments.
+    struct Kill {
+        dir: Scratch,
+        root: PathBuf,
+        at: CompartmentId,
+        files: [PathBuf; 3],
+        main: Vec<u8>,
+        index: Vec<u8>,
+        logs: Vec<Vec<u8>>,
+        ends: Vec<usize>,
+        puts: Vec<Vec<Vec<u8>>>,
+        earlier: Vec<Vec<u8>>,
+    }
+
+    impl Kill {
+        fn of(durability: Durability, anew: bool, lengths: &[&[usize]]) -> Self {
+            let at = compartment(588);
+            let dir = fresh("commits_behind_a_failing_frame");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            let store = created(&dir, &root, durability);
+            let main = root.join(crate::hex(at) + ".db");
+            let files = [&main, &sidecar(&main, "-wal"), &sidecar(&main, "-shm")].map(Clone::clone);
+            let mut drawn = 0;
+            let mut put = |threshold: u64, lengths: &[usize]| {
+                store.lock().threshold = threshold;
+                let payloads = lengths.iter().map(|length| {
+                    drawn += 1;
+                    numbered(drawn, *length)
+                });
+                let payloads: Vec<Vec<u8>> = payloads.collect();
+                let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+                let stored = match batch[..] {
+                    [one] => store.put(at, one).map(drop),
+                    _ => store.put_batch(at, &batch).map(drop),
+                };
+                assert_eq!(stored, Ok(()), "a put of the case");
+                payloads
+            };
+            let earlier = 0..if anew { 60 } else { 0 };
+            let earlier =
+                earlier.flat_map(|before| put(if before == 59 { 1 } else { u64::MAX }, &[700]));
+            let earlier = earlier.collect();
+            let read = |file: &PathBuf| fs::read(file).unwrap_or_default();
+            let (mut logs, mut ends, mut puts) = (vec![read(&files[1])], vec![0], Vec::new());
+            for lengths in lengths {
+                puts.push(put(u64::MAX, lengths));
+                let sql = "PRAGMA main.wal_checkpoint(NOOP)";
+                let frames = store.lock().open[&at]
+                    .connection
+                    .query_row(sql, [], |row| row.get::<_, u32>(1));
+                ends.push(frames.expect("the log's frame count") as usize);
+                logs.push(read(&files[1]));
+            }
+            let (main, index) = (read(&files[0]), read(&files[2]));
+            drop(store);
+            let (log, end) = (&logs[puts.len()], place(ends[puts.len()]));
+            assert_eq!(log.len() > end, anew, "an earlier filling behind the end");
+            assert!(ends[1] < 26, "the first put opens the filling");
+            Self {
+                dir,
+                root,
+                at,
+                files,
+                main,
+                index,
+                logs,
+                ends,
+                puts,
+                earlier,
+            }
+        }
+
+        fn log(&self) -> &[u8] {
+            &self.logs[self.puts.len()]
+        }
+
+        fn span(&self, put: usize) -> Range<usize> {
+            self.ends[put]..self.ends[put + 1]
+        }
+
+        fn changed(&self, byte: usize) -> Vec<u8> {
+            let mut log = self.log().to_vec();
+            log[byte] ^= 1;
+            log
+        }
+
+        fn lay(&self, log: &[u8]) {
+            let bytes = [self.main.as_slice(), log, &self.index];
+            for (path, bytes) in self.files.iter().zip(bytes) {
+                let mut file = File::options();
+                let file = file.write(true).create(true).truncate(true).mode(0o600);
+                let file = file.open(path).expect("open a file of the image");
+                file.write_all_at(bytes, 0).expect("write the image");
+                file.set_modified(past()).expect("set the file's time");
+            }
+        }
+
+        #[track_caller]
+        fn refuses(&self, log: &[u8], what: &str) {
+            let unavailable = |detail| Err(PortError::new(PortErrorKind::Unavailable, detail));
+            let hash = ContentHash::of(&self.puts[0][0]);
+            for by_put in [false, true] {
+                self.lay(log);
+                let store = open(&self.root);
+                let used = || match by_put {
+                    true => store.put(self.at, b"a first put").map(drop),
+                    false => store.get(self.at, &hash).map(drop),
+                };
+                assert_eq!(used(), unavailable(LINE), "by a put {by_put}: {what}");
+                let (step, class, code) = (STEP, ErrorClass::Other, 0);
+                let fault = Fault { step, class, code };
+                assert_eq!(store.fault(), Some(fault), "{what}");
+                let later = store.put(self.at, b"a later put").map(drop);
+                assert_eq!(later, unavailable(QUARANTINED), "the next put: {what}");
+                assert_eq!(used(), unavailable(QUARANTINED), "the next call: {what}");
+                let held = store.lock().open[&self.at]
+                    .connection
+                    .db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
+                assert_eq!(held, Ok(true), "the close checkpoint is held: {what}");
+                drop(store);
+                let [main, laid] = [0, 1].map(|at| fs::read(&self.files[at]).expect("a file"));
+                assert!(main == self.main, "the compartment's file: {what}");
+                assert!(laid == log, "the log's bytes: {what}");
+                let time = fs::metadata(&self.files[1]).and_then(|log| log.modified());
+                assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+            }
+        }
+
+        #[track_caller]
+        fn opens(&self, log: &[u8], kept: usize, what: &str) {
+            self.lay(log);
+            let store = open(&self.root);
+            for payload in &self.earlier {
+                let read = store.get(self.at, &ContentHash::of(payload));
+                assert!(read == Ok(Some(payload.clone())), "an earlier put: {what}");
+            }
+            for (before, payloads) in self.puts.iter().enumerate() {
+                for payload in payloads {
+                    let read = store.get(self.at, &ContentHash::of(payload));
+                    let held = (before < kept).then(|| payload.clone());
+                    assert!(read == Ok(held), "put {before} of {kept}: {what}");
+                }
+            }
+            assert_eq!(store.fault(), None, "{what}");
+        }
+
+        /// The image `ahead` puts back, with the frames that `written` names by its bits and every other frame as it
+        /// stood. The second value counts the puts that stand whole with each frame ahead of them.
+        fn torn(&self, ahead: usize, written: u32) -> (Vec<u8>, usize) {
+            let first = self.puts.len() - ahead;
+            let start = self.ends[first];
+            let stands = |frame: usize| written >> (frame - start) & 1 == 1;
+            let mut log = self.logs[first].clone();
+            for frame in (start..self.ends[self.puts.len()]).filter(|frame| stands(*frame)) {
+                let bytes = place(frame)..place(frame + 1);
+                log.resize(log.len().max(bytes.end), 0);
+                log[bytes.clone()].copy_from_slice(&self.log()[bytes]);
+            }
+            let whole = (first..self.puts.len()).take_while(|put| self.span(*put).all(stands));
+            (log, first + whole.count())
+        }
+    }
+
+    #[test]
+    fn a_page_byte_at_the_middle_frame_of_60_puts_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40][..]; 60]);
+            let middle = kill.changed(place(kill.ends[60] / 2) + PAGE_BYTE);
+            kill.refuses(&middle, &format!("anew: {anew}"));
+            kill.opens(kill.log(), 60, "the log as the kill left it");
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn one_later_put_behind_the_failing_frame_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (first, ahead, last) = (kill.span(0), kill.span(1), kill.span(2));
+            let counts = [&first, &ahead, &last].map(ExactSizeIterator::len);
+            assert!(counts.iter().all(|frames| *frames > 2), "{counts:?} frames");
+            for (frame, byte) in [
+                (first.start, PAGE_BYTE),
+                (first.end - 1, PAGE_BYTE),
+                (ahead.start, PAGE_BYTE),
+                (ahead.end - 1, PAGE_BYTE),
+                (ahead.end - 1, STORED_SUM),
+            ] {
+                let what = format!("byte {byte} of frame {frame} of {counts:?}; anew: {anew}");
+                kill.refuses(&kill.changed(place(frame) + byte), &what);
+            }
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_put_in_flight_opens_with_every_blob_ahead_of_it() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40], &[700, 40], &[40], &[40]]);
+            let flight = kill.span(3);
+            assert!((4..=6).contains(&flight.len()), "{flight:?} in flight");
+            for written in 0..1 << flight.len() {
+                let (log, whole) = kill.torn(1, written);
+                kill.opens(&log, whole, &format!("frames {written:b}; anew: {anew}"));
+            }
+            let cut = &kill.log()[..place(flight.end - 1) + 300];
+            kill.opens(cut, 3, "a log cut inside its last frame");
+            let torn = kill.changed(place(flight.start) + PAGE_BYTE);
+            kill.opens(&torn, 3, "a page byte in the last put's first frame");
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_lost_block_across_a_frames_edge_is_refused() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[40][..]; 60]);
+            let block = |frame| (place(frame) / 512 + 1) * 512;
+            let middle = (kill.ends[60] / 2..).find(|frame| block(*frame) >= place(*frame) + 48);
+            let frame = middle.expect("a block that holds the next frame's header");
+            let (block, edge) = (block(frame)..block(frame) + 512, place(frame + 1));
+            let mut log = kill.log().to_vec();
+            for lost in [block.start..edge, edge..block.end] {
+                assert!(log[lost].iter().any(|byte| *byte != 0), "both frames fail");
+            }
+            log[block.clone()].fill(0);
+            kill.refuses(&log, &format!("the block at {}; anew: {anew}", block.start));
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_store_without_a_sync_opens_each_subset_of_its_last_two_puts() {
+        for anew in [false, true] {
+            let puts: [&[usize]; 5] = [&[40], &[700, 40], &[40], &[40], &[40]];
+            let kill = Kill::of(Durability::NoSync, anew, &puts);
+            let frames = kill.ends[5] - kill.ends[3];
+            assert!((5..=8).contains(&frames), "{frames} frames of two puts");
+            for written in 0..1 << frames {
+                let (log, whole) = kill.torn(2, written);
+                kill.opens(&log, whole, &format!("frames {written:b}; anew: {anew}"));
+            }
+            kill.dir.finish();
+        }
+    }
+
+    const SALTS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    const COMPARE: &str = "compare the log with the engine's index";
+
+    fn stored(sum: (u32, u32)) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&sum.0.to_be_bytes());
+        bytes[4..].copy_from_slice(&sum.1.to_be_bytes());
+        bytes
+    }
+
+    /// A made log and the running checksum ahead of its first frame and behind each one. An uppercase letter gives the
+    /// frame a mark. `f` is sound. Behind its sum `p` changes a page byte, `c` and `d` a word of the stored checksum, and
+    /// `s` and `u` a salt, and `o` both. `n` holds page number 0, and `r` starts from another checksum than the frame ahead.
+    fn made(big: bool, letters: &str) -> (Vec<u8>, Vec<(u32, u32)>) {
+        let mut log = [0; 32];
+        log[..4].copy_from_slice(&(0x377f_0682 | u32::from(big)).to_be_bytes());
+        log[4..8].copy_from_slice(&3_007_000_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[16..24].copy_from_slice(&SALTS);
+        let mut sum = checksum(big, (0, 0), &log[..24]);
+        log[24..].copy_from_slice(&stored(sum));
+        let (mut log, mut sums) = (log.to_vec(), vec![sum]);
+        for letter in letters.chars() {
+            let mut frame = [9; FRAME];
+            frame[..8].fill(0);
+            let kind = letter.to_ascii_lowercase();
+            frame[1] = u8::from(kind != 'n');
+            frame[4] = u8::from(letter.is_ascii_uppercase());
+            frame[8..16].copy_from_slice(&SALTS);
+            if kind == 'r' {
+                sum.0 ^= 1;
+            }
+            sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+            frame[16..24].copy_from_slice(&stored(sum));
+            let changed: &[usize] = match kind {
+                'p' => &[PAGE_BYTE],
+                'c' => &[16],
+                'd' => &[20],
+                's' => &[8],
+                'u' => &[12],
+                'o' => &[8, 12],
+                _ => &[],
+            };
+            for byte in changed {
+                frame[*byte] ^= 1;
+            }
+            log.extend(frame);
+            sums.push(sum);
+        }
+        (log, sums)
+    }
+
+    fn index(count: u32, salts: [u8; 8], sum: (u32, u32)) -> [u8; 100] {
+        let mut index = [0; 100];
+        index[..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+        index[12] = 1;
+        index[14..16].copy_from_slice(&512_u16.to_ne_bytes());
+        index[16..20].copy_from_slice(&count.to_ne_bytes());
+        index[24..28].copy_from_slice(&sum.0.to_ne_bytes());
+        index[28..32].copy_from_slice(&sum.1.to_ne_bytes());
+        index[32..40].copy_from_slice(&salts);
+        let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+        index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+        index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+        index.copy_within(..48, 48);
+        index
+    }
+
+    fn laid(path: &PathBuf, bytes: &[u8]) -> File {
+        fs::write(path, bytes).expect("write the made log");
+        let file = File::options().read(true).write(true).open(path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        file
+    }
+
+    #[test]
+    fn the_walk_judges_each_failing_frame_by_its_own_mark() {
+        let dir = fresh("a_made_tail_of_a_log");
+        let path = dir.made_file(dir.join("log"));
+        let judged = |bytes: &[u8], index: [u8; 100]| {
+            let (file, syncs) = (laid(&path, bytes), std::cell::Cell::new(0));
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            let answer = compare(&file, Some(index), 512, &sync, failed);
+            let step = answer.err().and_then(|failure| failure.fault);
+            let time = file.metadata().and_then(|log| log.modified()).ok();
+            assert!(
+                step.is_none() || (time, syncs.get()) == (Some(past()), 0),
+                "a refusal writes and syncs nothing"
+            );
+            assert!(fs::read(&path).is_ok_and(|log| log == bytes), "the bytes");
+            step.map(|fault| fault.step)
+        };
+        for (tail, refused) in [
+            ("", false),
+            ("fFfF", false),
+            ("pfF", false),
+            ("pfFfF", true),
+            ("PfF", true),
+            ("fP", false),
+            ("cfF", false),
+            ("cfFF", true),
+            ("CF", true),
+            ("DF", true),
+            ("cCF", true),
+            ("ccCF", false),
+            ("pCF", true),
+            ("cPF", true),
+            ("ppFF", true),
+            ("PpF", false),
+            ("sF", false),
+            ("SF", true),
+            ("UF", true),
+            ("oF", false),
+            ("OF", true),
+            ("nF", false),
+            ("NF", true),
+            ("PNfF", true),
+            ("rfFrfF", false),
+            ("RrFR", false),
+        ] {
+            for (big, ahead) in [(false, ""), (true, ""), (false, "fF"), (true, "fF")] {
+                let what = format!("{tail:?} behind {ahead:?}; big-endian: {big}");
+                let (bytes, sums) = made(big, &[ahead, tail].concat());
+                let count = u32::try_from(ahead.len()).expect("a count");
+                let sum = if count == 0 {
+                    (0, 0)
+                } else {
+                    sums[ahead.len()]
+                };
+                let expected = refused.then_some(STEP);
+                assert_eq!(judged(&bytes, index(count, SALTS, sum)), expected, "{what}");
+                let unlike = (count > 0).then_some(COMPARE);
+                let other = index(count, [8; 8], sum);
+                assert_eq!(judged(&bytes, other), unlike, "other salts; {what}");
+                let mut torn = bytes.clone();
+                torn[24] ^= 1;
+                let answer = judged(&torn, index(count, SALTS, sum));
+                assert_eq!(answer, Some(COMPARE), "a torn header; {what}");
+                let short = judged(&bytes[..31], index(count, SALTS, sum));
+                assert_eq!(short, unlike, "a log of 31 bytes; {what}");
+                if count == 0 || refused {
+                    let mut other = bytes;
+                    other[1] ^= 1;
+                    let header = checksum(big, (0, 0), &other[..24]);
+                    other[24..32].copy_from_slice(&stored(header));
+                    let answer = judged(&other, index(count, SALTS, sum));
+                    let ignored = (!tail.is_empty()).then_some(FIRST_BLOCK);
+                    let step = if count == 0 { ignored } else { expected };
+                    assert_eq!(answer, step, "another magic; {what}");
+                }
+            }
+        }
+        dir.finish();
+    }
+
+    #[test]
+    fn a_count_of_0_walks_where_both_of_the_headers_salts_are_the_indexs() {
+        let dir = fresh("a_made_tail_under_one_other_salt");
+        let path = dir.made_file(dir.join("log"));
+        let (bytes, _) = made(false, "pfFfF");
+        let step = |salts: [u8; 8]| {
+            let file = laid(&path, &bytes);
+            let failed = |error: std::io::Error| -> crate::error::Failure {
+                panic!("the log's I/O fails: {error}")
+            };
+            let index = Some(index(0, salts, (0, 0)));
+            let answer = compare(&file, index, 512, &|_: &File| Ok(()), failed);
+            let step = answer.err().and_then(|failure| failure.fault);
+            assert!(fs::read(&path).is_ok_and(|log| log == bytes), "the bytes");
+            step.map(|fault| fault.step)
+        };
+        assert_eq!(step(SALTS), Some(STEP), "both salts are the index's");
+        for byte in [0, 3, 4, 7] {
+            let mut salts = SALTS;
+            salts[byte] ^= 1;
+            assert_eq!(step(salts), None, "byte {byte} of the index's salts");
+        }
+        dir.finish();
+    }
+
+    struct Unread {
+        log: File,
+        from: u64,
+    }
+
+    impl std::borrow::Borrow<File> for Unread {
+        fn borrow(&self) -> &File {
+            &self.log
+        }
+    }
+
+    impl FileExt for Unread {
+        fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+            if at + bytes.len() as u64 > self.from {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            self.log.read_at(bytes, at)
+        }
+
+        fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+            self.log.write_at(bytes, at)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_behind_the_count_fails_the_step_ahead_of_its_first_write() {
+        const SYNC: &str = "sync the compartment's log";
+        let dir = fresh("a_failed_read_behind_the_count");
+        let path = dir.made_file(dir.join("log"));
+        for tail in ["fF", "pfFfF"] {
+            let (bytes, sums) = made(false, &["fF", tail].concat());
+            for (count, sum) in [(0, (0, 0)), (2, sums[2])] {
+                let from = 32 + u64::from(count) * FRAME as u64;
+                let log = laid(&path, &bytes);
+                let log = Unread { log, from };
+                let syncs = std::cell::Cell::new(0);
+                let sync = |_: &File| {
+                    syncs.set(syncs.get() + 1);
+                    Ok(())
+                };
+                let failed = |error: std::io::Error| {
+                    Fault::io(SYNC, &error).quarantine(PortErrorKind::Unavailable)
+                };
+                let answer = compare(&log, Some(index(count, SALTS, sum)), 512, &sync, failed);
+                let what = format!("{tail:?} behind a count of {count}");
+                let answer = answer.map_err(|failure| (failure.error.kind(), failure.fault));
+                let (step, class, code) = (SYNC, ErrorClass::Io, 5);
+                let fault = Some(Fault { step, class, code });
+                assert_eq!(answer, Err((PortErrorKind::Unavailable, fault)), "{what}");
+                let time = log.log.metadata().and_then(|log| log.modified()).ok();
+                assert_eq!((time, syncs.get()), (Some(past()), 0), "{what}");
+                assert!(fs::read(&path).is_ok_and(|log| log == bytes), "{what}");
+            }
+        }
+        dir.finish();
+    }
+
+    #[test]
+    fn the_walk_reads_each_whole_frame_past_its_first_piece_and_answers_a_failed_read() {
+        let dir = fresh("a_made_tail_of_two_pieces");
+        let path = dir.made_file(dir.join("log"));
+        let (mut bytes, sums) = made(false, &format!("P{}F", "f".repeat(2_000)));
+        assert!(
+            place(2_001) > 1 << 20,
+            "the last frame stands in a second piece"
+        );
+        let end = bytes.len() as u64;
+        bytes.extend([9; 100]);
+        let (file, head) = (
+            laid(&path, &bytes),
+            bytes[..32].try_into().expect("32 bytes"),
+        );
+        let walk = |end| later_commit(&file, 32..end, FRAME, &head, sums[0]);
+        assert!(
+            matches!(walk(end + 100), Ok(true)),
+            "a partial frame behind it"
+        );
+        assert!(matches!(walk(end), Ok(true)), "whole frames alone");
+        assert!(
+            matches!(walk(end - 1), Ok(false)),
+            "the mark's frame cut by a byte"
+        );
+        let failed = walk(end + 2 * FRAME as u64).map_err(|error| error.kind());
+        assert_eq!(
+            failed,
+            Err(std::io::ErrorKind::UnexpectedEof),
+            "a short file"
+        );
+        let (mut holed, _) = made(false, "P");
+        holed.resize(place(2_001), 0);
+        holed.extend(&made(false, "rFF").0[32..]);
+        let end = holed.len() as u64;
+        let file = laid(&path, &holed);
+        let walked = later_commit(&file, 32..end, FRAME, &head, sums[0]);
+        assert!(
+            matches!(walked, Ok(true)),
+            "a later mark behind a hole longer than a piece"
+        );
+        dir.finish();
+    }
+
+    struct Counted {
+        log: File,
+        reads: std::cell::RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl FileExt for Counted {
+        fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
+            self.reads.borrow_mut().push((at, bytes.len()));
+            self.log.read_exact_at(bytes, at).map(|()| bytes.len())
+        }
+
+        fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<usize> {
+            self.log.write_at(bytes, at)
+        }
+    }
+
+    #[test]
+    fn the_walk_reads_the_most_whole_frames_within_1_mib_and_then_the_rest() {
+        let dir = fresh("a_made_tail_read_in_pieces");
+        let path = dir.made_file(dir.join("log"));
+        let (bytes, sums) = made(false, &"f".repeat(2_002));
+        let head = bytes[..32].try_into().expect("32 bytes");
+        let piece = (1 << 20) / FRAME * FRAME;
+        let rest = bytes.len() - 32 - piece;
+        assert!(rest > 0 && rest < piece, "a second piece of {rest} bytes");
+        let log = Counted {
+            log: laid(&path, &bytes),
+            reads: std::cell::RefCell::default(),
+        };
+        let walked = later_commit(&log, 32..bytes.len() as u64, FRAME, &head, sums[0]);
+        assert!(matches!(walked, Ok(false)), "sound frames alone");
+        let reads = log.reads.into_inner();
+        assert_eq!(reads, [(32, piece), (32 + piece as u64, rest)], "the reads");
+        dir.finish();
+    }
+
+    fn failing_ahead(kill: &Kill) -> (Vec<u8>, usize) {
+        let (ahead, last) = (kill.span(1), kill.span(2));
+        assert!(last.len() > 2, "{last:?} frames of the last put");
+        let failing = ahead.end - 1;
+        (kill.changed(place(failing) + PAGE_BYTE), failing)
+    }
+
+    fn continued(log: &[u8], sum: (u32, u32), frame: usize) -> (u32, u32) {
+        let (big, frame) = (log[3] & 1 == 1, &log[place(frame)..place(frame + 1)]);
+        checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+    }
+
+    fn stored_at(log: &[u8], frame: usize) -> (u32, u32) {
+        let word = |at: usize| u32::from_be_bytes(log[at..at + 4].try_into().expect("a word"));
+        (word(place(frame) + 16), word(place(frame) + 20))
+    }
+
+    #[test]
+    fn a_mark_in_a_frame_that_the_logs_end_cuts_is_no_later_commit() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (mut log, _) = failing_ahead(&kill);
+            let (last, end) = (kill.span(2).end - 1, place(kill.span(2).end));
+            log[end - 100..end].fill(0);
+            let sum = continued(&log, stored_at(&log, last - 1), last);
+            log[place(last) + 16..place(last) + 24].copy_from_slice(&stored(sum));
+            kill.refuses(&log, &format!("the last frame whole; anew: {anew}"));
+            let cut = &log[..end - 100];
+            kill.opens(cut, 1, &format!("the last frame cut; anew: {anew}"));
+            kill.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_frame_that_continues_a_sum_held_ahead_of_a_chained_frame_starts_anew() {
+        for anew in [false, true] {
+            let kill = Kill::of(Durability::Full, anew, &[&[700, 700], &[1_500], &[700]]);
+            let (mut log, failing) = failing_ahead(&kill);
+            kill.refuses(&log, &format!("the last put as written; anew: {anew}"));
+            let last = kill.span(2);
+            let mut sum = stored_at(&log, failing - 1);
+            for frame in [failing, last.start] {
+                sum = continued(&log, sum, frame);
+            }
+            for frame in last.start + 1..last.end {
+                sum = continued(&log, sum, frame);
+                log[place(frame) + 16..place(frame) + 24].copy_from_slice(&stored(sum));
+            }
+            kill.opens(
+                &log,
+                1,
+                &format!("the computed sum continued; anew: {anew}"),
+            );
+            kill.dir.finish();
+        }
+    }
+}
+
+mod a_first_block_not_as_written {
+    use std::cell::RefCell;
+    use std::fs::{self, File};
+    use std::ops::Range;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash};
+
+    use super::scratch::Scratch;
+    use super::{SYNCED, compartment, created, entry_at, fresh, made_store, numbered, open};
+    use crate::file::sidecar;
+    use crate::write::{checksum, compare, not_as_written};
+    use crate::{Durability, ErrorClass, Fault};
+
+    const FRAME: usize = 536;
+    const STEP: &str = "find the log's first block as it was written";
+    const COMPARE: &str = "compare the log with the engine's index";
+    const LINE: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
+
+    type Image = [Vec<u8>; 2];
+
+    struct Filling {
+        first: Image,
+        last: Image,
+        stored: Vec<Vec<u8>>,
+    }
+
+    struct Fillings {
+        dir: Scratch,
+        root: PathBuf,
+        at: CompartmentId,
+        files: [PathBuf; 2],
+        each: Vec<Filling>,
+    }
+
+    fn past() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    fn noted(file: &File) -> std::io::Result<()> {
+        let held = file.metadata()?;
+        SYNCED.with_borrow_mut(|synced| synced.push((held.dev(), held.ino())));
+        file.sync_all()
+    }
+
+    fn place(frame: usize) -> usize {
+        32 + frame * FRAME
+    }
+
+    fn live(log: &[u8]) -> usize {
+        let frames = log[32..].as_chunks::<FRAME>().0.iter();
+        frames
+            .take_while(|frame| frame[8..16] == log[16..24])
+            .count()
+    }
+
+    fn marks(log: &[u8]) -> usize {
+        let frames = log[32..].as_chunks::<FRAME>().0.iter();
+        frames.filter(|frame| frame[4..8] != [0; 4]).count()
+    }
+
+    mod salts {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sqlite/fillings.rs"
+        ));
+    }
+
+    impl Fillings {
+        fn of(first: usize) -> Self {
+            let at = compartment(598);
+            let dir = fresh("a_first_block_not_as_written");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            let store = created(&dir, &root, Durability::Full);
+            let main = root.join(crate::hex(at) + ".db");
+            let files = [sidecar(&main, ""), sidecar(&main, "-wal")];
+            let image = || files.each_ref().map(|path| fs::read(path).expect("a file"));
+            let mut stored = Vec::new();
+            let mut put = |threshold: u64, lengths: &[usize]| {
+                store.lock().threshold = threshold;
+                let ahead = stored.len();
+                stored.extend((ahead..).zip(lengths).map(|(n, len)| numbered(n, *len)));
+                let batch: Vec<&[u8]> = stored[ahead..].iter().map(Vec::as_slice).collect();
+                let written = match batch[..] {
+                    [one] => store.put(at, one).map(drop),
+                    _ => store.put_batch(at, &batch).map(drop),
+                };
+                assert_eq!(written, Ok(()), "a put of the case");
+                stored.clone()
+            };
+            put(1, &[700]);
+            salts::before_three_fillings(&store.lock().open[&at].connection, &files[1]);
+            let mut each: Vec<Filling> = Vec::new();
+            for (filling, more) in [6, 4, 2].into_iter().enumerate() {
+                put(u64::MAX, &[first]);
+                let first = image();
+                if let Some(earlier) = each.last() {
+                    let salt =
+                        |log: &[u8]| u32::from_be_bytes(*log[16..].first_chunk().expect("a salt"));
+                    let next = salt(&earlier.last[1]).wrapping_add(1);
+                    assert_eq!(salt(&first[1]), next, "the log started anew");
+                }
+                for _ in 1..more {
+                    put(u64::MAX, &[40, 700]);
+                }
+                let stored = put(if filling < 2 { 1 } else { u64::MAX }, &[40]);
+                let last = image();
+                each.push(Filling {
+                    first,
+                    last,
+                    stored,
+                });
+            }
+            drop(store);
+            Self {
+                dir,
+                root,
+                at,
+                files,
+                each,
+            }
+        }
+
+        fn lay(&self, main: &[u8], log: &[u8]) {
+            for (path, bytes) in self.files.iter().zip([main, log]) {
+                let mut file = File::options();
+                let file = file.write(true).create(true).truncate(true).mode(0o600);
+                let file = file.open(path).expect("open a file of the image");
+                file.write_all_at(bytes, 0).expect("write the image");
+                file.set_modified(past()).expect("set the file's time");
+            }
+        }
+
+        #[track_caller]
+        fn refuses(&self, log: &[u8], what: &str) {
+            self.answers(log, STEP, LINE, what);
+        }
+
+        #[track_caller]
+        fn answers(&self, log: &[u8], step: &'static str, line: &str, what: &str) {
+            let unavailable =
+                |detail: &str| Err(PortError::new(PortErrorKind::Unavailable, detail));
+            let quarantined = format!(
+                "the handle is quarantined by its first fault: {step} failed: other error, code 0"
+            );
+            let (main, hash) = (&self.each[2].last[0], ContentHash::of(&numbered(0, 700)));
+            for by_put in [false, true] {
+                self.lay(main, log);
+                let mut store = open(&self.root);
+                store.sync = noted;
+                SYNCED.take();
+                let used = || match by_put {
+                    true => store.put(self.at, b"a first put").map(drop),
+                    false => store.get(self.at, &hash).map(drop),
+                };
+                assert_eq!(used(), unavailable(line), "by a put {by_put}: {what}");
+                let (class, code) = (ErrorClass::Other, 0);
+                let fault = Fault { step, class, code };
+                assert_eq!(store.fault(), Some(fault), "{what}");
+                let later = store.put(self.at, b"a later put").map(drop);
+                assert_eq!(later, unavailable(&quarantined), "the next put: {what}");
+                assert_eq!(used(), unavailable(&quarantined), "the next call: {what}");
+                let log_entry = entry_at(&self.files[1]).expect("the log stands");
+                assert!(
+                    !SYNCED.take().contains(&log_entry),
+                    "no sync of the log: {what}"
+                );
+                drop(store);
+                self.keeps(log, what);
+            }
+        }
+
+        #[track_caller]
+        fn keeps(&self, log: &[u8], what: &str) {
+            let kept = self.files.each_ref().map(|path| fs::read(path).ok());
+            let main = &self.each[2].last[0];
+            assert!(kept[0].as_ref() == Some(main), "the file's bytes: {what}");
+            assert!(kept[1].as_deref() == Some(log), "the log's bytes: {what}");
+            let time = fs::metadata(&self.files[1]).and_then(|log| log.modified());
+            assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+        }
+
+        #[track_caller]
+        fn damages(&self, log: &[u8], what: &str) {
+            self.lay(&self.each[2].last[0], log);
+            let store = open(&self.root);
+            let detail = "the compartment's file: Damaged { code: 11 }";
+            let refused = Err(PortError::new(PortErrorKind::Refused, detail));
+            let hash = ContentHash::of(&numbered(0, 700));
+            assert_eq!(store.get(self.at, &hash).map(drop), refused, "{what}");
+            assert_eq!(store.fault(), None, "{what}");
+            drop(store);
+            self.keeps(log, what);
+        }
+    }
+
+    #[test]
+    fn a_header_of_zeros_ahead_of_numbered_frames_is_refused() {
+        let fillings = Fillings::of(40);
+        for lost in [32, 4_096] {
+            let mut log = fillings.each[2].last[1].clone();
+            log[..lost].fill(0);
+            fillings.refuses(&log, &format!("{lost} zero bytes"));
+        }
+        fillings.dir.finish();
+    }
+
+    #[test]
+    fn the_header_of_an_earlier_filling_is_refused() {
+        let fillings = Fillings::of(4_000);
+        let present = &fillings.each[2].last[1];
+        let (cut, left) = (place(live(present)), present.len());
+        assert!(cut < left, "an earlier filling behind the live end");
+        for (age, length) in [(1, cut), (1, left), (2, cut)] {
+            let block = &fillings.each[2 - age].last[1][..4_096];
+            assert_eq!(marks(block), 0, "no commit ends inside the block");
+            let mut log = present[..length].to_vec();
+            log[..4_096].copy_from_slice(block);
+            let what = format!("{age} old, {length} of {left} bytes");
+            fillings.refuses(&log, &what);
+            log[24] ^= 1;
+            let line = format!("{COMPARE} failed: other error, code 0");
+            fillings.answers(&log, COMPARE, &line, &format!("a torn header, {what}"));
+        }
+        fillings.dir.finish();
+    }
+
+    #[test]
+    fn earlier_frames_admitted_under_their_header_are_refused_with_no_write_ahead() {
+        for (first, damaged) in [(700, false), (40, true)] {
+            let fillings = Fillings::of(first);
+            let present = &fillings.each[2].last[1];
+            for age in [1, 2] {
+                let earlier = &fillings.each[2 - age];
+                let first = place(live(&earlier.first[1]));
+                let earlier = &earlier.last[1];
+                assert!(first <= 4_096, "a first commit of {first} bytes");
+                for own in [first, 4_096] {
+                    assert!(marks(&earlier[..own]) > 0, "a commit inside {own} bytes");
+                    let mut log = present[..place(live(present))].to_vec();
+                    assert!(own < log.len(), "frames of the present filling behind");
+                    log[..own].copy_from_slice(&earlier[..own]);
+                    let what = format!("{age} old, {own} bytes");
+                    if damaged {
+                        fillings.damages(&log, &what);
+                    } else {
+                        fillings.refuses(&log, &what);
+                        let index = fs::read(sidecar(&fillings.files[0], "-shm"));
+                        let index = index.expect("the refused store's index");
+                        assert_ne!(index[16..20], [0; 4], "frames admitted: {what}");
+                    }
+                }
+            }
+            fillings.dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_newer_frame_is_refused_behind_the_copied_count_and_the_salts() {
+        let host = cfg!(target_endian = "big");
+        let dir = fresh("a_first_block_not_as_written_order");
+        let path = dir.made_file(dir.join("log"));
+        let mut log = vec![7; place(2)];
+        for (at, word) in [(0, 0x377f_0682_u32), (8, 512), (place(1) + 8, 0x0707_0708)] {
+            log[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let sum = checksum(false, (0, 0), &log[..24]);
+        log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+        log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+        fs::write(&path, &log).expect("write the made log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| panic!("the log's I/O fails: {error}");
+        for (count, copied, salt, step) in [
+            (1_u32, 1_u32, 7, STEP),
+            (1, 2, 7, COMPARE),
+            (1, 1, 9, COMPARE),
+            (0, 1, 9, STEP),
+        ] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(salt);
+            let own = checksum(host, (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            index[96..].copy_from_slice(&copied.to_ne_bytes());
+            let answer = compare(&file, Some(index), 512, &sync, failed);
+            let found = answer.err().and_then(|failure| failure.fault);
+            let what = format!("a count of {count}, {copied} copied, salts of {salt}");
+            assert_eq!(found.map(|fault| fault.step), Some(step), "{what}");
+            assert!(fs::read(&path).is_ok_and(|kept| kept == log), "{what}");
+            let time = file.metadata().and_then(|log| log.modified());
+            assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+        }
+        drop(file);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_log_of_31_bytes_passes_at_a_count_of_0_and_is_refused_above_it() {
+        let host = cfg!(target_endian = "big");
+        let dir = fresh("a_first_block_not_as_written_short");
+        let path = dir.made_file(dir.join("log"));
+        let log = vec![7; 31];
+        fs::write(&path, &log).expect("write the made log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the made log");
+        file.set_modified(past()).expect("set the log's time");
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| panic!("the log's I/O fails: {error}");
+        for (count, answer) in [
+            (0_u32, Ok(())),
+            (1, Err(Some(COMPARE))),
+            (2, Err(Some(COMPARE))),
+        ] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(7);
+            let own = checksum(host, (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            let compared = compare(&file, Some(index), 512, &sync, failed);
+            let found = compared.map_err(|failure| failure.fault.map(|fault| fault.step));
+            let what = format!("a count of {count}");
+            assert_eq!(found, answer, "{what}");
+            assert!(fs::read(&path).is_ok_and(|kept| kept == log), "{what}");
+            let time = file.metadata().and_then(|log| log.modified());
+            assert_eq!(time.ok(), Some(past()), "the log's time: {what}");
+        }
+        drop(file);
+        dir.finish();
+    }
+
+    #[test]
+    fn no_tail_of_a_log_that_starts_anew_is_refused() {
+        let fillings = Fillings::of(700);
+        for start in [1, 2] {
+            let (ahead, anew) = (&fillings.each[start - 1], &fillings.each[start].first[1]);
+            let count = live(anew);
+            assert!(count > 2, "{count} frames in the first commit");
+            let first = &fillings.each[start].stored[ahead.stored.len()];
+            let opens = |log: &[u8], what: &str| {
+                fillings.lay(&ahead.last[0], log);
+                let store = open(&fillings.root);
+                for payload in &ahead.stored {
+                    let read = store.get(fillings.at, &ContentHash::of(payload));
+                    let held = read
+                        .as_ref()
+                        .is_ok_and(|read| read.as_ref() == Some(payload));
+                    assert!(held, "a payload ahead: {what}; start {start}: {read:?}");
+                }
+                let whole = log.get(..place(count)) == Some(&anew[..place(count)]);
+                let read = store.get(fillings.at, &ContentHash::of(first));
+                let stored = Ok(whole.then(|| first.clone()));
+                assert!(read == stored, "the first put: {what}; start {start}");
+                assert_eq!(store.fault(), None, "{what}; start {start}");
+            };
+            let over = |writes: &[Range<usize>]| {
+                let mut log = ahead.last[1].clone();
+                for bytes in writes {
+                    log[bytes.clone()].copy_from_slice(&anew[bytes.clone()]);
+                }
+                log
+            };
+            let frames = (0..count).flat_map(|frame| {
+                let page = place(frame) + 24;
+                [place(frame)..page, page..place(frame + 1)]
+            });
+            let writes: Vec<_> = std::iter::once(0..32).chain(frames).collect();
+            for written in 0..=writes.len() {
+                opens(&over(&writes[..written]), &format!("{written} writes"));
+            }
+            for frame in 0..count {
+                let alone = over(&[0..32, place(frame)..place(frame + 1)]);
+                opens(&alone, &format!("frame {frame} alone"));
+                let others = over(&[0..place(frame), place(frame + 1)..place(count)]);
+                opens(&others, &format!("all but frame {frame}"));
+            }
+            for length in [0, 1, 31, 32, place(1) - 1] {
+                opens(&anew[..length], &format!("{length} bytes"));
+            }
+        }
+        fillings.dir.finish();
+    }
+
+    struct Firsts {
+        log: Vec<u8>,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl FileExt for Firsts {
+        fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+            self.reads.borrow_mut().push((at, into.len()));
+            let at = usize::try_from(at).expect("an offset");
+            let bytes = self.log.get(at..at + into.len());
+            let bytes = bytes.ok_or_else(|| std::io::Error::from_raw_os_error(5))?;
+            into.copy_from_slice(bytes);
+            Ok(into.len())
+        }
+
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+            unreachable!("the test writes nothing")
+        }
+    }
+
+    #[test]
+    fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
+        const MAGIC: u32 = 0x377f_0682;
+        let made = |[magic, page, salt]: [u32; 3], frames: &[[u32; 2]]| {
+            let mut log = vec![0; place(frames.len()) + FRAME - 1];
+            for (at, word) in [(0, magic), (8, page), (16, salt)] {
+                log[at..at + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            for (frame, [number, first]) in frames.iter().enumerate() {
+                let at = place(frame);
+                log[at..at + 4].copy_from_slice(&number.to_be_bytes());
+                log[at + 8..at + 12].copy_from_slice(&first.to_be_bytes());
+            }
+            log[place(frames.len())..][..12].fill(1);
+            log
+        };
+        let judged = |log: Vec<u8>, count: usize, length: usize| {
+            let header = *log.first_chunk().expect("a header");
+            let behind = place(count) as u64..length as u64;
+            let log = Firsts {
+                log,
+                reads: RefCell::default(),
+            };
+            let answer = not_as_written(&log, behind, FRAME, &header);
+            let reads = log.reads.into_inner();
+            let each =
+                |(read, found): (usize, &(u64, usize))| *found == (place(count + read) as u64, 12);
+            assert!(reads.iter().enumerate().all(each), "{reads:?}");
+            (answer.map_err(|error| error.raw_os_error()), reads.len())
+        };
+        let judge = |header: [u32; 3], count: usize, frames: &[[u32; 2]]| {
+            let log = made(header, frames);
+            let length = log.len();
+            judged(log, count, length)
+        };
+        for (salt, first, refused) in [
+            (7, 8, true),
+            (7, 7 + 65_536, true),
+            (7, 7 + 65_537, false),
+            (7, 7, false),
+            (7, 6, false),
+            (u32::MAX, 1, true),
+            (0xffff_fff0, 0, false),
+        ] {
+            let header = [MAGIC, 512, salt];
+            let what = format!("{first} behind {salt}");
+            assert_eq!(judge(header, 0, &[[1, first]]), (Ok(refused), 1), "{what}");
+            let behind = judge(header, 1, &[[1, 8], [1, salt], [256, first], [1, salt]]);
+            let reads = if refused { 2 } else { 3 };
+            assert_eq!(behind, (Ok(refused), reads), "a count of 1: {what}");
+            let unnumbered = judge(header, 0, &[[0, first], [0, first]]);
+            assert_eq!(unnumbered, (Ok(false), 2), "no page number: {what}");
+        }
+        for (magic, page, taken) in [
+            (MAGIC, 512, true),
+            (MAGIC + 1, 65_536, true),
+            (MAGIC - 1, 512, false),
+            (MAGIC + 2, 512, false),
+            (0, 512, false),
+            (MAGIC, 0, false),
+            (MAGIC, 256, false),
+            (MAGIC, 4_095, false),
+            (MAGIC, 131_072, false),
+        ] {
+            let header = [magic, page, 7];
+            let what = format!("the first word {magic:#x}, the page size {page}");
+            assert_eq!(judge(header, 0, &[[1, 7]]), (Ok(!taken), 1), "{what}");
+            assert_eq!(judge(header, 0, &[[0, 7]]), (Ok(false), 1), "zeros: {what}");
+            let above = judge(header, 1, &[[1, 7], [1, 7]]);
+            assert_eq!(above, (Ok(false), 1), "a count of 1: {what}");
+        }
+        let log = made([MAGIC, 512, 7], &[[1, 7]]);
+        let failed = judged(log, 0, place(3));
+        assert_eq!(
+            failed,
+            (Err(Some(5)), 3),
+            "a refused read of the third frame"
+        );
+    }
+
+    #[test]
+    fn a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte() {
+        const PIECE: usize = 1 << 20;
+        let judged = |frame: usize, length: usize, bytes: &[usize]| {
+            let mut log = vec![0; 32 + length];
+            log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+            log[19] = 7;
+            for at in bytes {
+                log[32 + at] = 8;
+            }
+            let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+            let log = Firsts {
+                log,
+                reads: RefCell::default(),
+            };
+            let answer =
+                not_as_written(&log, 32..end, frame, &header).map_err(|error| error.kind());
+            (answer, log.reads.into_inner())
+        };
+        let heads = |frame: usize, frames: Range<usize>| -> Vec<_> {
+            frames.map(|n| ((32 + n * frame) as u64, 12)).collect()
+        };
+        let piece = |at: usize, length: usize| vec![((32 + at) as u64, length)];
+        let newer = |at: usize| vec![at + 3, at + 11];
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert!(
+            edge < over && over <= edge + 3,
+            "a page number across two pieces"
+        );
+        let rows = [
+            (
+                536,
+                300 * 536,
+                newer(255 * 536),
+                true,
+                vec![heads(536, 0..256)],
+            ),
+            (
+                536,
+                300 * 536,
+                newer(256 * 536),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 44 * 536),
+                    heads(536, 256..257),
+                ],
+            ),
+            (
+                1_025,
+                1_300 * 1_025,
+                newer(edge),
+                true,
+                vec![
+                    heads(1_025, 0..256),
+                    piece(256 * 1_025, PIECE),
+                    piece(over, 1_300 * 1_025 - over),
+                    heads(1_025, 1_279..1_280),
+                ],
+            ),
+            (
+                536,
+                600 * 536,
+                [vec![256 * 536 + 500], newer(590 * 536)].concat(),
+                true,
+                vec![
+                    heads(536, 0..256),
+                    piece(256 * 536, 344 * 536),
+                    heads(536, 256..512),
+                    piece(512 * 536, 88 * 536),
+                    heads(536, 590..591),
+                ],
+            ),
+            (
+                536,
+                300 * 536 + 100,
+                vec![300 * 536 + 50],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
+            ),
+            (
+                536,
+                300 * 536,
+                vec![],
+                false,
+                vec![heads(536, 0..256), piece(256 * 536, 44 * 536)],
+            ),
+            (
+                536,
+                300 * 536,
+                (0..300).map(|n| n * 536 + 11).collect(),
+                false,
+                vec![heads(536, 0..300)],
+            ),
+            (
+                536,
+                500 * 536,
+                [vec![200 * 536 + 11], newer(401 * 536)].concat(),
+                true,
+                vec![heads(536, 0..402)],
+            ),
+        ];
+        for (frame, length, bytes, refused, reads) in rows {
+            let (answer, found) = judged(frame, length, &bytes);
+            assert_eq!(answer, Ok(refused), "{} bytes of {length}", bytes.len());
+            assert!(
+                found == reads.concat(),
+                "the reads: {} bytes of {length}",
+                bytes.len()
+            );
+        }
+        let log = Firsts {
+            log: vec![0; 32 + 300 * 536],
+            reads: RefCell::default(),
+        };
+        let end = log.log.len() as u64;
+        assert!(!not_as_written(&log, 32..end + 1, 536, &[0; 32]).expect("whole frames read"));
+        let past = end + 536;
+        let short =
+            not_as_written(&log, 32..past, 536, &[0; 32]).map_err(|error| error.raw_os_error());
+        assert_eq!(short, Err(Some(5)), "a refused read of a piece");
+    }
+
+    #[test]
+    fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
+        const PIECE: usize = 1 << 20;
+        let (edge, over) = (1_279 * 1_025, 256 * 1_025 + PIECE);
+        assert_eq!(edge + 1, over, "the frame's first byte ends a piece");
+        let mut log = vec![0; 32 + 1_300 * 1_025];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + edge] = 8;
+        log[32 + edge + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let log = Firsts {
+            log,
+            reads: RefCell::default(),
+        };
+        let answer = not_as_written(&log, 32..end, 1_025, &header).map_err(|error| error.kind());
+        assert_eq!(
+            answer,
+            Ok(true),
+            "a newer frame whose first byte ends a piece"
+        );
+        let reads = log.reads.into_inner();
+        let behind = [((32 + 256 * 1_025) as u64, PIECE), ((32 + edge) as u64, 12)];
+        assert_eq!(reads[256..], behind, "one piece, then the frame's 12 bytes");
+    }
+
+    #[test]
+    fn a_frame_that_holds_a_byte_starts_the_count_of_zero_frames_anew() {
+        let mut log = vec![0; 32 + 400 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 100 * 536 + 11] = 7;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let log = Firsts {
+            log,
+            reads: RefCell::default(),
+        };
+        let answer = not_as_written(&log, 32..end, 536, &header).map_err(|error| error.kind());
+        assert_eq!(answer, Ok(false), "a salt and no page number");
+        let heads = (0..357).map(|n| ((32 + n * 536) as u64, 12));
+        let piece = ((32 + 357 * 536) as u64, 43 * 536);
+        let reads: Vec<_> = heads.chain([piece]).collect();
+        assert!(
+            log.reads.into_inner() == reads,
+            "256 zero frames behind the frame that holds a byte"
+        );
+    }
+
+    struct Unread {
+        log: File,
+        refused: fn(usize) -> bool,
+    }
+
+    impl std::borrow::Borrow<File> for Unread {
+        fn borrow(&self) -> &File {
+            &self.log
+        }
+    }
+
+    impl FileExt for Unread {
+        fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+            match (self.refused)(into.len()) {
+                true => Err(std::io::Error::from_raw_os_error(5)),
+                false => self.log.read_at(into, at),
+            }
+        }
+
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+            panic!("a write of the log")
+        }
+    }
+
+    #[track_caller]
+    fn fails_at_the_logs_sync(refused: fn(usize) -> bool) {
+        const LOG_SYNC: &str = "sync the compartment's log";
+        let dir = fresh("a_first_block_not_as_written_unread");
+        let path = dir.made_file(dir.join("log"));
+        let mut log = vec![7; place(2)];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        let sum = checksum(false, (0, 0), &log[..24]);
+        log[24..28].copy_from_slice(&sum.0.to_be_bytes());
+        log[28..32].copy_from_slice(&sum.1.to_be_bytes());
+        fs::write(&path, &log).expect("write the made log");
+        let log = File::open(&path).expect("open the made log");
+        let log = Unread { log, refused };
+        let sync = |_: &File| panic!("a sync of the log");
+        let failed = |error: std::io::Error| {
+            Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable)
+        };
+        for count in [0_u32, 1] {
+            let mut index = [0; 100];
+            index[12] = 1;
+            index[16..20].copy_from_slice(&count.to_ne_bytes());
+            index[32..40].fill(7);
+            let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+            index[40..44].copy_from_slice(&own.0.to_ne_bytes());
+            index[44..48].copy_from_slice(&own.1.to_ne_bytes());
+            index.copy_within(..48, 48);
+            let answer = compare(&log, Some(index), 512, &sync, failed);
+            let answer = answer.map_err(|failure| (failure.error.kind(), failure.fault));
+            let (step, class, code) = (LOG_SYNC, ErrorClass::Io, 5);
+            let fault = Some(Fault { step, class, code });
+            let expected = Err((PortErrorKind::Unavailable, fault));
+            assert_eq!(answer, expected, "a count of {count}");
+        }
+        dir.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_a_frames_12_bytes_alone_answers_at_the_logs_sync_step() {
+        fails_at_the_logs_sync(|length| length == 12);
+    }
+
+    #[test]
+    fn a_failed_read_of_whole_frames_alone_answers_at_the_logs_sync_step() {
+        fails_at_the_logs_sync(|length| length >= FRAME);
+    }
+
+    #[test]
+    fn a_read_that_hands_back_a_part_of_the_12_bytes_is_read_on() {
+        struct Parts(Vec<u8>);
+
+        impl FileExt for Parts {
+            fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                let at = usize::try_from(at).expect("an offset");
+                let part = into.len().min(5);
+                into[..part].copy_from_slice(&self.0[at..at + part]);
+                Ok(part)
+            }
+
+            fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                unreachable!("the test writes nothing")
+            }
+        }
+
+        let mut log = vec![0; 32 + 2 * 536];
+        log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+        log[19] = 7;
+        log[32 + 536 + 3] = 1;
+        log[32 + 536 + 11] = 8;
+        let (header, end) = (*log.first_chunk().expect("a header"), log.len() as u64);
+        let answer = not_as_written(&Parts(log), 32..end, 536, &header);
+        let answer = answer.map_err(|error| error.kind());
+        assert_eq!(answer, Ok(true), "a newer frame behind reads of 5 bytes");
+    }
+}

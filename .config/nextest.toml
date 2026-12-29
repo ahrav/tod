@@ -1,6 +1,10 @@
 nextest-version = "0.9.77"
 
 [[profile.default.overrides]]
+filter = 'package(=tod) & binary(=serve_parts) & test(the_hosts_own_range_read_)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
 filter = '''
 package(=tod) & binary(=serve) & test(=the_status_judges_a_root_as_a_start_does::a_volume_that_loses_writes::s19_the_step_cuts_no_index_that_another_process_has_attached_and_cuts_it_behind_the_close)
 '''

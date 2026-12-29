@@ -1,4 +1,6 @@
+use std::borrow::Borrow;
 use std::fs::File;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -26,7 +28,11 @@ const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const LOG_SYNC: &str = "sync the compartment's log";
 const COMPARE: &str = "compare the log with the engine's index";
-pub(crate) const FIRST_USE: [&str; 3] = [EMPTY, LOG_SYNC, COMPARE];
+const FIRST_BLOCK: &str = "find the log's first block as it was written";
+const BEHIND: &str = "find no whole commit behind a frame that fails";
+pub(crate) const FIRST_USE: [&str; 5] = [EMPTY, LOG_SYNC, COMPARE, FIRST_BLOCK, BEHIND];
+const NOT_AS_WRITTEN: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
+const LATER_COMMIT: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
@@ -59,6 +65,7 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -449,8 +456,12 @@ fn rewrite(
 /// over the admitted frames differs from `aFrameCksum`, and, at an admitted frame count of 0, where the log holds
 /// at least 32 bytes and `whole_header` rejects its first 32. `compare` writes each piece from the buffer it
 /// checksummed and calls `sync` after verifying `aFrameCksum`.
-pub(crate) fn compare(
-    log: &File,
+/// Where `later_commit` returns true, `compare` returns the detail `LATER_COMMIT` and a fault at `BEHIND` ahead of
+/// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
+/// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
+/// For any `admitted` value, `compare` checks `not_as_written` after validating `head` and before `later_commit`.
+pub(crate) fn compare<L: FileExt + Borrow<File>>(
+    log: &L,
     index: Option<[u8; 100]>,
     page: u32,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -468,24 +479,46 @@ pub(crate) fn compare(
     {
         return Err(refused());
     }
-    if admitted == 0 {
-        if log.metadata().map_err(&failed)?.len() < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0).map_err(&failed)?;
-        return whole_header(&head).then_some(()).ok_or_else(refused);
-    }
     let frame = page as usize + 24;
     let end = u64::from(admitted) * frame as u64 + 32;
-    if copied > admitted || log.metadata().map_err(&failed)?.len() < end {
+    let length = log.borrow().metadata().map_err(&failed)?.len();
+    let walked = |head: &[u8; 32], sum| {
+        if later_commit(log, end..length, frame, head, sum).map_err(&failed)? {
+            return Err(Failure {
+                error: PortError::new(PortErrorKind::Unavailable, LATER_COMMIT),
+                fault: Some(Fault::other(BEHIND)),
+            });
+        }
+        Ok(())
+    };
+    if admitted == 0 && length < 32 {
+        return Ok(());
+    }
+    if admitted > 0 && (copied > admitted || length < end) {
         return Err(refused());
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts || !whole_header(&head) {
+    if !whole_header(&head) || (admitted > 0 && head[16..24] != *salts) {
         return Err(refused());
     }
+    if not_as_written(log, end..length, frame, &head).map_err(&failed)? {
+        return Err(Failure {
+            error: PortError::new(PortErrorKind::Unavailable, NOT_AS_WRITTEN),
+            fault: Some(Fault::other(FIRST_BLOCK)),
+        });
+    }
+    if admitted == 0 {
+        // Recovery ignores an unrecognized WAL magic and leaves the index salts at zero. An all-zero header therefore
+        // satisfies `same_salts`; checking `magic` avoids scanning a potentially large sparse log.
+        let same_salts = head[16..24] == *salts;
+        let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & !1;
+        if !same_salts || magic != 0x377f_0682 {
+            return Ok(());
+        }
+        return walked(&head, checksum(head[3] & 1 == 1, (0, 0), &head[..24]));
+    }
+    walked(&head, frame_cksum)?;
     log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &head[..24]);
@@ -496,14 +529,137 @@ pub(crate) fn compare(
         let read = &mut buffer[..left];
         log.read_exact_at(read, at).map_err(&failed)?;
         for frame in read.chunks_exact(frame) {
-            sum = checksum(big, checksum(big, sum, &frame[..8]), &frame[24..]);
+            sum = frame_sum(big, sum, frame);
         }
         log.write_all_at(read, at).map_err(&failed)?;
     }
     if sum != frame_cksum {
         return Err(refused());
     }
-    sync(log).map_err(failed)
+    sync(log.borrow()).map_err(failed)
+}
+
+enum OnMark {
+    Ignore,
+    OwnCommit,
+    LaterCommit,
+}
+
+/// `later_commit` reads the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
+/// in bytes 4 through 7 after the most recent failing frame's own commit has ended. That commit ends at the failing
+/// frame where it holds a mark, and otherwise at the first chained mark behind it.
+///
+/// `behind` starts at a frame boundary after the admitted frames, and `frame` is the page size plus 24 header bytes.
+/// `sum` is the running checksum of the last admitted frame, or the log header's own at an admitted count of 0.
+///
+/// A frame chains where its page number is above 0, it holds the log header's salts and its stored checksum equals one
+/// of three seeds continued over it. The third seed chains a frame behind two adjacent frames with damaged stored
+/// checksums.
+///
+/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
+pub(crate) fn later_commit(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: usize,
+    head: &[u8; 32],
+    sum: (u32, u32),
+) -> std::io::Result<bool> {
+    let big = head[3] & 1 == 1;
+    let word = |at: &[u8]| u32::from_be_bytes([at[0], at[1], at[2], at[3]]);
+    let piece = PIECE / frame * frame;
+    let mut buffer = vec![0; piece];
+    let mut held = [sum; 3];
+    let mut on_mark = OnMark::Ignore;
+    for at in behind.clone().step_by(piece) {
+        let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
+        let read = &mut buffer[..left / frame * frame];
+        log.read_exact_at(read, at)?;
+        for frame in read.chunks_exact(frame) {
+            let sums = if held == [held[0]; 3] {
+                [frame_sum(big, held[0], frame); 3]
+            } else {
+                held.map(|sum| frame_sum(big, sum, frame))
+            };
+            let mark = word(&frame[4..]) > 0;
+            let stored = (word(&frame[16..]), word(&frame[20..]));
+            if word(frame) == 0 || frame[8..16] != head[16..24] || !sums.contains(&stored) {
+                held = [stored, sums[0], sums[1]];
+                on_mark = if mark {
+                    OnMark::LaterCommit
+                } else {
+                    OnMark::OwnCommit
+                };
+                continue;
+            }
+            held = [stored; 3];
+            match on_mark {
+                OnMark::OwnCommit if mark => on_mark = OnMark::LaterCommit,
+                OnMark::LaterCommit if mark => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
+    checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
+pub(crate) fn not_as_written(
+    log: &impl FileExt,
+    behind: Range<u64>,
+    frame: usize,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame as u64 <= behind.end {
+        log.read_exact_at(&mut first, at)?;
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+        at += frame as u64;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let end = behind.end - (behind.end - at) % frame as u64;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end)?;
+            at = byte - (byte - behind.start) % frame as u64;
+            zeros = 0;
+        }
+    }
+    Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+    let mut piece = vec![0; PIECE];
+    let blank = piece.clone();
+    for at in within.clone().step_by(PIECE) {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+    }
+    Ok(within.end)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum
