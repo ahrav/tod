@@ -498,6 +498,8 @@ fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no
     for (value, output, line) in [
         #[cfg(feature = "test-no-unit")]
         (Some("1"), &[][..], REFUSED),
+        #[cfg(not(feature = "test-no-unit"))]
+        (Some("1"), asked.as_slice(), unit.as_str()),
         (None, asked.as_slice(), unit.as_str()),
         (Some("0"), asked.as_slice(), unit.as_str()),
     ] {
@@ -525,6 +527,8 @@ fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_i
         let host = format!("tod peer: task {NAME} ended with no result: host\n");
         let read = (Some(1), Vec::new(), host);
         assert_eq!(launched(absent, None), read, "the read outside a test");
+        #[cfg(not(feature = "test-no-unit"))]
+        assert_eq!(launched(absent, Some("1")), read, "the variable at 1");
     });
 }
 

@@ -85,7 +85,7 @@ fn arm(sessions: &Sessions) -> Child {
 
 fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
-    let unit: &[&str] = if variable == Some("1") {
+    let unit: &[&str] = if cfg!(feature = "test-no-unit") && variable == Some("1") {
         &[]
     } else {
         &["--wrap", "/w", "--hide", "/h", "--cover", "/c"]
@@ -260,6 +260,8 @@ fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_
         for (variable, ran) in [
             #[cfg(feature = "test-no-unit")]
             (Some("1"), true),
+            #[cfg(not(feature = "test-no-unit"))]
+            (Some("1"), false),
             (None, false),
             (Some("0"), false),
         ] {
@@ -341,10 +343,15 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
     if let Some((body, words)) = support::role() {
         serve(&body, &words);
     }
-    #[cfg(feature = "test-no-unit")]
     for (program, word, ran) in [
+        #[cfg(feature = "test-no-unit")]
         ("/nonexistent/program", "link", false),
+        #[cfg(feature = "test-no-unit")]
         ("/bin/sh {root}/program", "failed", true),
+        #[cfg(not(feature = "test-no-unit"))]
+        ("/nonexistent/program", "unit", false),
+        #[cfg(not(feature = "test-no-unit"))]
+        ("/bin/sh {root}/program", "unit", false),
     ] {
         served(BUNDLE, &[program], |root, errors, task, event| {
             assert_eq!(errors, line(task.id, word), "{program}");

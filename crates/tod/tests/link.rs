@@ -1282,6 +1282,68 @@ fn a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settin
     assert_eq!(found, expected, "the variable unset");
 }
 
+#[cfg(not(feature = "test-no-unit"))]
+fn library_run(case_name: &str) -> (String, u64) {
+    use std::io::Seek;
+
+    let case = Case::new("link-library-run");
+    let path = case.root().join("input");
+    fs::write(&path, "an input").expect("the input");
+    let mut input = File::open(&path).expect("the input opens");
+    let mut run = support::rerun(case_name, "run", case.root(), &[]);
+    run.stdin(input.try_clone().expect("a second handle"));
+    run.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let ran = Child::grouped(run, case_name).ended();
+    let read = input.stream_position().expect("the shared offset");
+    case.finish();
+    (String::from_utf8(ran.stderr).expect("a text"), read)
+}
+
+#[cfg(not(feature = "test-no-unit"))]
+#[test]
+fn a_build_without_the_test_switch_ends_the_links_run_at_its_admission_where_test_is_true() {
+    if support::role().is_some() {
+        let link = tod::cli::Link {
+            session: "absent".into(),
+            place: "absent".into(),
+            port: None,
+            limit: None,
+            pairs: Vec::new(),
+            program: "/bin/true".to_owned(),
+            words: Vec::new(),
+        };
+        let Err(unstarted) = tod::link::run::run(link, true);
+        return eprintln!("{unstarted:?}");
+    }
+    let name =
+        "a_build_without_the_test_switch_ends_the_links_run_at_its_admission_where_test_is_true";
+    assert_eq!(library_run(name).0, "Unadmitted\n");
+}
+
+#[cfg(all(feature = "runner-child", not(feature = "test-no-unit")))]
+#[test]
+fn a_build_without_the_test_switch_refuses_the_peers_run_ahead_of_its_input_where_test_is_true() {
+    use tod::peer::{LinkProcess, host};
+    use tod_core::records::{TaskId, Timestamp};
+
+    if support::role().is_some() {
+        let snapshot = tod::triage::inputs::Snapshot::from(None);
+        fs::write("inputs", snapshot.into_bytes()).expect("the inputs file");
+        let link = LinkProcess {
+            image: "/absent/tod".into(),
+            words: Vec::new(),
+        };
+        let inputs = tod::cli::Inputs {
+            file: "inputs".into(),
+            task: TaskId::mint(Timestamp::from_millis(5), 1).expect("an id"),
+        };
+        let ended = host::run(link, None, Some(inputs), true);
+        return eprintln!("{ended:?}");
+    }
+    let name = "a_build_without_the_test_switch_refuses_the_peers_run_ahead_of_its_input_where_test_is_true";
+    assert_eq!(library_run(name), ("OutsideTest\n".to_owned(), 0));
+}
+
 #[cfg(all(feature = "agent", not(feature = "test-no-unit")))]
 #[test]
 fn a_build_without_the_test_switch_refuses_the_variables_name_in_a_value_of_the_agent() {

@@ -26,6 +26,7 @@ of two, on six points:
 
 A change of a production line behind that head returns to the panel. A fix in test lines or in this file does not. At that
 head 20 cases of `start` held the attribute. Four of them hold a `cfg` on their rows since, a change of test lines alone.
+A comment line in `crates/tod/src/link/run.rs` came behind the head that the panel read and changes no conduct.
 
 **What compiles under the feature.**
 
@@ -38,8 +39,11 @@ head 20 cases of `start` held the attribute. Four of them hold a `cfg` on their 
 
 Either of `in_test` and the gate in a word's run holds that word's conduct alone. Both stand, so a later caller of a
 word's run that passes `true` changes nothing in a build that ships. The gate in each run looks redundant beside
-`in_test` and turns no case red alone when it leaves; this paragraph is its reason. The variants of `Ended` and their
-lines stay in every build.
+`in_test`; this paragraph is its reason. Where it leaves `link::run::run`, the case
+`a_build_without_the_test_switch_ends_the_links_run_at_its_admission_where_test_is_true` turns red, and where it leaves
+`peer::host::run`, the case
+`a_build_without_the_test_switch_refuses_the_peers_run_ahead_of_its_input_where_test_is_true` does, both in
+`tests/link.rs`. The variants of `Ended` and their lines stay in every build.
 
 **What stays in every build.** The three refusals of the variable's name in a line that would reach a session: a wrapper
 word in `cli.rs`, a pair of the agent's environment in `session.rs`, and a value of the agent's names in

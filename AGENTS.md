@@ -34,7 +34,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
-  the key `link-own-procfs`; it is then passed over with a line on standard error. The case in
+  the key `link-own-procfs`; it is then passed over with a line on standard error. In `crates/tod/tests/serve.rs` the
+  case `a_command_meets_the_lease_of_its_own_root_alone` fails where this process opens a directory of mode 0300, unless
+  `TOD_SERVE_WAIVED_ARMS` lists the key `data-mode-0300`, which waives the arm that reads the refusal of that directory
+  and leaves a line on standard error. The case in
   `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs `localhost` to give
   `127.0.0.1` and port 2773 free on each loopback address of `localhost`, where two runs on one host can meet, and it
   fails on a refused bind unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`, with which it asserts nothing.
@@ -72,7 +75,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
   cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with
-  no agent configuration behaves as in the default build, and the target `link`, two of whose cases of a build
+  no agent configuration behaves as in the default build, and the target `link`, three of whose cases of a build
   without the test switch reach the child-process runner there. The live links of `link` need here too no capability, and
   `unshare` or the key `link-own-procfs`
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
