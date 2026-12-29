@@ -1287,6 +1287,23 @@ fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_abs
 }
 
 #[test]
+#[cfg_attr(
+    target_env = "musl",
+    ignore = "SQLite reads the double-slash path as a URI authority"
+)]
+fn the_last_position_as_found_accepts_two_leading_slashes() {
+    let mut case = case("last-as-found-slashes");
+    let (dir, handle) = spool(&mut case);
+    drop(handle);
+    let dir = std::fs::canonicalize(dir).expect("resolve the directory");
+    let twice = Path::new("//").join(dir.strip_prefix("/").unwrap());
+    let fed = source("producer");
+    assert_eq!(IntakeSpool::last_as_found(&dir, &fed), Ok(at(BASE)));
+    assert_eq!(IntakeSpool::last_as_found(&twice, &fed), Ok(at(BASE)));
+    case.remove();
+}
+
+#[test]
 fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
     let mut case = case("last-as-found");
     let (dir, handle) = spool(&mut case);

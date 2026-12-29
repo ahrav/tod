@@ -4,7 +4,7 @@ Area: Invariant tests
 The mutation run of 29 December 2026 judged the kernel's crates at `c68eefe9b67e` with cargo-mutants 27.1.0, in the
 listed order (`--no-shuffle`) and under `.cargo/mutants.toml`, each mutant by the tests of its own package. In sixteen
 production files of `tod-intake-spool`, `tod-core`, `tod-kernel` and `xtask` it lists 38 missed mutants and 28 that
-time out. This entry gives each of the 66 its end at `aa7b66c22`: 11 have a case, 25 are equal builds, 2 are limits,
+time out. Of the 66 at `aa7b66c22`, 12 have a case, 24 are equal builds on glibc, 2 are limits,
 and 28 leave a loop open. Six more mutants, which the run at `6dd26c4e0` lists on lines of the spool that landed after
 `c68eefe9b67e`, have their ends below, apart from the 66. The change is test lines and this file. A place below is the
 tool's `line:column` at `aa7b66c22`, and a change stands as the tool prints it.
@@ -18,11 +18,12 @@ of the cases ran it at `6dd26c4e0`, the commit that adds the cases, on aarch64.
 | `6dd26c4e0` | 1,629 | 32 | 11 | 308 |
 
 The run at `c68eefe9b67e` is recorded for these sixteen files by its 38 missed and 28 timed-out mutants alone, so its
-caught and unviable counts are not stated. At `6dd26c4e0` the 32 missed are the 25 equal builds and the 2 limits of the
-66, and 5 of the six later mutants. The sixth is one of the 11 that time out. The other 10 are among the 28, so that run
-counts 18 of the 28 as caught.
+caught and unviable counts are not stated. The list at `aa7b66c22` supplies no outcome counts. At `6dd26c4e0` the
+32 missed include the reserve in `render_tool_result`, the 24 equal builds on glibc, the 2 limits and 5 of the six
+later mutants. The sixth is one of the 11 that time out. The other 10 are among the 28. The independent run at
+`6dd26c4e0` precedes the capacity test and supplies neither outcomes for that test nor timings for a later revision.
 
-**The cases.** Each passes on the unchanged build and fails where its mutants are laid by hand.
+**The cases.** Each passes on the unchanged build and fails with its mutant applied.
 
 | Function | Mutants | Case |
 |---|---|---|
@@ -32,12 +33,17 @@ counts 18 of the 28 as caught.
 | the debug texts of `Registered` and `HeldAnswer` | 2: the whole body of each | `a_registration_and_a_held_answer_print_their_declaration_and_no_content` in `crates/tod-core/src/retention.rs` |
 | the debug text of `Kept` | 1: the whole body | `a_kept_answer_prints_its_note_and_its_length_and_no_content` in `crates/tod-kernel/src/connectors/mod.rs` |
 | `read_model` of `xtask` | 1: `LIMIT + 1` read as `LIMIT * 1` | `a_file_one_byte_past_the_limit_is_refused_under_a_smaller_stated_size` in `crates/xtask/src/model.rs` |
+| `render_tool_result` | 1: `50:33: replace + with * in render_tool_result` | `plain_job_output_keeps_capacity_below_twice_its_rendered_length` in the library tests of `tod-core` |
 
 The case of `IdTextError` stands in the crate's integration tests, since `verification/digests.json` holds the hash of
 `crates/tod-core/src/records/ids.rs`.
 
-**The equal builds.** No caller tells either build of a row below from the other. The row `2528:29` holds on a build
-that links glibc, for the reason it gives. The configuration takes no entry and no skip attribute for a row, by "Report
+`render_tool_result` returns a `Vec<u8>`, so callers can observe its capacity as well as its bytes. For 4,096 plain
+bytes the result has length 4,172. The unchanged build stays below twice that length; the mutant reserves 65,596
+bytes. A focused cargo-mutants run passes the case on the unchanged build and fails it on the mutant.
+
+**The equal builds.** On the glibc target of the mutation run, no caller tells either build of a row below from the
+other. The musl exception at `2528:29` has a regression case. The configuration takes no entry and no skip attribute for a row, by "Report
 equivalent mutants in the raw count". Each mutant was laid by hand, and the two builds gave the same answers on the two
 inputs that its row names.
 
@@ -59,10 +65,11 @@ In `crates/tod-intake-spool/src/lib.rs`, 7: 2 in `admit_as`, 1 in `connect` and 
   of the path as an escape, and the engine decodes the escapes to the same bytes. The two names are equal where the
   path opens with one `/`: behind `file:` the engine reads `//` as the start of an authority. Each caller of
   `quiescent` passes a path that `resolve` made. On a build that links glibc that path opens with one `/`, since
-  glibc's `realpath` answers one. By its source, musl's `realpath` keeps a leading `//`, so on a build that links musl
-  a directory given with two leading slashes stands outside this row: there the unchanged build hands the engine an
-  authority. No run here links musl. Inputs: those of the row before, with each connection's file name read back equal
-  to the path.
+  glibc's `realpath` answers one. Inputs: those of the row before, with each connection's file name read back equal
+  to the path. On Linux with musl, `IntakeSpool::last_as_found` reads a closed spool at `/tmp/spool` but returns
+  SQLite code 1 at `//tmp/spool`: musl preserves both slashes, and SQLite reads `tmp` as the authority. The case
+  `the_last_position_as_found_accepts_two_leading_slashes` exercises the public call and is ignored on musl for
+  this defect.
 
 In the same file, on lines that landed after `c68eefe9b67e` and outside the 66, 4: 2 in the constant `READ_FLAGS`, 1 in
 `told` and 1 in `varint`. The builds were compared on aarch64.
@@ -92,13 +99,10 @@ Its sentences on these five hold at `aa7b66c22`. Its figures of a level, 2 and "
 - `440:47: replace | with ^ in DeliveryId::to_bytes`. Inputs: a source of 128 bytes with a key of 1 byte, and a source
   of 200 bytes with a key of 256.
 
-In the other files of `tod-core`, 10: 1 in `mint_bits`, 1 in `render_tool_result` and 8 in `run_entry_id`.
+In the other files of `tod-core`, 9: 1 in `mint_bits` and 8 in `run_entry_id`.
 
 - `13:70: replace | with ^ in mint_bits` of `records/ids.rs`, as "What the mutation runs of ticket 70 added" reads it.
   The sentence holds at `aa7b66c22`. Inputs: 1 ms with a draw of 128 set bits, and 2^48 - 1 ms with a draw below 2^80.
-- `50:33: replace + with * in render_tool_result` of `run.rs`. The operands give the size of a `reserve`, which changes
-  no byte that is pushed behind it. Inputs: an empty stored text, and a text with `<`, `>`, `&` and a byte that is no
-  UTF-8.
 - Eight in `run_entry_id` of `trace.rs`: `84:27: replace + with *`, `84:31: replace * with +`,
   `84:31: replace * with /`, `84:35: replace + with *`, `84:56: replace + with *`, `84:56: replace + with -`,
   `84:61: replace + with *` and `84:61: replace + with -`. Each changes the length of the zeroed frame, and the digest
