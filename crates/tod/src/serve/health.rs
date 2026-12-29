@@ -671,6 +671,60 @@ mod tests {
     }
 
     #[test]
+    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        file.last = Some(Status::Healthy);
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
+        let read = Figures {
+            at_ms: Some(1),
+            paused: Some(false),
+            leases_held: 0,
+            state: "busy",
+            accepted: Some(1),
+            pending: Some(0),
+            oldest_pending_age_ms: None,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread: Some(1),
+            pending_after_ms: Some(5),
+            old_work: Some(false),
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 1,
+        };
+        for figures in [
+            read,
+            Figures {
+                at_ms: None,
+                ..read
+            },
+            Figures {
+                paused: Some(true),
+                ..read
+            },
+            Figures {
+                paused: None,
+                ..read
+            },
+            Figures {
+                append_failure_kind: Some("full"),
+                ..read
+            },
+        ] {
+            let (document, told) = file.listing(&[(route::Source::Held, figures)], &[], &held);
+            let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
+            let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+            assert!(text.starts_with(opening), "{text}");
+            assert_eq!(told, held, "{figures:?}");
+        }
+    }
+
+    #[test]
     fn a_held_pass_degrades_a_healthy_document_beside_an_unread_delivery_alone() {
         let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
         let args = args::parse(words.map(Into::into)).expect("the words of a start");

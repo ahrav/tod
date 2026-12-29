@@ -9825,6 +9825,160 @@ mod first_use {
         }
 
         #[test]
+        fn a_held_compartment_stays_held_through_each_call_that_commits_nothing_there() {
+            type Hook = Box<dyn FnMut(AuthContext<'_>) -> Authorization + Send>;
+            let at = compartment(98);
+            let (dir, root) = stored("held_through_calls_that_commit_nothing", at, STORED);
+            let store = open(&root);
+            let first = numbered(0, 1_500);
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            let [reader, writer, late] =
+                [(); 3].map(|()| open_file(&store.path(at)).expect("open a peer"));
+            let say = |peer: &Connection, sql| peer.execute_batch(sql).expect("the peer's word");
+            let payloads = [1, 2].map(|n| numbered(n, 1_500));
+            let both = payloads.each_ref().map(Vec::as_slice);
+            let batch = || {
+                let answer = store.put_batch(at, &both);
+                answer.map(drop).map_err(|error| error.kind())
+            };
+            let refused = Err(PortErrorKind::Unavailable);
+            let guard = |hook: Option<Hook>| {
+                let mut state = store.lock();
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                set_wait(entry, Duration::ZERO);
+                let hooked = entry.connection.authorizer(hook);
+                hooked.expect("install the authorizer");
+            };
+
+            store.lock().bound = 1;
+            guard(Some(Box::new(move |context: AuthContext<'_>| {
+                if let AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } = context.action
+                {
+                    let taken = late.execute_batch("BEGIN IMMEDIATE");
+                    taken.expect("the peer takes the write lock behind the pass");
+                }
+                Authorization::Allow
+            })));
+            assert_eq!(batch(), refused);
+            assert_eq!(store.pass_held(), [], "a busy `BEGIN` behind a whole pass");
+            guard(None);
+            let logged = store.put(at, &numbered(3, 1_500));
+            logged.expect("a put into the log that the pass left empty");
+
+            say(&reader, "BEGIN; SELECT count(*) FROM blob;");
+            store.lock().bound = 1;
+            assert_eq!(batch(), refused);
+            assert_eq!(store.pass_held(), [at], "a refused batch");
+            let asked = Arc::new(AtomicBool::new(false));
+            let heard = Arc::clone(&asked);
+            guard(Some(Box::new(move |_: AuthContext<'_>| {
+                heard.store(true, Ordering::SeqCst);
+                Authorization::Allow
+            })));
+            assert_eq!(store.pass_held(), [at]);
+            assert!(!asked.load(Ordering::SeqCst), "no statement of the engine");
+            guard(None);
+            say(&reader, "COMMIT");
+            assert_eq!(store.pass_held(), [at], "the reader's end");
+            let read = store.get(at, &ContentHash::of(STORED));
+            assert_eq!(read, Ok(Some(STORED.to_vec())));
+            assert_eq!(store.pass_held(), [at], "a read of a payload");
+            store.lock().bound = crate::write::LOG_BOUND;
+            say(&writer, "BEGIN IMMEDIATE");
+            assert_eq!(batch(), refused);
+            assert_eq!(store.pass_held(), [at], "a busy `BEGIN`");
+            say(&writer, "ROLLBACK");
+            assert_eq!(batch(), Ok(()));
+            assert_eq!(store.pass_held(), [], "a batch's commit");
+            drop((store, reader, writer));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_failed_commit_keeps_a_compartment_held_and_a_failed_copy_behind_a_commit_does_not() {
+            for commits in [false, true] {
+                let at = compartment(99);
+                let name = format!("held_beside_a_failure_behind_a_commit_{commits}");
+                let (dir, root) = stored(&name, at, STORED);
+                let store = open(&root);
+                let [first, second] = [0, 1].map(|n| numbered(n, 1_500));
+                assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+                let peer = open_file(&store.path(at)).expect("open a peer");
+                let say = |sql| peer.execute_batch(sql).expect("the peer's word");
+                let mut state = store.lock();
+                state.bound = 1;
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                set_wait(entry, Duration::ZERO);
+                drop(state);
+                say("BEGIN; SELECT count(*) FROM blob;");
+                assert!(store.put(at, &second).is_err());
+                assert_eq!(store.pass_held(), [at]);
+                say("COMMIT");
+
+                let mut state = store.lock();
+                (state.threshold, state.bound) = (2, crate::write::LOG_BOUND);
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                let hooked = entry
+                    .connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        let denied = match context.action {
+                            AuthAction::Pragma { pragma_name, .. } => {
+                                commits && pragma_name == "wal_checkpoint"
+                            }
+                            AuthAction::Transaction { operation } => {
+                                !commits && operation == TransactionOperation::Unknown
+                            }
+                            _ => false,
+                        };
+                        if denied {
+                            Authorization::Deny
+                        } else {
+                            Authorization::Allow
+                        }
+                    }));
+                hooked.expect("install the authorizer");
+                drop(state);
+                let error = store.put(at, &second).expect_err("the denied statement");
+                assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+                let rows = peer.query_row("SELECT count(*) FROM blob", [], |row| row.get(0));
+                assert_eq!(rows, Ok(if commits { 3 } else { 2 }), "{commits}");
+                let held: &[_] = if commits { &[] } else { &[at] };
+                assert_eq!(store.pass_held(), held, "{commits}");
+                drop((store, peer));
+                dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_probe_that_a_shared_cache_locks_holds_no_compartment() {
+            const LOCKED: &str = "probe for the payload failed: busy error, code 262";
+            let at = compartment(100);
+            let (dir, root) = stored("a_probe_that_a_shared_cache_locks", at, STORED);
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            let store = open(&root);
+            let [mut own, sibling] = [(); 2].map(|()| {
+                Connection::open_with_flags(store.path(at), flags).expect("open on the cache")
+            });
+            no_wait(&mut own);
+            store.adopt(at, own).expect("adopt the connection");
+            let [first, second] = [0, 1].map(|n| numbered(n, 1_500));
+            assert_eq!(store.put(at, &first), Ok(ContentHash::of(&first)));
+            store.lock().bound = 1;
+            let begun = sibling.execute_batch("BEGIN IMMEDIATE; DELETE FROM blob WHERE 0;");
+            begun.expect("the sibling writes on the shared cache");
+            let locked = store.put(at, &second).expect_err("the sibling's write");
+            assert_eq!(
+                (locked.kind(), locked.detail()),
+                (PortErrorKind::Unavailable, LOCKED)
+            );
+            assert_eq!((store.fault(), store.pass_held()), (None, Vec::new()));
+            drop((store, sibling));
+            dir.finish();
+        }
+
+        #[test]
         fn a_locked_reading_behind_a_commit_leaves_the_handle_usable() {
             let at = compartment(99);
             let (dir, root) = stored("a_locked_reading_behind_a_commit", at, STORED);

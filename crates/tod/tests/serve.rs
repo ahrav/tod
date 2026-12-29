@@ -3841,6 +3841,143 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 }
 
+mod the_lines_of_a_held_pass {
+    use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ScopeId, Timestamp};
+
+    fn other() -> CompartmentId {
+        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id"))
+    }
+
+    fn told(line: &str, at: CompartmentId) -> bool {
+        line.starts_with(&format!("tod serve: blobs: compartment {}: ", at.scope()))
+    }
+
+    fn registered(case: &Case) -> CompartmentId {
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        CompartmentId::of(support::registered(&records))
+    }
+
+    #[test]
+    fn two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step() {
+        let name = "the_lines_of_a_held_pass::two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(false);
+        }
+        let case = Case::new("serve-held-two");
+        let ran = support::spawn(name, "two", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let mut held = [registered(&case), other()];
+        held.sort_unstable();
+        let text = stderr(&ran);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(told(lines[0], held[0]) && told(lines[1], held[1]), "{text}");
+        assert_eq!(lines[2], "@1 \"degraded\" \"log_pass_held\"");
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop() {
+        let name = "the_lines_of_a_held_pass::a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(true);
+        }
+        for drained in [true, false] {
+            let case = Case::new("serve-held-full");
+            let (unread, writer) = std::io::pipe().expect("a pipe");
+            let filled = support::fill(&writer);
+            let mut command = support::rerun(name, "full", case.root(), &LINE);
+            command.stderr(writer).stdout(std::process::Stdio::piped());
+            let mut child = support::Child::start(command, "full");
+            child.line(support::OUT, "@shown");
+            if drained {
+                let read = unread.try_clone().expect("the pipe's read end");
+                child.attach(support::ERR, read, filled + support::CAPTURE);
+            }
+            let ran = child.ended();
+            assert_eq!(ran.status.code(), Some(0), "drained {drained}: {ran:?}");
+            if drained {
+                let text = stderr(&ran);
+                let mut lines = text.lines().filter(|line| !line.is_empty());
+                let line = lines.next().expect("a line behind the document");
+                assert!(told(line, registered(&case)), "{line}");
+                assert_eq!(lines.next(), None);
+            }
+            drop(unread);
+            case.finish();
+        }
+    }
+
+    fn one_step_beside_held_compartments(full: bool) {
+        let root = std::env::current_dir().expect("the child's working directory");
+        let clock = StoreClock::at(START);
+        let mut wired = support::wired_at(&root, &clock);
+        let settled = wired.health.write(Status::Healthy);
+        settled.expect("the settled line");
+        let at = CompartmentId::of(support::registered(&*wired.opened.records));
+        let blobs = wired.layout.data().join("blobs");
+        let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle");
+        let held = if full { vec![at] } else { vec![at, other()] };
+        let readers = held.iter().map(|at| {
+            let made = wired.opened.blobs.put(*at, b"a first payload");
+            made.expect("the compartment's file");
+            let file = blobs.join(format!("{}.db", at.scope()));
+            let [own, reader] =
+                [&file; 2].map(|file| rusqlite::Connection::open(file).expect("open"));
+            let unwaited = own.busy_timeout(std::time::Duration::ZERO);
+            unwaited.expect("a refused pass answers at once");
+            store.adopt(*at, own).expect("the adopted connection");
+            let logged = store.put(*at, b"a second payload");
+            logged.expect("a put into the log");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            assert!(store.put(*at, b"a third payload").is_err());
+            reader
+        });
+        let readers: Vec<_> = readers.collect();
+        wired.opened.blobs = Arc::new(store);
+
+        let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        support::append(&wired.layout, &["a"]);
+        let shown = board.shown.clone();
+        if full {
+            let shown = shown.clone();
+            std::thread::spawn(move || {
+                while !String::from_utf8_lossy(&shown.bytes()).contains("log_pass_held") {
+                    std::thread::yield_now();
+                }
+                println!("\n@shown");
+            });
+        }
+        let stops = support::stops(move |stop| {
+            if let (Stop::Stepped(_), false) = (stop, full) {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&shown.bytes()).expect("JSON");
+                let [pass, status, reason] =
+                    ["passes", "status", "reason"].map(|name| &document[name]);
+                eprintln!("@{pass} {status} {reason}");
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(status, 0);
+        drop(readers);
+    }
+}
+
 mod a_reader_that_holds_the_pass_of_a_compartments_log {
     use super::sv_19_the_step_reads_the_pause_first::misshapen;
     use super::*;
