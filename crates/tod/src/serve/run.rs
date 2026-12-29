@@ -64,6 +64,9 @@ pub struct Stepper {
     /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
     worker_sources: Vec<SourceId>,
     more: bool,
+    /// `took` stays `false` when `sources` has one entry. When it has more, `took` records whether the last `step`
+    /// consumed a delivery from `sources[1..]`, counting duplicates.
+    took: bool,
     seeking: bool,
     passes: u64,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
@@ -111,6 +114,7 @@ impl Stepper {
             sources,
             worker_sources,
             more: false,
+            took: false,
             seeking: true,
             passes: 0,
             jobs: None,
@@ -119,9 +123,12 @@ impl Stepper {
 
     pub fn step(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
+        self.took = false;
         for held in &self.sources[1..] {
-            let took = self.reader.intake(&held.id(), PAGE.get());
-            self.more = took.is_ok_and(|took| took.stored.len() + took.duplicates == PAGE.get());
+            let answer = self.reader.intake(&held.id(), PAGE.get());
+            let consumed = answer.map_or(0, |taken| taken.stored.len() + taken.duplicates);
+            self.more = consumed == PAGE.get();
+            self.took |= consumed > 0;
         }
         if self.seeking {
             match self.reader.store_scope_row() {
@@ -417,9 +424,11 @@ pub fn run(
     board: &Board,
 ) -> u8 {
     let store = stepper.store.clone();
+    let base = board.spool.base_position();
     let mut called: Option<Timestamp> = None;
     #[cfg(feature = "agent")]
     let streak = &mut (health.layout.data().join(SANDBOX), false);
+    let mut seen = vec![None; stepper.worker_sources.len()];
     loop {
         if stop_asked() {
             return 0;
@@ -433,7 +442,14 @@ pub fn run(
             return ended(&stepper, health, board);
         }
         let before = positions(&stepper);
+        if any_moved(&mut seen, &before, base) {
+            faults.blobs.arrivals();
+        }
         let stepped = stepper.step();
+        let noted_held = stepper.took;
+        if noted_held {
+            faults.blobs.arrivals();
+        }
         faults.counted(&stepped);
         if let Ok(now) = store.now()
             && due(called, now)
@@ -451,7 +467,17 @@ pub fn run(
         // `worker.midway()` reports the most recent pass, so only `Stepped::Passed(_)` gives a result for the current
         // step.
         let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
-        if stepped.idle() && !midway && !stepper.more && !behind(&before, &stepper, &board.spool) {
+        if stepped.idle() && !midway && !stepper.more {
+            let after = positions(&stepper);
+            // `any_moved` processes `after` for the next pass's comparison even when `noted_held` suppresses the
+            // `arrivals` call.
+            let advanced = any_moved(&mut seen, &after, base);
+            if advanced && !noted_held {
+                faults.blobs.arrivals();
+            }
+            if behind(&before, &after, &stepper, &board.spool) {
+                continue;
+            }
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);
@@ -492,6 +518,13 @@ pub fn hand_over(
     Ok(())
 }
 
+/// An empty first page can move the cursor to the spool's base. Deliveries have positions above the base.
+fn moved(seen: &mut Option<Position>, read: Option<Position>, base: Position) -> bool {
+    let Some(read) = read else { return false };
+    seen.replace(read)
+        .is_some_and(|last| last != read && read > base)
+}
+
 fn positions(stepper: &Stepper) -> Vec<Option<Position>> {
     let read = |source: &SourceId| {
         let row = stepper.store.get(&Key::SourceCursor(source.clone()));
@@ -503,16 +536,24 @@ fn positions(stepper: &Stepper) -> Vec<Option<Position>> {
     stepper.worker_sources.iter().map(read).collect()
 }
 
+fn any_moved(seen: &mut [Option<Position>], read: &[Option<Position>], base: Position) -> bool {
+    let sources = seen.iter_mut().zip(read);
+    // Evaluating `moved` first lets it update `seen` even when `any` is already `true`.
+    sources.fold(false, |any, (seen, read)| moved(seen, *read, base) || any)
+}
+
 /// An idle step that advances the cursor of a source in `worker_sources` with spool entries remaining skips the `IDLE`
 /// wait.
-fn behind(before: &[Option<Position>], stepper: &Stepper, spool: &IntakeSpool) -> bool {
-    let read = before
-        .iter()
-        .zip(positions(stepper))
-        .zip(&stepper.worker_sources);
-    read.into_iter().any(|((before, now), source)| {
-        let read = (*before, now, spool.last(source).ok());
-        matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
+fn behind(
+    before: &[Option<Position>],
+    after: &[Option<Position>],
+    stepper: &Stepper,
+    spool: &IntakeSpool,
+) -> bool {
+    let mut read = before.iter().zip(after).zip(&stepper.worker_sources);
+    read.any(|((before, after), source)| {
+        let read = (*before, *after, spool.last(source).ok());
+        matches!(read, (Some(before), Some(after), Some(last)) if before < after && after < last)
     })
 }
 
@@ -535,10 +576,10 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, Wait, Woke, due, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
-    use tod_core::records::Timestamp;
+    use tod_core::records::{Position, Timestamp};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -566,6 +607,36 @@ mod tests {
         let (wait, wake) = waking();
         drop(wake);
         assert_eq!(answered(wait).recv(), Ok([Woke::Again]));
+    }
+
+    #[test]
+    fn the_position_moved_where_a_reading_differs_from_the_last_one_that_answered() {
+        let mut seen = None;
+        let base = Position::new(2).unwrap();
+        for (row, read, answer) in [
+            ("the first reading", Some(3), false),
+            ("the same position", Some(3), false),
+            ("another", Some(5), true),
+            ("the same behind a move", Some(5), false),
+            ("a failed reading", None, false),
+            ("another behind a failed reading", Some(6), true),
+            ("a second failed reading", None, false),
+            ("the same behind a failed reading", Some(6), false),
+        ] {
+            assert_eq!(
+                moved(&mut seen, read.and_then(Position::new), base),
+                answer,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn reaching_the_aligned_end_of_a_full_spool_counts_as_a_delivery() {
+        let mut seen = Some(Position::START);
+        let base = Position::new(POSITIONS).unwrap();
+        assert!(!moved(&mut seen, None, base));
+        assert!(moved(&mut seen, Position::new(2 * POSITIONS), base));
     }
 
     #[test]
