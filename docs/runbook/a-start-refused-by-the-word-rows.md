@@ -275,7 +275,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
-  - **A row names a process:** it is the holder. End it, and run the word or the start again.
+  - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it, and run the word
+    or the start again.
   - **No row names one, and a start ended with `hold the live spool failed with code 0`:** the second cause of that line
     is that the name `spool/spool.lock` is absent. No line of these pages and no code gives a command for that read alone:
     look for `spool.lock` in a listing of `<data>/spool`. `fuser` can also say that the name does not exist, but no read
@@ -284,7 +285,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     belongs to the user that the service runs as. No line and no code gives the command that makes it. Make it with the
     unit stopped, and run the start again. At the same line again, stop. The remedy rests on one root
     (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
-  - **No row names one, at another line or where `spool.lock` stands:** the holder can have ended. Run the word or the
+  - **No row names one, in every other case:** the holder can have ended. Run the word or the
     start again once. At the same line again, stop.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
@@ -446,20 +447,20 @@ stop, with every directory kept. A copy that lacks keys passes both.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
-`env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and
-the store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end: status 0 with
-`paused=no`. Where the list of the cancels since the copy is incomplete, take "The stop of a cancel" below. Otherwise
-replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end
+`env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`. Where the list of the cancels since the
+copy is incomplete, take "The stop of a cancel" below. Where the line reads `paused=yes` and the store was not paused at
+the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end: status 0 with `paused=no`. Then replay each
+recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end
 (`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
 - **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record the time of the
   arrival whose task the cancel names, and the time at which the copy's read back ended (`a-copy-of-the-data-directory.md`,
-  point 3). The unit stood stopped from the copy to that end. The time in a copy's name is set ahead of the stop, so it
-  tells no side. An arrival behind the end of the read back is behind the copy: a good end, since the laying took the
-  arrival and its task together. An arrival ahead of it is "The stop of a cancel". Where the record does not hold the
-  arrival's time, or you cannot tell the side, that stop stands too
+  point 3). The unit stood stopped from the copy to that end. No other time tells the side: the time in a copy's name is
+  set ahead of the stop, and a cancel's own time is not its arrival's. An arrival behind the end of the read back is behind
+  the copy: a good end, since the laying took the arrival and its task together. An arrival ahead of it is "The stop of a
+  cancel". Where the record does not hold the arrival's time, or you cannot tell the side, that stop stands too
   (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
 - **Any other end:** lay the mark again and stop.
 
@@ -496,8 +497,8 @@ id together, in this order:
 - **`MainPID=0`,** or the child that you started by hand has ended: no process of this start runs. Read the lines of this
   start, as below.
 - **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
-  open. Read both again. Where the file holds another `pid` at each read, the manager starts the unit again and again:
-  read the lines of this start, as below.
+  open. Read both again. Where `MainPID` or the file's `pid` is another at each read, the manager starts the unit again and
+  again: read the lines of this start, as below.
 
   How long the first start behind a laying stood in `starting`, on a root of 2.1 GB with 2,010 keys (measured):
 
@@ -528,10 +529,12 @@ The refusal is the newest line that opens with `tod serve: ` and is no start lin
 check then takes steps 1 and 6. Where no such line stands and a line of the manager ends with
 `Start request repeated too quickly.`, the unit was at its start limit and the manager ran no program. Run
 `systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this step
-again once. The command ended at status 0, and the start behind it read healthy (played). Where the same two readings come
-again, stop. At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote
-(played). The health file can keep `healthy` with the pid of a stopped process while the unit has failed.
-With neither line, and everywhere else, stop.
+again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that start
+hold no refusal again and the same line of the manager, stop. With neither a refusal nor that line of the manager, and
+everywhere else, stop.
+
+At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote (played). The
+health file can keep `healthy` with the pid of a stopped process while the unit has failed.
 
 ## Cleanup after recovery
 
@@ -775,8 +778,9 @@ was the play's test program over the service's entry, with no root's rights.
   the spool's at 14,844,392 against 4,140,632, each read once when the reader left. The adapters fold a log at 1,000
   frames. Unread: a reader held until a bound of the volume.
 - **Behind such a look.** Played at `7d937f78650c` in the setting of the row above, but for the provider's answer time,
-  which that row does not name, and on one XFS volume. Under a look 100 tasks were done and the record store's log stood at
-  31,143,112 bytes beside a main file of 69,632. The look ended at 40 s, and the main file read 69,632 at 41 s and 356,352
+  which this play's record does not name, and on one XFS volume. Under a look 100 tasks were done and the record store's
+  log stood at 31,143,112 bytes beside a main file of 69,632. The look ended at 40 s, and the main file read 69,632 at
+  41 s and 356,352
   at 46 s. The log's file kept its length, 31,151,352 bytes, in every look of the next 57 s, and a clean stop left no log
   file. A start on a root killed by signal 9 with a log of about 93 MB under a held look read healthy in 683, 791 and
   867 ms, against 248, 258 and 297 ms with a log of about 4 MB, from the unit's start to the first `healthy` of the health
