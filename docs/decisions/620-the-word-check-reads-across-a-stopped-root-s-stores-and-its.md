@@ -237,6 +237,8 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   stores and its sink with each other.
 - "It reads the inode, the length and the time of change of the record store's main file, of its log, of its index file and of
   its rollback journal (`stores::stamps`)." It reads those of the files and directories under "The files" as well.
+- "Beside each other listed main file it reads the journal's name too, by one read of its metadata." Each of the two looks
+  reads that name once more. Where that read fails in the first look, the word ends there, ahead of the four reads.
 - "It reads the four names of step 5 again." and "Where one moved or differs, the root is not judged." It reads all of them
   again, behind the last of the three reads.
 - "No other store's files are compared." They are.
@@ -259,12 +261,20 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   and a reason of theirs ends the word there. A torn walk or a failed one makes none of them. Its answer is told behind the
   second look alone, as is a refusal by the three reads, and a changed file is told ahead of both. The case holds the order
   of the source and changes no file.
+- "`read_pair` answers nothing where it cannot judge, and the word does not tell that from silence." It holds for a
+  compartment that no event names, and for an index file. For the spool of a root that serves and for each compartment that
+  an event names, `read_cells` tells a page size that it does not take, a log that `walk` does not read and a failed read.
 - "An entry of the spool or of a compartment that changes between step 5 and the four reads goes unseen too, since the second
   look reads the record store's names alone." The second look reads the four names of every listed store, so a change that
   moves an entry's inode, length or time of change is told.
 - "A program that puts a link or another directory at one of them behind the list goes unseen: step 5 and the four reads then
   read what stands there." Both looks stamp the names `blobs` and `spool`, so one that moves either between the looks is
   told. One that stands there from the first look to the second goes unseen.
+- "An entry that comes and goes between the two looks goes unseen where no open of the walk met it." It holds in `records`,
+  whose directory the looks compare by device and inode alone, and in the root's own directory, of which they read no time of
+  change. In `blobs` and `spool` such an entry moves the directory's time of change, which `across::stamps` reads in both
+  looks, so the second look ends the word as `a file changed under the walk`. The comparison still misses a change inside the
+  clock's tick.
 - "So does a journal that is laid beside the spool's or a compartment's main file behind step 5." The second look reads that
   name too, so such a journal is told as a file that changed under the walk.
 - "Where `tod_store_sqlite::READ_FLAGS` is 0, as on Android, the word refuses every root ahead of the lock." It does, so none
@@ -287,6 +297,9 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   that an event names, twice as well.
 - "On a laid copy the word is a guard of the record store beside it, and of no other part." It also guards what the three
   reads compare.
+- "`tod check` judges a root too, does not pass `judge_with`, and compares no cursor with the spool." On a root that serves it
+  compares each stored cursor with the spool's positions, by the last one and by `covered`. It still does not pass
+  `judge_with`.
 - Under "What waits": "The reads across the stores and the sink that "Limits" names, behind the walk." They wait no longer.
 
 `609-a-reader-walks-the-record-store-s-table-and-each-index-of-a.md`:
