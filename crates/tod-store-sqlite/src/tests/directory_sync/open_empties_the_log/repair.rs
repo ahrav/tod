@@ -2,16 +2,18 @@ use std::cell::Cell;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::{RecordStore, Versioned};
 
 use super::super::super::{clock, connect, layout, remove};
 use super::{bytes, closed_store, holds, len, log, logged_store, plant, put, subject};
-use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, index_owner_only};
+use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, index_owner_only, repair_mode};
 
 const REFUSED: OpenError = OpenError::Failed {
     step: "open the store file",
@@ -578,6 +580,69 @@ fn repair_refuses_an_index_with_a_different_owner_from_the_database() {
         Err(REFUSED)
     );
     remove(&dir);
+}
+
+#[test]
+fn the_repair_refuses_a_pipe() {
+    let (read, _) = std::io::pipe().expect("make a pipe");
+    let found = File::from(OwnedFd::from(read)).metadata();
+    let found = found.expect("read the pipe's metadata");
+    assert_eq!((found.nlink(), found.len()), (1, 0), "one name and no byte");
+    assert_eq!(repair_mode(&found, &found, found.uid()), Err(REFUSED));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_repair_refuses_a_file_whose_owner_changed_between_the_two_reads() {
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start a process");
+    let status = format!("/proc/{}/status", child.id());
+    let pinned = File::open(&status).expect("hold the process's status file");
+    let read = || fs::symlink_metadata(&status).expect("read the status file's metadata");
+    let found = read();
+    child.kill().expect("end the process");
+    let output = child.stdout.take().map(std::io::read_to_string);
+    assert_eq!(
+        output.expect("the output").ok().as_deref(),
+        Some(""),
+        "the process ended with no output"
+    );
+    let held = read();
+    child.wait().expect("collect the process");
+    drop(pinned);
+    assert_eq!(
+        (file_of(&held), held.nlink(), held.len()),
+        (file_of(&found), 1, 0),
+        "one file with one name and no byte"
+    );
+    assert_ne!(held.uid(), found.uid(), "two owners");
+    for one in [&found, &held] {
+        assert_eq!(repair_mode(one, one, one.uid()), Ok(true), "one owner");
+    }
+    for owner in [found.uid(), held.uid()] {
+        assert_eq!(repair_mode(&found, &held, owner), Err(REFUSED), "{owner}");
+    }
+}
+
+#[test]
+fn an_index_whose_metadata_cannot_be_read_fails_the_repair() {
+    let found = fs::symlink_metadata(".").expect("read an entry");
+    let long = PathBuf::from("i".repeat(256));
+    let code = fs::symlink_metadata(&long)
+        .expect_err("a name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    assert_eq!(
+        index_owner_only(&long, &found, found.uid()),
+        Err(OpenError::Failed {
+            step: "read a store file's metadata",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
 }
 
 #[test]
