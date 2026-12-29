@@ -106,15 +106,19 @@ fn port_texts(ports: &[String], text: &str) -> Finds {
 }
 
 /// Rule 3 flags path attributes whose values contain `..` or start with `/`. It exempts a trimmed line that starts
-/// with `#[path = "` and ends with `]` if consecutive trimmed lines starting with `#[` immediately before or after
-/// it include the exact line `#[cfg(test)]`.
+/// with `#[path = "` and ends with `]` if consecutive trimmed lines starting with `#[` and ending with `]`
+/// immediately before or after it include the exact line `#[cfg(test)]`.
 fn paths_out(text: &str) -> Finds {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let attribute = |line: &&&str| line.starts_with("#[");
+    let attribute = |line: &&&str| line.starts_with("#[") && line.ends_with(']');
     let mut finds = Vec::new();
     for (at, key) in text.match_indices("path = ") {
         let (before, after) = (&text[..at], &text[at + key.len()..]);
-        let open = (before.rfind("#[")).is_some_and(|from| !before[from..].contains("]\n"));
+        let open = before.rfind("#[").is_some_and(|from| {
+            let text = &before[from..];
+            let count = |sign: char| text.matches(sign).count();
+            !text.contains('\n') || count('[') > count(']')
+        });
         let quoted = after.trim_start_matches(['r', '#']).strip_prefix('"');
         let value = quoted
             .and_then(|rest| rest.split('"').next())
@@ -184,7 +188,7 @@ fn the_form_is_found_for_each_port_of_the_core_and_another_use_of_its_name_is_no
             format!("impl fmt::Debug for Os{port} {{}}"),
             format!("impl Os{port} for X {{}}"),
             format!("impl {port}Source for X {{}}"),
-            format!("The simple {port} for X, and an impl {port} forms."),
+            format!("ximpl {port} for X, impl {port} forx"),
         ] {
             assert_eq!(finds(&ports, &text), Finds::new(), "{text}");
         }
@@ -216,7 +220,10 @@ fn each_file_of_the_core_s_ports_but_its_two_module_files_declares_a_port() {
     for (path, text) in files(PORTS) {
         let module = ["mod.rs", "wiring.rs"].contains(&path.as_str());
         let held = declared(&text).iter().any(|port| ports.contains(port));
-        assert!(module || held, "{path}");
+        assert!(
+            module || held,
+            "{path} declares no port that the rules read"
+        );
     }
 }
 
@@ -258,6 +265,14 @@ fn a_path_out_of_the_source_tree_is_found_outside_a_test_build() {
         (1, "#[path = r#\"../a.rs\"#]\nmod a;"),
         (1, "#[path = \"../a.rs\"] mod a;\n#[cfg(test)]\nmod b;"),
         (
+            1,
+            "#[cfg_attr(unix, doc = \"]\", path = \"../a.rs\")]\nmod a;",
+        ),
+        (
+            1,
+            "#[path = \"../a.rs\"]\n#[inline] mod a;\n#[cfg(test)]\nmod b;",
+        ),
+        (
             3,
             "#[path = \"b.rs\"]\nmod b;\n#[path = \"../a.rs\"]\nmod a;",
         ),
@@ -280,7 +295,7 @@ fn a_path_out_of_the_source_tree_is_found_outside_a_test_build() {
         "#[cfg(test)]\n#[path = \"../a.rs\"]\nmod a;",
         "#[path = \"../a.rs\"]\n#[allow(dead_code)]\n#[cfg(test)]\nmod a;",
         "#[path = \"b/a.rs\"]\nmod a;",
-        "#[test]\nfn a() {\n    let path = \"../a.rs\";\n}",
+        "#[test] // A note.\nfn a() {\n    let path = \"../a.rs\";\n}",
     ] {
         assert_eq!(finds(&ports, text), Finds::new(), "{text}");
     }
