@@ -23,41 +23,67 @@ their setting under "What was measured". A row is one run where it gives no coun
   undone. Behind the four words `pending` counted every undone bundle, 49 of 49. The good end is `paused=yes` with
   `state=paused`. Where they read above 0, the operator resumes the store and drains again, once, since each further
   start can pay for a further session. The resume waits for two reads of the deployment's record: the pause is the
-  page's own, and no session can read a copy beside the data directory. That branch was not played.
+  page's own, and what a session can read. That branch was not played.
 - **The way back stops at the compare (point 4).** Behind it the bodies that the compare names go to the standing unit,
   and no other. Played: without it 5 of 5 bodies held under `intake` had a task on neither root, in four rows, and 3 of
   3 bundles whose answer the sender had not read were handled twice, in two rows. With it both counts were 0. No row
   tells of three kinds: a body for which its sender read neither 202 nor 400 and whose id holds no done task, a
   cancelled task, and the bodies of an id that two different bodies were posted under. Their ids go to whoever owns the
-  deployment, who decides on them.
+  deployment, who decides on them, for at most one body of an id. A body that a done task handled is of none of the
+  three and is not sent, also where another body has its id. Where the compare cannot tell which body that was, neither
+  is sent. A compare that cannot be made goes to the same owner, and the page sends nothing.
 - **The configured root ends paused, with its unit stopped (point 5).** Played, in two plays each: with the root not
   paused one start by hand ran 3 of 3 bundles that had gone to the standing root and charged each, and with the root
   paused the unit ran none in about 54 s. The unit stays off at a boot too. What kept the standing unit off is lifted
-  behind the compare alone, since a boot ahead of it would serve that root too early.
+  behind the compare alone, since a boot ahead of it would serve that root too early, and it is laid again where the
+  start of that unit ends in a stop.
 
 The page holds further rules, each with its reason. None rests on a played row:
 
 - **The deployment's record answers ahead of the first stop ("The state").** Who makes the compare, what stops and holds
-  back each sender, what keeps each unit off at a boot, who owns the root kept aside and what a session can read. A
-  record that is silent then stops the operator while the configured unit still serves.
+  back each sender, what keeps each unit off at a boot, who owns the root kept aside, what a session can read, which
+  program each unit starts and which programs reach the configured root. The host's reads for the copy are taken then
+  too. A record that is silent then stops the operator while the configured unit still serves. One read goes on at a
+  silent record: what puts the page's own copy out of a session's reach. A root that drained does not need it.
+- **Each start of the configured unit with no pause waits for the read of what a session can read (points 1 to 3,
+  "Cleanup").** It covers the root kept aside and each copy, those of the way back too: a session can read them where the
+  service's user can and no home hides them. The root kept aside is handed back to its unit's user only behind the second
+  read of the stop, since a changed stop can lead to such a start.
+- **A refused start goes to the deployment's owner, who decides which root serves (point 1).** No landed line sets a
+  unit's names, and the refusal moves no delivery. Where the configured root serves on, the page ends at its healthy
+  start and nothing is sent again. The same refusal again stops the operator.
 - **The standing unit has no `TOD_PROJECTS` ("The state").** A start with that name and none of the nine is refused
   (`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
 - **A pause that someone else set ends the page (points 2 to 4).** The word prints it ahead of the page's own pause and,
   on the root kept aside, ahead of its start. Whoever set it decides on its end.
-- **A host restart ahead of the standing unit's start stops both units.** Behind that start it stops the new unit alone,
-  since the standing unit then serves.
+- **A host restart stops both units from the senders' stop to the standing unit's start.** Ahead of that the configured
+  unit serves, or serves on, and its reads begin again. Behind it the restart stops the new unit alone, since the
+  standing unit then serves. Where the health file of the new unit names another start, a compare is owed again: a paused
+  service answers 202.
 - **A start refused ahead of any copy leaves the copy allowed (point 1).** The copy then holds the root as that start
   left it, and the read back compares it with that same root.
 - **The operator sets a longest wait for the drain and goes on with the copy at its end (point 2),** also where nothing
-  reads the health document. No row bounds the wait, and the typed read of point 3 counts what is left.
+  reads the health document. No row bounds the wait, and the typed read of point 3 counts the stored events that are
+  left.
+- **An `unread` of `triage` that stays above 0 at the paused start ends the page with the root paused (point 3).** It is
+  read where something reads the health document. `pending` counts stored events alone, so it does not clear a delivery
+  that stands in the spool. An `unread` of 0 proves no drain.
 - **No copy is laid on the way back (point 2).** A laid copy lacks the tasks done since it was taken, so the compare
   would send their bodies a second time. This limits the way back alone.
-- **`state=stale` is no answer of the typed read (point 3).** It hides a pause that was lifted and a take-in that failed
-  (`SourceState::of`, `crates/tod-kernel/src/operator/status.rs`; read in the code). A sound root reads so more than
-  60 s behind its last check, so the operator takes the start, the stop and the word once more.
+- **The typed read is judged in one order (point 3):** a pause that was lifted, `state=stale`, any other state than
+  `paused`, and only then the count. A lifted pause stops the operator at whatever state and count, since sessions can
+  have run. `state=stale` stands in the place of `paused` (`SourceState::of`,
+  `crates/tod-kernel/src/operator/status.rs`) and of a take-in that failed, since the age is judged first
+  (`Kernel::intake_health`, `crates/tod-kernel/src/intake/mod.rs`). A sound root reads so too, more than 60 s behind its
+  last check (`STALE_AFTER_MS`, the bound that the set-up stores for the source, `crates/tod/src/serve/setup.rs`), so the
+  operator takes the start, the stop and the word once more. `state=unreadable` says that the last take-in failed, and
+  the count can leave its deliveries out: a stop. Read in the code.
 - **The stop and the root kept aside are read again behind the compare (point 4).** No time bounds the stop. A start of
   the new unit in it can take a body in that stands in no compare, and undone work of the root kept aside would run
-  outside the compare.
+  outside the compare. A stopped unit does not tell that it ran, so the read holds `started_at_ms` of both health files
+  and `paused_at_ms` against the values written down. A changed stop voids the compare. The new one stands behind point 3
+  where the pause held, and behind points 2 and 3 where it was lifted, so that it has values of its own to be read
+  against.
 - **A sender runs again only where the record shows that it holds back the bodies not to be sent and those not yet
   decided (point 4).** A sender sends an event again until it has read 202 or 400
   (`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`).
@@ -84,6 +110,8 @@ Both stand in `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.
   `triage`, also on a root that holds projects (`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   A build whose door appends under a project's source needs that source in the drain too. No play held such a root.
 - A session's unit hides the data directory and no copy beside it, and a session can read every other file that the
-  service's user can read (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`). The page asks the
-  deployment's record for the place of each copy and gives no command that moves one. No play ran a session's unit.
+  service's user can read (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`). The homes that it
+  hides are `/home`, `/root` and `/run/user`, by the resolved path (`HOMES`, `crates/tod-sandbox-unit/src/unit.rs`), so a
+  copy beside the data directory is out of reach only where the service's user can read no file of it. The page asks the
+  deployment's record for each and gives no command that moves a copy. No play ran a session's unit.
 - The rows show what those plays read. They do not show that a way back loses or doubles no delivery.
