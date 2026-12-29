@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::net::Ipv4Addr;
 
 use super::agent::{Agent, OnLaunch};
+use super::projects::Project;
 
 pub const USAGE: &str = "usage: tod serve --mode shadow [--bind ADDRESS] --port PORT --destination private --region REGION [--secret NAME]";
 
@@ -42,6 +43,11 @@ pub struct Args {
     region: Region,
     secret: Option<Reference>,
     pub agent: Option<(Agent, OnLaunch)>,
+    #[cfg_attr(
+        not(all(feature = "host-os", feature = "listener-https")),
+        allow(dead_code, reason = "`wire` and `served` alone read the projects")
+    )]
+    pub(super) projects: Vec<Project>,
 }
 
 impl Args {
@@ -122,6 +128,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
         region: seen.region.ok_or(Usage)?,
         secret: seen.secret,
         agent: None,
+        projects: Vec::new(),
     })
 }
 
