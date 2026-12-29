@@ -28,15 +28,14 @@ use crate::support::{self, Case, Log, START, StoreClock};
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
-/// The test binary runs the built `tod` only when the test variable is set and the first and fourth arguments are
-/// `peer` and `--inputs`, respectively. `become_tod` removes the unit options and their values that stand directly
-/// behind the inputs file.
 extern "C" fn become_tod() {
     let mut words: Vec<OsString> = std::env::args_os().skip(1).collect();
     let arm = [words.first(), words.get(3)];
     if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
-            strip_unit(&mut words);
+            if cfg!(feature = "test-no-unit") {
+                strip_unit(&mut words);
+            }
             let _ = Command::new(TOD).args(words).exec();
         }
         exit(1);
@@ -366,7 +365,6 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         let read = (task.state, event);
         assert_eq!(read, (TaskState::Running, EventStatus::Pending));
     });
-    #[cfg(feature = "test-no-unit")]
     served("null", &words[..1], |_, errors, task, event| {
         assert_eq!(errors, "", "the course hosts no session");
         let read = (task.state, event);

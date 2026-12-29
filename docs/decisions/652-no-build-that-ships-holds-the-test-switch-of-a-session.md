@@ -41,10 +41,11 @@ the variable. Those cases read the source text, where the read stands once under
 of its rows that needs the switch where another row needs none, and it builds with debug assertions. No target requires
 the feature, so the cases that need no switch go on running on the features of the build that ships.
 
-- The target `start` requires `agent` alone of the two. Each of its 18 cases that needs the switch as a whole shows as
+- The target `start` requires `agent` alone of the two. Each of its 16 cases that needs the switch as a whole shows as
   ignored without the feature: 1 in `tests/start/bodies.rs`, 2 in `crossing.rs`, 1 in `no_result.rs`, 2 in
-  `peer_loop.rs`, 4 in `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`. The other 177 run under `agent`
-  alone, the set that a deployment ships. Two of them, in `triage_arm.rs`, leave out the rows that need the switch there.
+  `peer_loop.rs`, 2 in `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`. The other 179 run under `agent`
+  alone, the set that a deployment ships. Two cases in `triage_arm.rs` and two in `session_unit.rs` leave out the rows
+  that need the switch there. The null-delivery row keeps its unit settings without the switch and runs in both builds.
   The section "Checks" of `AGENTS.md` runs the target on two lines, one for each set of features, and a check of `start`
   needs both.
 - The target `link` stays in the default run. Each of its 31 cases that needs the switch shows as ignored without the
@@ -57,8 +58,8 @@ the feature, so the cases that need no switch go on running on the features of t
   `link`, so they reach the runner there. The last one ends at its absent inputs file and starts no unit.
 - `a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settings_too` in the same file holds the rule at
   six values of the variable, `1` among them, and on a line of `tod peer` with unit settings alone.
-- `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` holds the manifest's feature, and that one line of the
-  manifest of `tod` names it, so no feature, target or dependency entry there does. It reads no other crate's manifest.
+- `the_test_switch_is_a_feature_of_its_own` in `tests/features.rs` reads Cargo's metadata for `tod`. The feature must
+  have an empty list, and neither another feature nor a dependency of `tod` on itself may enable it.
   `no_test_target_requires_the_test_switch` holds that no target requires it.
 - `the_librarys_source_holds_the_refusal_of_the_test_switch_without_debug_assertions` in the same file pins the source
   text of the refusal in `src/lib.rs`. It builds no release build: `cargo build --release -p tod --features test-no-unit`

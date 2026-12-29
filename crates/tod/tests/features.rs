@@ -190,17 +190,45 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
 
 #[test]
 fn the_test_switch_is_a_feature_of_its_own() {
-    let manifest = include_str!("../Cargo.toml");
-    let features = features(manifest).expect("the manifest reads");
-    let own = features.iter().find(|(name, _)| name == "test-no-unit");
-    assert_eq!(own.map(|(_, items)| items.len()), Some(0), "{features:?}");
-    let names = |items: &Vec<String>| items.iter().any(|item| item.contains("test-no-unit"));
-    let naming = features.iter().filter(|(_, items)| names(items));
-    assert_eq!(naming.collect::<Vec<_>>(), Vec::<&(_, _)>::new());
-    let lines = manifest
-        .lines()
-        .filter(|line| line.contains("test-no-unit"));
-    assert_eq!(lines.collect::<Vec<_>>(), ["test-no-unit = []"]);
+    const SWITCH: &str = "test-no-unit";
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version=1", "--no-deps", "--frozen"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("metadata JSON");
+    let packages = metadata["packages"].as_array().expect("packages");
+    let tod = packages.iter().find(|p| p["name"] == "tod").expect("tod");
+    let features = tod["features"].as_object().expect("features");
+    assert_eq!(features[SWITCH], serde_json::json!([]));
+    for (name, items) in features {
+        assert!(
+            !items
+                .as_array()
+                .expect("feature list")
+                .iter()
+                .any(|item| item == SWITCH),
+            "{name}: {items}"
+        );
+    }
+    for dep in tod["dependencies"].as_array().expect("dependencies") {
+        if dep["name"] == "tod" {
+            assert!(
+                !dep["features"]
+                    .as_array()
+                    .expect("dependency features")
+                    .iter()
+                    .any(|item| item == SWITCH),
+                "{dep}"
+            );
+        }
+    }
 }
 
 #[test]

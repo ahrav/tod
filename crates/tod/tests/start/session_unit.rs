@@ -492,14 +492,14 @@ fn unread(judge: impl FnOnce(&str, &str)) {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no_unit_starts() {
     let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
     let unit = format!("tod peer: task {} ended with no result: unit\n", task());
     for (value, output, line) in [
+        #[cfg(feature = "test-no-unit")]
         (Some("1"), &[][..], REFUSED),
-        (None, &asked, &unit),
-        (Some("0"), &asked, &unit),
+        (None, asked.as_slice(), unit.as_str()),
+        (Some("0"), asked.as_slice(), unit.as_str()),
     ] {
         let expected = (Some(1), output.to_vec(), line.to_owned());
         assert_eq!(built(&UNSTARTED, value), expected, "{value:?}");
@@ -507,7 +507,6 @@ fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no
 }
 
 #[test]
-#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_inputs_file() {
     let launched = |inputs: &str, value| {
         let behind = ["--show", "program", "--output-limit", "2000"];
@@ -517,9 +516,11 @@ fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_i
         )
     };
     unread(|absent, fifo| {
-        for inputs in [absent, fifo] {
-            let refused = (Some(1), Vec::new(), REFUSED.to_owned());
-            assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+        if cfg!(feature = "test-no-unit") {
+            for inputs in [absent, fifo] {
+                let refused = (Some(1), Vec::new(), REFUSED.to_owned());
+                assert_eq!(launched(inputs, Some("1")), refused, "{inputs}");
+            }
         }
         let host = format!("tod peer: task {NAME} ended with no result: host\n");
         let read = (Some(1), Vec::new(), host);
