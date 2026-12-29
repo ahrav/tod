@@ -123,6 +123,13 @@ The landed files keep their bytes. Each sentence is quoted whole.
   stale bound. By reading the code, an end under the service's launch reaches 6,000 ms, which makes 59,937 ms: `finish`
   of the child-process runner gives its first attempt the default grace and the reap, 2,000 ms each, and a second attempt
   the reap alone.
+- **Each renewal refused.** While the store refuses each renewal of a run whose call is held back, `triage` and each
+  project's source go unchecked until the run's deadline, 600,000 ms, where the build before this entry relayed the call
+  and read them at 89,998 ms; each refusal adds one wait of 5,000 ms, so on a made clock, with calls of 44,999 ms, a
+  source reads `stale` from the fourth refusal in a row on, at 64,999 ms.
+- **The form of the second assertion.** Seven weaker forms of it have no case, since the present 58,937 ms satisfies
+  each: one without each of the five terms, one with `<=`, and one with the figure 60,000 in the place of
+  `STALE_AFTER_MS`.
 - **A take-in that fails.** `taken_at` moves in every pass that runs the take-in, so one that fails between two calls
   joins them as before. One that fails in a seeking pass joins the calls of two runs in the same way. Both hold for the
   sources that the worker lists, are read from the code, and no case was run.
