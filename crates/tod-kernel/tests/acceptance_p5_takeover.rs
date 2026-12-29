@@ -3475,6 +3475,71 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry() {
+        let name = "a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let legs = [
+            ("a request of another scope", [false, true, false]),
+            ("a request of another compartment", [false, false, true]),
+            ("a task and a request of another scope", [true, true, false]),
+            ("a task of another scope", [true, false, false]),
+        ];
+        for (leg, [task_moves, scope_moves, compartment_moves]) in legs {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let costs = bodies.each_ref().map(|body| quote(body));
+            let world = World::new();
+            let rig = &world.rig;
+            world.set_cap(costs[0] + costs[1] + draws.between(0, 1 << 20));
+            let [mut damaged, whole] = [0, 1].map(|at| {
+                let task = world.task(["damaged", "whole"][at]);
+                let mut hand = started(&world, &policy, &bodies[at..=at]);
+                dies_in_its_call(&mut hand, 3);
+                rig.kernel.cancel_task(task).unwrap();
+                entries(&world, task, TraceLabel::Request).remove(0)
+            });
+            let holds = [(costs[0], damaged.run), (costs[1], whole.run)];
+            let holds = holds.map(|(cost, run)| (cost, START, Some((run, 0))));
+            assert_eq!(spent(&world), (0, holds.to_vec()), "{leg}");
+
+            let other = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let mut scope = rig.scope_record(other, Some(rig.scope), &[rig.scope]);
+            scope.compartment = damaged.compartment;
+            rig.put(Record::Scope(scope));
+            if task_moves {
+                let (mut owner, _) = rig.task(damaged.task);
+                (owner.scope, owner.state) = (other, TaskState::Done);
+                rig.put(Record::Task(owner));
+            }
+            if scope_moves {
+                damaged.scope = other;
+            }
+            if compartment_moves {
+                damaged.compartment = CompartmentId::of(other);
+            }
+            rig.put(Record::TraceEntry(damaged));
+            let left = of_calls(&world);
+
+            world.at(START + 60_000);
+            world.task("starts");
+            let hand = started(&world, &policy, &[]);
+            assert_eq!(spent(&world), (costs[0] + costs[1], vec![]), "{leg}");
+            let mut gained = of_calls(&world);
+            gained.retain(|entry| !left.contains(entry));
+            let gained = gained.into_iter();
+            let gained = gained.map(|one| (one.scope, one.cost.billionths(), one.inputs));
+            let own = (rig.scope, costs[1], vec![Key::TraceEntry(whole.id)]);
+            assert_eq!(gained.collect::<Vec<_>>(), [own], "{leg}");
+            let mut words = locked(&hand.puts.puts).clone();
+            words.retain(|put| put == b"unknown");
+            assert_eq!(words.len(), 1, "{leg}: the word of the whole call alone");
+            let blobs = rig.ports.ports().blob_store;
+            let word = blobs.get(CompartmentId::of(other), &ContentHash::of(b"unknown"));
+            assert_eq!(word, Ok(None), "{leg}");
+        }
+    }
+
+    #[test]
     fn a_settle_at_the_bound_whose_row_moved_is_planned_again_with_one_entry() {
         let name = "a_settle_at_the_bound_whose_row_moved_is_planned_again_with_one_entry";
         let mut draws = Stream::new(tod_seed(), name);
