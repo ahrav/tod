@@ -340,9 +340,9 @@ impl Board {
         for (_, source, figures) in &mut projects {
             self.failing(source, figures);
         }
-        let (document, told) = health.listing(&listed, &projects, &stepper.pass_held);
+        let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
         self.shown.show(document);
-        told
+        covered
     }
 
     fn failing(&self, source: &SourceId, figures: &mut Figures) {
@@ -548,6 +548,8 @@ pub fn run(
     }
 }
 
+/// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered
+/// slice.
 fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
     #[cfg(all(feature = "host-os", feature = "listener-https"))]
     for line in turned(told, now) {
@@ -746,9 +748,9 @@ mod tests {
             )
         };
         let mut told = Vec::new();
-        let mut pass = |held: &[CompartmentId]| {
-            let lines = turned(&told, held);
-            told = held.to_vec();
+        let mut pass = |now: &[CompartmentId]| {
+            let lines = turned(&told, now);
+            told = now.to_vec();
             lines
         };
         let none = Vec::<String>::new();
@@ -762,5 +764,6 @@ mod tests {
         assert_eq!(pass(&[a, b]), [begun('a'), begun('b')]);
         assert_eq!(pass(&[b]), [ended('a')]);
         assert_eq!(pass(&[a]), [begun('a'), ended('b')]);
+        assert_eq!(pass(&[a, b]), [begun('b')], "one joins the other");
     }
 }

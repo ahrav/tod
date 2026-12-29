@@ -165,8 +165,8 @@ again before point 4.
 2. Start the new unit once more, by step 7, behind the reach read. Where it already runs, leave it running. Take step 7's
    two health and `MainPID` readings a minute apart. For the journal, use step 2's command with that `MainPID`:
    `journalctl -o short-iso -u <unit> _PID=<pid>`, in place of the command that needs `from`. Read this process's lines in the current
-   boot: require its start line and no refusal. If the readings do not identify one healthy process or its journal is
-   missing or ambiguous, stop.
+   boot: require its start line and no refusal, where a line that step 7 names as one of a running service is none. If the
+   readings do not identify one healthy process or its journal is missing or ambiguous, stop.
 3. Wait for the drain: in the document of the running service, the member of `sources` whose `source` is `triage` reads
    `pending` 0 and `unread` 0. No landed line gives a command that reads the document: the deployment's record names
    what does. Do not wait for `intake`: a configured service binds no task to its events, so its `pending` does not

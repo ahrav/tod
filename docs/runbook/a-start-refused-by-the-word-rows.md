@@ -138,9 +138,9 @@ reason `stores` (`ended`, `crates/tod/src/serve/run.rs`):
     tod serve: stores: <data>/records: read failed: corrupt error, code 11
 
 So a start counts as the last one that came up where its process wrote the start line and no refusal line, neither ahead
-of the start line nor behind it. A thread of its own writes the start line, so the code sets no order between the two
-(`announce`, `crates/tod/src/serve.rs`). This command prints each start line with its time, the newest first (measured,
-on systemd 252):
+of the start line nor behind it. A line that step 7 names as one of a running service is no refusal line. A thread of its
+own writes the start line, so the code sets no order between the two (`announce`, `crates/tod/src/serve.rs`). This
+command prints each start line with its time, the newest first (measured, on systemd 252):
 
     journalctl -r -o short-iso -g 'tod serve: started on ' -u <unit>
 
@@ -771,8 +771,11 @@ id together, in this order:
 change. Identify the invocation before acting on a line: read the manager's start boundary and the emitting process's pid
 with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
-the refusal is the newest that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`. Behind
-step 5, read it as step 5 says; a failed check then takes steps 1 and 6.
+the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
+nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
+`crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
+`crates/tod/src/serve/wire.rs`): behind it, read the next older one. Behind step 5, read the refusal as step 5 says;
+a failed check then takes steps 1 and 6.
 
 `from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
 a start), and on a host whose zone is UTC the play at `92a9c3140e05` read the same three lines of one start by it and by
@@ -874,9 +877,13 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
-  answered 202 through a hold of 600 s and handled behind its end. For the log of a compartment of the blob store at its
-  bound of 256 MiB, while a delivery stands unread, the document's `status` `degraded` with the `reason` `log_pass_held`
-  and one line of standard error that names the compartment tell it (`turned`, `crates/tod/src/serve/run.rs`).
+  answered 202 through a hold of 600 s and handled behind its end. From the build that holds
+  `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
+  of these rows, a hold of the log of a compartment of the blob store at its bound of 256 MiB shows in the document, whose
+  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread, and
+  in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
+  come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
+  `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`).
 - **The question (step 2).** Of 18 layings of a newer main file beside an older log, every check passed in 7 of the 7 where
   the later life had not made the main file longer; in 3 of those 7 the later life only repeated old keys. Where it had
   made the file longer, the engine told 11 of 11: the statement ended at status 11 in 9, and in 2 the statement passed,

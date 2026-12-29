@@ -9734,11 +9734,15 @@ mod first_use {
             let (dir, root) = stored("held_from_the_bound_to_a_commit", high, STORED);
             let store = open(&root);
             dir.made_database(store.path(low));
-            let put_by = |store: &FsBlobStore, at, n| {
+            let put = |at, n| {
                 let answer = store.put(at, &numbered(n, 1_500));
                 answer.map(drop).map_err(|error| error.kind())
             };
-            let put = |at, n| put_by(&store, at, n);
+            let refusal = |store: &FsBlobStore, at, n| {
+                let error = store.put(at, &numbered(n, 1_500)).expect_err("refused");
+                assert_eq!(error.kind(), PortErrorKind::Unavailable);
+                error.detail().to_owned()
+            };
             let refused = Err(PortErrorKind::Unavailable);
             assert_eq!((put(low, 0), put(high, 0)), (Ok(()), Ok(())));
             for entry in store.lock().open.values_mut() {
@@ -9750,33 +9754,42 @@ mod first_use {
             const READ: &str = "BEGIN; SELECT count(*) FROM blob;";
 
             say(high_peer, "BEGIN IMMEDIATE");
-            assert_eq!(put(high, 1), refused, "a busy `BEGIN`");
+            let begin = "begin the write failed: busy error, code 5";
+            assert_eq!(refusal(&store, high, 1), begin);
+            assert_eq!(store.fault(), None, "a busy `BEGIN` leaves the handle");
             assert_eq!(store.pass_held(), [], "a busy `BEGIN` below the bound");
             say(high_peer, "ROLLBACK");
             say(high_peer, READ);
             store.lock().threshold = 2;
+            let counts = compiled(&store, high);
             assert_eq!(put(high, 1), Ok(()));
+            assert!(counts.taken().0[1] > 0, "the put ran its `FULL` pass");
+            let (_, frames, mark) = reading(&open_file(&store.path(high)).expect("open a third"));
+            assert!(mark < frames, "the reader holds back {mark} of {frames}");
             assert_eq!(store.pass_held(), [], "a held-back pass below the bound");
             let first_use = open(&root);
             let entry = first_use.opened(&mut first_use.lock(), high).map(|entry| {
                 set_wait(entry.expect("the file stands"), Duration::ZERO);
             });
             assert_eq!(entry, Ok(()));
-            assert_eq!(put_by(&first_use, high, 2), refused, "a first use");
+            let counts = compiled(&first_use, high);
+            assert_eq!(refusal(&first_use, high, 2), BUSY, "a first use");
+            assert!(counts.taken().0[2] > 0, "the first use ran its pass");
+            assert_eq!(first_use.fault(), None, "a first use leaves the handle");
             assert_eq!(first_use.pass_held(), [], "a held-back first use");
             drop(first_use);
 
             let mut state = store.lock();
             (state.threshold, state.bound) = (crate::write::THRESHOLD, 1);
             drop(state);
-            assert_eq!(put(high, 2), refused);
+            assert_eq!(refusal(&store, high, 2), COPY_BUSY);
             assert_eq!([store.pass_held(), store.pass_held()], [[high]; 2]);
             assert_eq!(put(high, 0), Ok(()), "a stored payload");
             assert_eq!(store.pass_held(), [high], "nothing was written");
             assert_eq!(put(low, 2), Ok(()), "the other compartment's commit");
             assert_eq!(store.pass_held(), [high]);
             say(low_peer, READ);
-            assert_eq!(put(low, 3), refused);
+            assert_eq!(refusal(&store, low, 3), COPY_BUSY);
             assert_eq!(store.pass_held(), [low, high], "in ascending order");
             say(high_peer, "COMMIT");
             store.lock().bound = crate::write::LOG_BOUND;

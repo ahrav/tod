@@ -26,7 +26,8 @@ standard error takes one line at its begin and one at its end.
    document. The document reads `"status":"degraded","reason":"log_pass_held"` where a compartment is held, a listed
    source or project reads `unread` above 0 and the file's last successful write is `healthy`. Every other member
    keeps its value, and the answer stays 200. Where that write is `starting` or `unhealthy`, the document reads the
-   file's word and reason. The health file and `tod status` take no new word.
+   file's word and reason. The health file and `tod status` take no new word. The last document of a fault takes no new
+   reading of `pass_held` ("The limits").
 3. **The bound on the word.** Each pass that takes in tries an unread delivery again. So where the unread delivery
    writes into the held compartment, the word ends behind the first pass that takes it in. Behind the reader's end
    that is the rest of the pass at work, one wait of the loop, 5 s at most, and that pass. A pass with no take-in of
@@ -35,8 +36,11 @@ standard error takes one line at its begin and one at its end.
    entry of an ended run, can leave a compartment held behind the reader's end. With nothing unread the document then
    reads `healthy`.
 4. **The order of the reasons.** A document reads one reason: the file's, then `log_pass_held`, then
-   `operations_unheld`, which issue #660 adds. That one stands until a cancel and would hide each held pass, which ends
-   alone. The change that lands second holds the order by a case.
+   `operations_unheld`, which issue #660 adds. That one stands until a cancel and would hide each held pass, whose reader
+   ends without the service. The order has a cost once #660 joins. A compartment that a put with no second try left held
+   stays held behind the reader's end, until its next commit. Over a file that reads `healthy`, such a state hides
+   `operations_unheld` at each post where any listed source or project reads `unread` above 0. The change that lands
+   second holds the order by a case.
 5. **The lines.** They go through `said`, the service's writer of standard error, behind the post of the pass's
    document:
 
@@ -48,7 +52,8 @@ standard error takes one line at its begin and one at its end.
    at that pass. A state that stays prints nothing more. A standard error that takes no byte costs the loop 5 s a line
    at most, by the wait of `said`, but for a regular file with no thread to write it, where that write has no bound.
    It delays no document of that pass. The next document, or on a fault the write of `unhealthy`, stands behind that
-   wait. A line names no path, no process and no stored byte.
+   wait. A line names no path, no process and no stored byte. The last document of a fault prints neither line ("The
+   limits").
 
 ## Why no alert is stored
 
@@ -67,6 +72,14 @@ text was never stored before.
 - The logs of the record store and of the spool have no word. The runbook's entry on a hold of the record store's log
   stands.
 - No end line is printed where the process ends while a compartment is held.
+- On a fault the loop writes `unhealthy` with the reason `stores` and posts one last document (`ended`,
+  `crates/tod/src/serve/run.rs`). It is built by item 2 from the held compartments that the last step read, none ahead of
+  the first reading, and from figures that it samples anew. It prints no begin line and no end line, since the process
+  ends there and an end line would say that a pass ran. The step before it can still have printed one, and the service
+  still prints the fault's own line. Where the write of `unhealthy` succeeds, that document reads `unhealthy` with
+  `stores`. Where it fails and the file's last successful write is `healthy`, a held compartment beside a listed source
+  or project with `unread` above 0 gives `degraded`. The last reading is kept there, and no new one taken, so that one
+  rule builds every document.
 - With several compartments the document has one word, and the lines name each. An operator who reads no document sees
   the lines alone.
 - The lines follow the document's word, so an end line can stand while its compartment is still held: where the last
@@ -79,7 +92,13 @@ text was never stored before.
   compartment.
 - A refused put waits up to the handle's busy timeout, 5 s, so the first document with the word stands behind that
   wait and the rest of its pass.
-- No reader in the repository stops or restarts on the document's `status` or on a line of standard error.
+- No code of the repository stops or restarts on the document's `status` or on a line of standard error. An operator who
+  follows the runbook does read those lines: step 7 of `docs/runbook/a-start-refused-by-the-word-rows.md` takes the
+  newest line that opens with `tod serve: ` for a refusal. By this change that step passes over the lines of a running
+  service, those that open with `tod serve: blobs: compartment ` and the landed line of a session that is not launched,
+  and step 2 of the page and point 2 of `docs/runbook/the-way-back-from-a-configured-root.md` read by it. No refusal of
+  a start opens so: it opens with `tod serve: ` and one of the reason words, `root: `, `agent: ` or
+  `another process holds the root`.
 
 ## The landed sentences on these words
 
@@ -94,6 +113,14 @@ Every landed entry keeps its bytes. Each sentence is quoted whole.
 | `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md`: "The held line of a word and the answer of the operator's endpoint carry no `service` line: under a live service the command ends at status 3 ahead of any read, and the endpoint answers inside the live service, whose health document gives that process's `status`, `reason` and `pid`." | It stands. The document can read `degraded` while the file reads `healthy`. |
 | The same entry: "The longest wait between two passes of an idle service is one wait of `run::IDLE`, 5,000 ms, and the loop has no other wait of its own." | At a pass that prints a line of this entry the loop also waits for that write, up to 5,000 ms a line but for the regular file of the next row, as it does for the line of a failed sweep by `552-the-runner-s-word-ends-the-loop-s-wait-and-the-loop-hands-ov.md`. |
 | `552-the-runner-s-word-ends-the-loop-s-wait-and-the-loop-hands-ov.md`: "The loop waits for the write as the worker does for the line of a failed launch: up to 5,000 ms on a full pipe, and with no bound on a regular file with no thread to write it." | It stands, and holds for the lines of this entry too, since `said` writes them. |
+| `392-the-loop-ends-unhealthy-at-the-eighth-failed-read-of-the-sto.md`: "The loop then ends as it ends on a handle's fault, by the lines that stand: it writes `unhealthy` with the reason `stores`, posts the health document and answers 1, at the eighth step itself and ahead of any further wait." | It stands for the loop's idle wait. At a step that prints a line of this entry the write of `unhealthy` stands behind the write of each line, up to 5,000 ms a line but for the regular file of the row above. |
+| The same entry: "A handle's fault is read first, so a store that names a fault ends the loop at once with the fault's own line." | It stands, and a handle's fault is still read ahead of the count. At a step that prints a line of this entry both reads stand behind the write of each line, by the same bound. |
+| `306-a-dead-spool-handle-ends-the-host-as-a-store-s-fault-does.md`: "The loop takes no further step behind a failed write of its own: it reads the three handles behind that step, behind at most one raising of the alerts and the stop point." | It stands, with the write of each line of this entry between the raising of the alerts and the stop point, at a step that prints one. |
+| `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "After an idle pass, a quiet pass, `Unread` or a paused take-in that stored nothing it waits; after every other outcome it steps again at once." | It stands but for the write of each line of this entry, at a step that prints one. |
+| `219-the-loop-takes-no-idle-wait-behind-a-page-of-repeats.md`: "From this change it steps again at once behind an idle step that moved the stored cursor of the source `intake` while the cursor still stands below the spool's last position: the step took in a page whose deliveries all repeat stored keys, and the spool holds deliveries behind that page." | It stands with the same exception. |
+| `276-a-held-run-s-pass-takes-in-at-a-bound-of-1-000-ms.md`: "The service of #216 keeps the rule: its bound is 60,000 ms and its longest wait between two passes is 5,000 ms." | The bound stands. Each line that a pass prints can add up to 5,000 ms between two passes, but for the regular file above. With one line in each of the rule's three gaps the sum is 31,000 ms and the longest pass, which keeps the rule. |
+| `589-a-seeking-pass-spares-the-commit-of-a-fresh-good-check.md`: "The service keeps the rule: at 5,000 ms between two passes the sum is 16,000 ms plus its longest pass, and 60,000 ms less the bound of 937 ms leaves that pass up to 43,063 ms." | It stands where no pass of the three gaps prints a line. Each line there takes up to 5,000 ms of those 43,063 ms, but for the regular file above. |
+| `427-the-status-1-line-is-written-on-the-calling-thread-to-a-pipe.md`: "`serve::said` prints the one line of an end of the service at status 1, `tod serve: <text>` and a line end, whose texts `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` gives." | It also prints the two lines of this entry, behind which the service goes on, as it does the line of a failed launch by `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md`. |
 | `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`: "The health document keeps its members and its six reason words." | It keeps its members. Its reasons are the six words under `unhealthy`, the progress of entry 428 under `starting` and `log_pass_held` under `degraded`. |
 | `428-a-start-whose-check-walks-its-range-says-so-in-the-health-fi.md`, which quotes the first half of the first row: "`219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`, lines 17 to 19: "The document's `status` and `reason` are those of the file's last successful write at the post that built it" stands to the letter, by the one function `reason` and the field `written`." | It stands for every document but one that reads `degraded`. |
 | The same entry: "So the document's `reason` is that of the file's last successful write at every post, behind a progress write that failed as well, and the document keeps its members and every value but the `reason` under `starting`." | It stands for every document but one that reads `degraded`, and its half on a progress write stands whole, since the word needs a file that reads `healthy`. |
@@ -103,28 +130,35 @@ Every landed entry keeps its bytes. Each sentence is quoted whole.
 | `570-the-source-of-the-health-document-states-the-bound-on-pendin.md`, of its cases: "Each also reads `status` and `reason` as the last write of the health file left them." | It stands. No compartment is held in those cases. |
 | `600-a-blob-compartment-puts-off-the-copy-of-its-log-while-arriva.md`: "Read once from outside on `62be015734dc`, 480 posts a second, each timed from its own slot: the log was cut 2.06 s behind the bound, 1,354 posts took over 100 ms, the longest 2,476.5 ms, and one read of the health document that fell into the pass took 2,225 ms and read healthy." | It stands. A pass that runs holds no compartment, and the document of such a pass still reads `healthy`. |
 | The same entry quotes `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`: "A reader behind the log's end holds the whole pass back, where it made the engine's stop short; the log's file then grows to the bound and one transaction's frames for each handle that writes, and at the bound a whole truncating pass empties it, while a held-back one refuses the put." | It stands. Beside an unread delivery the refused put now shows in the document and on standard error. |
-| `docs/runbook/a-start-refused-by-the-word-rows.md`: "The health file, standard error and the `status` of the health document (`GET /v1/health`; `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it." | It stands for the record store's log, which it speaks of. The page gains one sentence on a compartment's log. |
+| `docs/runbook/a-start-refused-by-the-word-rows.md`: "The health file, standard error and the `status` of the health document (`GET /v1/health`; `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it." | It stands for the record store's log, which it speaks of. The page gains one sentence on a compartment's log, and step 7 and step 2 of it read past the lines of a running service. |
 | `docs/runbook/the-replacement-word.md`: "A healthy service with a stale source and `unread` above 0 has a backlog; those readings do not establish a size limit or a blocking reader." | It stands for a document that reads `healthy`. `degraded` with `log_pass_held` says that a connection held the pass of a compartment that has had no commit since. |
 
 ## The cases
 
 - `a_compartment_is_held_from_a_put_refused_at_the_bound_to_its_next_commit` (`crates/tod-blob-fs/src/tests.rs`)
   lowers the handle's cut length and reads `pass_held` behind each put of item 1 but a busy probe, and behind a
-  connection that the handle retired. `at_the_bound_a_locked_pass_refuses_the_put_and_a_failed_restore_quarantines`
+  connection that the handle retired. It tells each refused put by the text of its step, and counts the pass that a
+  reader puts off and the pass of a first use. `at_the_bound_a_locked_pass_refuses_the_put_and_a_failed_restore_quarantines`
   reads it at a locked pass too.
 - `a_held_pass_degrades_a_healthy_document_beside_an_unread_delivery_alone` (`crates/tod/src/serve/health.rs`) builds
-  the document for each status of the file, held and not, with `unread` null, 0 and 1 on each of two sources and on a
-  project.
+  the document for each status of the file, with no compartment held and with two, over all 27 triples of `unread` null,
+  0 and 1 on two sources and a project.
 - `each_held_compartment_is_told_once_at_its_begin_and_once_at_its_end` (`crates/tod/src/serve/run.rs`) reads the lines
-  that each pass of one and of two compartments gives.
-- `the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes` (`crates/tod/tests/serve.rs`) runs the loop
-  in a child process beside a reader, with the log's file set to 256 MiB, and reads the document and the health file's
-  bytes behind each pass and all of standard error. A held compartment with nothing unread gives no word and no line
-  there, a pass that puts nothing keeps the state, and the loop's own refused put begins it.
+  that each pass of one and of two compartments gives, and those of a compartment that joins another.
+- Three cases of `crates/tod/tests/serve.rs` run the loop in a child process beside a reader, with the log's file set to
+  256 MiB. Each reads the kind of the step, the document and the health file's bytes behind each pass, the last document
+  and all of standard error.
+  - `the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes`: a held compartment with nothing unread
+    gives no word and no line, a pass that puts nothing keeps the state, and the loop's own refused put begins it. The
+    loop then ends beside a held compartment and prints no end line.
+  - `a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end`: the word and both lines behind a step whose
+    read of the store's pause fails and behind a paused one, and a stop that is asked beside a held compartment.
+  - `a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end`: the last document of a fault, with the write of
+    `unhealthy` made and with it failed.
 
 None of these cases holds a busy probe, the wait of a refused put, a standard error that takes no byte, or a reader in
-another process. A host row at the landed bound with a reader outside the service is read on the change's head and
-stands in its description.
+another process. Box 4 of issue #670 asks for that reader: a host row at the landed bound of 256 MiB, read on the
+change's head by a session that built none of it. The change's description holds that row or says that it is owed.
 
 ## The ruling
 

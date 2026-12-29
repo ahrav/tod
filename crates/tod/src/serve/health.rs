@@ -480,16 +480,22 @@ impl HealthDocument {
 }
 
 impl HealthFile {
+    /// `document` reports `self.last.unwrap_or(Status::Starting)` regardless of `figures.unread`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
     }
 
+    /// `listing` returns the document and the held compartments that its status covers. When `last` is
+    /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
+    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the document
+    /// reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and `written`, and the slice
+    /// is empty.
     pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
         projects: &[(&str, &SourceId, Figures)],
-        held: &'a [CompartmentId],
+        pass_held: &'a [CompartmentId],
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
@@ -497,12 +503,12 @@ impl HealthFile {
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
         let degraded = status == Status::Healthy
-            && !held.is_empty()
+            && !pass_held.is_empty()
             && listed.any(|figures| figures.unread > Some(0));
-        let (word, reason, told) = if degraded {
-            ("degraded", Some("log_pass_held"), held)
+        let (word, reason, covered) = if degraded {
+            ("degraded", Some("log_pass_held"), pass_held)
         } else {
-            (status.word(), reason.as_deref(), &held[..0])
+            (status.word(), reason.as_deref(), &pass_held[..0])
         };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
@@ -534,7 +540,7 @@ impl HealthFile {
             })),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
-        (HealthDocument(bytes), told)
+        (HealthDocument(bytes), covered)
     }
 }
 
@@ -689,38 +695,38 @@ mod tests {
             passes: 8,
         };
         let project = SourceId::new("acme").expect("a source");
-        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let held = [CompartmentId::of(scope)];
+        let scopes = [1, 2].map(|draw| ScopeId::mint(Timestamp::from_millis(1), draw));
+        let held = scopes.map(|scope| CompartmentId::of(scope.expect("an id")));
+        let values = [None, Some(0), Some(1)];
         for status in [
             Status::Starting,
             Status::Healthy,
             Status::Unhealthy(Reason::Gate),
         ] {
             file.last = Some(status);
-            for unread in [None, Some(0), Some(1)] {
-                for place in 0..3 {
-                    let mut counts = [Some(0); 3];
-                    counts[place] = unread;
-                    let [first, second, third] = counts.map(figures);
-                    let sources = [
-                        (route::Source::Triage, first),
-                        (route::Source::Held, second),
-                    ];
-                    let projects = [("acme", &project, third)];
-                    let landed = file.listing(&sources, &projects, &[]).0;
-                    let landed = String::from_utf8(landed.bytes().to_vec()).expect("a text");
-                    assert!(landed.contains(&format!(r#""status":"{}""#, status.word())));
-                    let (document, told) = file.listing(&sources, &projects, &held);
-                    let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
-                    if (status, unread) != (Status::Healthy, Some(1)) {
-                        assert_eq!((text, told), (landed, &held[..0]), "{status:?} {counts:?}");
-                        continue;
-                    }
-                    let ahead = r#"{"v":1,"status":"healthy","reason":null,"#;
-                    let rest = landed.strip_prefix(ahead).expect("the landed opening");
-                    let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
-                    assert_eq!((text, told), (format!("{opening}{rest}"), &held[..]));
+            for row in 0..27 {
+                let counts = [row / 9, row / 3 % 3, row % 3].map(|at| values[at]);
+                let [first, second, third] = counts.map(figures);
+                let sources = [
+                    (route::Source::Triage, first),
+                    (route::Source::Held, second),
+                ];
+                let projects = [("acme", &project, third)];
+                let landed = file.listing(&sources, &projects, &[]).0;
+                let landed = String::from_utf8(landed.bytes().to_vec()).expect("a text");
+                assert!(landed.contains(&format!(r#""status":"{}""#, status.word())));
+                let (document, covered) = file.listing(&sources, &projects, &held);
+                let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
+                if status != Status::Healthy || !counts.contains(&Some(1)) {
+                    let plain = (landed, &held[..0]);
+                    assert_eq!((text, covered), plain, "{status:?} {counts:?}");
+                    continue;
                 }
+                let ahead = r#"{"v":1,"status":"healthy","reason":null,"#;
+                let rest = landed.strip_prefix(ahead).expect("the landed opening");
+                let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+                let degraded = (format!("{opening}{rest}"), &held[..]);
+                assert_eq!((text, covered), degraded, "{counts:?}");
             }
         }
     }
