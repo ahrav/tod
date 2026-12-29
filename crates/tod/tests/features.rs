@@ -199,11 +199,11 @@ fn the_test_switch_is_a_feature_of_its_own() {
 }
 
 #[test]
-fn the_test_start_alone_requires_the_test_switch() {
+fn no_test_target_requires_the_test_switch() {
     let mut targets = targets(include_str!("../Cargo.toml")).expect("the manifest reads");
     targets.retain(|(_, items)| items.iter().any(|item| item == "test-no-unit"));
     let requiring: Vec<_> = targets.iter().map(|(name, _)| &**name).collect();
-    assert_eq!(requiring, ["start"]);
+    assert_eq!(requiring, Vec::<&str>::new());
 }
 
 #[test]

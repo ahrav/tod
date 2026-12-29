@@ -492,6 +492,7 @@ fn unread(judge: impl FnOnce(&str, &str)) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no_unit_starts() {
     let asked = wire::request_frame(&RunRequest::WakeContext).expect("the request encodes");
     let unit = format!("tod peer: task {} ended with no result: unit\n", task());
@@ -506,6 +507,7 @@ fn the_built_peer_refuses_a_units_settings_at_1_alone_and_hosts_nothing_where_no
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_its_inputs_file() {
     let launched = |inputs: &str, value| {
         let behind = ["--show", "program", "--output-limit", "2000"];
@@ -565,6 +567,7 @@ fn listed(root: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_that_refuses_a_units_settings_leaves_both_roots_as_the_launch_made_them() {
     unread(|absent, _| {
         for inputs in [&[][..], &["--inputs", absent]] {
@@ -607,6 +610,7 @@ impl Drop for Writer<'_> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_refuses_a_triage_line_with_a_unit_inside_a_test_ahead_of_the_open_of_a_fifo() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let scratch = Scratch::new(root, "unit-inputs-unopened").expect("a scratch directory");

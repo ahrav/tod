@@ -31,7 +31,7 @@ required-features = ["intake-spool", "host-os", "destination-file", "listener-ht
 
 [[test]]
 name = "start"
-required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "agent", "test-no-unit"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https", "agent"]
 
 [[test]]
 name = "serve_parts"

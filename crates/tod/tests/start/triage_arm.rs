@@ -127,6 +127,7 @@ fn padded(len: u64) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_inputs_file_that_does_not_read_inside_its_bound_ends_the_run_with_no_step_and_the_word_host()
 {
     guarded("the built peer", || {
@@ -190,6 +191,7 @@ fn bundled() -> (WakeContext, Snapshot, OperationId) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_session_past_the_call_cap_ends_with_no_step_and_the_one_line_of_the_word_cut() {
     guarded("the built peer", || {
         let post = Act::Post {
@@ -217,6 +219,7 @@ fn a_session_past_the_call_cap_ends_with_no_step_and_the_one_line_of_the_word_cu
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_host() {
     guarded("the built peer", || {
         let acts = [
@@ -244,6 +247,7 @@ fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_hos
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_with_the_word_unit()
 {
     guarded("the built peer", || {
@@ -330,6 +334,7 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
     if let Some((body, words)) = support::role() {
         serve(&body, &words);
@@ -365,6 +370,7 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_line_of_an_ending_with_no_step_names_the_task_of_the_inputs_file_under_another_context() {
     guarded("the built peer", || {
         let sessions = Sessions::new("arm-other-task", &[]);
