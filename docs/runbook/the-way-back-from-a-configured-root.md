@@ -176,20 +176,19 @@ again before point 4.
    word, `tod status "$data"`, ends with `project=<owner>/<name>`, or where the unit's next start receives
    `TOD_PROJECTS` by "What a start will receive" of `a-first-configured-start-on-a-fresh-root.md`. Where neither could
    be read, take it to hold them. The row `triage` counts no bundle of a project's path, so the drain there is that row
-   at `unread` 0 and, in one print of the status word through the running service:
+   at `pending` 0 and `unread` 0 in one read of the document and then, in one print of the running service's word:
 
    - `pending=0` on the line `source=triage` and on each project's source line, which opens with `source=p-` and 24
      hexadecimal digits, the project's label. The `pending` of `source=intake` is left out, as above.
    - `unread=0` on each line that opens with `spool source=`: that of `intake`, where a held body of a project's path
      stands, and each project's, which holds its label and ends with `project=<owner>/<name>`.
 
-   A count above 0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: read
-   again until the longest wait ends. Beside a running service the word reaches the operator's endpoint only where
-   `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION` name this root's front (`held`, `crates/tod/src/forward.rs`),
-   three values that the deployment's record names. With none named it ends at status 3 with
-   `another process holds the root, and no front is named for it`: nothing was read. While another process holds the
-   record store it can end at status 1 with `tod status: an alert's record failed`, which tells of a held store and of
-   no stopped service (an outside play at `ea7c52eec9b6`).
+   A count above 0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: read both
+   again, the document first, until the longest wait ends. Beside a running service the word reaches the operator's
+   endpoint only where `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION` name this root's front, by the deployment's
+   record. Else it ends at status 3 with `another process holds the root, and no front is named for it`: nothing was
+   read. While another process holds the record store it can end at status 1, `tod status: an alert's record failed`:
+   that tells of a held store and of no stopped service (an outside play at `ea7c52eec9b6`).
 
    The document's member `projects` is no such read: it is of the loop's last pass. In a provider call it stands one
    call behind, at most a call's bound, and a delivery answered meanwhile reads `unread` 0. Under a held store it stands
@@ -254,9 +253,9 @@ the read:
 **On a root that holds projects** judge branches 2 to 5 over the source lines of `triage` and of each project and over
 each spool line of act 4's print. Branches 2 and 3 hold where one of these source lines reads so. Behind the paused
 start of a sound root a project's line reads `paused` as `triage` does, since a paused service takes in every source of
-its worker (`Stepper::for_projects` and `Stepper::step`, `crates/tod/src/serve/run.rs`; read in the code). Ahead of
-branch 4, at a spool line with `unread=-`, no count, leave the root paused, and stop. Branch 4 needs `pending=0` on each
-of these source lines and `unread=0` on each spool line (not played), and one count above 0 is branch 5.
+its worker (`Stepper::for_projects`, `crates/tod/src/serve/run.rs`; read in the code at `18bbeef614de`). Ahead of branch
+4, at a spool line with `unread=-`, no count, leave the root paused, and stop. Branch 4 needs `pending=0` on each of
+these source lines and `unread=0` on each spool line (not played), and one count above 0 is branch 5.
 
 At status 0 of act 4 take the first of these that holds, in this order (the order, and the first three, not played):
 
@@ -273,7 +272,9 @@ At status 0 of act 4 take the first of these that holds, in this order (the orde
    failed, and `<n>` can leave deliveries out. Leave the root paused, and stop.
 4. **`pending=0`:** with the live `unread` 0 from act 2, the triage drain is complete. Go on with point 4. The root
    stays paused until `tod resume`.
-   On a root that holds projects this branch needs 0 on every line that the paragraph on such a root names.
+   On a root that holds projects this branch needs 0 on every line that the paragraph on such a root names. The compare
+   of point 4 does not cover a body held from a project's path, since the bare id does not find it (`Project::held_key`,
+   `crates/tod/src/serve/projects.rs`; read in the code): hold it back, and ask whoever owns the deployment.
 5. **`pending` above 0:** the root is to run sessions again. Read two things in the deployment's record first. Where one
    is not so or the record does not say, leave the root paused, and stop.
    - Nobody else said a pause since the closing word of point 2, so the one that stands is this page's own.
@@ -402,6 +403,7 @@ Behind the compare, and not before:
 7. A sender sends each event again by itself until it has read 202 or 400 (the same file), so also one that the
    configured root answered 503 or 403. Let a sender run again only where the deployment's record shows that it holds
    back the bodies that are not to be sent and those not yet decided. Every other sender stays stopped: hand it over.
+   A sender of `/v1/intake/<word>` posts to `/v1/intake` from here on: the standing root answers the other path 403.
 
 Played, eight rows with a full drain. Without the compare 5 of 5 bodies held under `intake` had a task on neither root
 (four rows), and 3 of 3 bundles whose answer the sender had not read were handled twice (two rows). With it both counts
@@ -459,7 +461,8 @@ word was the release binary's. The agent was the repository's test agent, with n
 
 *A root that holds projects:* outside plays of 29 December 2026 at `92e8ff88e7e2`, or at the commit that the text names,
 one run a row on one host, with a made provider and a test agent. In one the wait ended at its longest: `source=triage`
-read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send.
+read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send. In the list
+below the wait and the branch are of a root with no project. This text was not played on a root with projects.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
 XFS, each of the three roots once.
