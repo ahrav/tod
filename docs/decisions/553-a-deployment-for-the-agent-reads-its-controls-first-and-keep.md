@@ -16,8 +16,10 @@ behind the controls too. So a control that fails is found while the standing roo
 own process namespace, and it starts with no capability.
 
 **What else holds stored bytes stands in a directory of root's at mode 0700.** That is the root kept aside, the copy of
-the stores, and each copy that a trace is read from, with the bodies and the search words beside it. A session's unit
-hides the data directory of its own root alone, so a session could read any of them where the service's user can.
+the stores, a fresh root that a way back moves out, and each copy that a trace is read from, with the bodies and the
+search words beside it. A session's unit hides its own root's data directory and covers its agent's directory, the homes
+and the five fixed covers. Elsewhere on the disks a session can read what the service's user can. Below a home a copy
+would rest on the unit's cover alone, and root's mode holds without it.
 `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` gives the rule for a root kept aside: below a home,
 or under another user. Ticket 553 asks for a copy "private to the service's user", and this rule is narrower.
 `docs/runbook/a-copy-of-the-data-directory.md` leaves the place to this file: "A deployment can name another place, whose
@@ -30,9 +32,10 @@ user for both roots, a session on the scratch root could read the stores of the 
 the attempts runs under the deployment's own user, since DH-4 asks what that user can reach.
 
 **`KillMode=mixed` has a second reason.** `223-the-binary-takes-the-word-serve.md` asks it of the service's unit for the
-stop signal. The manager also kills the peer once the service's process has ended. The peer does not read its host while
-its link is silent, so a peer that outlives a killed service leaves the session's unit up until the program acts or the
-run limit ends it, and the task's next session cannot start until then.
+stop signal. The manager also ends the peer once the service's process has ended, as it would by its default. The peer
+does not read its host while its link is silent, so under `KillMode=process` a peer could outlive a killed service. The
+session's unit then stands until the program makes a provider call, its turn ends or the run limit ends it, and the
+task's next session cannot start until then.
 
 **What was tried ahead of the deployment.** One worker (aarch64, systemd 252) ran the door, the worker, the built peer and
 link and real transient units over a made client, from a test build of the tree of `1fd9b06a`. Its manager took the whole
