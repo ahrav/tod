@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde_json::Value;
 use tod_core::ports::failure_bundles::finding;
@@ -146,27 +147,58 @@ fn a_second_run_of_one_failure_replaces_the_read_only_file_under_its_name() {
     scratch.run(&[FAILING], BUILD);
     fs::write(&own, "other bytes").expect("the first run's file");
     fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).expect("the file's mode");
+    let left = format!("{}.{}-0.tmp", named(bytes), std::process::id());
+    fs::write(scratch.0.join(&left), "left").expect("another writer's file");
     scratch.run(&[FAILING], BUILD);
-    assert_eq!(scratch.files(), [(named(bytes), bytes.to_vec())]);
+    let files = [(named(bytes), bytes.to_vec()), (left, b"left".to_vec())];
+    assert_eq!(scratch.files(), files);
+    scratch.finish();
+}
+
+fn unwritten(step: &str, code: i32) -> (u8, String) {
+    let (_, plain) = driven(&[FAILING], &["--seed", SEED]);
+    let name = named(BUNDLE.as_bytes());
+    let error = std::io::Error::from_raw_os_error(code);
+    let line = format!("tod-sim: bundle {name} not written: {step}: {error}\n");
+    (FAILED, plain + &line)
+}
+
+#[test]
+fn a_file_that_is_not_made_or_not_renamed_gives_one_line_and_leaves_no_other_name() {
+    let scratch = Scratch::new("unwritten");
+    let own = scratch.0.join(named(BUNDLE.as_bytes()));
+    fs::create_dir(own).expect("a directory under the bundle's name");
+    for (step, code, mode) in [("create", 13, 0o500), ("rename", 21, 0o700)] {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(&scratch.0, mode).expect("the directory's mode");
+        let ran = scratch.run(&[FAILING], BUILD);
+        assert_eq!(ran, unwritten(step, code));
+        let entries = fs::read_dir(&scratch.0).expect("the scratch directory lists");
+        assert_eq!(entries.count(), 1, "the case's own directory alone: {step}");
+    }
     scratch.finish();
 }
 
 #[test]
-fn a_write_that_fails_gives_one_line_of_its_step_and_leaves_no_other_name() {
-    let scratch = Scratch::new("unwritten");
-    let name = named(BUNDLE.as_bytes());
-    let (_, plain) = driven(&[FAILING], &["--seed", SEED]);
-    fs::create_dir(scratch.0.join(&name)).expect("a directory under the bundle's name");
-    for (step, code, mode) in [("write", 13, 0o500), ("rename", 21, 0o700)] {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(&scratch.0, mode).expect("the directory's mode");
-        let error = std::io::Error::from_raw_os_error(code);
-        let line = format!("tod-sim: bundle {name} not written: {step}: {error}\n");
-        let ran = scratch.run(&[FAILING], BUILD);
-        assert_eq!(ran, (FAILED, format!("{plain}{line}")));
-        let entries = fs::read_dir(&scratch.0).expect("the scratch directory lists");
-        assert_eq!(entries.count(), 1, "the case's own directory alone: {step}");
+fn a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name() {
+    const LIMITED: &str = "TOD_SIM_BUNDLES_LIMITED";
+    if let Some(directory) = std::env::var_os(LIMITED) {
+        let ran = Scratch(directory.into()).run(&[FAILING], BUILD);
+        assert_eq!(ran, unwritten("write", 27));
+        return;
     }
+    let scratch = Scratch::new("limited");
+    let own = "a_file_whose_bytes_are_refused_gives_one_line_and_leaves_no_name";
+    let ran = Command::new("/bin/sh")
+        .args(["-c", "trap '' XFSZ && ulimit -f 0 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("the test binary's path"))
+        .args(["--exact", own])
+        .env(LIMITED, &scratch.0)
+        .output()
+        .expect("the shell runs");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && out.contains("1 passed"), "{ran:?}");
+    assert_eq!(scratch.files(), []);
     scratch.finish();
 }
 

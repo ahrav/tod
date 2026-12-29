@@ -1,6 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tod_core::ports::failure_bundles::{BundleError, MAX_BUILD_LEN, MAX_INVARIANT_LEN, finding};
@@ -64,25 +64,35 @@ impl Bundles {
             Bundle::new(&self.build, case, seed, failure).map_err(|_| {
                 format!("not written: the invariant's text is over {MAX_INVARIANT_LEN} bytes")
             })?;
-        let other = self.directory.join(other_name(&name));
-        let mut step = "write";
-        let written = fs::write(&other, text).and_then(|()| {
-            step = "rename";
-            fs::rename(&other, self.directory.join(&name))
-        });
-        written.map_err(|error| {
-            let _ = fs::remove_file(&other);
-            format!("{name} not written: {step}: {error}")
-        })
+        lay(&self.directory, &name, text.as_bytes())
+            .map_err(|(step, error)| format!("{name} not written: {step}: {error}"))
     }
 }
 
-/// `write` renames this file to `name` once its bytes are written, so a reader of `*.json` sees a whole bundle or
+fn lay(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), (&'static str, io::Error)> {
+    let mut nth = 0;
+    let (mut file, other) = loop {
+        let other = directory.join(other_name(name, nth));
+        match fs::File::create_new(&other) {
+            Ok(file) => break (file, other),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => nth += 1,
+            Err(error) => return Err(("create", error)),
+        }
+    };
+    let written = file.write_all(bytes).map_err(|error| ("write", error));
+    drop(file);
+    let laid = written
+        .and_then(|()| fs::rename(&other, directory.join(name)).map_err(|error| ("rename", error)));
+    if laid.is_err() {
+        let _ = fs::remove_file(&other);
+    }
+    laid
+}
+
+/// `lay` renames this file to `name` once its bytes are written, so a reader of `*.json` sees a whole bundle or
 /// none.
-fn other_name(name: &str) -> String {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    let nanos = since.unwrap_or_default().as_nanos();
-    format!("{name}.{}-{nanos}.tmp", std::process::id())
+fn other_name(name: &str, nth: u32) -> String {
+    format!("{name}.{}-{nth}.tmp", std::process::id())
 }
 
 #[cfg(test)]
@@ -92,7 +102,7 @@ mod tests {
     #[test]
     fn the_other_name_of_a_write_holds_the_process_s_id_and_does_not_end_in_json() {
         let name = "00000000000054f99d4d7da291ef1360.json";
-        let other = other_name(name);
+        let other = other_name(name, 0);
         let own = format!("{name}.{}-", std::process::id());
         assert!(other.starts_with(&own), "{other}");
         assert!(!other.ends_with(".json"), "{other}");

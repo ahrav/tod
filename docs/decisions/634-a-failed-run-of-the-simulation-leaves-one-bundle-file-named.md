@@ -43,12 +43,14 @@ text cut to the bound could be the text of another failure.
 the three values that the file holds. A second run of one failure writes the same name, so the directory holds one file a
 finding.
 
-**5. The write.** The bytes go to `<finding>.json.<process id>-<nanoseconds>.tmp` in the same directory. That file is
-closed and then renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none. The
-nanoseconds are the system clock's at the write, and no case reads that clock. Two containers that share the directory
-can give their processes one id, and under the id alone one of them would cut the file that the other renames. A file
-that stands under the name is replaced, also one with no write bit. A write that fails removes its other name where it
-can. A process killed inside a write leaves its other name, which no reader of `*.json` sees.
+**5. The write.** The bytes go to `<finding>.json.<process id>-<n>.tmp` in the same directory, a file that this write
+makes: `<n>` is the first number from 0 on whose name no entry of the directory holds. That file is closed and then
+renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none. The process's id alone
+does not name one writer, since two containers that share the directory can give their processes one id, and one of them
+would cut the file that the other renames. A count tells them apart and no reading of a clock, since `25-the-crate-s-rules.md`
+has it that the rig reads no host clock. A file that stands under the name is replaced, also one with no write bit. A write that
+fails removes the other name that it made, where it can. A process killed inside a write leaves its other name, which no
+reader of `*.json` sees.
 
 Nothing is synced, so the entry claims nothing for a power cut. The program does not read the answer of the close. A
 network file system that tells a full volume at the close alone can leave a cut file under the name, with no line.
@@ -57,8 +59,8 @@ network file system that tells a full volume at the close alone can leave a cut 
 output behind the failure text and opens with `tod-sim: bundle`:
 
 - `tod-sim: bundle not written: the invariant's text is over 256 bytes`
-- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `write` or `rename` and the system's own
-  words for the error. It names no directory.
+- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `create`, `write` or `rename` and the
+  system's own words for the error. It names no directory.
 
 A failed run ends at status 1 with the file written or not.
 
