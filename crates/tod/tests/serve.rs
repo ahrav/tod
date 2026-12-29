@@ -14422,6 +14422,16 @@ mod the_status_judges_a_root_as_a_start_does {
                         id
                     }
 
+                    fn beside(&self, draw: u128, effect: &str, to: &str, state: OperationState) {
+                        let mut operation = self.made(draw);
+                        let effect = EffectKind::new(effect).expect("a kind");
+                        let to = DestinationId::new(to).expect("a destination");
+                        let (own, task) = (self.own, operation.task);
+                        operation.id = OperationId::derive(own, task, Serves::Goal, &effect, &to);
+                        (operation.destination, operation.state) = (to, state);
+                        self.commit(Record::Operation(operation));
+                    }
+
                     /// Acknowledges every delivery of `source` that stands in the spool, with the cursor behind it.
                     fn taken(&self, source: Source) {
                         let (spool, source) = (self.spool(), source.id());
@@ -14503,7 +14513,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         (TaskState::Waiting, RESTART_BOUND, "halted"),
                         (TaskState::Pending, 0, "open"),
                         (TaskState::Pending, 0, "cancelled"),
-                        (TaskState::Pending, 0, "cancelled"),
+                        (TaskState::Pending, RESTART_BOUND, "cancelled"),
                         (TaskState::Done, 0, "done"),
                         (TaskState::Done, RESTART_BOUND, "done"),
                     ];
@@ -14515,14 +14525,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     }
                     lines.extend([(id("taken"), "unbound"), (id("c"), "done")]);
                     let beside = |draw: u128, effect: &str, state: OperationState| {
-                        let mut operation = root.made(draw);
-                        let effect = EffectKind::new(effect).expect("a kind");
-                        let (own, task) = (root.own, operation.task);
-                        let to = DestinationId::new("tracker").expect("a destination");
-                        operation.id = OperationId::derive(own, task, Serves::Goal, &effect, &to);
-                        operation.destination = to;
-                        operation.state = state;
-                        root.commit(Record::Operation(operation));
+                        root.beside(draw, effect, "tracker", state);
                     };
                     beside(7, "ahead", OperationState::Dispatched);
                     root.publish([7, 8, 10, 12]);
@@ -14531,6 +14534,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     beside(9, "intended", OperationState::Intended);
                     beside(9, "unknown", OperationState::Unknown);
                     beside(9, "failed", OperationState::Failed);
+                    beside(11, "unsent", OperationState::Unknown);
                     root.operation(9, OperationState::Dispatched, None);
                     for draw in [10, 11] {
                         let task = TaskId::mint(Timestamp::from_millis(START), draw);
@@ -14881,18 +14885,12 @@ mod the_status_judges_a_root_as_a_start_does {
                     let absent = TaskId::mint(Timestamp::from_millis(START), 99);
                     root.stored(2, &mail("unnamed"), absent);
                     let pending = root.task(2, TaskState::Pending, 0);
+                    root.stored(5, &mail("waits"), Some(pending));
                     root.operation(4, OperationState::Dispatched, None);
                     support::append(&root.case.layout(), &["unread"]);
                     word("pause", &root.data, None);
                     root.logged();
                     let sound = bytes_under(&root.data);
-                    let undecoded = |kind: RecordKind, key: &str| {
-                        let kind = kind.code();
-                        let sql = format!(
-                            "UPDATE record SET body = x'00' WHERE kind = {kind} AND key {key}"
-                        );
-                        change(&root.main, &sql);
-                    };
                     let store = format!("X'{}'", "f".repeat(32));
                     let laid = |kind: RecordKind, key: &str, column: &str, value: &str| {
                         let kind = kind.code();
@@ -14901,6 +14899,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         );
                         change(&root.main, &sql);
                     };
+                    let undecoded = |kind: RecordKind, key: &str| laid(kind, key, "body", "x'00'");
                     let swapped = |kind: RecordKind, key: &str, other: &str| {
                         let from = format!("kind = {} AND key {other}", kind.code());
                         let body = format!("(SELECT body FROM record WHERE {from} LIMIT 1)");
@@ -14919,7 +14918,27 @@ mod the_status_judges_a_root_as_a_start_does {
                         "UPDATE delivery SET key = zeroblob(600), payload = zeroblob(7550)";
                     let page = root_page(&root.spooled(), "delivery");
                     let page = format!("spool: page {page}");
-                    let rows: [(&str, &str, &dyn Fn()); 16] = [
+                    let rows: [(&str, &str, &dyn Fn()); 21] = [
+                        ("a stored body", "waits", &|| {
+                            laid(RecordKind::Scope, &format!("= {store}"), "key", "X'01'");
+                        }),
+                        ("a stored body", "waits", &|| {
+                            let long = format!("X'{}'", "f".repeat(34));
+                            laid(RecordKind::Scope, &format!("= {store}"), "key", &long);
+                        }),
+                        ("a stored body", "waits", &|| {
+                            let text = "PRAGMA writable_schema = ON; UPDATE sqlite_schema \
+                                        SET sql = replace(sql, 'key BLOB', 'key ANY') WHERE name = 'record'";
+                            change(&root.main, text);
+                            let text = "'sixteen letters.'";
+                            laid(RecordKind::Scope, &format!("= {store}"), "key", text);
+                        }),
+                        ("a stored body", "waits", &|| {
+                            laid(RecordKind::Scope, &format!("= {store}"), "kind", "99");
+                        }),
+                        ("a stored body", "named", &|| {
+                            laid(RecordKind::Event, &named_event, "kind", "0");
+                        }),
                         ("a stored body", "named", &|| {
                             undecoded(RecordKind::Task, &format!("<> X'{done}'"));
                         }),
@@ -14986,7 +15005,11 @@ mod the_status_judges_a_root_as_a_start_does {
                     for (at, (reason, named, unjudge)) in rows.into_iter().enumerate() {
                         let row = format!("row {at}, {reason}");
                         root.lay("", &sound);
-                        root.accounts(&[(id("named"), "done"), (id("nothing"), "absent")]);
+                        root.accounts(&[
+                            (id("named"), "done"),
+                            (id("nothing"), "absent"),
+                            (id("waits"), "halted"),
+                        ]);
                         unjudge();
                         assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}: no record");
                         let record = [id("nothing"), id(named)].join("\n");
@@ -15161,19 +15184,13 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.publish([2, 3]);
                     root.task(4, TaskState::Done, 0);
                     root.operation(4, OperationState::Dispatched, None);
+                    let early = TaskId::mint(Timestamp::from_millis(START), 5);
+                    root.stored(5, &posted("mail", "early", "1"), early);
+                    root.task(5, TaskState::Done, 0);
                     let sound = bytes_under(&root.data);
-                    let names = ["bare", "confirmed", "both"];
+                    let names = ["bare", "confirmed", "both", "early"];
                     let done = names.map(|name| (id(name), "done"));
-                    let beside = |draw: u128, effect: &str, state: OperationState| {
-                        let mut operation = root.made(draw);
-                        let effect = EffectKind::new(effect).expect("a kind");
-                        let (own, to) = (root.own, operation.destination.clone());
-                        let serves = Serves::Goal;
-                        operation.id =
-                            OperationId::derive(own, operation.task, serves, &effect, &to);
-                        operation.state = state;
-                        root.commit(Record::Operation(operation));
-                    };
+                    let task = refusal("not judged: a stored task");
                     let states = [
                         OperationState::Intended,
                         OperationState::Dispatched,
@@ -15181,18 +15198,28 @@ mod the_status_judges_a_root_as_a_start_does {
                         OperationState::Unknown,
                     ];
                     for state in states {
-                        for (draw, name, effect) in
-                            [(1, "bare", "one"), (3, "both", "one"), (3, "both", "two")]
-                        {
+                        for (draw, name, effect) in [
+                            (1, "bare", "one"),
+                            (3, "both", "one"),
+                            (3, "both", "two"),
+                            (5, "early", "one"),
+                        ] {
                             let row = format!("{state:?}, {name}, {effect}");
                             root.lay("", &sound);
                             root.accounts(&done);
-                            beside(draw, effect, state);
+                            root.beside(draw, effect, "private", state);
                             assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}");
-                            let task = refusal("not judged: a stored task");
                             assert_eq!(root.told(id(name)), task, "{row}");
                             root.accounts(&[(id("confirmed"), "done")]);
                         }
+                        let row = format!("{state:?} and another, ahead of a confirmed one");
+                        root.lay("", &sound);
+                        root.beside(1, "one", "private", state);
+                        root.beside(1, "two", "private", OperationState::Dispatched);
+                        root.publish([1]);
+                        assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}");
+                        assert_eq!(root.told(id("bare")), task, "{row}");
+                        root.accounts(&[(id("confirmed"), "done")]);
                     }
                     root.case.finish();
                 }

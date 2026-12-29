@@ -12,7 +12,7 @@ const _: () = assert!(SOURCE_MOST <= 512 - 4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeKind {
-    /// A `Rowid` tree has a `table` row in the schema. The reader appends the row ID as an `Integer` after the decoded
+    /// A `Rowid` tree has a `table` row in the schema. `read_cells` appends the row ID as an `Integer` after the decoded
     /// record fields.
     Rowid,
     /// A `WithoutRowid` tree has a `table` row in the schema. The reader hands over the decoded record fields.

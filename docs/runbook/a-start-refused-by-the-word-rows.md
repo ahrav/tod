@@ -457,23 +457,27 @@ Every other delivery takes the plain line, whether its answer was another one, c
 
     jq -c '{id,feed}' "<posted body>" >> "<record>"
 
-The word passes over `status`, which is the sender's own mark for `absent` below. Where a sender marked none, write into the
-deployment's record that its answers were not compared.
+The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text. Where a
+sender marked none, write into the deployment's record that its answers were not compared. A body that does not open, or a
+`jq` that is not there, adds no line, and the word says nothing of a delivery that the record lacks. So count the lines with
+`wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
 
-The word's memory grows with the record's lines too. One reading each on one host, on a root with no event, was a peak of
-388 MB at 1,048,576 lines with ids of 14 bytes and of 912 MB with ids of 256. That is no bound: the stored events that the
-lines name add to it, beside the rows and the tasks of the store ("Limits" of
-`docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`). Where the host lacks that room, split
-the record at its line ends ahead of the run, and take each part as a record of its own, with its lines counted from 1.
+The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
+a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 bytes, 394 MB where each line holds a short
+`feed` too, and 885 MB with ids of 256. That is no bound: the stored events that the lines name add to it, beside the rows and
+the tasks of the store ("Limits" of `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`).
+Where the host lacks that room, split the record at its line ends ahead of the run, and take each part as a record of its own,
+with its lines counted from 1. A part lowers the share of the lines and of their events. Each part still walks the whole store
+and holds its tasks.
 
 Run the word once for each record, with both of its streams in a file that you keep:
 
     tod check "${data:?}" "<record>" > "<told>" 2>&1; echo "$?"
 
 `<record>` and `<told>` are absolute paths outside `<data>` and the copy, and `<told>` is a new name at each run. The number
-that this prints is the word's status, and `tail -n 1 "<told>"` prints its last line. Write both into the deployment's
-record. Keep the two files with it and change neither, since the rows hold no more than the numbers of the record's lines.
-The word reads the record ahead of the root, takes the lease as above and changes no file.
+that this prints is the word's status, and `tail -n 1 "<told>"` prints its last line. Write both into the deployment's record,
+beside the two paths. Keep the two files with it and change neither, since the rows hold no more than the numbers of the
+record's lines. The word reads the record ahead of the root, takes the lease as above and changes no file.
 
 - **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line is `done`.
   Go on with the next record, and then with `tod status`.
@@ -490,33 +494,55 @@ The word reads the record ahead of the root, takes the lease as above and change
   `tod` that takes no record.
 - **Any other end,** an end by a signal among them: as at the run with no record. What `<told>` holds then says no class.
 
-`<n>` is the number of the line in the record. Behind status 1 with the line of the counts, this prints the record's lines of
-one class, here `absent`. It reads the kept file, so it serves behind the start of step 7 too, where the word is not run
-again:
+`<n>` is the number of the line in the record. Behind status 1 with the line of the counts, this writes the record's lines of
+one class, here `absent`, into a new file and counts them. It reads the kept files, so it serves behind the start of step 7
+too, where the word is not run again:
 
-    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>"
+    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>" > "<absent>"
+    wc -l < "<absent>"; tail -n 1 "<told>"
 
-This prints those among them that the sender marked. Say it ahead of any start and of any sending, since each line that it
-prints is the stop at `absent` below:
+`<absent>` stands beside `<told>`, under a new name at each run. **Good end:** the count is the `absent=<n>` of the last line.
+At any other count one of the files did not open or is of another run: correct the paths, and run both lines again. An equal
+count does not show that the two files are of one run, so go by the two paths that the deployment's record holds for it.
 
-    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>" | jq -c 'select(.status == 202)'
+Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout steps
+below:
+
+    jq -c 'select(.status == 202)' "<absent>"; echo "$?"
+    jq -c 'select(has("status") and .status != 202)' "<absent>"; echo "$?"
+
+**Good end:** each prints 0 as its last line. At any other status its output says nothing: correct it, and run it again. A
+line that the first prints is the stop at `absent` below. A line that the second prints holds a mark of another form: settle
+with the sender what it read ahead of the copy, and act on that. Neither shows a delivery with no mark or with one of another
+name.
+
+A line of `id` and `feed` does not tell two bodies of one feed apart. Of the bodies that a sender posted under one id and that
+go to one source, a root takes in the one that its service stored first, whatever their feeds, and drops the others. A later
+body of another feed reads `other`. A later one of the same feed reads the class of the first, `spooled` and `done` among
+them, behind a start too. Where its bytes are not those of the first, it takes an id of its own, as at `other`. Where they
+are, it is a repeat and is not sent beside the first. Where the sender does not know which one the service stored first, hand
+them to whoever owns the deployment ahead of any sending. On a root that is configured for the agent, a bundle and an empty
+delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each.
 
 What each class says of sending the delivery again:
 
 - `done` and `published` are not sent: the root ended the work, or published for it.
 - `absent` is sent, behind the good end of step 7: no store of this root holds the id. There is one exception, and it is a
-  stop. Where the second command above prints a line, the sender read the answer 202 ahead of the copy, and this copy lacks
-  what its root had answered: take that as any other end.
-- `other` is sent, behind the good end of step 7: the root holds the id with another body or another feed. A root that holds
-  an id under the same source drops a repeat of it, whatever its bytes, so such a body takes an id of its own there.
+  stop. Where the first command on the marks prints a line, the sender read the answer 202 ahead of the copy, and this copy
+  lacks what its root had answered: take that as any other end.
+- `other` is sent, behind the good end of step 7: the root holds the id with another feed, or with another body where the line
+  holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
+  an id of its own there.
 - `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
-  and the write of an `open` one can stand at its destination already. There are three exceptions:
+  and the write of an `open` one can stand at its destination already. There are two exceptions:
   - While the store is paused, an `unbound` event waits for the pause to lift.
   - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
-    it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted.
-  - Of the bodies that stand `spooled` under one id with different feeds a start takes in the first alone. Each that the
-    service answered behind the first takes an id of its own, as at `other`.
+    it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted. The line of
+    the run with no record tells which root this is, where builds of this page's revision alone served it and the root of the
+    copy: `cursors=2` is one that is configured for the agent, and `cursors=1` one that is not. At any other count, or where
+    another build served either, go by the deployment's record of the configuration. Where that does not say, hand each such
+    body to whoever owns the deployment ahead of any sending.
 - `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
   bound, or a cancel.
 

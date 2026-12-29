@@ -2,6 +2,7 @@
 //! a sender's record.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -10,8 +11,8 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::record_store::{DueIndex, Record, RecordKind as Kind};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, Event, EventId, EventKind, OperationState, ScopeId, SourceId, TaskId,
-    TaskState,
+    DeliveryId, DeliveryKey, Event, EventId, EventKind, Key, OperationState, ScopeId, SourceId,
+    TaskId, TaskState,
 };
 use tod_core::verbs::RESTART_BOUND;
 use tod_store_sqlite::Value::{self, Blob, Integer};
@@ -141,7 +142,7 @@ struct StoredEvent {
 #[derive(Default)]
 struct Find {
     event: Option<Box<StoredEvent>>,
-    first_spooled: Option<(i64, EventKind)>,
+    first_spooled: Option<Box<(i64, EventKind)>>,
 }
 
 #[derive(Default)]
@@ -168,17 +169,24 @@ pub struct Accounted {
     pub all_done: bool,
 }
 
-fn agrees(values: &[Value<'_>], record: &Record) -> bool {
-    let stated = |column: usize| match values.get(column) {
-        Some(Blob(bytes)) => Some(*bytes),
+fn blob<'a>(values: &[Value<'a>], column: usize) -> Option<&'a [u8]> {
+    match values.get(column) {
+        Some(Blob(bytes)) => Some(bytes),
         _ => None,
-    };
-    let due = DueIndex::ClaimableFrom.time_of(record);
-    let due = due.map(|at| at.as_millis().to_be_bytes());
+    }
+}
+
+fn agrees(values: &[Value<'_>], record: &Record) -> bool {
+    let stated = |column| blob(values, column);
     let indexed = match record {
         Record::Event(event) => stated(DELIVERY_COLUMN) == Some(&event.delivery_id.to_bytes()),
         Record::Operation(made) => stated(OPERATION_TASK_COLUMN) == Some(&made.task.to_bytes()),
-        _ => stated(CLAIMABLE_FROM_COLUMN) == due.as_ref().map(|at| &at[..]),
+        Record::Task(_) | Record::Scope(_) => {
+            let due = DueIndex::ClaimableFrom.time_of(record);
+            let due = due.map(|at| at.as_millis().to_be_bytes());
+            stated(CLAIMABLE_FROM_COLUMN) == due.as_ref().map(|at| &at[..])
+        }
+        _ => false,
     };
     indexed && stated(KEY_COLUMN) == Some(&record.key().to_bytes())
 }
@@ -230,9 +238,9 @@ impl Account {
             Some(Ok(kind)) => Feed::Kind(kind),
             Some(Err(_)) => Feed::NoKind,
         };
-        let keys = [Source::Held, Source::Triage].map(|source| {
+        let keys = [(Source::Held, id.clone()), (Source::Triage, id)].map(|(source, id)| {
             let next = self.keys.len();
-            let key = DeliveryId::new(source.id(), id.clone()).to_bytes();
+            let key = DeliveryId::new(source.id(), id).to_bytes();
             *self.keys.entry(key).or_insert(next)
         });
         self.lines.push(Line { keys, hash, feed });
@@ -240,23 +248,24 @@ impl Account {
     }
 
     pub fn row(&mut self, values: &[Value<'_>]) {
-        let read = [Kind::Event, Kind::Task, Kind::Operation, Kind::Scope];
-        let Some(kind) = kind_of(values, &read) else {
+        let Some(kind) = kind_of(values, &Kind::ALL) else {
+            self.undecoded = true;
             return;
         };
-        let stated: &[u8] = match values.get(DELIVERY_COLUMN) {
-            Some(Blob(delivery)) => delivery,
-            _ => &[],
-        };
+        let stated = blob(values, DELIVERY_COLUMN).unwrap_or_default();
         let named = self.keys.get(stated).copied();
-        let passed_over = match kind {
-            Kind::Event => named.is_none(),
-            Kind::Scope => values.get(KEY_COLUMN) != Some(&Blob(&ScopeId::STORE.to_bytes())),
-            _ => false,
-        };
-        if passed_over {
-            self.undecoded |= kind == Kind::Event && !is_delivery(stated);
-            return;
+        let key = blob(values, KEY_COLUMN).unwrap_or_default();
+        match kind {
+            Kind::Event if named.is_none() => {
+                self.undecoded |= !is_delivery(stated);
+                return;
+            }
+            Kind::Scope if key != ScopeId::STORE.to_bytes() => {
+                self.undecoded |= Key::from_bytes(kind, key).is_err();
+                return;
+            }
+            Kind::Event | Kind::Task | Kind::Operation | Kind::Scope => {}
+            _ => return,
         }
         let record = record_of(kind, values).ok();
         match (record.filter(|record| agrees(values, record)), named) {
@@ -311,8 +320,7 @@ impl Account {
             let class = least_far(line.keys.map(|key| self.class(line, &self.finds[key])));
             counted[class as usize] += 1;
             if class != Class::Done {
-                let (_, name) = NAMES[class as usize];
-                rows += &format!("line={} class={name}\n", at + 1);
+                let _ = writeln!(rows, "line={} class={}", at + 1, NAMES[class as usize].1);
             }
         }
         let hashed = self.lines.iter().filter(|line| line.hash.is_some()).count();
@@ -341,8 +349,8 @@ impl Account {
             };
             if let Some(at) = self.keys.get(&key) {
                 let first = &mut self.finds[*at].first_spooled;
-                if first.as_ref().is_none_or(|(least, _)| position < least) {
-                    *first = Some((*position, kind));
+                if first.as_ref().is_none_or(|first| *position < first.0) {
+                    *first = Some(Box::new((*position, kind)));
                 }
             }
             true
@@ -351,21 +359,19 @@ impl Account {
     }
 
     fn class(&self, line: &Line, find: &Find) -> Class {
-        let Some(event) = &find.event else {
-            return match (&find.first_spooled, &line.feed) {
-                (None, _) => Class::Absent,
-                (Some(_), Feed::Unstated) => Class::Spooled,
-                (Some((_, first)), Feed::Kind(kind)) if first == kind => Class::Spooled,
-                (Some(_), Feed::Kind(_) | Feed::NoKind) => Class::Other,
-            };
-        };
-        let hashed = line.hash.is_none_or(|hash| hash == event.hash);
-        let fed = match &line.feed {
+        let fed = |found: &EventKind| match &line.feed {
             Feed::Unstated => true,
-            Feed::Kind(kind) => *kind == event.kind,
+            Feed::Kind(kind) => kind == found,
             Feed::NoKind => false,
         };
-        if !hashed || !fed {
+        let Some(event) = &find.event else {
+            return match &find.first_spooled {
+                None => Class::Absent,
+                Some(first) if fed(&first.1) => Class::Spooled,
+                Some(_) => Class::Other,
+            };
+        };
+        if line.hash.is_some_and(|hash| hash != event.hash) || !fed(&event.kind) {
             return Class::Other;
         }
         let Some(task) = event.task else {
@@ -392,7 +398,43 @@ impl Account {
 mod tests {
     use super::Class::{self, Absent, Cancelled, Done, Halted, Open, Other, Published};
     use super::Class::{Spooled, Unbound};
-    use super::least_far;
+    use super::{Blob, DeliveryId, DeliveryKey, KEY_COLUMN, Record, ScopeId, SourceId, TaskId};
+    use super::{TaskState, Value, agrees, is_delivery, least_far};
+    use tod_core::records::{CompartmentId, Serves, SourceCursor, Task, Timestamp};
+
+    #[test]
+    fn a_delivery_column_reads_at_each_length_of_its_source() {
+        for length in [1, 127, 128, 129, 255, SourceId::MAX_LEN] {
+            let source = SourceId::new(&"s".repeat(length)).expect("a source");
+            let key = DeliveryKey::new("k").expect("a key");
+            let bytes = DeliveryId::new(source, key).to_bytes();
+            let (short, long) = (&bytes[..bytes.len() - 1], [&bytes[..], b"k"].concat());
+            assert!(is_delivery(&bytes), "{length}");
+            assert!(!is_delivery(short), "{length}: one byte less");
+            assert!(!is_delivery(&long), "{length}: one byte more");
+        }
+        for past in [&[5, b'm'][..], &[0x80, 0x02, b'm'], &[0x80]] {
+            assert!(!is_delivery(past), "{past:?}: a length past the end");
+        }
+    }
+
+    #[test]
+    fn a_record_of_a_kind_that_the_account_passes_over_agrees_with_no_row() {
+        let (own, now) = (ScopeId::STORE, Timestamp::from_millis(1));
+        let id = TaskId::mint(now, 1).expect("an id");
+        let mut task = Task::new(id, Serves::Goal, own, CompartmentId::of(own), now);
+        task.state = TaskState::Done;
+        let source = SourceId::new("s").expect("a source");
+        let cursor = SourceCursor::new(source, 1, own, CompartmentId::of(own), now);
+        let records = [Record::Task(task), Record::SourceCursor(cursor)];
+        let agreed = records.map(|record| {
+            let key = record.key().to_bytes();
+            let mut values = vec![Value::Null; 19];
+            values[KEY_COLUMN] = Blob(&key);
+            agrees(&values, &record)
+        });
+        assert_eq!(agreed, [true, false]);
+    }
 
     #[test]
     fn a_line_takes_the_least_far_find_of_its_two_keys() {

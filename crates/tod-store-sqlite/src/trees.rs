@@ -42,13 +42,13 @@ const PRIMARY: usize = 1;
 /// `KIND_COLUMN` and `BODY_COLUMN` index a row's kind code and body in the values that `read_trees` hands to `each_row`.
 pub const KIND_COLUMN: usize = 0;
 pub const BODY_COLUMN: usize = 17;
-/// `each_row` receives the record's key at `KEY_COLUMN`.
+/// `read_trees` hands `each_row` the record's key at `KEY_COLUMN`.
 pub const KEY_COLUMN: usize = 1;
-/// `each_row` receives the record's `delivery` at `DELIVERY_COLUMN`, or `Null` if the record has no delivery.
+/// `read_trees` hands `each_row` the record's `delivery` at `DELIVERY_COLUMN`, or `Null` if the record has no delivery.
 pub const DELIVERY_COLUMN: usize = 3;
-/// `each_row` receives `operation_task` at `OPERATION_TASK_COLUMN`.
+/// `read_trees` hands `each_row` `operation_task` at `OPERATION_TASK_COLUMN`.
 pub const OPERATION_TASK_COLUMN: usize = 8;
-/// `each_row` receives `claimable_from` at `CLAIMABLE_FROM_COLUMN`.
+/// `read_trees` hands `each_row` `claimable_from` at `CLAIMABLE_FROM_COLUMN`.
 pub const CLAIMABLE_FROM_COLUMN: usize = 14;
 
 const TREES: [(&str, &[usize]); 15] = [
