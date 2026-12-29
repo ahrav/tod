@@ -9,13 +9,23 @@ with its commit and its setting.
 never a task, for a task bound behind the copy and for a task whose arrival came behind the copy (`cancel`,
 `crates/tod/src/operator.rs`). The line does not tell the three apart, so the operator reads it against the deployment's
 record of the cancel. An arrival behind the copy makes it a good end: the laying took the arrival and its task together,
-so the laid root holds neither. Two ends stay a stop. One is an arrival ahead of the copy: the laid root can hold it
-without its task, and a start can bind it to a new task id that the cancel does not name. The other is a record that does
-not tell the side, since it holds no time of the arrival or one that the operator cannot place. The side is read against
-the end of the copy's read back, whose time the record of the copy holds. The unit stood stopped from the copy to that
-end, while the time in a copy's name is set ahead of the stop, so a copy can hold an arrival of a later time. Ticket 630
-adds the arrival's time to the record of a cancel, in `docs/runbook/a-copy-of-the-data-directory.md`. The rule was not
-played.
+so the laid root holds neither. The cancel covers no later sending of that delivery, which the laid root takes in as new,
+under another task id. So the cancel goes with the sender's name of the delivery to whoever owns the deployment, ahead of
+any sending again. Two ends stay a stop. One is an arrival ahead of the copy: the laid root can hold it without its task,
+and a start can bind it to a new task id that the cancel does not name. The other is a record that does not show the side.
+
+The arrival's time is when this root first took the delivery in, since a later sending of it is folded into that arrival
+(`take_chunk`, `crates/tod-kernel/src/intake/mod.rs`). A time read too late lets the cancelled work run. The sender's
+first sending to this root, answered or not, is never behind the arrival. So the record shows an arrival behind the copy
+where it ties the delivery to the task id and holds that first sending behind the end of the copy's read back, with both
+times in one zone and further apart than the error of the two clocks and the rounding of the times can make up. It does
+not show the side with no such time, with a first sending ahead of that end, with a later or an answered sending where an
+earlier one can stand, with a time of no zone or of a clock that cannot be set against the host's, or with a time at which
+the unit stood stopped for the copy, when no service took anything in.
+
+The record of the copy holds the time of that end. The unit stood stopped from the copy to that end, while the time in a
+copy's name is set ahead of the stop, so a copy can hold an arrival of a later time. Ticket 630 adds the arrival's time to
+the record of a cancel, in `docs/runbook/a-copy-of-the-data-directory.md`. The rule was not played.
 
 **The lock file, step 5.** A start on a root with no `spool/spool.lock` ends with
 `hold the live spool failed with code 0`, the line that a holder of the spool also gives. A start opens the spool twice

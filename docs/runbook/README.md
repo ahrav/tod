@@ -48,6 +48,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   names a cure for an end, do the cure and run the same command again in place of the stop.
 - `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
   of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
-  (measured; the last row of `the-replacement-word.md`). Of the three `tod status` prints the last alone, on the line that
-  opens with `source=`, and that is the typed read. No line of these pages and no code gives a command that reads the
-  document.
+  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named it needs a stopped
+  root: beside a running service it ends at status 3 with no such line. No line of these pages and no code gives a
+  command that reads the document.
