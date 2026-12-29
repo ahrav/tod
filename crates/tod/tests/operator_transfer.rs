@@ -303,6 +303,9 @@ fn send(side: &Path) -> i32 {
             continue;
         }
         let from = std::time::Instant::now();
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let at_ms = clock.map_or(0, |since| since.as_millis());
+        println!("sending {id} at_ms={at_ms}");
         let answer = support::exchange(at, &config, &request);
         let took = from.elapsed().as_millis();
         let whole = answer.windows(4).any(|window| window == b"\r\n\r\n");
@@ -407,6 +410,19 @@ fn rows() -> i32 {
                 operation.task,
                 operation.state,
                 receipt.map_or_else(dash, |receipt| receipt.as_str().to_owned()),
+            );
+        }
+    }
+    for record in support::rows(&opened.records, RecordKind::TraceEntry) {
+        if let Record::TraceEntry(entry) = record {
+            println!(
+                "trace task={} run={:?} kind={:?} cost={} outcome={:?} component={:?}",
+                entry.task,
+                entry.run,
+                entry.kind,
+                entry.cost.billionths(),
+                entry.outcome,
+                entry.component,
             );
         }
     }
