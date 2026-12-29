@@ -121,8 +121,8 @@ From that word on "no read of a copy tells one that stopped ahead of its logs" (
 
 ## 4. A copy into a new root
 
-A copy into a new root makes no configured root, and a first configured start takes
-`a-first-configured-start-on-a-fresh-root.md`.
+A copy into a new root makes no configured root of one that holds the source `intake` alone, and a first configured start
+takes `a-first-configured-start-on-a-fresh-root.md`.
 
 `<new>` is a directory that stands, holds no `var` and is on XFS, since a start refuses another file system (`on_xfs`,
 `crates/tod/src/serve/setup.rs`). It belongs to the user that the service runs as, and each directory above it to that
@@ -178,7 +178,7 @@ mark standing or lay it again where it is gone, and take this point again with a
 each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches one of them alone. Ahead of the start
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
-A receipt given behind the copy's moment names nothing on the laid root.
+A receipt given behind the copy's moment names nothing on the laid root, until a later report there takes its number.
 
 - **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped.
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word

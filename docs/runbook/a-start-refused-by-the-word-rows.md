@@ -386,6 +386,13 @@ Good end: status 0. The word compares each main file with its log (`judge_as_fou
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end.
 
+**A configured root is paused ahead of step 7.** Where the word prints a line that opens with `source=triage`, run the
+`tod pause` below behind check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the
+cancels. The cap is the deployment's bound on money and is meant to hold across a restore. No operator's word prints a
+root's spend or carries it onto a laid root, and `tod resume` lifts the bound again: say so to whoever owns the deployment.
+Where the word ends at the line of the next paragraph it prints no source. On a root that the deployment's record names as
+configured, or where you cannot tell, that line counts as any other end, since its one start would stand ahead of the pause.
+
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
 of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
 pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then take the act of that row: start the
@@ -398,11 +405,6 @@ you cannot tell, that line counts as any other end.
 
 At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
 stop, with every directory kept. A copy that lacks keys passes both.
-
-**A configured root is paused here.** Where the word on the laid root prints a line that opens with `source=triage`, run the
-pause command of the next paragraph ahead of step 7, whatever the store was at the refusal, and leave the `tod resume` of
-that paragraph out. The cap is the deployment's bound on money and is meant to hold across a restore. No word prints a
-root's spend or carries it onto a laid root, and `tod resume` lifts the bound again: say so to whoever owns the deployment.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
