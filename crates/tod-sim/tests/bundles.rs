@@ -169,9 +169,10 @@ fn a_file_that_is_not_made_or_not_renamed_gives_one_line_and_leaves_no_other_nam
     let own = scratch.0.join(named(BUNDLE.as_bytes()));
     fs::create_dir(own).expect("a directory under the bundle's name");
     for (step, code, mode) in [("create", 13, 0o500), ("rename", 21, 0o700)] {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(&scratch.0, mode).expect("the directory's mode");
+        let set = |mode| fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode));
+        set(mode).expect("the directory's mode");
         let ran = scratch.run(&[FAILING], BUILD);
+        set(0o700).expect("a red run leaves a directory that can be emptied");
         assert_eq!(ran, unwritten(step, code));
         let entries = fs::read_dir(&scratch.0).expect("the scratch directory lists");
         assert_eq!(entries.count(), 1, "the case's own directory alone: {step}");
