@@ -161,11 +161,12 @@ count.
 
 ## The deployed builds
 
-Every build deployed ahead of this one empties such a log at its first word. It then serves the root without the log's
-commits, or with earlier pages copied, or refuses it by another line. Under "Refused with no loss proved" below, it serves
-whole most roots of the first row and each root that a commit of its own left in the state of the second. No stored
-number tells it otherwise: a raise is a commit, and a commit writes over the log that the refusal keeps. So on a suspected
-root the copy of the data directory comes ahead of a word of any build.
+A deployed build empties such a log at its first word where the root stands at form level 2. At form level 3, which this
+build and the one ahead of it write, it refuses the root by its form level and keeps every byte. Behind an emptied log it
+serves the root without the log's commits, or with earlier pages copied, or refuses it by another line. Under "Refused
+with no loss proved" below, it serves whole most roots of the first row and each root that a commit of its own left in
+the state of the second. No stored number tells it otherwise: a raise is a commit, and a commit writes over the log that
+the refusal keeps. So on a suspected root the copy of the data directory comes ahead of a word of any build.
 
 ## The cost
 
@@ -520,5 +521,19 @@ Its lines are those at commit `fa3ad0722cd6`.
   it has five.
 - Line 235: "one of the block's four." Now: one of the block's five.
 
-The ticket of the spool's walk (#587) stands as a draft. The later of that ticket and this one to land joins the two rules
-and quotes the other's sentence on a block that holds the log's header.
+### Entry 587, on the spool's open
+
+Its lines are those at commit `a08961f20f81`.
+
+The spool's step runs this entry's test ahead of entry 587's walk, at each count: behind the checks of rule 1, and ahead
+of the walk's read of the three values and of the step's first write of the log. So a log that fails both the test and
+the walk gets `the first block of the spool's log does not stand as it was written`, and a log that passes the test
+reaches the walk as that entry has it. At a count of 0 under salts that are not the index's the walk still reads no
+frame, and the step passes there where the test refuses nothing. Its lines 264 to 265, "Where the log's first block reads
+as zeros, or as another filling's whole header, the spool takes the log as empty, as it did; that is a ticket of its own
+across the stores.", end: this entry is that ticket, and outside "The limits" the test refuses such a log. Its line 175,
+the row of "the log's first 4,096 bytes zero", "opens without every commit of the log, as the landed step does", ends too.
+"The cost" and "The limits" above read the spool ahead of this join. Now the walk also reads each whole frame behind the
+count where the header's salts are the index's. The row of a changed header over several commits was read again behind
+the join, on 12 logs of the spool. With a changed second salt 6 of 6 open, 2 of them without commits that the main file
+lacks. With a changed word the 4 logs whose commits the main file holds open, and the walk refuses the other 2.
