@@ -5,11 +5,20 @@ The mutation run of 29 December 2026 judged the kernel's crates at `c68eefe9b67e
 listed order (`--no-shuffle`) and under `.cargo/mutants.toml`, each mutant by the tests of its own package. In sixteen
 production files of `tod-intake-spool`, `tod-core`, `tod-kernel` and `xtask` it lists 38 missed mutants and 28 that
 time out. This entry gives each of the 66 its end at `aa7b66c22`: 11 have a case, 25 are equal builds, 2 are limits,
-and 28 leave a loop open. The change is test lines and this file. A place below is the tool's `line:column` at
-`aa7b66c22`, and a change stands as the tool prints it.
+and 28 leave a loop open. Six more mutants, which the run at `6dd26c4e0` lists on lines of the spool that landed after
+`c68eefe9b67e`, have their ends below, apart from the 66. The change is test lines and this file. A place below is the
+tool's `line:column` at `aa7b66c22`, and a change stands as the tool prints it.
 
-**The counts.** cargo-mutants 27.1.0 lists 1,980 mutants in the sixteen files at `aa7b66c22`. The pull request's text
-gives the run's counts of caught and unviable mutants, and the four counts at the head of this ticket's change.
+**The counts.** cargo-mutants 27.1.0 lists 1,980 mutants in the sixteen files at `aa7b66c22`. Sessions that built none
+of the cases ran it at `6dd26c4e0`, the commit that adds the cases, on aarch64.
+
+| The run at | Caught | Missed | Timed out | Unviable |
+|---|---|---|---|---|
+| `c68eefe9b67e` | not held here | 38 | 28 | not held here |
+| `6dd26c4e0` | 1,629 | 32 | 11 | 308 |
+
+The 32 are the 25 equal builds and the 2 limits of the 66, and 5 of the six later mutants. The sixth is one of the 11
+that time out. The other 10 are among the 28, so that run counts 18 of the 28 as caught.
 
 **The cases.** Each passes on the unchanged build and fails where its mutants are laid by hand.
 
@@ -25,9 +34,10 @@ gives the run's counts of caught and unviable mutants, and the four counts at th
 The case of `IdTextError` stands in the crate's integration tests, since `verification/digests.json` holds the hash of
 `crates/tod-core/src/records/ids.rs`.
 
-**The equal builds.** No caller tells either build of a row below from the other. The configuration takes no entry
-and no skip attribute for one, by "Report equivalent mutants in the raw count". Each mutant was laid by hand, and the
-two builds gave the same answers on the two inputs that its row names.
+**The equal builds.** No caller tells either build of a row below from the other. The row `2528:29` holds on a build
+that links glibc, for the reason it gives. The configuration takes no entry and no skip attribute for a row, by "Report
+equivalent mutants in the raw count". Each mutant was laid by hand, and the two builds gave the same answers on the two
+inputs that its row names.
 
 In `crates/tod-intake-spool/src/lib.rs`, 7: 2 in `admit_as`, 1 in `connect` and 4 in `quiescent`.
 
@@ -45,9 +55,25 @@ In `crates/tod-intake-spool/src/lib.rs`, 7: 2 in `admit_as`, 1 in `connect` and 
   directory named `plain`, and one in a directory named `a b%2F?x=1#é`.
 - `2528:29: replace || with && in quiescent`. No byte is both `/` and alphanumeric, so the mutant writes every byte
   of the path as an escape, and the engine decodes the escapes to the same bytes. The two names are equal where the
-  path opens with one `/`, as each path that `resolve` made does: behind `file:` the engine reads `//` as the start of
-  an authority. Each caller of `quiescent` passes such a path. Inputs: those of the row before, with each connection's
-  file name read back equal to the path.
+  path opens with one `/`: behind `file:` the engine reads `//` as the start of an authority. Each caller of
+  `quiescent` passes a path that `resolve` made. On a build that links glibc that path opens with one `/`, since
+  glibc's `realpath` answers one. By its source, musl's `realpath` keeps a leading `//`, so on a build that links musl
+  a directory given with two leading slashes stands outside this row: there the unchanged build hands the engine an
+  authority. No run here links musl. Inputs: those of the row before, with each connection's file name read back equal
+  to the path.
+
+In the same file, on lines that landed after `c68eefe9b67e` and outside the 66, 4: 2 in the constant `READ_FLAGS`, 1 in
+`told` and 1 in `varint`. The builds were compared on aarch64.
+
+- `120:12: replace | with ^`, in the branch of `READ_FLAGS` for aarch64 and arm. `0o4000` and `0o100_000` share no bit.
+  Inputs of `held_log`: a regular log of 40 bytes, which it opens, and a link to that log, which it refuses with code 0.
+- `126:12: replace | with ^`, in the branch for x86, x86_64 and riscv64. `0o4000` and `0o400_000` share no bit, and both
+  forms give `0o404000`. An aarch64 build does not take this branch, so the inputs of the row before compare the
+  constant of the first branch, `0o104000` in both builds.
+- `1938:49: replace | with ^ in told`. The low eight bits of `high << 8` are 0, and the other operand is one byte.
+  Inputs: a page with one row whose stored position is 258, and that page with -258 in its place.
+- `1946:45: replace | with ^ in varint`. The low seven bits of `high << 7` are 0, and the other operand is
+  `byte & 0x7f`. Inputs: the byte 0x05, which gives 5, and the bytes 0x85, 0x83, 0x7f, which give 82,431.
 
 In `crates/tod-core/src/records/form.rs`, 5: 1 in the constant `FORM_LEVEL`, 2 in the compile-time block, 1 in
 `BoundedSize::finalize` and 1 in `DeliveryId::to_bytes`, each as "What the mutation runs of ticket 190 added" reads it.
@@ -95,7 +121,7 @@ In `tod-kernel`, 3: 1 in `cover`, 1 in `KeptRun::keep` and 1 in `Worker::reached
   fill adds none. Inputs: a worker with one source whose wait is noted twice, and a worker with two sources that are
   reached one after the other.
 
-**The limits.** Two, each with the same fault and the same absent seam.
+**The limits.** Two of the 66, each with the same fault and the same absent seam.
 
 - `1613:41: replace < with <= in run_checkpoint`, in `crates/tod-intake-spool/src/lib.rs`.
 - `2084:65: replace < with <= in begin`, in the same file.
@@ -103,6 +129,13 @@ In `tod-kernel`, 3: 1 in `cover`, 1 in `KeptRun::keep` and 1 in `Worker::reached
 The fault is a clock reading equal to the busy timeout, to the nanosecond: there the mutant waits one `STEP` more. The
 absent seam is a clock. Each function reads the system's clock inside its body, by `Instant::now` and `elapsed`, where
 `until` of the same file takes its clock as a value.
+
+One outside the 66, a limit of the processor that the run builds for: `126:12: replace | with &`, in the branch of
+`READ_FLAGS` for x86, x86_64 and riscv64. The fault is a constant of 0 there, so the two opens of the log follow a link
+and can wait at a FIFO. The absent seam is a way to choose the branch: `cfg!` reads the target, and an aarch64 build
+takes the other branch. On aarch64 the same change of line 120 fails
+`tests::held_log::a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes`, whose first assertion reads
+the flags of the held descriptor. No run on x86_64 has shown that the case fails this one.
 
 **The timeouts.** A mutant that only times out stands outside the missed count, as "What the mutation runs of ticket 215
 added" counts it. nextest puts no bound on a case of these packages, so a case that waits under the change runs to the
@@ -138,11 +171,19 @@ unchanged build stood at the bound under each. The loops that they leave open:
   stays below 0x80 and adds a byte at each turn.
 - The loop of `Kernel::intake_into` over `Taking::take`, `intake/mod.rs`:
   `84:9: replace Taking::take -> Result<bool, KernelError> with Ok(true)`, `87:21: replace > with ==`,
-  `87:21: replace > with >=` and `87:25: replace && with ||`. A chunk that consumes no delivery asks for another.
+  `87:21: replace > with >=` and `87:25: replace && with ||`. A chunk that consumes no delivery asks for another. The
+  entry of ticket 70 names this loop end, and `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` and
+  `385-the-rule-on-a-chunk-s-error-stands-in-intake-alone.md` read its condition so, ahead of its move into
+  `Taking::take`.
 - The loop of `Worker::seek` over `Worker::take_chunks`: `45:9: replace Worker::take_chunks -> usize with 1`,
   `worker/inbox.rs`. The replaced body closes no slot and never answers 0, so the loop goes on to a claim, a failed
   clock read or the seek's bound of store time, and the clock of the in-memory store stands.
 - The loop of `Worker::take` over the sources: `127:35: replace + with *`, `worker/inbox.rs`. The index stays 0.
+
+Outside the 66, on a line of the spool that landed after `c68eefe9b67e`: `1990:23: replace - with / in not_as_written`.
+Behind a run of zero frames `at` becomes a quotient in the place of the frame's start, so the `while` reads the same run
+again. Under the bound of 20 seconds three cases stood at it, among them
+`a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte`.
 
 **The rows that no longer stand.** None: each of the 66 changes stands in the tool's list at `aa7b66c22`. Two lines
 changed their text since the run's commit, both by `18ac56c09`, with the changed expression as it was: the guard of
@@ -153,4 +194,6 @@ changed their text since the run's commit, both by `18ac56c09`, with the changed
 tool changes operators, so the constant has no mutant where the `|` of `connect` has two. For a debug text the tool
 replaces the whole body and changes no single field, so the cases of the three debug texts compare the whole text.
 
-This entry ends no sentence of a landed file.
+This entry ends one sentence of `311-the-spool-s-open-admits-a-standing-file-by-its-type-its-owne.md`, on the count
+alone: "Sixteen unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`." With the case of `repair` above,
+seventeen stand there.

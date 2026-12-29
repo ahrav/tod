@@ -470,11 +470,14 @@ mod tests {
 
     #[test]
     fn a_file_one_byte_past_the_limit_is_refused_under_a_smaller_stated_size() {
-        let path = fresh("limit");
-        std::fs::write(&path, vec![7; (1 << 20) + 1]).unwrap();
-        let answer = read_model(&path, 0);
-        std::fs::remove_file(&path).unwrap();
-        let answer = answer.map(|bytes| bytes.len());
+        let dir = fresh("limit");
+        owner_only(&dir);
+        let path = dir.join("model");
+        let file = std::fs::File::create_new(&path).unwrap();
+        let sized = file.set_len((1 << 20) + 1);
+        let answer = read_model(&path, 0).map(|bytes| bytes.len());
+        remove_named(&dir, &["model"], &[]);
+        sized.unwrap();
         assert_eq!(answer.unwrap_err().kind(), ErrorKind::FileTooLarge);
     }
 

@@ -421,6 +421,9 @@ mod tests {
                 format!("HeldAnswer {{ answer: {answer:?}, retention: {name} }}")
             );
             assert!(text.contains("Content(9 bytes)"), "{text}");
+            for form in ["canary", "63616e617279", "99, 97, 110"] {
+                assert!(!text.contains(form), "{form}: {text}");
+            }
         }
     }
 

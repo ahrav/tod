@@ -1,5 +1,6 @@
-//! The checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts them
-//! under the filter `records::`.
+//! The source-scan checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts
+//! them under the filter `records::`. The `IdTextError` message test lives in `tests/` because
+//! `verification/digests.json` holds the hash of `src/records/ids.rs`.
 
 mod records {
     use std::path::{Path, PathBuf};
