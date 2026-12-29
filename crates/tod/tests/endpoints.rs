@@ -5246,6 +5246,33 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn a_front_longer_than_the_bound_of_a_line_lengthens_no_later_line() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            let address = format!("{ADDRESS}/{}", "x".repeat(8_260));
+            let head = format!("tod-carry 1 {address} {REGION}\n");
+            let unanswered = ran([1, 0, 1, 0, 0, 1], Some(NO_ANSWER));
+            for (tail, due, starts, kept) in [
+                (8_261, unrun("the record did not read"), 0, 8_261),
+                (8_260, unanswered, 1, 0),
+            ] {
+                let record = head.clone() + &"x".repeat(tail);
+                sender.place_record(record.as_bytes(), 0o600);
+                let pipe = sender.front.dir.root().join("answer");
+                let client = Client {
+                    wait: Box::new(move |_, _| File::options().write(true).open(&pipe).is_err()),
+                    ..sender.client(taken)
+                };
+                let found = sender.ran_at(&address, client);
+                assert_eq!(found, due, "a tail of {tail} bytes");
+                assert_eq!(sender.front.starts(), starts, "a tail of {tail} bytes");
+                let kept = head.clone() + &"x".repeat(kept);
+                assert_eq!(sender.recorded(), kept, "a tail of {tail} bytes");
+            }
+            sender.finish();
+        }
+
+        #[test]
         fn a_record_of_another_form_another_front_or_another_pass_makes_no_call() {
             const UNRECORDED: &str = "the record did not read";
             let sender = Sender::new();

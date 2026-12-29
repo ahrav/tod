@@ -244,7 +244,7 @@ type Ruling = HashMap<String, Option<String>>;
 
 fn read(
     record: impl Read,
-    [piece, bound]: [usize; 2],
+    [piece, first]: [usize; 2],
     front: &Front,
     files: &BTreeSet<OsString>,
 ) -> Result<(u64, Ruling), &'static str> {
@@ -252,6 +252,7 @@ fn read(
     let (mut whole, mut ruling, mut line) = (0, Ruling::new(), Vec::new());
     loop {
         line.clear();
+        let bound = if whole == 0 { first } else { LINE };
         let mut bounded = record.by_ref().take(bound as u64 + 1);
         let read = bounded.read_until(b'\n', &mut line);
         let read = read.ok().filter(|read| *read <= bound).ok_or(UNRECORDED)?;

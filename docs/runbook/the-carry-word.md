@@ -164,8 +164,9 @@ At `the record did not read`, the entry or the host is at fault. Find the state 
   word again.
 - A line has another form or another outcome, a whole line holds bytes that are no UTF-8, or a line is longer than 8,260
   bytes with its line end, also where its line end is missing. Find the line by the read below and correct it by "A copy
-  in the record's place", ahead of step 3, which posts every file again. Where the long line is line 1 and names another
-  front, it is no fault: take the act of `the record is another front's`.
+  in the record's place", ahead of step 3, which posts every file again. Where the long line is line 1 and names this
+  front, it is no fault, since its length is the bound of line 1 alone and each later line keeps the bound of 8,260
+  bytes; where it names another front, it is no fault either: take the act of `the record is another front's`.
 - The entry is empty or each of its lines is sound, and none of the above holds: the file system failed at the pass's
   start. It is mounted to be read alone, or a change of the mode, a cut, the write of line 1 or a sync failed. Read the
   mount, the space and the health of that file system, then run the word again. Step 3 cures nothing here. A later sync

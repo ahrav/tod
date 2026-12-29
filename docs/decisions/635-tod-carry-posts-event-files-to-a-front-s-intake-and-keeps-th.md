@@ -128,7 +128,9 @@ word holds an exclusive lock on the record for the pass.
   end and a path of 8,190. A listed path is a directory below the event directory, `/` and a name. The listing opens that
   directory by a path of at most 4,095 bytes, the event directory's `/` among them, so it holds at most 4,094, and 4,095
   are admitted for the name. A file whose whole path is above 4,095 bytes takes no open, so it is left and has no line.
-  Line 1 holds the front's names, so where the pass's own line 1 is longer than 8,260 bytes, its length is the bound.
+  Line 1 holds the front's names, so where the pass's own line 1 is longer than 8,260 bytes, its length is the bound of
+  line 1 alone, and each later line keeps the bound of 8,260 bytes, as the decision panel's second asking named it on
+  29 December 2026.
 - A line that passes the bound ends the word at `the record did not read` with no call and no byte changed, also where the
   file is another program's, and also where the line is line 1 of another front whose names are longer than this bound
   admits. The page tells that one apart.
