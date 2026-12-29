@@ -469,7 +469,7 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     file.set_len(CUT)
 }
 
-fn beside(main: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside(main: &Path, suffix: &str) -> PathBuf {
     let mut path = main.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)

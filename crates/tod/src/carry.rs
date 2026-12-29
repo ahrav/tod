@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,10 +13,10 @@ use tod_listener_https::Action;
 use tod_reference_reader::{Ended, Fault, Reader};
 
 use crate::forward::{self, Client, Front};
-use crate::load;
 use crate::operator::Exit;
 use crate::serve::endpoints::object;
 use crate::serve::setup::SINK_FLAGS;
+use crate::{load, stores};
 
 const REFUSED_LINE: &[u8] = b"aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):\n";
 
@@ -66,34 +66,46 @@ fn pass(
     let mut record = Record::open(&directory, &front)?;
     let post = poster(client, front);
     let (mut retired, mut posted, mut accepted, mut refused) = (0, 0, 0, 0);
-    let (mut left, mut ended) = (None, false);
+    let (mut left, mut ended) = (None, None);
     for file in &files {
         let path = file.to_str().filter(|path| plain(path));
         let event = path.and_then(|path| Some((path, Event::read(&directory.join(path)).ok()?)));
         let Some((path, event)) = event else {
-            left = if ended { left } else { Some(UNSENT) };
+            left = Some(UNSENT);
             continue;
         };
         if record.retires(path, &event) {
             retired += 1;
             continue;
         }
-        if ended {
+        if ended.is_some() {
             continue;
         }
         let end = match event.above {
-            true => End::Retires("over"),
+            true => End::Above,
             false => post(&event.bytes),
         };
-        posted += usize::from(!event.above && !matches!(end, End::Ends(UNSENT)));
-        match end {
-            End::Retires(outcome) => match record.append(outcome, &event.token, path) {
-                Ok(()) if outcome == "202" => accepted += 1,
-                Ok(()) => refused += 1,
-                Err(_) => (left, ended) = (Some(UNWRITTEN), true),
-            },
-            End::Leaves => left = Some(REFUSAL),
-            End::Ends(text) => (left, ended) = (Some(text), true),
+        posted += usize::from(!matches!(end, End::Above | End::Unsent));
+        let (outcome, count) = match end {
+            End::Accepted => ("202", &mut accepted),
+            End::Refused => ("400", &mut refused),
+            End::Above => ("over", &mut refused),
+            End::Answered => {
+                left = Some(REFUSAL);
+                continue;
+            }
+            End::Unread => {
+                ended = Some(UNREAD);
+                continue;
+            }
+            End::Unsent => {
+                ended = Some(UNSENT);
+                continue;
+            }
+        };
+        match record.write(&format!("{outcome} {} {path}\n", event.token)) {
+            Ok(()) => *count += 1,
+            Err(_) => ended = Some(UNWRITTEN),
         }
     }
     let files = files.len();
@@ -101,7 +113,7 @@ fn pass(
     let line = format!(
         "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={kept}"
     );
-    Ok((line, left))
+    Ok((line, ended.or(left)))
 }
 
 fn listed(directory: &Path) -> io::Result<Vec<OsString>> {
@@ -113,12 +125,13 @@ fn listed(directory: &Path) -> io::Result<Vec<OsString>> {
             let path = below.join(&name);
             if kind.is_dir() {
                 open.push(path);
-            } else if kind.is_file() && name.as_bytes().ends_with(SUFFIX.as_bytes()) {
+            } else if kind.is_file() && name.as_encoded_bytes().ends_with(SUFFIX.as_bytes()) {
                 files.push(path.into_os_string());
             }
         }
     }
-    files.sort_unstable_by(|one, other| one.as_bytes().cmp(other.as_bytes()));
+    files.sort_unstable();
+    files.dedup();
     Ok(files)
 }
 
@@ -155,16 +168,15 @@ impl Event {
 
 struct Record {
     file: File,
-    ruling: HashMap<String, String>,
+    ruling: HashMap<String, Option<String>>,
 }
 
 impl Record {
     fn open(directory: &Path, front: &Front) -> Result<Self, &'static str> {
-        let mut path = directory.as_os_str().to_owned();
-        path.push(".carried");
         let mut options = OpenOptions::new();
         options.read(true).append(true).create(true).mode(0o600);
-        let mut file = opened(&mut options, Path::new(&path)).map_err(|_| UNRECORDED)?;
+        let mut file =
+            opened(&mut options, &stores::beside(directory, ".carried")).map_err(|_| UNRECORDED)?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNRECORDED,
@@ -182,31 +194,26 @@ impl Record {
             return Err(ANOTHER);
         }
         let ruling = lines.map(ruled).collect::<Option<_>>().ok_or(UNRECORDED)?;
-        file.set_len(whole as u64).map_err(|_| UNRECORDED)?;
         let mut record = Self { file, ruling };
-        if first.is_none() {
-            let made = record.make(directory, front);
-            made.map_err(|_| UNRECORDED)?;
-        }
+        let line = first.is_none().then_some(front);
+        let made = record.make(directory, whole as u64, line);
+        made.map_err(|_| UNRECORDED)?;
         Ok(record)
     }
 
-    fn make(&mut self, directory: &Path, front: &Front) -> io::Result<()> {
-        self.file.set_permissions(Permissions::from_mode(0o600))?;
-        self.write(&format!("{FORM}{} {}\n", front.address, front.region))?;
+    fn make(&mut self, directory: &Path, whole: u64, first: Option<&Front>) -> io::Result<()> {
+        self.file.set_len(whole)?;
+        if let Some(Front { address, region }) = first {
+            self.file.set_permissions(Permissions::from_mode(0o600))?;
+            self.write(&format!("{FORM}{address} {region}\n"))?;
+        }
         File::open(directory.join(".."))?.sync_all()
     }
 
     fn retires(&self, path: &str, event: &Event) -> bool {
-        let ruling = self.ruling.get(path).and_then(|line| line.split_once(' '));
-        ruling.is_some_and(|(outcome, token)| match outcome {
-            "over" => event.above,
-            _ => token == event.token,
-        })
-    }
-
-    fn append(&mut self, outcome: &str, token: &str, path: &str) -> io::Result<()> {
-        self.write(&format!("{outcome} {token} {path}\n"))
+        let digest = (!event.above).then_some(&event.token);
+        let ruling = self.ruling.get(path);
+        ruling.is_some_and(|token| token.as_ref() == digest)
     }
 
     fn write(&mut self, line: &str) -> io::Result<()> {
@@ -218,7 +225,8 @@ impl Record {
 fn opened(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     let flags = SINK_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
     let file = options.custom_flags(flags).open(path)?;
-    match file.metadata()?.is_file() {
+    let held = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    match held == path && file.metadata()?.is_file() {
         true => Ok(file),
         false => Err(io::ErrorKind::InvalidInput.into()),
     }
@@ -229,24 +237,25 @@ fn named(line: &str) -> Option<Front> {
     forward::front([Some(address.into()), Some(region.into())])
 }
 
-fn ruled(line: &str) -> Option<(String, String)> {
+fn ruled(line: &str) -> Option<(String, Option<String>)> {
     let (outcome, rest) = line.split_once(' ')?;
     let (token, path) = rest.split_once(' ')?;
     let digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
-    let sound = match outcome {
-        "202" | "400" => token.len() == 64 && token.bytes().all(digit),
-        "over" => token
-            .parse()
-            .is_ok_and(|read: u64| read.to_string() == token),
-        _ => false,
+    let digest = match outcome {
+        "202" | "400" if token.len() == 64 && token.bytes().all(digit) => Some(token.to_owned()),
+        "over" if token.parse::<u64>().ok()?.to_string() == token => None,
+        _ => return None,
     };
-    (sound && plain(path)).then(|| (path.to_owned(), format!("{outcome} {token}")))
+    plain(path).then(|| (path.to_owned(), digest))
 }
 
 enum End {
-    Retires(&'static str),
-    Leaves,
-    Ends(&'static str),
+    Accepted,
+    Refused,
+    Above,
+    Answered,
+    Unread,
+    Unsent,
 }
 
 fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
@@ -262,15 +271,15 @@ fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
             Ok::<(), io::Error>(())
         });
         let posted = match posted {
-            None | Some(Err(Fault::Start | Fault::Home)) => return End::Ends(UNSENT),
-            Some(Err(_)) => return End::Ends(UNREAD),
+            None | Some(Err(Fault::Start | Fault::Home)) => return End::Unsent,
+            Some(Err(_)) => return End::Unread,
             Some(Ok(posted)) => posted,
         };
         match posted.status {
-            Some(0) if accepted(&posted.output) => End::Retires("202"),
-            Some(forward::REFUSED) if refused(&posted.error) => End::Retires("400"),
-            Some(0 | forward::REFUSED) => End::Leaves,
-            _ => End::Ends(UNREAD),
+            Some(0) if accepted(&posted.output) => End::Accepted,
+            Some(forward::REFUSED) if refused(&posted.error) => End::Refused,
+            Some(0 | forward::REFUSED) => End::Answered,
+            _ => End::Unread,
         }
     }
 }

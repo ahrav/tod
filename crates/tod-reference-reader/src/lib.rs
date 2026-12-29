@@ -2,8 +2,8 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -67,8 +67,6 @@ pub const INTAKE_ARGUMENTS: [&str; 12] = [
     "fileb://event",
     "--region",
 ];
-
-const EVENT: &str = "event";
 
 /// `Reader::post` reads at most `ERROR_BOUND` bytes of the child's standard error.
 pub const ERROR_BOUND: usize = 4_096;
@@ -236,15 +234,14 @@ impl Reader {
             let (error, child) = unnamed(&home.join("error")).map_err(|_| Fault::Home)?;
             Ok(((model, copy, error), Stdio::from(child)))
         };
-        let ((_model, _copy, mut error), child, output) =
+        let ((_model, _copy, error), child, output) =
             self.run(&words, operated, Fault::Status, ahead)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
-        let told = error.rewind();
-        let told = told.and_then(|()| taken(error.take(ERROR_BOUND as u64), ERROR_BOUND));
+        let told = taken(error.take(ERROR_BOUND as u64), ERROR_BOUND);
         Ok(Posted {
             status: status.code(),
             output,
-            error: told.map_err(|_| Fault::Status)?,
+            error: told.unwrap_or_default(),
         })
     }
 
@@ -537,7 +534,7 @@ struct Copied(PathBuf);
 
 impl Copied {
     fn new(home: &Path, event: &[u8]) -> io::Result<Self> {
-        let path = home.join(EVENT);
+        let path = home.join("event");
         let mut file = File::create_new(&path)?;
         let copied = Self(path);
         file.write_all(event)?;
@@ -552,11 +549,10 @@ impl Drop for Copied {
 }
 
 fn unnamed(path: &Path) -> io::Result<(File, File)> {
-    let mut options = OpenOptions::new();
-    let kept = options.read(true).write(true).create_new(true).open(path)?;
+    let child = File::create_new(path)?;
+    let kept = File::open(path);
     fs::remove_file(path)?;
-    let child = kept.try_clone()?;
-    Ok((kept, child))
+    Ok((kept?, child))
 }
 
 fn bounded(stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {

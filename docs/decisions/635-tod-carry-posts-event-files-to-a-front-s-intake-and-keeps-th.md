@@ -31,7 +31,9 @@ The word resolves the directory by `canonicalize` and lists it once, at the pass
 file at any depth whose name ends in `.json`. The files are taken in the order of their paths' bytes. A link to a file
 or to a directory is passed over and not counted. A directory that does not read whole ends the word with no call.
 
-The word reads each file at its turn, through an open that refuses a link and returns at once on a pipe. A path that is
+The word reads each file at its turn, through an open that refuses a link and returns at once on a pipe. The opened
+descriptor has to name the listed path in `/proc/self/fd`, so a directory that became a link behind the listing hands the
+word no file from outside. A path that is
 no UTF-8 or holds a control character, and a file that is gone or does not read, is left and counted with no call. A
 line feed in a name would otherwise write a second line into the record, which could rule another file.
 
@@ -73,10 +75,16 @@ a 400 with 0 bytes, the door's own form:
     aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):
 
 It is matched whole, with its line end, and it has to be the one line that opens with `aws: [ERROR]: `. The door answers
-a 400 with 0 bytes, so a 400 with a message is another layer's and leaves the file. So does a 400 with an error type,
-whose line names the type in the code's place, and so does a message of another answer that holds the line itself. Where
-another version of the client writes another line, each 400 leaves its file and the next pass posts it again: a call a
-pass is the cost, and no event is lost.
+a 400 with 0 bytes, so a 400 with a message is left. So is a 400 with an error type in a header, whose line names the
+type in the code's place, and so is another answer whose message holds the line. Where another version of the client
+writes another line, each 400 leaves its file and the next pass posts it again: a call a pass is the cost, and no event
+is lost.
+
+The line does not prove that the door wrote the answer. The client takes the code from an error type header or from the
+body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So a 400
+with the body `{}` and a 403 with the body `{"code":"400"}` give the same line, as measured, and retire the file. The
+door's own 400, 403 and 503 hold 0 bytes and stay apart. The client's status and output hold nothing else that tells
+such an answer of a layer ahead of the door from the door's, so this stands as a limit.
 
 ## The rule
 
@@ -89,8 +97,9 @@ pass is the cost, and no event is lost.
 | any other status, a signal, the deadline, or an output over `OPERATOR_BOUND` | left | makes no further call |
 | the home is refused, the model or the copy is not written, or the client does not start | left | makes no further call |
 
-Only the door's answer retires a file. Behind an end with no answer the front may be out of reach, so the pass spends
-no further deadline on it. It still reads the files behind that point, so the count of the retired files holds.
+Only a 202 and the line above retire a posted file. Behind an end with no answer the front may be out of reach, so the
+pass spends no further deadline on it. It still reads the files behind that point, so the count of the retired files
+holds.
 
 ## The record
 
@@ -102,8 +111,9 @@ and an entry of another kind than a regular file is refused. The word holds an e
   lowercase hexadecimal digits, and for `over` the file's length in decimal. The path is the file's below the directory.
 - The last line of a path rules. A `202` or a `400` retires a file whose bytes have that digest, and an `over` retires a
   file above the bound. A file whose bytes differ from its line is a new file.
-- A record that is absent or holds no whole first line is made: mode 0600, line 1, a sync of the file and of the
-  directory that holds it. Each later line is one write and one sync ahead of the next call.
+- A record that is absent or holds no whole first line is made: mode 0600, then line 1 and a sync of the file. So a file
+  of another program at that path that holds no line feed loses its bytes. Each pass syncs the directory that holds the
+  record. Each later line is one write and one sync ahead of the next call.
 - A last line with no line end is a cut write. It is dropped at the read and cut off ahead of any append.
 - A line of another form, or a record of another front, ends the word at status 1 with no call and no byte changed.
 - No pass removes a line.
@@ -161,6 +171,13 @@ The word opens no entry of a data directory, takes no lease and binds no socket.
   digest and is posted as a new file by the next pass. A sender that writes under another name and then renames avoids
   the extra post.
 - A pass that is killed inside a call leaves the call's home, with the model and the copy of the event, under `/var/tmp`.
+- An answer of a layer ahead of the door can give the door's 400 line, as "The client's error text" says. And where a front
+  hands the door another body than it was sent, the door's own 400 retires each file at status 0.
+- A record's line is synced, and the 202 behind it holds across a kill of the service and claims nothing for a power cut,
+  as `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` states. An event that the service's host loses
+  so stays retired here until the operator moves the record away.
+- A file whose call never gets an answer ends each pass at its place, and the files behind it wait.
+- No case shows the syncs, a power cut, or a name that a listing gives twice.
 - The word never ran whole with the platform's client: the cases run it with a made client, and the client ran apart
   with the word's words and model against a loopback peer.
 
