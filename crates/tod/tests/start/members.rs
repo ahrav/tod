@@ -37,6 +37,7 @@ fn named(health: &Value) -> Vec<&str> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report_that_it_names() {
     let service = Service::new("members-lines");
     let shown = Arc::new(Mutex::new(Value::Null));

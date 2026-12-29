@@ -40,6 +40,9 @@ pub mod session;
 pub mod stores;
 pub mod triage;
 
+#[cfg(all(feature = "test-no-unit", not(debug_assertions)))]
+compile_error!("the feature test-no-unit builds with debug assertions alone");
+
 use tod_core::records::Cost;
 
 /// The bench target `cost_per_accepted_report` and its measure share this name.

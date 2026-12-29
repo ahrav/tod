@@ -361,7 +361,7 @@ mod acceptance {
         mod replay {
             use tod_core::records::{
                 CorrelationId, EffectKind, EventId, EventStatus, Operation, OperationId,
-                OperationState, TaskId, TaskState, Timestamp, WaitState,
+                OperationState, TaskId, TaskState, Timestamp, Trigger, WaitState,
             };
             use tod_kernel::{EndCause, PassKind, RequestKind};
 
@@ -369,7 +369,7 @@ mod acceptance {
             use crate::jobs::Submit;
             use crate::peer::Ended;
             use crate::seed::{Stream, tod_seed};
-            use crate::sweep::Run;
+            use crate::sweep::{Outcome, Run};
             use crate::world::{World, private_destination};
 
             struct Case {
@@ -668,6 +668,10 @@ mod acceptance {
                 case.repeats(&first, report);
                 case.submitted_once(&first, parked.job);
                 assert_eq!(case.world.posted(), posted, "{}", case.at);
+                let reports = case.world.operations();
+                let reports = reports.iter().filter(|row| row.id == report);
+                let tasks: Vec<_> = reports.map(|row| row.task).collect();
+                assert_eq!(tasks, [task], "{}", case.at);
             }
 
             #[test]
@@ -684,6 +688,7 @@ mod acceptance {
                 clean.world.host_replays(new.script(), Some(Ended::Stepped));
                 clean.drive();
                 let (sites, expected) = (clean.world.store().commits(), clean.outcome());
+                assert_eq!(expected, unkilled(&new, &clean), "{at}");
                 let task = clean.task().expect("a task").id;
                 let (job, _) = clean.job().expect("a wait");
                 let clean = Case {
@@ -761,6 +766,7 @@ mod acceptance {
                 let [died, again] = &submits[..] else {
                     panic!("{at_submit}: two submits: {submits:?}")
                 };
+                assert_eq!((died.reached, again.reached), (false, true), "{at_submit}");
                 let asked = |submit: &Submit| (submit.job, submit.command.clone());
                 assert_eq!(asked(died), asked(again), "{at_submit}");
                 assert_eq!(run.world.posted(), clean.world.posted(), "{at_submit}");
@@ -774,6 +780,21 @@ mod acceptance {
                 assert!(run.judgment().is_some_and(dispatched), "{at_send}");
                 assert!(run.world.writes().is_empty(), "{at_send}");
                 recovers(&mut run, &at_send);
+            }
+
+            fn unkilled(new: &Drawn, clean: &Run) -> Outcome {
+                let kind = EffectKind::new("report").expect("a label");
+                let home = clean.world.triage.compartment;
+                let task = clean.task().expect("a task").id;
+                let to = private_destination();
+                let id = OperationId::derive(home, task, new.serves(), &kind, &to);
+                Outcome {
+                    task: TaskState::Done,
+                    waits: vec![(Trigger::CompletionEvent, WaitState::Completed)],
+                    operations: vec![(id, OperationState::Confirmed)],
+                    writes: vec![id],
+                    submissions: vec![new.command()],
+                }
             }
 
             fn dispatched(row: Operation) -> bool {
@@ -1043,6 +1064,7 @@ mod versioned {
     #[test]
     fn a_bundle_whose_build_admits_no_replay_gets_its_word() {
         let bundle = B.replace("atlas-41", "an atlas");
+        states(&[&bundle], Some(Verdict::New), &[]);
         let world = states(&[&bundle, &bundle], Some(Verdict::Repeat), &[]);
         assert_eq!(
             world.posted(),
@@ -1117,6 +1139,7 @@ mod versioned {
 mod launched {
     use std::sync::Arc;
 
+    use tod::triage::inputs::Outcome;
     use tod::triage::session::Unlaunched;
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -1126,12 +1149,15 @@ mod launched {
     };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId,
-        Timestamp,
+        CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, Key, OperationState,
+        SourceId, TaskId, Timestamp,
     };
 
+    use crate::draws::{Drawn, Failure};
     use crate::peer::{RELATIVE_ROOT, Sessions};
     use crate::route;
+    use crate::seed::Stream;
+    use crate::sweep::Run;
     use crate::world::World;
 
     fn task() -> TaskId {
@@ -1149,6 +1175,30 @@ mod launched {
         let ports = InMemoryPorts::new(0).ports();
         let sessions = Sessions::new().at_a_relative_root();
         assert_eq!(sessions.refused(&ports, task()), Some(RELATIVE_ROOT));
+    }
+
+    #[test]
+    fn a_task_with_a_stored_judgment_and_a_completed_replay_is_launched_with_the_prompt_alone() {
+        let mut stream = Stream::new(0, "launched");
+        let failure = Failure::draw(&mut stream);
+        let new = Drawn::said_new(&mut stream, &failure);
+        let stopped = (0..100).find_map(|site| {
+            let mut run = Run::new(0, &new, "launched");
+            run.world.store().kill_after(site);
+            run.drive();
+            let judged = run.judgment()?;
+            (judged.state == OperationState::Intended).then_some((run, judged))
+        });
+        let (run, judged) = stopped.expect("a kill behind the intent");
+        let (ports, task) = (run.world.ports(), run.task().expect("a task"));
+        let read = Sessions::new().snapshot(&ports, task.id);
+        let (id, payload) = read.intended().expect("a stored judgment");
+        assert_eq!(
+            (*id, ContentHash::of(payload)),
+            (judged.id, judged.payload_hash)
+        );
+        assert!(matches!(read.replay(), Some(Outcome::Exited(replay)) if replay.exit == 1));
+        assert!(read.delivered.is_some());
     }
 
     struct Away;

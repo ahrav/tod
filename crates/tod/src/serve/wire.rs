@@ -482,7 +482,7 @@ fn spool_extent<E>(
     Ok((last()?, left))
 }
 
-const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
+pub(super) const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
     let full_and_drained = acked == last && left == 0;
     let acknowledged_nothing = acked.is_multiple_of(POSITIONS) && !full_and_drained;
     cursor >= acked || acknowledged_nothing

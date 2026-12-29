@@ -51,6 +51,7 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
     [layout::STEPS, later].concat()
 }
 
+mod cells;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
@@ -12540,6 +12541,7 @@ mod directory_sync {
                         unreachable!("the walk writes nothing")
                     }
                 }
+                impl crate::Log for Pieces {}
                 let frames = format!("P{}F", "f".repeat(598));
                 let (mut log, sums) = made(false, FRAME, &frames);
                 log.extend([7; 100]);
@@ -12566,6 +12568,215 @@ mod directory_sync {
                     failed,
                     "a failed read of the second piece"
                 );
+                let (bytes, fails, reads) = (Vec::new(), 0, RefCell::default());
+                let file = Pieces {
+                    bytes,
+                    fails,
+                    reads,
+                };
+                let asked = crate::Log::next_data(&file, 0);
+                assert_eq!(asked, Err(rustix::io::Errno::NOSYS), "the trait's default");
+            }
+
+            struct Holed {
+                log: File,
+                asks: bool,
+                reads: RefCell<Vec<(u64, usize)>>,
+            }
+
+            impl FileExt for Holed {
+                fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    self.reads.borrow_mut().push((at, into.len()));
+                    self.log.read_exact_at(into, at).map(|()| into.len())
+                }
+
+                fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                    unreachable!("the walk writes nothing")
+                }
+            }
+
+            impl crate::Log for Holed {
+                fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+                    let last = self.reads.borrow().last().copied();
+                    let (at, length) = last.expect("a piece read ahead of the seek");
+                    let mut piece = vec![1; length];
+                    self.log.read_exact_at(&mut piece, at).expect("the piece");
+                    let zeros = piece.iter().all(|byte| *byte == 0);
+                    assert!(zeros, "a seek behind the piece at {at}, which holds data");
+                    let asked = self.asks.then(|| self.log.next_data(from));
+                    asked.unwrap_or(Err(rustix::io::Errno::INVAL))
+                }
+            }
+
+            const BEHIND: u64 = 70 << 20;
+            const HAS_DATA_SEEK: bool = cfg!(any(
+                target_vendor = "apple",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "illumos",
+                target_os = "solaris"
+            ));
+
+            type Writes<'a> = &'a [(u64, &'a [u8])];
+
+            fn over_a_hole<T: std::fmt::Debug + PartialEq>(
+                path: &std::path::Path,
+                each: usize,
+                walk: impl Fn(&Holed, std::ops::Range<u64>) -> T,
+            ) -> impl Fn(u64, Writes<'_>, T, &[u64]) {
+                move |end, writes, answer, read| {
+                    let start = BEHIND - 66 * each as u64;
+                    fs::write(path, [7; 32]).expect("make the log");
+                    let file = File::options().read(true).write(true).open(path);
+                    let file = file.expect("open the log");
+                    file.set_len(end + (1 << 20)).expect("set the length");
+                    for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                        file.write_all_at(bytes, at).expect("write the log");
+                    }
+                    let every = (start..end).step_by(each);
+                    let every = every.map(|at| (at, each.min((end - at) as usize)));
+                    let every: Vec<_> = every.collect();
+                    let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+                    let read = if HAS_DATA_SEEK { read } else { every.clone() };
+                    for (asks, expected) in [(true, read), (false, every)] {
+                        let (log, reads) = (file.try_clone().expect("the log"), RefCell::default());
+                        let log = Holed { log, asks, reads };
+                        assert_eq!(walk(&log, start..end), answer, "to {end}; asks: {asks}");
+                        assert_eq!(log.reads.into_inner(), expected, "to {end}; asks: {asks}");
+                    }
+                }
+            }
+
+            #[test]
+            fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
+                const DATA: u64 = BEHIND + 100 * FRAME as u64;
+                const LAST: u64 = DATA + (4 << 20);
+                const EDGE: u64 = BEHIND + (6 << 16);
+                let dir = fresh("passed-hole");
+                fs::create_dir(&dir).expect("make the directory");
+                let path = log(&dir);
+                let passes = over_a_hole(&path, 1 << 20, |log, within| {
+                    crate::past_zeros(log, within).expect("read the log")
+                });
+                let parts: Writes = &[(DATA, &[0; 1 << 20]), (LAST, &[8])];
+                passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+                passes(DATA, &[], DATA, &[0]);
+                passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+                passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
+                passes(EDGE, &[(EDGE, &[8])], EDGE, &[0]);
+                let (made, _) = made(false, FRAME, "XFFxFF");
+                let head = made.first_chunk().expect("the log's header");
+                let span = (1 << 20) / FRAME * FRAME;
+                let passes = over_a_hole(&path, span, |log, behind| {
+                    crate::later_commit(log, behind, FRAME as u64, head, [0, 0])
+                });
+                let commits = &made[at(3)..];
+                let end = DATA + commits.len() as u64;
+                passes(end, &[(DATA, commits)], Ok(true), &[0, 66]);
+                passes(DATA, &[], Ok(false), &[0]);
+                let failing = (BEHIND - (65 * span + FRAME) as u64, &made[at(0)..at(1)]);
+                let chained = (BEHIND, &made[at(1)..at(2)]);
+                passes(DATA, &[failing, chained], Ok(false), &[0, 1, 66]);
+                remove(&dir);
+            }
+
+            #[test]
+            fn behind_a_piece_of_fewer_than_three_frames_later_commit_reads_the_next_piece() {
+                let dir = fresh("wide-frames");
+                fs::create_dir(&dir).expect("make the directory");
+                let path = log(&dir);
+                for (frame, read) in [(65_560, vec![0, 66]), (400_024, (0..67).collect())] {
+                    let over = |sum: [u32; 2], frame: &[u8]| {
+                        let head = crate::checksum(sum, &frame[..8], false);
+                        crate::checksum(head, &frame[24..], false)
+                    };
+                    let marked = |sum: [u32; 2]| {
+                        let mut each = vec![7; frame];
+                        each[..8].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+                        each[8..16].copy_from_slice(&SALTS);
+                        let sum = over(sum, &each).map(u32::to_be_bytes);
+                        each[16..24].copy_from_slice(&sum.concat());
+                        each
+                    };
+                    let blank = vec![0; frame];
+                    let mut both = marked(over(over([1, 2], &blank), &blank));
+                    both.extend(marked(over([0, 0], &both)));
+                    let (made, _) = made(false, frame, "");
+                    let head = made.first_chunk().expect("the log's header");
+                    let passes = over_a_hole(&path, (1 << 20) / frame * frame, |log, behind| {
+                        crate::later_commit(log, behind, frame as u64, head, [1, 2])
+                    });
+                    let end = BEHIND + both.len() as u64;
+                    passes(end, &[(BEHIND, &both)], Ok(true), &read);
+                }
+                remove(&dir);
+            }
+
+            #[test]
+            fn over_a_log_cut_inside_a_hole_a_walk_ends_where_the_seek_finds_no_data() {
+                const END: u64 = 32 + (10 << 20);
+                let dir = fresh("cut-log");
+                fs::create_dir(&dir).expect("make the directory");
+                let (mut bytes, _) = made(false, 536, "");
+                let head = *bytes.first_chunk().expect("the log's header");
+                bytes.resize(9_000, 0);
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::options().write(true).read(true).open(log(&dir));
+                let file = file.expect("open the log");
+                file.set_len(3 << 20).expect("cut the log");
+                let asked = crate::Log::next_data(&file, 32 + (1 << 20));
+                let errno = if HAS_DATA_SEEK {
+                    rustix::io::Errno::NXIO
+                } else {
+                    rustix::io::Errno::NOSYS
+                };
+                assert_eq!(asked, Err(errno));
+                let short = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                for asks in [true, false] {
+                    let (first, later) = if asks && HAS_DATA_SEEK {
+                        (Ok(END), Ok(false))
+                    } else {
+                        (
+                            Err(short().kind()),
+                            Err(OpenError::io("sync the store's log")(short())),
+                        )
+                    };
+                    let log = || Holed {
+                        log: file.try_clone().expect("the log"),
+                        asks,
+                        reads: RefCell::default(),
+                    };
+                    let walked = crate::past_zeros(&log(), 32..END);
+                    let walked = walked.map_err(|error| error.kind());
+                    assert_eq!(walked, first, "the first-block test; asks: {asks}");
+                    let walked = crate::later_commit(&log(), 32..END, 536, &head, [0, 0]);
+                    assert_eq!(walked, later, "the walk for a later commit; asks: {asks}");
+                }
+                remove(&dir);
+            }
+
+            #[test]
+            fn an_open_reads_a_few_pieces_of_a_log_that_holds_a_hole_of_128() {
+                let (dir, share) = made_store("holed-open");
+                let (bytes, _) = made(false, 536, "");
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::options().write(true).read(true).open(log(&dir));
+                let file = file.expect("open the log");
+                file.set_len(32 + (128 << 20)).expect("set the length");
+                fs::write(shm(&dir), admitting(0, SALTS, [0, 0])).expect("write the index");
+                let before = thread_io("rchar");
+                let answer = crate::inspect(&dir.join(FILE_NAME), &file, 536);
+                let read = thread_io("rchar").zip(before);
+                let read = read.map(|(after, before)| after - before);
+                assert_eq!(answer, Ok(None), "a log of zeros behind its header");
+                assert!(
+                    read.is_none_or(|read| (read < 8 << 20) == HAS_DATA_SEEK),
+                    "bytes: {read:?}"
+                );
+                drop(share);
+                remove(&dir);
             }
 
             #[test]
@@ -12886,6 +13097,8 @@ mod directory_sync {
                         unreachable!("the test writes nothing")
                     }
                 }
+
+                impl crate::Log for Firsts {}
 
                 #[test]
                 fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
