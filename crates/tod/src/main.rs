@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -342,7 +342,8 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
-// A source-based test in `crates/tod/tests/serve.rs` enforces the order of `check`'s steps.
+// `misplaced` in `crates/tod/tests/serve.rs` reads this function's source text: each string of `STEPS` has to stand once,
+// in `STEPS` order.
 fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>), (Exit, String)> {
     let account = record.map(Account::of).transpose();
     let mut account = account.map_err(|why| (Exit::Usage, format!("the record: {why}")))?;
@@ -353,9 +354,13 @@ fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>),
         failed(format!("the stores did not open{clause}"))
     };
     let unjudged = |reason: &str| failed(format!("not judged: {reason}"));
-    let unread = |error: io::Error| unjudged(&across::reason(error.into()));
+    let read_failed = |kind: ErrorKind| unjudged(&format!("a read failed: {kind}"));
+    let unread = |error: io::Error| read_failed(error.kind());
     let marked = |root: &Path| tod::serve::setup::restoring(root).is_some();
 
+    if tod_store_sqlite::READ_FLAGS == 0 {
+        return Err(unopened(Some(ErrorKind::Unsupported)));
+    }
     if marked(root) || root.canonicalize().is_ok_and(|target| marked(&target)) {
         return Err(unopened(None));
     }
@@ -382,22 +387,14 @@ fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>),
     let Some(mains) = mains.filter(|_| lock.stands(&named)) else {
         return Err(unopened(None));
     };
-    let main = data.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
-    let others = |own| across::stamps(own, &data, &mains);
-    let stamps = || stores::stamps(&main).and_then(others).map_err(unread);
-    let ahead = stamps()?;
-    if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
-        let store = told_main.iter().nth_back(1).unwrap_or_default().display();
-        return Err(failed(format!("{store}: {told}")));
-    }
-    let open_file = |path: &Path| {
+    let try_open = |path: &Path, kind: fn(&Metadata) -> bool| {
         let mut options = File::options();
         let options = options
             .read(true)
             .custom_flags(tod_store_sqlite::READ_FLAGS);
         let opened = options.open(path).and_then(|file| {
-            let regular = file.metadata()?.is_file();
-            regular
+            let of_kind = kind(&file.metadata()?);
+            of_kind
                 .then_some(file)
                 .ok_or(ErrorKind::InvalidInput.into())
         });
@@ -406,8 +403,44 @@ fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>),
             file => file.map(Some),
         }
     };
-    let open = |path: &Path| open_file(path).map_err(unread);
+    let open_as = |path: &Path, kind| try_open(path, kind).map_err(unread);
+    let open_file = |path: &Path| try_open(path, Metadata::is_file);
+    let open = |path: &Path| open_as(path, Metadata::is_file);
+    let records = data.join(stores::RECORDS);
+    let pinned = open_as(&records, Metadata::is_dir)?;
+    let store = pinned.as_ref().map_or(records.clone(), stores::path_of);
+    let pin = |main: PathBuf| {
+        let file = main.strip_prefix(&records).map(|file| store.join(file));
+        file.unwrap_or(main)
+    };
+    let mains: Vec<_> = mains.into_iter().map(pin).collect();
+    let main = store.join(tod_store_sqlite::FILE_NAME);
+    let others = |own| across::stamps(own, &data, &mains);
+    let stamps = || stores::stamps(&main).and_then(others).map_err(unread);
+    let ahead = stamps()?;
+    let mut journal = ahead[3].is_some();
+    let mut opened = Ok(());
+    for pair in &mains {
+        for suffix in ["", "-wal", "-shm"] {
+            opened = opened.and(open(&stores::beside(pair, suffix)).map(|_| ()));
+        }
+        if *pair != main {
+            let stands = stores::stands(&stores::beside(pair, "-journal")).map_err(unread);
+            journal |= matches!(stands, Ok(true));
+            opened = opened.and(stands.map(|_| ()));
+        }
+    }
+    if let Some((told_main, told)) = HostFns::system().read_pairs(&mains) {
+        let own = told_main.starts_with(&store);
+        let label = told_main.iter().nth_back(1).filter(|_| !own);
+        let label = label.unwrap_or(stores::RECORDS.as_ref()).display();
+        return Err(failed(format!("{label}: {told}")));
+    }
     let file = open(&main)?.ok_or_else(|| unjudged("no record store"))?;
+    opened?;
+    if journal {
+        return Err(unjudged("a rollback journal"));
+    }
     let log = open(&stores::beside(&main, "-wal"))?;
     let mut stored = across::Stored::default();
     let mut each_row = |row: &[Value<'_>]| {
@@ -424,7 +457,10 @@ fn check(root: &Path, record: Option<&Path>) -> Result<(String, Option<String>),
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;
     let accounted = account.zip(across.as_ref());
     let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
-    if stamps()? != ahead {
+    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
+    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
+    let stands = |dir: &File| stores::stands_at(dir, &records);
+    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {
         return Err(unjudged("a file changed under the walk"));
     }
 

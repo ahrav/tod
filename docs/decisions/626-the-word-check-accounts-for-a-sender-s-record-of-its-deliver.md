@@ -151,7 +151,7 @@ compares every entry of the case's directory, the record among them, ahead of it
 | Case | What it holds |
 |---|---|
 | `each_line_takes_one_class_and_the_spool_is_read_with_its_log` | done, unread and absent lines; a row of the spool with a chain of pages, and one in the spool's log alone; one id under two feeds in the spool; one id twice; a repeat in the spool beside its event; further members; a full device as standard output; a root that does not serve |
-| `each_class_behind_the_event_is_decided_by_its_rows` | a taken-in event with and without the store's pause; each state of `open`; the restart bound and one below it; a confirmed operation between two that are not, and tasks with a dispatched, an unknown and a failed one alone; a task behind `tod cancel`; a done task with and without an operation; all of it again under `tod pause` |
+| `each_class_behind_the_event_is_decided_by_its_rows` | a taken-in event with and without the store's pause; each state of `open`; the restart bound and one below it; two confirmed operations of one task between two that are not, and a task with an intended, a dispatched, an unknown and a failed one; a task behind `tod cancel`; a done task with and without an operation; all of it again under `tod pause` |
 | `a_body_of_another_feed_ends_unbound_on_a_root_of_both_sources` | a body of another feed, a bundle and an empty delivery, as the door routes them, ahead of the take-in and behind it |
 | `a_delivery_is_a_source_and_a_key_and_the_least_far_find_decides` | one id under both sources, each way round, with and without a feed or a hash; a feed that the id lacks and one that is no label |
 | `another_hash_is_other_and_an_equal_one_keeps_the_event_s_class` | one id posted twice with two bodies; another hash beside a row of the spool; three events of one delivery, with the hash of each |
@@ -159,13 +159,13 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `a_record_holds_1_048_576_lines_and_none_more` | the bound of lines, and the order of `long` and `many` |
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
 | `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and a scope other than the store's that does not decode |
-| `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, and the record's read ahead of the mark's |
+| `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
 over each pair of classes. The cases of `crates/tod-store-sqlite/src/tests/cells.rs` hold `read_first_values` against the
 engine's rows at pages of 512 and 4,096 bytes with a log, a chain whose pointer names no page, rows whose first four
-values end at the last byte that the page keeps and one byte behind it, and its reasons. A record of 19 values reads there and
-one of 20 does not, as before.
+values end at the last byte that the page keeps and one byte behind it, and its reasons. `read_cells` reads
+a record of 19 values and refuses one of 20, as before.
 
 Seven rows of three landed cases change with the word's line: three of `the_word_check_takes_one_root_and_is_no_command`, two
 of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` and two of
@@ -209,7 +209,8 @@ two values.
   with a line outside `done`.
 - The row of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry`: "a full device as standard output;
   no root and two roots". The wrong lines are no value and three.
-- "`check` in `crates/tod/src/main.rs` runs these steps:". With a record its read stands ahead of the first of them.
+- "Ahead of step 1, and so ahead of the lock and of every open, it reads
+  `tod_store_sqlite::READ_FLAGS`." With a record the word reads that record ahead of this read.
 - "Its memory grows with the rows." With a record it also grows with the record's lines and the stored tasks.
 
 `620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`:

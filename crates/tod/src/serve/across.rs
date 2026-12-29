@@ -27,22 +27,22 @@ const _: () = assert!(
     "`positions` reads the tables `base` and `source`, and `account` the table `delivery`, as layout 1 forms them: a new layout step needs a look at both"
 );
 
-type Stamps = [Option<Stamp>; 3];
+type Stamps = [Option<Stamp>; 4];
 pub(super) type Open<'a> = &'a dyn Fn(&Path) -> io::Result<Option<File>>;
 /// `Payloads` maps each compartment and payload hash to `(stored events, pending events among them)`.
 type Payloads = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
 
 /// `stamps` returns stamps in order: `own`, each file in `mains`, the `blobs` and `spool` directories, then the sink.
 /// Making or removing a file in `blobs` changes that directory's stamp.
-pub fn stamps(own: Stamps, data: &Path, mains: &[PathBuf]) -> io::Result<Vec<Stamps>> {
-    let stores = mains.iter().map(|path| stores::stamps(path));
-    let single = [BLOBS, SPOOL, SINK]
-        .into_iter()
-        .map(|name| Ok([stores::stamp(&data.join(name))?, None, None]));
-    std::iter::once(Ok(own))
-        .chain(stores)
-        .chain(single)
-        .collect()
+pub fn stamps(own: Stamps, data: &Path, mains: &[PathBuf]) -> io::Result<Vec<Option<Stamp>>> {
+    let mut found = own.to_vec();
+    for main in mains {
+        found.extend(stores::stamps(main)?);
+    }
+    for name in [BLOBS, SPOOL, SINK] {
+        found.push(stores::stamp_of(&data.join(name))?);
+    }
+    Ok(found)
 }
 
 #[must_use]
@@ -582,7 +582,7 @@ mod tests {
         let spool = data.join(SPOOL).join(tod_intake_spool::FILE_NAME);
         let mains = [held.clone(), spool.clone()];
         fs::write(&held, "a compartment").expect("a file");
-        let look = || stamps([None; 3], &data, &mains).expect("each stamp");
+        let look = || stamps([None; 4], &data, &mains).expect("each stamp");
         let log = |main: &Path| stores::beside(main, "-wal");
         for name in [BLOBS, SPOOL, SINK] {
             for suffix in ["-wal", "-shm"] {
@@ -606,7 +606,7 @@ mod tests {
             fs::remove_file(file).expect("the file goes");
             assert_ne!(look(), longer, "{} is gone", file.display());
         }
-        let own = [Some((1, 2, 3, 4)), None, None];
+        let own = [Some((1, 2, 3, 4)), None, None, None];
         assert_ne!(
             stamps(own, &data, &mains).expect("each stamp"),
             look(),

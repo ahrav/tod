@@ -22,9 +22,11 @@ No production code calls the reader yet. The word of the binary that runs it on 
    running checksum, up to the last commit frame. For a page that a valid frame names, the laid-over file holds the image
    of the last such frame. For every other page it holds the main file's. It has as many pages as the last commit frame
    states. Where no commit frame stands, it has as many as the main file holds, and a part of a page at the file's end
-   counts as one, as the engine counts. Where page 1 states a lower count and its two change counters agree, that count
-   holds, since the engine refuses each page past it. Where it states a higher one, the reader judges nothing, since the
-   engine then refuses the whole file. A regular file of at most a log's 32-byte header is no log.
+   counts as one, as the engine counts. Page 1 states a count of pages too. The reader takes it where it is above 0 and
+   page 1's two change counters, at bytes 24 and 92, agree. Elsewhere it passes the count by, as the engine does. A
+   lower count that it takes holds, since the engine refuses each page past it. Beside a higher one it judges nothing,
+   since the engine then refuses the whole file on an ordinary open. A regular file of at most a log's 32-byte header is
+   no log.
 3. *The shared arithmetic.* Six functions of `rows.rs` serve both readers: `page_at`, `pointers`, `leaf`, `integer`,
    `varint` and `four`. They change their visibility alone.
 
@@ -36,28 +38,44 @@ the store.
 | Reason | When | What it holds |
 |---|---|---|
 | `PageSize` | the page size of the main file, or of the laid-over page 1, is another than 4,096 | the page size |
-| `Header` | page 1 is not this store's: the engine's magic, the versions of the file format, the kept bytes and payload fractions, the schema format, the encoding or the application id differs, or its count of pages is above the laid-over file's | the place of the first such word, and the word |
+| `Header` | page 1 is not this store's: the engine's magic, the versions of the file format, the kept bytes and payload fractions, the schema format, the auto-vacuum word, the encoding or the application id differs, or the count of pages that the reader takes from page 1 is above the laid-over file's | the place of the first such word, and the word |
 | `Layout` | the layout number is another than 4 | the number |
-| `Log` | `walk` answers nothing: a header it does not know, more than 1,048,576 frames, a failed read of the log, or a log that is no regular file | the log's length in bytes, which tells the second cause from the others |
-| `Read` | a read of a file fails, or the main file ends inside page 1 | the error's kind |
-| `Schema` | page 1 does not hold the table and exactly the 14 indexes | the count of known names that have a root, and the count of rows beside them |
+| `Log` | the log is no regular file, which the reader tells from the open handle and reads no byte of; or `walk` answers nothing: a header it does not know, more than 1,048,576 frames, or a failed read of the log; or the log's header states another format version than 3,007,000 under a checksum that holds | the log's length in bytes, which tells the count of frames from the other causes |
+| `Read` | a read of a file fails, or the main file ends inside page 1 and no valid frame names page 1 | the error's kind |
+| `Schema` | page 1 does not hold the table and exactly the 14 indexes, or it gives a table of another name a root outside the laid-over file | the count of known names that have a root, and the count of rows beside them |
 
-Of the words of `Header`, two are narrower than the engine. It admits a read version of 1 or 2 and a schema format of 1 to
-4. The reader takes this store's own values alone: 2 for both versions of the file format, and 4.
+Of the words of `Header`, the magic, the payload fractions and the count of pages follow the engine's own rule. Each other
+word holds this store's own value alone, and the engine reads an otherwise sound file with other values there. It refuses
+a read version only above 2 and a schema format only above 4, and it opens a file with a write version above 2 for reads
+alone. It takes kept bytes that leave 480 to use, another encoding and any application id. An auto-vacuum word above 0,
+at byte 52, tells it that some pages hold a map of pointers. This reader knows no such page, and a store that the adapter
+makes holds 0 there. The cases hold the engine's answer beside the reader's for the versions, the schema format and the
+auto-vacuum word.
 
 The second number of `Schema` counts each row that does not read, each row that repeats a known name or gives it another
-type or no root, and each other object of the schema. A table of another name, such as `meta`, counts in neither number.
-Both numbers are 0 where page 1 does not read as a leaf of rows.
+type or no root that a page number can hold, each table of another name with a root outside the laid-over file, and each
+other object of the schema. A table of another name with a root inside it, such as `meta`, counts in neither number. Both
+numbers are 0 where page 1 does not read as a leaf of at most 681 rows. Within such a leaf, one unreadable cell
+counts as one other row; the remaining cells keep their counts. Page zero is outside the file.
 
 A constant assertion ties the reader to layout 4, so a new layout step fails the build. Its message names what to look at:
-the list of names and columns, the count of columns, the types that a record can hold, their order, and which rows owe an
-entry. The store's own open compares the catalog's texts; this reader compares names, types and roots.
+the list of names and columns, the place of the primary key's index in it, the count of columns, the two assertions on
+the lengths of an entry and of a row, the types that a record can hold, their order, the rowid that ends an entry, which
+rows owe an entry, and the cases' own list of indexes. The store's own open compares the catalog's texts; this reader
+compares names, types and roots.
 
-`NotJudged` and `TreeFault` are exhaustive on purpose. The word of the binary gives each reason and each class its own
-line, so a new one fails the build of a match that lists them all.
+`NotJudged` and `TreeFault` are exhaustive on purpose. By its ticket, the word of the binary gives each reason a line of
+its own, and a torn root one line with the first fault's class and the six counts. A new reason or class so fails the
+build of a match that lists them all and has no arm for the rest.
 
-A log whose 32-byte header holds zeros ends as `Log`, though the engine passes such a log by and opens the main file. By
-reading and not run, a power loss ahead of the log's first sync could leave one.
+A log whose 32-byte header holds another magic, or a page size that is no power of two from 512 to 65,536, ends as `Log`,
+though the engine passes such a log by and opens the main file. A header of zeros is one. By reading and not run, a power
+loss ahead of the log's first sync could leave it.
+
+The format version stands at bytes 4 to 7 of the log's header. The engine checks it behind the header's checksum and
+ahead of any frame. Where it is another than 3,007,000, each statement that reads the store fails, also where the log
+holds no whole frame. A header that fails its checksum reads as a log with no valid frame on both sides, whatever version
+it states.
 
 ## The table's walk
 
@@ -127,7 +145,9 @@ Each fault names its tree, which is the table or an index, and its page.
 A page does not read where its type is another tree's, where its number lies outside the laid-over file or neither file
 holds it whole, where a cell or an entry on it does not read, where it states more than 681 cells, which is the engine's
 bound, where it holds no cell and is no empty root leaf, and where it stands below level 20, the engine's own bound. The
-engine refuses a page with no cell below a root in the same way.
+engine refuses a page with no cell below a root in the same way. Page 262,145 does not read either: it holds byte 2^30,
+which the engine keeps for its locks, so the engine gives it to no tree and refuses it as a page of one. A store with
+pages on both sides of it is judged as any other.
 
 A record does not read where its header runs past it, where a value is a real or of one of the two types that the engine
 reserves, or where a byte stands behind its last value. The engine takes an entry's rowid from the record's end, so such a
@@ -136,10 +156,14 @@ text.
 
 A payload's size, a header's size and a value's type do not read where their first byte is 0x80. The engine writes each
 in the fewest bytes. It reads a longer form by narrower rules: it takes seven bits of the ninth byte of a size, and some
-of its comparisons read a header's size or a type from one byte.
+of its comparisons read a header's size or a type from one byte. Other longer forms, such as a size in three bytes, it
+reads right, and the reader refuses them all the same. A rowid stands outside this rule: the engine itself writes one
+from 2^56 to 2^57 - 1 with a first byte of 0x80.
 
 One cell can count under *bounds* and under *order*. A row whose chain meets a page a second time counts as *unread* at
-its leaf, and the page counts as *twice*. A torn table under sound indexes is refused by the faults of the table's own
+its leaf, and the page counts as *twice*. The last overflow page must name zero. A nonzero link there makes the row
+unread; the reader does not fetch its target and counts it as *twice* if it has already visited it.
+A torn table under sound indexes is refused by the faults of the table's own
 walk.
 
 The first faulted page is the lowest page number. On one page the table stands ahead of the indexes, the indexes stand in
@@ -148,9 +172,11 @@ file, those read from the log, and the table's rows that read.
 
 ## Reads and memory
 
-- `walk` reads the log once from end to end. The reader then fetches at most one image for each page: the last valid
-  frame's where the log names the page, the main file's elsewhere. It fetches no page of the main file that a valid frame
-  names. Beside them it reads the two bytes of the main file's page size, which `walk` needs.
+- `walk` reads the log at most once, in pieces, and stops behind the piece with the frame that ends the walk. It runs only
+  where the log is a regular file longer than its 32-byte header. Behind its answer the reader reads those 32 bytes once
+  more, since `walk` does not judge the format version. The reader then fetches at most one image for each page:
+  the last valid frame's where the log names the page, the main file's elsewhere. It fetches no page of the main file that
+  a valid frame names. Beside them it reads the two bytes of the main file's page size, which `walk` needs.
 - A valid frame can so be read twice, once by each walk. Holding every image in memory, so that each frame is read once,
   was weighed and left: the memory would grow with the log.
 - For each pair of a row and an index that it owes, the reader holds one entry of a hash map: the rowid, the digest, the
@@ -171,10 +197,15 @@ shared reader.
 
 ## The cases
 
-They stand in `crates/tod-store-sqlite/src/tests/trees.rs`. A case makes a store through the adapter with records of
-every kind, keeps the main file of an earlier moment, writes on, and lays single pages of one moment over the other. The
+They stand in `crates/tod-store-sqlite/src/tests/trees.rs`. A case makes a store through the adapter. Most hold records
+of every kind, keep the main file of an earlier moment, write on, and lay single pages of one moment over the other. The
 engine's count is a seek for each row through each index that it owes an entry, or through the one index that the case
 names, on a copy of the same two files.
+
+On the private test copy, an uncommitted schema edit declares the primary key as `UNIQUE`. With the `PRIMARY KEY`
+declaration SQLite seeks by kind and key alone. The edit lets it include the rowid without rebuilding the index. The
+plan test checks the original index root and the number of fields in `SeekGE` for every index. The oracle compares
+columns with `IS` so that two nulls match; only partial indexes exclude rows whose first indexed column is null.
 
 | Case | What it holds |
 |---|---|
@@ -186,24 +217,37 @@ names, on a copy of the same two files.
 | `a_rowid_out_of_order_or_outside_its_bounds_is_told_on_the_table` | the table's own faults, and one row that counts under both classes |
 | `a_sound_store_passes_at_rest_and_beside_a_log_of_one_filling_or_two` | no log, a log of 0 and of 32 bytes, frames with no commit, a frame with another salt and one with a broken sum, three commits, and frames of an earlier filling behind the header's |
 | `a_store_raised_from_layout_3_passes_with_its_rows_of_18_values` | rows of 18 values pass |
-| `a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page`, `an_entry_longer_than_an_index_page_keeps_is_unread` | the sizes at which a row and an entry leave their page, an integer of each width, the largest event, and a row at the longest size and one byte above it |
+| `a_cell_keeps_as_many_bytes_as_the_engine_leaves_on_the_page`, `an_entry_longer_than_an_index_page_keeps_is_unread` | the sizes at which a row and an entry leave their page, and the largest event |
+| `a_row_with_an_integer_of_each_width_passes`, `a_row_at_the_longest_size_reads_and_one_byte_more_is_unread` | nine times from 0 to the largest, and the bound on a row's bytes from both sides |
 | `a_page_of_681_cells_reads_and_one_of_682_is_unread`, `a_row_of_20_values_is_unread` | the engine's bound on a page's cells, and the table's count of columns |
-| `a_number_in_more_bytes_than_the_engine_writes_is_unread` | a size of nine bytes on a row and on an entry, and a header's size and a type of two bytes on an entry; the engine misses the row on each |
-| `a_child_pointer_that_leads_astray_ends_as_a_counted_fault` | its own page, another parent's leaf, a page past the last commit's count, page 0, a page of another type, a page that neither file holds |
+| `a_number_in_more_bytes_than_the_engine_writes_is_unread` | a size in nine and in three bytes, a header's size and a type in two, on a row and on an entry; the engine misses the row on some and reaches it on the others |
+| `a_divider_with_a_size_in_nine_bytes_is_unread_and_a_rowid_in_nine_reads` | the same rule behind the child pointer of an interior page, and rowids that it does not touch |
+| `a_child_pointer_that_leads_astray_ends_as_a_counted_fault` | its own page, another parent's leaf, a page past the last commit's count, page 0, a page of another type, a page that neither file holds, and one of which the main file holds one byte |
+| `a_tree_that_names_the_engine_s_lock_page_is_unread` | page 262,145 under a leaf's whole image, and the pages on both sides of it |
 | `a_tree_of_20_levels_passes_and_each_page_at_level_21_is_unread` | the bound on the depth is the engine's |
 | `a_row_whose_chain_or_record_does_not_read_is_unread_at_its_leaf`, `a_page_of_another_tree_or_with_no_cell_or_a_cell_past_its_end_is_unread` | torn rows, chains and pages |
-| `a_record_with_a_byte_behind_its_last_value_is_unread`, `an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread` | a row and an entry with a byte more, a text in the place of a key, and bytes in the place of a rowid |
-| `a_page_past_the_count_that_page_1_states_is_unread` | an earlier page 1 at the head of a later main file, and a page 1 that states a page more than the last commit frame or than the main file |
+| `a_record_with_a_byte_behind_its_last_value_is_unread`, `an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread` | a row and an entry with a byte more, a text in the place of a key, bytes in the place of a rowid, an entry with a column fewer and one of no byte |
+| `a_page_past_the_count_that_page_1_states_is_unread` | an earlier page 1 at the head of a later main file, and in a log whose last commit frame states more pages |
+| `a_page_1_that_states_more_pages_than_the_file_has_is_not_judged` | a page 1 that states a page more than the last commit frame or than the main file, and two that pass: the same count beside change counters that differ, and a count of 0 |
 | `a_row_on_two_leaves_of_the_table_is_out_of_reach_once_for_each` | a row held twice counts twice |
-| `on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_order` | the order of the first faulted page |
+| `on_one_page_the_table_stands_ahead_of_an_index_and_the_classes_keep_their_order`, `on_one_page_the_indexes_stand_in_the_order_of_their_list` | the order of the first faulted page |
 | `the_seek_of_the_cases_is_the_engine_s_search_by_a_whole_entry` | the engine's plan of the seek that the cases count by |
-| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged` |
+| `a_root_that_the_reader_does_not_know_is_not_judged` | each reason of `NotJudged`; beside the header's words and the schema's rows, whether the engine reads the same file; and one damaged text of the schema, which passes |
+| `a_log_of_another_format_version_is_not_judged` | three other versions under sums made for them, with one whole frame and with none, where the engine cannot open the same two files; and what passes on both sides: the engine's version, another version in a header alone, and one under a broken sum |
 | `an_edited_page_passes_only_where_the_engine_reaches_every_row` | 600 edits of one page: where the reader finds no fault, the engine reads every row and reaches each one, and each index holds as many entries as rows owe it |
+| `two_entries_of_equal_columns_stand_in_order_by_their_rowids`, `an_entry_under_another_rowid_has_no_row_and_its_row_is_out_of_reach` | a second entry of a row's columns under the rowid before its own, and a row's one entry under that rowid |
+| `an_entry_whose_kind_is_below_zero_stands_ahead_of_every_other`, `an_entry_s_values_stand_in_the_order_of_null_integer_text_and_blob` | a kind of -1, and a null, a text and a blob in the place of a kind, each in its place of the engine's order |
+| `a_row_whose_kind_is_null_owes_the_primary_key_s_index_an_entry` | the primary key's index is owed an entry by every row |
+| `on_one_page_a_row_out_of_reach_stands_ahead_of_a_second_reach_and_that_ahead_of_a_failed_read` | the classes' order on one page of one index: a child pointer led to the table leaf of a hidden row, and two led to one page of another table |
+| `a_row_on_two_leaves_is_out_of_reach_at_the_lower_page_though_the_walk_meets_the_higher_first` | a row held twice counts at the lower of its two leaves, where the walk reads the higher one first |
+| `a_changed_byte_of_the_name_or_the_fractions_and_the_main_file_s_own_page_size_are_not_judged` | each of the header's bytes 4 to 15 and 21 to 23, in the main file and in the log's page 1, and a main file of another page size under a log's sound page 1 |
+| `a_row_with_a_blob_or_a_text_of_no_byte_passes`, `a_value_of_a_type_that_the_file_format_keeps_back_is_unread` | the types 12 and 13 read; the types 10 and 11 do not, on a row and on an entry |
 
-`Root::read` runs each read twice. It holds one answer, at most one walk of a log and exactly one where the answer is
-judged, each image fetched at most once and no page of the main file fetched under a valid frame. Three reads call the
-reader once and are held to their error alone: a directory in the place of the main file, a device in the place of the
-log, and a log past the bound on frames.
+`Root::read` runs each read twice. It holds one answer, at most one walk of a log, each image fetched at most once and no
+page of the main file fetched under a valid frame. Where the answer is judged, it holds one walk beside a log longer than
+32 bytes, with one read of the log's header behind it, and none of the two beside a shorter log or no log. Three reads
+call the reader once and are held to their error: a directory in the place of the main file, a device in the place of the
+log, which is not walked, and a log past the bound on frames.
 
 ## Limits
 
@@ -227,6 +271,12 @@ log, and a log past the bound on frames.
   such a page of an index the rows count as *unreached*. Below one of the table no row is read, so the entries of those
   rows count as *rowless*.
 - A chain or a child pointer that names page 0 makes 0 the first faulted page, ahead of the page that holds the pointer.
+- The reader compares no text of the schema and does not judge the order of its rows. A root whose schema the engine
+  refuses to load, by a damaged `CREATE` text, a repeated row of another table or two exchanged rows, passes. The store's
+  open refuses it.
+- The reader does not judge the free space inside a page: the first free block, the start of the cells' content and the
+  count of loose bytes in the page's header. A read of the engine passes over them, and a write to a page where one is
+  damaged can fail.
 
 ## What waits
 
