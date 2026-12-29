@@ -568,4 +568,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_default_bounded_read_gives_the_bytes_from_a_bound_of_their_length_on() {
+        let (store, at) = (Recorded::default(), home());
+        let hash = store.put(at, b"four").expect("put answers");
+        let within = || BoundedBlob::Within(b"four".to_vec());
+        for (bound, answer) in [(3, BoundedBlob::Longer(4)), (4, within()), (5, within())] {
+            assert_eq!(
+                store.get_within(at, &hash, bound),
+                Ok(answer),
+                "four bytes read within {bound}"
+            );
+        }
+    }
 }

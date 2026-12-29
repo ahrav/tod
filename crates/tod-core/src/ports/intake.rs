@@ -293,6 +293,22 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     };
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
+    let ids = |arrival: &Arrival| -> Vec<u128> {
+        let subjects = arrival.subjects().iter().map(|id| id.to_bytes());
+        let correlation = arrival.correlation_id().map(|id| id.to_bytes());
+        let task = arrival.task().map(|id| id.to_bytes());
+        let ids = subjects.chain(correlation).chain(task);
+        ids.map(u128::from_be_bytes).collect()
+    };
+    let drawn = |draws: &[u128]| -> Vec<u128> {
+        let ids = draws.iter().map(|n| u128::from(run) * 65_536 + n);
+        ids.collect()
+    };
+    assert_eq!(
+        arrivals.each_ref().map(ids),
+        [&[][..], &[], &[1, 2, 3, 4], &[5, 6, 7], &[]].map(drawn),
+        "the third and the fourth delivery alone carry ids, each a draw of its own from `run`"
+    );
     let n = arrivals.len();
     let empty = |source: &SourceId| {
         assert_eq!(

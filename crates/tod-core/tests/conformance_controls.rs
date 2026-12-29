@@ -112,6 +112,47 @@ mod conformance {
             let rule = "a read within the blob's length or more answers its bytes";
             refuses(rule, || conformance(&store, 1));
         }
+
+        struct LongerOneByteUnderTheBound(InMemoryBlobStore);
+
+        impl BlobStore for LongerOneByteUnderTheBound {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                self.0.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.0.get(compartment, hash)
+            }
+
+            fn get_within(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+                bound: u64,
+            ) -> Result<BoundedBlob, PortError> {
+                Ok(match self.0.get_within(compartment, hash, bound)? {
+                    BoundedBlob::Within(bytes) if bytes.len() as u64 + 1 == bound => {
+                        BoundedBlob::Longer(bytes.len() as u64)
+                    }
+                    answer => answer,
+                })
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_blob_one_byte_under_the_bound_read_as_longer() {
+            let store = LongerOneByteUnderTheBound(InMemoryBlobStore::new());
+            let rule = "a read within the blob's length or more answers its bytes";
+            refuses(rule, || conformance(&store, 1));
+        }
     }
 
     mod clock {
@@ -259,6 +300,30 @@ mod conformance {
                 let (reference, observed) = (answer.reference().clone(), answer.observed());
                 let (window, revision) = (answer.window(), answer.revision().cloned());
                 Answer::part(reference, observed, freshness, window, revision, content)
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_that_holds_the_point_at_its_windows_end() {
+            let rule = "a part holds the points inside its stated window alone";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let freshness = match answer.cover() {
+                    Cover::Part(freshness) => freshness,
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => return answer,
+                };
+                let window = |to| {
+                    let (from, to) = (Timestamp::from_millis(100), Timestamp::from_millis(to));
+                    Window::new(from, to)
+                };
+                let twice = inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: window(300),
+                });
+                let content = twice.content().cloned().expect("a part holds a content");
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                let (stated, revision) = (window(199), answer.revision().cloned());
+                Answer::part(reference, observed, freshness, stated, revision, content)
             });
         }
 
@@ -1113,6 +1178,47 @@ mod conformance {
         }
 
         #[test]
+        fn suite_opens_a_refusal_with_the_sentence_of_the_broken_rule() {
+            let set = only(FILES[1], Some("find-source-in-part"));
+            let factory = wrong(part_as_whole, reads);
+            refuses(
+                "a part is never handed on as the whole: cases/outcomes.json find-source-in-part f2",
+                || drop(conformance(&factory, &set)),
+            );
+        }
+
+        #[test]
+        fn suite_refuses_a_view_that_holds_a_fixtures_token() {
+            fn behind() -> Freshness {
+                let view = tod_core::ports::retrieval::View::new("vexaqu7z");
+                Freshness::Behind(view.expect("a view"))
+            }
+            let find: FindRule = |_, _, _, mut answer| {
+                if let FindAnswer::Found(found) = &mut answer {
+                    let covers = found.covers.values_mut();
+                    covers.for_each(|cover| *cover = Cover::Whole(behind()));
+                }
+                answer
+            };
+            let read: ReadRule = |_, _, _, mut answer| {
+                if let ReadAnswer::Content(served) = &mut answer {
+                    served.freshness = behind();
+                }
+                answer
+            };
+            let rule = "no key, revision, view, source name or binding id holds a fixture's token";
+            for (case, step, factory) in [
+                ("find-hits", "f1", wrong(find, reads)),
+                ("read-content", "r1", wrong(finds, read)),
+            ] {
+                let set = only(FILES[1], Some(case));
+                refuses(&format!("{rule}: {} {case} {step}", FILES[1]), || {
+                    drop(conformance(&factory, &set))
+                });
+            }
+        }
+
+        #[test]
         fn suite_refuses_a_hidden_entry_that_displaces_a_visible_one() {
             let set = only(FILES[2], None);
             let factory = wrong(hidden_displaces, reads);
@@ -1212,6 +1318,19 @@ mod conformance {
                 ),
                 || drop(conformance(&factory, &set)),
             );
+        }
+
+        #[test]
+        fn suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation() {
+            let plants: [Plant; 2] = [|steps| steps[0].rule = None, |steps| steps[0].expect = None];
+            for plant in plants {
+                let mut set = only(FILES[1], Some("bind-gives-a-binding"));
+                plant(&mut set.files[0].1.cases[0].steps);
+                refuses(
+                    "bind-gives-a-binding b1: a step holds one of stage, bind, find and read, with the keys of its kind",
+                    || drop(conformance(&Scripted::new(), &set)),
+                );
+            }
         }
 
         type Plant = fn(&mut [Step]);
