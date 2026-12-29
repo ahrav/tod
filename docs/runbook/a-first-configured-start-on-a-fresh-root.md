@@ -156,8 +156,11 @@ second tasks, in each of 3 plays. With it, or with no answer unread, there were 
 
 Take this point only where the deployment's record holds the good ends of points 1 to 6 and the compare of point 7, and
 where `<root>` was not started since. First take the two acts of point 6, and read each as done, as the record names
-both. Stop where it does not hold. Then run the commands of step 7 for the new unit, with the names set behind the
-start:
+both. Stop where it does not hold.
+
+Run the command below that sets the names for `<new>` once ahead of the start. It ends at status 1 with its `realpath`
+line (played). At status 0 a root stands in `<new>` already, so `<new>` is not fresh: stop. Then run the commands of
+step 7 for the new unit, with the names set again behind the start:
 
     from=$(date '+%F %T') && echo "$from" && systemctl start <the new unit>
 
@@ -168,10 +171,10 @@ the start. Then set the names for `<new>`:
 
 - **Good end:** status 0 with one line, the path below `<new>` and the time. Write both down. From here on `data` names
   the fresh root: set it again ahead of any act on `<root>` or on a copy of it.
-- **Status 1 with `realpath: <new>/var/tod/data: No such file or directory`:** no data directory stands there. Ahead of
-  the start the command ends so (played), which is why it stands behind it. Behind the start, read the lines of this
-  start and `systemctl show -p MainPID <the new unit>`, as step 7 has both. With an id above 0 and no refusal the start
-  is under way: set the names again. Otherwise the start was refused or never ran: go on as at a refused start below.
+- **Status 1 with `realpath: <new>/var/tod/data: No such file or directory`:** no data directory stands there. Behind
+  the start, read the lines of this start and `systemctl show -p MainPID <the new unit>`, as step 7 has both. With an
+  id above 0 and no refusal the start is under way: set the names again. Otherwise the start was refused or never ran:
+  go on as at a refused start below.
 - **Any other end:** the path is wrong; correct it and run the command again.
 
 Then take the two reads of step 7:
