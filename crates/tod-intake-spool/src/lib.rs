@@ -1997,6 +1997,8 @@ fn not_as_written(
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
 /// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+/// When `seek` finds data at or beyond the range end, `past_zeros` stops. `walk` rounds the data offset down to a piece
+/// boundary and can read one more zero piece if that boundary falls inside the range.
 fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
     #[cfg(not(test))]
     use rustix::fs::seek;

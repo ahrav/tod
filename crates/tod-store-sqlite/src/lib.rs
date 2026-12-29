@@ -1396,6 +1396,10 @@ fn inspect(main: &Path, log: &File, frame: u64) -> Result<Option<Prefix>, OpenEr
 
 /// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
 /// EOF. When the default `next_data` returns `Errno::NOSYS`, `next_piece` returns the offset `next`.
+/// When `next_data` returns an offset, `read_at` must return zeros from the requested offset up to the returned offset.
+/// When `next_data` returns `Errno::NXIO`, `read_at` must return zeros from the requested offset to EOF.
+/// For `File`, `next_data` relies on the file system's report of holes, and its `seek` moves the file position that
+/// `try_clone` handles share. `past_zeros` and `later_commit` read at explicit offsets.
 trait Log: FileExt {
     fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
         Err(rustix::io::Errno::NOSYS)
@@ -1491,6 +1495,9 @@ enum OnMark {
 /// The most recent failing frame determines how many subsequent passing frames with `mark` set trigger `Ok(true)`: one
 /// if the failing frame has `mark` set, two otherwise.
 /// The first of the two is the last frame of the failing frame's own commit, which a crash can leave partly written.
+/// After a zero piece, `later_commit` resumes at the offset returned by `next_piece` and can skip whole pieces within a
+/// file-system-reported hole. See
+/// `docs/decisions/657-an-open-of-each-store-passes-a-hole-of-its-log-by-the-file-s.md`.
 fn later_commit(
     log: &impl Log,
     behind: Range<u64>,
@@ -1537,7 +1544,7 @@ fn later_commit(
             }
         }
         at += span as u64;
-        if piece == blank[..piece.len()] {
+        if span / frame >= 3 && piece == blank[..piece.len()] {
             at = next_piece(log, at, end, span as u64);
         }
     }

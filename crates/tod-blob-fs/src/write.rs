@@ -545,7 +545,7 @@ enum OnMark {
     LaterCommit,
 }
 
-/// `later_commit` reads the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
+/// `later_commit` judges the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
 /// in bytes 4 through 7 after the most recent failing frame's own commit has ended. That commit ends at the failing
 /// frame where it holds a mark, and otherwise at the first chained mark behind it.
 ///
@@ -556,7 +556,11 @@ enum OnMark {
 /// of three seeds continued over it. The third seed chains a frame behind two adjacent frames with damaged stored
 /// checksums.
 ///
-/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
+/// After a zero piece, `later_commit` resumes at the offset returned by `next_piece` and can skip whole pieces within a
+/// file-system-reported hole.
+///
+/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md` and
+/// `docs/decisions/657-an-open-of-each-store-passes-a-hole-of-its-log-by-the-file-s.md`.
 pub(crate) fn later_commit(
     log: &impl Log,
     behind: Range<u64>,
@@ -571,7 +575,7 @@ pub(crate) fn later_commit(
     let mut held = [sum; 3];
     let mut on_mark = OnMark::Ignore;
     let (blank, mut at) = (vec![0; piece], behind.start);
-    while at < behind.end {
+    while at + frame as u64 <= behind.end {
         let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
         let read = &mut buffer[..left / frame * frame];
         log.read_exact_at(read, at)?;
@@ -600,7 +604,7 @@ pub(crate) fn later_commit(
             }
         }
         at += piece as u64;
-        if *read == blank[..read.len()] {
+        if piece / frame >= 3 && *read == blank[..read.len()] {
             at = next_piece(log, at, behind.end, piece as u64);
         }
     }
@@ -613,6 +617,10 @@ fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
 
 /// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
 /// EOF. When the default `next_data` returns `Errno::NOSYS`, `next_piece` returns the offset `next`.
+/// When `next_data` returns an offset, `read_at` must return zeros from the requested offset up to the returned offset.
+/// When `next_data` returns `Errno::NXIO`, `read_at` must return zeros from the requested offset to EOF.
+/// For `File`, `next_data` relies on the file system's report of holes, and its `seek` moves the file position that
+/// `try_clone` handles share. `past_zeros` and `later_commit` read at explicit offsets.
 pub(crate) trait Log: FileExt {
     fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
         Err(rustix::io::Errno::NOSYS)

@@ -14803,6 +14803,29 @@ mod a_first_block_not_as_written {
     }
 
     #[test]
+    fn over_a_log_cut_inside_a_hole_past_zeros_ends_where_the_seek_finds_no_data() {
+        use recorded::unnoted::SEEK_FAULT;
+        const END: u64 = 32 + (10 << 20);
+        let mut case = case("first-block-cut-log");
+        let path = case.file(case.path().join("log"));
+        std::fs::write(&path, [0; 9_000]).expect("make the log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the log");
+        file.set_len(3 << 20).expect("cut the log");
+        let asked = rustix::fs::seek(&file, rustix::fs::SeekFrom::Data(32 + (1 << 20)));
+        assert_eq!(asked, Err(rustix::io::Errno::NXIO), "a hole to the new end");
+        let short = Err(std::io::ErrorKind::UnexpectedEof);
+        for (fault, answer) in [(None, Ok(END)), (Some(rustix::io::Errno::INVAL), short)] {
+            SEEK_FAULT.set(fault);
+            let walked = super::super::past_zeros(&file, 32..END);
+            SEEK_FAULT.set(None);
+            let walked = walked.map_err(|error| error.kind());
+            assert_eq!(walked, answer, "a failed seek: {fault:?}");
+        }
+        case.remove();
+    }
+
+    #[test]
     fn a_page_number_that_ends_a_piece_is_judged_with_its_salt_in_the_next_piece() {
         const PIECE: usize = 1 << 20;
         let mut case = case("first-block-piece-end");
