@@ -257,6 +257,10 @@ fn child() {
                 "fault ahead of the listener" => 0,
                 _ => tod_listener_https::WORKERS,
             };
+            let count = match waiting {
+                0 => || links().len() as isize,
+                _ => open_non_sockets,
+            };
             let held = Mutex::new((0_u8, None, Vec::new(), 0_isize));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -279,11 +283,11 @@ fn child() {
                         }
                         if *clears >= 2 {
                             println!("\n@cleared full={}", full(waiting));
-                            *at_clear = open_non_sockets();
+                            *at_clear = count();
                         }
                     }
                     Stop::Written(_) if *clears >= 2 => {
-                        println!("\n@written free={}", *at_clear - open_non_sockets());
+                        println!("\n@written free={}", *at_clear - count());
                     }
                     _ => {}
                 }
@@ -299,8 +303,9 @@ fn child() {
                 let mut held = freed.lock().unwrap_or_else(PoisonError::into_inner);
                 let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
+                    // An `accept` that encounters a full table fails before reserving a descriptor slot.
                     Stop::Cleared if filled == Some(false) => {
-                        println!("\n@cleared full={}", full(tod_listener_https::WORKERS))
+                        println!("\n@cleared full={}", full(0))
                     }
                     Stop::Written(Status::Healthy) => {
                         let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());

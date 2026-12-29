@@ -78,16 +78,26 @@ service.
 
 The probes now read the link `/proc/self/fd/<number>` of each number below `TABLE`, which takes no descriptor.
 
-- `full` takes the count of waiting workers as its threshold and is true where no more numbers than that show no link.
-  A number that a waiting worker holds shows none. A case with a listener passes `tod_listener_https::WORKERS`, 8. The
-  role `fault ahead of the listener` is refused before a listener runs and passes 0, so one free number there reads as
-  a table that is not full. On Linux 6.18 with a table filled beside 8 threads in `accept`, each open was refused and 8
-  numbers showed no link. Behind one connection the number of its thread showed a link.
+- `full` takes the count of numbers that waiting workers can hold at the mark as its threshold and is true where no more
+  numbers than that show no link. A number that a waiting worker holds shows none. The roles `fault full` and
+  `fault behind a full settle` fill the table behind the start of the workers and pass `tod_listener_https::WORKERS`, 8.
+  Two marks pass 0, so one free number there reads as a table that is not full. The role `fault ahead of the listener`
+  is refused before a listener runs. The role `full at bind` fills the table behind the bind and ahead of the start of
+  the workers, so at its mark `cleared` each `accept` was refused and no worker holds a number. Its mark `stepped`
+  stands behind the release of the filling files and passes 8. The case asks for `full=false` there, and with a
+  threshold of 0 one waiting worker would give that in a table with no free number. On Linux 6.18 with a table filled
+  beside 8 threads in `accept`, each open was refused and 8 numbers showed no link. Behind one connection the number of
+  its thread showed a link.
 - `free` is the count of links to anything but a socket at the mark `cleared`, less the same count at the mark behind the
-  write. A file that the service closes in between reads as 1, also where a worker takes its number at once.
+  write. A file that the service closes in between reads as 1, also where a worker takes its number at once. In the role
+  `fault ahead of the listener`, which runs no worker, both counts hold every link, so a socket that the service closes
+  in between reads as 1 too. The threshold that a role gives `full` also chooses its count.
 - `filled` still opens files, since that is how it fills the table. The role `limited at the clear` still opens
   `/dev/null` to read its limit of 0: that limit refuses every open, and the files that stand open keep their links.
 
-The limit of this reading holds for the cases with a listener alone: up to eight free numbers read as full there, since
-a free number and a number that a waiting worker holds look the same. A worker that waits for a readable socket ahead of
-`accept` would hold no number while it waits. That is a change of the listener, and this ticket makes none.
+Two limits of this reading hold for the marks `cleared` and `written` of the roles whose workers wait there,
+`fault full` and `fault behind a full settle`. Up to eight free numbers read as full, since a free number and a number
+that a waiting worker holds look the same. In the second role `written free=` leaves each socket out, since a worker
+that accepts a connection gains one, so a socket that the service closes between the two marks reads as 0. A worker
+that waits for a readable socket ahead of `accept` would hold no number while it waits. That is a change of the
+listener, and this ticket makes none.
