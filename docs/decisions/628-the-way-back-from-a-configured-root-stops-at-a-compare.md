@@ -3,32 +3,64 @@ Area: Service
 
 Ticket 628. The runbook's page `docs/runbook/the-way-back-from-a-configured-root.md` brings a deployment from a
 configured root back to the root that it kept aside. This entry decides the rules of that page that no entry holds. A
-point is a point of the page. *Played* and *measured* are the rows of 28 December 2026 that the page gives, with their
-setting under "What was measured". A row is one run where it gives no count, and no figure is a bound.
+point is a point of the page. *Played* are the rows of an outside play of 28 December 2026 at `a61af22a016d`. *Measured*
+is one outside measurement of that day on the builds of `113fb88ee126` and `c68eefe9b67e`. The page gives both with
+their setting under "What was measured". A row is one run where it gives no count, and no figure is a bound.
 
 ## The rules
 
 - **The copy and its read back are closed ahead of any start with no configuration on the configured directory (point
   1).** An operator who cannot hold that order never makes that start. Played: the start is refused and changes
-  `spool/spool.db-shm`, and the read back against a copy taken ahead of it then ends at status 1. The rule covers a word
-  and a start of an earlier build too. Measured: the word of a build of `113fb88ee126` was refused on each of three
-  configured roots and changed six files of the spool and the record store.
+  `spool/spool.db-shm`. A read back against a copy taken ahead of it then ends at status 1. The rule covers a word and a
+  start of an earlier build too. Measured: the word of a build of `113fb88ee126` was refused on each of three configured
+  roots that the service of `c68eefe9b67e` had made, and changed six files of the spool and the record store.
 - **The configured unit is started once more, and its root drained, ahead of any resend (point 2).** Played, on roots
   stopped while one session hung: sent at once, the bundle whose session was charged had a task on both roots, 1 of 1 in
   each of two plays. Held and drained by the second start, 9 of 9 bundles were done there with 0 second tasks, in two
   plays, at the price of a second session of the bundle that hung.
 - **Four landed words are the typed read of a stopped configured root (point 3):** the pause, the start, the stop and
   `tod status`. Played: on 15 of 216 stops, all of one timing, `tod status` alone read drained while a bundle stood
-  undone. Behind the four words `pending` counted every undone bundle, 49 of 49. Where they read above 0, the operator
-  resumes the store and drains again, once. That branch was not played.
+  undone. Behind the four words `pending` counted every undone bundle, 49 of 49. The good end is `paused=yes` with
+  `state=paused`. Where they read above 0, the operator resumes the store and drains again, once, since each further
+  start can pay for a further session. The resume waits for two reads of the deployment's record: the pause is the
+  page's own, and no session can read a copy beside the data directory. That branch was not played.
 - **The way back stops at the compare (point 4).** Behind it the bodies that the compare names go to the standing unit,
   and no other. Played: without it 5 of 5 bodies held under `intake` had a task on neither root, in four rows, and 3 of
   3 bundles whose answer the sender had not read were handled twice, in two rows. With it both counts were 0. No row
-  tells of a body whose sender read no answer and whose id holds no done task, or of a cancelled task: their ids go to
-  whoever owns the deployment, who decides on them.
+  tells of three kinds: a body for which its sender read neither 202 nor 400 and whose id holds no done task, a
+  cancelled task, and the bodies of an id that stands under both sources of the configured root. Their ids go to whoever
+  owns the deployment, who decides on them.
 - **The configured root ends paused, with its unit stopped (point 5).** Played, in two plays each: with the root not
   paused one start by hand ran 3 of 3 bundles that had gone to the standing root and charged each, and with the root
-  paused the unit ran none in about 54 s.
+  paused the unit ran none in about 54 s. The unit stays off at a boot too. What kept the standing unit off is lifted
+  behind the compare alone, since a boot ahead of it would serve that root too early.
+
+The page holds further rules, each with its reason. None rests on a played row:
+
+- **The deployment's record answers ahead of the first stop ("The state").** Who makes the compare, what stops and holds
+  back each sender, what keeps each unit off at a boot, who owns the root kept aside and what a session can read. A
+  record that is silent then stops the operator while the configured unit still serves.
+- **The standing unit has no `TOD_PROJECTS` ("The state").** A start with that name and none of the nine is refused
+  (`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
+- **A pause that someone else set ends the page (points 2 to 4).** The word prints it ahead of the page's own pause and,
+  on the root kept aside, ahead of its start. Whoever set it decides on its end.
+- **A host restart ahead of the standing unit's start stops both units.** Behind that start it stops the new unit alone,
+  since the standing unit then serves.
+- **A start refused ahead of any copy leaves the copy allowed (point 1).** The copy then holds the root as that start
+  left it, and the read back compares it with that same root.
+- **The operator sets a longest wait for the drain and goes on with the copy at its end (point 2),** also where nothing
+  reads the health document. No row bounds the wait, and the typed read of point 3 counts what is left.
+- **No copy is laid on the way back (point 2).** A laid copy lacks the tasks done since it was taken, so the compare
+  would send their bodies a second time. This limits the way back alone.
+- **`state=stale` is no answer of the typed read (point 3).** It hides a pause that was lifted and a take-in that failed
+  (`SourceState::of`, `crates/tod-kernel/src/operator/status.rs`; read in the code). A sound root reads so more than
+  60 s behind its last check, so the operator takes the start, the stop and the word once more.
+- **The stop and the root kept aside are read again behind the compare (point 4).** No time bounds the stop. A start of
+  the new unit in it can take a body in that stands in no compare, and undone work of the root kept aside would run
+  outside the compare.
+- **A sender runs again only where the record shows that it holds back the bodies not to be sent and those not yet
+  decided (point 4).** A sender sends an event again until it has read 202 or 400
+  (`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`).
 
 Two rules stand in fixed words:
 
@@ -51,4 +83,7 @@ Both stand in `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.
 - The drain is read on `triage` alone. At `1fd9b06ac0a4` the door and the worker send and receive bundles under
   `triage`, also on a root that holds projects (`605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   A build whose door appends under a project's source needs that source in the drain too. No play held such a root.
+- A session's unit hides the data directory and no copy beside it, and a session can read every other file that the
+  service's user can read (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`). The page asks the
+  deployment's record for the place of each copy and gives no command that moves one. No play ran a session's unit.
 - The rows show what those plays read. They do not show that a way back loses or doubles no delivery.
