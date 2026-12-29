@@ -34,3 +34,36 @@ its writer sent, and its verdict `Fault::Long` is lost.
 The case unlinks the name `pipes/operator` and makes a new pipe there ahead of each writer. An earlier `cat` keeps the
 pipe that it opened, and the name gives the new one. The stand-in's text, `OPERATOR_BOUND` and every expected value stay
 as they were.
+
+**The retrieval playback refuses a call past `u32::MAX`.** `Play::call` of `crates/tod-core/src/ports/retrieval.rs`
+draws a request id from the case's place, shifted left by 32 bits, plus the count of the case's calls. Call
+`2^32 + 1` of case 1 had the id of its call 1. `Play::call` now panics with `the playback's request ids hold no further
+call` ahead of the draw where the count passes `u32::MAX`, so the ids of a playback are distinct. Each call up to that
+bound keeps the id that it had. The other form gives the count more bits and changes every id, so it is not taken.
+
+This part gives a new end to sentences of `645-what-the-mutation-runs-of-ticket-645-added.md`, which keeps its bytes. The
+first passage is on `Play::call`:
+
+> For `1052:51` as `^`, `playback_keeps_the_case_bits_when_the_call_ordinal_reaches_bit_32`
+> sets the count to `2^32 - 1` at place 1, then makes one call. The code gives `2^32`; the mutant gives 0.
+> The case count is bounded, but the number of steps per case is not. At call `2^32 + 1` the unchanged suite
+> reuses the first request ID of case 1. The ignored test
+> `playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32` reproduces that separate defect.
+> By scope item 8 of the ticket, the reuse, at line 1052 of `crates/tod-core/src/ports/retrieval.rs`, is a defect of
+> landed code and becomes a ticket of its own, and the test stays ignored until that ticket makes it a case that runs.
+
+- The row `1052:51` as `^` is gone, since the draw adds and holds no `|`. The tool's rows of the new operator are `+` as
+  `-` and `+` as `*`, and `playback_keeps_the_case_bits_when_the_call_ordinal_reaches_bit_32` fails both. That case now
+  sets the count to `2^32 - 2` at place 1, makes call `2^32 - 1` and requires `(1 << 32) | u32::MAX`.
+- Ticket 663 is the ticket of its own. `playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32`
+  runs. It sets the count to `u32::MAX` and requires the panic at the next call.
+- The tool's rows of the refusal are `>` as `==`, as `<` and as `>=`. The first two fail the case of the refusal, and the
+  third fails the case of the last call.
+
+The second passage is on the counts of two runs:
+
+> In the run at `87aa8cf28bca` the missed mutants are the 19 equal builds and the 2 limits of this entry and no
+> other, and each of the 32 rows with a case is caught; the earlier run read 20 equal builds and 31 cases, since the row
+> `1052:51` as `^` of `Play::call` took its case between the two runs.
+
+It stands as the record of those two runs. A run from this change on lists no such row.
