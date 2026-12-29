@@ -187,10 +187,10 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
   run the command again. Behind a copy that ended so, type `quit` in the flush session, and open a new one ahead of the
   next copy. Where `fuser` with root's rights names no process, a `test` ended the command, or the holder has ended since.
   Where `<data>` is no directory, set both names to the values that you wrote down. Where the copy's name stands already,
-  set a new `at` and write it down. Then, and where neither is so, run the command again once. At the same end again, stop
-  (this one retry was not played).
+  set a new `at` by the command of "Set the names", which sets both names, and write both down. Then, and where neither is
+  so, run the command again once. At the same end again, stop.
 - **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
-  `at`.
+  `at` by the command of "Set the names".
 
 The test stands ahead of `flock` because status 0 proves the lease only where the path is the data directory itself. At
 an absent name in a directory that stands, `flock` makes an empty file, runs the command with no lease and ends at status
@@ -240,7 +240,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
    Good end: status 0 with the one line `ok`. Any other answer at status 0, and status 11 behind the good end of the first
    command of step 4, is a failed check. Status 1 with no line: as at step 3. `database is locked`: the act of step 4 for a
-   busy file, its one retry among them, with this check in the place of the statement. Any other end: stop.
+   busy file, its one retry among them, with this check in the place of the statement. Beside a program that held the store
+   exclusively the check ended at status 5 with `Error: in prepare, database is locked (5)`. Behind the read of the holders
+   and the end of that program, which the operator had started, it printed `ok` (played). Any other end: stop.
 
    This check counts above the rest: in measured runs it alone told a wrong act that `tod status` and a start read as
    sound. `PRAGMA quick_check;` does not stand in its place (measured). On a sound store the check prints nothing until it
@@ -289,7 +291,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db"
 
-  At the line that names one, with that file's path in both places (not played):
+  At the line that names one, with that file's path in both places (not played). Where no line named one,
+  `<data>/records/store.db` stands there, as the play at `92a9c3140e05` typed it:
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
@@ -297,17 +300,26 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     or the start again.
   - **No row names one, a start ended with `hold the live spool failed with code 0`, and the name `spool/spool.lock` is
     absent:** that is the second cause of that line. No line of these pages and no code gives a command for that read alone:
-    look for `spool.lock` in a listing of `<data>/spool` (not played). The listing alone decides: the name is absent where
-    the listing ended at status 0 and shows no entry of that name, a link among them. A line of `fuser` that the name does
+    look for `spool.lock` in a listing of `<data>/spool`. The listing alone decides: the name is absent where the listing
+    ended at status 0 and shows no entry of that name, a link among them. A line of `fuser` that the name does
     not exist does not decide it, since `fuser` follows a link and prints that line for a link with no target too (PSmisc
-    23.4, on a path outside a root). No read of the holders ran on such a root. The remedy is a new empty file of that name,
-    a regular file of mode 0600 with no second hard link
+    23.4, on a path outside a root). No read of the holders ran on such a root. At this row the status of `systemctl start`
+    tells nothing, and the health file and the unit's lines do: with the file absent it ended at status 0 under a unit with
+    `Restart=on-failure`, and the program ended at status 1 about 5 s later with this line (played).
+
+    The remedy is a new empty file of that name, a regular file of mode 0600 with no second hard link
     (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`), which
-    belongs to the user that the service runs as. No line and no code gives the command that makes it. Make it with the
-    unit stopped, and run the start again. At the same line again, stop. The remedy rests on one root
-    (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
+    belongs to the user that the service runs as. Make it as that user, with the unit stopped (played once):
+
+        : "${data:?}" && ( umask 077 && set -o noclobber && : > "$data/spool/spool.lock" )
+
+    Good end: status 0 with no line. The play read the file back as a regular empty file of mode 600 with one link, the
+    service's user as its owner. At any other end, stop. Then run the start again. Good end: the start enters, and the
+    health file reads `healthy` twice by step 7 (played). At the same line again, stop. The remedy was decided on one root
+    (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`), and the root of the play at
+    `92a9c3140e05` is a second.
   - **No row names one, in every other case,** a `spool.lock` that stands among them, as a file or as a link: the holder can
-    have ended. Run the word or the start again once (not played). At the same line again, stop. Leave a `spool.lock` that
+    have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
     was read with the name absent alone.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
@@ -379,6 +391,10 @@ Good end: status 0 with the path. The files and directories are those that a sta
 `crates/tod/src/serve/setup.rs`). Write down when the copy was taken: the arrivals since then are the loss. At any other
 end the path is wrong or the copy lacks a part: correct the path and run the command again, or stop.
 
+Where that copy holds no `spool/spool.lock`, as a listing of its `spool` shows, keep the copy as it was read. The new empty
+file is made on the root that is to start, ahead of that start: behind act 3, by the command of step 5, so that the flush
+of act 4 covers it (not played).
+
 Where `xfs_info` on the mount point of `<data>` prints no `reflink=1` (step 3), or `df "${data:?}" "$copy"` prints two
 filesystems in its first column, act 3 writes every byte. There see first that `df -h "${data:?}"` shows more room than
 `du -sh "$copy"` takes, and stop where it does not, with nothing changed (not measured). The room can still run out, so
@@ -446,10 +462,10 @@ The acts' own statuses and the mark tell two ends of a failed laying, and nothin
 stopped ahead of the three logs leaves a root that reads sound, starts healthy and lacks the keys answered ahead of the
 copy. A copy that landed inside the standing data directory leaves the service on the directory that was to be replaced.
 
-Where a start came inside a laying all the same, the mark was absent. Stop the unit, set a new `at`, and run the five acts
-again, the read of the holders among them, with `$data-answered-$at` in both places of `$data-moved-$at`, so that act 2
-prints that path to record: the keys that this start answered stand in that directory, so keep it. Where the mark stands,
-it refused the start and no such start came: go on by the statuses of the acts.
+Where a start came inside a laying all the same, the mark was absent. Stop the unit, set a new `at` by the command of "Set
+the names", and run the five acts again, the read of the holders among them, with `$data-answered-$at` in both places of
+`$data-moved-$at`, so that act 2 prints that path to record: the keys that this start answered stand in that directory, so
+keep it. Where the mark stands, it refused the start and no such start came: go on by the statuses of the acts.
 
 **Behind act 5, and ahead of step 7, read the laid root.** Run the word first:
 
@@ -560,7 +576,7 @@ on to step 7: a start or a resume waits for the reconciliation.
 
 ## 7. The start
 
-    from=$(date '+%F %T') && echo "$from" && systemctl start <unit>
+    from=$(date -u '+%F %T UTC') && echo "$from" && systemctl start <unit>
     : "${data:?}" && cat "${data%/*}/health.json"
     systemctl show -p MainPID <unit>
 
@@ -613,11 +629,10 @@ that its restart policy launched. If you cannot attribute a line that would chan
 the refusal is the newest that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`. Behind
 step 5, read it as step 5 says; a failed check then takes steps 1 and 6.
 
-`from` names no zone. So in the hour that a clock repeats at the end of summer time this window can open an hour off.
-Opened early, it holds the lines of an earlier start. Opened late, it lacks lines of this one. In one zone `systemd` 252
-took such a time as the earlier of the two (`systemd-analyze timestamp`; not played at a start). In that hour read the
-lines with `-o short-iso`, and count only those from this start on. Where you cannot tell which they are, stop: such lines
-are no ground for step 6 and none for `systemctl reset-failed`.
+`from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
+a start), and on a host whose zone is UTC the play at `92a9c3140e05` read the same three lines of one start by it and by
+`date '+%F %T'`, the form that was played through. Where you cannot tell which lines are those of this start, stop: such
+lines are no ground for step 6 and none for `systemctl reset-failed`.
 
 Where the lines of this start hold no refusal and a line of the manager ends with
 `Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
@@ -901,6 +916,14 @@ was the play's test program over the service's entry, with no root's rights.
   file, which was read every 50 ms. Behind each start the sink held its 300 lines and the health document read `pending` 0
   for `triage`. Unread: a log near the 256 MiB that a start walks, a look still held when the unit starts, and the spool's
   log.
+- **The pages played again (steps 1 to 7).** Played at `92a9c3140e05` by an outside operator, on the default release
+  build of the merge base `1fd9b06ac0a4`, which starts no session: one host, XFS with `reflink=1`, one unit of the
+  user's manager with `Restart=on-failure`, a fresh root fed 445 posts, no root's rights, one run a row. Of 234 acts 208
+  ended at the good end and 26 at another worded end. The read of the holders ended at status 0 in both forms beside a
+  plain holder, and at status 1 with no line beside a holder in a private user namespace. The one retry behind a read that
+  named no process was run at steps 3 and 5. One start beside a holder ran five times, each run refused. The next was at
+  the start limit, and the one behind `reset-failed` read `healthy` twice. The command of step 5 made `spool/spool.lock`,
+  and the start entered. `tod status: the stores did not open` was read under the mark and with the data directory absent.
 
 **Not measured:** the longer text of `index`, the longer text of `tail` behind a real fault of a volume, a refusal that
 says that a store's log does not stand on the
@@ -915,17 +938,16 @@ code; the two lines behind that list, on the spool's log and on the record store
 `s10_each_word_and_a_start_refuse_a_log_with_commits_behind_a_failing_frame` (`crates/tod/tests/serve.rs`), and whose
 forms at `tod replace-spool` are read in the code alone; the text with code 5 in step 5, which rests on a case of the
 spool's adapter
-beside a holder, the operand `spool.db` of the two `fuser` commands there, and the second of the two; in step 5 too the
-listing that looks for `spool.lock`, the one retry where no row of the read of the holders names a process, as in steps 3
-and 4, and the read of
-the volume's room at a refused write with its two ends; any read of the
+beside a holder, the operand `spool.db` of the two `fuser` commands there, and the second of the two at a line that names
+a file; the one retry of step 4 and that of `the-replacement-word.md` where no row of the read of the holders names a
+process; in step 5 too the read of the volume's room at a refused write with its two ends; any read of the
 holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
 the stress stage's synthetic feed; a pair made with the page count alone moved, which would show what sorts the
 statement's ends after a laying by hand; a volume that is full in fact; a start with no trust anchor; a crash between the
 copy and the sync; a writeback failure during copying, which the flush session is there to tell; a file system that
 shares no blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by
-reference; a copy laid from another volume; the end `database is locked` of steps 4 and 5, which is read in SQLite's
+reference; a copy laid from another volume; the end `database is locked` of step 4, which is read in SQLite's
 documents; the ends at which steps 4 and 5 stop, which are read from what each command needs, but for status 2 of check
 2 and the refused writes at check 3; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit;
 a host restart inside the
