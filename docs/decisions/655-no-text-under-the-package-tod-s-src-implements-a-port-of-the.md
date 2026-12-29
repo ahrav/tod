@@ -11,18 +11,36 @@ with or without a path, and asks the crate for passing conformance cases of each
 
 The test target `no_port_impl` of the package holds the rule. At its run it reads the ports from the core's files,
 then each file under `crates/tod/src`, at every depth, as text. It fails with the file and the line of each text of
-the form, of each such trait, and of each path attribute whose value holds `..` or opens with `/`. The last find
-is waived where the line opens with `#[path = "` and ends with `]`, and `#[cfg(test)]` stands among the attribute lines
-of its item, so a path attribute brings a file from outside `src` into a test build alone. Among the roads outside the
-case's rules are an `include!` of a file from outside `src`, a port that a `use` line brings in under another name, and
-a port's name that a macro's caller gives. `src` holds none of the three.
+the form, of each such trait, and of each path attribute whose value holds `..` or opens with `/`, where the text
+shows them. The last find is waived where the trimmed line opens with `#[path = "` and ends with the `]` that closes
+the attribute, and the exact line `#[cfg(test)]` stands in the unbroken run of attribute lines directly above or below
+it. A line of that run opens with `#[` and ends with the `]` that closes it. A comment, an empty line and an attribute
+wrapped over several lines each end the run, and the find then stands, even where `#[cfg(test)]` belongs to the same
+item. A path inside `cfg_attr` is never waived.
+
+Among the roads outside the case's rules are an `include!` of a file from outside `src`; a port that a `use` line
+brings in under another name; a port's name or a path that a macro's caller gives; a port's name as a raw identifier;
+a comment between the words of the form, and a line comment or a string that goes on from one line to the next between
+them; the sign `>` as a character or inside braces in the generic list of the form; a path attribute whose value is
+written with escapes, or that holds a comment ahead of its value; an inner path attribute, `#![path = ...]`; a line
+`#[cfg(test)]` inside a string beside the path; and a comment with a lone quote in an attribute wrapped over several
+lines. To find them the case would have to parse Rust. The rule holds for each of them all the same, and `src` holds
+none. A whole text of the form inside a comment is a find.
+
+The target also fails where a `pub trait` under `crates/tod-core/src/ports/` holds `Send` and `Sync` among its bounds
+and is declared in another form, such as `pub trait <Name>: Sync + Send`, since the three rules would pass over it. The
+remedy is to declare it in the form above. The case is silent on a trait that lacks one of the two bounds, that is not
+`pub`, that is `unsafe` or that a macro declares. The target reads the ports from the core, so its own file holds no
+port's name. A new port whose name stands in that file by chance turns a case red, and the remedy is to reword the file.
 
 The package's port wrappers for tests stand under `crates/tod/tests`, as "A file under the package tod's tests/
 implements the destination port" (`62-a-file-under-the-package-tod-s-tests-implements-the-destinat.md`) has it,
 whether a test target or a unit module of `src` reaches them. The unit modules' wrappers stand in
 `crates/tod/tests/support/`, a directory with no `main.rs`, so Cargo makes no target of it. The source file whose
-unit cases use a wrapper loads its file as the test-only module `doubles`. The wrappers, the fields that the unit
-cases name, the enum `Fault` and the function `away` are `pub(super)`, and no other item changes its visibility.
+unit cases use a wrapper loads its file as the test-only module `doubles`: `src/drill/world.rs` loads
+`drill_world_doubles.rs`, `src/triage/inputs.rs` loads `triage_inputs_doubles.rs`, and `src/serve/projects/tests.rs`
+loads `projects_doubles.rs`. The wrappers, the fields that the unit cases name, the enum `Fault` and the function
+`away` are `pub(super)`, and no other item changes its visibility.
 
 Nine texts of the form stood under `crates/tod/src` ahead of this decision:
 
@@ -38,14 +56,16 @@ Nine texts of the form stood under `crates/tod/src` ahead of this decision:
 | `Unscanned`, `RecordStore` | `triage/inputs.rs` | `tests/support/triage_inputs_doubles.rs` |
 | `Draws`, `Entropy` | `serve/projects/tests.rs` | `tests/support/projects_doubles.rs` |
 
-The production form is the first row. `tod load` reads an operation's draws from the random device ahead of the
-operation, so a device that ends or fails ends the load as `workload` with that operation not started. `Draws`
-holds the prepared bytes as a shared queue that implements `std::io::Read`, and the entropy that the set-up and the
-service's ports take is `tod_host_os::OsEntropy` over that queue, whose conformance cases hold a draw as 16 bytes of
-its device in order. A draw that was not prepared panics with that adapter's `SHORT_READ`. Four other forms were
-weighed. `OsEntropy` over the device itself panics inside an operation where the device ends. `InMemoryEntropy`
-draws by seed, so two loads of one seed would take the same draws, and the random part of their ids would be equal. A
-type of `tod-host-os` that implements the port adds a type and its conformance case for what the queue does over the
+The production form is the first row. `tod load concurrent` reads an operation's draws from the random device ahead of
+the operation, so a device that ends or fails ends that load as `workload` with that operation not started. The loads
+`burst`, `growth` and `recovery` draw by seed and hold no `Draws`. `Draws` holds the prepared bytes as a shared queue
+that implements `std::io::Read`, and the entropy that the set-up and the service's ports of `load concurrent` take is
+`tod_host_os::OsEntropy` over that queue, whose conformance cases hold a draw as 16 bytes of its device in order. A
+draw that was not prepared panics with that adapter's `SHORT_READ`. That text names the random device, and the cause
+is a count passed to `prepare` that is below the draws of the operation. Four other forms were weighed. `OsEntropy`
+over the device itself panics inside an operation where the device ends. `InMemoryEntropy` draws by seed, so two runs
+of `load concurrent` with one seed would take the same draws, and the random part of their ids would be equal. A type
+of `tod-host-os` that implements the port adds a type and its conformance case for what the queue does over the
 landed adapter. A queue of whole draws that hands one draw a read is right only while the adapter asks 16 bytes in one
 read.
 

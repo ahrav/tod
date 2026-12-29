@@ -1,3 +1,6 @@
+//! `crates/tod/src/triage/inputs.rs` loads this file as the test-only module `doubles`. See
+//! `docs/decisions/655-no-text-under-the-package-tod-s-src-implements-a-port-of-the.md`.
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tod_core::port_error::{PortError, PortErrorKind};

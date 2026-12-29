@@ -172,8 +172,9 @@ mod workloads {
     struct Draws(Arc<Mutex<VecDeque<u8>>>);
 
     impl Draws {
-        /// `prepare` fills the queue up to `count` draws of 16 bytes. If the device falls short, `prepare` truncates
-        /// the queue to its earlier length and returns `Word::Workload`.
+        /// `prepare` fills the queue up to `count` draws of 16 bytes. `OsEntropy::next_u128` panics with `SHORT_READ`
+        /// when `Draws` holds fewer than 16 bytes. If `read_exact` fails, `prepare` truncates the queue to its earlier
+        /// length and returns `Word::Workload`.
         fn prepare(&self, device: &mut impl io::Read, count: usize) -> Result<(), Word> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
             let (len, bytes) = (draws.len(), count * 16);
@@ -585,6 +586,38 @@ mod workloads {
             assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
             case.remove(&[kept], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");
+        }
+
+        #[test]
+        fn the_set_up_and_the_steps_draw_from_the_prepared_queue_alone() {
+            use super::{Load, Record, RecordKind, RecordStore, Word};
+            use super::{cursor, host_clock, private, removed, set_up_from, steps_from};
+
+            let device = |draws| (1..=draws).flat_map(u128::to_le_bytes).collect::<Vec<u8>>();
+            let drawn = |id: [u8; 16]| u128::from_be_bytes(id) & ((1 << 80) - 1);
+            let binary = std::env::current_exe().expect("the test binary");
+            let case = Scratch::new(binary.parent().unwrap(), "load-queue-wired").unwrap();
+            let dir = private(case.path()).unwrap();
+            let run = Scratch::new(&dir, Load::Concurrent.name()).unwrap();
+            let setup = std::io::Cursor::new(device(2));
+            let opened = set_up_from(run.path(), &host_clock(), setup).unwrap();
+            let found = cursor(&*opened.records).unwrap();
+            assert_eq!(drawn(found.scope.to_bytes()), 2);
+
+            let draws = 1 + 2 * crate::serve::run::PAGE.get() as u128 * 8;
+            let result = steps_from(&opened, std::io::Cursor::new(device(draws)));
+            assert_eq!(result, Err(Word::Workload));
+            let events = opened.records.scan(RecordKind::Event).unwrap();
+            assert!(!events.is_empty());
+            for event in &events {
+                let Record::Event(event) = event.record() else {
+                    panic!("{event:?}");
+                };
+                assert!((2..=draws).contains(&drawn(event.id.to_bytes())));
+            }
+            drop(opened);
+            removed(&run, found.compartment).unwrap();
+            case.remove(&[], &[case.path().to_owned()]).unwrap();
         }
 
         #[test]
