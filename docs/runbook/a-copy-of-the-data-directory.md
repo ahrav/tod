@@ -5,6 +5,7 @@
 A whole copy of `<data>` is to be taken. For the deployment's own copy, which step 6 asks for, and for the copy ahead of
 a start that raises the record store (`a-first-start-that-raises-the-record-store.md`), take points 1 to 3. For the data
 directory of a new root, take point 4, which says when to take the first three. Points 5 and 6 are rules for every copy.
+A whole copy holds the three stores, `records/`, `blobs/` and `spool/`, and the file `sink.jsonl`.
 
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status*, *the read of the holders* and *stop*. *The first
 procedure* is `a-start-refused-by-the-word-rows.md`, and *step N* a step of it.
@@ -43,6 +44,10 @@ it before then. These lines give no other way to take a copy:
   stop. A word or a start of an earlier build on that root empties the spool's log all the same. A later refusal of the
   build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by then the spool's log
   is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file keep their bytes.
+- Behind a refusal that ends with
+  `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
+  `crates/tod/src/serve/wire.rs`) the word had changed files of the three stores ahead of the line (measured with the
+  words of `1336a6f62aa1` and `c68eefe9b67e`). A copy taken then is not the copy as the refusal met it.
 
 ## 2. The copy
 
@@ -53,6 +58,16 @@ Take the flush session, the room check, the command and its ends from step 3, as
 Finish the flush ahead of point 3. Where the flush ended in an error, was cut or was not read, record the copy as
 discarded (point 5) and stop, as step 3 says: no later flush, read back or start makes up for it. A later try is a new
 copy with a new `at`.
+
+The copy carries the spool's lock file:
+"A copy of a spool directory carries `spool.lock` or a new empty file of that name."
+(`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`). The command does not copy a root that a
+service holds: it ends at status 1 with no line, as step 3 says. For `rsync -a` and `tar` these lines give no command;
+"What was measured" holds the rows of their copies, taken with no lock under a running service.
+
+A copy or a backup of a few hundred megabytes, written on the service's volume while the service is up or left unflushed
+at its start, held up its posts: the longest took 0.4 to 1.3 s, in three rows of one run each. Those rows rest on one
+size, one host and one volume, on a build that is not the shipped binary, and their cause is not traced.
 
 The copy stands beside `<data>` on the same volume, so a loss of that volume takes both. A deployment can name another
 place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3) the copy can
@@ -83,6 +98,9 @@ Write into the deployment's record, for step 6: the two ends of point 1, the sta
 its flush, and the end of this command with its time. For as long as the copy is kept, write down there each `tod pause`,
 `tod resume` and `tod cancel` said since the copy, one that the running service took too, with its time, its end and the
 task id of a cancel. Where none was said, write that down: step 6 needs the cancels and whether the store was paused.
+For each cancel write down too the time of the arrival whose task it names. No landed line gives a command that reads
+that time: take it from the deployment's record of the sender, or write that none is known. Step 6 reads the time by the
+rule that ticket 629 words there; while step 6 holds no such rule, its stop at `no task stands at the id` stands.
 
 Keep the copy as it was read. Say no word of `tod` on it and start nothing on it, since a word can rewrite its files
 (step 3). Write down anything else that wrote to it: from then on it is not the copy that step 6 asks for. No landed line
@@ -100,7 +118,7 @@ raise that is point 4 of the page of the raise: go there. Otherwise run the `tod
 landed line gives a command to identify that executable. Read its absolute path from the deployment's record of the unit
 configuration loaded by the manager. If the record does not identify it, stop. Use that path in place of `tod` below:
 
-    env -u TOD_FRONT_FOR tod status "$data"
+    env -u TOD_FRONT_FOR tod status "${data:?}"
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
@@ -198,6 +216,9 @@ this start" of step 7.
 A copy taken under a running service is discarded, whatever `tod status` reads on it, and so is one that points 2 to 4
 discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its mark stays.
 
+A set of clones by reference of a running root is such a copy. The word of `c68eefe9b67e` refused 139 of 363 such sets by
+the line of point 1 that names the acknowledged position, and 0 of 32 in another row ("What was measured").
+
 The stop ahead of the copy is the one guard of the copy, its flush and its read back. The lease of the command keeps the
 service and a word of `tod` off while `cp` runs, and no other program (step 3).
 
@@ -213,6 +234,11 @@ Where a line holds `are not of one life` and the first procedure leads to step 6
 copy: step 6 as it stands, behind the stop of point 3. No file of a store is moved or removed by hand. No file of a copy
 is laid into a data directory that stands. Status 0 behind a put-back says nothing of the blob store where single files
 were laid.
+
+A copy is written to a name that is absent, as the commands of points 2 and 4 test. A second pass onto an earlier copy is
+no copy unless the tool removes what the source lacks: `cp`, `tar` and `rsync -a` remove no file of the directory that
+they write into. The earlier copy's log and index then stand beside the later main file, and the word and the start
+refused 36 of 36 such directories (measured). These lines give no command for a second pass.
 
 ## Cleanup
 
@@ -265,6 +291,17 @@ play". A row is one run where it gives no count:
 - **The removal of a copy aside (Cleanup): 1 act, good.** The operand of `flock` and of `rm` was the recorded path, typed
   out.
 
+*The third play:* ten command lines of this page, played twice at `1333f162246f` on one host with XFS, in a unit of the
+user's manager with no root's rights. One run a row, and no figure is a bound:
+
+- **The ten ended as stated, 10 of 10.** "Set the names"; the read of the holders of point 1; the copy of point 2; the
+  read back and the word of point 3, whose `"$data"` held no guard then; and of point 4 the name of `new`, the `mkdir`
+  line, the copy, the read back and the `rmdir` of the mark. The read back run again behind the first word ended at
+  status 1 on `spool/spool.db-shm`.
+- **Left unplayed:** the flush session on `$new/var/tod`, where `sync -f` ran in its place; the unit of the new root, its
+  step 1 and its start; "Which root serves"; points 5 and 6; a root with a holder; a read back at status 1 ahead of any
+  word; root's rights; a root of a size where the read back takes seconds.
+
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.
 
@@ -282,7 +319,43 @@ ran the service's library entry by a test program of their own.
   healthy with 40 of 960 named blobs absent and no line. The first procedure's row "Five failed layings", at
   `7ca134c7b9d6`.
 
-**Not played:** the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`; a read of the holders with root's
-rights; a host restart; a kill; a refusal at the word of point 3, one that holds `are not of one life` among them, and the
-acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read
-back on a fed root; the room that a kept copy by reference takes later.
+*Measured on 28 December 2026:* outside measurements on one host (aarch64, XFS with reflink) with no unit, each at the
+commit that it names. A test program of the measurement ran the service's library entry, but where a row names another
+program. One run a row, and no figure is a bound:
+
+- **Copies by other tools under a running service (point 2).** The torn copies here are of tools run with no lock. At
+  `1336a6f62aa1`, 8 of 68 copies by `rsync -a` read status 0 and started with 30 or 244 events left pending for good,
+  their payload in no blob file of the copy, and 0 of 184 by `cp` and `tar` did. `rsync` reads `blobs/` ahead of
+  `records/` and `spool/`. At `c68eefe9b67e`, of 388 copies by `cp -a`, `rsync -a` and `tar` that the word passed, 46 held
+  a confirmed operation whose line the copied sink lacks, since each reads `sink.jsonl` ahead of the stores.
+- **The command of point 2.** At `a61af22a016d`, on a build with the feature `agent`, each root once. On a root with a
+  running service it ended at status 1 on the lock, opened 0 files of the data directory and made no directory. On a
+  stopped copy of a root whose service was configured for the agent and was killed, it carried all 19 names with equal
+  types, sizes and sums, an empty log and `spool.lock` among them. Unread: the command while a service starts or stops
+  under it, and a volume that does not honour the lock.
+- **What a copy cost the posts of a service (point 2).** At `a61af22a016d`, three rows. A scratch program called the
+  service's library entry with a made client, on an engine that calls `fdatasync` at a main file's sync and at a log's; it
+  is not the shipped binary. One XFS volume; a root of 352,340 events under 64 posts a second of 512 bytes; the kernel's
+  write-back at an expiry of 30 s; a file of 350,842,880 bytes, whole in the page cache, copied with no reflink to the
+  service's volume outside its root. Every post was answered 202.
+  - A copy left unflushed 9 s ahead of a start: posts waited from about 35 to 37 s behind the copy, 66 of them over 100 ms,
+    the longest 396.4 ms.
+  - A copy alone beside the service: posts waited from 34.1 to 35.7 s behind the copy, when the kernel flushed it, 61 of
+    them over 100 ms, the longest 461.4 ms. No post took over 11 ms in the 34 s between.
+  - A copy with a sync on it: inside the sync of 1,691 ms, 27 posts took over 100 ms, the longest 1,277.3 ms.
+  - Unread: another size; a copy under a lowered I/O class or to a second file system; which sync of the service waits.
+- **Clones by reference of a running root (points 1 and 5).** At `c68eefe9b67e`, on a root whose service was configured
+  for the agent, the word refused 139 of 363 sets by the line of point 1 that names the acknowledged position. The spool
+  stood 1 to 6 positions ahead, and 9 in one set, and the word had changed eight or nine files of the three stores ahead
+  of the line. At `1336a6f62aa1`, on two copies by `rsync -a`, the word had played the three logs into their main files
+  ahead of that line. Of 32 sets taken by `cp -a --reflink=auto` under a service of `1336a6f62aa1` with no configuration,
+  at a slower take-in, the word of `c68eefe9b67e` refused 0.
+- **A second pass onto an earlier copy (point 6).** 38 roots, each once, with the word and the starts of `1336a6f62aa1`;
+  the service under the first pass was of that commit on 21 roots and of `113fb88ee126` on 17. A second pass of `cp`,
+  `tar` or `rsync -a` left the earlier copy's log and index beside the final main file, and the word and the start refused
+  36 of 36. `rsync -a --delete` left 2 of 2 whole.
+
+**Not played:** the lines of points 1, 3, 4 and 6 that changed behind `dc315488ed94`, but for the ten command lines of the
+third play; a read of the holders with root's rights; a host restart; a kill; a refusal at the word of point 3, one that
+holds `are not of one life` among them, and the acts behind it; a pause, resume or cancel at status 0; a bad end of the
+flush or of the room check; the time of a read back on a fed root; the room that a kept copy by reference takes later.
