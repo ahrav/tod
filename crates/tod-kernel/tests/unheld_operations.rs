@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore,
 };
@@ -126,6 +127,12 @@ fn the_read_lists_each_noted_operation_of_a_pending_task_that_no_outcome_settled
     assert_eq!(alerts, listed);
     assert_eq!(world.sources_read(), reads + 1, "one read of the sources");
     assert_eq!(world.rig.kernel.unheld_alerts(), Ok(listed));
+    let pending = IndexEntry::PendingSource(source);
+    world
+        .store
+        .fail_read_of(pending, PortErrorKind::Unavailable);
+    let failed = world.rig.kernel.status();
+    assert_eq!(failed, Err(KernelError::Unavailable));
 }
 
 #[test]

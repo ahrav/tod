@@ -75,7 +75,7 @@ last. While the list holds an alert and the file's last write reads `healthy`, t
 - *One reason.* Where the file reads `unhealthy` or `starting`, the document reads the file's word and reason.
 - *The word follows the read.* It starts at the first read behind the first refused dispatch, or at the first pass of a start
   over a root that holds the note. It ends at the first read behind the settle or the cancel. It trails by a period,
-  the pass under way and one idle wait of 5 s, and by one more period for each failed read. `tod status` reads the state at
+  the pass under way and one idle wait of 5 s, and by as much again for each failed read. `tod status` reads the state at
   once.
 - *A read that fails keeps the document's last word.* A failure that quarantines the store's handle ends the loop as any store
   fault does, and the file and the document then read `unhealthy` with `stores`.
@@ -97,8 +97,8 @@ whose payload is not held". The kind of the line is `unheld`. The words are one 
   events; for each bound task one read of it and one paged read of its operations; a note's read for each of those stored
   `Intended` or `Dispatched`; in the loop, a read of the source index. No time is measured.
 - The alert tells a dispatch that was refused. It reads no payload, so an operation that no run has tried to send is a matter
-  of ticket 653's check alone. An operation whose payload came back stays listed until a dispatch settles it or its task is
-  cancelled. A step or a registration refused for an event's payload raises nothing here.
+  of ticket 653's check alone. The return of the payload alone takes no operation off the list. A step or a registration
+  refused for an event's payload raises nothing here.
 - The put of the text and the commit of the note are two acts. Where the commit fails, the text can stand in the blob store
   with no note that names it. The next refusal puts the same bytes again.
 

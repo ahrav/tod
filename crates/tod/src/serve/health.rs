@@ -680,36 +680,19 @@ mod tests {
             refused_verified: 0,
             passes: 1,
         };
-        let words =
-            |status: &str, reason: &str| format!("\"status\":\"{status}\",\"reason\":{reason},");
-        let healthy = words("healthy", "null");
-        let rows = [
-            (None, None, words("starting", "null")),
-            (
-                Some(Status::Starting),
-                Some(3),
-                words("starting", "\"spool-check-3-of-10\""),
-            ),
-            (
-                Some(Status::Healthy),
-                None,
-                words("degraded", "\"operations_unheld\""),
-            ),
-            (
-                Some(Status::Unhealthy(Reason::Stores)),
-                None,
-                words("unhealthy", "\"stores\""),
-            ),
-        ];
-        for (last, written, told) in rows {
-            (file.last, file.written, file.unheld) = (last, written, false);
+        let healthy = "\"status\":\"healthy\",\"reason\":null,";
+        let degraded = "\"status\":\"degraded\",\"reason\":\"operations_unheld\",";
+        let unhealthy = Status::Unhealthy(Reason::Stores);
+        let written = [Status::Starting, Status::Healthy, unhealthy].map(Some);
+        for last in [None].into_iter().chain(written) {
+            (file.last, file.unheld) = (last, false);
             let sound = String::from_utf8(file.document(&figures).0).unwrap();
             file.unheld = true;
             let unheld = String::from_utf8(file.document(&figures).0).unwrap();
-            assert!(unheld.contains(&told), "{last:?}: {unheld}");
-            assert_eq!(unheld, sound.replace(&healthy, &told), "every other member");
+            assert_eq!(unheld.contains(degraded), last == Some(Status::Healthy));
+            assert_eq!(unheld, sound.replace(healthy, degraded), "{last:?}");
         }
         let line = file.line(Status::Healthy, None, 1);
-        assert!(line.contains(&healthy), "the file's word: {line}");
+        assert!(line.contains(healthy), "the file's word: {line}");
     }
 }
