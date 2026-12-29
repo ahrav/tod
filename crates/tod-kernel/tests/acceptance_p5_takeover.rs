@@ -3190,6 +3190,26 @@ mod dead_holds {
     }
 
     #[test]
+    fn the_entry_of_a_run_s_later_call_names_that_call_s_own_request() {
+        let name = "the_entry_of_a_run_s_later_call_names_that_call_s_own_request";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+        let task = world.task("second cut");
+        let mut first = started(&world, &policy, &bodies);
+        answers(&mut first, 1);
+        dies_in_its_call(&mut first, 3);
+        let own = run_entry_id(run_of(&world, task), TraceLabel::Request, 1);
+        world.at(START + 60_000);
+        let _second = started(&world, &policy, &[]);
+        let faults = entries(&world, task, TraceLabel::Fault);
+        let inputs: Vec<_> = faults.into_iter().map(|one| one.inputs).collect();
+        assert_eq!(inputs, [[Key::TraceEntry(own)]]);
+    }
+
+    #[test]
     fn a_call_that_ended_or_was_never_sent_gains_no_entry_at_a_start_behind_the_bound() {
         let name = "a_call_that_ended_or_was_never_sent_gains_no_entry_at_a_start_behind_the_bound";
         let mut draws = Stream::new(tod_seed(), name);
@@ -3386,6 +3406,52 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_settle_at_the_bound_replaces_no_record_that_stands_at_its_entry_s_id() {
+        use tod_core::ports::entropy::Entropy;
+        use tod_core::records::TraceId;
+
+        struct Same(u128);
+
+        impl Entropy for Same {
+            fn next_u128(&self) -> u128 {
+                self.0
+            }
+        }
+
+        let name = "a_settle_at_the_bound_replaces_no_record_that_stands_at_its_entry_s_id";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let task = world.task("one id");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let standing = spent(&world);
+        assert_eq!(standing.1.len(), 1);
+        let (at, draw) = (Timestamp::from_millis(START + 60_000), world.rig.draw());
+        let mut taken = entries(&world, task, TraceLabel::Request).remove(0);
+        taken.id = TraceId::mint(at, draw).unwrap();
+        let stands = Record::TraceEntry(taken);
+        world.rig.put(stands.clone());
+        world.at(at.as_millis());
+        let mut second = caller(&world, &policy, &[]);
+        let own = world.rig.ports.worker();
+        own.clock().set(at);
+        let mut ports = own.ports();
+        ports.record_store = second.store.clone();
+        ports.entropy = Arc::new(Same(draw));
+        let limits = RunLimits::new(64, LONG, PageLimit::new(16).unwrap());
+        let sources = vec![world.rig.source.clone()];
+        second.worker = Worker::new(ports, second.runner.clone(), sources, limits).unwrap();
+        second.start();
+        let met = Err(CommitError::Conflict(stands.key()));
+        assert!(second.store.commit_attempts().contains(&met));
+        assert_eq!(world.rig.row(&stands.key()).into_record(), stands);
+        assert_eq!(spent(&world), standing);
+    }
+
+    #[test]
     fn the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it() {
         let name = "the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it";
         let mut draws = Stream::new(tod_seed(), name);
@@ -3436,6 +3502,33 @@ mod dead_holds {
         let peers = vec![(amount, START + 60_000, None)];
         assert_eq!(spent(&world), (quote(&bodies[0]), peers));
         assert_eq!(entries(&world, task, TraceLabel::Fault).len(), 1);
+    }
+
+    #[test]
+    fn a_hold_that_a_peer_settles_behind_its_judgment_gains_no_entry() {
+        let name = "a_hold_that_a_peer_settles_behind_its_judgment_gains_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let task = world.task("settled by a peer");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let id = world.spend().expect("a spend row").holds[0].correlation;
+        let last = run_entry_id(run_of(&world, task), TraceLabel::LateOutput, 0);
+        world.at(START + 60_000);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let (peer, _, _) = world.second();
+        let (scope, paid) = (world.rig.scope, price(&bodies[0]));
+        second.store.after_get(Key::TraceEntry(last), move || {
+            let charge = Cost::from_billionths(paid);
+            peer.settle_spend(scope, id, charge).unwrap();
+        });
+        assert_eq!(second.did(), PassKind::Started);
+        assert_eq!(spent(&world), (paid, vec![]));
+        assert_eq!(entries(&world, task, TraceLabel::Fault), []);
     }
 
     #[test]
