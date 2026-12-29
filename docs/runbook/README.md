@@ -38,7 +38,8 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Each row of `fuser -v` names a process that has the path open, with two exceptions. A `c` under `ACCESS` marks a
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
-  does not exist says that this log is absent, which is no fault.
+  does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
+  prints the same line for a link with no target.
 - *End* a process that a read names: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
   printed.
@@ -49,6 +50,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
 - `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
   of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
   (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
-  last alone, on the line that opens with `source=`, and that is the typed read. With no front named it needs a stopped
-  root: beside a running service it ends at status 3 with no such line. No line of these pages and no code gives a
-  command that reads the document.
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
+  `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No line of these pages and no
+  code gives a command that reads the document.

@@ -67,8 +67,8 @@ did not run: set that name to the value that you wrote down, and run the command
 
 **Where the host restarted** ahead of the copy of step 3, begin again at step 1. Behind that copy and ahead of step 7, no
 status that you read before the restart counts: a copy can be short, the mark of step 6 can be gone, and the boot can
-have started the unit. Take step 1 again, then stop, and keep every copy and every moved directory. A `sync` said behind
-the restart shows nothing of such a copy.
+have started the unit. Take step 1 again, then stop, and keep every copy and every moved directory. Behind act 5 of step 6
+this stop takes "The hand-over of a stop" of that step too. A `sync` said behind the restart shows nothing of such a copy.
 
 ## 1. Stop the unit
 
@@ -170,9 +170,10 @@ for its run (`stores::lock_within`, `crates/tod/src/stores.rs`). This lock is *t
   read of the holders*, `README.md`), and `lslocks` read by the root's path answers nothing (measured). Without root's
   rights `fuser` names no service here, so read the unit's main process by the two commands that `README.md` gives. Then
   run the command again. Behind a copy that ended so, type `quit` in the flush session, and open a new one ahead of the
-  next copy. Where `fuser` with root's rights names no process, a `test` ended the command: `<data>` is no directory, so
-  set both names to the values that you wrote down; or the copy's name stands already, so set a new `at` and write it
-  down.
+  next copy. Where `fuser` with root's rights names no process, a `test` ended the command, or the holder has ended since.
+  Where `<data>` is no directory, set both names to the values that you wrote down. Where the copy's name stands already,
+  set a new `at` and write it down. Then, and where neither is so, run the command again once. At the same end again, stop
+  (this one retry was not played).
 - **Any other end,** or an end that you did not read: stop. The name can hold a part of a copy. A later try sets a new
   `at`.
 
@@ -209,7 +210,8 @@ The input is `/dev/null` because at a terminal, without it, the host's `sqlite3`
 - **A line that opens with `1|` (https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) or holds `database is locked`,**
   the engine's text for a busy file: another program has the store open and blocked the statement.
   With root's rights `fuser -v "$data/records/store.db"` names it. End it and run the statement again, which then gave
-  `0|0|0` (measured).
+  `0|0|0` (measured). Where that read names no process, the program can have ended: run the statement again once, and at
+  the same answer again stop (not played).
 - **Any other end,** such as a full disk, or an end that you did not read: stop. "Where steps 4 and 5 say stop", at the end
   of step 5, names the cures.
 
@@ -222,8 +224,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
        test -d "$data" && flock -n "$data" sqlite3 -init /dev/null -noheader -list -separator '|' "$data/records/store.db" "PRAGMA integrity_check;" < /dev/null
 
    Good end: status 0 with the one line `ok`. Any other answer at status 0, and status 11 behind the good end of the first
-   command of step 4, is a failed check. Status 1 with no line: as at step 3. `database is locked`: end the program as at
-   step 4, and run this check again. Any other end: stop.
+   command of step 4, is a failed check. Status 1 with no line: as at step 3. `database is locked`: the act of step 4 for a
+   busy file, its one retry among them, with this check in the place of the statement. Any other end: stop.
 
    This check counts above the rest: in measured runs it alone told a wrong act that `tod status` and a start read as
    sound. `PRAGMA quick_check;` does not stand in its place (measured). On a sound store the check prints nothing until it
@@ -279,17 +281,19 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     or the start again.
   - **No row names one, a start ended with `hold the live spool failed with code 0`, and the name `spool/spool.lock` is
     absent:** that is the second cause of that line. No line of these pages and no code gives a command for that read alone:
-    look for `spool.lock` in a listing of `<data>/spool` (not played). `fuser` can also say that the name does not exist,
-    but no read of the holders ran on such a root. The remedy is a new empty file of that name, a regular
-    file of
-    mode 0600 with no second hard link (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`), which
+    look for `spool.lock` in a listing of `<data>/spool` (not played). The listing alone decides: the name is absent where
+    the listing ended at status 0 and shows no entry of that name, a link among them. A line of `fuser` that the name does
+    not exist does not decide it, since `fuser` follows a link and prints that line for a link with no target too (PSmisc
+    23.4, on a path outside a root). No read of the holders ran on such a root. The remedy is a new empty file of that name,
+    a regular file of mode 0600 with no second hard link
+    (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`), which
     belongs to the user that the service runs as. No line and no code gives the command that makes it. Make it with the
     unit stopped, and run the start again. At the same line again, stop. The remedy rests on one root
     (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
-  - **No row names one, in every other case,** a `spool.lock` that stands among them: the holder can have ended. Run the
-    word or the start again once (not played). At the same line again, stop. Leave a `spool.lock` that stands as it is: the
-    name does not show that a program still holds the file or that a start can use it, and the remedy was read with the name
-    absent alone.
+  - **No row names one, in every other case,** a `spool.lock` that stands among them, as a file or as a link: the holder can
+    have ended. Run the word or the start again once (not played). At the same line again, stop. Leave a `spool.lock` that
+    stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
+    was read with the name absent alone.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
@@ -368,9 +372,10 @@ Then run five acts in this order and read the status of each. **At the first sta
 read, stop, and leave the mark standing.** There are two exceptions: the read of the holders between acts 1 and 2, whose
 good end is status 1, and status 1 with no line at act 2.
 
-1. The mark: `: "${data:?}" && mkdir "${data%/*}/restoring"`. While this entry stands, a start and `tod status` are
-   refused at status 1 (`setup::restoring`, `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with
-   these lines:
+1. The mark: `: "${data:?}" && mkdir "${data%/*}/restoring"`. While this entry stands, a start and each of `tod status`,
+   `tod pause`, `tod resume` and `tod cancel` are refused at status 1 (`setup::restoring`,
+   `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with
+   these lines, the second with the word that you typed in the place of `status`:
 
        tod serve: stores: <root>/var/tod/restoring: the mark of a root under restore
        tod status: the stores did not open
@@ -447,40 +452,54 @@ of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Wher
 you cannot tell, that line counts as any other end.
 
 At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
-stop, with every directory kept. A copy that lacks keys passes both.
+stop, with every directory kept and with "The hand-over of a stop" below. A copy that lacks keys passes both.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
-`env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`. Where the list of the cancels since the
-copy is incomplete, run no `tod resume`. Where it is complete, the line reads `paused=yes` and the store was not paused at
-the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end of
-either command, lay the mark again and stop. Then replay each recorded cancel since the copy, those of an incomplete list
-too: `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end (`cancel`, `crates/tod/src/operator.rs`):
+`env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`.
+
+The list of the cancels since the copy is complete only where the deployment's record says that it holds each of them, one
+that the running service took too, or that none was said (`a-copy-of-the-data-directory.md`, point 3). Where the record
+does not say so, the list is incomplete. With an incomplete list run no `tod resume`. Where it is complete, the line reads
+`paused=yes` and the store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end:
+status 0 with `paused=no`. At any other end of either command, lay the mark again and stop, with "The hand-over of a stop"
+below (not played).
+
+Then replay each recorded cancel since the copy, those of an incomplete list too:
+`env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end (`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
-- **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record the time of the
-  arrival whose task the cancel names, and the time at which the copy's read back ended (`a-copy-of-the-data-directory.md`,
-  point 3). The unit stood stopped from the copy to that end. No other time tells the side: the time in a copy's name is
-  set ahead of the stop, and a cancel's own time is not its arrival's. The arrival's time is when this root first took the
-  delivery in. A later sending of the same delivery is folded into that arrival (`take_chunk`,
-  `crates/tod-kernel/src/intake/mod.rs`), and a time read too late lets the cancelled work run. The sender's first sending
-  to this root, answered or not, is never behind the arrival.
-  - **The arrival is behind the copy:** a good end, since the laying took the arrival and its task together. The record
-    shows it where it ties the delivery to the task id and holds the first sending of that delivery behind the end of the
-    read back, with both times in one zone and further apart than the error of the two clocks and the rounding of the times
-    can make up. The cancel covers no later sending: the laid root takes that delivery in as new, under another task id. So
-    write the cancel down with the sender's name of the delivery: the cleanup hands both over, and the owner needs them
-    ahead of any sending again.
-  - **The arrival is ahead of the copy, or the record does not show the side:** "The stop of a cancel". The side is not
-    shown by a record with no such time, by a first sending ahead of that end, by a later or an answered sending where an
-    earlier one can stand, by a time with no zone or of a clock that you cannot set against this host's, or by a time at
-    which the unit stood stopped for the copy, when no service took anything in
-    (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
-- **Any other end:** lay the mark again and stop.
+- **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record on which side of the
+  copy the arrival stands whose task the cancel names. The arrival's time is when this root, or a root that its data was
+  copied from, first took the delivery in. A later sending of the same delivery is folded into that arrival (`take_chunk`,
+  `crates/tod-kernel/src/intake/mod.rs`), and a time read too late lets the cancelled work run. The start of the sender's
+  first sending, answered or not, is never behind the arrival: that is the time to read. A recorded time of the arrival
+  does not show the side by itself, since it can be that of a later sending. The time in a copy's name does not either: it
+  is set ahead of the stop. No line of these pages and no code gives a command that names the delivery of a task.
+  - **The arrival is behind the copy:** a good end, since the laying took the arrival and its task together. It is so only
+    where the record shows each of these five:
+    1. The delivery's key, which is the `id` of the posted body, with the source that took it in, beside the task id.
+    2. The start of the first sending of that delivery to this root or to any root that its data was copied from, directly
+       or through other copies (`a-copy-of-the-data-directory.md`, point 4), and that no earlier sending can stand. The time
+       of an answer, of a timeout, of a closed connection or of a later sending is not that start.
+    3. That start behind the end of the copy's read back (the same page, point 3), by more than the rounding of the two times
+       and the error that each clock had when it wrote its time. Each time is in UTC or holds its offset. A comparison of the
+       clocks at this recovery does not show that error.
+    4. That start not behind the time at which the cancel was first said by more than the same margin: the task stood by
+       then. The cancel's time shows nothing else.
+    5. No sending of that delivery as answered while the unit stood stopped for the copy, from that stop to the first start
+       behind it, as far as the record gives that start: no service answered then. A first sending with no answer in that
+       time does not break this.
 
-At a stop here, from the pause on, hand over which recorded cancels were said on the laid root and which were not: each
-unsaid one is to be said there ahead of any start or resume.
+    Then hand the task id of the cancel, the delivery's key and its source to whoever owns the deployment at once, ahead of
+    the next cancel and of step 7 (not played). The cancel covers no later sending: the laid root takes that delivery in as
+    new, under another task id. This hand-over holds back no sender. One that sends the delivery again behind the start, by
+    itself too, has it run, so that owner needs the key ahead of the start.
+  - **The arrival is ahead of the copy, or the record lacks one of the five:** "The stop of a cancel", whatever the others
+    show (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
+- **Any other end:** lay the mark again and stop, with "The hand-over of a stop" below. This cancel is still to be said: it
+  can have failed or stand in part.
 
 **Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7.
 Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
@@ -492,8 +511,30 @@ time was not played.
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
 (`crates/tod-kernel/src/router/mod.rs`). Run
-`env -u TOD_FRONT_FOR tod pause "${data:?}"`, read its status, lay the mark again and stop even if the pause failed.
-Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
+`env -u TOD_FRONT_FOR tod pause "${data:?}"`, read its status, lay the mark again and stop even if the pause failed, with
+the hand-over below.
+
+**The hand-over of a stop,** at each stop of this step behind act 5 and, behind a laying, at each stop of step 7 (not
+played). Hand over:
+
+- The copies and the cancellation records. Keep them for reconciliation against the original arrivals before any start or
+  resume.
+- Each recorded cancel with its end on the laid root, or that it was not said there. At a stop ahead of the first cancel
+  none was said. One that was not said, or that ended at "Any other end", is still to be said there ahead of any start or
+  resume. One that led to "The stop of a cancel" stays with the reconciliation: to say it again does not cover its arrival.
+- Whether the list of the cancels is complete, whether the store was paused at the refusal, each as known or as one that
+  you cannot tell, and the end of each `tod pause` and `tod resume` said on the laid root. A pause that failed is still to
+  be said too.
+- Each cancel with the key and the source of its delivery that you handed over at a good end, once more.
+- At the line of the pending layout steps: that its one start is barred while a cancel is unsaid, the store was paused at
+  the refusal or you cannot tell. This build refuses each word on that store until a start runs the steps, and no line
+  gives another way to say the cancels there.
+
+The mark refuses `tod cancel` and `tod pause` too: the line is `tod cancel: the stores did not open`. So the words that are
+still to be said wait for three acts, but at the line of the pending layout steps, where no word is taken. First the unit is
+stopped by step 1, with everything else that starts it held off. Then the mark that this recovery laid again behind act 5,
+and no other, goes by the command of act 5. Behind the words that mark is laid again by the command of act 1. This is no way
+on to step 7: a start or a resume waits for the reconciliation.
 
 ## 7. The start
 
@@ -544,20 +585,34 @@ id together, in this order:
     journalctl -r -o cat --since "${from:?}" -u <unit>
 
 The refusal is the newest line that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`;
-`-o short-iso` in the place of `-o cat` prints the time of each line. Behind step 5, read it as step 5 says; a failed
-check then takes steps 1 and 6. Where no such line stands and a line of the manager ends with
-`Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
-`Scheduled restart job`, the manager's texts for a program that ended and for a start by the restart policy (`systemd` 252;
-this look was not played).
+`-o short-iso` in the place of `-o cat` prints the time of each line with its offset. Behind step 5, read it as step 5 says;
+a failed check then takes steps 1 and 6.
 
-- **One stands:** the program ran and ended with no refusal of its own, for example by a signal. Or the line is
-  of a loop that ended in the second that `from` names. Stop, run no `systemctl reset-failed`, and hand these lines over.
-- **None stands:** the unit was at its start limit, and these lines show no run of the program. Run
-  `systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this
+`from` names no zone. So in the hour that a clock repeats at the end of summer time this window can open an hour off.
+Opened early, it holds the lines of an earlier start. Opened late, it lacks lines of this one. In one zone `systemd` 252
+took such a time as the earlier of the two (`systemd-analyze timestamp`; not played at a start). In that hour read the
+lines with `-o short-iso`, and count only those from this start on. Where you cannot tell which they are, stop: such lines
+are no ground for step 6 and none for `systemctl reset-failed`.
+
+Where no such line stands and a line of the manager ends with
+`Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
+`Scheduled restart job`, the manager's texts for a process of the unit that ended with a failure and for a start by the
+restart policy (`systemd` 252; this look was not played).
+
+- **One stands:** a process of the unit ended, or the manager set a restart. The two texts do not show that the program ran.
+  It can have run and ended with no refusal of its own, for example by a signal, or the manager can have failed to run it,
+  which a line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop,
+  run no `systemctl reset-failed`, and hand these lines over.
+- **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
+  used the limit up stand ahead of `from`: the command above prints them with an earlier time as `from`. Where one of them
+  is neither a refused start that began this recovery nor a start of these steps, something that step 1 holds off started
+  the unit: hold it off first, and where you cannot find it, stop (not played). Then run `systemctl reset-failed <unit>`,
+  which sets the manager's count of its starts to zero (`systemctl(1)`), and take this
   step again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that
   second start too hold no refusal and hold the same line of the manager, stop (not played).
 
-With neither a refusal nor that line of the manager, and everywhere else, stop.
+With neither a refusal nor that line of the manager, and everywhere else, stop. Behind a laying each stop of this step takes
+"The hand-over of a stop" of step 6 too.
 
 At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote (played). The
 health file can keep `healthy` with the pid of a stopped process while the unit has failed.
@@ -570,8 +625,8 @@ between the copy aside and the move. Otherwise it can be removed while the copy 
 
 The copy aside is then the last whole set of the bytes that were refused, and behind a laying the arrivals since the laid
 copy stand there alone. No read of these lines shows that the recovered root lacks nothing. So hand its path, and behind a
-laying the time of the laid copy and each cancel that step 6 wrote down beside its delivery, to whoever owns the
-deployment, and remove it on that owner's recorded word alone.
+laying the time of the laid copy and, once more, each cancel that step 6 handed over with the key of its delivery, to
+whoever owns the deployment, and remove it on that owner's recorded word alone.
 
 Remove one directory at a time, with the time in its name and its whole path as you recorded them:
 
@@ -625,8 +680,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   24,000 of 24,000. The `sqlite3` commands that these lines give for a file of the root run under the lease, so on a
   stopped root alone. Two later sets of rows at `7d937f78650c` looked into a running root by another program ("The later
   rows"): while it held one read transaction and the log stood under its bound, every post was answered 202 and every
-  task was done in two rows, one look by `tod status` read `pending=19` where the control read at most 1 (that row does
-  not say how the word reached the running service), and the store's log grew for as
+  task was done in two rows, one look by `tod status` read `pending=19` where the control read at most 1 (the row
+  "A look into a running root" does not say how the word reached the running service), and the store's log grew for as
   long as the look stood. Behind such a look at the record store the service folds that store's log into the main file by
   itself, so an operator who sees that log long on a running root once the look has ended has nothing to do. The spool's
   log behind a look is unread.
@@ -831,7 +886,8 @@ first and third lines rest on cases of `the_status_judges_a_root_as_a_start_does
 third for the cursor of `triage` on a case of `crates/tod/tests/start/root.rs`, and whose second line is read in the
 code; the text with code 5 in step 5, which rests on a case of the spool's adapter
 beside a holder, the operand `spool.db` of the two `fuser` commands there, and the second of the two; in step 5 too the
-listing that looks for `spool.lock`, the one retry where no row of the read of the holders names a process, and the read of
+listing that looks for `spool.lock`, the one retry where no row of the read of the holders names a process, as in steps 3
+and 4, and the read of
 the volume's room at a refused write with its two ends; any read of the
 holders with root's rights, which the host of the play at the head does not grant; in
 that play, a unit of the system's manager, since each unit was one of the user's manager, and a client program other than
@@ -845,7 +901,10 @@ documents; the ends at which steps 4 and 5 stop, which are read from what each c
 a host restart inside the
 procedure; an `sqlite3` older than 3.37.0 at the first command of step 4; a read of the holders on a root whose directory
 is a mount point; the room ahead of a copy; the second run
-of the five acts; the read of the arrival's time in step 6, and the replay there of an incomplete list of cancels; in step
-7 the read of the lines where `MainPID` or the file's `pid` is another at each read, the look for a run of the program at
-the start limit, and the stop at a second round of that limit; the operand of the cleanup's
+of the five acts; in step 6 the read of the arrival's time, the hand-over of a cancel with the key of its delivery, there
+and in the cleanup, the stop at another end of the pause or of `tod resume`, the replay of an incomplete list of cancels,
+and "The hand-over of a stop" with the words said behind it; in step
+7 the read of the lines where `MainPID` or the file's `pid` is another at each read, a start in an hour that the clock
+repeats, the look at the start limit for a process that failed or a restart, the read there of the starts ahead of `from`,
+and the stop at a second round of that limit; the operand of the cleanup's
 removal as worded; `<data>` taken from a line of the unit.
