@@ -11,6 +11,7 @@ mod peer;
 mod root;
 
 use std::collections::BTreeSet;
+use std::process::Command;
 
 use serde_json::Value;
 
@@ -75,28 +76,36 @@ mod measure {
     }
 }
 
-fn read(measure: &str, text: &str) -> Vec<u64> {
+fn read(text: &str) -> Vec<Value> {
     let objects = text
         .lines()
         .filter_map(|line| line.strip_prefix("tod-measure "));
     let objects = objects.filter(|text| text.starts_with('{') && text.ends_with('}'));
-    let read = objects.map(|text| serde_json::from_str::<Value>(text).expect("a JSON object"));
-    let own = read.filter(|object| object["measure"] == measure);
-    own.map(|object| object["value"].as_u64().expect("a JSON integer"))
+    objects
+        .map(|text| serde_json::from_str(text).expect("a JSON object"))
         .collect()
 }
 
+fn printed(measure: &str) -> [String; 2] {
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let case = format!("measure::{measure}");
+    let ran = Command::new(binary)
+        .args([&case, "--nocapture", "--exact"])
+        .output()
+        .expect("the case runs");
+    assert!(ran.status.success(), "{ran:?}");
+    [ran.stdout, ran.stderr].map(|text| String::from_utf8(text).expect("a text"))
+}
+
 #[test]
-fn a_repeat_across_two_projects_reads_2_2_and_1_and_each_line_parses_to_its_value() {
-    let values = of_two_projects();
-    assert_eq!(values, [2, 2, 1]);
-    for (measure, value) in NAMES.into_iter().zip(values) {
-        let text = line(measure, value);
-        assert_eq!(read(measure, &text), [value as u64], "{text}");
-        let object = text.strip_prefix("tod-measure ").expect("the line's head");
-        let object: Value = serde_json::from_str(object).expect("a JSON object");
+fn a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error() {
+    assert_eq!(of_two_projects(), [2, 2, 1]);
+    for (measure, value) in NAMES.into_iter().zip([2, 2, 1]) {
+        let [output, error] = printed(measure);
+        assert_eq!(output.matches("tod-measure").count(), 0, "{output}");
+        assert_eq!(error.matches("tod-measure").count(), 1, "{error}");
         let form = serde_json::json!({"measure": measure, "value": value, "made": true});
-        assert_eq!(object, form);
+        assert_eq!(read(&error), [form], "{error}");
     }
 }
 
