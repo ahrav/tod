@@ -25,7 +25,13 @@ them; the sign `>` as a character or inside braces in the generic list of the fo
 written with escapes, or that holds a comment ahead of its value; an inner path attribute, `#![path = ...]`; a line
 `#[cfg(test)]` inside a string beside the path; and a comment with a lone quote in an attribute wrapped over several
 lines. To find them the case would have to parse Rust. The rule holds for each of them all the same, and `src` holds
-none. A whole text of the form inside a comment is a find.
+none, by these searches of its text at this decision. It holds no `include!`, no `macro_rules!`, no raw identifier and
+no inner attribute. Each macro that it calls is one of the standard library or `rusqlite`'s `params!`. No port's name
+stands ahead of `as`, or ahead of `for` with only blanks, comments and string signs between. In an attribute, the word
+`path` with an equals sign stands only in a whole line of the form `#[path = "..."]` whose value holds no escape, and
+each such line that leads out of `src` stands directly below the line `#[cfg(test)]`. A whole text of the form inside a
+comment is a find. So is one whose first word ends in `impl`, such as `ximpl`, since the grader's pattern has no word
+boundary there.
 
 The target also fails where a `pub trait` under `crates/tod-core/src/ports/` holds `Send` and `Sync` among its bounds
 and is declared in another form, such as `pub trait <Name>: Sync + Send`, since the three rules would pass over it. The
@@ -78,6 +84,13 @@ stands behind. A test target of its own needs `pub` on items that are private
 to the package, such as the fields `opened`, `layout` and `run` of `World`. The whole unit module under
 `tests/support`, the form of "The runner polls, answers and stops a run with a scripted peer"
 (`76-the-runner-polls-answers-and-stops-a-run-with-a-scripted-pee.md`), moves the unit cases as well for the same end.
+
+On 29 December 2026 the project's decision panel admitted the form as built at `9fbca7b78d6d`, on three points: the
+production form; the road of each double, with the roads it was weighed against; and the rule for a helper trait. It
+did so by one pass and one vote for one change of the tree case in test lines, which this decision's change holds: the
+path rule reads `path` and the equals sign with any white space between and around them. It admitted two corrections of
+the ticket's words as well: the reasons for the doubles `Faulted` and `Unscanned`, and the dates of two of the four
+landed sentences below. A change of a production line after that commit returns to the panel.
 
 Four landed sentences state the rule. `crates/tod/src` held a text of the form from 17 December 2026, when
 `load.rs` landed, to this decision's landing. The first two sentences were false for all of that time, and the last
