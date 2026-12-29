@@ -5,23 +5,26 @@ The mutation run of 29 December 2026 judged the kernel's crates at `c68eefe9b67e
 listed order (`--no-shuffle`) and under `.cargo/mutants.toml`, each mutant by the tests of its own package. In sixteen
 production files of `tod-intake-spool`, `tod-core`, `tod-kernel` and `xtask` it lists 38 missed mutants and 28 that
 time out. Of the 66 at `aa7b66c22`, 12 have a case, 24 are equal builds on glibc, 2 are limits,
-and 28 leave a loop open. Six more mutants, which the run at `6dd26c4e0` lists on lines of the spool that landed after
-`c68eefe9b67e`, have their ends below, apart from the 66. The change is test lines and this file. A place below is the
-tool's `line:column` at `aa7b66c22`, and a change stands as the tool prints it.
+and 28 leave a loop open. Eight more mutants, on lines of the spool that landed after `c68eefe9b67e`, have their ends
+below, apart from the 66: 5 are equal builds and 3 leave a loop open. The change is test lines and this file. A place
+below is the tool's `line:column` at `aa7b66c22`, and a change stands as the tool prints it.
 
 **The counts.** cargo-mutants 27.1.0 lists 1,980 mutants in the sixteen files at `aa7b66c22`. Sessions that built none
-of the cases ran it at `6dd26c4e0`, the commit that adds the cases, on aarch64.
+of the cases ran it on aarch64 at `6dd26c4e0`, the commit that adds the cases, and at `3af01ab34`, this ticket's last
+commit that changes a case.
 
 | The run at | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|
 | `c68eefe9b67e` | not stated | 38 | 28 | not stated |
 | `6dd26c4e0` | 1,629 | 32 | 11 | 308 |
+| `3af01ab34` | 1,628 | 31 | 13 | 308 |
 
 The run at `c68eefe9b67e` is recorded for these sixteen files by its 38 missed and 28 timed-out mutants alone, so its
-caught and unviable counts are not stated. The list at `aa7b66c22` supplies no outcome counts. At `6dd26c4e0` the
-32 missed include the reserve in `render_tool_result`, the 24 equal builds on glibc, the 2 limits and 5 of the six
-later mutants. The sixth is one of the 11 that time out. The other 10 are among the 28. The independent run at
-`6dd26c4e0` precedes the capacity test and supplies neither outcomes for that test nor timings for a later revision.
+caught and unviable counts are not stated. The list at `aa7b66c22` supplies no outcome counts. At `3af01ab34` the
+31 missed are the 24 equal builds of the 66, the 2 limits and 5 of the later mutants. No missed mutant stands outside
+this entry, and each of the 12 rows with a case is caught. The 13 that time out are 11 of the 28 and 2 of the later
+mutants. The run at `6dd26c4e0` reads the same 31 as missed and `50:33` of `render_tool_result` beside them, since the
+case of that row came behind the run. Of the 11 that time out there, 10 are among the 28 and one is a later mutant.
 
 **The cases.** Each passes on the unchanged build and fails with its mutant applied.
 
@@ -43,9 +46,9 @@ bytes the result has length 4,172. The unchanged build stays below twice that le
 bytes. A focused cargo-mutants run passes the case on the unchanged build and fails it on the mutant.
 
 **The equal builds.** On the glibc target of the mutation run, no caller tells either build of a row below from the
-other. The musl exception at `2528:29` has a regression case. The configuration takes no entry and no skip attribute for a row, by "Report
-equivalent mutants in the raw count". Each mutant was laid by hand, and the two builds gave the same answers on the two
-inputs that its row names.
+other. The musl exception at `2528:29` has a regression case. The configuration takes no entry and no skip attribute
+for a row, by "Report equivalent mutants in the raw count". Each mutant was laid by hand, and the two builds gave the
+same answers on the two inputs that its row names.
 
 In `crates/tod-intake-spool/src/lib.rs`, 7: 2 in `admit_as`, 1 in `connect` and 4 in `quiescent`.
 
@@ -71,7 +74,7 @@ In `crates/tod-intake-spool/src/lib.rs`, 7: 2 in `admit_as`, 1 in `connect` and 
   `the_last_position_as_found_accepts_two_leading_slashes` exercises the public call and is ignored on musl for
   this defect.
 
-In the same file, on lines that landed after `c68eefe9b67e` and outside the 66, 4: 2 in the constant `READ_FLAGS`, 1 in
+In the same file, on lines that landed after `c68eefe9b67e` and outside the 66, 5: 3 in the constant `READ_FLAGS`, 1 in
 `told` and 1 in `varint`. The builds were compared on aarch64.
 
 - `120:12: replace | with ^`, in the branch of `READ_FLAGS` for aarch64 and arm. `0o4000` and `0o100_000` share no bit.
@@ -79,6 +82,11 @@ In the same file, on lines that landed after `c68eefe9b67e` and outside the 66, 
 - `126:12: replace | with ^`, in the branch for x86, x86_64 and riscv64. `0o4000` and `0o400_000` share no bit, and both
   forms give `0o404000`. An aarch64 build does not take this branch, so the inputs of the row before compare the
   constant of the first branch, `0o104000` in both builds.
+- `126:12: replace | with &`, in the same branch. The constant takes its arm by the build's target. The run is built for
+  Linux on `aarch64`, and the arm of line 126 gives that build no value, so the inputs of line 120 compare `0o104000`
+  in both builds. On `x86_64` the constant would be 0, and the same change of line 120 fails
+  `tests::held_log::a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes` on `aarch64`; no run was
+  made on another target, where this change is a mutant like any other and is not judged here.
 - `1938:49: replace | with ^ in told`. The low eight bits of `high << 8` are 0, and the other operand is one byte.
   Inputs: a page with one row whose stored position is 258, and that page with -258 in its place.
 - `1946:45: replace | with ^ in varint`. The low seven bits of `high << 7` are 0, and the other operand is
@@ -136,13 +144,6 @@ The fault is a clock reading equal to the busy timeout, to the nanosecond: there
 absent seam is a clock. Each function reads the system's clock inside its body, by `Instant::now` and `elapsed`, where
 `until` of the same file takes its clock as a value.
 
-One outside the 66, a limit of the processor that the run builds for: `126:12: replace | with &`, in the branch of
-`READ_FLAGS` for x86, x86_64 and riscv64. The fault is a constant of 0 there, so the two opens of the log follow a link
-and can wait at a FIFO. The absent seam is a way to choose the branch: `cfg!` reads the target, and an aarch64 build
-takes the other branch. On aarch64 the same change of line 120 fails
-`tests::held_log::a_handle_opened_beside_no_log_reads_the_length_of_the_log_that_it_makes`, whose first assertion reads
-the flags of the held descriptor. No run on x86_64 has shown that the case fails this one.
-
 **The timeouts.** A mutant that only times out stands outside the missed count, as "What the mutation runs of ticket 215
 added" counts it. nextest puts no bound on a case of these packages, so a case that waits under the change runs to the
 tool's bound, whatever fails beside it. Landed entries name the loops of ten, each in the function that holds it now:
@@ -186,10 +187,46 @@ unchanged build stood at the bound under each. The loops that they leave open:
   clock read or the seek's bound of store time, and the clock of the in-memory store stands.
 - The loop of `Worker::take` over the sources: `127:35: replace + with *`, `worker/inbox.rs`. The index stays 0.
 
-Outside the 66, on a line of the spool that landed after `c68eefe9b67e`: `1990:23: replace - with / in not_as_written`.
-Behind a run of zero frames `at` becomes a quotient in the place of the frame's start, so the `while` reads the same run
-again. Under the bound of 20 seconds three cases stood at it, among them
-`a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte`.
+Outside the 66, on lines of the spool that landed after `c68eefe9b67e`, 3: 1 in `not_as_written` and 2 in `walk`.
+
+- `1990:23: replace - with / in not_as_written`. Behind a run of zero frames `at` becomes a quotient in the place of the
+  frame's start, so the `while` reads the same run again. Under the bound of 20 seconds three cases stood at it, among
+  them `a_run_of_zero_frames_is_read_in_pieces_up_to_the_next_frame_that_holds_a_byte`.
+- `1870:16: replace < with <= in walk` and `1870:16: replace < with == in walk`, on a line that issue 587 brought. The
+  `while` of `walk` goes on where `next` equals `end`: the piece is then empty and equals the blank one, the seek behind
+  it finds no data, and `next` comes back to `end`. With `==` the loop is entered only where the range behind the
+  admitted frames holds no whole frame. The case
+  `a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames`, run alone, fails under each laid by hand.
+
+**What the two runs read for these rows.** In the run at `6dd26c4e0` the first failure ended a mutant's cases
+(`--max-fail=1:immediate`), but for 73 mutants of `tod-core` and the spool, so a mutant that fails one case and hangs in
+another reads caught. The run at `3af01ab34` has that form for every mutant and bounds the test threads at 8
+(`--test-threads=8`). Of the 28 it reads 11 at the tool's bound and 17 as caught:
+
+- In `tod-core` and the spool, where the bound was 401 s, 2 of 12 reach it: `1613:20` and `2646:46`. The host's memory
+  limit of 48 GiB ended `439:23` of `records/form.rs` and `1823:14`, which read caught by no assertion. A case fails
+  under each of the other 8: `338:9`, `341:75`, `1236:70`, `1613:41` with `>`, `2084:31`, `2084:44`, `2655:5` and
+  `2659:5`.
+- In `tod-kernel`, where the bound was 60 s, 9 of 16 reach it with no failed case: `84:9`, `87:21` with `>=` and
+  `87:25` in `Taking::take`, `430:35` with `>` in `visit_rows`, `215:35` with `==` and with `>` in `restart_alerts`,
+  `576:40` with `>` in `completion_of`, and `235:35` with `==` and with `>` in `Kernel::walk`. The memory limit ended
+  `235:35` with `==` in the run at `6dd26c4e0`.
+- The other 7 of `tod-kernel` read caught, each by the landed case that failed first. The cases of `tasks::tests` are
+  library tests, and the others stand in the targets `acceptance_p2`, `acceptance_p5_loop` and `acceptance_p8_alerts`:
+  - `321:37` in `scope_chain`: `acceptance::p8::paused_chain_binds_no_new_task`.
+  - `87:21` with `==` in `Taking::take`: `acceptance::p2::a_contended_commit_behind_a_committed_chunk`.
+  - `430:35` with `==` in `visit_rows` and `576:40` with `==` in `completion_of`:
+    `tasks::tests::a_walk_over_a_page_that_repeats_returns_unavailable`.
+  - `602:26` in `completion_of`:
+    `tasks::tests::one_page_stops_at_the_bound_and_the_read_to_the_end_finds_the_match`.
+  - `45:9` in `Worker::take_chunks`:
+    `acceptance::p5::a_page_with_a_run_out_task_s_goal_event_ends_the_read_on_and_the_pass_claims`.
+  - `127:35` in `Worker::take`:
+    `acceptance::p5::a_later_round_s_take_ends_its_read_on_at_a_pending_task_s_goal_event`.
+
+Of the 3 outside the 66, the run at `3af01ab34` reads both of `walk` at the bound of 401 s and `1990:23` as caught, by
+the memory limit. The run at `6dd26c4e0` reads `1990:23` at the bound. With no bound on the test threads it reads both
+of `walk` as caught by the case that their row names.
 
 **The rows that no longer stand.** None: each of the 66 changes stands in the tool's list at `aa7b66c22`. Two lines
 changed their text since the run's commit, both by `18ac56c09`, with the changed expression as it was: the guard of
