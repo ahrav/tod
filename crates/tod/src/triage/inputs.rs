@@ -304,6 +304,7 @@ mod doubles;
 
 #[cfg(test)]
 mod tests {
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::failure_bundles::finding;
     use tod_core::ports::record_store::{
