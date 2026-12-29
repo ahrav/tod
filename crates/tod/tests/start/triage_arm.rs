@@ -247,7 +247,6 @@ fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_hos
 }
 
 #[test]
-#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_with_the_word_unit()
 {
     guarded("the built peer", || {
@@ -259,7 +258,12 @@ fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_
         let (context, inputs, _) = bundled();
         fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
         let place = sessions.settings.working.join(task().to_string());
-        for (variable, ran) in [(Some("1"), true), (None, false), (Some("0"), false)] {
+        for (variable, ran) in [
+            #[cfg(feature = "test-no-unit")]
+            (Some("1"), true),
+            (None, false),
+            (Some("0"), false),
+        ] {
             let mut peer = arm_under(&sessions, variable);
             assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
             reply(&mut peer, &RunReply::WakeContext(context.clone()));
@@ -334,11 +338,11 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
 }
 
 #[test]
-#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
     if let Some((body, words)) = support::role() {
         serve(&body, &words);
     }
+    #[cfg(feature = "test-no-unit")]
     for (program, word, ran) in [
         ("/nonexistent/program", "link", false),
         ("/bin/sh {root}/program", "failed", true),
@@ -362,6 +366,7 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         let read = (task.state, event);
         assert_eq!(read, (TaskState::Running, EventStatus::Pending));
     });
+    #[cfg(feature = "test-no-unit")]
     served("null", &words[..1], |_, errors, task, event| {
         assert_eq!(errors, "", "the course hosts no session");
         let read = (task.state, event);

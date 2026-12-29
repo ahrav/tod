@@ -992,13 +992,16 @@ fn unkilled(name: &str, acts: &[Act]) -> Linked {
 
 #[test]
 #[cfg_attr(
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "x86",
-        target_arch = "x86_64"
-    )),
+    all(
+        feature = "test-no-unit",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        ))
+    ),
     ignore = "the case knows the number of kill on aarch64, arm, riscv64, x86 and x86_64"
 )]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
@@ -1036,13 +1039,16 @@ fn assert_zombie(case: &Case) {
 
 #[test]
 #[cfg_attr(
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "x86",
-        target_arch = "x86_64"
-    )),
+    all(
+        feature = "test-no-unit",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        ))
+    ),
     ignore = "the case knows the number of kill on aarch64, arm, riscv64, x86 and x86_64"
 )]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
@@ -1264,13 +1270,16 @@ fn a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settin
     for value in [&b"1"[..], b"0", b"true", b"1 ", b"\xff", b""] {
         assert_eq!(answered(Some(value)), none, "{value:?}");
     }
-    let [.., (errors, _, status)] = none;
-    let line = if cfg!(feature = "runner-child") {
-        ""
+    let link = "tod link: the peer admitted no session\n";
+    let expected = if cfg!(feature = "runner-child") {
+        [link, "tod peer: no session runs outside a test\n", ""]
     } else {
-        "tod peer: this build holds no child-process runner\n"
+        let line = "tod peer: this build holds no child-process runner\n";
+        [link, line, line]
     };
-    assert_eq!((&*errors, status), (line, Some(1)), "unit settings");
+    let found = none.map(|(errors, _, status)| (errors, status));
+    let expected = expected.map(|line| (line.to_owned(), Some(1)));
+    assert_eq!(found, expected, "the variable unset");
 }
 
 #[cfg(all(feature = "agent", not(feature = "test-no-unit")))]

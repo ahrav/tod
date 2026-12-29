@@ -61,14 +61,18 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   start the link under such a filter, the case of a killed program under a tracer seizes that program, and the case of a
   literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
   capability, and `unshare` or the key `link-own-procfs`
-- `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, those that need the
-  switch among them, which the line of `start` under `agent` shows as ignored. It passes under the conditions of that
-  line and where the process holds no capability, and its cases also start `/bin/sh`, `/bin/ls`, `/bin/cat` and `mkfifo`
+- `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, the wired cases of a
+  session among them. The line of `start` under `agent` builds each case too, but it shows the 18 cases that need the
+  switch as ignored, all wired cases among them, and it leaves out the rows that need the switch of two cases in
+  `crates/tod/tests/start/triage_arm.rs`; a check of `start` needs both lines. The path conditions of that line hold for
+  both. Both also need a process whose permitted and effective capability sets are empty, and, among other programs,
+  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls` besides
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
   cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with
   no agent configuration behaves as in the default build, and the target `link`, two of whose cases of a build
-  without the test switch reach the child-process runner there
+  without the test switch reach the child-process runner there. The live links of `link` need here too no capability, and
+  `unshare` or the key `link-own-procfs`
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
   consumer compiled in, the target `retrieval` among them
 - `cargo test --doc --workspace`

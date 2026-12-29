@@ -190,12 +190,17 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
 
 #[test]
 fn the_test_switch_is_a_feature_of_its_own() {
-    let features = features(include_str!("../Cargo.toml")).expect("the manifest reads");
+    let manifest = include_str!("../Cargo.toml");
+    let features = features(manifest).expect("the manifest reads");
     let own = features.iter().find(|(name, _)| name == "test-no-unit");
     assert_eq!(own.map(|(_, items)| items.len()), Some(0), "{features:?}");
     let names = |items: &Vec<String>| items.iter().any(|item| item.contains("test-no-unit"));
     let naming = features.iter().filter(|(_, items)| names(items));
     assert_eq!(naming.collect::<Vec<_>>(), Vec::<&(_, _)>::new());
+    let lines = manifest
+        .lines()
+        .filter(|line| line.contains("test-no-unit"));
+    assert_eq!(lines.collect::<Vec<_>>(), ["test-no-unit = []"]);
 }
 
 #[test]
@@ -207,7 +212,7 @@ fn no_test_target_requires_the_test_switch() {
 }
 
 #[test]
-fn the_library_refuses_the_test_switch_where_debug_assertions_are_off() {
+fn the_librarys_source_holds_the_refusal_of_the_test_switch_without_debug_assertions() {
     let refusal = "\n#[cfg(all(feature = \"test-no-unit\", not(debug_assertions)))]\ncompile_error!(\"the feature test-no-unit builds with debug assertions alone\");\n";
     assert!(include_str!("../src/lib.rs").contains(refusal));
 }
