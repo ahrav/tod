@@ -14,11 +14,13 @@ of the cases ran it at `6dd26c4e0`, the commit that adds the cases, on aarch64.
 
 | The run at | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|
-| `c68eefe9b67e` | not held here | 38 | 28 | not held here |
+| `c68eefe9b67e` | not stated | 38 | 28 | not stated |
 | `6dd26c4e0` | 1,629 | 32 | 11 | 308 |
 
-The 32 are the 25 equal builds and the 2 limits of the 66, and 5 of the six later mutants. The sixth is one of the 11
-that time out. The other 10 are among the 28, so that run counts 18 of the 28 as caught.
+The run at `c68eefe9b67e` is recorded for these sixteen files by its 38 missed and 28 timed-out mutants alone, so its
+caught and unviable counts are not stated. At `6dd26c4e0` the 32 missed are the 25 equal builds and the 2 limits of the
+66, and 5 of the six later mutants. The sixth is one of the 11 that time out. The other 10 are among the 28, so that run
+counts 18 of the 28 as caught.
 
 **The cases.** Each passes on the unchanged build and fails where its mutants are laid by hand.
 
@@ -139,7 +141,7 @@ the flags of the held descriptor. No run on x86_64 has shown that the case fails
 
 **The timeouts.** A mutant that only times out stands outside the missed count, as "What the mutation runs of ticket 215
 added" counts it. nextest puts no bound on a case of these packages, so a case that waits under the change runs to the
-tool's bound, whatever fails beside it. Landed entries name the loops of ten:
+tool's bound, whatever fails beside it. Landed entries name the loops of ten, each in the function that holds it now:
 
 - "What the mutation runs of ticket 70 added" and "What the mutation runs of ticket 215 added": the loop ends of
   `visit_rows` (`430:35: replace < with ==` and `with >`, `lib.rs`) and of `completion_of` (`576:40: replace < with ==`
@@ -172,9 +174,9 @@ unchanged build stood at the bound under each. The loops that they leave open:
 - The loop of `Kernel::intake_into` over `Taking::take`, `intake/mod.rs`:
   `84:9: replace Taking::take -> Result<bool, KernelError> with Ok(true)`, `87:21: replace > with ==`,
   `87:21: replace > with >=` and `87:25: replace && with ||`. A chunk that consumes no delivery asks for another. The
-  entry of ticket 70 names this loop end, and `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` and
-  `385-the-rule-on-a-chunk-s-error-stands-in-intake-alone.md` read its condition so, ahead of its move into
-  `Taking::take`.
+  entry of ticket 70 names the loop end of `intake`, and `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`
+  and `385-the-rule-on-a-chunk-s-error-stands-in-intake-alone.md` read this condition so, each ahead of the condition's
+  move into `Taking::take`. So these four count among the eighteen.
 - The loop of `Worker::seek` over `Worker::take_chunks`: `45:9: replace Worker::take_chunks -> usize with 1`,
   `worker/inbox.rs`. The replaced body closes no slot and never answers 0, so the loop goes on to a claim, a failed
   clock read or the seek's bound of store time, and the clock of the in-memory store stands.
