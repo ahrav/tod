@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,10 +85,6 @@ pub fn run_keeping(main: &Path, sql: &str) -> usize {
     store.execute(sql, []).expect("the statement runs")
 }
 
-fn named(at: &Path, suffix: &str) -> bool {
-    at.to_str().is_some_and(|name| name.ends_with(suffix))
-}
-
 pub struct Laid {
     data: PathBuf,
     files: Files,
@@ -111,21 +108,54 @@ impl Laid {
     }
 
     pub fn logs(&self) -> Vec<(&Path, usize)> {
-        let logs = self.files.iter().filter(|(at, _)| named(at, "-wal"));
+        let logs = self.files.iter().filter(|(at, _)| self.sidecar(at, "-wal"));
         logs.map(|(at, bytes)| (at.as_path(), bytes.len()))
             .collect()
     }
 
+    fn sidecar(&self, at: &Path, suffix: &str) -> bool {
+        let Some(main) = at
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(suffix))
+        else {
+            return false;
+        };
+        let dir = at
+            .strip_prefix(&self.data)
+            .ok()
+            .and_then(Path::parent)
+            .and_then(Path::to_str);
+        let known = match dir {
+            Some(tod::stores::RECORDS) => main == tod_store_sqlite::FILE_NAME,
+            Some(tod::serve::layout::SPOOL) => main == tod_intake_spool::FILE_NAME,
+            Some(tod::stores::BLOBS) => tod_blob_fs::is_compartment_file(main.as_ref()),
+            _ => false,
+        };
+        known && self.files.contains_key(&at.with_file_name(main))
+    }
+
+    fn changing(&self, at: &Path) -> bool {
+        self.changing.as_deref() == at.parent()
+            && (at
+                .file_name()
+                .is_some_and(|n| n == tod_store_sqlite::FILE_NAME)
+                || self.sidecar(at, "-wal")
+                || self.sidecar(at, "-shm"))
+    }
+
     pub fn stands(&self, what: &str) {
         let found = files(&self.data);
-        let changing = |at: &Path| {
-            let dir = self.changing.as_ref();
-            dir.is_some_and(|dir| at.starts_with(dir))
-        };
+        if let Some(dir) = &self.changing {
+            assert!(
+                found.contains_key(&dir.join(tod_store_sqlite::FILE_NAME)),
+                "{what}: the record store's main file"
+            );
+        }
         let read = |files: &Files| -> Files {
-            let empty = |at: &Path, bytes: &[u8]| named(at, "-wal") && bytes.is_empty();
-            let files = files.iter().filter(|(at, _)| !changing(at));
-            let files = files.filter(|(at, bytes)| !named(at, "-shm") && !empty(at, bytes));
+            let empty = |at: &Path, bytes: &[u8]| self.sidecar(at, "-wal") && bytes.is_empty();
+            let files = files.iter().filter(|(at, _)| !self.changing(at));
+            let files = files.filter(|(at, bytes)| !self.sidecar(at, "-shm") && !empty(at, bytes));
             files
                 .map(|(at, bytes)| (at.clone(), bytes.clone()))
                 .collect()
@@ -139,7 +169,17 @@ impl Laid {
             assert!(now == bytes, "{what}: the bytes of {at}");
         }
         let length = INDEX.max(page_size());
-        for log in laid.keys().filter(|at| named(at, "-wal")) {
+        for (at, bytes) in &found {
+            if !self.changing(at) && self.sidecar(at, "-shm") {
+                assert!(
+                    bytes.is_empty() || bytes.len() == length,
+                    "{what}: {}: {} bytes",
+                    at.display(),
+                    bytes.len()
+                );
+            }
+        }
+        for log in laid.keys().filter(|at| self.sidecar(at, "-wal")) {
             let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
             let name = format!("{}-shm", main.expect("a UTF-8 name"));
             let index = found.get(Path::new(&name)).map(Vec::len);
@@ -149,10 +189,7 @@ impl Laid {
 
     fn kept(&self) -> impl Iterator<Item = &Path> {
         let kept = |(at, bytes): &(&PathBuf, &Vec<u8>)| {
-            let changing = self.changing.as_ref();
-            !changing.is_some_and(|dir| at.starts_with(dir))
-                && !named(at, "-shm")
-                && !bytes.is_empty()
+            !self.changing(at) && !self.sidecar(at, "-shm") && !bytes.is_empty()
         };
         self.files.iter().filter(kept).map(|(at, _)| at.as_path())
     }
@@ -215,8 +252,30 @@ impl Laid {
         refused(self.again("a second start", &start));
     }
 
-    pub fn refuses_in_process(&self, case: &Case, line: &str, start: impl FnOnce() -> bool) {
-        assert!(!self.around("a start in process", start), "{line}");
+    pub fn refuses_in_process(&self, case: &Case, line: &str, start: impl FnOnce() -> u8) {
+        let log = case.root().join("start.stderr");
+        let status = self.around("a start in process", || {
+            let file = fs::File::create(&log).expect("the diagnostic file");
+            let stderr = std::io::stderr();
+            let saved = stderr.as_fd().try_clone_to_owned().expect("a saved stderr");
+            let redirect = |from: BorrowedFd<'_>| {
+                // SAFETY: Both descriptors are open. Each nextest case has its own process.
+                let target = unsafe { libc::dup2(from.as_raw_fd(), libc::STDERR_FILENO) };
+                assert_eq!(target, libc::STDERR_FILENO);
+            };
+            redirect(file.as_fd());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+            redirect(saved.as_fd());
+            match result {
+                Ok(status) => status,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        assert_eq!(status, 1, "{line}");
+        assert_eq!(
+            fs::read_to_string(log).expect("the diagnostic"),
+            format!("tod serve: {line}\n")
+        );
         unhealthy(case, line);
     }
 }

@@ -57,7 +57,7 @@ fn two_lives(name: &str, part: &str) -> Case {
 
 fn refused(case: &Case, laid: &Laid, line: &str) {
     laid.refuses_the_words(line);
-    laid.refuses_in_process(case, line, || crate::start(case) == 0);
+    laid.refuses_in_process(case, line, || crate::start(case));
     let spawn = || support::spawn("child", crate::CHILD, case.root(), &LINE);
     laid.refuses_two_starts(case, line, spawn);
 }
@@ -213,15 +213,16 @@ fn k4_a_refused_sink_keeps_each_store_and_a_refused_root_keeps_the_sink_s_part_l
         fns.read_pair = named_again;
         fns
     };
-    let status = laid.around("a start that meets a second name", || {
+    let user = crate::user(&case);
+    let found = format!("a file, mode 0600, user {user}, 2 names");
+    let line = at(&case, "sink", SINK, &found);
+    laid.refuses_in_process(&case, &line, || {
         let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
         host.fns = hooked();
         let status = support::entry(support::line(), case.root(), host);
         fs::remove_file(second_name(&sink)).expect("the second name goes");
         status
     });
-    assert_eq!(status, 1);
-    assert_eq!(support::status(&layout), support::unhealthy("sink"));
     let judged = laid.around("a judgment that meets a second name", || {
         let lease = tod::stores::lock(layout.data()).expect("the root's lease");
         let user = crate::user(&case);
@@ -229,10 +230,8 @@ fn k4_a_refused_sink_keeps_each_store_and_a_refused_root_keeps_the_sink_s_part_l
         fs::remove_file(second_name(&sink)).expect("the second name goes");
         judged.map(drop)
     });
-    let user = crate::user(&case);
-    let found = format!("a file, mode 0600, user {user}, 2 names");
     let refusal = judged.expect_err("a refusal").to_string();
-    assert_eq!(refusal, at(&case, "sink", SINK, &found));
+    assert_eq!(refusal, line);
     case.finish();
 
     let case = two_lives("refused-part-line", RECORDS);

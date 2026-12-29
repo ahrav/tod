@@ -31,7 +31,7 @@ fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
 }
 
-fn started(case: &Case, names: Names, stops: Stops, phases: Vec<Phase<'static>>) -> u8 {
+pub(super) fn started(case: &Case, names: Names, stops: Stops, phases: Vec<Phase<'static>>) -> u8 {
     let (keys, clock) = (support::keys(), StoreClock::at(START));
     let stand_in = StandIn::serving(&keys);
     let wait = configured::wait(&keys, phases);

@@ -49,6 +49,12 @@ fn both() -> String {
     format!("{ALPHA} {BETA}")
 }
 
+fn stored_order() -> String {
+    let mut stored = [("acme/alpha", ALPHA), ("acme/beta", BETA)];
+    stored.sort_by_key(|(name, _)| label(name));
+    stored.map(|(_, entry)| entry).join(" ")
+}
+
 fn here() -> PathBuf {
     std::env::current_dir().expect("the child's working directory")
 }
@@ -160,7 +166,8 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
         let laid = laid(&case);
         let line = format!("spool: {}: {found}", part(&case, SPOOL).display());
         laid.refuses_the_words(&line);
-        let start = || started(&case, configured::names());
+        let start =
+            || crate::root::started(&case, configured::names(), support::no_stops(), vec![]);
         laid.refuses_in_process(&case, &line, start);
         laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
         case.finish();
@@ -446,9 +453,7 @@ fn a_start_refused_by_a_project_s_share_keeps_each_file() {
 #[test]
 fn a_start_that_lacks_a_stored_project_keeps_each_file() {
     let case = killed_with_projects("refused-lacking");
-    let mut stored = [("acme/alpha", ALPHA), ("acme/beta", BETA)];
-    stored.sort_by_key(|(name, _)| label(name));
-    let stored = stored.map(|(_, entry)| entry).join(" ");
+    let stored = stored_order();
     for (projects, lacking) in [(ALPHA, BETA), ("", &stored)] {
         let found = format!("TOD_PROJECTS lacks {lacking}, which the root holds");
         refused_by_a_project(&case, projects, &found);
@@ -743,10 +748,40 @@ fn a_root_refused_by_a_project_s_position_keeps_each_file() {
         "the stored cursor {} stands past the last position {BASE}",
         BASE + 1
     );
-    let line = format!("spool: {}: {found}", part(&case, SPOOL).display());
-    let laid = laid(&case);
+    refuses_project_position(&case, &found);
+    case.finish();
+}
+
+fn refuses_project_position(case: &Case, found: &str) {
+    let line = format!("spool: {}: {found}", part(case, SPOOL).display());
+    let laid = laid(case);
     laid.refuses_the_words(&line);
-    laid.refuses_two_starts(&case, &line, || start_with(&case, &both()));
+    laid.refuses_in_process(case, &line, || {
+        crate::root::started(case, with_projects(&both()), support::no_stops(), vec![])
+    });
+    laid.refuses_two_starts(case, &line, || start_with(case, &both()));
+}
+
+#[test]
+fn a_project_acknowledged_past_its_stored_cursor_refuses_words_and_starts() {
+    let case = killed_with_projects("refused-project-ack");
+    let name = "acme/beta";
+    let dir = part(&case, SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let source = SourceId::new(&label(name)).expect("a project source");
+    let last = spool
+        .append(&source, &support::arrival("b"))
+        .expect("a delivery");
+    spool.ack(&source, last).expect("the acknowledgement");
+    close_keeping(&dir, spool);
+    assert_eq!(last.get(), BASE + 1);
+    let found = format!(
+        "the acknowledged position {} stands above the stored cursor 0",
+        BASE + 1
+    );
+    refuses_project_position(&case, &found);
+    recursored(&case, name, last);
+    serves(&case, &both());
     case.finish();
 }
 
@@ -763,13 +798,17 @@ fn a_start_that_the_projects_refuse_closes_each_held_store_ahead_of_the_lease() 
     let mut watched = vec![data.clone()];
     watched.extend([RECORDS, BLOBS, SPOOL].map(|part| data.join(part)));
     let mut events = Vec::new();
-    laid.around("a start in process", || {
+    let found = format!(
+        "TOD_PROJECTS lacks {}, which the root holds",
+        stored_order()
+    );
+    let line = format!("stores: {}: {found}", part(&case, RECORDS).display());
+    laid.refuses_in_process(&case, &line, || {
         let mut queue = Queue::new(watched, CLOSE_WRITE | CLOSE_NOWRITE);
-        assert!(!started(&case, configured::names()), "the stored projects");
+        let status = crate::root::started(&case, configured::names(), support::no_stops(), vec![]);
         events = queue.drain();
+        status
     });
-    let health = support::status(&case.layout());
-    assert_eq!(health, support::unhealthy("stores"));
     let last = |at: &Path| {
         let closes = |(dir, _, name): &(PathBuf, u32, String)| dir.join(name) == *at;
         events.iter().rposition(closes).expect("a close")
