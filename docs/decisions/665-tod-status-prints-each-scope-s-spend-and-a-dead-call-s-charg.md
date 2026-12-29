@@ -86,7 +86,7 @@ alert kind=budget subject=<scope id> onset_ms=<the scope's creation> recorded=ye
 |---|---|
 | a call's own end commit behind a fault of the class `server` or `unknown`, a call cut by a stop among them | one `fault` entry in the settle's commit: the class's word as its payload and the reservation as its `cost`. As landed |
 | a run's start that finds a dead call's hold beside an end entry | nothing: the hold is settled at that entry's cost, at most its amount. As landed |
-| a run's start that finds a dead call's hold beside its `request` entry alone, once the hold's age has reached the call bound | one `fault` entry in the settle's commit. This road alone changes |
+| a run's start that finds a dead call's hold beside its `request` entry alone, once the hold's age has reached the call bound | one `fault` entry in the settle's commit, and none where the `request` cannot be placed, by "What the pass compares". This road alone changes |
 | the settle alone behind an end commit that failed unapplied or was refused | nothing. As landed |
 
 The five other classes of a fault charge nothing. So a client's status 254 with `ServiceUnavailableException`, of the class
@@ -118,10 +118,17 @@ at the version read, under the starting lease's fence, and one `TraceEntry` unde
 - **The payload is the class word and no more.** The kernel knows of the call that no end is stored, which is the class
   `unknown`. It holds no provider's code.
 - **What the pass compares.** It reads the call's `request` entry and its three end ids ahead of the commit, and it compares
-  the task, the run and the kind of each with the dead call. The commit checks none of these ids. The pass compares neither
-  the scope of the `request` entry with the settled row's nor its compartment with the owner task's. No verb of the kernel
-  moves a task to another scope or compartment, so a store in which they differ is damaged. There the row is charged as
-  before, and the entry stands where the `request` entry says.
+  the task, the run and the kind of each with the dead call. The commit checks none of these ids. At the bound it then asks
+  whether the `request` can be placed, which takes all three of these:
+  - the scope of the owner task is the settled row's scope;
+  - the scope of the `request` entry is the settled row's scope;
+  - the compartment of the `request` entry is the owner task's compartment. It is not compared with the spend row's: a task
+    takes its compartment from its event, and the two can differ in a sound store.
+
+  Where one fails, the hold is settled at its whole amount by `Kernel::settle_applied`, as ahead of this change, with no put
+  of the class word and no entry, and the pass goes on to the next hold. No verb of the kernel moves a task to another scope
+  or compartment, so the state needs a damaged store. No output names such a hold, as none names the holds of limits 8 and 9
+  of file 528. Each other sentence of this file on a hold settled at the bound speaks of one whose `request` can be placed.
 - No other settle gains an entry, and `Kernel::settle_applied`, `Spend::settle` and a call's own end commit stand as they
   were.
 
@@ -130,7 +137,7 @@ at the version read, under the starting lease's fence, and one `TraceEntry` unde
 A reader compares a row's `settled` with the sum of `cost` over the stored trace entries whose `scope` is the row's. Over calls
 that ended answered, cut by a stop and cut by a kill the two are equal to the unit once a start has settled the last. The
 fact `cost_billionths` of `GET /v1/reports` is that sum over one task's entries, so a task's fact now holds the reservation
-of its dead call. The sums still differ in five cases:
+of its dead call. The sums still differ in six cases:
 
 - **An end entry that committed alone.** The record stands above the row by the entry's cost until a start settles the hold
   at it.
@@ -144,6 +151,8 @@ of its dead call. The sums still differ in five cases:
 - **A dead hold whose position the run's next call took.** A start charges it the cost of that call's end entry, at most its
   own amount, so the row stands above the record by that charge.
 - **A dead hold that an earlier build settled at the bound.** The row stands above the record by its amount.
+- **A dead hold settled at the bound whose `request` cannot be placed,** which needs a damaged store. The row stands above
+  the record by its amount.
 
 ## Limits
 
@@ -357,8 +366,8 @@ that writes no report is asked `tod status`. It changes no page of a procedure. 
 
 - `dead_holds` of `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the entry member by member with a kill at its
   commit, the four roads that gain none, a failed put, a failed clock and a refused fence, a commit whose reply was lost, a
-  row that moved, a hold that is gone at the plan, two holds at one position, a settle by another task's start, and the sum
-  over a scope.
+  row that moved, a hold that is gone at the plan, two holds at one position, a settle by another task's start, a `request`
+  that cannot be placed in four damaged stores, and the sum over a scope.
 - `budget_alerts` of `crates/tod-kernel/tests/acceptance_p8_status.rs` holds where the alert is listed and where it is not.
 - `crates/tod/tests/start/intake_paths.rs` holds the lines on both roads, a call held open by the client, rows that do not
   read, a call denied at a share, and a root with no `triage` pair.
@@ -385,3 +394,6 @@ The decision panel ruled on 29 December 2026 that the four points are admitted a
 listing of the budget alert by its note, what the settle of a dead call at the bound commits with the entry at an id of its
 own, and that the health document gains no member and no reason that reads the cap. The merge waits for an outside reading of
 a line with a project's name and of the alert at a cap. A failing one of the two returns the form to the panel.
+
+The decision panel ruled on 29 December 2026 that a dead call whose stored `request` cannot be placed is settled with its
+charge and with no entry.
