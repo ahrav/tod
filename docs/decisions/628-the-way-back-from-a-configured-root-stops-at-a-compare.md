@@ -43,8 +43,10 @@ The page holds further rules, each with its reason. None rests on a played row:
 - **The deployment's record answers ahead of the first stop ("The state").** Who makes the compare, what stops and holds
   back each sender, what keeps each unit off at a boot, who owns the root kept aside, what a session can read, which
   program each unit starts and which programs reach the configured root. The host's reads for the copy are taken then
-  too. A record that is silent then stops the operator while the configured unit still serves. One read goes on at a
-  silent record: what puts the page's own copy out of a session's reach. A root that drained does not need it.
+  too. A record that is silent then stops the operator while the configured unit still serves. Two reads go on at a
+  silent record. One is what puts the page's own copy out of a session's reach, which a root that drained does not need.
+  The other is whether the root kept aside was left drained and with no pause, which the page reads itself ahead of the
+  start of its unit.
 - **Each start of the configured unit with no pause waits for the read of what a session can read (points 1 to 3,
   "Cleanup").** It covers the root kept aside and each copy, those of the way back too: a session can read them where the
   service's user can and no home hides them. The root kept aside is handed back to its unit's user only behind the second
