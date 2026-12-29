@@ -84,8 +84,8 @@ The line does not prove that the door wrote the answer. The client takes the cod
 body's `code` ahead of the HTTP status, and it writes nothing behind the colon where the body has no message. So two other
 answers write the same line and retire the file:
 
-- An answer of status 400 with a body that has no message, and with no error type. Measured with `{}`, `{"error":"x"}` and
-  one line feed.
+- An answer of status 400 with any body that has no message, JSON or not, and with no error type. Measured with `{}`,
+  `{"error":"x"}` and one line feed.
 - An answer of another status whose JSON body carries `code` 400, with no message and no error type. Measured with
   `{"code":"400"}` and `{"code":400}` behind a 403.
 
@@ -221,8 +221,9 @@ Each is quoted whole, and each landed file keeps its bytes. Entry 381 is
   `post` holds a file with no name as its standard error, so the reason stands for it too.
 - `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "Every other outcome (503, 403, an answer of the
   front's own, a timeout, a closed connection) leaves the event with the sender, which sends it again under the same `id`
-  to the same deployment." Narrowed for this sender: an answer of a layer ahead of the door in one of the two forms that
-  "The client's error text" names retires the file.
+  to the same deployment." Narrowed for the call of `tod carry` alone: the word reads the client's line and no HTTP status
+  behind a refusal. So an answer of a layer ahead of the door retires a file as refused where it has no message and no
+  error type and either is a 400 or carries `code` 400.
 
 An entry that counts the binary's words, the reads of the environment in `main` or the names of
 `the_sources_read_the_environment_by_the_closed_list_alone` counts this word's beside them. That list gains two rows,
