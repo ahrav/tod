@@ -8,7 +8,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_sim::bundle::Bundle;
 use tod_sim::report::FailureId;
 
-use crate::bundles::{self, Sent};
+use crate::bundles;
 use crate::configured::{self, Door, Phase};
 use crate::support::{self, Case, START, StoreClock};
 
@@ -152,7 +152,7 @@ fn a_bundle_of_the_simulation_stands_under_triage_with_its_sender_s_key_and_its_
     const SEED: u64 = 9_007_199_254_740_993;
     let failure = FailureId::Clause("I6.c".to_owned());
     let bundle = Bundle::new(BUILD, "sim::i6::case", SEED, &failure).expect("a bundle");
-    let Sent { id, envelope } = bundles::sent(&bundle, &bundle.name);
+    let (_, envelope) = bundles::envelope(&bundle, &bundle.name);
     let (case, clock) = (Case::new("start-bundle"), StoreClock::at(START));
     let (stored, layout, body) = (Stored::default(), case.layout(), envelope.clone());
     let read = Arc::clone(&stored);
@@ -165,12 +165,7 @@ fn a_bundle_of_the_simulation_stands_under_triage_with_its_sender_s_key_and_its_
     case.finish();
     let found = finding(BUILD, SEED, "sim::i6::case I6.c").expect("a finding");
     assert_eq!(format!("{found}.json"), bundle.name);
-    let arrival = Arrival::new(
-        DeliveryKey::new(&id).expect("a key"),
-        EventKind::new("feed.dst").expect("a kind"),
-        vec![found],
-        envelope.into_bytes(),
-    );
+    let arrival = arrival(&("bundle", envelope, "triage", vec![found]), true);
     let stored = stored.lock().expect("the case's rows");
     assert_eq!(*stored, [("triage", vec![arrival]), ("intake", vec![])]);
 }

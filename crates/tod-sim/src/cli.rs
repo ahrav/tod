@@ -4,8 +4,8 @@
 //! or every case of the list, at each seed and writes one report line for each run. A failed run's failure text
 //! follows its line.
 //!
-//! `tod-sim` requires `--bundles <directory>` and `--build <text>` together. With both options, each failed run
-//! tries to write one bundle file into the directory.
+//! `--bundles <directory>` and `--build <text>` are optional, and each requires the other. With both, each failed
+//! run tries to write one bundle file into the directory.
 
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,8 +19,8 @@ use crate::seed::parse_seed;
 pub const PASSED: u8 = 0;
 /// A run failed, its case panicked, or a line could not be written.
 pub const FAILED: u8 = 1;
-/// The arguments or the seed file do not parse, the case list is empty or holds two cases of one name, or the
-/// named case is absent from it.
+/// `tod-sim` returns `REFUSED` if argument or seed-file parsing fails, the case list is empty or contains duplicate
+/// names, lookup of the requested `--case` fails, or the `--bundles` path fails directory validation.
 pub const REFUSED: u8 = 2;
 
 pub const USAGE: &str = "usage: tod-sim (--seeds <file> | --seed <n>) [--case <name>]";
@@ -33,11 +33,7 @@ pub const SEED_FILE_BOUND: usize = 64 * 1024;
 /// refused, `out` holds the reason, its control characters escaped, and `USAGE`, and no case runs. Every seed and case runs, also after a
 /// failure.
 pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
-    let Plan {
-        seeds,
-        chosen,
-        bundles,
-    } = match plan(cases, args) {
+    let (seeds, chosen, bundles) = match plan(cases, args) {
         Ok(plan) => plan,
         Err(reason) => {
             let _ = writeln!(out, "tod-sim: {}\n{USAGE}", escaped(&reason));
@@ -64,18 +60,21 @@ fn one(
     bundles: Option<&Bundles>,
     out: &mut dyn Write,
 ) -> bool {
-    let ran = catch_unwind(AssertUnwindSafe(|| run_found(cases, name, Ok(seed), out)));
-    let (failure, text) = match ran {
+    let mut failure = None;
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        run_found(cases, name, Ok(seed), &mut failure, out)
+    }));
+    let text = match ran {
         Ok(Ok(_)) => return true,
-        Ok(Err(found)) => found,
+        Ok(Err(text)) => text,
         Err(payload) => {
+            failure = Some(FailureId::Panic);
             let said = panic_text(payload);
-            let text = format!(
+            format!(
                 "tod-sim: case {name} failed at seed {seed}\nfailure: panic: {said}\n\
                  words, digest and decisions: the panic ended the run ahead of its report\n{}",
                 replay(name, seed)
-            );
-            (Some(FailureId::Panic), text)
+            )
         }
     };
     let _ = out.write_all(text.as_bytes());
@@ -90,11 +89,7 @@ fn one(
     false
 }
 
-struct Plan {
-    seeds: Vec<u64>,
-    chosen: Vec<&'static str>,
-    bundles: Option<Bundles>,
-}
+type Plan = (Vec<u64>, Vec<&'static str>, Option<Bundles>);
 
 /// The seed of `--seed`, or the path of `--seeds`, which `plan` reads once the flags and the case list pass.
 enum Seeds<'a> {
@@ -160,11 +155,7 @@ fn plan(cases: &[Case], args: &[String]) -> Result<Plan, String> {
         Seeds::One(seed) => vec![seed],
         Seeds::File(path) => read_seeds(path)?,
     };
-    Ok(Plan {
-        seeds,
-        chosen,
-        bundles,
-    })
+    Ok((seeds, chosen, bundles))
 }
 
 /// `read_seeds` reads one extra byte to distinguish a file at `SEED_FILE_BOUND` from an oversized file, and its

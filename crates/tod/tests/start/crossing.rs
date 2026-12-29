@@ -101,16 +101,16 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
     let files = files.map(|file| file.expect("a bundle"));
     let [first, second] = &files;
     let sent = [
-        bundles::sent(first, &first.name),
-        bundles::sent(second, &second.name),
-        bundles::sent(first, &first.name),
-        bundles::sent(first, "a second source"),
+        bundles::envelope(first, &first.name),
+        bundles::envelope(second, &second.name),
+        bundles::envelope(first, &first.name),
+        bundles::envelope(first, "a second source"),
     ];
-    let ids: BTreeSet<_> = sent.iter().map(|sent| sent.id.clone()).collect();
+    let ids: BTreeSet<_> = sent.iter().map(|(id, _)| id.clone()).collect();
     let read = Arc::new(Mutex::new(None));
     let reports = Arc::clone(&read);
-    let posts = sent.into_iter().map(|sent| -> Phase<'static> {
-        Box::new(move |door: &Door| door.accept(sent.envelope.as_bytes()))
+    let posts = sent.into_iter().map(|(_, envelope)| -> Phase<'static> {
+        Box::new(move |door: &Door| door.accept(envelope.as_bytes()))
     });
     let mut phases: Vec<_> = posts.collect();
     phases.push(Box::new(move |door: &Door| {

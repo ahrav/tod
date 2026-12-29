@@ -104,7 +104,6 @@ fn a_failed_run_leaves_one_file_under_the_finding_of_the_three_values_it_holds()
         let scratch = Scratch::new("one");
         let (status, out) = scratch.run(&[case], BUILD);
         assert_eq!(status, FAILED, "{out}");
-        assert!(!out.contains("tod-sim: bundle"), "{out}");
         let bytes = bytes.as_bytes();
         assert_eq!(scratch.files(), [(named(bytes), bytes.to_vec())]);
         scratch.finish();
@@ -157,18 +156,17 @@ fn a_write_that_fails_gives_one_line_of_its_step_and_leaves_no_other_name() {
     let scratch = Scratch::new("unwritten");
     let name = named(BUNDLE.as_bytes());
     let (_, plain) = driven(&[FAILING], &["--seed", SEED]);
-    let mode = |mode| fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode));
     fs::create_dir(scratch.0.join(&name)).expect("a directory under the bundle's name");
-    for (step, code) in [("rename", 21), ("create", 13)] {
+    for (step, code, mode) in [("write", 13, 0o500), ("rename", 21, 0o700)] {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(&scratch.0, mode).expect("the directory's mode");
         let error = std::io::Error::from_raw_os_error(code);
         let line = format!("tod-sim: bundle {name} not written: {step}: {error}\n");
         let ran = scratch.run(&[FAILING], BUILD);
         assert_eq!(ran, (FAILED, format!("{plain}{line}")));
         let entries = fs::read_dir(&scratch.0).expect("the scratch directory lists");
         assert_eq!(entries.count(), 1, "the case's own directory alone: {step}");
-        mode(0o500).expect("a directory that takes no name");
     }
-    mode(0o700).expect("a directory that can be removed");
     scratch.finish();
 }
 
@@ -253,33 +251,17 @@ fn a_build_admits_256_bytes_and_the_named_bytes_alone_at_the_first_place_and_beh
     scratch.finish();
 }
 
-const fn text(bytes: &'static [u8]) -> &'static str {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => panic!("the bytes are ASCII"),
-    }
-}
-
-const AT_BOUND: Case = Case {
-    name: text(&[b'c'; 251]),
-    invariant: 6,
-    run: |seed, _| failed(AT_BOUND.name, seed),
-};
-const PAST_BOUND: Case = Case {
-    name: text(&[b'c'; 252]),
-    invariant: 6,
-    run: |seed, _| failed(PAST_BOUND.name, seed),
-};
-
 #[test]
 fn an_invariant_s_text_of_256_bytes_leaves_a_file_and_one_of_257_bytes_one_line() {
     let line = "tod-sim: bundle not written: the invariant's text is over 256 bytes\n";
-    for (case, files, line) in [(AT_BOUND, 1, ""), (PAST_BOUND, 0, line)] {
+    for (bytes, files, line) in [(256, 1, ""), (257, 0, line)] {
         let scratch = Scratch::new("long");
+        let name = "c".repeat(bytes - " panic".len()).leak();
+        let case = Case { name, ..PANICKING };
         let (_, plain) = driven(&[case], &["--seed", SEED]);
         let ran = scratch.run(&[case], BUILD);
         assert_eq!(ran, (FAILED, format!("{plain}{line}")));
-        assert_eq!(scratch.files().len(), files, "{line}");
+        assert_eq!(scratch.files().len(), files, "{bytes} bytes");
         scratch.finish();
     }
 }

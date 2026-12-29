@@ -307,10 +307,16 @@ pub fn run_case(
     seed: Result<u64, String>,
     out: &mut dyn io::Write,
 ) -> Result<Report, String> {
-    run_found(cases, name, seed, out).map_err(|(_, text)| text)
+    run_found(cases, name, seed, &mut None, out)
 }
 
-fn reported(cases: &[Case], name: &str, seed: Result<u64, String>) -> Result<Report, String> {
+pub(crate) fn run_found(
+    cases: &[Case],
+    name: &str,
+    seed: Result<u64, String>,
+    failure: &mut Option<FailureId>,
+    out: &mut dyn io::Write,
+) -> Result<Report, String> {
     if let Some(twice) = duplicate(cases) {
         return Err(format!("tod-sim: the list holds two cases named {twice}"));
     }
@@ -320,28 +326,17 @@ fn reported(cases: &[Case], name: &str, seed: Result<u64, String>) -> Result<Rep
         .ok_or_else(|| format!("tod-sim: no case of the list is named {name}"))?;
     let seed =
         seed.map_err(|error| format!("tod-sim: case {name}: TOD_SEED does not parse: {error}"))?;
-    checked(case, seed, Oracle::On).map_err(|error| format!("tod-sim: {error}"))
-}
-
-/// `run_found` includes the `FailureId` in an error exactly when the report records a failure, even if `write_line`
-/// also fails.
-pub(crate) fn run_found(
-    cases: &[Case],
-    name: &str,
-    seed: Result<u64, String>,
-    out: &mut dyn io::Write,
-) -> Result<Report, (Option<FailureId>, String)> {
-    let report = reported(cases, name, seed).map_err(|text| (None, text))?;
+    let report = checked(case, seed, Oracle::On).map_err(|error| format!("tod-sim: {error}"))?;
+    *failure = report.failure.as_ref().map(|failure| failure.id.clone());
     let written = report.write_line(out);
-    let text = match (report.failure_text(), written) {
-        (None, Ok(())) => return Ok(report),
-        (Some(text), Ok(())) => text,
-        (text, Err(error)) => format!(
+    match (report.failure_text(), written) {
+        (None, Ok(())) => Ok(report),
+        (Some(text), Ok(())) => Err(text),
+        (text, Err(error)) => Err(format!(
             "tod-sim: case {name}: the report line was not written: {error}\n{}",
             text.unwrap_or_default()
-        ),
-    };
-    Err((report.failure.map(|failure| failure.id), text))
+        )),
+    }
 }
 
 pub(crate) fn duplicate(cases: &[Case]) -> Option<&'static str> {

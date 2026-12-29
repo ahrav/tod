@@ -43,29 +43,35 @@ text cut to the bound could be the text of another failure.
 the three values that the file holds. A second run of one failure writes the same name, so the directory holds one file a
 finding.
 
-**5. The write.** The bytes go to `<finding>.json.<process id>.tmp` in the same directory. That file is closed and then
-renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none, and two processes that
-write one failure at one time do not share the other name. A file that stands under the name is replaced, also one with no
-write bit. A write that fails removes its other name where it can. A process killed inside a write leaves its other name,
-which no reader of `*.json` sees. Nothing is synced, so the entry claims nothing for a power cut.
+**5. The write.** The bytes go to `<finding>.json.<process id>-<nanoseconds>.tmp` in the same directory. That file is
+closed and then renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none. The
+nanoseconds are the system clock's at the write, and no case reads that clock. Two containers that share the directory can
+give their processes one id,
+and under the id alone one of them would cut the file that the other renames. A file that stands under the name is
+replaced, also one with no write bit. A write that fails removes its other name where it can. A process killed inside a
+write leaves its other name, which no reader of `*.json` sees.
 
-**6. The lines.** A written file gets no line. Where a failed run left no file, one line stands on standard output behind
-its failure text and opens with `tod-sim: bundle`:
+Nothing is synced, so the entry claims nothing for a power cut. The program does not read the answer of the close. A
+network file system that tells a full volume at the close alone can leave a cut file under the name, with no line.
+
+**6. The lines.** A written file gets no line. Where a failed run's file was not written, one line stands on standard
+output behind the failure text and opens with `tod-sim: bundle`:
 
 - `tod-sim: bundle not written: the invariant's text is over 256 bytes`
-- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `create`, `write` or `rename` and the
-  system's own words for the error. It names no directory.
+- `tod-sim: bundle <finding>.json not written: <step>: <error>`, with the step `write` or `rename` and the system's own
+  words for the error. It names no directory.
 
 A failed run ends at status 1 with the file written or not.
 
 **7. What keeps its bytes.** A passing run writes no file and no such line, also where its report line could not be
 written. A failed run whose report line could not be written still writes its file. An error ahead of a run's report, such
-as a report of another case or seed, writes no file. A command line without the two flags writes the bytes and returns the
-status that it did before. `report::run_case` keeps its signature and what it returns, and the binary's body calls its
-sibling `run_found`, whose error also holds the failure id of the run's report.
+as a report of another case or seed, writes no file and no such line. A command line without the two flags writes the
+bytes and returns the status that it did before. `report::run_case` keeps its signature and what it returns. Its body
+stands in a sibling, `run_found`, which also hands the binary's body the failure id of the run's report.
 
 **What a caller of the library gains** is the module `tod_sim::bundle` with the type `Bundle`: its `new` gives the name and
-the bytes for a build, a case, a seed and a failure id. The cases of the package `tod` post what it gives.
+the text of the file for a build, a case, a seed and a failure id. It judges no grammar of the build. The cases of the
+package `tod` post what it gives.
 
 **Weighed.**
 
