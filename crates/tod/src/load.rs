@@ -131,7 +131,7 @@ pub use workloads::{
     feature = "destination-file"
 ))]
 mod workloads {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, VecDeque};
     use std::fs::{self, DirBuilder, Permissions};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -149,7 +149,7 @@ mod workloads {
         CompartmentId, DeliveryKey, EventKind, EventStatus, Key, Position, ScopeId, SourceCursor,
         TaskState,
     };
-    use tod_host_os::{OsClock, RANDOM_DEVICE};
+    use tod_host_os::{OsClock, OsEntropy, RANDOM_DEVICE};
     use tod_kernel::{EndCause, PassKind};
     use tod_store_sqlite::{HostClock, system_clock};
 
@@ -168,16 +168,17 @@ mod workloads {
     pub const STALL: usize = 64;
     pub const KIND: &str = "load.concurrent";
 
-    #[derive(Default)]
-    struct Draws(Mutex<Vec<[u8; 16]>>);
+    #[derive(Clone, Default)]
+    struct Draws(Arc<Mutex<VecDeque<u8>>>);
 
     impl Draws {
         fn prepare(&self, device: &mut impl io::Read, count: usize) -> Result<(), Word> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
-            let len = draws.len();
-            if len < count {
-                draws.resize(count, [0; 16]);
-                if device.read_exact(draws[len..].as_flattened_mut()).is_err() {
+            let (len, bytes) = (draws.len(), count * 16);
+            if len < bytes {
+                draws.resize(bytes, 0);
+                let added = &mut draws.make_contiguous()[len..];
+                if device.read_exact(added).is_err() {
                     draws.truncate(len);
                     return Err(Word::Workload);
                 }
@@ -186,10 +187,10 @@ mod workloads {
         }
     }
 
-    impl Entropy for Draws {
-        fn next_u128(&self) -> u128 {
+    impl io::Read for Draws {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
-            u128::from_le_bytes(draws.pop().expect("prepared draws cover the operation"))
+            draws.read(bytes)
         }
     }
 
@@ -309,9 +310,9 @@ mod workloads {
         store_clock: &HostClock,
         mut device: impl io::Read,
     ) -> Result<Opened, Word> {
-        let entropy = Draws::default();
-        entropy.prepare(&mut device, 2)?; // Staging name and scope id.
-        let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
+        let draws = Draws::default();
+        draws.prepare(&mut device, 2)?; // Staging name and scope id.
+        let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &OsEntropy::new(draws));
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let publish = BTreeSet::new();
         let layout = Layout::new(root).map_err(|_| Word::Workload)?;
@@ -398,16 +399,17 @@ mod workloads {
 
     fn steps_from(opened: &Opened, mut device: impl io::Read) -> Result<Vec<Figure>, Word> {
         let fixed = Fixed::default();
-        let entropy = Arc::new(Draws::default());
-        entropy.prepare(&mut device, 1)?; // Worker id in Stepper::new.
+        let draws = Draws::default();
+        draws.prepare(&mut device, 1)?; // Worker id in Stepper::new.
         let clock = Arc::new(OsClock::system());
-        let ports = wire::service_ports(opened, &fixed, clock, entropy.clone());
+        let entropy = Arc::new(OsEntropy::new(draws.clone()));
+        let ports = wire::service_ports(opened, &fixed, clock, entropy);
         drive_with(opened, ports, fixed.runner, |stepper| {
             // A seeking step takes at most one page of admissible arrivals and binds one page of
             // events. Each transaction has eight attempts, each with one id per item.
             // A waking step needs two ids; the fixed peer consumes zero entropy draws while running.
             let bound = 2 * crate::serve::run::PAGE.get() * 8;
-            entropy.prepare(&mut device, bound)?;
+            draws.prepare(&mut device, bound)?;
             Ok(stepper.step())
         })
     }

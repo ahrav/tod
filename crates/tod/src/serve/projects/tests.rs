@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{Project, gain_locked as gain, judged, label};
+use doubles::Draws;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
@@ -17,6 +18,10 @@ use tod_core::verbs::Lease;
 use tod_sim::ports::{
     Call, Engine, Grant, Keys, Method, Outcome, Probe, Reading, SlotId, Verb, slot_ports,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/projects_doubles.rs"]
+mod doubles;
 
 const CAP: u64 = 100;
 const UNREAD: &str =
@@ -505,13 +510,6 @@ fn eight_projects_are_gained_in_one_commit_and_no_ninth_joins_them() {
         let named = answer.is_err_and(|found| found.starts_with("TOD_PROJECTS"));
         assert!(named, "{list:?}");
         assert_eq!((commits, root.rows()), (Vec::new(), gained.clone()));
-    }
-}
-
-struct Draws(Mutex<Vec<u128>>);
-impl Entropy for Draws {
-    fn next_u128(&self) -> u128 {
-        self.0.lock().expect("the draws").pop().expect("a draw")
     }
 }
 
