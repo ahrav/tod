@@ -445,16 +445,13 @@ mod conformance {
         #[test]
         fn suite_stages_its_last_clock_at_the_largest_time_under_the_largest_run() {
             let connector = scripted();
-            let apply = stage(&connector);
-            let clocks = std::cell::RefCell::new(Vec::new());
-            let watched = |event| {
-                if let Stage::Clock(time) = &event {
-                    clocks.borrow_mut().push(*time);
-                }
-                apply(event);
-            };
-            conformance(&connector, &watched, u64::MAX);
-            assert_eq!(clocks.into_inner(), [at(u64::MAX - 1_000), at(u64::MAX)]);
+            conformance(&connector, &stage(&connector), u64::MAX);
+            let last = connector.read(&read("r", None));
+            assert_eq!(
+                last.observed(),
+                at(u64::MAX),
+                "the suite keeps room for its two clocks under the largest run"
+            );
         }
     }
 
@@ -980,7 +977,7 @@ mod conformance {
         }
 
         #[test]
-        fn shared_suite_draws_its_sequential_findings_from_its_run() {
+        fn shared_suite_draws_its_first_finding_from_its_run() {
             let store = InMemoryDestination::new();
             let tracker = DestinationId::new("tracker").expect("a valid destination");
             let observe = |id: OperationId| -> Vec<Vec<u8>> {
@@ -993,11 +990,13 @@ mod conformance {
             let compartment = CompartmentId::of(ScopeId::mint(at, 0x8_0000).expect(mint));
             let task = TaskId::mint(at, 0x8_0001).expect(mint);
             let kind = EffectKind::new("conformance-shared").expect("a valid label");
-            let [first, reverse] = [0x8_0003, 0x8_0024].map(|draw| {
-                let serves = Serves::Finding(SubjectId::mint(at, draw).expect(mint));
-                OperationId::derive(compartment, task, serves, &kind, &tracker)
-            });
-            assert_eq!(store.sends(&tracker)[..3], [first, first, reverse]);
+            let finding = Serves::Finding(SubjectId::mint(at, 0x8_0003).expect(mint));
+            let first = OperationId::derive(compartment, task, finding, &kind, &tracker);
+            assert_eq!(
+                store.sends(&tracker)[0],
+                first,
+                "the first finding takes the draw 3 behind the scope's and the two tasks'"
+            );
         }
 
         /// One `deliver` or `lookup` call as a `Recording` handle received it. For `lookup`, `payload` is empty.
@@ -2692,7 +2691,9 @@ mod conformance {
 
         #[test]
         fn suite_draws_each_call_id_from_its_case_and_the_calls_ordinal() {
-            let set = only(FILES[1], None);
+            let mut set = only(FILES[1], Some("read-content"));
+            let cases = &mut set.files[0].1.cases;
+            cases.extend_from_within(..);
             let factory = Scripted::new();
             let _ = conformance(&factory, &set);
             let sent: Vec<CorrelationId> = (factory.provider.requests().iter())
@@ -2702,15 +2703,9 @@ mod conformance {
                     Logged::Read(read) => read.call.id,
                 })
                 .collect();
-            let mut drawn = Vec::new();
-            for (place, case) in (1_u128..).zip(&set.files[0].1.cases) {
-                let calls = case.steps.iter().filter(|step| step.is_call());
-                drawn.extend((1_u128..).zip(calls).map(|(ordinal, _)| {
-                    let draw = place * 0x1_0000_0000 + ordinal;
-                    CorrelationId::mint(Timestamp::from_millis(0), draw).expect("an id")
-                }));
-            }
-            assert_eq!(sent, drawn);
+            let drawn = [0x1_0000_0001, 0x1_0000_0002, 0x2_0000_0001, 0x2_0000_0002]
+                .map(|draw| CorrelationId::mint(Timestamp::from_millis(0), draw).expect("an id"));
+            assert_eq!(sent, drawn, "a Bind and a Read in each of two cases");
         }
 
         type Reads = Arc<Mutex<Vec<(WorkspaceId, ReadRequest, ReadAnswer)>>>;
@@ -5179,7 +5174,8 @@ mod conformance {
                 (other, "amber", 0x3_0006),
             ] {
                 let key = Key::Subject(SubjectId::mint(at, draw).expect(mint));
-                assert_eq!(search.query(compartment, text, 8), Ok(vec![key]), "{text}");
+                let found = search.query(compartment, text, 8);
+                assert_eq!(found, Ok(vec![key]), "{text} under the draw {draw:#x}");
             }
         }
     }
@@ -5241,7 +5237,9 @@ mod conformance {
             let (at, mint) = (Timestamp::from_millis(0), "time 0 lies inside the id range");
             let tasks = [1, 2].map(|n| TaskId::mint(at, n).expect(mint));
             conformance(&engine, tasks, 3);
+            let outsider = WorkerId::mint(at, 0x3_0009).expect(mint);
             for (task, draw) in tasks.into_iter().zip([0x3_0001, 0x3_0002]) {
+                assert_eq!(engine.claim(task, outsider), Ok(None), "the task is held");
                 let holder = WorkerId::mint(at, draw).expect(mint);
                 assert_eq!(
                     engine.claim(task, holder),

@@ -261,6 +261,8 @@ impl Intake for InMemoryIntake {
 /// adapter passes a fresh `run` for each call. `conformance` panics on the first failed assertion about `read`, `ack` or
 /// `last`. [`Intake`] states the rules of `read` and `ack`;
 /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` states those of `last`.
+/// Before its first push, `conformance` panics if the ID sequences of the first five arrivals differ from their
+/// expected draws from `run`.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
@@ -293,7 +295,7 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     };
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
-    let ids = |arrival: &Arrival| -> Vec<u128> {
+    let carried = |arrival: &Arrival| -> Vec<u128> {
         let subjects = arrival.subjects().iter().map(|id| id.to_bytes());
         let correlation = arrival.correlation_id().map(|id| id.to_bytes());
         let task = arrival.task().map(|id| id.to_bytes());
@@ -305,9 +307,10 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         ids.collect()
     };
     assert_eq!(
-        arrivals.each_ref().map(ids),
+        arrivals.each_ref().map(carried),
         [&[][..], &[], &[1, 2, 3, 4], &[5, 6, 7], &[]].map(drawn),
-        "the third and the fourth delivery alone carry ids, each a draw of its own from `run`"
+        "of the first five deliveries the third and the fourth carry ids, in the order subjects, correlation, task, \
+         each a draw of its own from `run`"
     );
     let n = arrivals.len();
     let empty = |source: &SourceId| {

@@ -2096,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_at_the_last_write_ahead_of_a_lagging_delete_states_its_view() {
+    fn a_lag_that_omits_a_delete_serves_the_write_before_it_as_behind() {
         let port = InMemoryRetrieval::default();
         let who = identities()[0];
         let bind = request(who, &[1], &["notes"], &[Operation::Read]);
@@ -2418,7 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn each_debug_text_names_its_type_and_the_fields_it_shows() {
+    fn each_debug_text_names_its_type_or_variant_and_the_fields_it_shows() {
         let (content, revision) = (Content::new(b"text".to_vec()), Revision::new("r1").unwrap());
         let claim = ClaimId::mint(Timestamp::from_millis(1), 1).unwrap();
         let memory = Hit::Memory(

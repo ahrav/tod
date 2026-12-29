@@ -13,40 +13,45 @@ its own.
 stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, the others in the port file's
 `mod tests`.
 
-- `BlobStore::get_within`, `51:28` and `51:47`: `the_default_bounded_read_gives_the_bytes_from_a_bound_of_their_length_on`
-  reads four bytes within 3, 4 and 5 through an adapter that takes the default body.
-- `conformance` of `blob_store.rs`, `179:28`: `suite_refuses_a_blob_one_byte_under_the_bound_read_as_longer`.
-- `conformance` of `connector.rs`, `350:35`: `suite_stages_its_last_clock_at_the_largest_time_under_the_largest_run`
-  reads the two clocks that the suite stages. `403:68`: `suite_refuses_a_part_that_holds_the_point_at_its_windows_end`.
-- `conformance_shared` of `destination.rs`, `320:50`: `shared_suite_draws_its_sequential_findings_from_its_run` compares
-  the first three ids sent with ids derived from literal draws. `374:31` as `+` and as `/`:
+- `BlobStore::get_within`, `51:28` with the guard as `true` and `51:47` as `>=`:
+  `the_default_bounded_read_gives_the_bytes_from_a_bound_of_their_length_on` reads four bytes within 3, 4 and 5 through
+  an adapter that takes the default body.
+- `conformance` of `blob_store.rs`, `179:28` as `*`:
+  `suite_refuses_a_blob_one_byte_under_the_bound_read_as_longer`.
+- `conformance` of `connector.rs`, `350:35` as `/`:
+  `suite_stages_its_last_clock_at_the_largest_time_under_the_largest_run`. `403:68` as `<=`:
+  `suite_refuses_a_part_that_holds_the_point_at_its_windows_end`.
+- `conformance_shared` of `destination.rs`, `320:50` as `*`: `shared_suite_draws_its_first_finding_from_its_run` compares
+  the first id sent with an id derived from literal draws. `374:31` as `+` and as `/`:
   `shared_suite_counts_the_deliveries_of_a_refused_race` requires the count 8 in the refusal's text.
-- `suite_arrivals` of `intake.rs`, `466:42`, `466:49` as `&`, `471:14` and `482:21`: `conformance` compares the ids of
-  the five deliveries it built with `run` times 65,536 plus each draw, ahead of its first push. The case
-  `conformance::intake::in_memory` fails at that comparison. The same rows stand 16 lines lower behind it.
-- `conformance` of `memory.rs`, `61:32`, `68:39` as `&` and `69:40` as `&`: the suite compares its run id and its event
-  id in the same way, and `conformance::memory::in_memory` fails there.
-- The debug texts of `Content`, `Hit`, `Served` and `Reply` in `retrieval.rs`, `62:9`, `215:9`, `258:9` and `275:9`:
-  `each_debug_text_names_its_type_and_the_fields_it_shows` states each text whole.
-- `Binding::version`, `149:9`: `a_binding_states_the_version_it_was_made_at`.
-- `InMemoryRetrieval::delete`, `397:23` as `*=` and as `-=`, and `State::read`, `655:23`:
-  `a_read_at_the_last_write_ahead_of_a_lagging_delete_states_its_view`.
-- `Play::step`, `1023:35`: `suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation`.
-- `Play::call`, `1052:44`: `suite_draws_each_call_id_from_its_case_and_the_calls_ordinal` reads the ids in the
+- `suite_arrivals` of `intake.rs`, `466:42` as `>>`, `466:49` as `&`, `471:14` as `!=` and `482:21` as `!=`:
+  `conformance` compares the ids of the first five deliveries it built with `run` times 65,536 plus each draw, ahead of
+  its first push. The case `conformance::intake::in_memory` fails at that comparison. The same rows stand 19 lines lower
+  behind it.
+- `conformance` of `memory.rs`, `61:32` as `>>`, `68:39` as `&` and `69:40` as `&`: the suite compares its run id and its
+  event id in the same way, and `conformance::memory::in_memory` fails there.
+- The debug texts of `Content`, `Hit`, `Served` and `Reply` in `retrieval.rs`, `62:9`, `215:9`, `258:9` and `275:9`, each
+  as an empty text: `each_debug_text_names_its_type_or_variant_and_the_fields_it_shows` states each text whole.
+- `Binding::version`, `149:9` as `1`: `a_binding_states_the_version_it_was_made_at`.
+- `InMemoryRetrieval::delete`, `397:23` as `*=` and as `-=`, and `State::read`, `655:23` as `>=`:
+  `a_lag_that_omits_a_delete_serves_the_write_before_it_as_behind`.
+- `Play::step`, `1023:35` as `||`: `suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation`.
+- `Play::call`, `1052:44` as `>>`: `suite_draws_each_call_id_from_its_case_and_the_calls_ordinal` reads the ids in the
   provider's log.
-- `freshness_view`, `1493:5`, and `cover_view`, `1514:5`: `suite_refuses_a_view_that_holds_a_fixtures_token`.
-- `Rule::sentence`, `1872:13` as `""` and as `"xyzzy"`: `suite_opens_a_refusal_with_the_sentence_of_the_broken_rule`
-  spells the sentence as a literal, where the other controls ask `sentence` for it.
-- `conformance` of `search.rs`, `61:32`: `suite_indexes_each_text_under_ids_drawn_from_its_run`.
-- `conformance` of `task_engine.rs`, `53:32`: `suite_leaves_each_task_held_by_a_worker_drawn_from_its_run`.
+- `freshness_view`, `1493:5` as `None`, and `cover_view`, `1514:5` as `None`:
+  `suite_refuses_a_view_that_holds_a_fixtures_token`.
+- `Rule::sentence`, `1872:13` as `""` and as `"xyzzy"`: `suite_states_the_broken_rules_sentence_in_its_refusal` spells the
+  sentence as a literal, where the other controls ask `sentence` for it.
+- `conformance` of `search.rs`, `61:32` as `>>`: `suite_indexes_each_text_under_ids_drawn_from_its_run`.
+- `conformance` of `task_engine.rs`, `53:32` as `>>`: `suite_leaves_each_task_held_by_a_worker_drawn_from_its_run`.
 
 **The equal builds, 20 mutants.** Each reads `|` as `^` between a value shifted left and a draw that fits under the
 shift, so the operands share no bit and the two operators give one value. The configuration takes no entry and no
 skip attribute for them, by "Report equivalent mutants in the raw count". Both builds of each row were compared on
-two inputs, and what the function sent to a recording adapter, or drew, was equal byte for byte. For a suite the inputs
-are the runs 1 and 2^64 - 1.
+two inputs. What each function sent to a recording adapter, or drew, was written down and sorted, and the two texts were
+equal byte for byte. For a suite the inputs are the runs 1 and 2^64 - 1.
 
-| File | Function | Count | Mutants, `|` as `^` | Reason |
+| File | Function | Count | Mutants | Reason |
 |---|---|---|---|---|
 | `blob_store.rs` | `conformance` | 1 | `121:44` | the run is shifted by 16 bits, and the draw is a `u16` |
 | `destination.rs` | `conformance` | 1 | `189:49` | the run is shifted by 16 bits, and the draw is a `u16` |

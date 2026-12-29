@@ -312,17 +312,18 @@ mod conformance {
                     Cover::Part(freshness) => freshness,
                     Cover::Whole(_) | Cover::Denied | Cover::Unavailable => return answer,
                 };
-                let window = |to| {
-                    let (from, to) = (Timestamp::from_millis(100), Timestamp::from_millis(to));
-                    Window::new(from, to)
-                };
-                let twice = inner.read(&Read {
+                let asked = read.window.expect("the suite reads a part of a window");
+                let (from, to) = (asked.from().as_millis(), asked.to().as_millis());
+                let window = |to| Window::new(asked.from(), Timestamp::from_millis(to));
+                // Under `Fault::InPart`, `asked` covers the first half of the window passed to `inner.read`.
+                let every_asked = inner.read(&Read {
                     resource: read.resource.clone(),
-                    window: window(300),
+                    window: window(to + (to - from)),
                 });
-                let content = twice.content().cloned().expect("a part holds a content");
+                let content = every_asked.content().cloned();
+                let content = content.expect("a part holds a content");
                 let (reference, observed) = (answer.reference().clone(), answer.observed());
-                let (stated, revision) = (window(199), answer.revision().cloned());
+                let (stated, revision) = (window(to - 1), answer.revision().cloned());
                 Answer::part(reference, observed, freshness, stated, revision, content)
             });
         }
@@ -1178,7 +1179,7 @@ mod conformance {
         }
 
         #[test]
-        fn suite_opens_a_refusal_with_the_sentence_of_the_broken_rule() {
+        fn suite_states_the_broken_rules_sentence_in_its_refusal() {
             let set = only(FILES[1], Some("find-source-in-part"));
             let factory = wrong(part_as_whole, reads);
             refuses(
@@ -1189,8 +1190,9 @@ mod conformance {
 
         #[test]
         fn suite_refuses_a_view_that_holds_a_fixtures_token() {
+            const TOKEN: &str = "vexaqu7z";
             fn behind() -> Freshness {
-                let view = tod_core::ports::retrieval::View::new("vexaqu7z");
+                let view = tod_core::ports::retrieval::View::new(TOKEN);
                 Freshness::Behind(view.expect("a view"))
             }
             let find: FindRule = |_, _, _, mut answer| {
@@ -1212,6 +1214,7 @@ mod conformance {
                 ("read-content", "r1", wrong(finds, read)),
             ] {
                 let set = only(FILES[1], Some(case));
+                assert!(set.tokens().contains(TOKEN), "the set holds the token");
                 refuses(&format!("{rule}: {} {case} {step}", FILES[1]), || {
                     drop(conformance(&factory, &set))
                 });
