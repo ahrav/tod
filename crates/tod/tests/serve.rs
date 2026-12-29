@@ -14020,7 +14020,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         given(None);
                         change(&root.spooled(), "PRAGMA user_version = 2");
                     }),
-                    (&format!("spool: {unread}: {LOOP}"), &|| {
+                    (&format!("{unread}: {LOOP}"), &|| {
                         linked(log_of(&root.spooled()));
                     }),
                     (&format!("blobs: page {meta}"), &|| {
@@ -14086,7 +14086,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     ("blobs: layout 2", &|| {
                         change(&root.blobs(), "PRAGMA user_version = 2")
                     }),
-                    (&format!("blobs: {unread}: {LOOP}"), &|| {
+                    (&format!("{unread}: {LOOP}"), &|| {
                         linked(log_of(&root.blobs()))
                     }),
                     (&format!("blobs: page {hashes}"), &|| {
@@ -14242,7 +14242,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 root.logged().passes(members);
                 let mains = tod::serve::setup::every_main_file(&root.data).expect("the main files");
                 let look = || {
-                    let stamps = tod::serve::across::stamps([None; 3], &root.data, &mains);
+                    let stamps = tod::serve::across::stamps([None; 4], &root.data, &mains);
                     stamps.expect("each stamp")
                 };
                 let name = root.data.join("spool").join("a-name-of-no-store");

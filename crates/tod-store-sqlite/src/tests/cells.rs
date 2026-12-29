@@ -151,7 +151,7 @@ impl Made {
         let walks = reads.iter().filter(|read| **read == Read::Walk).count();
         assert_eq!(walks, usize::from(logged), "one walk of each log");
         let fetched = reads.iter().filter_map(|read| match read {
-            Read::Walk => None,
+            Read::Walk | Read::Header => None,
             Read::Main(page) | Read::Frame(page) => Some(*page),
         });
         let mut seen = BTreeSet::new();
@@ -616,6 +616,59 @@ fn a_schema_page_that_is_interior_with_no_cell_reads_as_the_engine_reads_it() {
         made.finish();
     }
     assert!(met > 0, "no length left page 1 with no cell");
+}
+
+#[test]
+fn a_file_with_a_map_of_pointers_reads_as_the_engine_reads_it() {
+    let made = Made::new(1_024, 200);
+    let engine = made.engine();
+    let sql = "PRAGMA journal_mode = DELETE; PRAGMA auto_vacuum = FULL; VACUUM; PRAGMA journal_mode = WAL";
+    engine
+        .execute_batch(sql)
+        .expect("a file with the engine's map");
+    engine.close().expect("a clean close");
+    let file = fs::read(&made.main).expect("the main file");
+    assert_ne!(file[52..56], [0; 4], "the auto-vacuum word");
+    let read = made.read(&TREES).expect("a known file");
+    for (((tree, _), sql), cells) in TREES.iter().zip(ENGINE).zip(read) {
+        assert_eq!(sorted(cells), sorted(made.rows(sql)), "{tree}");
+    }
+    made.finish();
+}
+
+#[test]
+fn the_engine_s_lock_page_is_unread_by_the_file_s_own_page_size() {
+    let made = Made::new(1_024, 200);
+    let main = fs::read(&made.main).expect("the main file");
+    let image = |page: u32| main[(page as usize - 1) * 1_024..page as usize * 1_024].to_vec();
+    let sound = made.read(&TREES[1..2]);
+    let root = made.pages("keyed", "internal")[0];
+    let count = 1_048_578_u32;
+    for page in [262_145, 1_048_576, 1_048_577, count] {
+        let (mut head, mut parent) = (image(1), image(root));
+        head[28..32].copy_from_slice(&count.to_be_bytes());
+        let leaf = parent[8..12].try_into().expect("the right child");
+        let leaf = image(u32::from_be_bytes(leaf));
+        parent[8..12].copy_from_slice(&page.to_be_bytes());
+        let words = [0x377f_0682_u32, 3_007_000, 1_024, 0, 7, 9].map(u32::to_be_bytes);
+        let mut log = words.concat();
+        let mut sum = checksum([0, 0], &log, false);
+        log.extend(sum.map(u32::to_be_bytes).concat());
+        for (page, image) in [(1, head), (root, parent), (page, leaf)] {
+            let words = [page, count, 7, 9, 0, 0].map(u32::to_be_bytes);
+            let mut frame = [words.concat(), image].concat();
+            sum = frame_sum(sum, &frame, false);
+            frame[16..24].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+            log.extend(frame);
+        }
+        fs::write(made.log(), log).expect("a log of three pages");
+        let answer = match page {
+            1_048_577 => Err(NotJudged::Page(page)),
+            _ => sound.clone(),
+        };
+        assert_eq!(made.read(&TREES[1..2]), answer, "a leaf at page {page}");
+    }
+    made.finish();
 }
 
 #[test]

@@ -131,6 +131,14 @@ So ahead of the first read, behind the look at the spool and the sink, the word 
 a main file that a read would open stands and the list lacks it. The names are compared as whole paths beneath the one data
 directory. A file made later moves its directory's time of change.
 
+The branch of ticket 610 hardened the word behind the first form of this file, and the three reads stand on that form. They
+run behind its opens of each name of a listed store, so an entry of the spool or of a compartment that is no regular file ends
+the word as `a read failed: <kind>` with no store's name, a rollback journal beside one ends it as `a rollback journal`, and
+both looks read that fourth name of each listed store. `read_cells` takes the walk's refusal of a log of another format
+version and of the engine's lock page, which it reckons from the file's own page size, and it passes the auto-vacuum word,
+which the walk refuses, since the spool's adapter opens a file with a map of pointers. The second look, the stamps of the
+record store's two open handles and the name `records` are compared behind the last of the three reads.
+
 ## The lines
 
 A pass, on standard output at status 0, is the line of a whole root with eleven members behind its last:

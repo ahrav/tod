@@ -572,7 +572,7 @@ mod tests {
         let spool = data.join(SPOOL).join(tod_intake_spool::FILE_NAME);
         let mains = [held.clone(), spool.clone()];
         fs::write(&held, "a compartment").expect("a file");
-        let look = || stamps([None; 3], &data, &mains).expect("each stamp");
+        let look = || stamps([None; 4], &data, &mains).expect("each stamp");
         let log = |main: &Path| stores::beside(main, "-wal");
         for name in [BLOBS, SPOOL, SINK] {
             for suffix in ["-wal", "-shm"] {
@@ -596,7 +596,7 @@ mod tests {
             fs::remove_file(file).expect("the file goes");
             assert_ne!(look(), longer, "{} is gone", file.display());
         }
-        let own = [Some((1, 2, 3, 4)), None, None];
+        let own = [Some((1, 2, 3, 4)), None, None, None];
         assert_ne!(
             stamps(own, &data, &mains).expect("each stamp"),
             look(),
