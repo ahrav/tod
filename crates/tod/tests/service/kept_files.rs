@@ -81,8 +81,11 @@ pub struct Laid {
 
 impl Laid {
     pub fn of(case: &Case) -> Self {
-        let data = case.layout().data().to_path_buf();
-        let files = files(&data);
+        Self::at(case.layout().data())
+    }
+
+    pub fn at(data: &Path) -> Self {
+        let (data, files) = (data.to_path_buf(), files(data));
         Self {
             data,
             files,

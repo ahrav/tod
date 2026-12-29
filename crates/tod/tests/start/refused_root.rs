@@ -1,18 +1,27 @@
 #[path = "../service/kept_files.rs"]
 mod kept_files;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once, OnceLock};
 
+use tod::serve::Host;
 use tod::serve::agent::Names;
-use tod::serve::layout::{SINK, SPOOL};
+use tod::serve::layout::{Layout, SINK, SPOOL};
+use tod::serve::projects::label;
 use tod::serve::replace::{replace, replaceable};
 use tod::serve::run::Woke;
 use tod::serve::setup::Handles;
+use tod::serve::stop::Stop;
 use tod::serve::wire;
 use tod::stores::RECORDS;
-use tod_core::ports::record_store::RecordKind;
-use tod_core::records::{SourceId, Timestamp};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::records::{
+    Alias, AliasSet, Budget, Cost, GoalVersion, Key, Scope, SourceId, Timestamp,
+};
 use tod_intake_spool::IntakeSpool;
+use tod_store_sqlite::SqliteStore;
 
 use crate::configured::{self, CAP};
 use crate::support::{self, Case, LINE, Ran, START, StoreClock};
@@ -21,27 +30,56 @@ use kept_files::{Laid, close_keeping, files, killed_at_its_first_wait, lay, run_
 /// The base of the spool that a first start at the store time `START` makes.
 const BASE: u64 = START << 20;
 const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, ";
+const ALPHA: &str = "acme/alpha:5000000000";
+const BETA: &str = "acme/beta:4000000000";
+const OTHER_BETA: &str = "acme/beta:3999999999";
+const SHARE: &str =
+    "the share of acme/beta in TOD_PROJECTS differs from the stored cap, 4000000000";
+
+fn with_projects(projects: &str) -> Names {
+    let mut names = configured::names();
+    names[9] = Some(projects.into());
+    names
+}
+
+fn both() -> String {
+    format!("{ALPHA} {BETA}")
+}
+
+fn here() -> PathBuf {
+    std::env::current_dir().expect("the child's working directory")
+}
+
+fn ended(words: Vec<OsString>, mut host: Host, names: Names) -> u8 {
+    configured::close_inherited();
+    let (references, client) = support::given();
+    host.on_launch = configured::child("fixed");
+    tod::serve::entry(words, &here(), host, references, &client, names)
+}
 
 /// The configured service of a life that `killed_at_its_first_wait` ends.
 #[test]
 fn child() {
+    waits(configured::names());
+}
+
+#[test]
+fn child_with_both_projects() {
+    waits(with_projects(&both()));
+}
+
+fn waits(names: Names) {
     let Some((_, words)) = support::role() else {
         return;
     };
-    configured::close_inherited();
-    let dir = std::env::current_dir().expect("the child's working directory");
-    let (references, client) = support::given();
     let wait = Box::new(|_| {
         println!("\n@waiting");
         let (mut input, mut sink) = (std::io::stdin().lock(), std::io::sink());
         std::io::copy(&mut input, &mut sink).expect("the parent closes its input");
         Woke::Done
     });
-    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
-    host.on_launch = configured::child("fixed");
-    let names = configured::names();
-    let status = tod::serve::entry(words, &dir, host, references, &client, names);
-    std::process::exit(i32::from(status));
+    let host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    std::process::exit(i32::from(ended(words, host, names)));
 }
 
 fn started(case: &Case, names: Names) -> bool {
@@ -54,6 +92,10 @@ fn part(case: &Case, part: &str) -> PathBuf {
 }
 
 fn killed_life(case: &Case, ids: &[&str]) {
+    life("refused_root::child", case, ids);
+}
+
+fn life(child: &str, case: &Case, ids: &[&str]) {
     let spool = IntakeSpool::open(&part(case, SPOOL)).expect("the case's handle");
     let triage = SourceId::new("triage").expect("a source");
     for id in ids {
@@ -63,7 +105,7 @@ fn killed_life(case: &Case, ids: &[&str]) {
         }
     }
     drop(spool);
-    killed_at_its_first_wait("refused_root::child", case);
+    killed_at_its_first_wait(child, case);
 }
 
 /// The first configured start creates the root. The service ingests one delivery per source before SIGKILL terminates it.
@@ -117,19 +159,26 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
 fn unused(name: &str) -> Case {
     let case = Case::new(name);
     killed_at_its_first_wait("refused_root::child", &case);
-    for (log, _) in Laid::of(&case).logs() {
+    frame_each_log(&case);
+    case
+}
+
+fn frame_each_log(case: &Case) {
+    for (log, _) in Laid::of(case).logs() {
         let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
-        let spool = log.starts_with(part(&case, SPOOL));
+        let spool = log.starts_with(part(case, SPOOL));
         let table = if spool { "base" } else { "meta" };
         let same_value = format!("UPDATE {table} SET id = id");
         let framed = run_keeping(main.expect("a UTF-8 name").as_ref(), &same_value);
         assert_eq!(framed, 1, "{table}");
     }
-    case
 }
 
 fn unacknowledged(source: &str) -> Case {
-    let case = killed("refused-replacement");
+    undrained(killed("refused-replacement"), source)
+}
+
+fn undrained(case: Case, source: &str) -> Case {
     let dir = part(&case, SPOOL);
     let spool = IntakeSpool::open(&dir).expect("the case's handle");
     let source = SourceId::new(source).expect("a source");
@@ -228,13 +277,17 @@ fn connections(case: &Case) -> usize {
 
 fn without_connections(name: &str) -> Case {
     let case = killed(name);
-    let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
+    remove_connections(&case);
+    case
+}
+
+fn remove_connections(case: &Case) {
+    let main = part(case, RECORDS).join(tod_store_sqlite::FILE_NAME);
     let sql = format!(
         "DELETE FROM record WHERE kind = {}",
         RecordKind::Connection.code()
     );
     assert_eq!(run_keeping(&main, &sql), 2, "the two connection rows");
-    case
 }
 
 #[test]
@@ -324,4 +377,217 @@ fn k5_a_start_that_the_sink_refuses_stores_no_connection_row() {
     laid.refuses_two_starts(&case, &line, || child_start(&case, "configured"));
     assert_eq!(connections(&case), 0);
     case.finish();
+}
+
+fn killed_with_projects(name: &str) -> Case {
+    let (case, child) = (Case::new(name), "refused_root::child_with_both_projects");
+    killed_at_its_first_wait(child, &case);
+    life(child, &case, &["a"]);
+    remove_connections(&case);
+    std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
+    case
+}
+
+fn start_with(case: &Case, projects: &str) -> Ran {
+    child_of_projects(case, &format!("none|{projects}"))
+}
+
+fn child_of_projects(case: &Case, role: &str) -> Ran {
+    support::spawn("projects::child", role, case.root(), &LINE)
+}
+
+fn refused_by_a_project(case: &Case, projects: &str, found: &str) {
+    let line = format!("stores: {}: {found}", part(case, RECORDS).display());
+    laid(case).refuses_two_starts(case, &line, || start_with(case, projects));
+}
+
+fn serves(case: &Case, projects: &str) {
+    let ran = start_with(case, projects);
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    assert_eq!(support::status(&case.layout()), support::healthy());
+    assert_eq!(connections(case), 2);
+}
+
+fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
+    let (_, mut scope) = configured::registered(records, &label("acme/beta"));
+    change(&mut scope);
+    let row = records.get(&Key::Scope(scope.id)).expect("a read");
+    let version = row.expect("the scope").version();
+    let planted = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+    records.commit(planted).expect("the planted scope");
+}
+
+fn replanted(case: &Case, change: impl FnOnce(&mut Scope)) {
+    let records = support::open_records(&case.layout(), &StoreClock::at(START));
+    rescoped(&records, change);
+    close_keeping(&part(case, RECORDS), records);
+}
+
+#[test]
+fn a_start_refused_by_a_project_s_share_keeps_each_file() {
+    let case = killed_with_projects("refused-share");
+    refused_by_a_project(&case, &format!("{ALPHA} {OTHER_BETA}"), SHARE);
+    serves(&case, &both());
+    case.finish();
+}
+
+#[test]
+fn a_start_that_lacks_a_stored_project_keeps_each_file() {
+    let case = killed_with_projects("refused-lacking");
+    let mut stored = [("acme/alpha", ALPHA), ("acme/beta", BETA)];
+    stored.sort_by_key(|(name, _)| label(name));
+    let stored = stored.map(|(_, entry)| entry).join(" ");
+    for (projects, lacking) in [(ALPHA, BETA), ("", &stored)] {
+        let found = format!("TOD_PROJECTS lacks {lacking}, which the root holds");
+        refused_by_a_project(&case, projects, &found);
+    }
+    serves(&case, &both());
+    case.finish();
+}
+
+fn aliased(scope: &mut Scope, name: &str) {
+    let alias = Alias::new(name).expect("an alias");
+    scope.aliases = AliasSet::new([alias]).expect("one alias");
+}
+
+#[test]
+fn a_start_refused_by_the_label_of_another_build_keeps_each_file() {
+    let case = killed_with_projects("refused-label");
+    replanted(&case, |scope| aliased(scope, "acme/Beta"));
+    let found = "the stored label of acme/Beta, which TOD_PROJECTS names, is not this build's";
+    refused_by_a_project(&case, &format!("{ALPHA} acme/Beta:4000000000"), found);
+    replanted(&case, |scope| aliased(scope, "acme/beta"));
+    serves(&case, &both());
+    case.finish();
+}
+
+#[test]
+fn a_start_refused_at_the_registration_by_a_project_s_scope_keeps_each_file() {
+    let case = killed_with_projects("refused-unsound");
+    let another = GoalVersion::INITIAL.successor().expect("a version");
+    replanted(&case, |scope| scope.goal_version = another);
+    let found = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under the triage root writes";
+    refused_by_a_project(&case, &both(), found);
+    replanted(&case, |scope| scope.goal_version = GoalVersion::INITIAL);
+    serves(&case, &both());
+    case.finish();
+}
+
+#[test]
+fn a_listener_s_refusal_is_named_ahead_of_a_project_s_and_keeps_each_file() {
+    let case = killed_with_projects("refused-key-ahead");
+    let role = format!("key|{ALPHA} {OTHER_BETA}");
+    let line = "listener: the key reference: absent";
+    laid(&case).refuses_two_starts(&case, line, || child_of_projects(&case, &role));
+    case.finish();
+}
+
+#[test]
+fn child_whose_intake_cursor_is_damaged_in_the_walk() {
+    let Some((_, words)) = support::role() else {
+        return;
+    };
+    let layout = Layout::new(&here()).expect("the case root resolves");
+    let main = layout
+        .data()
+        .join(RECORDS)
+        .join(tod_store_sqlite::FILE_NAME);
+    let (clears, laid) = (AtomicUsize::new(0), Arc::new(OnceLock::new()));
+    let damaged = Arc::clone(&laid);
+    let stops = support::stops(move |stop| {
+        if let Stop::Cleared = stop
+            && clears.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            let sql = format!(
+                "UPDATE record SET body = x'00' WHERE kind = {} AND instr(key, CAST('intake' AS BLOB)) > 0",
+                RecordKind::SourceCursor.code()
+            );
+            assert_eq!(run_keeping(&main, &sql), 1, "the cursor of intake");
+            assert!(damaged.set(Laid::at(layout.data())).is_ok(), "one damage");
+        }
+    });
+    let host = support::host(&StoreClock::at(START), support::done_at_first_wait(), stops);
+    let status = ended(words, host, with_projects(&both()));
+    let laid = laid.get().expect("a walk of intake's deliveries");
+    laid.stands("a start whose rows stop reading");
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_start_whose_projects_stop_reading_behind_the_registration_keeps_each_file() {
+    let case = killed_with_projects("refused-unread");
+    let dir = part(&case, SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let last = spool.append(&support::source(), &support::arrival("b"));
+    last.expect("a delivery");
+    close_keeping(&dir, spool);
+    let unread = files(&dir);
+    killed_at_its_first_wait("refused_root::child_with_both_projects", &case);
+    lay(&unread);
+    frame_each_log(&case);
+    laid(&case);
+    let child = "refused_root::child_whose_intake_cursor_is_damaged_in_the_walk";
+    let found = "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
+    ends_with(&case, child, found);
+    case.finish();
+}
+
+fn ends_with(case: &Case, child: &str, found: &str) {
+    let ran = support::spawn(child, "changed", case.root(), &LINE);
+    let line = format!(
+        "tod serve: stores: {}: {found}\n",
+        part(case, RECORDS).display()
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
+    assert_eq!(
+        support::status(&case.layout()),
+        support::unhealthy("stores")
+    );
+}
+
+#[test]
+fn child_whose_stored_share_moves_at_the_first_read() {
+    let Some((_, words)) = support::role() else {
+        return;
+    };
+    let layout = Layout::new(&here()).expect("the case root resolves");
+    let wait = support::done_at_first_wait();
+    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
+    let (read, once) = (support::guarded_read(), Once::new());
+    host.read_wait = Box::new(move |ended, within| {
+        once.call_once(|| {
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            let share = Budget::capped_at(Cost::from_billionths(3_999_999_999));
+            rescoped(&records, |scope| scope.budget = share);
+        });
+        read(ended, within)
+    });
+    let names = with_projects(&format!("{ALPHA} {OTHER_BETA}"));
+    std::process::exit(i32::from(ended(words, host, names)));
+}
+
+#[test]
+fn a_start_that_a_project_refuses_never_serves_where_the_stored_share_moves_to_its_own() {
+    let case = killed_with_projects("refused-moved");
+    laid(&case);
+    let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
+    ends_with(&case, child, SHARE);
+    assert_eq!(connections(&case), 0);
+    serves(&case, &format!("{ALPHA} {OTHER_BETA}"));
+    case.finish();
+}
+
+#[test]
+fn replace_spool_refused_by_an_unacknowledged_delivery_of_a_project_keeps_each_file() {
+    let source = label("acme/beta");
+    let line = format!(
+        "deliveries of the spool's source {source} are not acknowledged (acknowledged={BASE} last={}); \
+         keep this spool until the project's deliveries are acknowledged found=-",
+        BASE + 1
+    );
+    let case = undrained(killed_with_projects("refused-project-delivery"), &source);
+    replace_spool_ends_with(case, &line);
 }

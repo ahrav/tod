@@ -110,11 +110,12 @@ A refused start can have raised the store, by the entry:
 
 `docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md` narrows that sentence. From that
 ticket on, a start that the spool's open, the blob root, the sink, the registration or the stored cap refuses leaves the
-level, where no layout step was pending. These have raised the store: a start refused at the later log steps of the blob
-store and of the spool, at the connections writer, the client's directory, the listener, the gate or the agent's set-up,
-and one that is killed behind the raise's commit. A line does not always tell the two apart: a later log step prints its
-store's own words. The record store's own later step can fail ahead of the raise's commit or behind it, and its line opens
-as the line of its open does.
+level, where no layout step was pending. So does a start whose stored projects differ from `TOD_PROJECTS`, also where the
+line that it says is the listener's or another of the next list. These have raised the store: any other start refused at
+the later log steps of the blob store and of the spool, at the connections writer, the client's directory, the listener,
+the gate or the agent's set-up, and one that is killed behind the raise's commit. A line does not always tell the two
+apart: a later log step prints its store's own words. The record store's own later step can fail ahead of the raise's
+commit or behind it, and its line opens as the line of its open does.
 
 In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's

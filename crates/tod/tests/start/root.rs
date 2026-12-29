@@ -717,7 +717,7 @@ fn a_triage_scope_that_fails_to_read_behind_the_check_answers_the_cap_s_line() {
     let ran = support::spawn(child, "a scope that fails to read", case.root(), &LINE);
     assert_eq!(ran.status.code(), Some(1), "{ran:?}");
     let records = case.layout().data().join(tod::stores::RECORDS);
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
+    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
     let line = format!("tod serve: stores: {}: {found}\n", records.display());
     assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
     let status = support::status(&case.layout());

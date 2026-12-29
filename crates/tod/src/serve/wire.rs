@@ -161,8 +161,8 @@ pub fn wire(
     #[cfg(feature = "agent")]
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(&layout, store_clock, &clock, stops, fns, &mut health).and_then(
-        |(opened, entropy, producer)| {
+    let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+        |(opened, entropy, producer, differs)| {
             let client = layout.client().display();
             layout
                 .make_client()
@@ -191,6 +191,9 @@ pub fn wire(
             if made.is_some() {
                 projects::compared(&*opened.records, &args.projects)
                     .map_err(|found| at_records(layout.data(), found))?;
+            }
+            if let Some(found) = differs {
+                return Err(at_records(layout.data(), found));
             }
             #[cfg(feature = "agent")]
             let made = match made {
@@ -308,13 +311,14 @@ const CHAIN: &str = "the chain reference";
 
 #[cfg(feature = "listener-https")]
 fn open(
+    args: &Args,
     layout: &Layout,
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
     stops: &Stops,
     fns: HostFns,
     health: &mut HealthFile,
-) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Refusal> {
+) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool, Option<String>), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
@@ -328,11 +332,17 @@ fn open(
     }
     let scope = registered_in(data, held.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
+    let compared = |_| projects::compared(records, &args.projects).err();
+    let differs = args.agent.as_ref().and_then(compared);
+    if differs.is_some() {
+        let destination = held.sink(data, |_| Ok(()))?;
+        return Ok((held.opened(destination), entropy, producer, differs));
+    }
     let destination = held.sink(data, FileDestination::repair)?;
     held.write(data)?;
     store_admitted(records, &held.stores.blobs, scope, &[INTAKE, TRACKER])
         .map_err(refused(Reason::Connections, data.display()))?;
-    Ok((held.opened(destination), entropy, producer))
+    Ok((held.opened(destination), entropy, producer, None))
 }
 
 #[cfg(feature = "listener-https")]

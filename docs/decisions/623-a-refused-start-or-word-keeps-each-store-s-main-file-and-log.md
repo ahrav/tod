@@ -22,7 +22,8 @@ the root as found.
    the producer's handle then joins the spool, and the record store's second step runs where a layout step is pending.
 3. The registration (`registered_in` of `crates/tod/src/serve/wire.rs`), for `triage` where the pair stands and then for
    `intake`. Each source cursor that the record store holds is judged by both lines of the position.
-4. At a start, the stored cap (`capped`).
+4. At a start, the stored cap (`capped`). Behind it, at a start with an agent configuration, the first comparison of
+   `TOD_PROJECTS` with the stored projects; see "The configured projects".
 5. The writes, by two calls. `Held::sink` makes a start's repair of the sink and the open of the destination. Behind it
    `tod replace-spool` makes its own judgments (`replaceable` of `crates/tod/src/serve/replace.rs`), in this order: the
    acknowledged position of `intake` against its last, the same pair of `triage` and of each stored project, a whole range
@@ -42,13 +43,47 @@ now means `first_steps` and then the two calls of point 5, and one that names `s
 
 **A check that a later change adds to a first-use step stands in the first step.**
 
+The read back of `608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md` stands in the first steps, behind
+`read_pairs`. A root that a judgment of points 2 to 5 refuses has passed it. It opens the main files and the logs to read
+alone and writes no byte.
+
+## The configured projects
+
+Entry `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` compares the stored projects with
+`TOD_PROJECTS` behind the agent's set-up, so behind the writes. A configured start now makes that comparison
+(`projects::compared`) twice: behind the stored cap and ahead of the first write, and at the place of entry 605.
+
+Where the first comparison refuses, the start withholds its writes and goes on:
+
+- It repairs no sink, runs no `Held::write` and calls no connections writer, so it raises no form level. The destination
+  opens, and the stores stay held.
+- The client's directory, the listener, the gate, the launcher and the descriptor check are judged as landed. Where one of
+  them refuses, its line is said ahead of the project's, as before, and the root stands as found.
+- At the place of entry 605 the start ends at status 1. It says the line of the second comparison, or that of the first
+  where the second passes. So a start that the first comparison refuses never serves.
+
+Each line of the comparison has a case in `crates/tod/tests/start/refused_root.rs`. Three lines come from stored rows
+alone: another share, another build's label and a stored project that the name lacks. The line for a project whose scope
+or cursor no gain writes is said at the registration (point 3), and its case observes that place. The line for rows that
+do not read needs a change behind the registration's listing, which its case makes at `Stop::Cleared`, in the walk of
+`intake`'s deliveries.
+
+No case reaches the value `unread` of the cap's line any more, so that value is a refusal with no case.
+
+The gain's own refusals (row 6 of the order in entry 605) stand behind the writes, as landed. The triage root's spend and
+a failed commit are two of them.
+
+**The word and a project's source.** `tod replace-spool` refuses a project's unacknowledged delivery since entry 605.
+`replaceable` judges the source of each stored project beside `intake` and `triage`, so that refusal stands ahead of
+`Held::write` too. Where the stored projects do not list, `Held::write` does not run either.
+
 ## The writes that move
 
 - The record store's second step and its raise of the form level: from ahead of the spool's open to behind the cap.
 - The second step of each compartment that the registration names: from the read of its blob of no bytes to `release`.
 - The spool's second step: from ahead of the sink to the end of the writes.
-- The cut of the sink's part line: from ahead of the registration to behind the cap.
-- The two connection rows and their manifests: from ahead of the cap to behind it.
+- The cut of the sink's part line: from ahead of the registration to behind the cap and the first comparison.
+- The two connection rows and their manifests: from ahead of the cap to behind it and the first comparison.
 
 ## What a first step may write
 
@@ -98,9 +133,10 @@ refused with the line of the blob of no bytes. The comparison and the step are t
 **Where a check stands.** `prefix` of the record store and of the blob store, and `compare` of the spool, hold the checks
 of the log for both steps. `compare` of the first two adds the write back and the sync alone.
 
-**When the opened value is built.** `wire::open` builds it behind the connections writer. A start that a second step or
-that writer refuses drops the producer and the stores ahead of the data directory's lease. A `tod replace-spool` that
-one of its own judgments refuses has an opened value whose stores are still held, and drops it behind its line.
+**When the opened value is built.** `wire::open` builds it behind the connections writer, or over held stores where the
+first comparison of the projects refuses. A start that a second step or that writer refuses drops the producer and the
+stores ahead of the data directory's lease. A `tod replace-spool` that one of its own judgments refuses has an opened
+value whose stores are still held, and drops it behind its line.
 
 **When the word reads its clock.** `tod replace-spool` reads the time of its names ahead of the lease, since the judgment
 of the retired name needs it. It read that time behind the stores' open before. So the names `spool-next-<ms>` and
@@ -161,6 +197,12 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
 - `456-a-sole-owner-s-last-close-empties-the-spool-s-log.md`: "The last live handle of a sole entry, dropped with a live
   connection, runs the crate's own truncating checkpoint once, taking the file's gate only if it is free, and gives its
   error to the file's mark." It holds for an entry that is not held.
+- `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: "The landed refusals of the two admitted
+  connections, of the client's home, of the listener's three reads, of the bind, of the launcher, of the descriptor check
+  and of the stored cap." The stored cap stands ahead of the others. The refusal of the two admitted connections stands
+  behind the first comparison of the projects; the rest hold their places.
+- The same file: "On a configured start alone, the comparison of the stored projects with `TOD_PROJECTS`, in this order:"
+  The order of the lines holds, and each is said at that place. The start also makes the comparison ahead of its writes.
 
 ### Ended
 
@@ -203,6 +245,8 @@ A reader could take these for ended. They stand whole.
   `tod::connections::store_admitted` once, with the two admitted connections `INTAKE` and `TRACKER` as their constants
   stand, under the scope of the source `intake`." and "The call stands in `serve::wire`, behind the check of the
   registration and ahead of the client's home, the three reads of referenced values, the bind and the first `healthy`."
+  A start that the first comparison of the projects refuses ends without that call, as one that the registration refuses
+  does.
 - `577-an-open-of-the-record-store-refuses-a-log-with-later-commits.md`: "At the refusal the step has written and synced
   nothing and runs no pass."
 - `482-a-start-refuses-a-store-whose-main-file-and-log-are-not-of-o.md`: "A read's refusal comes ahead of the open and is
@@ -210,7 +254,7 @@ A reader could take these for ended. They stand whole.
 
 ## The pairs of faults whose line changes
 
-Where one root holds both faults of a pair, another line prints first than before. There are these three pairs.
+Where one root holds both faults of a pair, another line prints first than before. There are these four pairs.
 
 1. At a start, another cap or a root of `intake` alone, beside a fault of the connections writer, the client's directory,
    the listener, the gate or the agent's set-up: the cap's line or the fresh-root line.
@@ -218,6 +262,8 @@ Where one root holds both faults of a pair, another line prints first than befor
    registration or the cap: that line.
 3. A failed second step or raise beside a refusal that now stands ahead of it, or at a start a refused layout step beside
    a later refusal of the first steps: that refusal.
+4. At a configured start, a refusal by the stored projects beside a failed repair of the sink, a failed step of
+   `Held::write` or a fault of the connections writer: the project's line, or that of a refusal that stands ahead of it.
 
 ## The limits
 
