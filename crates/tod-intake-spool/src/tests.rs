@@ -6220,6 +6220,18 @@ pub(super) mod recorded {
         thread_local! {
             pub(crate) static WALKED: std::cell::RefCell<Walked> =
                 const { std::cell::RefCell::new(None) };
+            pub(crate) static SEEK_FAULT: std::cell::Cell<Option<rustix::io::Errno>> =
+                const { std::cell::Cell::new(None) };
+        }
+
+        pub(crate) fn seek(
+            log: &std::fs::File,
+            to: rustix::fs::SeekFrom,
+        ) -> rustix::io::Result<u64> {
+            match SEEK_FAULT.get() {
+                Some(armed) => Err(armed),
+                None => rustix::fs::seek(log, to),
+            }
         }
 
         pub(crate) trait FileExt {
