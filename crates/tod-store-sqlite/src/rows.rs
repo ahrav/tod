@@ -275,7 +275,7 @@ impl Table<'_> {
     }
 }
 
-fn page_at(file: &File, at: u64) -> Result<[u8; PAGE]> {
+pub(crate) fn page_at(file: &File, at: u64) -> Result<[u8; PAGE]> {
     let mut page = [0; PAGE];
     file.read_exact_at(&mut page, at)?;
     Ok(page)
@@ -301,7 +301,7 @@ fn root(page: &[u8]) -> Option<u32> {
     })
 }
 
-fn leaf(page: &[u8], at: usize) -> Option<Vec<(i64, usize, u64)>> {
+pub(crate) fn leaf(page: &[u8], at: usize) -> Option<Vec<(i64, usize, u64)>> {
     let cells = pointers(page, at, LEAF, 8)?.into_iter().map(|cell| {
         let (size, behind) = varint(page, cell)?;
         let (rowid, payload) = varint(page, behind)?;
@@ -324,7 +324,7 @@ fn interior(page: &[u8]) -> Option<Page> {
     Some(Page::Interior(cells, four(page, 8)?))
 }
 
-fn pointers(page: &[u8], at: usize, kind: u8, array: usize) -> Option<Vec<usize>> {
+pub(crate) fn pointers(page: &[u8], at: usize, kind: u8, array: usize) -> Option<Vec<usize>> {
     if page[at] != kind {
         return None;
     }
@@ -366,7 +366,7 @@ fn values<const N: usize>(page: &[u8], at: usize, size: u64) -> Option<[(u64, &[
     Some(found)
 }
 
-fn integer((kind, bytes): (u64, &[u8])) -> Option<i64> {
+pub(crate) fn integer((kind, bytes): (u64, &[u8])) -> Option<i64> {
     match kind {
         8 => Some(0),
         9 => Some(1),
@@ -379,7 +379,7 @@ fn integer((kind, bytes): (u64, &[u8])) -> Option<i64> {
     }
 }
 
-fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+pub(crate) fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     let mut value = 0;
     for (n, byte) in bytes.get(at..)?.iter().take(9).enumerate() {
         if n == 8 {
@@ -393,6 +393,6 @@ fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     None
 }
 
-fn four(bytes: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn four(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?))
 }
