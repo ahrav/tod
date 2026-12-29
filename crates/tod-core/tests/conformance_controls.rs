@@ -70,6 +70,8 @@ mod conformance {
 
         struct LongerAtTheBound {
             inner: InMemoryBlobStore,
+            /// `get_within` reports a `Within` blob as `Longer` when its length is exactly `under` bytes below `bound`.
+            under: u64,
         }
 
         impl BlobStore for LongerAtTheBound {
@@ -96,8 +98,8 @@ mod conformance {
                 bound: u64,
             ) -> Result<BoundedBlob, PortError> {
                 Ok(match self.inner.get_within(compartment, hash, bound)? {
-                    BoundedBlob::Within(bytes) if bytes.len() as u64 == bound => {
-                        BoundedBlob::Longer(bound)
+                    BoundedBlob::Within(bytes) if bytes.len() as u64 + self.under == bound => {
+                        BoundedBlob::Longer(bytes.len() as u64)
                     }
                     answer => answer,
                 })
@@ -108,48 +110,18 @@ mod conformance {
         fn suite_refuses_a_blob_of_exactly_the_bound_read_as_longer() {
             let store = LongerAtTheBound {
                 inner: InMemoryBlobStore::new(),
+                under: 0,
             };
             let rule = "a read within the blob's length or more answers its bytes";
             refuses(rule, || conformance(&store, 1));
         }
 
-        struct LongerOneByteUnderTheBound(InMemoryBlobStore);
-
-        impl BlobStore for LongerOneByteUnderTheBound {
-            fn put(
-                &self,
-                compartment: CompartmentId,
-                bytes: &[u8],
-            ) -> Result<ContentHash, PortError> {
-                self.0.put(compartment, bytes)
-            }
-
-            fn get(
-                &self,
-                compartment: CompartmentId,
-                hash: &ContentHash,
-            ) -> Result<Option<Vec<u8>>, PortError> {
-                self.0.get(compartment, hash)
-            }
-
-            fn get_within(
-                &self,
-                compartment: CompartmentId,
-                hash: &ContentHash,
-                bound: u64,
-            ) -> Result<BoundedBlob, PortError> {
-                Ok(match self.0.get_within(compartment, hash, bound)? {
-                    BoundedBlob::Within(bytes) if bytes.len() as u64 + 1 == bound => {
-                        BoundedBlob::Longer(bytes.len() as u64)
-                    }
-                    answer => answer,
-                })
-            }
-        }
-
         #[test]
         fn suite_refuses_a_blob_one_byte_under_the_bound_read_as_longer() {
-            let store = LongerOneByteUnderTheBound(InMemoryBlobStore::new());
+            let store = LongerAtTheBound {
+                inner: InMemoryBlobStore::new(),
+                under: 1,
+            };
             let rule = "a read within the blob's length or more answers its bytes";
             refuses(rule, || conformance(&store, 1));
         }
@@ -1179,44 +1151,61 @@ mod conformance {
         }
 
         #[test]
-        fn suite_states_the_broken_rules_sentence_in_its_refusal() {
-            let set = only(FILES[1], Some("find-source-in-part"));
-            let factory = wrong(part_as_whole, reads);
-            refuses(
-                "a part is never handed on as the whole: cases/outcomes.json find-source-in-part f2",
-                || drop(conformance(&factory, &set)),
-            );
+        fn each_row_of_the_contracts_rule_table_gives_its_rules_sentence() {
+            let contract = crate::retrieval_set::directory().join("README.md");
+            let contract = std::fs::read_to_string(contract).expect("the contract reads");
+            let head = "| Rule word | Sentence |\n|---|---|\n";
+            let (_, table) = contract.split_once(head).expect("a table of the rules");
+            let mut seen = BTreeSet::new();
+            for line in table.lines().take_while(|line| line.starts_with('|')) {
+                let row = line.strip_prefix("| `");
+                let row = row.and_then(|row| row.strip_suffix(" |")?.split_once("` | "));
+                let (word, sentence) = row.expect("a row holds a word and a sentence");
+                let rule: Rule = serde_json::from_value(word.into()).expect(word);
+                assert_eq!(rule.sentence(), sentence, "{word}");
+                assert!(seen.insert(rule), "{word} has one row");
+            }
+            assert_eq!(seen.len(), 24, "the table names 24 rules");
         }
 
         #[test]
         fn suite_refuses_a_view_that_holds_a_fixtures_token() {
             const TOKEN: &str = "vexaqu7z";
-            fn behind() -> Freshness {
-                let view = tod_core::ports::retrieval::View::new(TOKEN);
-                Freshness::Behind(view.expect("a view"))
+            fn token() -> tod_core::ports::retrieval::View {
+                tod_core::ports::retrieval::View::new(TOKEN).expect("a view")
             }
             let find: FindRule = |_, _, _, mut answer| {
                 if let FindAnswer::Found(found) = &mut answer {
-                    let covers = found.covers.values_mut();
-                    covers.for_each(|cover| *cover = Cover::Whole(behind()));
+                    for cover in found.covers.values_mut() {
+                        if let Cover::Whole(Freshness::Behind(view)) = cover {
+                            *view = token();
+                        } else if let Cover::Part(freshness) = cover {
+                            *freshness = Freshness::Current(token());
+                        }
+                    }
                 }
                 answer
             };
             let read: ReadRule = |_, _, _, mut answer| {
                 if let ReadAnswer::Content(served) = &mut answer {
-                    served.freshness = behind();
+                    served.freshness = match served.freshness {
+                        Freshness::Behind(_) => Freshness::Behind(token()),
+                        Freshness::Current(_) | Freshness::Unstated => Freshness::Current(token()),
+                    };
                 }
                 answer
             };
             let rule = "no key, revision, view, source name or binding id holds a fixture's token";
-            for (case, step, factory) in [
-                ("find-hits", "f1", wrong(find, reads)),
-                ("read-content", "r1", wrong(finds, read)),
+            for (case, step) in [
+                ("find-stated-lag", "f2"),
+                ("find-source-in-part", "f2"),
+                ("read-content-behind", "r1"),
+                ("read-content", "r1"),
             ] {
                 let set = only(FILES[1], Some(case));
                 assert!(set.tokens().contains(TOKEN), "the set holds the token");
                 refuses(&format!("{rule}: {} {case} {step}", FILES[1]), || {
-                    drop(conformance(&factory, &set))
+                    drop(conformance(&wrong(find, read), &set))
                 });
             }
         }
@@ -1325,14 +1314,20 @@ mod conformance {
 
         #[test]
         fn suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation() {
-            let plants: [Plant; 2] = [|steps| steps[0].rule = None, |steps| steps[0].expect = None];
-            for plant in plants {
-                let mut set = only(FILES[1], Some("bind-gives-a-binding"));
-                plant(&mut set.files[0].1.cases[0].steps);
-                refuses(
-                    "bind-gives-a-binding b1: a step holds one of stage, bind, find and read, with the keys of its kind",
-                    || drop(conformance(&Scripted::new(), &set)),
-                );
+            let form = "a step holds one of stage, bind, find and read, with the keys of its kind";
+            let plants: [Plant; 2] = [|step| step[0].rule = None, |step| step[0].expect = None];
+            for (case, step, nth) in [
+                ("bind-gives-a-binding", "b1", 0),
+                ("find-hits", "f1", 1),
+                ("read-content", "r1", 1),
+            ] {
+                for plant in plants {
+                    let mut set = only(FILES[1], Some(case));
+                    plant(&mut set.files[0].1.cases[0].steps[nth..]);
+                    refuses(&format!("{case} {step}: {form}"), || {
+                        drop(conformance(&Scripted::new(), &set))
+                    });
+                }
             }
         }
 

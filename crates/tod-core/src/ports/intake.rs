@@ -261,8 +261,8 @@ impl Intake for InMemoryIntake {
 /// adapter passes a fresh `run` for each call. `conformance` panics on the first failed assertion about `read`, `ack` or
 /// `last`. [`Intake`] states the rules of `read` and `ack`;
 /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` states those of `last`.
-/// Before its first push, `conformance` panics if the ID sequences of the first five arrivals differ from their
-/// expected draws from `run`.
+/// Before it calls `intake` or `push`, `conformance` compares the IDs of the first five arrivals it built with their
+/// expected draws from `run`. A mismatch makes `conformance` panic.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
@@ -309,8 +309,8 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     assert_eq!(
         arrivals.each_ref().map(carried),
         [&[][..], &[], &[1, 2, 3, 4], &[5, 6, 7], &[]].map(drawn),
-        "of the first five deliveries the third and the fourth carry ids, in the order subjects, correlation, task, \
-         each a draw of its own from `run`"
+        "of the suite's own first five arrivals the third and the fourth carry ids, in the order subjects, correlation, \
+         task, each a draw of its own from `run`"
     );
     let n = arrivals.len();
     let empty = |source: &SourceId| {

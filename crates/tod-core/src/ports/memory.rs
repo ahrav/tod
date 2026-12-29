@@ -56,6 +56,8 @@ impl Memory for InMemoryMemory {
 /// untrusted origin, two evidence references out of their sorted order and a state other than `Claimed`. Two
 /// claims about one subject share a compartment, and a third stands in another; the suite compares results as
 /// sets sorted by claim id, since the trait promises no order.
+/// Before invoking any `Memory` method, `conformance` requires `origin` and `event` to encode `65_536 * run + 10`
+/// and `65_536 * run + 11`, respectively.
 pub fn conformance(memory: &dyn Memory, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;

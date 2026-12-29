@@ -26,22 +26,27 @@ stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, t
   `shared_suite_counts_the_deliveries_of_a_refused_race` requires the count 8 in the refusal's text.
 - `suite_arrivals` of `intake.rs`, `466:42` as `>>`, `466:49` as `&`, `471:14` as `!=` and `482:21` as `!=`:
   `conformance` compares the ids of the first five deliveries it built with `run` times 65,536 plus each draw, ahead of
-  its first push. The case `conformance::intake::in_memory` fails at that comparison. The same rows stand 19 lines lower
-  behind it.
+  its first push. The case `conformance::intake::in_memory` fails at that comparison. Behind this change every row of
+  `suite_arrivals` stands 19 lines lower, the equal build `466:49` as `^` among them.
 - `conformance` of `memory.rs`, `61:32` as `>>`, `68:39` as `&` and `69:40` as `&`: the suite compares its run id and its
-  event id in the same way, and `conformance::memory::in_memory` fails there.
+  event id in the same way, and `conformance::memory::in_memory` fails there. Behind this change every row of
+  `memory.rs` stands 2 lines lower. Both comparisons read values that the suite built, and they hold for every `run`:
+  the largest id, `run` = 2^64 - 1 with the draw 11, stays under 2^80.
 - The debug texts of `Content`, `Hit`, `Served` and `Reply` in `retrieval.rs`, `62:9`, `215:9`, `258:9` and `275:9`, each
   as an empty text: `each_debug_text_names_its_type_or_variant_and_the_fields_it_shows` states each text whole.
 - `Binding::version`, `149:9` as `1`: `a_binding_states_the_version_it_was_made_at`.
 - `InMemoryRetrieval::delete`, `397:23` as `*=` and as `-=`, and `State::read`, `655:23` as `>=`:
   `a_lag_that_omits_a_delete_serves_the_write_before_it_as_behind`.
-- `Play::step`, `1023:35` as `||`: `suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation`.
+- `Play::step`, `1023:35` as `||`: `suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation` takes the rule and
+  then the expectation from a Bind, a Find and a Read step.
 - `Play::call`, `1052:44` as `>>`: `suite_draws_each_call_id_from_its_case_and_the_calls_ordinal` reads the ids in the
   provider's log.
 - `freshness_view`, `1493:5` as `None`, and `cover_view`, `1514:5` as `None`:
-  `suite_refuses_a_view_that_holds_a_fixtures_token`.
-- `Rule::sentence`, `1872:13` as `""` and as `"xyzzy"`: `suite_states_the_broken_rules_sentence_in_its_refusal` spells the
-  sentence as a literal, where the other controls ask `sentence` for it.
+  `suite_refuses_a_view_that_holds_a_fixtures_token` plants the token in a `Behind` view and in a `Current` view, once in
+  the cover of a Find and once in the content of a Read; the `Current` view of the Find stands under a `Part` cover.
+- `Rule::sentence`, `1872:13` as `""` and as `"xyzzy"`: `each_row_of_the_contracts_rule_table_gives_its_rules_sentence`
+  compares the sentence of each of the 24 rule words with the table in `fixtures/retrieval/v1/README.md`. The controls
+  that ask `sentence` for their expected text show that the suite prints it.
 - `conformance` of `search.rs`, `61:32` as `>>`: `suite_indexes_each_text_under_ids_drawn_from_its_run`.
 - `conformance` of `task_engine.rs`, `53:32` as `>>`: `suite_leaves_each_task_held_by_a_worker_drawn_from_its_run`.
 
@@ -73,9 +78,11 @@ Ticket 241's entry reads the row of `conformance_forward` as equal too.
 
 **The limits, 2 mutants.** Both stand in `race` of `destination.rs`, and both count as missed. The two builds return the
 same receipts and admit the same orders of the eight deliveries. The fault in each is a schedule that starts one
-delivery ahead of the others' release. The absent seam is a hook between the gate and a delivery: the hook `spawning`
-runs ahead of every permit and orders no delivery, and the two builds differ by the chance of an overlap, which no made
-schedule of the suite parts.
+delivery ahead of the others' release. The absent seam is a hook in a worker between `barrier.wait()` and
+`released.fetch_add`: with one worker held there, `released` stays at 7 or below, so in the code no worker enters
+`deliver`, and under either mutant another worker can. The code has no such hook today. The hook `spawning` runs ahead of
+every permit and orders no delivery, and a handle's `deliver` stands behind the gate and is reached by every worker in
+each build. So the two builds differ by the chance of an overlap, which no made schedule of the suite parts.
 
 - `431:31: replace * with /`: `count` is 0, so the barrier lets each worker through at once and the gate holds none.
 - `452:59: replace < with >`: `released` never exceeds `count`, so the gate holds no worker behind the barrier.
@@ -92,8 +99,9 @@ counts it. nextest bounds no case of `tod-core`, so a case that waits runs to th
   `the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant` waits.
 
 **The counts.** The tool lists 693 mutants of the twelve files at the base and 697 at this change. Of the 693, 53 were
-missed, 4 timed out, and the other 636 were caught or did not compile. The four counts before and after stand in the
-pull request's text, where the run at the head is a later stage's.
+missed, 4 timed out, and the other 636 were caught or did not compile. The split of the 636 and the four counts at this
+change are owed: each comes from the tool's own output, in a run that a session with no case of this change makes behind
+it.
 
 **What the tool generates no mutant for.** cargo-mutants 27.1.0 generates no mutant of a number written in the code or of
 an expression among a macro's arguments. The draws of a suite are such numbers. The comparison in `memory.rs` stands

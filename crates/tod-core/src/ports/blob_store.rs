@@ -466,6 +466,7 @@ mod tests {
     use crate::port_error::PortErrorKind;
 
     /// `Recorded` exposes the default `put_batch` call order by recording every `put`, failed attempts included.
+    /// `Recorded` uses the default [`BlobStore::get_within`] implementation.
     #[derive(Default)]
     struct Recorded {
         inner: InMemoryBlobStore,
@@ -578,7 +579,7 @@ mod tests {
             assert_eq!(
                 store.get_within(at, &hash, bound),
                 Ok(answer),
-                "four bytes read within {bound}"
+                "the trait's default body reads four bytes within {bound}"
             );
         }
     }
