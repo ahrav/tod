@@ -1851,6 +1851,7 @@ fn piece_size(frame: u64) -> impl Fn(u64) -> usize {
     move |left| usize::try_from(left.min(most)).unwrap_or(usize::MAX)
 }
 
+/// `walk` skips whole pieces within file-system-reported holes because reads from holes return zeros.
 fn walk(
     log: &File,
     behind: std::ops::Range<u64>,
@@ -1860,23 +1861,33 @@ fn walk(
     positions: Option<Positions>,
 ) -> std::io::Result<bool> {
     #[cfg(not(test))]
+    use rustix::fs::seek;
+    #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
-    use tests::recorded::unnoted::FileExt;
+    use tests::recorded::unnoted::{FileExt, seek};
     let (big, size) = (header[3] & 1 == 1, piece_size(frame));
     let end = behind.end - (behind.end - behind.start) % frame;
     let (mut sums, mut more) = (vec![sum], 0);
     let (mut failed, mut told_mark_chained) = (false, None);
     let blank = vec![0; size(end - behind.start)];
     let mut piece = blank.clone();
-    for at in (behind.start..end).step_by(size(u64::MAX)) {
+    let (each, mut next) = (size(u64::MAX) as u64, behind.start);
+    while next < end {
         if failed && more > 1 {
             return Ok(true);
         }
+        let at = next;
+        next += each;
         piece.truncate(size(end - at));
         log.read_exact_at(&mut piece, at)?;
         if piece == blank[..piece.len()] {
             (sums, failed, told_mark_chained) = (vec![(0, 0)], true, None);
+            next = match seek(log, rustix::fs::SeekFrom::Data(next)) {
+                Ok(data) => next + data.saturating_sub(next) / each * each,
+                Err(rustix::io::Errno::NXIO) => end,
+                Err(_) => next,
+            };
             continue;
         }
         for one in piece.chunks_exact(size(frame)) {
