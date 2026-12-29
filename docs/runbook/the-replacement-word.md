@@ -64,13 +64,15 @@ instructions.
 
 At status 1 or 3, find the text here and do its act. The texts of `replaced` and `exchanged`
 (`crates/tod/src/serve/replace.rs`) end with ` found=<list>`. At status 1 by the line
-`<n> deliveries of the spool are not acknowledged ...` or `deliveries of the spool's source triage are not acknowledged ...`
-the word has changed no main file and no log that holds bytes, so the root is as found.
+`<n> deliveries of the spool are not acknowledged ...`, `deliveries of the spool's source triage are not acknowledged ...`,
+`the spool's whole range is left ...` or `an entry stands at spool-retired-<ms> ...` the word has changed no main file and
+no log that holds bytes, so the root is as found.
 
 | Status | Text behind `tod replace-spool: ` | Place | Act |
 |---|---|---|---|
 | 3 | `the root is not stopped: another process holds its lease` | `main`, `crates/tod/src/main.rs` | End the holder. Where it is the unit's main process, that is the stop of step 1 of `a-start-refused-by-the-word-rows.md`. With root's rights `fuser -v "$data"` names it; without them read the unit's main process by the two commands of `README.md`. Run the word again. |
 | 1 | `<n> deliveries of the spool are not acknowledged (acknowledged=<acked> last=<last>); start the service, stop it once it has taken the spool in and tod status reads unread=0, and say the word again` | `replaced` | Start the unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and read `unread=0` in the `spool` line of `env -u TOD_FRONT_FOR tod status "$data"`. At another count, start it again. At 0, run the word again. |
+| 1 | `deliveries of the spool's source triage are not acknowledged (acknowledged=<acked> last=<last>); run the configured service to acknowledge the deliveries, stop it, and retry replace-spool` | `replaced` | Start the configured unit and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and run the word again. The `spool` line of `tod status` reads the source `intake` alone, so its `unread=0` does not tell this. At the same line again, start the unit again. This row rests on the landed case `the_spool_word_asks_its_drain_of_both_sources` (`crates/tod/tests/start/root.rs`), and no row of "What was measured" holds it. |
 | 1 | `the spool's whole range is left (left=<n>); nothing is to replace` | `replaced` | None: the spool is new. Read a name in `found=` by step 3, then start the unit. Do not run the word again. |
 | 1 | `the stores did not open: spool: <data>/spool: hold the live spool failed with code 0` | `LIVE`, `crates/tod-intake-spool/src/lib.rs` | A program holds the spool's lock, and no name was made. End the program, which the command of step 1 names. Run the word again. |
 | 1 | `the stores did not open: stores: <file>: no sole lease stood on <file> or its log`, with `spool: ` for `stores: ` where the file is the spool's | `stores::Error::Held`, `crates/tod/src/stores.rs` | The word takes this lease only where the file's log stands with bytes (`drop_logs`, `crates/tod/src/stores.rs`), and a program has that file or its log open. No name was made. With no log, or an empty one, a program that holds the main file open does not stop the word; beside no log it ran to status 0 (measured). End the program, which `fuser -v <file> <file>-wal` with root's rights names. Run the word again. |

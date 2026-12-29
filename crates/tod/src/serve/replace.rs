@@ -51,11 +51,19 @@ pub fn replace(
         .map_err(ended)
 }
 
-pub fn drained(spool: &IntakeSpool) -> bool {
-    [Source::Held, Source::Triage].iter().all(|source| {
-        let (last, acked) = (spool.last(&source.id()), spool.acked(&source.id()));
-        last.is_ok_and(|last| acked.is_ok_and(|acked| acked == last))
-    })
+pub fn replaceable(root: &Path, spool: &IntakeSpool, now: Timestamp) -> bool {
+    let [held, triage] = [Source::Held.id(), Source::Triage.id()];
+    let drained = |source| {
+        spool
+            .last(source)
+            .is_ok_and(|last| spool.acked(source) == Ok(last))
+    };
+    let used = |source| spool.left(source).map(|left| left != POSITIONS);
+    let retired = root.join(format!("{SPOOL}-retired-{}", now.as_millis()));
+    drained(&held)
+        && drained(&triage)
+        && used(&held).is_ok_and(|held| held || used(&triage) == Ok(true))
+        && stands(&retired).is_ok_and(|taken| !taken)
 }
 
 fn replaced(

@@ -153,9 +153,10 @@ fn main() -> ExitCode {
         Ok(Line::ReplaceSpool(root)) => {
             let command = Command::Status { root };
             let failed = |text: String| (Exit::Failed, text);
-            let answer = match leased(&command, replace::drained) {
+            let now = tod_store_sqlite::system_clock();
+            let judge = |spool: &_| replace::replaceable(command.root(), spool, now);
+            let answer = match leased(&command, &judge) {
                 Ok(Leased::Served(opened)) => {
-                    let now = tod_store_sqlite::system_clock();
                     let exchange = tod_host_os::exchange::names;
                     replace::replace(command.root(), opened, now, exchange).map_err(failed)
                 }
@@ -189,7 +190,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Operator(command)) => match leased(&command, |_| true) {
+        Ok(Line::Operator(command)) => match leased(&command, &|_| true) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),
             Err(Unopened::Refused(refusal)) => {
                 let word = command.word();
@@ -262,7 +263,7 @@ enum Unopened {
     Refused(Refusal),
 }
 
-fn leased(command: &Command, writes: fn(&IntakeSpool) -> bool) -> Result<Leased, Unopened> {
+fn leased(command: &Command, writes: &dyn Fn(&IntakeSpool) -> bool) -> Result<Leased, Unopened> {
     let root = command.root();
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));

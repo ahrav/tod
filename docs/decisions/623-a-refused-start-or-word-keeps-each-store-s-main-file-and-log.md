@@ -24,11 +24,12 @@ the root as found.
    `intake`. Each source cursor that the record store holds is judged by both lines of the position.
 4. At a start, the stored cap (`capped`).
 5. The writes, by two calls. `Held::sink` makes a start's repair of the sink and the open of the destination. Behind it
-   `tod replace-spool` judges its acknowledged deliveries (`drained` of `crates/tod/src/serve/replace.rs`): where the
-   source `triage` or `intake` holds one that is not acknowledged, the word ends at status 1 with its own line, and
-   `Held::write` does not run. `Held::write` makes the record store's `fold`, with the raise of the form level at a
-   start; the blob store's `release`; the spool's `fold`. A failure is refused with the landed text of its step. That of
-   `release` has the line of the blob of no bytes.
+   `tod replace-spool` makes its own judgments (`replaceable` of `crates/tod/src/serve/replace.rs`), in this order: the
+   acknowledged position of `intake` against its last, the same pair of `triage`, a whole range that is left at both
+   sources, and the retired name that its time gives. Where one refuses, or a position does not read, the word ends at
+   status 1 with its own line and `Held::write` does not run. `Held::write` makes the record store's `fold`, with the
+   raise of the form level at a start; the blob store's `release`; the spool's `fold`. A failure is refused with the
+   landed text of its step. That of `release` has the line of the blob of no bytes.
 6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up and the first
    `healthy`, as landed.
 
@@ -99,7 +100,11 @@ of the log for both steps. `compare` of the first two adds the write back and th
 
 **When the opened value is built.** `wire::open` builds it behind the connections writer. A start that a second step or
 that writer refuses drops the producer and the stores ahead of the data directory's lease. A `tod replace-spool` that
-is refused by its unacknowledged deliveries has an opened value whose stores are still held, and drops it behind its line.
+one of its own judgments refuses has an opened value whose stores are still held, and drops it behind its line.
+
+**When the word reads its clock.** `tod replace-spool` reads the time of its names ahead of the lease, since the judgment
+of the retired name needs it. It read that time behind the stores' open before. So the names `spool-next-<ms>` and
+`spool-retired-<ms>` and the new spool's range come from that slightly earlier time.
 
 ## The repairs that stay ahead of a refusal
 
@@ -128,8 +133,9 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
 
 - `491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`: "Behind every other refusal ahead of a completed
   exchange: what `tod status` on that root leaves, whose open makes the engine's log and index beside the spool's main
-  file where the judgment reaches the spool." It holds for each of those refusals but the two lines on deliveries that
-  are not acknowledged. Behind those each main file and each log that holds bytes stands as found.
+  file where the judgment reaches the spool." It holds for each of those refusals but the ones that point 5 of the order
+  names as the word's own. Behind those each main file and each log that holds bytes stands as found. That entry's step 4
+  points to this sentence for the refusal of a whole range, and is narrowed with it.
 - `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`: "**From the first start of the new build on, the
   root is treated as raised, whatever the start answered (point 5).**" The rule stands as the operator's safe reading. A
   start that a judgment of points 2 to 4 refuses has raised nothing where no layout step was pending.
@@ -225,8 +231,11 @@ Where one root holds both faults of a pair, another line prints first than befor
 - None of the six measures times an open in two steps, so their readings say nothing of that cost. The time of a start and
   of `tod status` is a row that a host owes.
 - A start on a record store below the binary's layout runs that store's second step ahead of the registration.
-- Where both sources are acknowledged, each other line of the word's own, such as the one on the spool's whole range,
-  ends `tod replace-spool` behind the writes.
+- Two kinds of the word's own lines end `tod replace-spool` at status 1 behind the writes. One is a refusal by
+  `IntakeSpool::replacement` and each line behind that call. The library judges the word's time against the spool's
+  creation inside the call that makes the new spool, and entry 491 leaves that floor to the library. The other needs a
+  fault or a change between two reads: a root that does not list, a root that is no longer the leased directory, or a
+  handle that another owner shares.
 - A second step that fails is refused behind the writes ahead of it, the sink's first. A failed `fold` of the record store
   can have committed its own raise and layout steps ahead of the error, so the failed step's own writes can stand too. So
   a start that this step refuses can stand on either side of the raise's commit, and its line opens as a refusal of the

@@ -356,7 +356,7 @@ pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::
 pub fn judged_where(
     data: &Path,
     lease: crate::stores::Lock,
-    writes: fn(&tod_intake_spool::IntakeSpool) -> bool,
+    writes: impl FnOnce(&tod_intake_spool::IntakeSpool) -> bool,
 ) -> Result<Opened, super::health::Refusal> {
     use super::health::{Reason, refused};
     let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;

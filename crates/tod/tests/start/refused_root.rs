@@ -5,10 +5,12 @@ use std::path::PathBuf;
 
 use tod::serve::agent::Names;
 use tod::serve::layout::{SINK, SPOOL};
+use tod::serve::replace::{replace, replaceable};
 use tod::serve::run::Woke;
+use tod::serve::wire;
 use tod::stores::RECORDS;
 use tod_core::ports::record_store::RecordKind;
-use tod_core::records::SourceId;
+use tod_core::records::{SourceId, Timestamp};
 use tod_intake_spool::IntakeSpool;
 
 use crate::configured::{self, CAP};
@@ -110,32 +112,103 @@ fn k1t_a_root_of_two_lives_is_refused_by_its_triage_positions_and_keeps_each_fil
     }
 }
 
-#[test]
-fn replace_spool_refused_by_an_unacknowledged_source_keeps_each_file() {
-    let positions = format!("(acknowledged={} last={})", BASE + 1, BASE + 2);
-    let triage = format!(
-        "deliveries of the spool's source triage are not acknowledged {positions}; run the configured \
-         service to acknowledge the deliveries, stop it, and retry replace-spool found=-"
-    );
-    let intake = format!(
-        "1 deliveries of the spool are not acknowledged {positions}; start the service, stop it once it \
-         has taken the spool in and tod status reads unread=0, and say the word again found=-"
-    );
-    for (source, line) in [("triage", triage), ("intake", intake)] {
-        let case = killed("refused-replacement");
-        let dir = part(&case, SPOOL);
-        let spool = IntakeSpool::open(&dir).expect("the case's handle");
-        let source = SourceId::new(source).expect("a source");
-        let last = spool.append(&source, &support::arrival("b"));
-        last.expect("a delivery");
-        close_keeping(&dir, spool);
-        let ran = laid(&case).around(&line, || word("replace-spool", case.layout().data()));
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        assert!(ran.stdout.is_empty(), "{ran:?}");
-        let line = format!("tod replace-spool: {line}\n");
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        case.finish();
+/// Stopping the child at its first wait leaves all 1,048,576 spool positions available.
+fn unused(name: &str) -> Case {
+    let case = Case::new(name);
+    killed_at_its_first_wait("refused_root::child", &case);
+    for (log, _) in Laid::of(&case).logs() {
+        let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
+        let spool = log.starts_with(part(&case, SPOOL));
+        let table = if spool { "base" } else { "meta" };
+        let same_value = format!("UPDATE {table} SET id = id");
+        let framed = run_keeping(main.expect("a UTF-8 name").as_ref(), &same_value);
+        assert_eq!(framed, 1, "{table}");
     }
+    case
+}
+
+fn unacknowledged(source: &str) -> Case {
+    let case = killed("refused-replacement");
+    let dir = part(&case, SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let source = SourceId::new(source).expect("a source");
+    let last = spool.append(&source, &support::arrival("b"));
+    last.expect("a delivery");
+    close_keeping(&dir, spool);
+    case
+}
+
+fn replace_spool_ends_with(case: Case, line: &str) {
+    let ran = laid(&case).around(line, || word("replace-spool", case.layout().data()));
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    let line = format!("tod replace-spool: {line}\n");
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    case.finish();
+}
+
+#[test]
+fn replace_spool_refused_by_an_unacknowledged_delivery_of_triage_keeps_each_file() {
+    let (acked, last) = (BASE + 1, BASE + 2);
+    let line = format!(
+        "deliveries of the spool's source triage are not acknowledged (acknowledged={acked} last={last}); \
+         run the configured service to acknowledge the deliveries, stop it, and retry replace-spool found=-"
+    );
+    replace_spool_ends_with(unacknowledged("triage"), &line);
+}
+
+#[test]
+fn replace_spool_refused_by_an_unacknowledged_delivery_of_intake_keeps_each_file() {
+    let (acked, last) = (BASE + 1, BASE + 2);
+    let line = format!(
+        "1 deliveries of the spool are not acknowledged (acknowledged={acked} last={last}); start the \
+         service, stop it once it has taken the spool in and tod status reads unread=0, and say the word \
+         again found=-"
+    );
+    replace_spool_ends_with(unacknowledged("intake"), &line);
+}
+
+#[test]
+fn replace_spool_refused_by_a_whole_range_keeps_each_file() {
+    let line = "the spool's whole range is left (left=1048576); nothing is to replace found=-";
+    replace_spool_ends_with(unused("refused-whole-range"), line);
+}
+
+#[test]
+fn a_replacement_refused_by_a_taken_retired_name_keeps_each_file() {
+    let case = killed("refused-retired-name");
+    let root = case.layout().data().to_path_buf();
+    let name = format!("spool-retired-{}", START + 2);
+    std::fs::write(root.join(&name), "kept").expect("an entry at the retired name");
+    let now = Timestamp::from_millis(START + 2);
+    let answer = laid(&case).around("a taken retired name", || {
+        let lease = tod::stores::lock(&root).expect("the root's lease");
+        let judge = |spool: &_| replaceable(&root, spool, now);
+        let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
+        replace(&root, opened, now, |_, _| panic!("an exchange"))
+    });
+    let text = format!("an entry stands at {name}; nothing was made found={name}");
+    assert_eq!(answer, Err(text));
+    case.finish();
+}
+
+#[test]
+fn replace_spool_over_a_spool_that_triage_alone_used_empties_each_log() {
+    let case = unused("passed-triage-alone");
+    let spool = IntakeSpool::open(&part(&case, SPOOL)).expect("the case's handle");
+    let triage = SourceId::new("triage").expect("a source");
+    let last = spool.append(&triage, &support::arrival("a"));
+    last.expect("a delivery");
+    drop(spool);
+    killed_at_its_first_wait("refused_root::child", &case);
+    let held = Laid::of(&case);
+    assert!(held.logs().iter().any(|(_, length)| *length > 32));
+    let ran = word("replace-spool", case.layout().data());
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+    let left = Laid::of(&case);
+    let logs = left.logs();
+    assert!(logs.iter().all(|(_, length)| *length == 0), "{logs:?}");
+    case.finish();
 }
 
 fn refused_by_the_cap(case: &Case, role: &str) {
