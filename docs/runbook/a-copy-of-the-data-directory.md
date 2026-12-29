@@ -72,7 +72,10 @@ write that into its record. The new empty file then belongs to the root that is 
 and, in a new root, behind the read back of point 4: a regular file of mode 0600 with no second hard link (the same
 entry). Without it the second of a start's two opens of the spool is refused (`open`, `crates/tod/src/serve/wire.rs`),
 while `tod status` opens the spool once and can read status 0. No landed line gives a command that looks for the name or
-makes the file: read a listing of the directory `spool`.
+makes the file: read a listing of the directory `spool`. Where the name exists, check the entry without following a
+symbolic link: it must be a regular file with one hard link that the service's user can open for reading. If the entry
+is unusable or you cannot establish those facts, keep the copy unchanged and stop before starting the root. The name
+alone and status 0 from `tod status` do not establish that the second open will succeed.
 
 The command does not copy a root that a service holds (step 3). For `rsync -a` and `tar` these lines give no command.
 "What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
@@ -85,8 +88,9 @@ that is not the shipped binary, and their cause is not traced.
 
 The copy stands beside `<data>` on the same volume, so a loss of that volume takes both. On a root whose service is
 configured for the agent, a session's unit hides `<data>` and no copy beside it (`Unit::words`,
-`crates/tod-sandbox-unit/src/unit.rs`). Ahead of a start with no pause, keep such a copy below `/home` or `/root`, which
-that unit covers, or where the service's user cannot read it
+`crates/tod-sandbox-unit/src/unit.rs`). Before an unpaused start or `tod resume`, check that each kept copy is below
+`/home` or `/root` where the unit hides it, or where the service's user cannot read it. If you cannot establish that,
+leave the unit stopped or the store paused. Keep the copies out of reach for as long as sessions can run
 (`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`; not played). A deployment can
 name another place, whose home is the decision entry of the ticket that deploys. On a volume that shares blocks (step 3)
 the copy can hold the very blocks of `<data>`:
@@ -260,7 +264,10 @@ copy: step 6 as it stands, behind the stop of point 3. No file of a store is mov
 is laid into a data directory that stands. Status 0 behind a put-back says nothing of the blob store where single files
 were laid.
 
-A copy is written to a name that is absent, as the commands of points 2 and 4 test. A second pass onto an earlier copy is
+A copy is written to a name that is absent. Before the copy in point 2 or 4, check the destination's parent directory
+for the name itself: `test ! -e` also passes for a dangling symbolic link. If the name exists, leave it alone and take
+a new `at` (point 2) or another `<new>` (point 4). If you cannot establish that the name is absent, stop.
+A second pass onto an earlier copy is
 no copy unless the tool removes what the source lacks, and these lines give no command for such a tool. Removal alone does
 not show such a pass whole, since a tool can pass over a file that changed: it owes the stop of point 1 and the read back
 of point 3, as every copy does. `cp`, `tar` and `rsync -a` remove no file of the directory that they write into: record
