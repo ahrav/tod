@@ -54,12 +54,23 @@ fn line(measure: &str, value: usize) -> String {
 }
 
 mod measure {
+    const _: () = assert!(
+        matches!(module_path!().as_bytes(), b"measures::measure"),
+        "the project measures belong to the measures test target"
+    );
+
+    use std::io::{self, Write};
+
     use super::{NAMES, line, of_two_projects};
 
     fn print(measure: &str) {
         let at = NAMES.iter().position(|name| *name == measure);
         let at = at.expect("a measure of this target");
-        eprintln!("\n{}", line(measure, of_two_projects()[at]));
+        let reading = line(measure, of_two_projects()[at]);
+        // Single-threaded libtest leaves the test name unterminated on stdout.
+        println!();
+        io::stdout().flush().unwrap();
+        eprintln!("{reading}");
     }
 
     #[test]
@@ -88,27 +99,36 @@ fn read(text: &str) -> Vec<Value> {
         .collect()
 }
 
-fn printed(measure: &str) -> [String; 2] {
+fn measure_command(measure: &str) -> Command {
     let binary = std::env::current_exe().expect("the test binary's path");
     let case = format!("measure::{measure}");
-    let ran = Command::new(binary)
-        .args([&case, "--nocapture", "--exact"])
-        .output()
-        .expect("the case runs");
-    assert!(ran.status.success(), "{ran:?}");
-    [ran.stdout, ran.stderr].map(|text| String::from_utf8(text).expect("a text"))
+    let mut command = Command::new(binary);
+    command.args([&case, "--nocapture", "--exact", "--test-threads=1"]);
+    command
 }
 
 #[test]
 fn a_repeat_across_two_projects_reads_2_2_and_1_and_each_case_prints_its_line_on_standard_error() {
     assert_eq!(of_two_projects(), [2, 2, 1]);
     for (measure, value) in NAMES.into_iter().zip([2, 2, 1]) {
-        let [output, error] = printed(measure);
-        assert_eq!(output.matches("tod-measure").count(), 0, "{output}");
-        assert_eq!(error.matches("\ntod-measure {").count(), 1, "{error}");
-        assert_eq!(error.matches("tod-measure").count(), 1, "{error}");
+        let ran = measure_command(measure).output().expect("the case runs");
+        assert!(ran.status.success(), "{ran:?}");
+        let output = String::from_utf8(ran.stdout).unwrap();
+        assert!(!output.contains("tod-measure"), "{output}");
+        let expected =
+            format!("tod-measure {{\"measure\":\"{measure}\",\"value\":{value},\"made\":true}}\n");
+        assert_eq!(String::from_utf8(ran.stderr).unwrap(), expected);
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut child = measure_command(measure)
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .expect("the case runs with its streams joined");
+        let joined = std::io::read_to_string(reader).unwrap();
+        assert!(child.wait().unwrap().success(), "{joined}");
         let form = serde_json::json!({"measure": measure, "value": value, "made": true});
-        assert_eq!(read(&error), [form], "{error}");
+        assert_eq!(read(&joined), [form], "{joined}");
     }
 }
 

@@ -381,21 +381,20 @@ fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
         holds.map(|(path, _)| path).collect()
     };
     let target = package.join("tests/measures.rs").display().to_string();
+    let text = include_str!("measures.rs");
+    let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
+    let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
     for name in [
         "projects_onboarded",
         "projects_spanned",
         "cross_project_changes",
     ] {
         assert_eq!(holding(&format!("fn {name}(")), [&target], "{name}");
+        assert!(
+            inside.contains(&format!("    #[test]\n    fn {name}()")),
+            "{name}"
+        );
     }
-    assert_eq!(
-        holding("measures.rs\"]"),
-        Vec::<&String>::new(),
-        "no other target mounts it"
-    );
-    let text = include_str!("measures.rs");
-    let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
-    let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
     let cases = inside.matches("    #[test]\n    fn ").count();
     let hidden = ["[cfg", "#[ignore"].map(|word| text.matches(word).count());
     assert_eq!((cases, hidden), (3, [0, 0]));

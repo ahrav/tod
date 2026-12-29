@@ -93,23 +93,38 @@ fn a_bundle_cites_its_path_s_project_and_a_repeat_also_the_project_of_the_report
 fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held() {
     const TURNED: &str = "acme/beta:4000000000:second acme/alpha:5000000000:first";
     let service = Service::new("members-gain");
-    service.served("fixed", "acme/beta:4000000000:second", Vec::new());
-    let ahead = || {
+    let ahead = |projects: Names, listed: &'static [&'static str], path, gaining| {
         let (ahead, keys) = (Arc::new(Mutex::new(Value::Null)), support::keys());
-        let (kept, door) = (Arc::clone(&ahead), Door::new(&keys));
+        let armed = Arc::new(AtomicBool::new(false));
+        let written = Arc::clone(&armed);
         let stops = support::stops(move |stop| {
             if let Stop::Written(Status::Healthy) = stop {
-                *kept.lock().expect("the document") = door.health();
+                written.store(true, Ordering::SeqCst);
             }
         });
-        let behind: Phase<'static> = Box::new(|door| {
-            assert_eq!(named(&door.health()), [ALPHA, BETA]);
+        let behind: Phase<'static> = Box::new(move |door| {
+            assert_eq!(named(&door.health()), listed);
+            accept(door, path, &bundle("settled", 1));
         });
         let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![behind]));
         let mut host = support::host(&service.clock, wait, stops);
+        let (kept, door, read) = (Arc::clone(&ahead), Door::new(&keys), host.store_clock);
+        host.store_clock = Arc::new(move || {
+            // Board::post reads the store clock while collecting the settled document.
+            if armed.swap(false, Ordering::SeqCst) {
+                *kept.lock().expect("the document") = door.health();
+                let reply = door.post(path, bundle("during-publication", 1).as_bytes());
+                if gaining {
+                    assert_eq!(reply, support::UNAVAILABLE);
+                } else {
+                    assert_eq!(support::parts(&reply).0, ACCEPTED);
+                }
+            }
+            read()
+        });
         host.on_launch = configured::child("fixed");
         let root = service.case.root();
-        let status = configured::entry(root, host, &client.program(), names(TURNED));
+        let status = configured::entry(root, host, &client.program(), projects);
         assert_eq!(status, 0);
         client.finish();
         let ahead = ahead.lock().expect("the document");
@@ -118,8 +133,13 @@ fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held()
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ahead(), [BETA], "ahead of the gain");
-    assert_eq!(ahead(), [ALPHA, BETA], "over both, with nothing to gain");
+    assert!(ahead(configured::names(), &[], LANDED, false).is_empty());
+    service.served("fixed", "acme/beta:4000000000:second", Vec::new());
+    assert_eq!(ahead(names(TURNED), &[ALPHA, BETA], FIRST, true), [BETA]);
+    assert_eq!(
+        ahead(names(TURNED), &[ALPHA, BETA], FIRST, false),
+        [ALPHA, BETA]
+    );
     service.finish();
 }
 
@@ -169,24 +189,54 @@ fn twice(mut scope: Scope) -> Scope {
 
 #[test]
 fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_holds_projects() {
+    const CASE: &str = "intake_paths::members::a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_holds_projects";
+    const UNREAD: &str = "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
     const UNSOUND: &str = "a project of TOD_PROJECTS holds a scope or a cursor that no gain under \
         the triage root writes";
+    if support::role().is_some() {
+        let root = std::env::current_dir().expect("the case root");
+        let layout = Layout::new(&root).expect("the layout");
+        FIRST_LISTING
+            .set(layout.health_next().to_owned())
+            .expect("one staged path");
+        // SAFETY: `on_open` installs callbacks without opening or closing a connection.
+        unsafe { register_auto_extension(on_open) }.expect("the fault is registered");
+        let (_, client) = support::given();
+        let host = support::host(
+            &StoreClock::at(START),
+            support::done_at_first_wait(),
+            support::no_stops(),
+        );
+        let status = configured::entry(&root, host, &client, names(BOTH));
+        assert!(
+            INTERRUPTED.load(Ordering::SeqCst),
+            "a records statement ran after wiring"
+        );
+        std::process::exit(i32::from(status));
+    }
     let service = Service::new("members-unlisted");
     service.served("fixed", BOTH, Vec::new());
-    let scope = service.scope(&label(ALPHA));
-    put(&service.records(), Record::Scope(twice(scope)));
     let layout = service.case.layout();
 
-    let role = "none|acme/alpha:5000000000 acme/beta:4000000000";
-    let ran = support::spawn("projects::child", role, service.case.root(), &support::LINE);
-    let records = layout.data().join(tod::stores::RECORDS);
-    let line = format!("tod serve: stores: {}: {UNSOUND}\n", records.display());
-    assert_eq!(String::from_utf8(ran.stderr).expect("UTF-8"), line);
-    assert_eq!(ran.status.code(), Some(1));
-    let out = String::from_utf8(ran.stdout).expect("UTF-8");
-    assert!(!out.contains(tod::serve::STARTED), "{out}");
-    assert_eq!(support::status(&layout), support::unhealthy("stores"));
+    let refuses = |test, role, reason| {
+        let ran = support::spawn(test, role, service.case.root(), &support::LINE);
+        let records = layout.data().join(tod::stores::RECORDS);
+        let line = format!("tod serve: stores: {}: {reason}\n", records.display());
+        assert_eq!(String::from_utf8(ran.stderr).expect("UTF-8"), line);
+        assert_eq!(ran.status.code(), Some(1));
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        assert!(!out.contains(tod::serve::STARTED), "{out}");
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+    };
+    refuses(CASE, "first listing", UNREAD);
 
+    let scope = service.scope(&label(ALPHA));
+    put(&service.records(), Record::Scope(twice(scope)));
+    refuses(
+        "projects::child",
+        "none|acme/alpha:5000000000 acme/beta:4000000000",
+        UNSOUND,
+    );
     let ports = support::operator_ports(&layout, &service.clock);
     let (clock, runner) = (ports.clock.clone(), Arc::new(tod::serve::peer::runner()));
     let sources = [ALPHA, BETA].map(|name| source(&label(name)));
@@ -204,6 +254,8 @@ fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_ho
 
 static GAINED: AtomicBool = AtomicBool::new(false);
 static STEPS_BEHIND: AtomicUsize = AtomicUsize::new(0);
+static FIRST_LISTING: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// The `COMMIT` that follows an `INSERT` with the hex label of `ALPHA` sets `GAINED`. While `GAINED` is set, the
 /// progress handler of the records' connection adds 1 to `STEPS_BEHIND` and interrupts the running statement.
@@ -214,6 +266,13 @@ fn watched(mut connection: Connection) -> rusqlite::Result<()> {
         .is_some_and(|path| path.ends_with(&records))
     {
         return Ok(());
+    }
+    if let Some(staged) = FIRST_LISTING.get() {
+        // `served` stages the health file after `wire` succeeds and before the first roster read.
+        return connection.progress_handler(
+            1,
+            Some(move || staged.exists() && !INTERRUPTED.swap(true, Ordering::SeqCst)),
+        );
     }
     let (gained, mut put) = (support::hex(label(ALPHA).as_bytes()), false);
     let ended = move |event: TraceEvent<'_>| {

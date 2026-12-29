@@ -59,8 +59,9 @@ the two bounds, 8 projects and 201 bytes of a name, which `serve::projects` and 
 - `serve::projects::listed`, which ticket 605 added, is not used here. It reads the triage root by two further reads. It
   also takes a Scope row that did not read for one that is no project's, and the launch must tell the two apart. The two
   do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope, passes
-  over the two rows above, and judges a project's parent and name and whether a scope or a name stands twice, and no more.
-  A start also judges what else a gain writes.
+  over the two rows above, and checks each project's parent, name, source label and compartment. The cursor and scope
+  must both belong to the task's compartment, and the cursor's label must match the label derived from the name. The
+  launch refuses a repeated scope or name. A start also checks the budget, authority and goal version that a gain writes.
 - `Snapshot::read` refuses the whole table as `InvalidData` where `triage::projects::tabled` does not hold: at most 8
   pairs, each name in the form that the launch asks of it, and each scope id and each name once, compared byte for byte.
   It drops no pair, since a missing pair would leave the two members out of a judgment for good. An empty table reads.
@@ -114,8 +115,8 @@ of `sources`, where `source` is the project's label.
 - The document's list is the start's. Where the stored projects do not read ahead of the first document, the start ends as
   a failed read of the stores ends it, so no loop runs over a root whose projects do not read. No read of a store and no
   refusal of the list stands between the gain's commit and the settled write. A failure of that write itself can still
-  leave the whole gain committed, as file 605 has it. Until the settled write an admitted health request is answered with
-  the first document and an admitted post with 503.
+  leave the whole gain committed, as file 605 has it. When a start gains a project, intake stays closed until the settled
+  document with the gained roster is visible. A health request can read the first document while intake still answers 503.
 - `tod status` and `replace-spool` keep `serve::projects::project_sources`, which ticket 606 added. `tod status` reads a
   root that may have changed behind every start and shows what it finds. The function gives no list where two scopes carry
   one name. Ahead of it both words run `wire::judged`, which refuses a cursor whose label is not its scope's name, and so
@@ -145,11 +146,11 @@ line on standard error, `tod-measure {"measure":"<name>","value":<n>,"made":true
 
 They read the document that the health module builds, through `serve::run::Board`, and the lines of the sink's file. They
 assert no threshold. One further case asserts 2, 2 and 1 through the same function, starts each measure case by its name
-and reads the case's two streams apart.
+and reads its output with the two streams separate and joined.
 
-- **The line's place.** The line stands on standard error behind a line end. With one test thread the harness writes the
-  case's name to standard output with no line end, so a reader that joins the two streams would otherwise find the line
-  behind that text and not at a line's start.
+- **The line's place.** With one test thread the harness writes the case's name to standard output with no line end.
+  The case writes a newline to standard output and flushes it before writing the measure record to standard error.
+  Standard error contains exactly one line, and a reader that joins both streams sees the record at a line's start.
 - **The wiring (OQ-S9).** The first choice of the specification holds, and no fallback was taken: a scripted runner drives
   the landed course over the on-disk stores in a default build. The runner is that of `crates/tod/tests/p7/peer.rs`,
   mounted by its path.

@@ -96,9 +96,9 @@ const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LE
 const SCOPE_ID_BYTES_MAX: usize = "[]".len() + 16 * "255,".len();
 const PAIR_MARKS: usize = r#"[,""],"#.len();
 const PROJECTS_BYTES_MAX: usize = MOST * (6 * NAME_MAX + SCOPE_ID_BYTES_MAX + PAIR_MARKS);
-const _: () = assert!(
-    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024 <= INPUTS_MAX
-);
+const SNAPSHOT_BYTES_MAX: u64 =
+    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024;
+const _: () = assert!(SNAPSHOT_BYTES_MAX <= INPUTS_MAX);
 
 type Handed = (
     Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,
@@ -169,7 +169,7 @@ pub(super) fn snapshot(
         delivered: arrived(records, blobs, &task)?,
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
-        projects: scopes(records)?,
+        projects: scopes(records, task.compartment)?,
     })
 }
 
@@ -1096,6 +1096,56 @@ mod tests {
         }
     }
 
+    fn project_snapshot(
+        scope_home: u128,
+        cursor_home: u128,
+        name: &str,
+    ) -> Result<super::Snapshot, PortError> {
+        let stores = Stores::new(Serves::Goal);
+        let parent = scope(2);
+        stored_project(&stores, "triage", parent, None);
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut project = Scope::new(
+            scope(3),
+            Authority::empty(),
+            budget,
+            CompartmentId::of(scope(scope_home)),
+            AT,
+        );
+        project.parent = Some(parent);
+        let label = "p-e34aecf15fe84f1e11c304b7";
+        project.name = tod_core::records::ScopeName::new(label).unwrap();
+        project.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        let source = SourceId::new(label).unwrap();
+        let cursor = SourceCursor::new(
+            source,
+            60_000,
+            project.id,
+            CompartmentId::of(scope(cursor_home)),
+            AT,
+        );
+        keep(&stores, Record::Scope(project));
+        keep(&stores, Record::SourceCursor(cursor));
+        snapshot(&stores.records, &stores.blobs, stores.task.id)
+    }
+
+    #[test]
+    fn project_metadata_requires_the_task_compartment_on_both_rows() {
+        let name = "acme/alpha";
+        let read = project_snapshot(1, 1, name).unwrap();
+        assert_eq!(read.projects, [(scope(3), name.to_owned())]);
+        for (scope_home, cursor_home) in [(2, 1), (1, 2), (2, 2)] {
+            let error = project_snapshot(scope_home, cursor_home, name).unwrap_err();
+            assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn project_metadata_requires_the_cursor_label_of_its_single_alias() {
+        let error = project_snapshot(1, 1, "acme/beta").unwrap_err();
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    }
+
     #[test]
     fn a_project_s_cursor_whose_scope_no_store_holds_is_the_snapshot_s_error() {
         let stores = Stores::new(found());
@@ -1113,8 +1163,14 @@ mod tests {
         let (home, no) = (stores.task.compartment, Authority::empty());
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let mut own = Scope::new(scope(2), no, budget, home, AT);
-        own.aliases = AliasSet::new([Alias::new("acme/alpha").unwrap()]).unwrap();
-        stored_project(&stores, "p-1", own.id, Some(own));
+        let name = "acme/alpha";
+        own.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        stored_project(
+            &stores,
+            &crate::triage::projects::label(name),
+            own.id,
+            Some(own),
+        );
         let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
         let error = read.expect_err("a project under no triage root");
         assert!(error.detail().contains(&scope(2).to_string()), "{error}");
@@ -1132,7 +1188,12 @@ mod tests {
         own.parent = Some(root.id);
         own.aliases = AliasSet::new([Alias::new("acme/alpha").unwrap()]).unwrap();
         stored_project(&stores, "triage", root.id, Some(root));
-        stored_project(&stores, "p-1", own.id, Some(own));
+        stored_project(
+            &stores,
+            &crate::triage::projects::label("acme/alpha"),
+            own.id,
+            Some(own),
+        );
         let read = snapshot(&stores.records, &stores.blobs, stores.task.id).unwrap();
         let to = DestinationId::new("reports").unwrap();
         let task = stores.task.clone();
@@ -1276,6 +1337,11 @@ mod tests {
             let (len, read) = round("inputs-most", whole.clone());
             assert_eq!(read, whole);
             assert!(len as u64 <= INPUTS_MAX, "{len} bytes");
+            let charge = crate::triage::inputs::SNAPSHOT_BYTES_MAX;
+            assert!(
+                len as u64 <= charge,
+                "{len} bytes exceed the {charge}-byte charge"
+            );
             let mut untyped = Snapshot::from(None);
             untyped.replay = Some(Outcome::Untyped(job(2)));
             assert_eq!(round("inputs-untyped", untyped.clone()).1, untyped);

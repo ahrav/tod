@@ -686,20 +686,17 @@ fn one_name_or_one_scope_of_two_stored_projects_ends_the_launch_s_table_and_the_
     assert_eq!(root.gain(&[A, B]).0, Ok(()));
     let records = root.family.record_store();
     let (own, other) = (root.project(A.0).0, root.project(B.0).0);
-    let twice = format!(
-        "a stored project's scope id or name stands twice, at scope {}",
-        own.id
-    );
+    let home = CompartmentId::of(root.id);
     let listed = || super::project_sources(records).map(|listed| listed.len());
     assert_eq!(
-        (listed(), scopes(records).map(|table| table.len())),
+        (listed(), scopes(records, home).map(|table| table.len())),
         (Some(2), Ok(2))
     );
     let mut same = other.clone();
     same.aliases = own.aliases.clone();
     replace_scope(&root, same);
-    let error = scopes(records).expect_err("one name of two scopes");
-    assert_eq!(error.detail(), twice);
+    let error = scopes(records, home).expect_err("the alias differs from the cursor's label");
+    assert!(error.detail().contains(&other.id.to_string()), "{error}");
     assert_eq!((listed(), super::roster(records)), (None, Err(UNSOUND)));
     replace_scope(&root, other);
     assert_eq!(listed(), Some(2));
@@ -715,19 +712,23 @@ fn one_name_or_one_scope_of_two_stored_projects_ends_the_launch_s_table_and_the_
     assert_eq!(super::roster(records), Err(UNSOUND));
     let mut renamed = own.clone();
     renamed.aliases = AliasSet::new([Alias::new(B.0).expect("an alias")]).expect("one");
+    assert!(label(B.0) < label(A.0));
+    replace_scope(&root, renamed);
+    let duplicate = own.id;
     let rig = counting(&root, (Method::Get, 2, Grant::Proceed));
     *rig.act.lock().expect("the act") = Some(Box::new(move |records: &InMemoryRecordStore| {
-        let row = records.get(&Key::Scope(renamed.id)).expect("a read");
+        let row = records.get(&Key::Scope(own.id)).expect("a read");
         let version = Expect::Version(row.expect("the scope").version());
-        let put = Transaction::new().put(Record::Scope(renamed), version);
+        let put = Transaction::new().put(Record::Scope(own), version);
         records
             .commit(put)
             .expect("another name between the two reads");
     }));
     let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig);
-    let error = scopes(&*ports.record_store).expect_err("one scope of two names");
-    let twice = "a stored project's scope id or name stands twice";
-    assert!(error.detail().contains(twice), "{error}");
+    let error = scopes(&*ports.record_store, CompartmentId::of(root.id))
+        .expect_err("one scope of two names");
+    let twice = format!("a stored project's scope id or name stands twice, at scope {duplicate}");
+    assert_eq!(error.detail(), twice);
 }
 
 #[test]
@@ -737,7 +738,7 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
     let read = |fault: Fault| {
         let rig = counting(&root, fault);
         let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
-        let scopes = scopes(&*ports.record_store);
+        let scopes = scopes(&*ports.record_store, CompartmentId::of(root.id));
         (scopes, rig.calls.load(Ordering::SeqCst))
     };
     let gets = (Method::Get, usize::MAX, Grant::Proceed);
@@ -777,7 +778,7 @@ fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     assert_eq!(root.gain(&[A, B]).0, Ok(()));
     let foreign = |draw: u128| plant_apart(&root, &format!("held-{draw}"), draw);
     let held = foreign(20);
-    let read = || scopes(root.family.record_store());
+    let read = || scopes(root.family.record_store(), CompartmentId::of(root.id));
     let (kept, other) = (root.project(A.0).0, root.project(B.0).0.id);
     let whole = Ok(vec![(other, B.0.to_owned()), (kept.id, A.0.to_owned())]);
     assert_eq!(
@@ -916,7 +917,8 @@ fn the_launch_s_table_holds_all_of_eight_projects_and_ends_at_a_ninth() {
         let named: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
         let eight: Vec<_> = named.iter().map(|name| (name.as_str(), 1)).collect();
         assert_eq!(root.gain(&eight).0, Ok(()));
-        let table = scopes(root.family.record_store()).expect("a table");
+        let home = CompartmentId::of(root.id);
+        let table = scopes(root.family.record_store(), home).expect("a table");
         let mut names: Vec<_> = table.into_iter().map(|(_, name)| name).collect();
         names.sort_unstable();
         assert_eq!(names, named);
@@ -927,7 +929,7 @@ fn the_launch_s_table_holds_all_of_eight_projects_and_ends_at_a_ninth() {
             scope.scope = scope.id;
             scope.aliases = AliasSet::new([Alias::new(&name).expect("an alias")]).expect("one");
             plant_source(&root, &label(&name), scope);
-            let table = scopes(root.family.record_store());
+            let table = scopes(root.family.record_store(), home);
             let error = table.expect_err("a table past eight projects");
             assert_eq!(error.detail(), CUT, "served {served}, {name}");
         }

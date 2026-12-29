@@ -414,17 +414,26 @@ fn served(
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
+    let mut roster_changed = false;
     if named {
         match projects::gain_roster_locked(records, (&*clock, &*entropy), &args.projects) {
-            Ok(roster) => stepper.stored = roster,
+            Ok(roster) => {
+                roster_changed = roster != stepper.stored;
+                stepper.stored = roster;
+            }
             Err(found) => return down(&mut health, wire::at_records(wired.layout.data(), found)),
         }
     }
     if let Err(error) = health.write(settled) {
         return said(rooted(wired.layout.health().display(), error));
     }
-    settled_flag.store(true, Ordering::Release);
-    board.post(&stepper, &health);
+    if roster_changed {
+        board.post(&stepper, &health);
+        settled_flag.store(true, Ordering::Release);
+    } else {
+        settled_flag.store(true, Ordering::Release);
+        board.post(&stepper, &health);
+    }
     let receipt = announcer.release();
     let status = run::run(
         stepper,

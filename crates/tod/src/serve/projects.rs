@@ -12,7 +12,8 @@ use tod_core::records::{
 };
 
 use super::setup::{STALE_AFTER_MS, root_of};
-use crate::triage::projects::{CURSORS, LABEL, alias, named};
+pub use crate::triage::projects::label;
+use crate::triage::projects::{CURSORS, alias, named, push_hex};
 pub(super) use crate::triage::projects::{MOST, landed};
 
 const WORD: usize = 64;
@@ -73,7 +74,9 @@ impl Project {
     #[must_use]
     pub fn held_key(&self, id: &DeliveryKey) -> DeliveryKey {
         let hash = ContentHash::of(id.as_str().as_bytes());
-        let key = format!("{}/{}", label(&self.name), hex(hash.as_bytes()));
+        let mut key = label(&self.name);
+        key.push('/');
+        push_hex(&mut key, hash.as_bytes());
         DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
     }
 }
@@ -150,16 +153,6 @@ fn worded(text: &str) -> bool {
 fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
     let mut shares = projects.iter().map(|project| project.share);
     shares.try_fold(first, Cost::checked_add)
-}
-
-#[must_use]
-pub fn label(name: &str) -> String {
-    let hash = ContentHash::of(name.as_bytes());
-    format!("{LABEL}{}", hex(&hash.as_bytes()[..12]))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn source(name: &str) -> SourceId {

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
-use tod_core::records::{Alias, Key, Scope, ScopeId, SourceId};
+use tod_core::records::{Alias, CompartmentId, ContentHash, Key, Scope, ScopeId, SourceId};
 
 use super::route::Source;
 
@@ -12,7 +12,7 @@ pub(crate) const CURSORS: PageLimit =
 const PART: usize = 100;
 pub(crate) const NAME_MAX: usize = 2 * PART + 1;
 const _: () = assert!(NAME_MAX <= Alias::MAX_LEN);
-pub(crate) const LABEL: &str = "p-";
+const LABEL: &str = "p-";
 
 pub(crate) type Projects = Vec<(ScopeId, String)>;
 
@@ -39,7 +39,29 @@ pub(crate) fn alias(scope: &Scope) -> Option<&str> {
     aliases.next().is_none().then_some(first)
 }
 
-pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
+#[must_use]
+pub fn label(name: &str) -> String {
+    let hash = ContentHash::of(name.as_bytes());
+    let prefix = &hash.as_bytes()[..12];
+    let mut label = String::with_capacity(LABEL.len() + 2 * prefix.len());
+    label.push_str(LABEL);
+    push_hex(&mut label, prefix);
+    label
+}
+
+pub(crate) fn push_hex(text: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    text.reserve(2 * bytes.len());
+    for &byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+}
+
+pub(crate) fn scopes(
+    records: &dyn RecordStore,
+    home: CompartmentId,
+) -> Result<Projects, PortError> {
     let unread = |found: &str| PortError::new(PortErrorKind::Unavailable, found);
     let crowded = || unread("the store holds more source cursors than a start admits");
     let (landed, mut scopes) = (landed(), Projects::new());
@@ -59,7 +81,13 @@ pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
         let scope = records.get(&Key::Scope(cursor.scope))?;
         let name = match scope.as_ref().map(Versioned::record) {
             Some(Record::Scope(scope)) if scope.parent.is_some() && scope.parent == triage => {
-                alias(scope)
+                if scope.compartment != home || cursor.compartment != home {
+                    return Err(unread(&format!(
+                        "a stored project's scope {} or cursor is outside the task's compartment",
+                        cursor.scope
+                    )));
+                }
+                alias(scope).filter(|name| label(name) == cursor.source.as_str())
             }
             Some(Record::Scope(scope))
                 if scope.parent.is_none() && !cursor.source.as_str().starts_with(LABEL) =>
@@ -71,7 +99,7 @@ pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Projects, PortError> {
         let name = name.ok_or_else(|| {
             let scope = cursor.scope;
             unread(&format!(
-                "a stored project's scope {scope}, its parent or its one name did not read"
+                "a stored project's scope {scope}, its parent or its one name bound to the cursor did not read"
             ))
         })?;
         let scope = cursor.scope;
