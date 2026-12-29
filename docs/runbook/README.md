@@ -43,11 +43,20 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Each row of `fuser -v` names a process that has the path open, with two exceptions. A `c` under `ACCESS` marks a
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
-  does not exist says that this log is absent, which is no fault.
+  does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
+  prints the same line for a link with no target.
 - *End* a process that a read names: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed.
+  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
+  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
   names a cure for an end, do the cure and run the same command again in place of the stop.
+- `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
+  of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
+  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
+  `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No line of these pages and no
+  code gives a command that reads the document.
