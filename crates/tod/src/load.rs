@@ -637,5 +637,28 @@ mod workloads {
             draws.read_to_end(&mut left).unwrap();
             assert_eq!(left, (17..=48).collect::<Vec<u8>>());
         }
+
+        #[test]
+        fn a_device_one_byte_short_of_a_steps_draws_ends_the_load_ahead_of_that_step() {
+            use super::{Word, cursor, open_on_host, removed, steps_from};
+
+            let binary = std::env::current_exe().expect("the test binary");
+            let (worker, step) = (1, 2 * crate::serve::run::PAGE.get() * 8);
+            let draws = (1..=(worker + step) as u128).flat_map(u128::to_le_bytes);
+            let whole: Vec<u8> = draws.collect();
+            for (len, stepped) in [(whole.len() - 1, false), (whole.len(), true)] {
+                let case = Scratch::new(binary.parent().unwrap(), "load-step-draws").unwrap();
+                let (run, opened) = open_on_host(case.path()).unwrap();
+                let ahead = cursor(&*opened.records).unwrap();
+                let device = std::io::Cursor::new(whole[..len].to_vec());
+                let result = steps_from(&opened, device);
+                assert_eq!(result, Err(Word::Workload));
+                let behind = cursor(&*opened.records).unwrap();
+                assert_eq!(behind.position > ahead.position, stepped);
+                drop(opened);
+                removed(&run, ahead.compartment).unwrap();
+                case.remove(&[], &[case.path().to_owned()]).unwrap();
+            }
+        }
     }
 }

@@ -383,6 +383,27 @@ fn the_files_read_hold_one_two_directories_down() {
 }
 
 #[test]
+fn the_walk_reads_a_file_at_any_depth_by_any_name_and_behind_a_link() {
+    let (tmp, id) = (env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let root = PathBuf::from(format!("{tmp}/no-port-impl-{id}"));
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    fs::write(root.join("a/b/c/d.rs"), "deep").unwrap();
+    fs::write(root.join("no_ending"), b"\xff held").unwrap();
+    std::os::unix::fs::symlink("a/b", root.join("linked")).unwrap();
+    let read = files(root.to_str().unwrap());
+    fs::remove_dir_all(&root).unwrap();
+    let expected = [
+        ("a/b/c/d.rs", "deep"),
+        ("linked/c/d.rs", "deep"),
+        ("no_ending", "\u{fffd} held"),
+    ];
+    assert_eq!(
+        read,
+        expected.map(|(path, text)| (path.to_owned(), text.to_owned()))
+    );
+}
+
+#[test]
 fn this_file_names_no_port_of_the_core() {
     let (own, ports) = (include_str!("no_port_impl.rs"), ports());
     let named: Vec<_> = ports.iter().filter(|port| own.contains(*port)).collect();
