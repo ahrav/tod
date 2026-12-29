@@ -24,7 +24,8 @@ what to do at any other end, in a new shell and where the host restarted.
 
 Read what needs no stop while the unit still runs: the release by `uname -r`, `xfs_info` on the mount point of `<data>`,
 and the room, as step 3 reads them. A bad end there leaves the unit as it runs, and no copy is taken. Read all three
-again behind the stop, since the root and the room can change.
+again behind the stop, since the root and the room can change. Where `xfs_info` prints `reflink=1`, step 3 names no bad
+end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and go on.
 
 Take step 1 to its good end. Then read the holders with root's rights and end each other program that the read names, by
 the good end and the mount-point rules of step 6, act 1:
@@ -32,7 +33,9 @@ the good end and the mount-point rules of step 6, act 1:
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
-only where the record names every program that can reach the root and each of them is stopped. Otherwise stop.
+only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. For a
+program that the record alone names, these lines give no command: how to stop it is that program's own. Where the record
+does not say that it is stopped, stop.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
@@ -60,6 +63,10 @@ it before then. These lines give no other way to take a copy:
 Take the flush session, the room check, the command and its ends from step 3, as they stand there:
 
     test ! -e "$data-aside-${at:?}" && test -d "$data" && flock -n "$data" cp -a --reflink=auto "$data" "$data-aside-$at" && echo "$data-aside-$at"
+
+At status 1 with no line and without root's rights, read `ls -d` on the copy's name and the unit's `MainPID` by
+`systemctl show`: where the name stands, take a new `at`, or another `<new>` in point 4; where `MainPID` is not 0, take
+step 1 again. Where neither reads so, stop.
 
 Finish the flush ahead of point 3. Where the flush ended in an error, was cut or was not read, record the copy as
 discarded (point 5) and stop, as step 3 says: no later flush, read back or start makes up for it. A later try is a new
@@ -148,6 +155,9 @@ configuration loaded by the manager. If the record does not identify it, stop. U
 
     env -u TOD_FRONT_FOR tod status "${data:?}"
 
+Where the shell answers this line with `data: parameter null or not set`, `tod` did not run and nothing changed: take
+"Set the names" of the first procedure, then the word again.
+
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy, and
   check 1 of step 5 alone looks for a damaged page.
 - **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. A line that holds
@@ -222,7 +232,9 @@ each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
 
-- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped.
+- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. No line of that start uses the
+  `at` that "Set the names" prints for `<new>`. Write into the deployment's record that `<new>` serves from this start,
+  with the start's time in UTC, and that the unit of `<root>` stays stopped.
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
   on `<data>` ahead of the start of the unit of `<root>`.
 
@@ -271,7 +283,8 @@ A second pass onto an earlier copy is
 no copy unless the tool removes what the source lacks, and these lines give no command for such a tool. Removal alone does
 not show such a pass whole, since a tool can pass over a file that changed: it owes the stop of point 1 and the read back
 of point 3, as every copy does. `cp`, `tar` and `rsync -a` remove no file of the directory that they write into: record
-what a second pass of theirs left as discarded (point 5; "What was measured").
+what a second pass of theirs left as discarded (point 5; "What was measured"). For a copy beside `<data>` the next
+act is a new `at`, written down, and points 1 to 3 again: the pass left no copy and changed nothing in `<data>`.
 
 ## Cleanup
 
@@ -335,6 +348,17 @@ user's manager with no root's rights. Each play is one run, and no figure is a b
   step 1 and its start; "Which root serves"; points 5 and 6; a root with a holder; a read back at status 1 ahead of any
   word; root's rights; a root of a size where the read back takes seconds.
 
+*The fourth play:* on 29 December 2026 a session that built none of this page played it at `825e129b635f`, by the default
+release build, which starts no session. One host (XFS, `reflink=1`), two units of the user's manager, roots up to 10 MB,
+no root's rights, one run a row. 217 acts: 195 at the good end, 16 at a named end, 5 with no end stated, 1 unrun.
+
+- **The ten command lines:** 10 of 10 as stated.
+- **The copy:** each of 8 by the page's command held `spool/spool.lock`, 11 of 11 names equal behind a clean stop and 15
+  of 15 behind a kill. Beside the running unit it ended at status 1 with nothing made.
+- **A second pass of `cp -a`** onto a killed root's copy, behind the root's word, left four files. The word refused that
+  copy by the line that holds `are not of one life (tail)`.
+- **A refusal by `are not of one life`** at a word and at a start, with the laying behind it: once.
+
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.
 
@@ -390,8 +414,11 @@ program. One run a row, and no figure is a bound:
   `tar` or `rsync -a` left the earlier copy's log and index beside the final main file, and the word and the start refused
   36 of 36. `rsync -a --delete` left 2 of 2 whole; the row names no comparison of bytes.
 
-**Not played:** the lines of "The state" and of points 1 to 6 that changed behind `dc315488ed94`, none of them one of the
-ten command lines as the third play typed them; the word of point 3 with its guard; a read of the holders with root's
-rights; a host restart; a kill; a refusal at the word of point 3, one that holds `are not of one life` among them, and
-the acts behind it; a pause, resume or cancel at status 0; a bad end of the flush or of the room check; the time of a read
-back on a fed root; the room that a kept copy by reference takes later.
+**Not played:** the lines of "The state" and of points 1 to 6 that changed behind `dc315488ed94` and that no row above
+names, none of them one of the ten command lines; a read of the holders with root's rights, and a unit of the system's
+manager; a host restart, a second host, a second volume or one without `reflink=1`; a refusal at the word of point 3 by
+any line but `are not of one life`, and the acts behind it, the refusals of point 1 with `stands past the last position`
+and `stands above the stored cursor` among them; `rsync -a`, `tar` and a copy without the lease (measured above); a
+pause, resume or cancel at status 0; a bad end of the flush or of the room check; a root without `spool.lock`; the time of
+a read back on a fed root; a root configured for the agent; both roots serving; a dangling symbolic link at the copy's
+name; the room that a kept copy by reference takes later.
