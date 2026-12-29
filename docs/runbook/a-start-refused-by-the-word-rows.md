@@ -280,7 +280,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   - **No row names one, and a start ended with `hold the live spool failed with code 0`:** the second cause of that line
     is that the name `spool/spool.lock` is absent. No line of these pages and no code gives a command for that read alone:
     look for `spool.lock` in a listing of `<data>/spool`. `fuser` can also say that the name does not exist, but no read
-    of the holders ran on such a root. Where it is absent, the remedy is a new empty file of that name, a regular file of
+    of the holders ran on such a root. Where the name is absent, the remedy is a new empty file of that name, a regular
+    file of
     mode 0600 with no second hard link (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`), which
     belongs to the user that the service runs as. No line and no code gives the command that makes it. Make it with the
     unit stopped, and run the start again. At the same line again, stop. The remedy rests on one root
@@ -529,9 +530,9 @@ The refusal is the newest line that opens with `tod serve: ` and is no start lin
 check then takes steps 1 and 6. Where no such line stands and a line of the manager ends with
 `Start request repeated too quickly.`, the unit was at its start limit and the manager ran no program. Run
 `systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this step
-again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that start
-hold no refusal again and the same line of the manager, stop. With neither a refusal nor that line of the manager, and
-everywhere else, stop.
+again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that second
+start too hold no refusal and hold the same line of the manager, stop. With neither a refusal nor that line of the
+manager, and everywhere else, stop.
 
 At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote (played). The
 health file can keep `healthy` with the pid of a stopped process while the unit has failed.
