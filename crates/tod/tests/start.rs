@@ -14,6 +14,8 @@ use tod::descriptors::{self, Refusal};
 mod agent;
 #[path = "start/bodies.rs"]
 mod bodies;
+#[path = "start/bundles.rs"]
+mod bundles;
 #[path = "start/calls.rs"]
 mod calls;
 #[path = "start/configuration.rs"]
