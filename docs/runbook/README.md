@@ -22,7 +22,7 @@ one procedure:
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
 - `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
-  start ends with a line that holds `TOD_PROJECTS`: read "The refusals" there.
+  start ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

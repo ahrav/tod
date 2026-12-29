@@ -31,9 +31,9 @@ the service, and not
 the one that holds the read: where you cannot name that one, stop. Without independent confirmation, stop rather than end
 a process or replace a spool on the strength of the 503 alone.
 
-Read the document's age, by that `host_ms`, beside the log's size and not alone: it grows during a provider call with no
-fault too (15.2 s in one outside play at `ea7c52eec9b6`). Under a failed append a project's entry of `projects` reads
-`unreadable` while its source line reads `state=quiet` with no event pending.
+Read the document's age, by that `host_ms`, beside the log's size and not alone: the age grows during a provider call
+with no fault too (15.2 s in one outside play at `ea7c52eec9b6`). Under a failed append a project's entry of `projects`
+reads `unreadable` while its source line reads `state=quiet` with no event pending.
 
 ## Set the name
 
