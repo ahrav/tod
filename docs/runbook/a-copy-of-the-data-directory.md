@@ -42,8 +42,8 @@ it before then. These lines give no other way to take a copy:
   `intake` and for that of `triage`. The line names no source, and the act is the same for each: the copy aside, then the
   stop. A word or a start of an earlier build on that root empties the spool's log all the same. From ticket 623 on, a
   start, `tod status` or `tod replace-spool` that this line or a later judgment ahead of the stores' writes refuses, such
-  as one of a blob compartment's log, keeps each main file and each log as found, where no layout step was pending at the
-  start, and an index can change
+  as one of a blob compartment's log, keeps the bytes of each main file and each nonempty log where no layout step was
+  pending at the start. An empty log can disappear and an index can change
   (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That holds for the cursor of a
   stored project too, whose line is the same. A `tod pause` can also end with the line of a compartment's log. It keeps
   that compartment's files, and by then it has copied the record store's log into its main file. The order here stays:
