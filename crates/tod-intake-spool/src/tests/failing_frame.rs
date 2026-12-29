@@ -911,13 +911,18 @@ fn the_walk_reads_its_pieces_under_the_write_lock_ahead_of_the_headers_write() {
     let kill = Kill::of(false, "aaM");
     let (start, end) = (place(kill.span(2).start), place(kill.span(2).end - 1));
     assert!(start + PIECE < end && end < start + 2 * PIECE, "two pieces");
-    let read = |from: usize, to: usize| (READ_LOCKED, from as u64, to - from, 1);
-    let pieces = vec![read(start, start + PIECE), read(start + PIECE, end)];
+    let heads = (end - start) / FRAME;
+    let read =
+        |from: usize, to: usize, heads: usize| (READ_LOCKED, from as u64, to - from, 1 + heads);
+    let pieces = vec![
+        read(start, start + PIECE, heads),
+        read(start + PIECE, end, heads),
+    ];
     let mut zeros = kill.log[..start].to_vec();
     zeros.resize(start + 15 * FRAME + 2_000, 0);
     for (log, reads, what) in [
         (&kill.log[..end + 2_000], pieces, "an append in flight"),
-        (&zeros, vec![read(start, start + 15 * FRAME)], "zeros"),
+        (&zeros, vec![read(start, start + 15 * FRAME, 15)], "zeros"),
     ] {
         kill.lay(log);
         drop(positioned());
@@ -927,9 +932,17 @@ fn the_walk_reads_its_pieces_under_the_write_lock_ahead_of_the_headers_write() {
         PROBED.set(None);
         let walked = WALKED.take().expect("the armed list");
         drop(handle.expect(what));
-        assert_eq!(walked, reads, "{what}: behind the header's read alone");
-        let calls = super::under_lock(super::pieces(start as u64, 4_096));
-        assert_eq!(positioned(), calls, "{what}: the admitted frames alone");
+        assert_eq!(
+            walked, reads,
+            "{what}: behind the reads of the header and of the first 12 bytes of each frame behind the count"
+        );
+        let mut calls = super::pieces(start as u64, 4_096);
+        calls.splice(1..1, super::firsts(start as u64, log.len() as u64, 4_096));
+        assert_eq!(
+            positioned(),
+            super::under_lock(calls),
+            "{what}: those reads and the admitted frames alone"
+        );
     }
     kill.case.remove();
 }
@@ -1583,11 +1596,21 @@ fn a_failed_read_of_the_positions_refuses_the_open_with_the_engines_code() {
         let wrote = noted.iter().any(|call| call.0 == "write");
         let acts = (wrote, syncs.get());
         assert_eq!((found, acts), (Err(answer), (false, 0)), "{row}");
+        let sound = log == &kill.log;
         if row == "a read that ends the transaction" {
-            let header = (vec![("read", 0, 32)], Vec::new());
-            assert_eq!((noted, walked), header, "{row}: the header's read alone");
+            let from = if sound {
+                log.len()
+            } else {
+                place(kill.span(1).start)
+            };
+            let mut heads = super::firsts(from as u64, log.len() as u64, 4_096);
+            heads.insert(0, ("read", 0, 32));
+            assert_eq!(
+                (noted, walked),
+                (heads, Vec::new()),
+                "{row}: the reads of the header and of the first 12 bytes of each frame behind the count alone"
+            );
         } else {
-            let sound = log == &kill.log;
             assert_eq!(walked.is_empty(), sound, "{row}: the frames behind");
         }
         assert!(connection.is_autocommit(), "{row}: no transaction stands");
