@@ -21,6 +21,8 @@ pub enum Action {
     Health,
     Reports,
     Operator,
+    /// The first index in the `words` of [`Gate::for_projects`] whose path matches the request's target.
+    ProjectIntake(usize),
 }
 
 impl Action {
@@ -39,7 +41,7 @@ impl Action {
     #[must_use]
     pub const fn bound(self) -> u64 {
         match self {
-            Self::Intake => 1_048_576,
+            Self::Intake | Self::ProjectIntake(_) => 1_048_576,
             Self::Operator => 4_096,
             Self::Health | Self::Reports => 0,
         }
@@ -222,6 +224,7 @@ pub struct Gate {
     anchor: Vec<CertificateDer<'static>>,
     roots: Arc<RootCertStore>,
     refusals: Refusals,
+    intakes: Vec<String>,
 }
 
 impl Gate {
@@ -231,6 +234,7 @@ impl Gate {
             anchor: Vec::new(),
             roots: Arc::new(RootCertStore::empty()),
             refusals: Refusals(Arc::default()),
+            intakes: Vec::new(),
         }
     }
 
@@ -260,7 +264,38 @@ impl Gate {
             anchor,
             roots: Arc::new(roots),
             refusals: Refusals(Arc::default()),
+            intakes: Vec::new(),
         })
+    }
+
+    /// `for_projects` anchors the gate as [`Gate::anchored`] does and builds one intake path for each entry of `words`.
+    /// `Some(word)` maps to `/v1/intake/<word>` with `word` inserted verbatim, and `None` maps to `/v1/intake`.
+    ///
+    /// For a `POST` whose target matches an intake path byte for byte, the gate selects [`Action::ProjectIntake`] with
+    /// the first matching index in `words`. When `words` is empty, the gate selects by [`Action::select`]. When `words`
+    /// contains one or more entries, the gate suppresses [`Action::Intake`] results from [`Action::select`].
+    ///
+    /// # Errors
+    ///
+    /// `for_projects` propagates errors from [`Gate::anchored`].
+    pub fn for_projects(bundle: &str, words: &[Option<&str>]) -> Result<Self, ListenerError> {
+        let path = |word: &Option<&str>| match word {
+            Some(word) => format!("/v1/intake/{word}"),
+            None => "/v1/intake".to_owned(),
+        };
+        let intakes = words.iter().map(path).collect();
+        Ok(Self {
+            intakes,
+            ..Self::anchored(bundle)?
+        })
+    }
+
+    fn select(&self, method: &str, target: &str) -> Option<Action> {
+        if let Some(place) = self.intakes.iter().position(|path| path == target) {
+            return (method == "POST").then_some(Action::ProjectIntake(place));
+        }
+        let action = Action::select(method, target)?;
+        (action != Action::Intake || self.intakes.is_empty()).then_some(action)
     }
 
     #[must_use]
@@ -330,7 +365,8 @@ impl Gate {
             return Err(Cause::Direct);
         }
         let length = framing(head).map_err(Cause::Framing)?;
-        let action = Action::select(head.method(), head.target()).ok_or(Cause::Pair)?;
+        let action = self.select(head.method(), head.target());
+        let action = action.ok_or(Cause::Pair)?;
         let principal = principal(head).ok_or(Cause::Principal)?;
         let declared = head.values("content-length").next().is_some();
         if length > action.bound() || (!declared && action.bound() > 0) {

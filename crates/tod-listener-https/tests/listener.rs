@@ -1772,7 +1772,7 @@ mod ls_1_one_bind_site {
             calls,
             [
                 "let listener = bound(args, &reader, &reads.references)?;",
-                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Refusal> {",
+                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<(Bound, Gated), Refusal> {",
             ],
             "the wiring's one `bound(` is its own function, which binds through `Listener::bind`"
         );
@@ -5343,5 +5343,167 @@ mod eight_and_more_overlapping_admitted_requests {
             .env(ROLE, "overlap");
         let checkpoints = ["@overlap 8 admitted and 2 queued", "@overlap answered"];
         child_case(&mut command, &checkpoints, 0);
+    }
+}
+
+mod project_intakes {
+    use super::*;
+
+    const WORDS: [Option<&str>; 3] = [Some("a-b"), None, Some("a")];
+    const PATHS: [&str; 3] = ["/v1/intake/a-b", "/v1/intake", "/v1/intake/a"];
+    const PRINCIPAL: &str = "arn:case:role/front";
+
+    fn serve_projects(keys: &Keys, bundle: &str, words: &[Option<&str>]) -> Wired {
+        let gate = Gate::for_projects(bundle, words).expect("the trust anchor");
+        let refusals = gate.refusals();
+        let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the wired listener");
+        let bound = listener.bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let bound = bound.expect("a bind on loopback");
+        let (address, (handler, log)) = (bound.address(), recording());
+        Wired {
+            _serving: bound.serve(handler).expect("the workers start"),
+            address,
+            refusals,
+            log,
+        }
+    }
+
+    /// The actions that the handler sees for `targets` in order; every other target reads the one refusal.
+    fn admitted(words: &[Option<&str>], targets: &[(&str, &str)]) -> Vec<(usize, Action)> {
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_projects(&keys, &front.pem, words);
+        let config = presenting(&keys, &TLS13, &front);
+        let mut admitted = Vec::new();
+        for (at, (method, target)) in targets.iter().enumerate() {
+            let sent = principal(method, target, PRINCIPAL, b"");
+            let (answer, read) = talk(served.address, &config, &sent);
+            assert_eq!(read, Ok(()), "{method} {target}");
+            if answer == answered() {
+                let last = seen(&served.log).pop().expect("an admission");
+                admitted.push((at, last.action));
+            } else {
+                assert_eq!(answer, REFUSAL, "{method} {target}");
+            }
+        }
+        assert_eq!(
+            seen(&served.log).len(),
+            admitted.len(),
+            "the handler's count"
+        );
+        let refused = u64::try_from(targets.len() - admitted.len()).expect("a count");
+        assert_eq!(served.refusals.read().verified, refused);
+        admitted
+    }
+
+    #[test]
+    fn each_word_s_path_admits_a_post_as_its_place_and_every_near_miss_reads_the_refusal() {
+        let mut targets: Vec<_> = PATHS.map(|path| ("POST", path)).into();
+        targets.extend(
+            PAIRS[1..]
+                .iter()
+                .map(|(method, target, _)| (*method, *target)),
+        );
+        targets.extend(PATHS.map(|path| ("GET", path)));
+        targets.extend(["post", "PUT", "HEAD"].map(|method| (method, PATHS[2])));
+        let near = [
+            "/v1/intake/",
+            "/v1/intake/a/",
+            "/v1/intake/a?x=1",
+            "/v1/intake/a?",
+            "/v1/intake/a/b",
+            "/v1/intake/a-",
+            "/v1/intake/ab",
+            "/v1/intake/b",
+            "/v1/intake/A",
+            "/v1/Intake/a",
+            "/v1/intake/%61",
+            "/v1/intake%2Fa",
+            "/v1/intake//a",
+            "//v1/intake/a",
+            "/v1/intake/./a",
+            "/v1/intake/a;x=1",
+            "/v1/intake?a",
+            "/v1/a",
+        ];
+        targets.extend(near.map(|target| ("POST", target)));
+        let landed = [Action::Health, Action::Reports, Action::Operator];
+        let own = [0, 1, 2].map(Action::ProjectIntake);
+        let expected: Vec<_> = own.into_iter().chain(landed).enumerate().collect();
+        assert_eq!(admitted(&WORDS, &targets), expected);
+    }
+
+    #[test]
+    fn the_landed_path_is_refused_where_each_project_has_a_word_and_is_the_landed_action_with_none()
+    {
+        let targets = [("POST", "/v1/intake"), ("POST", "/v1/intake/a")];
+        let own = Action::ProjectIntake(0);
+        assert_eq!(admitted(&[Some("a")], &targets), [(1, own)]);
+        assert_eq!(admitted(&[None], &targets), [(0, own)]);
+        assert_eq!(admitted(&[], &targets), [(0, Action::Intake)]);
+    }
+
+    #[test]
+    fn each_project_s_path_has_the_landed_bound_and_refuses_what_the_landed_path_refuses() {
+        assert_eq!(Action::ProjectIntake(7).bound(), Action::Intake.bound());
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_projects(&keys, &front.pem, &WORDS);
+        let config = presenting(&keys, &TLS13, &front);
+        let direct = versioned(&keys, &TLS13).with_no_client_auth();
+        let length = usize::try_from(Action::Intake.bound()).expect("a length");
+        let body: Vec<u8> = (0..=u8::MAX).cycle().take(length).collect();
+        let one = format!("{PRINCIPAL_HEADER}: {PRINCIPAL}\r\n");
+        for (at, path) in PATHS.into_iter().enumerate() {
+            let whole = principal("POST", path, PRINCIPAL, &body);
+            assert_eq!(
+                talk(served.address, &config, &whole).0,
+                answered(),
+                "{path}"
+            );
+            let last = seen(&served.log).pop().expect("an admission");
+            assert_eq!(
+                (last.action, last.ended),
+                (Action::ProjectIntake(at), Ok(()))
+            );
+            assert!(last.body == body, "{path}: the body read whole");
+            let over = format!("{one}Content-Length: {}\r\n", body.len() + 1);
+            let refused = [
+                (&config, over.as_str()),
+                (&config, &one),
+                (&config, "Content-Length: 0\r\n"),
+                (&config, &format!("{one}Transfer-Encoding: chunked\r\n")),
+                (&config, &format!("{one}{one}Content-Length: 0\r\n")),
+                (
+                    &Arc::new(direct.clone()),
+                    &format!("{one}Content-Length: 0\r\n"),
+                ),
+            ];
+            for (config, lines) in refused {
+                let sent = request("POST", path, lines, b"");
+                assert_eq!(
+                    talk(served.address, config, &sent).0,
+                    REFUSAL,
+                    "{path} {lines}"
+                );
+            }
+        }
+        assert_eq!(seen(&served.log).len(), 3);
+        let read = served.refusals.read();
+        assert_eq!((read.direct, read.verified), (3, 15));
+    }
+
+    #[test]
+    fn a_bundle_that_anchors_no_gate_anchors_none_for_projects() {
+        let refused = Gate::for_projects("no certificate", &WORDS).err();
+        assert_eq!(refused, Some(ListenerError::Anchor));
+    }
+
+    #[test]
+    fn a_word_held_twice_is_admitted_as_the_place_of_its_first_entry() {
+        let words = [Some("a"), None, Some("a"), None, Some("b")];
+        let targets = PATHS.map(|path| ("POST", path));
+        let own = [(1, 1), (2, 0)].map(|(at, place)| (at, Action::ProjectIntake(place)));
+        assert_eq!(admitted(&words, &targets), own);
+        let last = [("POST", "/v1/intake/b")];
+        assert_eq!(admitted(&words, &last), [(0, Action::ProjectIntake(4))]);
     }
 }
