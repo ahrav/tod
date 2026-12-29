@@ -93,8 +93,12 @@ other reads `unbound`. A line with the `feed` or the `hash` of one of the two te
 
 - *The walk's rows.* The word hands each row of the walk to `Account::row` beside `Stored::row`. It decodes the body of each
   event that a line names, of each task, of each operation and of the store's own scope. It tells an event by the columns
-  `kind` and `delivery` and the store's scope by `kind` and `key`, ahead of any decode, so the constants `KEY_COLUMN` and
-  `DELIVERY_COLUMN` join `KIND_COLUMN` and `BODY_COLUMN`.
+  `kind` and `delivery` and the store's scope by `kind` and `key`, ahead of any decode. A decoded body has to be that of its
+  row (`agrees`): its key equals the column `key`, an event's delivery the column `delivery`, an operation's task the column
+  `operation_task`, and a task's time of a due claim the column `claimable_from`, which is null for a task that has ended.
+  The store's own reads judge a row the same way (`checked` in `crates/tod-store-sqlite/src/store.rs`). So the constants
+  `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN` and `CLAIMABLE_FROM_COLUMN` join `KIND_COLUMN` and
+  `BODY_COLUMN`.
 - *The spool's rows.* `read_first_values` stands beside `read_cells` in the record store's adapter crate. It hands over the
   first four values of each row of one table: the source, the position, the key and the kind. It takes them from the bytes that
   a cell keeps on its own page. A row's payload can be 1 MiB in a chain of other pages, and none of them is fetched. It judges
@@ -128,7 +132,7 @@ what it holds. `hashed=0` says that the account went by the ids, and by the feed
 Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of:
 
 - `a stored body`, where the body of an event that a line names, of a task, of an operation or of the store's scope does not
-  decode;
+  decode, or decodes and is not that of its row;
 - `a stored task`, where an event that a line names has a task with no row;
 - `spool: ` and a reason of the reader, as entry 620 prints it.
 
@@ -153,18 +157,20 @@ compares every entry of the case's directory, the record among them, ahead of it
 | `each_line_takes_one_class_and_the_spool_is_read_with_its_log` | done, unread and absent lines; a row of the spool with a chain of pages, and one in the spool's log alone; one id under two feeds in the spool; one id twice; a repeat in the spool beside its event; further members; a full device as standard output; a root that does not serve |
 | `each_class_behind_the_event_is_decided_by_its_rows` | a taken-in event with and without the store's pause; each state of `open`; the restart bound and one below it; two confirmed operations of one task between two that are not, and a task with an intended, a dispatched, an unknown and a failed one; a task behind `tod cancel`; a done task with and without an operation; all of it again under `tod pause` |
 | `a_body_of_another_feed_ends_unbound_on_a_root_of_both_sources` | a body of another feed, a bundle and an empty delivery, as the door routes them, ahead of the take-in and behind it |
-| `a_delivery_is_a_source_and_a_key_and_the_least_far_find_decides` | one id under both sources, each way round, with and without a feed or a hash; a feed that the id lacks and one that is no label |
+| `a_delivery_is_a_source_and_a_key_and_the_least_far_find_decides` | one id under both sources, each way round, with no feed and no hash, with one of the two and with both, the hash of one event beside the feed of the other among them; a feed that the id lacks and one that is no label |
 | `another_hash_is_other_and_an_equal_one_keeps_the_event_s_class` | one id posted twice with two bodies; another hash beside a row of the spool; three events of one delivery, with the hash of each |
 | `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root` | each refusal on a whole root, on an absent one, under the mark and on a held root; the longest line and the longest id |
 | `a_record_holds_1_048_576_lines_and_none_more` | the bound of lines, and the order of `long` and `many` |
+| `a_record_from_a_pipe_is_accounted_for_as_the_same_lines_of_a_file` | a record that can be read once alone |
 | `each_landed_end_keeps_its_status_and_its_line_with_a_record` | a torn root, a told pair, a class of entry 620 beside a spool that does not read, two reasons, the mark and a held root |
-| `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and a scope other than the store's that does not decode |
+| `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` | each reason of the account beside a control, and the order of the three; a body of another row, and each column that a body is compared with; a scope other than the store's that does not decode |
 | `the_account_and_its_reader_have_one_caller_by_the_sources` | the one call of each function, in the word's function or in the account |
 
 In `crates/tod/src/serve/account.rs`, `a_line_takes_the_least_far_find_of_its_two_keys` holds the rule of the least far find
 over each pair of classes. The cases of `crates/tod-store-sqlite/src/tests/cells.rs` hold `read_first_values` against the
 engine's rows at pages of 512 and 4,096 bytes with a log, a chain whose pointer names no page, rows whose first four
-values end at the last byte that the page keeps and one byte behind it, and its reasons. `read_cells` reads
+values end at the last byte that the page keeps and one byte behind it, rows at the last size of which a page keeps the
+surplus and one byte past it, and its reasons. `read_cells` reads
 a record of 19 values and refuses one of 20, as before.
 
 Seven rows of three landed cases change with the word's line: three of `the_word_check_takes_one_root_and_is_no_command`, two
@@ -182,10 +188,20 @@ of `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry` a
   this one and issue 606 brings the account by project.
 - The write of an `open` task may stand in the sink unconfirmed, where its operation is `Dispatched` or `Unknown`.
 - A pause of a scope other than the store's is not told, and such a task reads `open`.
+- Of several rows of the spool under one source and id, a start takes in the first and drops the others. A line with the feed
+  of a later row reads `spooled` ahead of that start and `other` behind it.
+- The account takes a done task as `done` and compares no state of its operations with it. The kernel writes no done task with
+  an operation outside `Confirmed`, so such a pair is a damaged or a mixed store, and the word does not tell it.
+- A row of the spool whose source or key is no text that the intake admits matches no line, and the word does not tell it. The
+  spool's own read ends at such a row.
+- A body that agrees with the columns named above is taken as it stands. The account compares none of its other members with
+  the row, and it passes over an event whose column `delivery` no line names, whatever its body holds.
 - The word holds two keys for each line, and one entry for each stored task and for each task that an operation names, beside
   the entries of the walk. One reading each on one host (aarch64, a release build, a root with no event) at the bound of
-  1,048,576 lines: a peak of 388 MB with ids of 14 bytes and of 912 MB with ids of 256. That is no bound on the process, and
-  each stored event that a line names adds to it.
+  1,048,576 lines: a peak of 388 MB with ids of 14 bytes and of 912 MB with ids of 256. That is no bound on the process. By
+  count and by no reading, each stored event that a line names adds about 100 bytes and the text of its kind, and each task
+  about 20 bytes and its share of the table's free places. A record in parts lowers the share of the lines and of their
+  events, and leaves that of the walk and of the tasks.
 - With a record the word reads the spool's log once more, and it holds the lock for that read and the account.
 
 ## The sentences of landed entries that this change ends
@@ -195,6 +211,13 @@ two values.
 
 `610-the-word-check-judges-a-stopped-root-s-record-store-and-writ.md`:
 
+- "It answers by a status and one line." With a record and a line outside `done` it answers by status 1, the rows on standard
+  output and one line on standard error. Every other answer is still one line.
+- "The word's opens refuse a link and do not wait on a pipe by those flags alone." That holds for each open of a file of the
+  root. The record is opened by its path as given, so that open follows a link and waits on a pipe.
+- "The word's opens go beneath the lock's descriptor." The open of the record goes by its path, ahead of the lock.
+- "The word opens files for reading alone, with no engine: in step 5 each present main file, log and index file of a listed
+  pair, and in step 7 the two files of the walk." With a record it opens that record too, ahead of them.
 - "`cli::line` answers the first word `check` itself, as it answers `replace-spool`: one argument behind it is the root, and
   any other count prints `usage: tod check <root>` at status 2, with nothing on standard output." A second argument is the
   record, and any other count prints `usage: tod check <root> [<record>]`.
@@ -215,6 +238,17 @@ two values.
 
 `620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`:
 
+- "The word's own lines for `the schema page`, `the log` and `page size <n>` of a compartment or the spool have no case, and
+  neither has a file that changes while the word reads." With a record,
+  `an_account_that_cannot_judge_ends_with_its_reason_and_no_line` holds `spool: the schema page`. The others have none still.
+- "A destination outside the root is not read, and neither are the deliveries between a cursor and the acknowledged position."
+  With a record the account reads the first four values of every row of the spool's table `delivery`, those deliveries among
+  them. It compares no position, so it does not say that the interval is whole.
+- "For the three reads it opens the main file and the log of the spool and of each compartment that an event names once more,
+  and the sink, in the same way." With a record it opens the spool's two files once more again.
+- "A record holds at most 19 values, the bound of the walk, and a rowid column reads as null in it." and "For a table of rowids
+  the row's id stands behind the record's values, as one value more." Both hold for `read_cells`. `read_first_values` stops
+  behind four values, does not count the others and hands over no row id.
 - "The reads compare the files of one root with each other. The word is handed no record of a sender, so a root that lacks a
   whole acknowledged delivery in every store alike passes. A later ticket adds that comparison. Until it lands it is an
   operator's act." This is that ticket. With no record such a root still passes.
@@ -248,7 +282,7 @@ two values.
 - "It walks the log of the spool, and of each compartment that an event names, twice as well." With a record it walks the
   spool's log three times.
 - "It also names `KIND_COLUMN` and `BODY_COLUMN`, the places of a row's kind and of its body in the values that the reader hands
-  over." And `KEY_COLUMN` and `DELIVERY_COLUMN`.
+  over." And `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN` and `CLAIMABLE_FROM_COLUMN`.
 - Under "What waits": "The comparison with a sender's record of its acknowledged deliveries." It waits no longer.
 
 `71-the-command-line-its-exit-statuses-and-its-lines.md`:

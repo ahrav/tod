@@ -14589,6 +14589,10 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.append(&unread);
                     root.stored(5, &handled, Some(done));
                     let hash = |id: &str, posted: &Routed| hashed(id, posted.arrival.payload());
+                    let both = |id: &str, feed: &str, posted: &Routed| {
+                        let feed = format!(r#"{{"feed":"{feed}","#);
+                        hash(id, posted).replacen('{', &feed, 1)
+                    };
                     root.accounts(&[
                         (id("held-last"), "unbound"),
                         (fed("held-last", "mail"), "unbound"),
@@ -14610,6 +14614,14 @@ mod the_status_judges_a_root_as_a_start_does {
                         (fed("held-last", "Not a label"), "other"),
                         (fed("held-last", ""), "other"),
                         (fed("nowhere", "mail"), "absent"),
+                        (both("held-last", "mail", &mail), "unbound"),
+                        (both("held-last", "dst", &bundle), "done"),
+                        (both("held-last", "dst", &mail), "other"),
+                        (both("held-last", "mail", &bundle), "other"),
+                        (both("held-in-the-spool", "mail", &handled), "spooled"),
+                        (both("held-in-the-spool", "dst", &handled), "done"),
+                        (both("held-in-the-spool", "dst", &unread), "other"),
+                        (both("held-in-the-spool", "ci", &unread), "other"),
                     ]);
                     root.case.finish();
                 }
@@ -14773,6 +14785,32 @@ mod the_status_judges_a_root_as_a_start_does {
                 }
 
                 #[test]
+                fn a_record_from_a_pipe_is_accounted_for_as_the_same_lines_of_a_file() {
+                    use std::io::Write;
+
+                    let root = Root::new("account-pipe");
+                    let record = [id("nothing"), id("a"), id("nothing")].join("\n");
+                    let told = root.told(&record);
+                    assert_eq!(told.1, "line=1 class=absent\nline=3 class=absent\n");
+                    let (mut ahead, mut behind) = (Vec::new(), Vec::new());
+                    entries(root.case.root(), &mut ahead);
+                    let (read, mut write) = std::io::pipe().expect("a pipe");
+                    write.write_all(record.as_bytes()).expect("the record");
+                    drop(write);
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                    command.arg("check").arg(&root.data).arg("/dev/stdin");
+                    command.stdin(read).stdout(Stdio::piped());
+                    command.stderr(Stdio::piped());
+                    let ran = support::Child::start(command, "check").ended();
+                    entries(root.case.root(), &mut behind);
+                    unmoved(&ahead, &behind, &ran.stderr);
+                    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("a line");
+                    let piped = (ran.status.code(), text(ran.stdout), text(ran.stderr));
+                    assert_eq!(piped, told);
+                    root.case.finish();
+                }
+
+                #[test]
                 fn each_landed_end_keeps_its_status_and_its_line_with_a_record() {
                     let root = Root::new("account-landed");
                     root.publish([1, 2]);
@@ -14842,6 +14880,8 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.stored(1, &mail("named"), Some(done));
                     let absent = TaskId::mint(Timestamp::from_millis(START), 99);
                     root.stored(2, &mail("unnamed"), absent);
+                    let pending = root.task(2, TaskState::Pending, 0);
+                    root.operation(4, OperationState::Dispatched, None);
                     support::append(&root.case.layout(), &["unread"]);
                     word("pause", &root.data, None);
                     root.logged();
@@ -14854,16 +14894,78 @@ mod the_status_judges_a_root_as_a_start_does {
                         change(&root.main, &sql);
                     };
                     let store = format!("X'{}'", "f".repeat(32));
+                    let laid = |kind: RecordKind, key: &str, column: &str, value: &str| {
+                        let kind = kind.code();
+                        let sql = format!(
+                            "UPDATE record SET {column} = {value} WHERE kind = {kind} AND key {key}"
+                        );
+                        change(&root.main, &sql);
+                    };
+                    let swapped = |kind: RecordKind, key: &str, other: &str| {
+                        let from = format!("kind = {} AND key {other}", kind.code());
+                        let body = format!("(SELECT body FROM record WHERE {from} LIMIT 1)");
+                        laid(kind, key, "body", &body);
+                    };
+                    let event = |draw: u128| {
+                        let id = EventId::mint(Timestamp::from_millis(START), draw);
+                        format!("X'{}'", id.expect("an id"))
+                    };
+                    let named_event = format!("= {}", event(1));
+                    let done_task = format!("= X'{done}'");
+                    let moved = mail("moved").arrival.key().clone();
+                    let moved = DeliveryId::new(Source::Held.id(), moved).to_bytes();
+                    let moved = format!("X'{}'", support::hex(&moved));
                     let unkept =
                         "UPDATE delivery SET key = zeroblob(600), payload = zeroblob(7550)";
                     let page = root_page(&root.spooled(), "delivery");
                     let page = format!("spool: page {page}");
-                    let rows: [(&str, &str, &dyn Fn()); 7] = [
+                    let rows: [(&str, &str, &dyn Fn()); 16] = [
                         ("a stored body", "named", &|| {
                             undecoded(RecordKind::Task, &format!("<> X'{done}'"));
                         }),
                         ("a stored body", "named", &|| {
                             undecoded(RecordKind::Scope, &format!("= {store}"));
+                        }),
+                        ("a stored body", "unnamed", &|| {
+                            undecoded(RecordKind::Scope, &format!("= {store}"));
+                            change(&root.spooled(), "DROP TABLE delivery");
+                        }),
+                        ("a stored body", "named", &|| {
+                            swapped(RecordKind::Event, &named_event, &format!("= {}", event(2)));
+                        }),
+                        ("a stored body", "moved", &|| {
+                            laid(RecordKind::Event, &named_event, "delivery", &moved);
+                        }),
+                        ("a stored body", "named", &|| {
+                            laid(RecordKind::Event, &named_event, "key", &event(9));
+                        }),
+                        ("a stored body", "named", &|| {
+                            swapped(RecordKind::Task, &done_task, &format!("= X'{pending}'"));
+                        }),
+                        ("a stored body", "named", &|| {
+                            laid(
+                                RecordKind::Task,
+                                &done_task,
+                                "claimable_from",
+                                "zeroblob(8)",
+                            );
+                        }),
+                        ("a stored body", "named", &|| {
+                            let key = format!("= X'{pending}'");
+                            laid(RecordKind::Task, &key, "claimable_from", "NULL");
+                        }),
+                        ("a stored body", "named", &|| {
+                            let task = format!("X'{done}'");
+                            laid(
+                                RecordKind::Operation,
+                                "IS NOT NULL",
+                                "operation_task",
+                                &task,
+                            );
+                        }),
+                        ("a stored body", "named", &|| {
+                            let (key, other) = (format!("= {store}"), format!("<> {store}"));
+                            swapped(RecordKind::Scope, &key, &other);
                         }),
                         ("a stored task", "unnamed", &|| ()),
                         ("a stored task", "named", &|| {

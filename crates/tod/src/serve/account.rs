@@ -8,14 +8,15 @@ use std::path::Path;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
-use tod_core::ports::record_store::{Record, RecordKind as Kind};
+use tod_core::ports::record_store::{DueIndex, Record, RecordKind as Kind};
 use tod_core::records::{
     DeliveryId, DeliveryKey, Event, EventId, EventKind, OperationState, ScopeId, SourceId, TaskId,
     TaskState,
 };
 use tod_core::verbs::RESTART_BOUND;
 use tod_store_sqlite::Value::{self, Blob, Integer};
-use tod_store_sqlite::{DELIVERY_COLUMN, KEY_COLUMN, NotJudged, read_first_values};
+use tod_store_sqlite::{CLAIMABLE_FROM_COLUMN, DELIVERY_COLUMN, KEY_COLUMN};
+use tod_store_sqlite::{NotJudged, OPERATION_TASK_COLUMN, read_first_values};
 
 use super::across::{Found, Open, SPOOLED, kind_of, reason, record_of};
 use super::layout::SPOOL;
@@ -40,18 +41,24 @@ enum Class {
     Done,
 }
 
-const NAMES: [&str; 9] = [
-    "absent",
-    "spooled",
-    "unbound",
-    "open",
-    "halted",
-    "published",
-    "cancelled",
-    "other",
-    "done",
+const NAMES: [(Class, &str); 9] = [
+    (Class::Absent, "absent"),
+    (Class::Spooled, "spooled"),
+    (Class::Unbound, "unbound"),
+    (Class::Open, "open"),
+    (Class::Halted, "halted"),
+    (Class::Published, "published"),
+    (Class::Cancelled, "cancelled"),
+    (Class::Other, "other"),
+    (Class::Done, "done"),
 ];
-const _: () = assert!(Class::Done as usize + 1 == NAMES.len());
+const _: () = {
+    let mut at = 0;
+    while at < NAMES.len() {
+        assert!(NAMES[at].0 as usize == at);
+        at += 1;
+    }
+};
 
 /// `Absent` marks a key lookup miss; `Other` marks a match that the line's criteria exclude.
 fn least_far(keys: [Class; 2]) -> Class {
@@ -93,11 +100,17 @@ fn delivery(source: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     Some(DeliveryId::new(source, key).to_bytes())
 }
 
-/// `kind` is `Some(None)` when `feed.<feed>` is an invalid `EventKind`.
+enum Feed {
+    Unstated,
+    Kind(EventKind),
+    /// `feed.<feed>` is an invalid `EventKind`.
+    NoKind,
+}
+
 struct Line {
     keys: [usize; 2],
     hash: Option<[u8; 32]>,
-    kind: Option<Option<EventKind>>,
+    feed: Feed,
 }
 
 struct StoredEvent {
@@ -121,7 +134,6 @@ struct Work {
     named: bool,
 }
 
-#[derive(Default)]
 pub struct Account {
     lines: Vec<Line>,
     keys: HashMap<Vec<u8>, usize>,
@@ -134,13 +146,37 @@ pub struct Account {
 pub struct Accounted {
     pub rows: String,
     pub counts: String,
+    pub all_done: bool,
+}
+
+fn agrees(values: &[Value<'_>], record: &Record) -> bool {
+    let stated = |column: usize| match values.get(column) {
+        Some(Blob(bytes)) => Some(*bytes),
+        _ => None,
+    };
+    let due = DueIndex::ClaimableFrom.time_of(record);
+    let due = due.map(|at| at.as_millis().to_be_bytes());
+    let indexed = match record {
+        Record::Event(event) => stated(DELIVERY_COLUMN) == Some(&event.delivery_id.to_bytes()),
+        Record::Operation(made) => stated(OPERATION_TASK_COLUMN) == Some(&made.task.to_bytes()),
+        _ => stated(CLAIMABLE_FROM_COLUMN) == due.as_ref().map(|at| &at[..]),
+    };
+    indexed && stated(KEY_COLUMN) == Some(&record.key().to_bytes())
 }
 
 impl Account {
     pub fn of(record: &Path) -> Result<Self, String> {
         let unread = |error: io::Error| reason(error.into());
         let mut record = BufReader::new(File::open(record).map_err(unread)?);
-        let (mut account, mut text) = (Self::default(), Vec::new());
+        let mut account = Self {
+            lines: Vec::new(),
+            keys: HashMap::new(),
+            finds: Vec::new(),
+            tasks: HashMap::new(),
+            paused: false,
+            undecoded: false,
+        };
+        let mut text = Vec::new();
         loop {
             text.clear();
             let mut line = record.by_ref().take(LINE_BYTES as u64 + 1);
@@ -168,15 +204,19 @@ impl Account {
         }
         let posted = object::<Posted>(text).filter(|posted| posted.project.is_none());
         let Posted { id, feed, hash, .. } = posted.ok_or("form")?;
-        let id = DeliveryKey::new(&id).map_err(|_| "id")?;
+        let id = DeliveryKey::try_from(id).map_err(|_| "id")?;
         let hash = hash.map(|hash| digest(&hash).ok_or("hash")).transpose()?;
-        let kind = feed.map(|feed| EventKind::new(&format!("feed.{feed}")).ok());
+        let feed = match feed.map(|feed| EventKind::try_from(format!("feed.{feed}"))) {
+            None => Feed::Unstated,
+            Some(Ok(kind)) => Feed::Kind(kind),
+            Some(Err(_)) => Feed::NoKind,
+        };
         let keys = [Source::Held, Source::Triage].map(|source| {
             let next = self.keys.len();
             let key = DeliveryId::new(source.id(), id.clone()).to_bytes();
             *self.keys.entry(key).or_insert(next)
         });
-        self.lines.push(Line { keys, hash, kind });
+        self.lines.push(Line { keys, hash, feed });
         Ok(())
     }
 
@@ -197,18 +237,19 @@ impl Account {
         if passed_over {
             return;
         }
-        match (record_of(kind, values), named) {
-            (Ok(Record::Event(event)), Some(at)) => self.event(at, event),
-            (Ok(Record::Task(task)), _) => {
+        let record = record_of(kind, values).ok();
+        match (record.filter(|record| agrees(values, record)), named) {
+            (Some(Record::Event(event)), Some(at)) => self.event(at, event),
+            (Some(Record::Task(task)), _) => {
                 let work = self.tasks.entry(task.id).or_default();
                 work.state = Some(task.state);
                 work.at_bound = task.grants_since_step >= RESTART_BOUND;
             }
-            (Ok(Record::Operation(operation)), _) => {
+            (Some(Record::Operation(operation)), _) => {
                 let confirmed = operation.state == OperationState::Confirmed;
                 self.tasks.entry(operation.task).or_default().confirmed |= confirmed;
             }
-            (Ok(Record::Scope(scope)), _) => self.paused = scope.paused_at.is_some(),
+            (Some(Record::Scope(scope)), _) => self.paused = scope.paused_at.is_some(),
             _ => self.undecoded = true,
         }
     }
@@ -241,21 +282,26 @@ impl Account {
             let read = self.spooled(&main, open);
             read.map_err(|why| format!("spool: {}", reason(why)))?;
         }
-        let (mut rows, mut counted) = (String::new(), [0_u64; NAMES.len()]);
+        let (mut rows, mut counted) = (String::new(), [0; NAMES.len()]);
         for (at, line) in self.lines.iter().enumerate() {
             let class = least_far(line.keys.map(|key| self.class(line, &self.finds[key])));
             counted[class as usize] += 1;
             if class != Class::Done {
-                let name = NAMES[class as usize];
+                let (_, name) = NAMES[class as usize];
                 rows += &format!("line={} class={name}\n", at + 1);
             }
         }
         let hashed = self.lines.iter().filter(|line| line.hash.is_some()).count();
         let mut counts = format!("ids={} hashed={hashed}", self.lines.len());
-        for (name, count) in NAMES.iter().zip(counted) {
+        for ((_, name), count) in NAMES.iter().zip(counted) {
             counts += &format!(" {name}={count}");
         }
-        Ok(Accounted { rows, counts })
+        let all_done = counted[Class::Done as usize] == self.lines.len();
+        Ok(Accounted {
+            rows,
+            counts,
+            all_done,
+        })
     }
 
     fn spooled(&mut self, main: &Path, open: Open<'_>) -> Result<(), NotJudged> {
@@ -277,16 +323,20 @@ impl Account {
     fn class(&self, line: &Line, find: &Find) -> Class {
         let Some(event) = &find.event else {
             let kinds = &find.spooled_kinds;
-            return match &line.kind {
+            return match &line.feed {
                 _ if kinds.is_empty() => Class::Absent,
-                None => Class::Spooled,
-                Some(Some(kind)) if kinds.contains(kind.as_str().as_bytes()) => Class::Spooled,
-                Some(_) => Class::Other,
+                Feed::Unstated => Class::Spooled,
+                Feed::Kind(kind) if kinds.contains(kind.as_str().as_bytes()) => Class::Spooled,
+                Feed::Kind(_) | Feed::NoKind => Class::Other,
             };
         };
         let hashed = line.hash.is_none_or(|hash| hash == event.hash);
-        let fed = line.kind.as_ref();
-        if !hashed || fed.is_some_and(|kind| kind.as_ref() != Some(&event.kind)) {
+        let fed = match &line.feed {
+            Feed::Unstated => true,
+            Feed::Kind(kind) => *kind == event.kind,
+            Feed::NoKind => false,
+        };
+        if !hashed || !fed {
             return Class::Other;
         }
         let Some(task) = event.task else {

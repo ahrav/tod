@@ -212,7 +212,7 @@ owns the deployment has answered, since nothing shows that this root has a mark 
 
 - **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
   file. Status 0 says that the record store's trees are whole and that the reads below found no fault across the stores and
-  the sink, and does not say that a start admits the root. Go on with `tod status` below.
+  the sink, and does not say that a start admits the root. Go on with the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
   reads below were not made. Go on with `tod status` below.
@@ -261,16 +261,33 @@ delivery in every store alike. Behind the good end above, and ahead of `tod stat
 hand the word the record of each sender, one record a run.
 
 Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
-there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says.
-
-    tod check "${new:?}/var/tod/data" "<record>"
+there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. No `tod`
+of this page's revision takes a delivery on a project's path, so a root that such builds alone served holds no project. Where
+another build served `<root>`, the deployment's record of the configuration says whether a project was named. Where it does
+not say, take `<new>` as a root that holds projects.
 
 The record is a file that the sender writes, with one line for each delivery that it sent ahead of the copy, those whose
-answer it never read among them. The sender takes a line from the body as it posted it, and keeps apart which were answered:
+answer it never read among them. The sender takes a line from the body as it posted it. The first form is for a delivery
+whose answer 202 it read ahead of the copy, and the second for every other one:
 
+    jq -c '{id,feed,status:202}' "<posted body>" >> "<record>"
     jq -c '{id,feed}' "<posted body>" >> "<record>"
 
-Write the status and the last line into the deployment's record.
+The word passes over `status`, which is the sender's own mark for `absent` below. Where a sender marked none, write into the
+deployment's record that its answers were not compared.
+
+The word's memory grows with the record's lines too: one reading each on one host, on a root with no event, was a peak of
+388 MB at 1,048,576 lines with ids of 14 bytes and of 912 MB with ids of 256. That is no bound, since the stored events that
+the lines name add to it. Where the host lacks that room, split the record at its line ends ahead of the run, and take each
+part as a record of its own, with its lines counted from 1.
+
+Run the word once for each record, with both of its streams in a file that you keep:
+
+    tod check "${new:?}/var/tod/data" "<record>" > "<told>" 2>&1; echo "$?"
+
+`<record>` and `<told>` are absolute paths outside `<new>` and `<root>`, and `<told>` is a new name at each run. The number
+that this prints is the word's status, and `tail -n 1 "<told>"` prints its last line. Write both into the deployment's
+record. Keep the two files with it, and change neither.
 
 - **Status 0,** with one line that ends with `other=0 done=<n>`: each line is `done`. Go on with the next
   record, and then with `tod status` below.
@@ -278,28 +295,41 @@ Write the status and the last line into the deployment's record.
   each line of the record that is not `done`, and `sed -n '<n>p' "<record>"` prints that line of the record. Go by the
   classes below, and then on as at status 0.
 - **Status 2:** no word ran on the root, or it read no file of the root. Step 6 of the first procedure says what to correct.
-- **Any other end:** as at the run with no record, by the list above.
+- **Any other end,** an end by a signal among them: as at the run with no record, by the list above. What `<told>` holds then
+  says no class.
+
+Behind status 1 with the line of the counts, the first of these prints the record's lines of one class, here `absent`, and
+the second those among them that the sender marked. They read the kept file, so the first serves behind the start of the new
+unit too, where the word is not run again. Say the second ahead of any start and of any sending:
+
+    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>"
+    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>" | jq -c 'select(.status == 202)'
 
 What the classes say of sending a delivery again, where `<new>` serves:
 
 - `done` and `published` are not sent.
-- `absent` is sent, once the new unit has started healthy. Where the sender read the answer 202 ahead of the copy, the copy
-  lacks what its root had answered: take that as any other end of the list above.
+- `absent` is sent, once the new unit has started healthy. Where the second command above prints a line, the sender read the
+  answer 202 ahead of the copy, and the copy lacks what its root had answered: take that as any other end of the list above.
 - `other` is sent, once the new unit has started healthy. A root that holds an id under the same source drops a repeat of it,
   whatever its bytes, so such a body takes an id of its own there.
 - `spooled`, `open` and `unbound` wait for the start of the new unit. They are sent only where `<new>` starts no more, and the
-  write of an `open` one can stand at its destination already. While the store is paused, an `unbound` event waits for the
-  pause to lift. On a root that is configured for the agent an `unbound` body is never handled where it is neither a bundle nor
-  an empty delivery of the feed `dst`, so it is sent to a root that handles it.
+  write of an `open` one can stand at its destination already. There are three exceptions:
+  - While the store is paused, an `unbound` event waits for the pause to lift.
+  - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
+    delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
+    it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted.
+  - Of the bodies that stand `spooled` under one id with different feeds a start takes in the first alone. Each that the
+    service answered behind the first takes an id of its own, as at `other`.
 - `halted` and `cancelled` are settled first by whoever operates the deployment.
 
 Where the root holds projects, where no sender has a record, where the `tod` takes none, or where the run with no record
-ended at `not judged: layout <n>` or at a line of an older `tod` above, write into the deployment's record that this
-comparison was not made, apart from the reads that the word did not make, and go on.
+ended at a line of an older `tod` above, write into the deployment's record that this comparison was not made, apart from
+the reads that the word did not make, and go on. So do at `not judged: layout <n>`, but where the pending layout steps bring
+the comparison behind their start, as step 6 says.
 
 Point 5 holds whatever this word reads.
 
-Behind the good end of `tod check`, behind the line with nothing behind `indexes=14`, and behind its end that is no gate,
+Behind the senders' records or the record that they were not compared, whichever of the ends above led there,
 say `tod status` on the new data directory, by the same `tod`, as step 6 does on a laid root (not played behind
 `tod check`):
 
@@ -327,8 +357,8 @@ each arrival, `tod pause`, `tod resume` and `tod cancel` behind the copy reaches
 read in the deployment's record which root serves, and what keeps the unit of the other off, at a boot too. No landed
 line gives either: stop where the record does not say. What `<root>` takes in behind the copy is absent from `<new>`.
 
-- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. Ahead of that start make the
-  comparison with the senders above, or record that it was not made (not played).
+- **`<new>` serves:** where the new unit is started, the unit of `<root>` stays stopped. Ahead of that start read in the
+  deployment's record that the comparison with the senders above went on, or that it was not made (not played).
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
   on `<data>` ahead of the start of the unit of `<root>`.
 

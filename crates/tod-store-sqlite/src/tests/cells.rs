@@ -872,6 +872,15 @@ impl Made {
         made
     }
 
+    fn chained(&self) -> Vec<u32> {
+        let pages = "SELECT pageno FROM dbstat WHERE name = 'posted' AND pagetype = 'overflow'";
+        let page = |row: &Vec<Cell>| match row[..] {
+            [Cell::Integer(page)] => u32::try_from(page).expect("a page"),
+            _ => panic!("a page's number: {row:?}"),
+        };
+        self.rows(pages).iter().map(page).collect()
+    }
+
     fn fronts(&self, chained: &[u32]) -> Result<Vec<Vec<Cell>>, NotJudged> {
         let main = File::open(&self.main).expect("the main file");
         let log = File::open(self.log()).ok();
@@ -899,21 +908,28 @@ fn the_first_four_values_of_each_row_are_the_engine_s_with_no_page_of_a_chain_fe
         let rows: String = lengths.map(|length| posted(4, length)).collect();
         let made = Made::posted(size, &rows);
         let agree = |what: &str| {
-            let chained = made.pages("posted", "overflow");
+            let chained = made.chained();
             let read = made.fronts(&chained).expect("a known file");
             assert_eq!(sorted(read), sorted(made.rows(FRONT)), "{size} {what}");
+            chained.len()
         };
         for kind in ["internal", "overflow"] {
             assert!(!made.pages("posted", kind).is_empty(), "{size}: {kind}");
         }
-        agree("at rest");
+        let chained = agree("at rest");
+        let main = fs::read(&made.main).expect("the main file at rest");
         let later = [
             posted(4, 0),
             posted(4, 5 * size),
             "UPDATE posted SET kind = CAST('feed.dst' AS BLOB) WHERE position % 9 = 0;".to_owned(),
         ];
         made.write_and_keep_the_log(&later.concat());
-        agree("beside a log");
+        let log = fs::read(made.log()).expect("the kept log");
+        assert!(log.len() > 32, "{size}: a log with frames");
+        let logged = agree("beside a log");
+        assert!(logged > chained, "{size}: the log alone holds a chain");
+        let behind = [&made.main, &made.log()].map(|file| fs::read(file).expect("a kept file"));
+        assert!(behind == [main, log], "{size}: the reads leave both files");
         made.finish();
     }
 }
@@ -952,10 +968,16 @@ fn a_row_whose_first_four_values_pass_the_bytes_kept_on_its_page_does_not_read()
         (512, 14, 960, false),
         (512, 100, 508, true),
         (512, 100, 507, false),
+        (512, 100, 858, true),
+        (512, 100, 859, false),
+        (512, 4, 956, true),
         (4_096, 462, 7_700, true),
         (4_096, 463, 7_700, false),
         (4_096, 1_000, 4_092, true),
         (4_096, 1_000, 4_091, false),
+        (4_096, 1_000, 7_126, true),
+        (4_096, 1_000, 7_127, false),
+        (4_096, 4, 8_124, true),
     ];
     for (size, key, payload, whole) in rows {
         let made = Made::posted(size, &posted(key, payload));
