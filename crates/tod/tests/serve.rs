@@ -252,7 +252,7 @@ fn child() {
         }
         #[cfg(target_os = "linux")]
         "fault behind a full settle" => {
-            let held = Mutex::new((0_u8, None, Vec::new()));
+            let held = Mutex::new((0_u8, None, Vec::new(), 0));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
                 match stop {
@@ -273,14 +273,11 @@ fn child() {
                         }
                         if held.0 >= 2 {
                             println!("\n@cleared full={}", full());
+                            held.3 = files();
                         }
                     }
                     Stop::Written(_) if held.0 >= 2 => {
-                        let taken = held.2.len();
-                        while let Ok(file) = std::fs::File::open("/dev/null") {
-                            held.2.push(file);
-                        }
-                        println!("\n@written free={}", held.2.len() - taken);
+                        println!("\n@written free={}", held.3 - files());
                     }
                     _ => {}
                 }
@@ -355,7 +352,8 @@ fn child() {
                 Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
                     let set = setrlimit(7, &[0, limit[1]]) == 0;
                     lowered.store(set, std::sync::atomic::Ordering::SeqCst);
-                    println!("\n@cleared full={}", full());
+                    let refused = std::fs::File::open("/dev/null").is_err();
+                    println!("\n@cleared full={refused}");
                 }
                 Stop::Written(status) if cleared.load(std::sync::atomic::Ordering::SeqCst) == 2 => {
                     let set = setrlimit(7, &limit) == 0;
@@ -562,8 +560,23 @@ fn filled() -> Vec<std::fs::File> {
     full
 }
 
+const TABLE: usize = 256;
+
+/// `links` can inspect `/proc/self/fd` even when the descriptor table is full.
+fn links() -> Vec<std::path::PathBuf> {
+    let link = |number| std::fs::read_link(format!("/proc/self/fd/{number}")).ok();
+    (0..TABLE).filter_map(link).collect()
+}
+
+/// `full` allows one unreadable descriptor link per listener worker in its exhaustion test.
 fn full() -> bool {
-    std::fs::File::open("/dev/null").is_err()
+    TABLE - links().len() <= tod_listener_https::WORKERS
+}
+
+#[cfg(target_os = "linux")]
+fn files() -> isize {
+    let socket = |link: &std::path::Path| link.to_string_lossy().starts_with("socket:");
+    links().iter().filter(|link| !socket(link)).count() as isize
 }
 
 /// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
@@ -571,7 +584,8 @@ fn full() -> bool {
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
     limited
-        .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+        .arg("-c")
+        .arg(format!("ulimit -n {TABLE} && exec \"$0\" \"$@\""))
         .arg(command.get_program())
         .args(command.get_args());
     for (name, value) in command.get_envs() {

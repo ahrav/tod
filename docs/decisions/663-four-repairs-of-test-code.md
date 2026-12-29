@@ -67,3 +67,23 @@ The second passage is on the counts of two runs:
 > `1052:51` as `^` of `Play::call` took its case between the two runs.
 
 It stands as the record of those two runs. A run from this change on lists no such row.
+
+**A full descriptor table is read by links.** In `crates/tod/tests/serve.rs` a child under the limit `TABLE` of 256
+descriptors fills its table and prints the marks `cleared full=` and `written free=`. Both probes opened `/dev/null`. A
+worker of the listener takes a number at the start of `accept` and gives it back when the wait of 100 ms ends, and then
+takes one again. A probe that opened in that gap got the number and read a full table as free, with no fault of the
+service.
+
+The probes now read the link `/proc/self/fd/<number>` of each number below `TABLE`, which takes no descriptor.
+
+- `full` is true where at most `tod_listener_https::WORKERS` numbers, which is 8, show no link. A number that a waiting
+  worker holds shows none. On Linux 6.18 with a table filled beside 8 threads in `accept`, each open was refused and 8
+  numbers showed no link. Behind one connection the number of its thread showed a link.
+- `free` is the count of links to anything but a socket at the mark `cleared`, less the same count at the mark behind the
+  write. A file that the service closes in between reads as 1, also where a worker takes its number at once.
+- `filled` still opens files, since that is how it fills the table. The role `limited at the clear` still opens
+  `/dev/null` to read its limit of 0: that limit refuses every open, and the files that stand open keep their links.
+
+The limit of this reading: up to eight free numbers read as full, since a free number and a number that a waiting worker
+holds look the same. A worker that waits for a readable socket ahead of `accept` would hold no number while it waits.
+That is a change of the listener, and this ticket makes none.
