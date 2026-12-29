@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -27,6 +27,7 @@ const ANSWERED: &str = "the front or the service answered with a refusal or an e
 const UNREAD: &str = "no answer was read";
 const UNSENT: &str = "the client sent nothing";
 const UNWRITTEN: &str = "the record did not take a line";
+const UNCLEAN: &str = "the client's home was not removed";
 
 const SUFFIX: &str = ".json";
 const FORM: &str = "tod-carry 1 ";
@@ -85,10 +86,13 @@ fn pass(
         if ended.is_some() {
             continue;
         }
-        let end = match event.above {
-            true => End::Above,
+        let (end, cleanup_failed) = match event.above {
+            true => (End::Above, false),
             false => post(&event.bytes),
         };
+        if cleanup_failed {
+            ended = Some(UNCLEAN);
+        }
         posted += usize::from(!matches!(end, End::Above | End::Unsent));
         let (outcome, count) = match end {
             End::Accepted => ("202", &mut accepted),
@@ -98,11 +102,11 @@ fn pass(
                 continue;
             }
             End::Unread => {
-                ended = Some(UNREAD);
+                ended.get_or_insert(UNREAD);
                 continue;
             }
             End::Unsent => {
-                ended = Some(UNSENT);
+                ended.get_or_insert(UNSENT);
                 continue;
             }
         };
@@ -120,16 +124,25 @@ fn pass(
 }
 
 fn listed(directory: &Path) -> io::Result<BTreeSet<OsString>> {
-    let (mut files, mut open) = (BTreeSet::new(), vec![PathBuf::new()]);
-    while let Some(below) = open.pop() {
-        for entry in fs::read_dir(directory.join(&below))? {
+    let (mut files, mut open) = (BTreeSet::new(), vec![directory.to_path_buf()]);
+    while let Some(path) = open.pop() {
+        let flags = SINK_FLAGS.ok_or(io::ErrorKind::Unsupported)?;
+        let dir = match File::options().read(true).custom_flags(flags).open(&path) {
+            Err(_) if path.is_symlink() => continue,
+            opened => opened?,
+        };
+        let fd = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        if fs::read_link(&fd)? != path {
+            continue;
+        }
+        let below = path.strip_prefix(directory).expect("a listed directory");
+        for entry in fs::read_dir(fd)? {
             let entry = entry?;
             let (kind, name) = (entry.file_type()?, entry.file_name());
-            let path = below.join(&name);
             if kind.is_dir() {
-                open.push(path);
+                open.push(path.join(name));
             } else if kind.is_file() && name.as_encoded_bytes().ends_with(SUFFIX.as_bytes()) {
-                files.insert(path.into_os_string());
+                files.insert(below.join(name).into_os_string());
             }
         }
     }
@@ -286,7 +299,8 @@ fn ruled(line: &str) -> Option<(&str, Option<&str>)> {
         "over" if token.parse::<u64>().ok()?.to_string() == token => None,
         _ => return None,
     };
-    plain(path).then_some((path, digest))
+    (plain(path) && path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+        .then_some((path, digest))
 }
 
 enum End {
@@ -297,11 +311,11 @@ enum End {
     Unsent,
 }
 
-fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
+fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> (End, bool) {
     let wait = Arc::new(client.wait);
     move |event| {
         let mut posted = None;
-        let _ = load::within(&client.scratch, |home| {
+        let home = load::within(&client.scratch, |home| {
             let (program, region) = (client.program.clone(), front.region.clone());
             let wait = Arc::clone(&wait);
             let wait = Box::new(move |ended: &Ended, deadline| wait(ended, deadline));
@@ -309,35 +323,68 @@ fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> End {
             posted = Some(reader.post(&front.address, event));
             Ok::<(), io::Error>(())
         });
-        match posted {
+        let cleanup_failed = posted.is_some() && home.is_err();
+        let end = match posted {
             None | Some(Err(Fault::Start | Fault::Home)) => End::Unsent,
             Some(Ok((Some(0), output))) if accepted(&output) => End::Accepted,
             Some(Ok((Some(0 | forward::REFUSED), _))) => End::Answered,
             Some(_) => End::Unread,
-        }
+        };
+        (end, cleanup_failed)
     }
 }
 
 #[derive(Deserialize)]
 struct Answer {
     status: u64,
-    answer: Body,
+    #[serde(deserialize_with = "version")]
+    answer: u64,
 }
 
-#[derive(Deserialize)]
-struct Body {
-    v: u64,
+fn version<'de, D: serde::Deserializer<'de>>(body: D) -> Result<u64, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with a version")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<u64, A::Error> {
+            #[derive(Deserialize)]
+            struct Body {
+                v: u64,
+            }
+            Body::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(|body| body.v)
+        }
+    }
+    body.deserialize_map(Object)
 }
 
 fn accepted(output: &[u8]) -> bool {
-    object(output).is_some_and(|told: Answer| (told.status, told.answer.v) == (202, 1))
+    object(output).is_some_and(|told: Answer| (told.status, told.answer) == (202, 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const HEAD: &str = "tod-carry 1 https://front.invalid/stage test-1\n";
+
+    #[test]
+    fn a_directory_replaced_before_listing_does_not_supply_entries() {
+        let exe = std::env::current_exe().unwrap();
+        let case = stores::Scratch::new(exe.parent().unwrap(), "carry-directory").unwrap();
+        let queued = case.path().join("queued");
+        let moved = case.path().join("moved");
+        fs::create_dir(&queued).unwrap();
+        fs::write(queued.join("event.json"), b"event").unwrap();
+        assert_eq!(listed(&queued).unwrap().len(), 1);
+        fs::rename(&queued, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &queued).unwrap();
+        let result = listed(&queued);
+        fs::remove_dir_all(case.path()).unwrap();
+        assert!(result.unwrap().is_empty());
+    }
 
     struct Source<R> {
         bytes: R,

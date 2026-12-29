@@ -4738,13 +4738,16 @@ mod held_words_go_through_the_front {
                 Some((status, accepted.to_vec(), coded("400")?.2))
             }
             type Row = (&'static str, fn() -> Told);
-            let answers: [Row; 11] = [
+            let answers: [Row; 12] = [
                 ("403", || coded("403")),
                 ("429", || coded("429")),
                 ("503", || coded("503")),
                 ("200", || answered(br#"{"status":200,"answer":{"v":1}}"#)),
                 ("v 2", || answered(br#"{"status":202,"answer":{"v":2}}"#)),
                 ("no v", || answered(br#"{"status":202,"answer":{}}"#)),
+                ("positional answer", || {
+                    answered(br#"{"status":202,"answer":[1]}"#)
+                }),
                 ("v outside the answer", || {
                     answered(br#"{"status":202,"v":1}"#)
                 }),
@@ -4968,6 +4971,58 @@ mod held_words_go_through_the_front {
             let due = ran([2, 0, 1, 0, 0, 2], Some("the record did not take a line"));
             assert_eq!(sender.pass(1, taken), due);
             assert_eq!(sender.recorded(), before, "the cut write is taken back");
+            sender.finish();
+        }
+
+        #[test]
+        fn a_cleanup_failure_keeps_the_acceptance_and_stops_further_calls() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            sender.file("b.json", b"b");
+            let scratch = sender.front.scratch.root().to_owned();
+            let home = move || {
+                fs::read_dir(&scratch)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+            };
+            let client = sender.client(move |sent| {
+                assert_eq!(sent, b"a", "no call after the failed cleanup");
+                fs::set_permissions(home(), PermissionsExt::from_mode(0o500)).unwrap();
+                taken(sent)
+            });
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = carry(
+                &sender.events,
+                [Some(ADDRESS.into()), Some(REGION.into())],
+                client,
+                &mut out,
+                &mut err,
+            );
+            for dir in fs::read_dir(sender.front.scratch.root()).unwrap() {
+                let dir = dir.unwrap().path();
+                fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+                assert!(dir.join("event").is_file());
+                fs::remove_dir_all(dir).unwrap();
+            }
+            assert_eq!(
+                (
+                    exit,
+                    String::from_utf8(out).unwrap(),
+                    String::from_utf8(err).unwrap()
+                ),
+                ran(
+                    [2, 0, 1, 1, 0, 1],
+                    Some("the client's home was not removed")
+                )
+            );
+            assert_eq!(
+                sender.recorded(),
+                HEAD.to_owned() + &line("202", b"a", "a.json")
+            );
+            assert_eq!(sender.pass(1, taken), ran([2, 1, 1, 1, 0, 0], None));
             sender.finish();
         }
 
@@ -5299,6 +5354,10 @@ mod held_words_go_through_the_front {
                 format!("202 {} a.json", &digest[1..]),
                 format!("202  {digest} a.json"),
                 format!("202 {digest} a.txt"),
+                format!("202 {digest} /old.json"),
+                "over 1048577 ../old.json".into(),
+                format!("202 {digest} a/./old.json"),
+                format!("202 {digest} a//old.json"),
                 format!("202 {digest} a\r.json"),
                 "over 01048577 a.json".into(),
             ];

@@ -11,9 +11,9 @@ link. It reads no byte of a file as JSON: the deployment's intake judges the bod
 
 ## Set the names
 
-    events=$(realpath -e -- "<the sender's directory>") && test -d "$events" && echo "$events" && printenv TOD_FRONT TOD_FRONT_REGION
+    IFS= read -r -d '' events < <(realpath -ez -- "<the sender's directory>") && test -d "$events" && printf '%q\n' "$events" && printenv TOD_FRONT TOD_FRONT_REGION
 
-Good end: status 0 with three lines, none of them empty: the path, the front's address and its region. `TOD_FRONT` opens
+Run this command in Bash. Good end: status 0 with three nonempty lines: the shell-quoted path, the front's address and its region. `TOD_FRONT` opens
 with `https://`, holds no `@`, and holds the stage where the front has one. A region does not open with `-`. Where the
 path stands alone or a line is empty, a name is not in the environment: set and export it from the deployment's
 configuration. Where no path is printed, correct the path. Run the command again in each new shell, since every later
@@ -51,6 +51,7 @@ repeat that the service stores takes one more position of its spool.
 | `no answer was read` | printed | A call ended with no answer, and the pass made no further call. Run the word again. Where each pass ends so, look at the host ahead of any file: the client also ends so where it finds no credential of the host and where it refuses the word's words or model. The client reads no profile, no credential file and no variable of your shell, so a call that works in your shell proves nothing here. Read that the host has its identity, that `/usr/bin/aws --version` prints 2.38.0, and that the front is in reach. The counts do not name a file at fault. Move a file out only where other evidence shows that this file alone ends the call, and keep it to post later. |
 | `the client sent nothing` | printed | No call was made for the last file left. Read the third and the fourth list of "Which files are left": a name that is no UTF-8 or holds a control character is never posted, so have the sender rename it. A file that left or did not read is the sender's to put right. Where both lists are sound, read that `/usr/bin/aws` runs and that `/var/tmp` has room and takes a new directory. |
 | `the record did not take a line` | printed | The record's file system failed a write or a sync, and the pass made no further call. Read the space and the health of that file system ahead of the next run. The word cuts a failed line off, and the next pass then posts its file again. Where that cut failed too, a whole line can stand: the next pass counts its file as retired with no post, and no later sync proves the line. |
+| `the client's home was not removed` | printed | The pass stopped because its private directory could not be removed. An acceptance already recorded still counts. Check the files and permissions under the call's home before removing it, even when `left=0`. |
 | `no front is named` | none | Set the two names as above. |
 | `the directory did not read` | none | Run `find "${events:?}" -type d > /dev/null` as the user of the pass: each line on standard error names a directory that does not read. Correct the path or the rights, then run the word again. |
 | `the record did not read` | none | Read step 2. The word made no call. |

@@ -217,8 +217,8 @@ impl Reader {
     ///
     /// # Errors
     ///
-    /// `post` returns `Fault::Home` or `Fault::Start` before the client starts. After `Fault::Long` or `Fault::Status`,
-    /// the front may hold the event.
+    /// `Fault::Home` and `Fault::Start` precede the call. On `Fault::Late`, `Fault::Long` or `Fault::Status`, the front
+    /// may already hold the event.
     pub fn post(&self, front: &str, event: &[u8]) -> Result<Operated, Fault> {
         let mut words = INTAKE_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);

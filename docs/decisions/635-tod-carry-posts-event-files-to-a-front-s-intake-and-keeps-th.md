@@ -35,7 +35,8 @@ process. The word names no principal, and this ticket builds no grant and names 
 
 The word resolves the directory by `canonicalize` and lists it once, at the pass's start. An event file is a regular
 file at any depth whose name ends in `.json`. The files are taken in the order of their paths' bytes. A link to a file
-or to a directory is passed over and not counted. A directory that does not read whole ends the word with no call.
+or to a directory is passed over and not counted. The walk lists a directory through its open descriptor after checking
+its name. A directory that does not read whole ends the word with no call.
 
 The word reads each file at its turn, through an open that refuses a link and returns at once on a pipe. The opened
 descriptor has to name the listed path in `/proc/self/fd`, so a directory that became a link behind the listing hands the
@@ -43,9 +44,9 @@ word no file from outside. A path that is no UTF-8 or holds a control character,
 read, is left and counted with no call. A line feed in a name would otherwise write a second line into the record, which
 could rule another file.
 
-Both opens, of an event file and of the record, use the flags of `SINK_FLAGS` and the links under `/proc/self/fd`. So the
-word works on Linux on aarch64, arm, x86, x86_64 and riscv64 with `/proc` mounted. Elsewhere it ends at `the record did
-not read` with no call. Where `/proc` alone is absent, the open has made an empty record by then.
+The listing and the opens of an event file and the record use the flags of `SINK_FLAGS` and the links under
+`/proc/self/fd`. The word works on Linux on aarch64, arm, x86, x86_64 and riscv64 with `/proc` mounted. Without these
+flags or the descriptor links, the listing ends at `the directory did not read` before the record opens.
 
 ## The call
 
@@ -157,7 +158,7 @@ Where the pass ran, one line goes to standard output:
 
 `files` is the sum of `retired`, `accepted`, `refused` and `left`. `retired` counts the files that the record had
 retired already, `posted` the calls made and `refused` the files above the bound. A file that the front refused counts in
-`left`. Status 0 is `left=0`. Otherwise the status is 1, with one line on standard error behind `tod carry: ` for the
+`left`. Status 0 requires `left=0` and successful cleanup. Otherwise the status is 1, with one line on standard error behind `tod carry: ` for the
 last file left at its turn:
 
 | Line | When |
@@ -166,6 +167,7 @@ last file left at its turn:
 | `no answer was read` | behind a call with no answer |
 | `the client sent nothing` | no call was made |
 | `the record did not take a line` | the record's write or its sync failed, which ends the calls |
+| `the client's home was not removed` | removing the call's directory failed; the pass keeps the call's outcome and makes no further call |
 
 The first three texts are the ticket's. The fourth is this decision's: the front may have accepted the file, so none of
 the three is true there. The files behind the pass's end count as left and choose no line.
