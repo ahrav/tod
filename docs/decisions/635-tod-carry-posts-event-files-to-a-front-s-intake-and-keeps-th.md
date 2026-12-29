@@ -1,0 +1,198 @@
+# tod carry posts event files to a front's intake and keeps the sender's rule
+Area: Operator commands
+
+`tod carry <directory>` posts each event file below a directory, bytes unchanged, to `POST /v1/intake` of the front
+that the environment names, one call of the platform's client a file. It keeps the sender's rule of
+`219-the-four-endpoints-what-each-answer-promises-and-the-sender.md` in a record file beside the directory, so a second
+pass over an unchanged directory makes no post. The call takes the road of
+`381-a-command-on-a-held-root-goes-through-the-named-front.md`, called *entry 381* here. The client is
+`/usr/bin/aws` (`tod::serve::CLIENT_PROGRAM`). Entry 381 weighs its road against a signer in the workspace, `curl` and
+a signing proxy, and that weighing stands for this word.
+
+The decision panel's ruling on this form, with its date, joins this file before the pull request lands.
+
+## The word, the front and the caller
+
+`cli::line` answers the first word `carry` itself, as it answers `replace-spool`: one argument is the directory, and any
+other count prints `usage: tod carry <directory>` at status 2. `cli::Command` and `cli::parse` do not know the word, so
+the operator's endpoint refuses it, and `USAGE` keeps its bytes. The word asks no lease.
+
+`main` reads `TOD_FRONT` and `TOD_FRONT_REGION` for the word and hands them in that order to `tod::carry::carry` with
+`Client::system()`. The two reads are written `std::env::var_os::<&str>("...")`, a text apart from the reads in `held`,
+since the closed list of the environment's reads counts each text once. `forward::front` holds the rule for an address
+and a region. `forward::named` and this word both call it. The word takes no root, so it does not read `TOD_FRONT_FOR`.
+
+The word posts under the identity that its host runs under. The client reads that credential and signs in its own
+process. The word names no principal, and this ticket builds no grant and names none.
+
+## The files
+
+The word resolves the directory by `canonicalize` and lists it once, at the pass's start. An event file is a regular
+file at any depth whose name ends in `.json`. The files are taken in the order of their paths' bytes. A link to a file
+or to a directory is passed over and not counted. A directory that does not read whole ends the word with no call.
+
+The word reads each file at its turn, through an open that refuses a link and returns at once on a pipe. A path that is
+no UTF-8 or holds a control character, and a file that is gone or does not read, is left and counted with no call. A
+line feed in a name would otherwise write a second line into the record, which could rule another file.
+
+## The call
+
+One file is one call of `tod_reference_reader::Reader::post`. The bound is judged first: a file above
+`Action::Intake.bound()`, 1,048,576 bytes, is never posted. `post` runs through the runner that `read` and `operate`
+use, so the home's check, the fixed environment, the one request a call and the deadline of `forward::DEADLINE` are
+theirs. The home is one directory a call, made by `load::within` under `/var/tmp`.
+
+- `INTAKE_MODEL`, `crates/tod-reference-reader/src/intake-model.json`, is a model of its own with the one operation
+  `Intake`. It stands at `MODEL_PATH` of the call's home. Its input holds one member, `event`, a blob bound as the
+  payload. Its output holds `status`, the answer's HTTP status, and `v`. The model binds no content type, so the client
+  sends none.
+- `post` writes the bytes that the word read to the file `event` of the home. The client takes it as
+  `--event fileb://event`, relative to its working directory, which is the home. So the bytes sent are the bytes whose
+  digest the record holds, also where the sender changes its file during the call.
+- The client's words are `INTAKE_ARGUMENTS`, the region, `--endpoint-url` and the front.
+
+Three other forms of the request were measured and are not used. A request handed as one argument holds at most 131,071
+bytes. A payload of the kind string turns each CRLF into LF and refuses bytes that are no UTF-8. A structure, the form
+of the operator's call, arrives written anew, as an equal JSON value.
+
+## The client's error text
+
+At every answer outside 200 to 299 the client ends at 254, so its status does not tell a 400 from a 403 or a 503. Its
+error line does. For this call alone the child's standard error goes to a file of the call's home:
+
+1. `post` makes the file `error`, keeps a descriptor and removes the name ahead of the child's start. No end of the
+   child or of the word, a kill among them, leaves the text under a name.
+2. Behind the child's end `post` reads at most the first 4,096 bytes (`ERROR_BOUND`) through the kept descriptor.
+3. `carry::refused` compares lines and answers yes or no. The buffer is zeroed when it is dropped, at the call's end.
+
+That text can hold the caller's name. No byte of it reaches standard output, standard error or the record.
+
+The line that tells the door's 400 is `REFUSED_LINE` in `crates/tod/src/carry.rs`, as the client at 2.38.0 writes it for
+a 400 with 0 bytes, the door's own form:
+
+    aws: [ERROR]: An error occurred (400) when calling the Intake operation (reached max retries: 0):
+
+It is matched whole, with its line end, and it has to be the one line that opens with `aws: [ERROR]: `. The door answers
+a 400 with 0 bytes, so a 400 with a message is another layer's and leaves the file. So does a 400 with an error type,
+whose line names the type in the code's place, and so does a message of another answer that holds the line itself. Where
+another version of the client writes another line, each 400 leaves its file and the next pass posts it again: a call a
+pass is the cost, and no event is lost.
+
+## The rule
+
+| The client's end | The file | The pass |
+|---|---|---|
+| status 0, and its output is an object that holds `status` 202 and `v` 1 | retired as accepted | goes on |
+| status 254, and its error text holds the line above | retired as refused | goes on |
+| none: the file is above the bound | retired as refused with no call | goes on |
+| status 0 with another output, or 254 with another text | left | goes on |
+| any other status, a signal, the deadline, or an output over `OPERATOR_BOUND` | left | makes no further call |
+| the home is refused, the model or the copy is not written, or the client does not start | left | makes no further call |
+
+Only the door's answer retires a file. Behind an end with no answer the front may be out of reach, so the pass spends
+no further deadline on it. It still reads the files behind that point, so the count of the retired files holds.
+
+## The record
+
+The record is the file at the directory's canonical path with `.carried` appended. It is opened with no link followed,
+and an entry of another kind than a regular file is refused. The word holds an exclusive lock on it for the pass.
+
+- Line 1 is `tod-carry 1 <address> <region>`. Each later line is `<outcome> <token> <path>` with one space between.
+- The outcome is `202`, `400` or `over`. The token is the BLAKE3 digest of the posted bytes (`ContentHash::of`) in 64
+  lowercase hexadecimal digits, and for `over` the file's length in decimal. The path is the file's below the directory.
+- The last line of a path rules. A `202` or a `400` retires a file whose bytes have that digest, and an `over` retires a
+  file above the bound. A file whose bytes differ from its line is a new file.
+- A record that is absent or holds no whole first line is made: mode 0600, line 1, a sync of the file and of the
+  directory that holds it. Each later line is one write and one sync ahead of the next call.
+- A last line with no line end is a cut write. It is dropped at the read and cut off ahead of any append.
+- A line of another form, or a record of another front, ends the word at status 1 with no call and no byte changed.
+- No pass removes a line.
+
+## The lines and the statuses
+
+Where the pass ran, one line goes to standard output:
+
+    carry files=<n> retired=<n> posted=<n> accepted=<n> refused=<n> left=<n>
+
+`files` is the sum of `retired`, `accepted`, `refused` and `left`. `retired` counts the files that the record had
+retired already, `posted` the calls made and `refused` the 400s and the files above the bound. Status 0 is `left=0`.
+Otherwise the status is 1, with one line on standard error behind `tod carry: ` for the last file left at its turn:
+
+| Line | When |
+|---|---|
+| `the front or the service answered with a refusal or an error` | behind an answer |
+| `no answer was read` | behind a call with no answer |
+| `the client sent nothing` | no call was made |
+| `the record did not take a line` | the record's write or its sync failed, which ends the calls |
+
+The first three texts are the ticket's. The fourth is this decision's: the front may have accepted the file, so none of
+the three is true there. The files behind the pass's end count as left and choose no line.
+
+These end the word at status 1 with nothing on standard output: `no front is named`, `the directory did not read`,
+`the record did not read`, `the record is another front's` and `another pass holds the record`. A failed write of
+standard output prints `standard output failed` at status 1, as the other words do.
+
+No line holds a path or a byte of a file.
+
+## Once, and no root
+
+A retired file is posted by no later pass while its bytes stand. A pass killed between a 202 and its line posts the file
+again. The kernel stores no second event for a source and key, and the repeat takes one position of the spool.
+
+The word opens no entry of a data directory, takes no lease and binds no socket.
+
+## The forms weighed against the word
+
+- **A sender that posts to each front.** Each sender would hold a signing client, each front's address and a record of
+  its own. The rule on 202 and 400 would be built once a sender.
+- **A service that reads a directory.** A service would take events from a path that no gate stands before, and its
+  loop would gain file work. The intake keeps one way in, whose caller the front names.
+- **A function on a store's notification.** A deployment would hold a store, a function and their grants for each front.
+  A notification can come twice, so the function would need the same record.
+
+## The limits, and what is not measured
+
+- A record stands for one front and the root behind it. Where that root is made anew, the operator moves the record away
+  first, and the next pass posts every file again.
+- Under a front that refuses every post, a pass costs one call a file.
+- A pass holds the list of the paths and the record in memory, and one file's bytes at a time. The record grows by a line
+  for each retirement.
+- A file that a pass reads while its sender still writes it can be posted cut and refused. The whole file has another
+  digest and is posted as a new file by the next pass. A sender that writes under another name and then renames avoids
+  the extra post.
+- A pass that is killed inside a call leaves the call's home, with the model and the copy of the event, under `/var/tmp`.
+- The word never ran whole with the platform's client: the cases run it with a made client, and the client ran apart
+  with the word's words and model against a loopback peer.
+
+Not measured: the same call over the network to a deployment's front; whether a front hands the door a body with no
+content type unchanged; the same for bytes that are no UTF-8; a client of another version than 2.38.0.
+
+## The sentences this decision narrows
+
+Each is quoted whole, and each landed file keeps its bytes. Entry 381 is
+`381-a-command-on-a-held-root-goes-through-the-named-front.md`.
+
+- Entry 381: "The command tells the client's ends apart by the exit status alone: the client's error text can hold the
+  caller's name, so it stays at the null device." It stands for `status`, `pause`, `resume` and `cancel`, whose calls go
+  through `operate`. Narrowed for the call of `tod carry` alone, whose error text goes to a file with no name and is read
+  as "The client's error text" says. That section names what keeps the caller's name out of every stream and file.
+- Entry 381: "The command reads the child's standard output and its exit status and nothing else." Narrowed in the same
+  way: `tod carry` also reads at most 4,096 bytes of the error text.
+- Entry 381: "`operate` writes the client's service model of the one operation, `MODEL` of
+  `crates/tod-reference-reader/src/operator-model.json`, at `.aws/models/tod-front/2026-12-19/service-2.json` under the
+  call's home, where the client loads an added model, so the client takes the words `tod-front operator`." It stands for
+  `operate`. Narrowed: `post` writes a second model, `INTAKE_MODEL`, at the same path of its own call's home, so the
+  front has two operations in two models and no home holds both.
+- Entry 381: "`main` reads `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, each once, on a held root alone, and hands
+  them in that order to `tod::forward::held` with `Client::system()`." Narrowed: `main` reads the last two for `tod carry`
+  too, with no root and no lease asked.
+- Entry 381: "Narrowed: `Reader` holds two functions, `read` and `operate`, over one runner." Narrowed: it holds three,
+  with `post`. The runner's `ahead` also answers the place of the child's standard error, which is the null device for
+  `read` and `operate`.
+- `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md`: "Standard input and standard error are the null
+  device: the child holds both descriptors, so no file that it opens later takes their numbers." Narrowed: the child of
+  `post` holds a file with no name as its standard error, so the reason stands for it too.
+
+An entry that counts the binary's words, the reads of the environment in `main` or the names of
+`the_sources_read_the_environment_by_the_closed_list_alone` counts this word's beside them. That list gains two rows,
+`std::env::var_os::<&str>("TOD_FRONT")` and `std::env::var_os::<&str>("TOD_FRONT_REGION")`.
