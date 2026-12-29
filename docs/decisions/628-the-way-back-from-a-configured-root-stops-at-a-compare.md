@@ -67,9 +67,12 @@ The page holds further rules, each with its reason. None rests on a played row:
 - **The operator sets a longest wait for the drain and goes on with the copy at its end (point 2),** also where nothing
   reads the health document. No row bounds the wait, and the typed read of point 3 counts the stored events that are
   left.
-- **An `unread` of `triage` that stays above 0 at the paused start ends the page with the root paused (point 3).** It is
-  read where something reads the health document. `pending` counts stored events alone, so it does not clear a delivery
-  that stands in the spool. An `unread` of 0 proves no drain.
+- **The paused start must show `unread` 0 for `triage` (point 3).** If the operator cannot verify zero before the wait
+  ends, the operator stops the unit and leaves the root paused. The stopped root's `pending` counts stored events alone;
+  it cannot rule out an unread delivery. Both counts are required.
+- **Only an absent `intake` key on the standing root permits a resend (point 4).** The standing root drops a repeated
+  key even when the feed or body differs. The operator holds an identical body and records its task's outcome. A
+  different body or an unreadable key remains unresolved and is not sent.
 - **No copy is laid on the way back (point 2).** A laid copy lacks the tasks done since it was taken, so the compare
   would send their bodies a second time. This limits the way back alone.
 - **The typed read is judged in one order (point 3):** a pause that was lifted, `state=stale`, any other state than
