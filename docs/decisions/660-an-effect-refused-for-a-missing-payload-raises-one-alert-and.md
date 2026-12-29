@@ -218,12 +218,21 @@ under `v` 1, so the document stays at `v` 1. The runbook's pages keep their byte
 
 ## The cases
 
-- `an_effect_refused_for_a_missing_payload` of `crates/tod/tests/serve.rs`, two cases over the loop, the operator endpoint and
-  `GET /v1/health`: the first refusal, the document and the line, the second refusal and the cancel; and a start over a root
-  that holds the note.
+- `an_effect_refused_for_a_missing_payload` of `crates/tod/tests/serve.rs`, three cases over the loop, the operator endpoint and
+  `GET /v1/health`: the first refusal, the document and the line, the second refusal and the cancel; a start over a root that
+  holds the note; and a paused root of both sources.
 - `an_unheld_operation_degrades_the_document_of_a_healthy_file_alone` of `crates/tod/src/serve/health.rs`: the file's reasons
   ahead of the word, and every other member's bytes.
 - `a_failed_read_of_the_unheld_operations_keeps_the_documents_last_word` of `crates/tod/tests/endpoints.rs`.
 - `crates/tod-kernel/tests/unheld_operations.rs`: the read's bounds, the pages and rows that end it, and each failed act of the
   raise under the relay: the look for the note, the clock's read, the put of the text and the commit.
 - Two cases of `crates/tod-core/src/records/alert/tests.rs`: the code, the text, the known answer, the note and the frame.
+- In `crates/tod-kernel/tests/unheld_operations.rs`, `a_dispatch_refused_for_any_other_cause_raises_no_note` holds that a
+  dispatch which ends with one of six other errors puts no note, `a_step_or_a_wait_refused_for_an_event_s_payload_raises_no_note`
+  that a step or a registration refused for an event's payload puts none, and
+  `a_cancelled_task_is_off_both_reads_while_its_event_pends` that `Kernel::unheld_alerts` and `Kernel::status` leave out the
+  noted operation of a cancelled task. Over a paused root,
+  `a_paused_root_of_both_sources_tells_each_operation_and_follows_the_cancel` of `crates/tod/tests/serve.rs` holds a line for
+  each of two operations of one task, no line behind the cancel and the document's word until the period ends, and
+  `the_unheld_operations_are_read_once_a_period_whatever_the_other_alerts_answer` of `crates/tod/tests/endpoints.rs` holds that
+  the loop makes the read at its first pass, also where the raise of the other alerts fails, and not again inside the period.
