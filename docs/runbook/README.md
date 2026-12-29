@@ -17,6 +17,9 @@ one procedure:
   `the root holds intake alone, and a configured service needs a fresh root` or
   `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
   there.
+- `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
+  kept aside again. Or the line of a refused start ends with
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other
