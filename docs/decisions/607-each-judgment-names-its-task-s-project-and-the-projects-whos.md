@@ -234,7 +234,7 @@ issue #533.
   for the three reads as file 551 left it.
 - The fourth read stands beside those texts and under none of them. It lists source cursors and Scope rows of other scopes
   and reads no blob. A session is handed nothing of it, and its names reach the payload of a judgment that a run composes.
-  It rests on SD10 of issue #603 and on the ruling below, which is open.
+  It rests on SD10 of issue #603 and on the ruling below.
 - `522-a-judgment-is-one-operation-of-two-kinds-with-one-payload-fo.md`: "The members stand in this order." The order
   holds, and the two members stand behind each verdict's last one.
 - The same file: "`Judgment` in `crates/tod/src/triage/judgment.rs` is one enum of three variants with a derived
@@ -261,7 +261,9 @@ issue #533.
 
 `the_most_that_the_three_reads_give_stands_inside_the_file_s_bound_and_reads_back`, a case that ticket 551 added in
 `crates/tod/src/triage/inputs.rs`: its greatest inputs gain a table of 8 distinct pairs with names of 201 bytes. The type
-forces the change, and the case keeps its assertions.
+forces the change, and the case keeps its assertions. It gains two assertions that the type does not force: each of the
+eight names is `NAME_MAX` bytes long, and the file's length stands inside `SNAPSHOT_BYTES_MAX`, the charge of the table
+above.
 
 ## Stored forms
 
@@ -285,5 +287,10 @@ resend keeps what they wrote. So no served root sets `TOD_PROJECTS` under a buil
 
 As built: the form in this pull request goes to the decision panel at the draft. It holds the judgment's two members with
 the payload's rule, the fourth part of the inputs file, the assertion's new term with the bound kept at 164,368 bytes, the
-health member, and the changed case above. Its ruling is open. The pull request stays a draft until this file holds the
-ruling with its date.
+health member, and the changed case above.
+
+Ruled on 29 December 2026. Two seats of the decision panel voted on the form at `fc1acb8369a1`. Both passed it as built,
+at the lead's default on each of the named points: the judgment's two members with the payload's rule, the fourth part of
+the inputs file, the assertion's new term with the bound kept, the health member, the changed case, the two changes of the
+second review, and the words on a root where two scopes carry one name. A change of the form of the inputs file or of a
+member's bytes behind that head returns to the panel.
