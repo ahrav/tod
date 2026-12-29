@@ -193,21 +193,29 @@ use inside the window opens a new handle on a sound log that a peer's connection
   This entry adds that row to the ones that issue 600's box 8 lists, read outside the lane on the base and on the head: a
   worker level with the feed, no gap of 250 ms while the log grows, a pause above 250 ms with no backlog and no other write
   into the compartment, then the posts again, each post timed from its intended time, with the length of the pass behind the
-  first chunk. It was read on an unconfigured service and is owed on one configured for the agent, there through the
-  service's loop with the posts under `intake` and a run of `triage` on. The log stays under the bound in both. Read
+  first chunk. It was read on an unconfigured service and on one configured for the agent, there through the service's
+  loop with the posts under `intake` and a run of `triage` on. The log stays under the bound in both. Read
   outside the lane on `62be015734dc` against `aa7b66c22500`, which differ by this change alone, on an unconfigured service.
   Through a burst of 86,400 posts whose senders wait for their answers, in three lays of each build in turn, no second of
   this build held a post over 100 ms and 112 seconds of the base did in each lay; the longest post took 38.4 to 40.6 ms
   against 207.5 to 312.1 ms, and the log reached 189 MB against 1.1 MB. For the row above, one run of each build under a
   trace of the sync calls: behind a pause with the log at 118 MB the pass behind the first chunk took 1,947.6 ms, and 150
-  of the 2,848 posts of the next 30 s took over 100 ms, 738.0 ms the longest; on the base none took over 9.2 ms. The row
-  on a service configured for the agent is owed.
+  of the 2,848 posts of the next 30 s took over 100 ms, 738.0 ms the longest; on the base none took over 9.2 ms. On a
+  service configured for the agent, one run of each build under the same trace, with a call of the provider in flight when
+  the later posts begin: the pass comes 100 ms behind the end of that call, takes 1,637.5 ms at a log of 67.7 MB, and 127
+  of 2,887 posts took over 100 ms, 541.4 ms the longest; on the base none took over 12.3 ms. With no trace on an
+  unconfigured service 145 of 2,848 posts took over 100 ms, 680.4 ms the longest, so the trace does not make the wait.
 - **The commits of the rows of boxes 7 and 8.** Box 7 is read whole on `62be015734dc`, with no failing row. Box 8 is read
   in the rows that the entry above states; its other rows and its day come behind them. Each row of boxes 7 and 8 names
   the two commits that it was read on. A row of the landing form is read on the head behind its forward step and on the
   default branch's commit that this head holds. There the start of box 7 holds the reads of issues #588 and #598 and the
   read back of #608, and both sides of box 8 hold the turn at the spool's gate as issue #590 landed it. A row read on an
   earlier pair is a preview of that form. Box 8 lets the decision panel rule on the form without the rows.
+- At the bound the truncating pass holds every post beside it. Read once from outside on `62be015734dc`, 480 posts a
+  second, each timed from its own slot: the log was cut 2.06 s behind the bound, 1,354 posts took over 100 ms, the longest
+  2,476.5 ms, and one read of the health document that fell into the pass took 2,225 ms and read healthy. Senders that
+  wait for their answers hide this: with 16 of them the longest post of the same pass took 300.7 ms. On the base the same
+  feed held no post over 100 ms, 45.3 ms the longest, in a run 18 minutes apart.
 - While a run is on, the hold ends by the age of the last note and not at each take-in, as the paragraph "During a run"
   states. With no later note a due pass at the next take-in of the first source runs as landed. A note of the held source
   can put it off, and so can a note of either source that stands late behind a long step.
@@ -281,3 +289,5 @@ for the agent, which are owed; a failing row returns to the panel.
 
 No part of this entry: a bound on the loop's turn at the spool's gate, the passes of the spool and of the record store, a
 setting for the window, and a pass with no write behind it.
+
+The row on a service configured for the agent was read behind the ruling, with no failing row; the day of box 8 is owed.
