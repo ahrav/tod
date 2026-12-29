@@ -294,7 +294,10 @@ stays stopped.
 
 On a configured root (`a-first-configured-start-on-a-fresh-root.md`) this step loses more. Each session that the copy held
 undone runs again with a second charge, the root's spend record falls back to the copy's, and the reports since the copy
-are absent. The directory that act 2 moved aside holds that spend and those reports.
+are absent. The directory that act 2 moved aside holds that spend and those reports. A receipt, the number of a report's
+line in `sink.jsonl`, that was given since the copy names no report on the laid root until a later report there takes that
+number, and from then on it names that other report; the directory that act 2 moved aside has the report that it was given
+for, and a receipt given ahead of the copy still names its own report.
 
 No file of a store is moved or removed by hand (`a-copy-of-the-data-directory.md`, point 6). No file of a copy is laid
 into a data directory that stands (`a-copy-of-the-data-directory.md`, point 6). Status 0 behind a put-back says nothing
@@ -393,9 +396,8 @@ the mark again by the command of act 1, and stop, with every directory kept and 
 on money and is meant to hold across a restore. No operator's word prints a root's spend or carries it onto a laid root.
 `tod resume` lifts the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record,
 which lacks what was spent since. Say so to whoever owns the deployment.
-Where the word ends at the line of the next paragraph it prints no source. On a root that the deployment's record names as
-configured, or where you cannot tell, that line counts as any other end, since its one start would stand ahead of the pause
-(read in this step and in the code, not played).
+Where the word ends at the line of the next paragraph it prints no source, and the one start of that paragraph would stand
+ahead of the pause (read in this step and in the code, not played).
 
 Where the word ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end ahead
 of any start. The word has compared the files with their logs ahead of that line (`judge_with`), and a start writes the
@@ -403,17 +405,19 @@ pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). 
 service once and read it as started healthy (step 7), stop it by step 1, run this word again and go on from its result.
 Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
 the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
-store was not paused at the refusal and no `tod cancel` was said since the copy, since the start can claim a task ahead
-of the pause and the cancels below (`step`, `crates/tod/src/serve/run.rs`). Where it was paused, a cancel was said, or
-you cannot tell, that line counts as any other end.
+deployment's record shows that the root is not configured, the store was not paused at the refusal and no `tod cancel` was
+said since the copy, since the start can claim a task ahead of the pause and the cancels below (`step`,
+`crates/tod/src/serve/run.rs`). Where the root is configured, the store was paused, a cancel was said, or you cannot tell,
+that line counts as any other end.
 
 At any other end of the word or of the check, stop the unit by step 1, lay the mark again by the command of act 1, and
 stop, with every directory kept. A copy that lacks keys passes both.
 
 The line of the word that opens with `status at_ms=` holds `paused=yes` or `paused=no` (`header`,
-`crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
-`env -u TOD_FRONT_FOR tod pause "$data"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and the
-store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`.
+`crates/tod/src/render.rs`), as the copy held it. Where the word printed a line that opens with `source=triage`, the store
+was paused at the refusal, or you cannot tell, run `env -u TOD_FRONT_FOR tod pause "$data"`. Good end: status 0 with
+`paused=yes`. Where the line reads `paused=yes`, the store was not paused at the refusal and the word printed no line that
+opens with `source=triage`, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`.
 Then replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "$data" <task id>`. Good end: status 0
 or `the task is done` (`cancel`, `crates/tod/src/operator.rs`). At `no task stands at the id`, keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID

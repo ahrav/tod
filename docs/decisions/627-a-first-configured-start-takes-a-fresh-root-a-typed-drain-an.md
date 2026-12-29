@@ -28,9 +28,10 @@ figure is a bound.
   sender had not read were 3 second tasks, in each of 3 plays; with it, or with no answer unread, 0 in 11. No row is of an
   id kept behind an answer that was read, such as a 503.
 - **The root kept aside stays where it is (point 6).** A root that the deployment leaves is kept aside with its unit
-  stopped, and a delivery that it handled is sent to the other root only behind the compare, since there it is a second
-  task. Played: 60 of 60 such deliveries were second tasks, each with a charge of its own, in four rows. No line
-  changes the root's user or keeps its unit off at a boot: the deployment's record says what does, and the operator
+  stopped, and a delivery that it handled is not sent to the other root, since there it is a second task: the compare is
+  what tells such a delivery, and nothing is sent ahead of it. Played: 60 of 60 such deliveries were second tasks, each
+  with a charge of its own, in four rows. No line changes the root's user or keeps its unit off at a boot: the
+  deployment's record says what does, and the operator
   stops where it does not. Each copy of the data directory that the service's user can read holds the same bytes and
   falls under the same rule, at any place, and so does a directory that stands beside a configured root's data directory.
   Both acts wait for point 8, behind its reads that the root was not started since and that the fresh root is fresh still,
@@ -44,8 +45,10 @@ figure is a bound.
   played).
 - **A laying by step 6 loses more on a configured root, and the laid root is paused ahead of step 7.** Each session
   that the copy held undone runs again with a second charge, the root's spend record falls back to the copy's, and the
-  reports since the copy are absent, so later reports can take their receipts. The moved directory holds that spend and
-  those reports. `TOD_SPEND_CAP` is the deployment's bound on money and is meant to hold across a restore, and no
+  reports since the copy are absent. The moved directory holds that spend and those reports. A receipt given since the
+  copy names no report on the laid root until a later report there takes its number, and from then on it names that other
+  report (played below, 4 of 4 numbers); one given ahead of the copy still names its own report. `TOD_SPEND_CAP` is the
+  deployment's bound on money and is meant to hold across a restore, and no
   operator's word prints a root's spend or carries it onto a laid root. So the operator pauses the root, goes on to step
   7 only behind status 0 with `paused=yes`, and leaves the resume to whoever owns the deployment: behind it the stored
   cap counts from the copy's spend record. At the line of the pending layout steps the word prints no source, and that
