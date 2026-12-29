@@ -45,11 +45,10 @@ finding.
 
 **5. The write.** The bytes go to `<finding>.json.<process id>-<nanoseconds>.tmp` in the same directory. That file is
 closed and then renamed to its name, so a reader of every `*.json` of the directory sees a whole file or none. The
-nanoseconds are the system clock's at the write, and no case reads that clock. Two containers that share the directory can
-give their processes one id,
-and under the id alone one of them would cut the file that the other renames. A file that stands under the name is
-replaced, also one with no write bit. A write that fails removes its other name where it can. A process killed inside a
-write leaves its other name, which no reader of `*.json` sees.
+nanoseconds are the system clock's at the write, and no case reads that clock. Two containers that share the directory
+can give their processes one id, and under the id alone one of them would cut the file that the other renames. A file
+that stands under the name is replaced, also one with no write bit. A write that fails removes its other name where it
+can. A process killed inside a write leaves its other name, which no reader of `*.json` sees.
 
 Nothing is synced, so the entry claims nothing for a power cut. The program does not read the answer of the close. A
 network file system that tells a full volume at the close alone can leave a cut file under the name, with no line.
