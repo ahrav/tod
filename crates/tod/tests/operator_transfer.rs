@@ -57,6 +57,8 @@ const SPEND_CAP: &str = "TOD_TRANSFER_CAP";
 const WORD: &str = "TOD_TRANSFER_WORD";
 const TASK: &str = "TOD_TRANSFER_TASK";
 const PACE: &str = "TOD_TRANSFER_PACE_MS";
+const PROJECTS: &str = "TOD_TRANSFER_PROJECTS";
+const INTAKE_PATH: &str = "TOD_TRANSFER_PATH";
 const CALLS: usize = 2;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -218,7 +220,7 @@ fn configured(side: &Path) -> Names {
         text(std::env::var(REGION_UNITS).unwrap_or_else(|_| UNITS.to_string())),
         text(PRICE_IN.to_string()),
         text(PRICE_OUT.to_string()),
-        None,
+        std::env::var_os(PROJECTS),
     ]
 }
 
@@ -285,11 +287,12 @@ fn send(side: &Path) -> i32 {
         let file = fs::File::options().create(true).append(true).open(path);
         file.expect("the file of acknowledged ids")
     });
+    let path = std::env::var(INTAKE_PATH).unwrap_or_else(|_| "/v1/intake".to_owned());
     let (mut taken, mut unread, mut other) = (0, 0, 0);
     for body in bodies.lines().filter(|line| !line.is_empty()) {
         let read: serde_json::Value = serde_json::from_str(body).expect("one JSON document");
         let id = read["id"].as_str().expect("a body's id");
-        let request = support::post("/v1/intake", body.as_bytes());
+        let request = support::post(&path, body.as_bytes());
         let hash = tod_core::records::ContentHash::of(body.as_bytes());
         let hash = support::hex(hash.as_bytes());
         if lose.contains(&id) {
