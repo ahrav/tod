@@ -58,7 +58,7 @@ fn read(admission: &Admission, body: &mut dyn Read) -> Result<Vec<u8>, Answer> {
     Ok(bytes)
 }
 
-fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(crate) fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let text = std::str::from_utf8(bytes).ok()?;
     if !text.trim_start().starts_with('{') {
         return None;

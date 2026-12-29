@@ -4349,6 +4349,730 @@ mod held_words_go_through_the_front {
         assert_eq!(client.scratch, Path::new("/var/tmp"));
         assert_eq!(client.deadline, Duration::from_secs(40));
     }
+
+    mod carry {
+        use super::*;
+        use std::fs::{self, File};
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use tod::carry::carry;
+        use tod_core::records::Position;
+
+        const REFUSED_TEXT: &str = "the front or the service answered with a refusal or an error";
+        const NO_ANSWER: &str = "no answer was read";
+        const NOTHING: &str = "the client sent nothing";
+        const BOUND: usize = 1_048_576;
+        const HEAD: &str = "tod-carry 1 https://front.invalid/stage test-1\n";
+
+        type Told = Option<(&'static str, Vec<u8>, Vec<u8>)>;
+
+        fn answered(output: &[u8]) -> Told {
+            Some(("0", output.to_vec(), Vec::new()))
+        }
+
+        fn taken(_: &[u8]) -> Told {
+            answered(br#"{"status":202,"v":1}"#)
+        }
+
+        fn coded(code: &str) -> Told {
+            let line = format!(
+                "\naws: [ERROR]: An error occurred ({code}) when calling the Intake operation (reached max retries: 0):\n"
+            );
+            Some(("254", Vec::new(), line.into_bytes()))
+        }
+
+        fn line(outcome: &str, bytes: &[u8], path: &str) -> String {
+            let digest = support::hex(ContentHash::of(bytes).as_bytes());
+            format!("{outcome} {digest} {path}\n")
+        }
+
+        fn ran(counts: [usize; 6], left: Option<&str>) -> Ran {
+            let [files, retired, posted, accepted, refused, kept] = counts;
+            let out = format!(
+                "carry files={files} retired={retired} posted={posted} accepted={accepted} refused={refused} left={kept}\n"
+            );
+            match left {
+                None => (Exit::Ran, out, String::new()),
+                Some(text) => (Exit::Failed, out, format!("tod carry: {text}\n")),
+            }
+        }
+
+        fn unrun(text: &str) -> Ran {
+            (Exit::Failed, String::new(), format!("tod carry: {text}\n"))
+        }
+
+        struct Sender {
+            front: Front,
+            place: Case,
+            events: PathBuf,
+        }
+
+        impl Sender {
+            fn new() -> Self {
+                let (front, place) = (Front::new(), Case::new("carry"));
+                let root = front.dir.root().display();
+                let script = format!(
+                    "#!/bin/sh\necho $$ >> \"{root}/starts\"\nfor word; do case $word in fileb://*) /bin/cat \"${{word#fileb://}}\" > \"{root}/sent\";; esac; done\nexec 3< \"{root}/answer\"\nread -r status <&3\n/bin/cat \"{root}/error\" >&2\n/bin/cat \"{root}/output\"\n[ \"$status\" = kill ] && kill -9 $$\nexit \"$status\"\n"
+                );
+                let program = front.dir.root().join("carrier");
+                fs::write(&program, script).expect("the made client");
+                fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).expect("its mode");
+                let events = place.root().join("events");
+                fs::create_dir(&events).expect("the directory of the event files");
+                Self {
+                    front,
+                    place,
+                    events,
+                }
+            }
+
+            fn file(&self, path: &str, bytes: &[u8]) {
+                let path = self.events.join(path);
+                fs::create_dir_all(path.parent().expect("a parent")).expect("the directories");
+                fs::write(path, bytes).expect("an event file");
+            }
+
+            fn record(&self) -> PathBuf {
+                self.place.root().join("events.carried")
+            }
+
+            fn recorded(&self) -> String {
+                fs::read_to_string(self.record()).unwrap_or_default()
+            }
+
+            fn client(&self, reply: impl Fn(&[u8]) -> Told + Send + Sync + 'static) -> Client {
+                let root = self.front.dir.root().to_path_buf();
+                let marker = format!("{}\n", self.front.marker);
+                Client {
+                    program: root.join("carrier"),
+                    scratch: self.front.scratch.root().to_path_buf(),
+                    deadline: LIMIT,
+                    wait: Box::new(move |ended, deadline| {
+                        assert_eq!(deadline, LIMIT);
+                        let pipe = File::options().write(true).open(root.join("answer"));
+                        let mut pipe = pipe.expect("the made client reads its pipe");
+                        let sent = fs::read(root.join("sent"))
+                            .expect("the bytes that the client was handed");
+                        let Some((status, output, error)) = reply(&sent) else {
+                            return false;
+                        };
+                        let error = [&error, marker.as_bytes()].concat();
+                        fs::write(root.join("error"), error).expect("the client's error text");
+                        fs::write(root.join("output"), output).expect("the client's output");
+                        writeln!(pipe, "{status}").expect("the client's end");
+                        drop(pipe);
+                        ended.within(Duration::MAX)
+                    }),
+                }
+            }
+
+            fn ran(&self, client: Client) -> Ran {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let names = [Some(ADDRESS.into()), Some(REGION.into())];
+                let exit = carry(&self.events, names, client, &mut out, &mut err);
+                let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
+                let scratch = fs::read_dir(self.front.scratch.root()).expect("the scratch");
+                assert_eq!(
+                    scratch.count(),
+                    0,
+                    "behind the pass the scratch holds no entry"
+                );
+                let seen = [out.as_str(), &err, &self.recorded()].concat();
+                assert!(
+                    !seen.contains(&self.front.marker),
+                    "the client's text: {seen}"
+                );
+                (exit, out, err)
+            }
+
+            fn pass(&self, starts: usize, reply: fn(&[u8]) -> Told) -> Ran {
+                let before = self.front.starts();
+                let ran = self.ran(self.client(reply));
+                assert_eq!(
+                    self.front.starts() - before,
+                    starts,
+                    "the client's starts: {ran:?}"
+                );
+                ran
+            }
+
+            fn finish(self) {
+                self.place.finish();
+                self.front.finish();
+            }
+        }
+
+        #[test]
+        fn each_event_file_is_posted_once_with_its_bytes_and_a_second_pass_posts_nothing() {
+            let (sender, case) = (Sender::new(), Case::new("carry-door"));
+            let served = Served::new(&case, &StoreClock::at(START), quiet());
+            let mut whole = event("mail", "whole", "");
+            let padding = "x".repeat(BOUND - whole.len());
+            whole = event("mail", "whole", &padding);
+            assert_eq!(whole.len(), BOUND);
+            let crlf = b"{\"v\":1,\r\n\"feed\":\"mail\",\r\n\"id\":\"crlf\"}\r\n".to_vec();
+            let feed = [&event("mail", "feed", "x")[..], b"\n"].concat();
+            let files = [
+                ("a.json", event("mail", "plain", "x")),
+                ("b-crlf.json", crlf),
+                ("b/inner/feed.json", feed),
+                ("b0.json", whole),
+            ];
+            for (path, bytes) in files.iter().rev() {
+                sender.file(path, bytes);
+            }
+            sender.file("b/note.txt", b"no event file");
+            let (address, client) = (served.address, Arc::clone(&served.client));
+            let door = move |sent: &[u8]| {
+                let answer = support::exchange(address, &client, &post("/v1/intake", sent));
+                assert_eq!(answer, ACCEPTED);
+                taken(sent)
+            };
+            let first = sender.ran(sender.client(door.clone()));
+            assert_eq!(first, ran([4, 0, 4, 4, 0, 0], None));
+            assert_eq!(sender.front.starts(), files.len(), "one start a file");
+            let source = support::source();
+            let spool = spool(&served.layout);
+            let read = spool
+                .read(&source, Position::START, files.len() + 1)
+                .expect("a read");
+            let payloads: Vec<&[u8]> = read.arrivals().iter().map(Arrival::payload).collect();
+            let bytes: Vec<&[u8]> = files.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+            assert!(
+                payloads == bytes,
+                "one arrival a file, each with the file's bytes"
+            );
+            let lines = files.iter().map(|(path, bytes)| line("202", bytes, path));
+            let record = HEAD.to_owned() + &lines.collect::<String>();
+            assert_eq!(sender.recorded(), record);
+            let second = sender.ran(sender.client(door));
+            assert_eq!(second, ran([4, 4, 0, 0, 0, 0], None));
+            assert_eq!(
+                sender.front.starts(),
+                files.len(),
+                "no start in the second pass"
+            );
+            assert_eq!(sender.recorded(), record);
+            drop((read, spool));
+            served.close();
+            case.finish();
+            sender.finish();
+        }
+
+        #[test]
+        fn a_400_of_the_door_retires_its_file_as_refused() {
+            let (sender, case) = (Sender::new(), Case::new("carry-refused"));
+            let served = Served::new(&case, &StoreClock::at(START), quiet());
+            let bytes = b"no event\xff";
+            sender.file("a.json", bytes);
+            let (address, client) = (served.address, Arc::clone(&served.client));
+            let door = move |sent: &[u8]| {
+                let answer = support::exchange(address, &client, &post("/v1/intake", sent));
+                assert_eq!(answer, REFUSED);
+                coded("400")
+            };
+            assert_eq!(
+                sender.ran(sender.client(door)),
+                ran([1, 0, 1, 0, 1, 0], None)
+            );
+            let record = HEAD.to_owned() + &line("400", bytes, "a.json");
+            assert_eq!(sender.recorded(), record);
+            assert_eq!(sender.pass(0, taken), ran([1, 1, 0, 0, 0, 0], None));
+            assert_eq!(sender.recorded(), record);
+            served.close();
+            case.finish();
+            sender.finish();
+        }
+
+        #[test]
+        fn every_other_outcome_leaves_its_file_and_an_end_with_no_answer_ends_the_pass() {
+            fn told(text: &str) -> Told {
+                let refusal = String::from_utf8(coded("400")?.2).expect("UTF-8");
+                Some((
+                    "254",
+                    Vec::new(),
+                    text.replace("{400}", &refusal).into_bytes(),
+                ))
+            }
+            fn ending(status: &'static str) -> Told {
+                let accepted = br#"{"status":202,"v":1}"#;
+                Some((status, accepted.to_vec(), coded("400")?.2))
+            }
+            type Row = (&'static str, fn() -> Told);
+            let answers: [Row; 13] = [
+                ("403", || coded("403")),
+                ("429", || coded("429")),
+                ("503", || coded("503")),
+                ("a front's own 400", || coded("BadRequestException")),
+                ("a 400 with a message", || {
+                    let line = String::from_utf8(coded("400")?.2).expect("UTF-8");
+                    Some((
+                        "254",
+                        Vec::new(),
+                        line.replace(":\n", ": no\n").into_bytes(),
+                    ))
+                }),
+                ("a 400 inside a message", || {
+                    told(
+                        "aws: [ERROR]: An error occurred (403) when calling the Intake operation: {400}",
+                    )
+                }),
+                ("a 400 past the bound", || {
+                    told(&("x".repeat(4_000) + "{400}"))
+                }),
+                ("200", || answered(br#"{"status":200,"v":1}"#)),
+                ("v 2", || answered(br#"{"status":202,"v":2}"#)),
+                ("no v", || answered(br#"{"status":202}"#)),
+                ("no object", || answered(b"[202,1]")),
+                ("no JSON", || answered(b"no answer")),
+                ("no output", || answered(b"")),
+            ];
+            let unanswered: [Row; 6] = [
+                ("255", || ending("255")),
+                ("253", || ending("253")),
+                ("7", || ending("7")),
+                ("a signal", || ending("kill")),
+                ("the deadline", || None),
+                ("an output over the bound", || {
+                    answered(&vec![b' '; OPERATOR_BOUND + 1])
+                }),
+            ];
+            let sender = Sender::new();
+            let mut head = HEAD.to_owned();
+            let mut files = 0;
+            let rows = answers.map(|row| (row, true)).into_iter();
+            for ((name, reply), answer) in rows.chain(unanswered.map(|row| (row, false))) {
+                let bytes = [
+                    format!("{name} first").into_bytes(),
+                    format!("{name} later").into_bytes(),
+                ];
+                let paths = [format!("{files:03}.json"), format!("{:03}.json", files + 1)];
+                for (path, bytes) in paths.iter().zip(&bytes) {
+                    sender.file(path, bytes);
+                }
+                let lines = [0, 1].map(|at| line("202", &bytes[at], &paths[at]));
+                let first = bytes[0].clone();
+                let starts = sender.front.starts();
+                let found = sender.ran(sender.client(move |sent| match sent == first {
+                    true => reply(),
+                    false => taken(sent),
+                }));
+                if answer {
+                    let due = ran([files + 2, files, 2, 1, 0, 1], Some(REFUSED_TEXT));
+                    assert_eq!(found, due, "{name}");
+                    head += &lines[1];
+                } else {
+                    let due = ran([files + 2, files, 1, 0, 0, 2], Some(NO_ANSWER));
+                    assert_eq!(found, due, "{name}");
+                }
+                assert_eq!(
+                    sender.front.starts() - starts,
+                    1 + usize::from(answer),
+                    "{name}"
+                );
+                assert_eq!(sender.recorded(), head, "{name}: no line for the file left");
+                let again = 2 - usize::from(answer);
+                let due = ran([files + 2, files + 2 - again, again, again, 0, 0], None);
+                assert_eq!(sender.pass(again, taken), due, "{name}: the next pass");
+                head += &lines[0];
+                head += if answer { "" } else { &lines[1] };
+                assert_eq!(sender.recorded(), head, "{name}: the next pass");
+                files += 2;
+            }
+            sender.file("000.json", b"changed");
+            let ended = sender.pass(1, |_| ("255", Vec::new(), Vec::new()).into());
+            let due = ran([files, files - 1, 1, 0, 0, 1], Some(NO_ANSWER));
+            assert_eq!(
+                ended, due,
+                "the files behind the end are still read as retired"
+            );
+            sender.finish();
+        }
+
+        #[test]
+        fn the_clients_text_stands_in_no_stream_of_the_process() {
+            let (_, module) = module_path!().split_once("::").expect("the module's path");
+            for case in [
+                "a_400_of_the_door_retires_its_file_as_refused",
+                "every_other_outcome_leaves_its_file_and_an_end_with_no_answer_ends_the_pass",
+            ] {
+                let binary = std::env::current_exe().expect("the test binary");
+                let mut command = std::process::Command::new(binary);
+                command.args(["--exact", &format!("{module}::{case}"), "--nocapture"]);
+                let ran = support::ran(command, case);
+                let streams = [ran.stdout, ran.stderr].concat();
+                let streams = String::from_utf8_lossy(&streams);
+                assert!(streams.contains("test result: ok. 1 passed"), "{streams}");
+                assert!(!streams.contains("caller-text-"), "{streams}");
+            }
+        }
+
+        #[test]
+        fn a_call_that_sends_nothing_leaves_its_file_and_ends_the_pass() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            sender.file("b.json", b"b");
+            let mode = |bits| {
+                let scratch = sender.front.scratch.root();
+                fs::set_permissions(scratch, PermissionsExt::from_mode(bits)).expect("a mode");
+            };
+            let mut absent = sender.client(taken);
+            absent.program = sender.front.dir.root().join("absent");
+            let nothing = ran([2, 0, 0, 0, 0, 2], Some(NOTHING));
+            assert_eq!(sender.ran(absent), nothing, "a client that does not start");
+            mode(0o777);
+            assert_eq!(sender.pass(0, taken), nothing, "a home that is refused");
+            mode(0o700);
+            assert_eq!(sender.recorded(), HEAD);
+            assert_eq!(sender.pass(2, taken), ran([2, 0, 2, 2, 0, 0], None));
+            sender.finish();
+        }
+
+        #[test]
+        fn a_link_is_passed_over_and_a_name_or_a_file_that_does_not_read_is_left() {
+            let sender = Sender::new();
+            let elsewhere = sender.place.root().join("elsewhere");
+            fs::create_dir(&elsewhere).expect("a directory outside");
+            fs::write(elsewhere.join("x.json"), b"x").expect("a file outside");
+            symlink(elsewhere.join("x.json"), sender.events.join("link.json"))
+                .expect("a link to a file");
+            symlink(&elsewhere, sender.events.join("linked")).expect("a link to a directory");
+            let ruling = line("202", b"b", "b.json");
+            let forged = format!("a.json\n{}", ruling.trim_end());
+            for name in [
+                forged.as_bytes(),
+                b"c\x7f.json",
+                b"d\xc2\x85.json",
+                b"e\xff.json",
+            ] {
+                let path = sender.events.join(OsString::from_vec(name.to_vec()));
+                fs::write(path, b"named").expect("a file");
+            }
+            for path in ["b.json", "gone.json", "relinked.json"] {
+                sender.file(path, path.as_bytes());
+            }
+            let events = sender.events.clone();
+            let outside = elsewhere.join("x.json");
+            let client = sender.client(move |sent| {
+                for path in ["gone.json", "relinked.json"] {
+                    fs::remove_file(events.join(path)).expect("a listed file goes");
+                }
+                symlink(&outside, events.join("relinked.json")).expect("a link in its place");
+                taken(sent)
+            });
+            let due = ran([7, 0, 1, 1, 0, 6], Some(NOTHING));
+            assert_eq!(sender.ran(client), due);
+            let head = HEAD.to_owned() + &line("202", b"b.json", "b.json");
+            assert_eq!(sender.recorded(), head);
+            let due = ran([5, 1, 0, 0, 0, 4], Some(NOTHING));
+            assert_eq!(sender.pass(0, taken), due, "the names stay left");
+            sender.finish();
+        }
+
+        #[test]
+        fn a_file_above_the_bound_takes_one_line_and_starts_no_client() {
+            let sender = Sender::new();
+            let path = "big.json";
+            sender.file(path, &vec![b'x'; BOUND + 1]);
+            let scratch = sender.front.scratch.root().to_path_buf();
+            let mut queue = support::watch::Queue::new(vec![scratch], support::watch::ALL_EVENTS);
+            assert_eq!(sender.pass(0, taken), ran([1, 0, 0, 0, 1, 0], None));
+            let record = format!("{HEAD}over 1048577 {path}\n");
+            assert_eq!(sender.recorded(), record);
+            sender.file(path, &vec![b'x'; BOUND + 2]);
+            assert_eq!(sender.pass(0, taken), ran([1, 1, 0, 0, 0, 0], None));
+            assert_eq!(sender.recorded(), record);
+            let homes = queue.drain();
+            let homes = homes.iter().filter(|(_, _, name)| !name.is_empty());
+            assert_eq!(homes.count(), 0, "no home is made, so no copy");
+            sender.file(path, &vec![b'x'; BOUND]);
+            assert_eq!(sender.pass(1, taken), ran([1, 0, 1, 1, 0, 0], None));
+            sender.file(path, &vec![b'x'; BOUND + 1]);
+            assert_eq!(
+                sender.pass(0, taken),
+                ran([1, 0, 0, 0, 1, 0], None),
+                "the last line of a path rules"
+            );
+            sender.finish();
+        }
+
+        #[test]
+        fn the_record_is_made_once_and_a_cut_line_or_a_changed_file_is_posted_anew() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            sender.file("b.json", b"b");
+            fs::write(sender.record(), "tod-carry 1 htt").expect("a cut first line");
+            fs::set_permissions(sender.record(), PermissionsExt::from_mode(0o644)).expect("a mode");
+            assert_eq!(sender.pass(2, taken), ran([2, 0, 2, 2, 0, 0], None));
+            let mode = fs::metadata(sender.record()).expect("the record").mode();
+            assert_eq!(mode & 0o7777, 0o600);
+            let [a, b] =
+                ["a", "b"].map(|name| line("202", name.as_bytes(), &format!("{name}.json")));
+            let whole = [HEAD, &a, &b].concat();
+            assert_eq!(sender.recorded(), whole);
+            fs::write(sender.record(), [HEAD, &a].concat()).expect("the last line cut off");
+            assert_eq!(sender.pass(1, taken), ran([2, 1, 1, 1, 0, 0], None));
+            assert_eq!(sender.recorded(), whole, "the same line again");
+            let cut = [whole.as_str(), &line("202", b"c", "c.json")[..70], "\u{e9}"].concat();
+            fs::write(sender.record(), &cut.as_bytes()[..cut.len() - 1]).expect("a cut line");
+            sender.file("b.json", b"changed");
+            assert_eq!(sender.pass(1, taken), ran([2, 1, 1, 1, 0, 0], None));
+            let changed = whole + &line("202", b"changed", "b.json");
+            assert_eq!(sender.recorded(), changed);
+            fs::remove_file(sender.record()).expect("the record moved away");
+            assert_eq!(sender.pass(2, taken), ran([2, 0, 2, 2, 0, 0], None));
+            let mode = fs::metadata(sender.record()).expect("the record").mode();
+            assert_eq!(mode & 0o7777, 0o600, "a record made where none stood");
+            sender.finish();
+        }
+
+        #[test]
+        fn a_record_of_another_form_another_front_or_another_pass_makes_no_call() {
+            const UNRECORDED: &str = "the record did not read";
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            let stands = |bytes: &[u8], text: &str| {
+                fs::write(sender.record(), bytes).expect("a record");
+                assert_eq!(
+                    sender.pass(0, taken),
+                    unrun(text),
+                    "{}",
+                    bytes.escape_ascii()
+                );
+                assert_eq!(fs::read(sender.record()).expect("the record"), bytes);
+            };
+            let digest = support::hex(ContentHash::of(b"a").as_bytes());
+            let bad = [
+                String::new(),
+                format!("202 {digest}"),
+                format!("200 {digest} a.json"),
+                format!("202 {} a.json", digest.to_uppercase()),
+                format!("202 {} a.json", &digest[1..]),
+                format!("202  {digest} a.json"),
+                format!("202 {digest} a.txt"),
+                format!("202 {digest} a\r.json"),
+                "over 01048577 a.json".into(),
+                "over +1048577 a.json".into(),
+                "over a.json".into(),
+            ];
+            for bad in bad {
+                let good = line("202", b"a", "a.json");
+                stands(format!("{HEAD}{bad}\n{good}").as_bytes(), UNRECORDED);
+            }
+            stands(&[HEAD.as_bytes(), b"202 \xff\n"].concat(), UNRECORDED);
+            for first in [
+                "tod-carry 2 https://front.invalid/stage test-1\n",
+                "\n",
+                "a line\n",
+            ] {
+                stands(first.as_bytes(), UNRECORDED);
+            }
+            for (one, other) in [("/stage", "/other"), ("test-1", "test-2")] {
+                let cut = HEAD.replace(one, other) + "202";
+                stands(cut.as_bytes(), "the record is another front's");
+            }
+            fs::write(sender.record(), HEAD).expect("a record");
+            let held = File::open(sender.record()).expect("the record");
+            held.try_lock().expect("another pass's lock");
+            assert_eq!(
+                sender.pass(0, taken),
+                unrun("another pass holds the record")
+            );
+            drop(held);
+            let record = sender.record();
+            let client = sender.client(move |sent| {
+                let second = File::open(&record).expect("the record").try_lock();
+                assert!(
+                    matches!(second, Err(fs::TryLockError::WouldBlock)),
+                    "{second:?}"
+                );
+                taken(sent)
+            });
+            assert_eq!(sender.ran(client), ran([1, 0, 1, 1, 0, 0], None));
+            fs::remove_file(sender.record()).expect("the record moved away");
+            for target in ["absent", "events/a.json"] {
+                symlink(sender.place.root().join(target), sender.record()).expect("a link");
+                assert_eq!(
+                    sender.pass(0, taken),
+                    unrun(UNRECORDED),
+                    "a link to {target}"
+                );
+                fs::remove_file(sender.record()).expect("the link");
+            }
+            assert!(!sender.place.root().join("absent").exists());
+            assert_eq!(
+                fs::read(sender.events.join("a.json")).expect("the file"),
+                b"a"
+            );
+            fs::create_dir(sender.record()).expect("a directory at the record's path");
+            assert_eq!(sender.pass(0, taken), unrun(UNRECORDED));
+            sender.finish();
+        }
+
+        #[test]
+        fn a_pass_beside_a_locked_root_opens_none_of_it_and_no_socket() {
+            let sender = Sender::new();
+            settle(&sender.place);
+            let layout = sender.place.layout();
+            let locks =
+                [layout.tod(), layout.data()].map(|dir| tod::stores::lock(dir).expect("a lock"));
+            let root = layout.tod().to_path_buf();
+            let entries = {
+                let root = root.clone();
+                move || {
+                    let mut files = Vec::new();
+                    support::files_under(&root, &mut files);
+                    files.sort();
+                    let read = |path: PathBuf| (fs::read(&path).expect("a file of the root"), path);
+                    files.into_iter().map(read).collect::<Vec<_>>()
+                }
+            };
+            let walked = |root: &Path| {
+                let under = support::watch::descriptors_under(root);
+                let table = fs::read_dir("/proc/self/fd").expect("the descriptors");
+                let targets = table.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+                let sockets = targets.filter(|target| {
+                    target
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(b"socket:")
+                });
+                (under, sockets.collect::<Vec<_>>())
+            };
+            let before = entries();
+            assert!(before.len() > 3, "the root holds its stores: {before:?}");
+            let ahead = walked(&root);
+            assert_eq!(
+                ahead.0.len(),
+                2,
+                "the control: the walk sees the case's two locks"
+            );
+            let control = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a socket");
+            assert_eq!(
+                walked(&root).1.len(),
+                ahead.1.len() + 1,
+                "the control: a socket"
+            );
+            drop(control);
+            sender.file("a.json", b"a");
+            let client = sender.client(move |sent| {
+                assert_eq!(walked(&root), ahead, "the word's descriptors in the call");
+                taken(sent)
+            });
+            assert_eq!(sender.ran(client), ran([1, 0, 1, 1, 0, 0], None));
+            assert_eq!(entries(), before, "every file of the root as before");
+            drop(locks);
+            sender.finish();
+        }
+
+        #[test]
+        fn a_pass_with_no_front_no_directory_or_no_standard_output_says_so() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            let over = |values: [Option<&str>; 2], out: &mut dyn Write, events: &Path| {
+                let mut err = Vec::new();
+                let values = values.map(|value| value.map(OsString::from));
+                let exit = carry(events, values, sender.client(taken), out, &mut err);
+                (exit, String::new(), String::from_utf8(err).expect("UTF-8"))
+            };
+            let good = [Some(ADDRESS), Some(REGION)];
+            let rows = [
+                [None, None],
+                [None, good[1]],
+                [good[0], None],
+                [Some("http://front.invalid/stage"), good[1]],
+                [Some("https://caller@front.invalid"), good[1]],
+                [Some("https://front .invalid"), good[1]],
+                [good[0], Some("-x")],
+                [good[0], Some("")],
+                [good[1], good[0]],
+            ];
+            for row in rows {
+                let mut out = Vec::new();
+                assert_eq!(
+                    over(row, &mut out, &sender.events),
+                    unrun("no front is named"),
+                    "{row:?}"
+                );
+                assert!(out.is_empty());
+            }
+            assert!(!sender.record().exists(), "no record under no front");
+            let file = sender.events.join("a.json");
+            for path in [sender.place.root().join("absent"), file] {
+                let mut out = Vec::new();
+                assert_eq!(
+                    over(good, &mut out, &path),
+                    unrun("the directory did not read")
+                );
+                assert!(out.is_empty());
+            }
+            assert_eq!(sender.front.starts(), 0);
+            for flush in [false, true] {
+                let found = over(good, &mut Refused { flush }, &sender.events);
+                assert_eq!(
+                    found,
+                    unrun("standard output failed"),
+                    "the flush fails: {flush}"
+                );
+            }
+            assert_eq!(
+                sender.front.starts(),
+                1,
+                "the file was retired ahead of the line"
+            );
+            sender.finish();
+        }
+
+        #[test]
+        fn the_binary_hands_the_word_its_directory_and_the_two_names_of_the_environment() {
+            let sender = Sender::new();
+            sender.file("big.json", &vec![b'x'; BOUND + 1]);
+            let binary = |names: [Option<&str>; 2], opening: &str, words: &[&str]| {
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args(["-c", &format!("{opening} exec \"$0\" \"$@\"")]);
+                command
+                    .args([env!("CARGO_BIN_EXE_tod"), "carry"])
+                    .args(words)
+                    .stdin(Stdio::null());
+                for (name, value) in ["TOD_FRONT", "TOD_FRONT_REGION"].iter().zip(names) {
+                    command
+                        .env_remove(name)
+                        .envs(value.map(|value| (name, value)));
+                }
+                let ran = support::ran(command, "carry");
+                let [out, err] =
+                    [ran.stdout, ran.stderr].map(|text| String::from_utf8(text).expect("UTF-8"));
+                (ran.status.code(), out, err)
+            };
+            let failed = |text: &str| (Some(1), String::new(), format!("tod carry: {text}\n"));
+            let events = sender.events.to_str().expect("a UTF-8 path");
+            let names = [Some(ADDRESS), Some(REGION)];
+            let usage = "usage: tod carry <directory>\n".to_owned();
+            for words in [&[][..], &[events, events]] {
+                assert_eq!(
+                    binary(names, "", words),
+                    (Some(2), String::new(), usage.clone())
+                );
+            }
+            for names in [[None, names[1]], [names[0], None]] {
+                assert_eq!(binary(names, "", &[events]), failed("no front is named"));
+            }
+            assert!(!sender.record().exists());
+            let long = (0..20).map(|at| line("202", b"x", &format!("{at}.json")));
+            let long = HEAD.to_owned() + &long.collect::<String>();
+            fs::write(sender.record(), &long).expect("a record past the limit");
+            let limit = "trap '' XFSZ && ulimit -f 1 &&";
+            let (exit, out, err) = ran([1, 0, 0, 0, 0, 1], Some("the record did not take a line"));
+            let unwritten = (Some(i32::from(exit as u8)), out, err);
+            assert_eq!(binary(names, limit, &[events]), unwritten);
+            assert_eq!(sender.recorded(), long);
+            fs::remove_file(sender.record()).expect("the record moved away");
+            let (_, out, err) = ran([1, 0, 0, 0, 1, 0], None);
+            assert_eq!(binary(names, "", &[events]), (Some(0), out, err));
+            assert_eq!(sender.recorded(), format!("{HEAD}over 1048577 big.json\n"));
+            sender.finish();
+        }
+    }
 }
 
 mod ep_8_the_wake_follows_each_command {

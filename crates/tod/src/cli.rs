@@ -15,6 +15,7 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    Carry(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -104,6 +105,8 @@ pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery -
 pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
+
+pub const CARRY_USAGE: &str = "usage: tod carry <directory>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -248,6 +251,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
         return match &args[1..] {
             [root] => Ok(Line::ReplaceSpool(root.into())),
             _ => Err(REPLACE_SPOOL_USAGE),
+        };
+    }
+    if args.first().is_some_and(|word| word == "carry") {
+        return match &args[1..] {
+            [directory] => Ok(Line::Carry(directory.into())),
+            _ => Err(CARRY_USAGE),
         };
     }
     if args.first().is_some_and(|word| word == "link") {
@@ -396,6 +405,19 @@ mod tests {
         }
         assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
         assert_eq!(parse(args(&["replace-spool", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_carry_takes_one_directory() {
+        use super::{CARRY_USAGE, Line, line};
+
+        let directory = PathBuf::from("d");
+        assert_eq!(line(args(&["carry", "d"])), Ok(Line::Carry(directory)));
+        for words in [args(&["carry"]), args(&["carry", "d", "x"])] {
+            assert_eq!(line(words.clone()), Err(CARRY_USAGE), "{words:?}");
+        }
+        assert_eq!(CARRY_USAGE, "usage: tod carry <directory>");
+        assert_eq!(parse(args(&["carry", "d"])), Err(Usage));
     }
 
     #[test]

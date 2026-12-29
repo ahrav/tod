@@ -906,7 +906,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 18] = [
+    const READS: [(&str, &str); 20] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -928,6 +928,11 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PROJECTS\")"),
+        ("src/main.rs", "std::env::var_os::<&str>(\"TOD_FRONT\")"),
+        (
+            "src/main.rs",
+            "std::env::var_os::<&str>(\"TOD_FRONT_REGION\")",
+        ),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -1065,7 +1070,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
