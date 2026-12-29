@@ -2590,6 +2590,28 @@ mod tests {
     }
 
     #[test]
+    fn playback_keeps_the_case_bits_when_the_call_ordinal_reaches_bit_32() {
+        let set = playback_set(serde_json::json!([{"id":"b"}]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        play.calls = u128::from(u32::MAX);
+        let id = play.call(set.steps().next().unwrap()).id;
+        assert_eq!(u128::from_be_bytes(id.to_bytes()), 1 << 32);
+    }
+
+    #[test]
+    #[ignore = "case 1 reuses its first request id at call 2^32 + 1"]
+    fn playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32() {
+        let set = playback_set(serde_json::json!([{"id":"b"}]));
+        let tokens = set.tokens();
+        let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
+        let step = set.steps().next().unwrap();
+        let first = play.call(step).id;
+        play.calls = 1 << 32;
+        assert_ne!(play.call(step).id, first);
+    }
+
+    #[test]
     fn playback_unrecorded_revision_differs_from_opaque_recorded_value() {
         let set = playback_set(serde_json::json!([]));
         let tokens = set.tokens();

@@ -295,23 +295,30 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     };
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
-    let carried = |arrival: &Arrival| -> Vec<u128> {
-        let subjects = arrival.subjects().iter().map(|id| id.to_bytes());
-        let correlation = arrival.correlation_id().map(|id| id.to_bytes());
-        let task = arrival.task().map(|id| id.to_bytes());
-        let ids = subjects.chain(correlation).chain(task);
-        ids.map(u128::from_be_bytes).collect()
-    };
-    let drawn = |draws: &[u128]| -> Vec<u128> {
-        let ids = draws.iter().map(|n| u128::from(run) * 65_536 + n);
-        ids.collect()
-    };
-    assert_eq!(
-        arrivals.each_ref().map(carried),
-        [&[][..], &[], &[1, 2, 3, 4], &[5, 6, 7], &[]].map(drawn),
-        "of the suite's own first five arrivals the third and the fourth carry ids, in the order subjects, correlation, \
-         task, each a draw of its own from `run`"
-    );
+    let draw = |n: u128| (u128::from(run) * 65_536 + n).to_be_bytes();
+    let empty_ids = (&[][..], None, None);
+    let expected = [
+        empty_ids,
+        empty_ids,
+        (&[1, 2], Some(3), Some(4)),
+        (&[5], Some(6), Some(7)),
+        empty_ids,
+    ];
+    for (arrival, (subjects, correlation, task)) in arrivals.iter().zip(expected) {
+        assert!(
+            arrival
+                .subjects()
+                .iter()
+                .map(|id| id.to_bytes())
+                .eq(subjects.iter().copied().map(draw)),
+            "the suite's arrival carries its subject draws"
+        );
+        assert_eq!(
+            arrival.correlation_id().map(|id| id.to_bytes()),
+            correlation.map(draw)
+        );
+        assert_eq!(arrival.task().map(|id| id.to_bytes()), task.map(draw));
+    }
     let n = arrivals.len();
     let empty = |source: &SourceId| {
         assert_eq!(

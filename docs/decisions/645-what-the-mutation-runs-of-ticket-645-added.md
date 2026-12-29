@@ -3,15 +3,15 @@ Area: Invariant tests
 
 The mutation run of 29 December 2026 over the kernel's crates, at `c68eefe9b67e`, left 53 missed mutants and 4
 timed-out ones in twelve port files under `crates/tod-core/src/ports/`. The run used cargo-mutants 27.1.0 with
-`.cargo/mutants.toml`, each mutant judged by the tests of `tod-core`. This entry gives each of the 57 its end: 31 have
-a case, 20 are equal builds, 2 are stated limits, and the 4 timed-out ones have the sentence of their loop. A row
+`.cargo/mutants.toml`, each mutant judged by the tests of `tod-core`. This entry gives each of the 57 its end: 32 have
+a case, 19 are equal builds, 2 are stated limits, and the 4 timed-out ones have the sentence of their loop. A row
 reads `line:column: change`, as the tool prints it at that commit. All 57 rows stood at this ticket's base
 `aa7b66c22500`, where the twelve files have the bytes of the run's commit. The record store's port has a ticket of
 its own.
 
-**The cases, 31 mutants.** Each case fails on a build with its mutant laid and passes on the code. The cases of a suite
-stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, the others in the port file's
-`mod tests`.
+**The cases, 32 mutants.** Each case fails on a build with its mutant laid and passes on the code. The integration
+cases stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`. The unit cases stand in each
+port file's `mod tests`, including the case that sets the private call counter at its boundary.
 
 - `BlobStore::get_within`, `51:28` with the guard as `true` and `51:47` as `>=`:
   `the_default_bounded_read_gives_the_bytes_from_a_bound_of_their_length_on` reads four bytes within 3, 4 and 5 through
@@ -26,8 +26,8 @@ stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, t
   `shared_suite_counts_the_deliveries_of_a_refused_race` requires the count 8 in the refusal's text.
 - `suite_arrivals` of `intake.rs`, `466:42` as `>>`, `466:49` as `&`, `471:14` as `!=` and `482:21` as `!=`:
   `conformance` compares the ids of the first five deliveries it built with `run` times 65,536 plus each draw, ahead of
-  its first push. The case `conformance::intake::in_memory` fails at that comparison. Behind this change every row of
-  `suite_arrivals` stands 19 lines lower, the equal build `466:49` as `^` among them.
+  its first push. It compares subjects, correlation and task separately. The case `conformance::intake::in_memory`
+  fails at that comparison. Every row of `suite_arrivals` stands 26 lines lower, including `466:49` as `^`.
 - `conformance` of `memory.rs`, `61:32` as `>>`, `68:39` as `&` and `69:40` as `&`: the suite compares its run id and its
   event id in the same way, and `conformance::memory::in_memory` fails there. Behind this change every row of
   `memory.rs` stands 2 lines lower. Both comparisons read values that the suite built, and they hold for every `run`:
@@ -40,7 +40,11 @@ stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, t
 - `Play::step`, `1023:35` as `||`: `suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation` takes the rule and
   then the expectation from a Bind, a Find and a Read step.
 - `Play::call`, `1052:44` as `>>`: `suite_draws_each_call_id_from_its_case_and_the_calls_ordinal` reads the ids in the
-  provider's log.
+  provider's log. For `1052:51` as `^`, `playback_keeps_the_case_bits_when_the_call_ordinal_reaches_bit_32`
+  sets the count to `2^32 - 1` at place 1, then makes one call. The code gives `2^32`; the mutant gives 0.
+  The case count is bounded, but the number of steps per case is not. At call `2^32 + 1` the unchanged suite
+  reuses the first request ID of case 1. The ignored test
+  `playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32` reproduces that separate defect.
 - `freshness_view`, `1493:5` as `None`, and `cover_view`, `1514:5` as `None`:
   `suite_refuses_a_view_that_holds_a_fixtures_token` plants the token in a `Behind` view and in a `Current` view, once in
   the cover of a Find and once in the content of a Read; the `Current` view of the Find stands under a `Part` cover.
@@ -50,7 +54,7 @@ stand in `crates/tod-core/tests/conformance.rs` and `conformance_controls.rs`, t
 - `conformance` of `search.rs`, `61:32` as `>>`: `suite_indexes_each_text_under_ids_drawn_from_its_run`.
 - `conformance` of `task_engine.rs`, `53:32` as `>>`: `suite_leaves_each_task_held_by_a_worker_drawn_from_its_run`.
 
-**The equal builds, 20 mutants.** Each reads `|` as `^` between a value shifted left and a draw that fits under the
+**The equal builds, 19 mutants.** Each reads `|` as `^` between a value shifted left and a draw that fits under the
 shift, so the operands share no bit and the two operators give one value. The configuration takes no entry and no
 skip attribute for them, by "Report equivalent mutants in the raw count". Both builds of each row were compared on
 two inputs. What each function sent to a recording adapter, or drew, was written down and sorted, and the two texts were
@@ -72,7 +76,6 @@ equal byte for byte. For a suite the inputs are the runs 1 and 2^64 - 1.
 | `search.rs` | `conformance` | 2 | `63:81`, `65:68` | the run is shifted by 16 bits, and the draws are 1 to 6 |
 | `task_engine.rs` | `conformance` | 1 | `55:51` | the run is shifted by 16 bits, and the draws are 1 to 3 |
 | `entropy.rs` | `InMemoryEntropy::next_u128` | 1 | `42:34` | the high half is shifted by 64 bits, and the low half is a `u64`; the inputs are the first 1,000 draws of the seeds 1 and 2^64 - 1 |
-| `retrieval.rs` | `Play::call` | 1 | `1052:51` | the place is shifted by 32 bits; `calls` is a `u128` that the type does not bound; a play counts its calls by one from 0 and ends far under 2^32; the inputs are the five calls of `find-hits` as case 1 and as case 65,535 of a set |
 
 Ticket 241's entry reads the row of `conformance_forward` as equal too.
 
