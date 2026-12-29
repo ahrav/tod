@@ -70,6 +70,8 @@ mod conformance {
 
         struct LongerAtTheBound {
             inner: InMemoryBlobStore,
+            /// `get_within` reports a `Within` blob as `Longer` when its length is exactly `under` bytes below `bound`.
+            under: u64,
         }
 
         impl BlobStore for LongerAtTheBound {
@@ -96,8 +98,8 @@ mod conformance {
                 bound: u64,
             ) -> Result<BoundedBlob, PortError> {
                 Ok(match self.inner.get_within(compartment, hash, bound)? {
-                    BoundedBlob::Within(bytes) if bytes.len() as u64 == bound => {
-                        BoundedBlob::Longer(bound)
+                    BoundedBlob::Within(bytes) if bytes.len() as u64 + self.under == bound => {
+                        BoundedBlob::Longer(bytes.len() as u64)
                     }
                     answer => answer,
                 })
@@ -108,6 +110,17 @@ mod conformance {
         fn suite_refuses_a_blob_of_exactly_the_bound_read_as_longer() {
             let store = LongerAtTheBound {
                 inner: InMemoryBlobStore::new(),
+                under: 0,
+            };
+            let rule = "a read within the blob's length or more answers its bytes";
+            refuses(rule, || conformance(&store, 1));
+        }
+
+        #[test]
+        fn suite_refuses_a_blob_one_byte_under_the_bound_read_as_longer() {
+            let store = LongerAtTheBound {
+                inner: InMemoryBlobStore::new(),
+                under: 1,
             };
             let rule = "a read within the blob's length or more answers its bytes";
             refuses(rule, || conformance(&store, 1));
@@ -259,6 +272,31 @@ mod conformance {
                 let (reference, observed) = (answer.reference().clone(), answer.observed());
                 let (window, revision) = (answer.window(), answer.revision().cloned());
                 Answer::part(reference, observed, freshness, window, revision, content)
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_part_that_holds_the_point_at_its_windows_end() {
+            let rule = "a part holds the points inside its stated window alone";
+            suite_over(rule, |inner, read| {
+                let answer = inner.read(read);
+                let freshness = match answer.cover() {
+                    Cover::Part(freshness) => freshness,
+                    Cover::Whole(_) | Cover::Denied | Cover::Unavailable => return answer,
+                };
+                let asked = read.window.expect("the suite reads a part of a window");
+                let (from, to) = (asked.from().as_millis(), asked.to().as_millis());
+                let window = |to| Window::new(asked.from(), Timestamp::from_millis(to));
+                // Under `Fault::InPart`, `asked` covers the first half of the window passed to `inner.read`.
+                let every_asked = inner.read(&Read {
+                    resource: read.resource.clone(),
+                    window: window(to + (to - from)),
+                });
+                let content = every_asked.content().cloned();
+                let content = content.expect("a part holds a content");
+                let (reference, observed) = (answer.reference().clone(), answer.observed());
+                let (stated, revision) = (window(to - 1), answer.revision().cloned());
+                Answer::part(reference, observed, freshness, stated, revision, content)
             });
         }
 
@@ -1113,6 +1151,66 @@ mod conformance {
         }
 
         #[test]
+        fn each_row_of_the_contracts_rule_table_gives_its_rules_sentence() {
+            let contract = crate::retrieval_set::directory().join("README.md");
+            let contract = std::fs::read_to_string(contract).expect("the contract reads");
+            let head = "| Rule word | Sentence |\n|---|---|\n";
+            let (_, table) = contract.split_once(head).expect("a table of the rules");
+            let mut seen = BTreeSet::new();
+            for line in table.lines().take_while(|line| line.starts_with('|')) {
+                let row = line.strip_prefix("| `");
+                let row = row.and_then(|row| row.strip_suffix(" |")?.split_once("` | "));
+                let (word, sentence) = row.expect("a row holds a word and a sentence");
+                let rule: Rule = serde_json::from_value(word.into()).expect(word);
+                assert_eq!(rule.sentence(), sentence, "{word}");
+                assert!(seen.insert(rule), "{word} has one row");
+            }
+            assert_eq!(seen.len(), 24, "the table names 24 rules");
+        }
+
+        #[test]
+        fn suite_refuses_a_view_that_holds_a_fixtures_token() {
+            const TOKEN: &str = "vexaqu7z";
+            fn token() -> tod_core::ports::retrieval::View {
+                tod_core::ports::retrieval::View::new(TOKEN).expect("a view")
+            }
+            let find: FindRule = |_, _, _, mut answer| {
+                if let FindAnswer::Found(found) = &mut answer {
+                    for cover in found.covers.values_mut() {
+                        if let Cover::Whole(Freshness::Behind(view)) = cover {
+                            *view = token();
+                        } else if let Cover::Part(freshness) = cover {
+                            *freshness = Freshness::Current(token());
+                        }
+                    }
+                }
+                answer
+            };
+            let read: ReadRule = |_, _, _, mut answer| {
+                if let ReadAnswer::Content(served) = &mut answer {
+                    served.freshness = match served.freshness {
+                        Freshness::Behind(_) => Freshness::Behind(token()),
+                        Freshness::Current(_) | Freshness::Unstated => Freshness::Current(token()),
+                    };
+                }
+                answer
+            };
+            let rule = "no key, revision, view, source name or binding id holds a fixture's token";
+            for (case, step) in [
+                ("find-stated-lag", "f2"),
+                ("find-source-in-part", "f2"),
+                ("read-content-behind", "r1"),
+                ("read-content", "r1"),
+            ] {
+                let set = only(FILES[1], Some(case));
+                assert!(set.tokens().contains(TOKEN), "the set holds the token");
+                refuses(&format!("{rule}: {} {case} {step}", FILES[1]), || {
+                    drop(conformance(&wrong(find, read), &set))
+                });
+            }
+        }
+
+        #[test]
         fn suite_refuses_a_hidden_entry_that_displaces_a_visible_one() {
             let set = only(FILES[2], None);
             let factory = wrong(hidden_displaces, reads);
@@ -1212,6 +1310,25 @@ mod conformance {
                 ),
                 || drop(conformance(&factory, &set)),
             );
+        }
+
+        #[test]
+        fn suite_refuses_a_call_step_that_lacks_its_rule_or_its_expectation() {
+            let form = "a step holds one of stage, bind, find and read, with the keys of its kind";
+            let plants: [Plant; 2] = [|step| step[0].rule = None, |step| step[0].expect = None];
+            for (case, step, nth) in [
+                ("bind-gives-a-binding", "b1", 0),
+                ("find-hits", "f1", 1),
+                ("read-content", "r1", 1),
+            ] {
+                for plant in plants {
+                    let mut set = only(FILES[1], Some(case));
+                    plant(&mut set.files[0].1.cases[0].steps[nth..]);
+                    refuses(&format!("{case} {step}: {form}"), || {
+                        drop(conformance(&Scripted::new(), &set))
+                    });
+                }
+            }
         }
 
         type Plant = fn(&mut [Step]);
