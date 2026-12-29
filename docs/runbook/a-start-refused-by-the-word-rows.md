@@ -594,7 +594,7 @@ took such a time as the earlier of the two (`systemd-analyze timestamp`; not pla
 lines with `-o short-iso`, and count only those from this start on. Where you cannot tell which they are, stop: such lines
 are no ground for step 6 and none for `systemctl reset-failed`.
 
-Where no such line stands and a line of the manager ends with
+Where the lines of this start hold no refusal and a line of the manager ends with
 `Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
 `Scheduled restart job`, the manager's texts for a process of the unit that ended with a failure and for a start by the
 restart policy (`systemd` 252; this look was not played).
@@ -604,10 +604,10 @@ restart policy (`systemd` 252; this look was not played).
   which a line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop,
   run no `systemctl reset-failed`, and hand these lines over.
 - **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
-  used the limit up stand ahead of `from`: the command above prints them with an earlier time as `from`. Where one of them
-  is neither a refused start that began this recovery nor a start of these steps, something that step 1 holds off started
-  the unit: hold it off first, and where you cannot find it, stop (not played). Then run `systemctl reset-failed <unit>`,
-  which sets the manager's count of its starts to zero (`systemctl(1)`), and take this
+  used the limit up stand ahead of `from`: the command above prints them with `-o short-iso` and an earlier time as `from`.
+  Where one of them is neither one of the refused starts that began this recovery nor a start of these steps, something that
+  step 1 holds off started the unit: hold it off first, and where you cannot find it, stop (not played). Then run
+  `systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this
   step again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that
   second start too hold no refusal and hold the same line of the manager, stop (not played).
 
