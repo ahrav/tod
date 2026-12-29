@@ -65,7 +65,7 @@ The page holds further rules, each with its reason. None rests on a played row:
 Two rules stand in fixed words:
 
 - No landed line prints a key or reads a sender's record, so at the compare of the senders' ids an operator stops and sends nothing again.
-- A root that the deployment leaves is kept aside with its unit stopped, and a delivery that it handled is sent to the other root only behind the compare, since there it is a second task.
+- A root that the deployment leaves is kept aside with its unit stopped, and a delivery that it handled is not sent to the other root, since there it is a second task: the compare is what tells such a delivery, and nothing is sent ahead of it.
 
 ## The landed sentences that the page rests on
 
