@@ -163,7 +163,7 @@ at no pass of point 5: the cure there holds the one start.
 
 Run the word by the path of `tod` that the copy page's point 3 asks for:
 
-    env -u TOD_FRONT_FOR tod status "$data"
+    env -u TOD_FRONT_FOR tod status "${data:?}"
 
 At status 0, read `paused` on the `status at_ms=` line first. At `paused=yes`, stop even if both counts are zero:
 a paused store claims no task (`claim`, `crates/tod-kernel/src/leases/mod.rs`), and a fresh root does not inherit the pause.
@@ -176,6 +176,10 @@ counts down.
 - **Status 0 with two numbers, one of them above 0:** the root is not drained, and the status alone does not tell it.
   Behind a stop ahead of the drain the word ended at status 0 while its counts summed to the acknowledged ids with no done
   task, 3, 2, 2 and 3 (played, 4 of 4). The transfer waits for 0 and 0.
+
+  The copy that points 3 and 4 took ahead of this read holds undone work: write it into the deployment's record as
+  discarded in the minute of this read, with the word's two counts. Step 6 may not lay it, and it stays under point 6's
+  sentence on each kept copy until "Cleanup" removes it on the recorded word of whoever owns the deployment.
 
   Take the cure, with each sender read as stopped and held off still:
   start the standing unit by step 7, to its second `healthy`; take points 3 and 4 again, and read this word again. Repeat
@@ -271,12 +275,14 @@ passed. It opens with five acts, in this order, with `data` still the recorded p
 3. **Each sender is stopped still.** No line: read by what the record names that each is stopped, that none ran since
    point 2, and that its hold stands until point 9. Where one ran, or you cannot tell, the compare counts no longer: stop.
 4. **What this start will receive,** read again on the new unit as point 1 has it.
-5. **The two acts of point 6,** each read as done, as the record names both. Stop where one does not hold.
+5. **The two acts of point 6,** each read as done, as the record names both. Take them here, directly ahead of that
+   read, by what the record names: what changes the user of `<root>` and of each kept copy, where point 6 asks it, and
+   what keeps the standing unit off at a boot. Stop where one does not hold.
 
 Then lift the hold of point 1 from the new unit, by what the record names, and run the commands of step 7 for it, with the
 names set again behind the start:
 
-    from=$(date '+%F %T') && echo "$from" && systemctl start <the new unit>
+    from=$(date -u '+%F %T UTC') && echo "$from" && systemctl start <the new unit>
 
 Write the time down. `systemctl start` ended at status 0 at a refused start too (played), so its status says nothing of
 the start. Then set the names for `<new>`:
@@ -303,7 +309,7 @@ other reading means. At the reason `gate` it leaves the unit as it runs.
 alone and reads healthy too, and `health.json` does not tell the two apart. Take step 1 on the new unit. Then run the
 word, by the path of the `tod` that this unit starts, as the record names it:
 
-    env -u TOD_FRONT_FOR tod status "$data"
+    env -u TOD_FRONT_FOR tod status "${data:?}"
 
 Good end: status 0 with a line that opens with `source=triage`. The word prints a line for each source (`fleet`,
 `crates/tod/src/render.rs`), and a start lays that source under a cap alone (`build`, `crates/tod/src/serve/setup.rs`). It
@@ -314,6 +320,10 @@ there and stop, since a configured start refuses that root (row 1). At any other
 The line tells the mode alone, and the value of no name. The word prints no cap, and act 4 tells what the unit was to
 receive at the time of that read alone. Where that read was not taken, or this root turns out to hold another cap, send
 nothing there and stop: a later try takes another root.
+
+The play at `6df62ae314a5` typed the word's command with `"$data"` and the start line with `date '+%F %T'`: with `data`
+set both forms of the word's command run the same command, and the form with `date -u` reads the same window on a host in
+another zone too (step 7, not played at a start).
 
 **A refused start or a stop.** Behind a refused start, and at each stop behind the lift of the hold, take step 1 on the
 new unit. Lay its hold of point 1 again and read it as standing, whichever root is to serve. At `gate` while the process
@@ -353,6 +363,10 @@ page of its own, where the list of `README.md` holds it.
 - **The units of a region.** A set sent again met about 32 calls a region in one window of 105 s (`WINDOW_MS`,
   `crates/tod/src/serve/agent.rs`), at `TOD_REGION_UNITS` of 100,000 with two regions, and the sessions past them ended
   with no result (played, one row: one host, one setting and one size of a call; no bound).
+
+**The end.** The transfer ends with `<new>` serving and the standing unit stopped under its hold: write the minute, and
+what each sender was given, into the deployment's record. Point 10 reads the configured root from then on, and "Cleanup"
+waits for the recorded word of whoever owns the deployment.
 
 ## 10. Reading a configured root, with no step
 
@@ -419,7 +433,8 @@ taken out starts unconfigured and needs none of it.
 | 3 | `tod serve: stores: <data>/records: TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` | a start with no configuration, or under another cap, on a configured root | step 1; the root serves under its first cap alone, `<cap>`, by the act below; the page of the way back, where the list of `README.md` holds it |
 | 4 | `tod serve: agent: <NAME>: absent`, the same with `outside its form`, and `tod serve: agent: the feature agent: absent from this build` | a name of the nine, `TOD_PROJECTS` with none of the nine, or the build | step 1; the act below, by the unit that was refused |
 
-- **Row 1** (`capped`, `crates/tod/src/serve/wire.rs`). Read in the deployment's record which root is to serve, and stop
+- **Row 1** (`capped`, `crates/tod/src/serve/wire.rs`). Where the refused unit is that of a copy, lay its hold first, as
+  point 1 has it, since the next sentence can stop. Read in the deployment's record which root is to serve, and stop
   where it does not say or names another than `<root>`. Where the refused unit is that of `<root>`, take the nine names
   out of its lines, and `TOD_PROJECTS` where it is set. A name with an empty value is still set (`judged`,
   `crates/tod/src/serve/agent.rs`), so the name itself has to go, and the line of a build without the feature `agent`
@@ -445,8 +460,9 @@ taken out starts unconfigured and needs none of it.
     line holds `unread` for `<cap>`, stop. Another cap needs another fresh root.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure was not played.
-- **Row 4** (`crates/tod/src/serve/agent.rs`) is read in the code, in the names' file and in three landed cases, and was
-  not played: `a_needed_name_that_is_absent_beside_a_set_one_ends_the_start_with_its_line` and
+- **Row 4** (`crates/tod/src/serve/agent.rs`). Two of its lines read as quoted in the play at `6df62ae314a5`, and its
+  cures were not played. It is read in the code, in the names' file and in three landed cases:
+  `a_needed_name_that_is_absent_beside_a_set_one_ends_the_start_with_its_line` and
   `a_value_outside_its_form_ends_the_start_with_its_line` (`crates/tod/tests/start/configuration.rs`), and
   `a_build_without_the_feature_refuses_a_start_that_names_the_agent` (`crates/tod/tests/agent_absent.rs`). Behind step 1
   read in the deployment's record which unit was refused and which root is to serve. Stop where it does not say, or where
@@ -502,13 +518,24 @@ them:
   - Two plays, paused ahead of step 7: no call in 40 s.
   - One play: `tod resume` behind that pause ran the two sessions again.
 
-**Not played:** the page as worded; the compare by a landed word; a session's unit; a real provider, agent or sender;
-the default build's binary as the standing service; the system's manager; a read of the holders with root's rights; a
-boot. Of this page's own acts these have no row in that play either, and the list names the main ones alone:
+*The second play:* an outside play of this page on 29 December 2026 at `6df62ae314a5`, one run a row, on one host with
+XFS and with no root's rights. It ran the release build with the feature `agent` of the merge base `1fd9b06ac0a4` in two
+units of the user's manager with `Restart=on-failure`. The repository's test agent ran each session with no unit, beside
+a stand-in provider.
+
+- **The acts.** 166: 143 at the good end, 23 at another end that the page words.
+- **The way out,** points 1 to 9, with point 7 passed by the play's own read of both roots: a configured start that read
+  `healthy` twice, with the line `source=triage`.
+- **An early stop:** the word read `pending=889` at status 0, and one repeat of the cure read 0 and 0.
+- **The refusals:** rows 1 to 3 and two lines of row 4, each line as quoted.
+
+**Not played:** the compare by a landed word; a session's unit; a real provider, agent or sender; the default build's
+binary as the standing service; the system's manager; a read of the holders with root's rights; a boot. Of this page's
+own acts the rows of neither play name these, and the list names the main ones alone:
 
 - the stops of points 1, 2 and 4 to 8, and the checks of `new` against `<root>` and for `var`;
 - each hold of a unit or of a sender, with its read and its lift, and the read of what a start will receive;
-- the reads of `health.json` and of the start lines in points 1, 3 and 8, and the read of `source=triage`;
+- the reads of `health.json` and of the start lines in points 1, 3 and 8;
 - the way back to `<root>` behind a refused first start, and a later try;
 - a held id kept out of what a sender sends;
 - the user or the place of a copy or of a directory beside `<data>`, changed or taken back;
