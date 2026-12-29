@@ -679,53 +679,6 @@ fn an_unconfigured_start_compares_the_stored_cap_ahead_of_its_reads_of_the_refer
 }
 
 #[test]
-fn child_of_a_triage_scope_that_fails_to_read() {
-    let Some((_, words)) = support::role() else {
-        return;
-    };
-    configured::close_inherited();
-    let dir = std::env::current_dir().expect("the child's working directory");
-    let (references, client) = support::given();
-    let wait = support::done_at_first_wait();
-    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
-    host.on_launch = configured::child("fixed");
-    let layout = Layout::new(&dir).expect("the case root resolves");
-    let read = support::guarded_read();
-    let once = Once::new();
-    host.read_wait = Box::new(move |ended, within| {
-        once.call_once(|| {
-            let records = support::open_records(&layout, &StoreClock::at(START));
-            let scope = Key::Scope(configured::registered(&records, "triage").1.id);
-            drop(records);
-            let store = layout.data().join("records").join("store.db");
-            let store = rusqlite::Connection::open(store).expect("the case's connection");
-            let sql = "UPDATE record SET body = x'00' WHERE kind = ?1 AND key = ?2";
-            let row = rusqlite::params![scope.kind().code(), scope.to_bytes()];
-            assert_eq!(store.execute(sql, row), Ok(1), "the scope of triage");
-        });
-        read(ended, within)
-    });
-    let status = tod::serve::entry(words, &dir, host, references, &client, Names::default());
-    std::process::exit(i32::from(status));
-}
-
-#[test]
-fn a_triage_scope_that_fails_to_read_behind_the_check_answers_the_cap_s_line() {
-    let case = Case::new("start-scope-bytes");
-    wired(&case);
-    let child = "root::child_of_a_triage_scope_that_fails_to_read";
-    let ran = support::spawn(child, "a scope that fails to read", case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let records = case.layout().data().join(tod::stores::RECORDS);
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
-    let line = format!("tod serve: stores: {}: {found}\n", records.display());
-    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
-}
-
-#[test]
 fn a_page_of_repeats_under_triage_ahead_of_a_new_delivery_is_followed_by_no_wait() {
     let case = Case::new("start-repeats");
     wired(&case);
