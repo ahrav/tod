@@ -95,7 +95,13 @@ pub struct Spooled {
     pub records_layout: i64,
 }
 
-pub type Projects = Option<(Vec<(String, Spooled)>, Vec<String>)>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub named: Vec<(String, Spooled)>,
+    pub spend_lines: Vec<String>,
+}
+
+pub type Projects = Option<Listing>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LastWord {
@@ -226,12 +232,12 @@ fn status(
 ) -> Result<(), Failure> {
     let unread = || failure("the status read failed");
     let read = || kernel.status().map_err(|_| unread());
-    let (projects, spends) = projects.as_ref().ok_or_else(unread)?;
+    let listing = projects.as_ref().ok_or_else(unread)?;
     let mut raised = true;
     let (sources, triage) = (read()?.sources, Source::Triage.id());
     let configured = beside.spooled.is_some() && sources.iter().any(|one| one.source == triage);
     let of_project = |source: &SourceId| {
-        let mut named = projects.iter();
+        let mut named = listing.named.iter();
         named.any(|(_, spooled)| spooled.source == source.as_str())
     };
     let watched = |source: &SourceId| !configured || *source == triage || of_project(source);
@@ -253,11 +259,11 @@ fn status(
             render::spool(spooled, position, fleet.at)
         };
         lines.push(line(spooled));
-        for (name, spooled) in projects {
+        for (name, spooled) in &listing.named {
             lines.push(format!("{} project={name}", line(spooled)));
         }
         lines.push(render::store(spooled.form_level, spooled.records_layout));
-        lines.extend(spends.iter().cloned());
+        lines.extend(listing.spend_lines.iter().cloned());
     }
     if let Some(word) = &beside.service {
         lines.push(render::service(word, host));

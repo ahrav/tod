@@ -5,8 +5,8 @@ use tod_intake_spool::IntakeSpool;
 
 use super::health::Failure;
 use super::run::POSITIONS;
-use super::setup::{read_root_of, source};
-use crate::operator::{Projects, Spooled};
+use super::setup::source;
+use crate::operator::{Listing, Projects, Spooled};
 use crate::triage::projects::alias;
 use crate::triage::route::Source;
 
@@ -44,17 +44,18 @@ pub fn projects(
     spool: &IntakeSpool,
     failure: impl Fn(&SourceId) -> Failure,
 ) -> Projects {
-    let (listed, triage) = (super::projects::admitted(records)?, Source::Triage.id());
-    let named = listed.named()?;
-    let root = read_root_of(records, &triage).ok()?;
-    let root = root.map(|(_, root)| spend(records, &triage, &root));
+    let listed = super::projects::admitted(records).filter(|listed| !listed.root_unread)?;
+    let (named, triage) = (listed.named()?, Source::Triage.id());
+    let root = listed.root.as_ref();
+    let root = root.map(|root| spend(records, &triage, root));
     let own = listed.stored.iter().map(|(cursor, scope)| {
         let line = spend(records, &cursor.source, scope)?;
         Some(format!("{line} project={}", alias(scope)?))
     });
-    let spends = root.into_iter().chain(own).collect::<Option<_>>()?;
+    let spend_lines = root.into_iter().chain(own).collect::<Option<_>>()?;
     let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
-    Some((named.into_iter().map(read).collect(), spends))
+    let named = named.into_iter().map(read).collect();
+    Some(Listing { named, spend_lines })
 }
 
 /// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.

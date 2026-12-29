@@ -945,35 +945,56 @@ fn a_read_that_fails_at_any_place_leaves_every_spend_line_as_stored_or_ends_the_
     let case = crate::stores::Scratch::new(place, "projects-spends").expect("a directory");
     let dir = case.path().join("spool");
     let spool = IntakeSpool::create(&dir, at).expect("a spool");
-    for (stored, gets) in [(&[][..], 5), (&[A, B][..], 9)] {
+    for (stored, gets) in [(&[][..], 3), (&[A, B][..], 7)] {
         let root = Root::new();
         plant_intake(&root);
         assert_eq!(root.gain(stored).0, Ok(()));
-        let ids = stored.iter().map(|(name, _)| root.project(name).0.id);
-        for id in ids.chain([root.id]) {
-            let mut row = Spend::new(id, CompartmentId::of(root.id), at);
+        let own = |&(name, share): &(&str, u64)| {
+            let id = root.project(name).0.id;
+            (label(name), id, share, format!(" project={name}"))
+        };
+        let mut scopes: Vec<_> = stored.iter().map(own).collect();
+        scopes.sort_unstable();
+        scopes.insert(0, ("triage".to_owned(), root.id, CAP, String::new()));
+        for (_, id, ..) in &scopes {
+            let mut row = Spend::new(*id, CompartmentId::of(root.id), at);
             row.settled = cost(7);
+            let hold = CorrelationId::mint(at, 3).expect("an id");
+            row.holds.push(Hold::new(hold, cost(2), at));
             let put = Transaction::new().put(Record::Spend(row), Expect::Absent);
             root.family.record_store().commit(put).expect("a row");
         }
+        let lines = scopes.iter().map(|(source, id, cap, end)| {
+            format!(
+                "spend source={source} scope={id} settled_billionths=7 reserved_billionths=2 \
+                 cap_billionths={cap}{end}"
+            )
+        });
+        let want = Some(lines.collect::<Vec<_>>());
         let listed = |fault: Fault| {
             let rig = counting(&root, fault);
             let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
             let failure = |_: &SourceId| (None, None);
             let listed = crate::serve::status::projects(&*ports.record_store, &spool, failure);
-            let spends = listed.map(|(_, spends)| spends);
+            let spends = listed.map(|listing| listing.spend_lines);
             (spends, rig.calls.load(Ordering::SeqCst))
         };
         for (method, calls) in [(Method::Get, gets), (Method::RecordsWith, 1)] {
             let (whole, read) = listed((method, 0, Grant::Proceed));
             assert_eq!(read, calls, "{method:?} over {stored:?}");
-            let lines = whole.as_deref().expect("the lines");
-            let settled = |line: &&String| line.contains(" settled_billionths=7 ");
-            assert_eq!(lines.iter().filter(settled).count(), 1 + stored.len());
+            assert_eq!(whole, want);
             for at in 1..=calls {
                 let (answer, _) = listed((method, at, Grant::FailBefore));
                 assert!(answer.is_none() || answer == whole, "{method:?} {at}");
             }
+        }
+        if let [(first, _), (second, _)] = stored {
+            let (first, mut second) = (root.project(first).0, root.project(second).0);
+            assert_ne!(first.id, second.id);
+            second.aliases = first.aliases;
+            replace_scope(&root, second);
+            let (answer, _) = listed((Method::Get, 0, Grant::Proceed));
+            assert_eq!(answer, None, "two scopes under one name");
         }
     }
     drop(spool);

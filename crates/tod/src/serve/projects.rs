@@ -11,7 +11,7 @@ use tod_core::records::{
     SourceCursor, SourceId, Timestamp,
 };
 
-use super::setup::{STALE_AFTER_MS, root_of};
+use super::setup::{STALE_AFTER_MS, read_root_of};
 pub use crate::triage::projects::label;
 use crate::triage::projects::{CURSORS, alias, named, push_hex};
 pub(super) use crate::triage::projects::{MOST, landed};
@@ -85,7 +85,9 @@ pub(super) type Roster = Vec<(String, SourceId)>;
 
 #[derive(Default)]
 pub(super) struct Listed {
-    root: Option<Scope>,
+    pub root: Option<Scope>,
+    /// `true` where the read of the root failed. `root` is then `None`.
+    pub root_unread: bool,
     pub sound: bool,
     pub stored: Vec<(SourceCursor, Scope)>,
     pub others: Vec<SourceId>,
@@ -162,7 +164,9 @@ fn source(name: &str) -> SourceId {
 pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     let page = records.records_with(&IndexEntry::Source, None, CURSORS);
     let landed = landed();
-    let triage = root_of(records, &landed[1]).map(|(_, root)| root);
+    let triage = read_root_of(records, &landed[1]);
+    let root_unread = triage.is_err();
+    let triage = triage.ok().flatten().map(|(_, root)| root);
     let child = |scope: &Scope| {
         triage
             .as_ref()
@@ -187,6 +191,7 @@ pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     Some(Listed {
         sound: stored.iter().all(holds),
         root: triage,
+        root_unread,
         stored,
         others,
     })

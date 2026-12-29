@@ -1512,6 +1512,8 @@ fn a_spend_row_that_does_not_read_or_passes_the_range_ends_both_roads_with_the_l
     let root = service.case.root();
     let status = configured::entry(root, host, &client.program(), names(BOTH));
     assert_eq!(status, 1, "the loop ends at the store's fault");
+    let health = support::status(&service.case.layout());
+    assert_eq!(health, support::unhealthy("stores"));
     client.finish();
     assert_eq!(word_lines(&service, "status"), ended, "the damaged row");
     service.finish();
@@ -1544,11 +1546,14 @@ fn a_call_denied_at_a_project_s_share_lists_its_alert_on_both_roads_until_its_sc
     let seen: Vec<_> = seen.iter().map(|lines| budget_alerts(lines)).collect();
     assert_eq!(seen, [vec![], vec![line.as_str()]], "the operator's road");
     for word in ["a first word", "a second word"] {
-        let (_, lines, _) = word_lines(&service, "status");
+        let (code, lines, err) = word_lines(&service, "status");
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{word}");
         assert_eq!(budget_alerts(&lines), [line.as_str()], "{word}");
     }
     put(&service.records(), Record::Scope(own));
-    let (_, lines, _) = word_lines(&service, "status");
+    let (code, lines, err) = word_lines(&service, "status");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(behind_store(&lines).len(), 4, "the word printed its lines");
     assert_eq!(budget_alerts(&lines), [""; 0], "a new version of the row");
     service.finish();
 }

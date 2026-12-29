@@ -8,6 +8,7 @@ use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
+use crate::spend::budget_alert;
 use crate::{Kernel, KernelError, advances, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
@@ -173,11 +174,7 @@ impl Kernel {
             if let Some((scope, version)) = chain.chain.iter().flatten().next()
                 && seen.insert(scope.id)
             {
-                alerts.push(Alert::Budget {
-                    scope: scope.id,
-                    onset: scope.created_at,
-                    version: *version,
-                });
+                alerts.push(budget_alert(scope, *version));
             }
             sources.push(SourceStatus::new(source, state, health));
         }

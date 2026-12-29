@@ -307,6 +307,15 @@ mod budget_alerts {
         let (lease, child) = world.rig.leased_apart();
         denied(&world, &lease);
         assert_eq!(world.status().alerts, [], "no source names the child");
+        let below = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        let row = world
+            .rig
+            .scope_record(below, Some(child), &[world.rig.scope]);
+        world.rig.put(Record::Scope(row));
+        let lower = world.source("below", below);
+        let status = world.status();
+        assert_eq!(status.alerts, [], "a source of a scope below the child");
+        assert_eq!(find(&status, &lower).state, SourceState::Quiet);
         let under = world.source("under", child);
         let budget = StandingAlert::new(alert(&world, child), true);
         assert_eq!(world.status().alerts, [budget]);

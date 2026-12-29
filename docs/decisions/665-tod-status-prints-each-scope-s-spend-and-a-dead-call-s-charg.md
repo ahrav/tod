@@ -2,10 +2,11 @@
 Area: Service
 
 Ticket 665, an addition to the first deployment's service under issue #209. The stored cap of a scope is the deployment's
-bound on money, and until now no word of the binary printed what a scope had spent, what its calls reserve or its cap. A
-call denied at a cap raised a stored note that no word listed. A call that a kill cut was charged whole at a later start
-with no trace entry, so the record lacked what the row charged. `tod status` now prints the figures and the alert, and the
-settle of such a call writes one entry. No charge changes, no cap is written, and no stored form changes.
+bound on money. Until now no operator's word printed what a scope had spent, what its calls reserve or its cap. The refusal
+lines of a start alone printed a stored cap, and one of them the root's spend and holds as one sum. A call denied at a cap
+raised a stored note that no word listed. A call that a kill cut was charged whole at a later start with no trace entry, so
+the record lacked what the row charged. `tod status` now prints the figures and the alert, and the settle of such a call
+writes one entry. No charge changes, no cap is written, and no stored form changes.
 
 *The root* is the triage root, the scope of the source `triage`. *A project* is a scope below it whose cap is its share.
 *A row* is a scope's `Spend` record.
@@ -30,11 +31,12 @@ spend source=<label> scope=<scope id> settled_billionths=<n> reserved_billionths
 - `<scope id>` is the text of 32 hexadecimal digits that a budget alert's line prints as its subject.
 - A root with no `triage` pair prints none of them, and so does a root that no service made. Every landed line keeps its
   bytes and its place. At the operator endpoint a damaged store whose `triage` cursor names no sound root scope, and which
-  holds no project, counts as a root with no pair. On a stopped root the judgment of the root refuses such a store, and the
-  word prints nothing.
+  holds no project, counts as a root with no pair. On a stopped root the judgment of the root refuses such a store: the word
+  ends at status 1 with `tod status: the stores did not open: <refusal>` on standard error and nothing on standard output.
 - A read of a row that fails, and a row whose spend and holds sum past the range of an unsigned 64-bit integer, end the word
-  with `tod status: the status read failed` at status 1 and nothing on standard output. A project that does not read, or a
-  failed read of the root's cursor or scope, ends it in the same way.
+  with `tod status: the status read failed` at status 1 and nothing on standard output. At the operator endpoint a project
+  that does not read, or a failed read of the root's cursor or scope, ends it in the same way. On a stopped root the judgment
+  of the root runs first, and it can refuse such a store with its own line, as above.
 - The rows are read one after the other, so the lines are of no single state of the store. Each line's spend and reserved
   sum come from one read of one row.
 
@@ -47,9 +49,10 @@ answer the spend has risen by the charge.
 operator endpoint (`218-a-managed-front-names-the-caller-and-the-gate-authenticates.md`). A line holds no account, no
 provider and no path.
 
-**What the word reads more.** `serve::status::projects` makes two gets for the `triage` pair, or one where no cursor of that
-source stands, and one get for each printed line. Each of the two `Kernel::status` calls of the word gets one note for each
-scope that a source cursor names. A root with two projects takes 13 further gets. No pass of the service's loop calls either.
+**What the word reads more.** `serve::status::projects` makes one get for each printed line. It takes the root from the
+listing's own read of the `triage` pair. Each of the two `Kernel::status` calls of the word gets one note for each scope that
+a source cursor names. A root with two projects takes 11 further gets. No pass of the service's loop calls either, and none
+of the six measures runs the word, so none of them reads this cost.
 
 ## The health document gains nothing
 
@@ -114,6 +117,11 @@ at the version read, under the starting lease's fence, and one `TraceEntry` unde
   (`acceptance::p5::a_first_worker_that_settles_behind_the_bound_changes_no_charge`).
 - **The payload is the class word and no more.** The kernel knows of the call that no end is stored, which is the class
   `unknown`. It holds no provider's code.
+- **What the pass compares.** It reads the call's `request` entry and its three end ids ahead of the commit, and it compares
+  the task, the run and the kind of each with the dead call. The commit checks none of these ids. The pass compares neither
+  the scope of the `request` entry with the settled row's nor its compartment with the owner task's. No verb of the kernel
+  moves a task to another scope or compartment, so a store in which they differ is damaged. There the row is charged as
+  before, and the entry stands where the `request` entry says.
 - No other settle gains an entry, and `Kernel::settle_applied`, `Spend::settle` and a call's own end commit stand as they
   were.
 
@@ -129,7 +137,10 @@ of its dead call. The sums still differ in five cases:
 - **The settle alone** of the last road. The row stands above the record by the charge.
 - **A first worker's late answer beside the dead call's entry,** with two workers on one store. The row holds the reservation
   once. The record holds it and the late end's cost, which is the reservation again where that end is a `server` or
-  `unknown` fault. A reader counts the entry alone for a call whose `request` such an entry names as its input.
+  `unknown` fault. A reader counts the entry alone for a call whose `request` such an entry names as its input. The end can
+  also come first: where it commits alone, by the table of file 563, between the pass's read of its id and the settle's
+  commit, the settle still applies and the same two entries stand. The row is then charged the reservation, as it was ahead
+  of this change.
 - **A dead hold whose position the run's next call took.** A start charges it the cost of that call's end entry, at most its
   own amount, so the row stands above the record by that charge.
 - **A dead hold that an earlier build settled at the bound.** The row stands above the record by its amount.
@@ -149,7 +160,11 @@ of its dead call. The sums still differ in five cases:
 - **A damaged row is met at the question.** The endpoint reads through the loop's own store handle, and a handle that met a
   damaged page or record keeps that fault. So the first `status` over a damaged spend row ends with the failed read, and the
   loop then ends the service `unhealthy` with `stores`, as it does behind each damaged row that it or an endpoint reads.
-  Ahead of this change such a row was met at the scope's next call or run start.
+  Ahead of this change such a row was met at the scope's next call or run start, and the root's row also at a start of the
+  service that gains a project.
+- **The lines judge a row by its form alone.** The listing reads one page of 11 source cursors, as the `spool` lines do, and a
+  start refuses a root with more than 8 projects. A spend row in another compartment than its scope's is printed as it
+  stands, where `Kernel::reserve_spend` refuses each call of that scope.
 
 ## The sentences this file ends or narrows
 
@@ -195,6 +210,23 @@ In `79-what-a-verb-puts-notes-trace-entries-and-the-spend-row-and-n.md`:
   entries (the trace verbs) and the spend row (`reserve_spend` and `settle_spend`), and no verb puts a `Scope`." The pass of a
   run's start puts a trace entry too, beside the spend row that it settles at the bound. No verb puts a `Scope`, as before.
 
+In `190-what-the-level-2-fields-of-event-and-traceentry-mean.md`:
+
+- "The kernel's verbs store each trace entry with its level 2 fields as `TraceEntry::new` sets them, `Cause::Unrecorded`,
+  empty `inputs` and no `outcome` among them; the trace writer copies `model_version` and `instruction_version` from the
+  trace context." File 205 narrowed it to the entries of a run. It holds for each of them but the entry of a dead call, whose
+  `inputs` holds one key and which copies the two versions from the call's `request` entry.
+
+In `205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md`:
+
+- "That sentence now holds for the entries of a run; the entries of the causal path that `bind` and an outcome's commit write
+  set `cause`, `inputs` and `outcome` as "What each commit puts" states." The entry of a dead call is an entry of a run, and
+  its `inputs` holds the key of the call's `request` entry. Its `cause` and `outcome` are those of that `request` entry, which
+  the kernel writes with `Cause::Unrecorded` and no `outcome`.
+- "`begin_run`, `model_call` and the two host calls of the kernel's trace module (`record_trace`, `record_model_request`) put
+  the entries of a run, as the entries of ticket 80 state, and keep them as they were; the crate summary points to this entry
+  for the entries of the causal path." The pass of a run's start puts one more entry of a run, the `fault` of a dead call.
+
 In `241-a-dead-run-s-hold-is-left-standing.md`:
 
 - "So a reader classes a dead call from the trace alone: a `request` entry with no terminal entry may have been sent and
@@ -234,7 +266,8 @@ In `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`:
   settled at the bound.
 - "A hold that the pass goes to settle adds a read of the row, and a commit where it is settled." At the bound each plan also
   makes a put of the blob store, a reading of the worker's clock, one draw and a reading of the store's clock. No run
-  of the simulation makes a provider call, so its count of a start stands.
+  of the simulation makes a provider call, so its count of a start stands. The measure `cost_per_accepted_report` runs the
+  pass at each run's start and leaves no hold for it, so none of the six measures runs a settle at the bound.
 - "A first worker that settles behind the bound finds no matching hold and changes nothing." It holds of the row. The record
   then holds the late end beside the dead call's entry, the third case of "The two sums".
 
@@ -266,16 +299,21 @@ In `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
 - "A line can stand ahead of its operation's confirmation, and its task can be paid again behind the line." The figure can
   also rise by the reservation of a call that a kill cut, once a start of the scope settles it.
 
+In `583-a-whole-copy-of-the-data-directory-is-taken-with-the-service.md`:
+
+- "The entry has an operator drain a scope's holds on the earlier build, and no command of `tod` settles a hold or reads one."
+  Its last words end: `tod status` reads the holds of a row and prints their sum. No command settles a hold.
+
 In `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`:
 
 - The row of the table under "The readers of a source": "`tod status` and the operator's `status`", "raise and show each
   project's alerts, and print one further `spool` line for each project, which ends with `project=<name>`". They also print one
   `spend` line for each project, with the same ending.
 - "`operator::run_over` takes the projects with the readings of their sources. `None` says that the stored projects did not
-  read, and an empty list says that the root holds none." It takes a pair: that list, and the `spend` lines. `None` also says
-  that a row of the lines did not read.
+  read, and an empty list says that the root holds none." It takes an `operator::Listing`: `named` is that list, and
+  `spend_lines` holds the `spend` lines. `None` also says that a row of the lines did not read.
 - "`status` alone reads that argument, and it prints a project's line only where `Beside::spooled` is set. `run_with` passes the
-  empty list, so on a root with projects it prints no project's `spool` line." It passes two empty lists, so it prints no
+  empty list, so on a root with projects it prints no project's `spool` line." It passes an empty `Listing`, so it prints no
   `spend` line either.
 
 In `607-each-judgment-names-its-task-s-project-and-the-projects-whos.md`:
@@ -304,17 +342,21 @@ This change writes no page of `docs/runbook/`. A later ticket of its pages takes
   opens, and the page's lines say on which refused roots no word is run.
 - `a-first-configured-start-on-a-fresh-root.md`, point 10: "**Alerts** are read beside a running service at the operator's
   endpoint." It stands, and a budget alert is among them. No page names that alert yet.
+- `a-first-start-that-raises-the-record-store.md`, step 1: "No command of `tod` makes that call or reads a row's holds (`Line`,
+  `crates/tod/src/cli.rs`), so these lines give none." Its first half stands. `tod status` reads a row's holds and prints
+  their sum as `reserved_billionths=`.
 
 ## The cases
 
 - `dead_holds` of `crates/tod-kernel/tests/acceptance_p5_takeover.rs` holds the entry member by member with a kill at its
-  commit, the four roads that gain none, a failed put, a failed clock and a refused fence, a row that moved, two holds at one
-  position, a settle by another task's start, and the sum over a scope.
+  commit, the four roads that gain none, a failed put, a failed clock and a refused fence, a commit whose reply was lost, a
+  row that moved, a hold that is gone at the plan, two holds at one position, a settle by another task's start, and the sum
+  over a scope.
 - `budget_alerts` of `crates/tod-kernel/tests/acceptance_p8_status.rs` holds where the alert is listed and where it is not.
 - `crates/tod/tests/start/intake_paths.rs` holds the lines on both roads, a call held open by the client, rows that do not
   read, a call denied at a share, and a root with no `triage` pair.
-- `serve::projects::tests` fails each read of the listing in turn, over a root with no project and one with two, and counts
-  the reads.
+- `serve::projects::tests` compares the lines to the byte in the default build, fails each read of the listing in turn over a
+  root with no project and one with two, counts the reads, and gives no list where two scopes carry one name.
 
 No case stands under a judged prefix. One landed case changed: `the_word_status_lists_each_project_of_a_stopped_root_and_raises_its_alert`
 of `crates/tod/tests/start/projects.rs` counts four lines with a project's label, where it counted three.
@@ -324,11 +366,11 @@ of `crates/tod/tests/start/projects.rs` counts four lines with a project's label
 The builders' comment check refused the wordings of four comments, so this entry holds what they leave out.
 
 - `Kernel::status`: `alerts` holds a source's budget alert behind its old work, where the note stands, and once for each scope.
-- `operator::Projects`: the first list pairs each project's name with its source reading. The second holds the `spend` lines,
-  which `status` prints where `Beside::spooled` is set. `None` ends the word with `the status read failed`.
+- `operator::Listing`: `named` pairs each project's name with its source reading. `spend_lines` holds the `spend` lines, which
+  `status` prints where `Beside::spooled` is set. `None` in its place ends the word with `the status read failed`.
 - `Kernel::clear_dead_holds`: a failed put of the class word ends the pass, as a failed read or commit does.
-- `serve::status::projects` reads the root by `read_root_of` behind the listing's own read of it. The listing takes a failed
-  read of the root for an absent one, which would leave out the root's line with status 0 on a root with no project.
+- `serve::status::projects` gives no list where `Listed::root_unread` is set. The other readers of the listing take a failed
+  read of the root for an absent one. In the word that would leave out the root's line at status 0 on a root with no project.
 
 ## The ruling
 
