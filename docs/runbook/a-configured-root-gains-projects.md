@@ -36,8 +36,8 @@ the price of what the root accepted, reported and spent since.
 `<owner>/<name>:<share>:<word>` (`judged`, `crates/tod/src/serve/projects.rs`):
 
 - `<owner>` and `<name>` are 1 to 100 bytes each of ASCII letters, digits, `-`, `_` and `.`.
-- `<share>` is in billionths of a dollar: a whole number from 1, with no sign or leading zero. All shares sum to at most
-  `<cap>` less what the triage root, the scope of the source `triage`, has spent and reserved. What prints it: no line.
+- `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. All shares sum to at most
+  `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. What prints it now: no line.
 - `<word>` is 1 to 64 bytes of lowercase letters, digits and `-`, and `/v1/intake/<word>` is that project's path. With
   two entries or more at most one has no word, and its path is `/v1/intake`.
 
@@ -48,7 +48,7 @@ and the line `TOD_PROJECTS lacks <entries>, which the root holds` prints it as `
 a word, since none is stored. Type each entry once, and compare it with the repository's own name, letter for letter and
 case for case. What sets the value in the unit's lines: no line. Set it behind point 4 alone, since any start with it
 gains the project. Where that changes the unit's own file, "The host's readings" of the first start's page are owed
-again ahead of point 5.
+again ahead of step 7.
 
 ## 3. The senders stopped, and the drain
 
@@ -71,7 +71,7 @@ the value; compare it by "What a start will receive"; take step 7. Good end: sta
 unit again. The first six open with `tod serve: agent: TOD_PROJECTS: ` and come ahead of any path, so `health.json` is
 of an earlier start. The others open with `tod serve: stores: <data>/records: ` and come behind the bind of the
 listener, so `health.json` is of this start: `unhealthy` with the reason `stores` (`wire`,
-`crates/tod/src/serve/wire.rs`; `served`, `crates/tod/src/serve.rs`). At each of them first compare the share and the
+`crates/tod/src/serve/wire.rs`; `served`, `crates/tod/src/serve.rs`). At each refusal first compare the share and the
 word of each stored project with the value ahead of the change, and change a new entry only where those are right.
 
 | The rest of the line | The act |
@@ -87,11 +87,11 @@ word of each stored project with the value ahead of the change, and change a new
 | `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
 | `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6. A project whose two lines stand is held for good, and the same value started again gains the rest (not played). |
 
-Behind the act take this point again, with points 3 and 4 first where this gain has no copy yet. At the same line and
-name again, and at every other line that names `TOD_PROJECTS` or a project, such as
+Behind the act take this point again, and point 4 first, with the senders stopped, where this gain has no copy. At the
+same line and name again, and at every other line that names `TOD_PROJECTS` or a project, such as
 `the store refused the commit of the projects of TOD_PROJECTS`, stop. In an outside play over four of these lines the
-start changed no record of the stores. Behind any but the unknown outcome the root serves on by step 7 with the earlier
-value (not played).
+start changed no record of the stores. Behind each line of the table but the last the root serves on by step 7 with the
+earlier value (not played).
 
 ## 6. What is read behind it
 

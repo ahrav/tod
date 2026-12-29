@@ -243,7 +243,7 @@ the read:
    by the end of your longest wait, take step 1, leave the root paused, and stop. A missing row or count is not zero.
    On a root that holds projects (act 3 of point 2) wait also for `unread=0` on every spool line of the status word,
    with the same end: a start stopped ahead of its take-in leaves a project at `pending=0` with `unread=1`. Where no
-   front is named, leave this wait out: act 4 gives the spool lines.
+   front is named, leave out the wait for the spool lines alone: act 4 gives them.
 3. Step 1 on the new unit.
 4. `env -u TOD_FRONT_FOR tod status "$data"`, directly behind that stop. Good end: status 0, `paused=yes` with the
    `paused_at_ms` of act 1 on the line that opens with `status at_ms=`, and `state=paused` with `pending=<n>` on the line
@@ -254,9 +254,9 @@ the read:
 **On a root that holds projects** judge branches 2 to 5 over the source lines of `triage` and of each project and over
 each spool line of act 4's print. Branches 2 and 3 hold where one of these source lines reads so. Behind the paused
 start of a sound root a project's line reads `paused` as `triage` does, since a paused service takes in every source of
-its worker (`Stepper::for_projects` and `Stepper::step`, `crates/tod/src/serve/run.rs`; read in the code). Behind branch
-3, at a spool line with `unread=-`, which is no count, leave the root paused, and stop. Branch 4 needs `pending=0` on
-each of these source lines and `unread=0` on each spool line (not played), and one count above 0 is branch 5.
+its worker (`Stepper::for_projects` and `Stepper::step`, `crates/tod/src/serve/run.rs`; read in the code). Ahead of
+branch 4, at a spool line with `unread=-`, no count, leave the root paused, and stop. Branch 4 needs `pending=0` on each
+of these source lines and `unread=0` on each spool line (not played), and one count above 0 is branch 5.
 
 At status 0 of act 4 take the first of these that holds, in this order (the order, and the first three, not played):
 
@@ -273,7 +273,7 @@ At status 0 of act 4 take the first of these that holds, in this order (the orde
    failed, and `<n>` can leave deliveries out. Leave the root paused, and stop.
 4. **`pending=0`:** with the live `unread` 0 from act 2, the triage drain is complete. Go on with point 4. The root
    stays paused until `tod resume`.
-   On a root that holds projects it needs each line that the paragraph above names.
+   On a root that holds projects this branch needs 0 on every line that the paragraph on such a root names.
 5. **`pending` above 0:** the root is to run sessions again. Read two things in the deployment's record first. Where one
    is not so or the record does not say, leave the root paused, and stop.
    - Nobody else said a pause since the closing word of point 2, so the one that stands is this page's own.
