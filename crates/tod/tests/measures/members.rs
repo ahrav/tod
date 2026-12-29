@@ -1,0 +1,282 @@
+use tod::serve::projects::label;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::failure_bundles::finding;
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::records::{
+    Alias, AliasSet, EffectKind, Event, Operation, OperationId, OperationState, SubjectId, Task,
+    Timestamp,
+};
+use tod_core::verbs::LEASE_TERM_MS;
+
+use crate::root::{ALPHA, BETA, NEW, Root, START, bundle, envelope, made, private};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn event(root: &Root, key: &str) -> Event {
+    let events = root.rows(RecordKind::Event).into_iter();
+    let mut own = events.filter_map(|row| match row {
+        Record::Event(event) if event.delivery_id.key().as_str() == key => Some(event),
+        _ => None,
+    });
+    own.next().expect("the delivery's event")
+}
+
+fn found(seed: u64) -> SubjectId {
+    finding("b", seed, "i").expect("a finding")
+}
+
+fn report(task: &Task) -> OperationId {
+    let kind = EffectKind::new("report").expect("a kind");
+    OperationId::derive(task.compartment, task.id, task.serves, &kind, &private())
+}
+
+fn task(root: &Root, key: &str) -> Task {
+    let id = event(root, key).task.expect("a bound event");
+    let tasks = root.rows(RecordKind::Task).into_iter();
+    let mut own = tasks.filter_map(|row| match row {
+        Record::Task(task) if task.id == id => Some(task),
+        _ => None,
+    });
+    own.next().expect("the event's task")
+}
+
+fn delivery(root: &Root, key: &str) -> String {
+    let event = event(root, key);
+    let payload = hex(event.payload_hash.as_bytes());
+    format!(
+        r#""delivery":{{"key":"{key}","event":"{}","payload":"{payload}"}}"#,
+        event.id
+    )
+}
+
+fn new(root: &Root, key: &str, seed: u64) -> String {
+    let (delivery, finding) = (delivery(root, key), found(seed));
+    format!(
+        r#"{{"verdict":"new","v":1,{delivery},"finding":"{finding}","observed":{{"build":"b","seed":{seed},"invariant":"i"}},"reproduction":null,"suspected_cause":null}}"#
+    )
+}
+
+fn repeat(root: &Root, key: &str, seed: u64) -> String {
+    let (delivery, finding) = (delivery(root, key), found(seed));
+    let operation = hex(report(&task(root, key)).as_bytes());
+    format!(
+        r#"{{"verdict":"repeat","v":1,{delivery},"ground":"same-key","finding":"{finding}","repeats":{{"finding":"{finding}","operation":"{operation}"}}}}"#
+    )
+}
+
+fn quiet(root: &Root, key: &str) -> String {
+    let delivery = delivery(root, key);
+    format!(r#"{{"verdict":"quiet","v":1,{delivery},"ground":"empty"}}"#)
+}
+
+fn placed(landed: &str, home: &str, cited: &[&str]) -> String {
+    let landed = landed.strip_suffix('}').expect("an object");
+    let cited = cited.join(r#"",""#);
+    format!(r#"{landed},"home":"{home}","cited":["{cited}"]}}"#)
+}
+
+#[test]
+fn each_verdict_of_a_project_ends_with_its_members_and_the_triage_root_writes_the_landed_bytes() {
+    let posts = [
+        (BETA, bundle("beta-7", 7)),
+        (ALPHA, bundle("alpha-7", 7)),
+        (BETA, bundle("beta-7-again", 7)),
+        (ALPHA, bundle("alpha-8", 8)),
+        (BETA, bundle("beta-8", 8)),
+        (ALPHA, envelope("alpha-empty", "null")),
+        ("triage", bundle("triage-7", 7)),
+        ("triage", bundle("triage-9", 9)),
+        ("triage", envelope("triage-empty", "null")),
+        (ALPHA, bundle("alpha-9", 9)),
+    ];
+    let (root, _) = made("members-forms", &[ALPHA, BETA], &posts);
+    let both = [ALPHA, BETA];
+    let expected = [
+        placed(&new(&root, "beta-7", 7), BETA, &[BETA]),
+        placed(&repeat(&root, "alpha-7", 7), ALPHA, &both),
+        placed(&repeat(&root, "beta-7-again", 7), BETA, &[BETA]),
+        placed(&new(&root, "alpha-8", 8), ALPHA, &[ALPHA]),
+        placed(&repeat(&root, "beta-8", 8), BETA, &both),
+        placed(&quiet(&root, "alpha-empty"), ALPHA, &[ALPHA]),
+        repeat(&root, "triage-7", 7),
+        new(&root, "triage-9", 9),
+        quiet(&root, "triage-empty"),
+        placed(&repeat(&root, "alpha-9", 9), ALPHA, &[ALPHA]),
+    ];
+    assert_eq!(root.lines(), expected);
+    root.finish();
+}
+
+#[test]
+fn texts_that_hold_another_project_s_name_change_no_member() {
+    let root = Root::new("members-texts");
+    root.gain(&[ALPHA, BETA]);
+    let named = |id: &str| {
+        let members = r#""home":"acme/beta","cited":["acme/beta"],"project":"acme/beta""#;
+        let body = format!(
+            r#"{{"build":"acme/beta","seed":7,"invariant":"acme/beta","artifacts":[],{members}}}"#
+        );
+        let envelope = envelope(id, &body);
+        let envelope = envelope.strip_suffix('}').expect("an object");
+        (ALPHA, format!("{envelope},{members}}}"))
+    };
+    let session = r#"{"act":"new","cause":"acme/beta\",\"home\":\"acme/beta"}"#;
+    for id in ["acme/beta", "acme/beta-again"] {
+        root.append(&[named(id)]);
+        root.run(&[ALPHA, BETA], Some(session));
+    }
+    let lines = root.lines();
+    let read: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("a judgment"))
+        .collect();
+    let [new, repeat] = &read[..] else {
+        panic!("two lines: {lines:?}");
+    };
+    assert_eq!(
+        (&new["verdict"], &repeat["verdict"]),
+        (&"new".into(), &"repeat".into())
+    );
+    assert_eq!(new["suspected_cause"], r#"acme/beta","home":"acme/beta"#);
+    let members = r#","home":"acme/alpha","cited":["acme/alpha"]}"#;
+    assert!(
+        lines.iter().all(|line| line.ends_with(members)),
+        "{lines:?}"
+    );
+    root.finish();
+}
+
+#[test]
+fn a_stored_judgment_of_the_landed_bytes_is_resent_as_it_stands_under_a_task_of_a_project() {
+    let root = Root::new("members-resend");
+    root.gain(&[ALPHA]);
+    root.append(&[(ALPHA, bundle("a", 7))]);
+    root.run(&[ALPHA], None);
+    let (task, landed) = (task(&root, "a"), new(&root, "a", 7));
+    assert_eq!(task.scope, root.scope(ALPHA).id);
+    let stored = root.stores().blobs.put(task.compartment, landed.as_bytes());
+    let at = Timestamp::from_millis(START);
+    let (id, hash) = (report(&task), stored.expect("the judgment's blob"));
+    let mut row = Operation::new(
+        id,
+        task.id,
+        hash,
+        private(),
+        task.scope,
+        task.compartment,
+        at,
+    );
+    row.state = OperationState::Intended;
+    root.put(Record::Operation(row));
+    root.clock.advance(2 * LEASE_TERM_MS);
+    root.run(&[ALPHA], Some(NEW));
+    assert_eq!(root.lines(), [landed]);
+    let rows = root.rows(RecordKind::Operation);
+    let [Record::Operation(row)] = &rows[..] else {
+        panic!("one operation: {rows:?}");
+    };
+    assert_eq!(
+        (row.state, row.payload_hash),
+        (OperationState::Confirmed, hash)
+    );
+    root.finish();
+}
+
+const GATE: &str = r#""gate":{"refused_direct":0,"refused_verified":0}"#;
+
+fn entry(name: &str, state: &str, accepted: u8) -> String {
+    format!(
+        r#"{{"name":"{name}","source":"{}","state":"{state}","accepted":{accepted},"pending":0,"oldest_pending_age_ms":null,"append_failure_kind":null,"append_failure_age_ms":null,"unread":0,"pending_after_ms":60000,"old_work":false}}"#,
+        label(name)
+    )
+}
+
+fn ends(document: &str, entries: &[String]) {
+    let entries = entries.join(",");
+    let end = format!(r#"],{GATE},"projects":[{entries}]}}"#);
+    assert!(document.ends_with(&end), "{document}\nends in\n{end}");
+}
+
+#[test]
+fn the_document_lists_the_stored_projects_last_and_by_name_whatever_the_worker_lists() {
+    assert!(
+        label(BETA) < label(ALPHA),
+        "the labels stand in the other order"
+    );
+    let root = Root::new("members-health");
+    for listed in [&[ALPHA, BETA][..], &[BETA, ALPHA]] {
+        let service = root.service(listed, None);
+        for document in [service.shown(), service.posted()] {
+            assert!(document.ends_with(&format!("],{GATE}}}")), "{document}");
+        }
+    }
+    root.gain(&[BETA]);
+    let ahead = root.service(&[ALPHA, BETA], None);
+    for document in [ahead.shown(), ahead.posted()] {
+        ends(&document, &[entry(BETA, "quiet", 0)]);
+    }
+    drop(ahead);
+    root.gain(&[ALPHA, BETA]);
+    let behind = root.service(&[BETA, ALPHA], None);
+    ends(
+        &behind.shown(),
+        &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],
+    );
+    drop(behind);
+    root.append(&[(BETA, bundle("b", 7))]);
+    let document = root.run(&[ALPHA, BETA], Some(NEW));
+    ends(
+        &document,
+        &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 1)],
+    );
+    root.finish();
+}
+
+#[test]
+fn an_entry_s_state_reads_the_pause_of_the_triage_root_and_of_its_own_scope() {
+    let root = Root::new("members-pauses");
+    root.gain(&[ALPHA, BETA]);
+    let service = root.service(&[ALPHA, BETA], None);
+    let pause = |of: &str, at: Option<Timestamp>| {
+        let mut scope = root.scope(of);
+        scope.paused_at = at;
+        root.put(Record::Scope(scope));
+    };
+    let at = Some(Timestamp::from_millis(START));
+    for (of, alpha, beta) in [
+        ("triage", "paused", "paused"),
+        (ALPHA, "paused", "quiet"),
+        (BETA, "quiet", "paused"),
+        ("intake", "quiet", "quiet"),
+    ] {
+        pause(of, at);
+        ends(
+            &service.posted(),
+            &[entry(ALPHA, alpha, 0), entry(BETA, beta, 0)],
+        );
+        pause(of, None);
+    }
+    drop(service);
+    root.finish();
+}
+
+#[test]
+fn a_listing_that_stops_reading_leaves_the_projects_that_the_last_one_read() {
+    let root = Root::new("members-unread");
+    root.gain(&[ALPHA, BETA]);
+    let service = root.service(&[ALPHA, BETA], None);
+    let mut scope = root.scope(ALPHA);
+    let aliases = [ALPHA, "acme/other"].map(|name| Alias::new(name).expect("an alias"));
+    scope.aliases = AliasSet::new(aliases).expect("two aliases");
+    root.put(Record::Scope(scope));
+    let listed = tod::serve::projects::project_sources(&root.stores().records);
+    assert_eq!(listed, None, "the listing does not read");
+    ends(
+        &service.posted(),
+        &[entry(ALPHA, "quiet", 0), entry(BETA, "quiet", 0)],
+    );
+    drop(service);
+    root.finish();
+}

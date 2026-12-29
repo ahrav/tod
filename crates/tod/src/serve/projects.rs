@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
@@ -12,13 +13,15 @@ use tod_core::records::{
 };
 
 use super::setup::{STALE_AFTER_MS, root_of};
+use crate::triage::inputs::{PROJECT_NAME_MAX, PROJECTS_MAX};
 use crate::triage::route::Source;
 
-pub(super) const MOST: usize = 8;
+pub(super) const MOST: usize = PROJECTS_MAX;
 const CURSORS: PageLimit = PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
 const PART: usize = 100;
 const WORD: usize = 64;
 const _: () = assert!(2 * PART < Alias::MAX_LEN);
+const _: () = assert!(2 * PART + 1 == PROJECT_NAME_MAX);
 
 const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
@@ -252,6 +255,30 @@ pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceI
         |(cursor, scope): (SourceCursor, Scope)| Some((alias(&scope)?.into(), cursor.source));
     let stored = admitted(records)?.stored.into_iter();
     stored.map(named).collect()
+}
+
+pub(crate) fn scopes(records: &dyn RecordStore) -> Result<Vec<(ScopeId, String)>, PortError> {
+    let (landed, mut scopes) = (landed(), Vec::new());
+    for row in records.records_with(&IndexEntry::Source, None, CURSORS)? {
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            continue;
+        };
+        if landed.contains(&cursor.source) {
+            continue;
+        }
+        let scope = records.get(&Key::Scope(cursor.scope))?;
+        let name = match scope.as_ref().map(Versioned::record) {
+            Some(Record::Scope(scope)) if scope.parent.is_none() => continue,
+            Some(Record::Scope(scope)) => alias(scope),
+            _ => None,
+        };
+        let name = name.ok_or_else(|| {
+            let found = "the scope of a stored project did not read";
+            PortError::new(PortErrorKind::Unavailable, found)
+        })?;
+        scopes.push((cursor.scope, name.to_owned()));
+    }
+    Ok(scopes)
 }
 
 pub(super) fn compared<'a>(

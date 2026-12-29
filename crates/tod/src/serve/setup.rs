@@ -71,6 +71,10 @@ pub fn intake_root(store: &dyn RecordStore) -> Option<(SourceCursor, Scope)> {
 }
 
 pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
+    scope_of(store, of).filter(|(_, scope)| scope.parent.is_none())
+}
+
+pub(super) fn scope_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
     let cursor = store.get(&Key::SourceCursor(of.clone())).ok()??;
     let Record::SourceCursor(cursor) = cursor.into_record() else {
         return None;
@@ -79,11 +83,8 @@ pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceC
     let Record::Scope(scope) = scope.into_record() else {
         return None;
     };
-    let root = scope.id == cursor.scope
-        && scope.id != ScopeId::STORE
-        && scope.is_well_formed()
-        && scope.parent.is_none();
-    root.then_some((cursor, scope))
+    let own = scope.id == cursor.scope && scope.id != ScopeId::STORE && scope.is_well_formed();
+    own.then_some((cursor, scope))
 }
 
 pub struct Opened {

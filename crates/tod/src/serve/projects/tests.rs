@@ -609,3 +609,46 @@ fn a_stepper_takes_triage_and_then_each_project_in_by_label_in_a_default_build()
         |row: &Versioned| matches!(row.record(), Record::Event(event) if event.task.is_some());
     assert_eq!((events.len(), events.iter().all(bound)), (3, true));
 }
+
+#[test]
+fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_absent_project() {
+    let root = Root::new();
+    let read = |fault: Fault| {
+        let rig = Arc::new(Rig {
+            family: Arc::clone(&root.family),
+            fault,
+            calls: AtomicUsize::new(0),
+            act: Mutex::default(),
+            commits: Mutex::default(),
+        });
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+        let scopes = super::scopes(&*ports.record_store);
+        (scopes, rig.calls.load(Ordering::SeqCst))
+    };
+    let gets = (Method::Get, usize::MAX, Grant::Proceed);
+    assert_eq!(
+        read(gets),
+        (Ok(Vec::new()), 0),
+        "no project and no row read"
+    );
+    assert_eq!(root.gain(&[A, B]).0, Ok(()));
+    let own = |name: &str| (root.project(name).0.id, name.to_owned());
+    assert!(
+        label(B.0) < label(A.0),
+        "the page stands in the labels' order"
+    );
+    assert_eq!(read(gets), (Ok(vec![own(B.0), own(A.0)]), 2));
+    for (method, at) in [(Method::RecordsWith, 1), (Method::Get, 1), (Method::Get, 2)] {
+        let (scopes, _) = read((method, at, Grant::FailBefore));
+        assert!(scopes.is_err(), "{method:?} {at}: {scopes:?}");
+    }
+    let (mut scope, _) = root.project(A.0);
+    let row = root
+        .row(&Key::Scope(scope.id))
+        .expect("the project's scope");
+    let aliases = [A.0, B.0].map(|name| Alias::new(name).expect("an alias"));
+    scope.aliases = tod_core::records::AliasSet::new(aliases).expect("two aliases");
+    let twice = Transaction::new().put(Record::Scope(scope), Expect::Version(row.version()));
+    root.family.record_store().commit(twice).expect("a commit");
+    assert!(read(gets).0.is_err(), "a project with two names");
+}

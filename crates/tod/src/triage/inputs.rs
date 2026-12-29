@@ -12,7 +12,8 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Key,
-    Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
+    Operation, OperationId, OperationState, ScopeId, Serves, SubjectId, Task, TaskId, Wait,
+    WaitState,
 };
 
 use super::envelope::{Typed, decode};
@@ -61,7 +62,10 @@ pub struct Snapshot {
     pub delivered: Inputs,
     pub(super) intended: Option<(OperationId, Vec<u8>)>,
     pub(super) replay: Option<Outcome>,
+    pub(super) projects: Projects,
 }
+
+pub(super) type Projects = Vec<(ScopeId, String)>;
 
 impl Snapshot {
     #[must_use]
@@ -81,6 +85,7 @@ impl From<Inputs> for Snapshot {
             delivered,
             intended: None,
             replay: None,
+            projects: Projects::new(),
         }
     }
 }
@@ -89,12 +94,18 @@ impl From<Inputs> for Snapshot {
 /// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte.
 pub const INPUTS_MAX: u64 = 164_368;
 const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
-const _: () = assert!(4 * JUDGMENT_BYTES_MAX + 6 * TEXTS_MAX as u64 + 1_024 <= INPUTS_MAX);
+pub(crate) const PROJECTS_MAX: usize = 8;
+pub(crate) const PROJECT_NAME_MAX: usize = 201;
+const PROJECTS_BYTES_MAX: usize = PROJECTS_MAX * (6 * PROJECT_NAME_MAX + 72);
+const _: () = assert!(
+    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024 <= INPUTS_MAX
+);
 
 type Handed = (
     Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,
     Option<(OperationId, Vec<u8>)>,
     Option<(CorrelationId, Option<(EventId, u8)>)>,
+    Projects,
 );
 
 impl Snapshot {
@@ -107,7 +118,7 @@ impl Snapshot {
             Outcome::Exited(Replay { job, event, exit }) => (job, Some((event, exit))),
             Outcome::Untyped(job) => (job, None),
         });
-        let handed: Handed = (delivered, self.intended, replay);
+        let handed: Handed = (delivered, self.intended, replay, self.projects);
         serde_json::to_vec(&handed).expect("each part of the inputs has a JSON form")
     }
 
@@ -119,7 +130,7 @@ impl Snapshot {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
-        let (delivered, intended, replay) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        let (delivered, intended, replay, projects) = handed.map_err(|_| ErrorKind::InvalidData)?;
         let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
             delivery: Delivery {
                 key,
@@ -136,6 +147,7 @@ impl Snapshot {
             delivered,
             intended,
             replay,
+            projects,
         })
     }
 }
@@ -155,7 +167,16 @@ pub(super) fn snapshot(
         delivered: arrived(records, blobs, &task)?,
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
+        projects: projects(records)?,
     })
+}
+
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+use crate::serve::projects::scopes as projects;
+
+#[cfg(not(all(feature = "intake-spool", feature = "destination-file")))]
+fn projects(_: &dyn RecordStore) -> Result<Projects, PortError> {
+    Ok(Projects::new())
 }
 
 fn intended(
@@ -1073,7 +1094,9 @@ mod tests {
 
         use super::*;
         use crate::stores::Scratch;
-        use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Snapshot};
+        use crate::triage::inputs::{
+            INPUTS_MAX, JUDGMENT_BYTES_MAX, PROJECT_NAME_MAX, PROJECTS_MAX, Snapshot,
+        };
 
         fn round(name: &str, inputs: Snapshot) -> (usize, Snapshot) {
             let binary = std::env::current_exe().unwrap();
@@ -1120,6 +1143,7 @@ mod tests {
                     event,
                     exit: 255,
                 })),
+                projects: vec![(ScopeId::STORE, most(PROJECT_NAME_MAX)); PROJECTS_MAX],
             };
             let (len, read) = round("inputs-most", whole.clone());
             assert_eq!(read, whole);

@@ -421,6 +421,15 @@ struct Document<'a> {
     passes: u64,
     sources: Vec<Source<'a>>,
     gate: Gate,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<Project<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct Project<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    source: Source<'a>,
 }
 
 #[derive(serde::Serialize)]
@@ -435,6 +444,23 @@ struct Source<'a> {
     unread: Option<u64>,
     pending_after_ms: Option<u64>,
     old_work: Option<bool>,
+}
+
+impl<'a> Source<'a> {
+    fn of(source: &'a str, figures: &Figures) -> Self {
+        Self {
+            source,
+            state: figures.state,
+            accepted: figures.accepted,
+            pending: figures.pending,
+            oldest_pending_age_ms: figures.oldest_pending_age_ms,
+            append_failure_kind: figures.append_failure_kind,
+            append_failure_age_ms: figures.append_failure_age_ms,
+            unread: figures.unread,
+            pending_after_ms: figures.pending_after_ms,
+            old_work: figures.old_work,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -456,10 +482,14 @@ impl HealthDocument {
 impl HealthFile {
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
-        self.listing(&[(route::Source::Held, *figures)])
+        self.listing(&[(route::Source::Held, *figures)], &[])
     }
 
-    pub(super) fn listing(&self, sources: &[(route::Source, Figures)]) -> HealthDocument {
+    pub(super) fn listing(
+        &self,
+        sources: &[(route::Source, Figures)],
+        projects: &[(String, SourceId, Figures)],
+    ) -> HealthDocument {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
         let reason = reason(status, self.written);
@@ -478,22 +508,19 @@ impl HealthFile {
             paused: figures.paused,
             leases_held: figures.leases_held,
             passes: figures.passes,
-            sources: Vec::from_iter(sources.iter().map(|(source, figures)| Source {
-                source: source.name(),
-                state: figures.state,
-                accepted: figures.accepted,
-                pending: figures.pending,
-                oldest_pending_age_ms: figures.oldest_pending_age_ms,
-                append_failure_kind: figures.append_failure_kind,
-                append_failure_age_ms: figures.append_failure_age_ms,
-                unread: figures.unread,
-                pending_after_ms: figures.pending_after_ms,
-                old_work: figures.old_work,
-            })),
+            sources: Vec::from_iter(
+                sources
+                    .iter()
+                    .map(|(source, figures)| Source::of(source.name(), figures)),
+            ),
             gate: Gate {
                 refused_direct: figures.refused_direct,
                 refused_verified: figures.refused_verified,
             },
+            projects: Vec::from_iter(projects.iter().map(|(name, source, figures)| Project {
+                name,
+                source: Source::of(source.as_str(), figures),
+            })),
         };
         HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
     }

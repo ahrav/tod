@@ -30,6 +30,8 @@ use crate::peer::{self, GRACE, Part};
 use crate::peer_loop::{NO_FIFO, VARIABLE};
 use crate::support::{self, Case, Keys, Log, START, Seen, StoreClock};
 
+mod members;
+
 const ALPHA: &str = "acme/alpha";
 const BETA: &str = "acme/beta";
 const BOTH: &str = "acme/alpha:5000000000:first acme/beta:4000000000:second";

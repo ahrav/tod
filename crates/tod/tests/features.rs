@@ -348,3 +348,59 @@ fn the_reader_names_each_target_that_requires_the_runner() {
         assert!(gated(&planted).is_err(), "{unread}");
     }
 }
+
+fn sources(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("a directory of the package") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|end| end == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            found.push((path.display().to_string(), text));
+        }
+    }
+}
+
+#[test]
+fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
+    let manifest = include_str!("../Cargo.toml");
+    let features = features(manifest).expect("the manifest reads");
+    let own = targets(manifest).expect("the targets read").into_iter();
+    let own: Vec<_> = own.filter(|(name, _)| name == "measures").collect();
+    let [(_, required)] = &own[..] else {
+        panic!("one table of the target: {own:?}");
+    };
+    let default = closure(&features, vec!["default".to_owned()]).expect("the features read");
+    let further: Vec<_> = required
+        .iter()
+        .filter(|item| !default.contains(*item))
+        .collect();
+    assert_eq!(further, Vec::<&String>::new(), "a default build holds it");
+    let (package, mut files) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")), Vec::new());
+    for dir in ["src", "tests", "benches", "examples"] {
+        sources(&package.join(dir), &mut files);
+    }
+    let target = package.join("tests/measures.rs").display().to_string();
+    for name in [
+        "projects_onboarded",
+        "projects_spanned",
+        "cross_project_changes",
+    ] {
+        let case = format!("fn {name}(");
+        let holds = files.iter().filter(|(_, text)| text.contains(&case));
+        let holds: Vec<_> = holds.map(|(path, _)| path).collect();
+        assert_eq!(holds, [&target], "{name}");
+    }
+    let (_, text) = files
+        .iter()
+        .find(|(path, _)| *path == target)
+        .expect("the target");
+    let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
+    let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
+    let cases = inside.matches("    #[test]\n    fn ").count();
+    assert_eq!((cases, text.matches("#![cfg").count()), (3, 0));
+    let mounts = files
+        .iter()
+        .filter(|(_, text)| text.contains("measures.rs\"]"));
+    assert_eq!(mounts.count(), 0, "no other target mounts it");
+}

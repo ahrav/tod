@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -8,7 +9,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Key, Position, SourceId, Timestamp};
+use tod_core::records::{Key, Position, Scope, SourceId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
@@ -20,7 +21,8 @@ use super::Stops;
 use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
-use super::setup::{Opened, root_of};
+use super::projects::project_sources;
+use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
 use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
@@ -152,15 +154,35 @@ impl Stepper {
     /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
     /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
-    /// `old_work` is `None` when `at`, `root` or `health` is `None`. Otherwise it is `Some(true)` when `age` exceeds
+    /// `old_work` is `None` when `at`, `own` or `health` is `None`. Otherwise it is `Some(true)` when `age` exceeds
     /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
         self.figures_of(&Source::Held.id(), spool, refused)
     }
 
-    fn projects(&self) -> &[SourceId] {
-        &self.worker_sources[1..]
+    fn projects(
+        &self,
+        known: &mut Vec<(String, SourceId)>,
+        spool: &IntakeSpool,
+    ) -> Vec<(String, SourceId, Figures)> {
+        if let Some(stored) = project_sources(&*self.store) {
+            *known = stored;
+            known.sort_unstable();
+        }
+        let read = |(name, source): &(String, SourceId)| {
+            let figures = self.figures_of(source, spool, GateCounts::default());
+            (name.clone(), source.clone(), figures)
+        };
+        known.iter().map(read).collect()
+    }
+
+    fn paused_above(&self, scope: &Scope) -> Option<bool> {
+        let Some(parent) = scope.parent else {
+            return Some(false);
+        };
+        let (_, root) = root_of(&*self.store, &Source::Triage.id())?;
+        (root.id == parent).then_some(root.paused_at.is_some())
     }
 
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
@@ -172,10 +194,13 @@ impl Stepper {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let root = root_of(&*self.store, source);
-        let pending_after_ms = root.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
-        let chain = paused.zip(root);
-        let chain = chain.map(|(store, (_, scope))| store || scope.paused_at.is_some());
+        let own = scope_of(&*self.store, source).and_then(|(cursor, scope)| {
+            let above = self.paused_above(&scope)?;
+            Some((cursor, above || scope.paused_at.is_some()))
+        });
+        let pending_after_ms = own.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
+        let chain = paused.zip(own);
+        let chain = chain.map(|(store, (_, own))| store || own);
         let health = self.reader.intake_health(source).ok();
         let (accepted, last) = accepted(spool, source).unzip();
         let acked = spool.acked(source).ok().map(Position::get);
@@ -248,6 +273,7 @@ pub struct Board {
     pub shown: Shown,
     spool: Arc<IntakeSpool>,
     refused: Refused,
+    known: RefCell<Vec<(String, SourceId)>>,
 }
 
 impl Board {
@@ -260,35 +286,39 @@ impl Board {
         refused: Refused,
     ) -> Self {
         let listed = stepper.listed(&spool, refused());
-        let mut shown = Shown::new(health.listing(&listed));
+        let mut known = Vec::new();
+        let projects = stepper.projects(&mut known, &spool);
+        let mut shown = Shown::new(health.listing(&listed, &projects));
         shown.routed = listed.len() > 1;
         Self {
             shown,
             spool,
             refused,
+            known: RefCell::new(known),
         }
     }
 
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
-        let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
-        let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
-        // For a failing project with no `since_ms`, `sample` stores the first row's `at_ms`, and `Shown::failure` returns it.
-        for project in stepper.projects() {
-            self.shown.sample(project, listed[0].1.at_ms);
+        let mut listed = stepper.listed(&self.spool, (self.refused)());
+        for (source, figures) in &mut listed {
+            self.failing(&source.id(), figures);
         }
-        self.shown.show(health.listing(&listed));
+        let mut projects = stepper.projects(&mut self.known.borrow_mut(), &self.spool);
+        for (_, source, figures) in &mut projects {
+            self.failing(source, figures);
+        }
+        self.shown.show(health.listing(&listed, &projects));
     }
 
-    fn failing(&self, (source, mut figures): (Source, Figures)) -> (Source, Figures) {
-        let (failed, since) = self.shown.sample(&source.id(), figures.at_ms);
+    fn failing(&self, source: &SourceId, figures: &mut Figures) {
+        let (failed, since) = self.shown.sample(source, figures.at_ms);
         if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
             figures.append_failure_kind = Some(crate::render::kind(kind));
             let age = figures.at_ms.zip(since);
             figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
-        (source, figures)
     }
 }
 
