@@ -865,3 +865,54 @@ fn a_sink_that_does_not_open_is_named_ahead_of_a_project_s_refusal_and_keeps_eac
     assert_eq!(connections(&case), 0);
     case.finish();
 }
+
+/// After `refuses_the_words` returns, each refusal must preserve every byte of the record store's database, `-wal`, and
+/// `-shm` files.
+#[test]
+fn a_spool_log_with_answered_appends_behind_a_failing_frame_keeps_each_file_of_the_root() {
+    const FRAME: u64 = 4_120;
+    let case = killed("refused-failing-frame");
+    let data = case.layout().data().to_path_buf();
+    let dir = part(&case, SPOOL);
+    let log = dir.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let ends = ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k"].map(|id| {
+        let last = spool.append(&support::source(), &support::arrival(id));
+        last.expect("the append returns");
+        std::fs::metadata(&log).expect("the spool's log").len()
+    });
+    close_keeping(&dir, spool);
+    assert!(ends[4] >= ends[3] + 2 * FRAME, "the fifth: {ends:?}");
+    let mut frames = std::fs::read(&log).expect("the spool's log");
+    frames[usize::try_from(ends[3] + FRAME + 124).expect("a place")] ^= 1;
+    std::fs::write(&log, frames).expect("one changed byte");
+    let line = format!(
+        "spool: {}: whole commits stand in the spool's log behind a frame that fails; copy the data \
+         directory aside with the service stopped and run no word on this root",
+        dir.display()
+    );
+    laid(&case).refuses_the_words(&line);
+    let record_store = || {
+        ["", "-wal", "-shm"].map(|end| {
+            let name = format!("{}{end}", tod_store_sqlite::FILE_NAME);
+            std::fs::read(part(&case, RECORDS).join(name)).expect("a file of the record store")
+        })
+    };
+    let refused = |run: &dyn Fn() -> Ran| {
+        let before = record_store();
+        assert!(before[1].len() > 32, "the record store's log holds frames");
+        let ran = run();
+        assert!(record_store() == before, "the record store's three files");
+        ran
+    };
+    let laid = laid(&case);
+    for name in ["status", "replace-spool"] {
+        let ran = laid.around(name, || refused(&|| word(name, &data)));
+        assert_eq!(ran.status.code(), Some(1), "{name}: {ran:?}");
+        let line = format!("tod {name}: the stores did not open: {line}\n");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    }
+    let start = || refused(&|| child_start(&case, "configured"));
+    laid.refuses_two_starts(&case, &line, start);
+    case.finish();
+}

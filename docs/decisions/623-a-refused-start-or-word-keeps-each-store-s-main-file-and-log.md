@@ -51,6 +51,9 @@ The read back of `608-a-start-reads-back-the-main-file-s-blocks-that-its-log-nam
 `read_pairs`. A root that a judgment of points 2 to 5 refuses has passed it. It opens the main files and the logs to read
 alone and writes no byte.
 
+Behind the refusal of `587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md` the record store's main file
+and its log stand as found, and its index stands too, with bytes that the engine can have made anew.
+
 ## The configured projects
 
 Entry `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` compares the stored projects with
@@ -328,5 +331,7 @@ Where one root holds both faults of a pair, another line prints first than befor
   a start that this step refuses can stand on either side of the raise's commit, and its line opens as a refusal of the
   record store's open does and so does not tell the store's level.
 - `tod status` passes a root whose spool has no lock file, since a word opens no producer. A start refuses that root.
+- A start with no agent configuration on a copy of a configured root was refused five times in a row with the unit failed,
+  and changed two files of the root: the spool's index `spool/spool.db-shm` and the health document `health.json`.
 - On a volume that loses writes, a first step can judge bytes that the device does not hold, since no step has synced the
   logs yet.
