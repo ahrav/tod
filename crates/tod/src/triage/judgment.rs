@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -77,6 +78,15 @@ pub(super) enum Judgment {
     },
 }
 
+/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, then `cited`.
+#[derive(Serialize)]
+struct Placed<'a> {
+    #[serde(flatten)]
+    judgment: &'a Judgment,
+    home: &'a str,
+    cited: BTreeSet<&'a str>,
+}
+
 impl Judgment {
     pub(super) fn kind(&self, task: TaskId) -> EffectKind {
         match self {
@@ -87,6 +97,15 @@ impl Judgment {
 
     pub(super) fn payload(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("each member of a judgment has a JSON form")
+    }
+
+    pub(super) fn payload_of(&self, home: &str, repeated: Option<&str>) -> Vec<u8> {
+        let placed = Placed {
+            judgment: self,
+            home,
+            cited: [home].into_iter().chain(repeated).collect(),
+        };
+        serde_json::to_vec(&placed).expect("each member of a judgment has a JSON form")
     }
 }
 
@@ -313,5 +332,43 @@ mod tests {
         let escaped = u64::try_from(texts + 2 * Statement::MAX_LEN).unwrap();
         assert!(length > escaped, "{length}");
         assert!(length <= JUDGMENT_BYTES_MAX, "{length}");
+    }
+
+    #[test]
+    fn the_members_of_two_longest_names_stand_behind_the_longest_report_inside_the_bound() {
+        use crate::triage::inputs::JUDGMENT_BYTES_MAX;
+        use crate::triage::projects::NAME_MAX;
+        use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
+
+        let at = Timestamp::from_millis(5);
+        let control = |length| "\u{1}".repeat(length);
+        let cause = "\"".repeat(Statement::MAX_LEN);
+        let mut report = new(&control(MAX_BUILD_LEN), u64::MAX, Some(&cause));
+        let Judgment::New {
+            delivery,
+            observed,
+            reproduction,
+            ..
+        } = &mut report
+        else {
+            panic!("a report")
+        };
+        delivery.key = DeliveryKey::new(&control(DeliveryKey::MAX_LEN)).unwrap();
+        observed.invariant = control(MAX_INVARIANT_LEN);
+        *reproduction = Some(Replay {
+            job: CorrelationId::mint(at, 0xc1).unwrap(),
+            event: EventId::mint(at, 0xe2).unwrap(),
+            exit: u8::MAX,
+        });
+        let [first, second] = ["B", "a"].map(|name| name.repeat(NAME_MAX));
+        for (home, other) in [(&first, &second), (&second, &first)] {
+            let written = String::from_utf8(report.payload_of(home, Some(other))).unwrap();
+            let landed = String::from_utf8(report.payload()).unwrap();
+            let landed = landed.strip_suffix('}').unwrap();
+            let members = format!(r#","home":"{home}","cited":["{first}","{second}"]}}"#);
+            assert_eq!(written.strip_prefix(landed), Some(members.as_str()));
+            let length = u64::try_from(written.len()).unwrap();
+            assert!(length <= JUDGMENT_BYTES_MAX, "{length}");
+        }
     }
 }

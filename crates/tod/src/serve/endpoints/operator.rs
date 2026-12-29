@@ -3,10 +3,12 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
+use tod_core::records::SourceId;
 use tod_listener_https::{Admission, Answer, Code};
 
 use super::{Endpoints, read, refused};
 use crate::serve::status;
+use crate::triage::route::Source;
 use crate::{cli, operator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -51,16 +53,21 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let clock = ports.clock.clone();
+    let failure = |source: &SourceId| endpoints.shown.failure(source);
     let spooled = matches!(command, cli::Command::Status { .. }).then(|| {
-        let (failed, since) = endpoints.shown.failure();
+        let (failed, since) = failure(&Source::Held.id());
         status::read(&endpoints.spool, failed, since)
     });
+    let projects = match &spooled {
+        Some(_) => status::projects(&*ports.record_store, &endpoints.spool, failure),
+        None => Some(Vec::new()),
+    };
     let beside = operator::Beside {
         host: Some(Box::new(move || clock.now())),
         service: None,
         spooled,
     };
-    let exit = operator::run_with(&command, ports, &beside, &mut out, &mut err);
+    let exit = operator::run_over(&command, ports, &beside, &projects, &mut out, &mut err);
     let lines = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         text.lines().map(str::to_owned).collect()

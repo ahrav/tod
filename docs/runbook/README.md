@@ -5,13 +5,19 @@ sends events to one. One file holds one procedure:
 
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
-  `behind a frame that fails` or `stands past the last position`: read "Three lines end at the copy aside" there.
+  `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
+  `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
+  one with none. Or a start ends with a line that holds
+  `the root holds intake alone, and a configured service needs a fresh root` or
+  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
+  there.
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
@@ -43,11 +49,20 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Each row of `fuser -v` names a process that has the path open, with two exceptions. A `c` under `ACCESS` marks a
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
-  does not exist says that this log is absent, which is no fault.
+  does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
+  prints the same line for a link with no target.
 - *End* a process that a read names: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed.
+  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
+  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
   names a cure for an end, do the cure and run the same command again in place of the stop.
+- `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
+  of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
+  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
+  `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No line of these pages and no
+  code gives a command that reads the document.
