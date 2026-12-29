@@ -10,9 +10,9 @@ with the task and the way out. No stored operation changes, and the claim stays 
 *The document* is the answer of `GET /v1/health`. *The file* is `var/tod/health.json`. *The period* is `ALERTS_MS`, 30,000 ms
 of store time.
 
-This is the form as built. The decision panel rules on four points of it ahead of any landing: the kind with its code and its
-text; the document's word with its reason, in the document alone; the line of `tod status`; that the claim and the stored
-operation stay as landed. The ruling enters here with its date.
+This is the form as built. The decision panel ruled on 29 December 2026 that its four points are admitted as built: the kind
+with its code and its text; the document's word with its reason, in the document alone; the line of `tod status`; that the claim
+and the stored operation stay as landed.
 
 ## The kind
 
@@ -90,11 +90,23 @@ whose payload is not held". The kind of the line is `unheld`. The words are one 
 
 ## Limits
 
-- A task whose pending event stands behind the first 64 of its source is listed once the backlog drains to it.
+- A task whose pending event stands behind the first 64 of its source is listed once the backlog drains to it. The page holds
+  the pending events that were taken in first. One worker binds events in that order. The index of its claims lists a task that
+  no claim took at its creation, and a claimed one at one millisecond past its lease's expiry. So the page leaves such a task's
+  operation out only while 64 events ahead of its own are still pending too. Once the oldest of them is older than the cursor's
+  `pending_after_ms`, 60,000 ms at a new cursor, the source's old-work alert stands and its `old_work` in the document reads
+  true. The raise reads no page, so the operation's note is stored as for a listed one.
 - A task with no pending event bound to it, as one whose event a step handled, is not listed. For a task of either kind the
   claim's refusal at the restart bound raises the landed alert once 8 grants stand with no committed step between them, and
-  `Kernel::status` lists that one. A task whose runs commit a step between two refused dispatches is listed only while a
-  later event pends for it, so the document's word can come and go. Its note stands.
+  `Kernel::status` lists that one. `tod status` then names the bound by `kind=restarts`, and the document reads `healthy` while
+  the read lists no other operation. A later ticket takes the tasks of the restart walk into this read. A task whose runs commit
+  a step between two refused dispatches is listed only while a later event pends for it, so the document's word can come and go.
+  Its note stands.
+- Where a run makes a model call ahead of the refused effect, each repeated claim of the task pays that call again when its run
+  makes it again. Each claim's run has an id of its own, and the kernel answers no call from an earlier run's entries. Eight
+  grants with no committed step between them come at the pace of the leases. From the restart bound on, each further grant comes
+  behind a rest of 10 to 320 lease terms, by `337-claim-grants-a-task-at-the-restart-bound-behind-a-rest.md`, and pays again.
+  A committed step sets the count of grants back to 0.
 - On a root with no such operation the read costs, each period and twice a `tod status`: a page of each source's pending
   events; for each bound task one read of it and one paged read of its operations; a note's read for each of those stored
   `Intended` or `Dispatched`; in the loop, a read of the source index. No time is measured.
