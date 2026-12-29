@@ -255,7 +255,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 **The line of a refusal,** at this word and at the start of step 7, is read so:
 
 - It holds `are not of one life`: a failed check.
-- Status 3, or a line that ends with one of these: a program holds the root or one of its files.
+- Status 3, or a line that ends with one of these: a program holds the root or one of its files, but for the second cause
+  below.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of each command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
@@ -264,8 +265,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `read the application id, the layout number and the base failed with code 5` (`CHECK`, the same file). The last text
   needs a spool's log that holds bytes, on a host that proves no lease.
 
-  Read the holders with root's rights (*the read of the holders*, `README.md`). At a line that names no file (played
-  without the last path):
+  Behind a refused start stop the unit first, by step 1: under a restart policy the read can name the unit's own next
+  start. Then read the holders with root's rights (*the read of the holders*, `README.md`). At a line that names no file
+  (played without the last path and with no root's rights):
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db"
 
@@ -273,31 +275,32 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
-  Status 0 names the holder. End it, and run the word or the start again.
-
-  `hold the live spool failed with code 0` has a second cause at a start: the name `spool/spool.lock` is absent. A start
-  opens the spool twice (`open`, `crates/tod/src/serve/wire.rs`), and with no such file the first handle shuts out the
-  second. What tells the two apart is that name. No line of these pages and no code gives a command that reads it: look
-  for `spool.lock` in a listing of `<data>/spool`. No read of the holders ran on such a root. The remedy is a new empty
-  file of that name: an empty regular file of mode 0600 with no second hard link
-  (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`). No line and no code gives the command that
-  makes it, and no start made it (measured). Stop the unit by step 1, make the file, and run the start again. This rests on
-  one root (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
+  - **A row names a process:** it is the holder. End it, and run the word or the start again.
+  - **No row names one, and a start ended with `hold the live spool failed with code 0`:** the second cause of that line
+    is that the name `spool/spool.lock` is absent. No line of these pages and no code gives a command for that read alone:
+    look for `spool.lock` in a listing of `<data>/spool`. `fuser` can also say that the name does not exist, but no read
+    of the holders ran on such a root. Where it is absent, the remedy is a new empty file of that name, a regular file of
+    mode 0600 with no second hard link (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`), which
+    belongs to the user that the service runs as. No line and no code gives the command that makes it. Make it with the
+    unit stopped, and run the start again. At the same line again, stop. The remedy rests on one root
+    (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
+  - **No row names one, at another line or where `spool.lock` stands:** the holder can have ended. Run the word or the
+    start again once. At the same line again, stop.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
   `crates/tod-blob-fs/src/write.rs`): take "Three lines end at the copy aside" of "The state". Behind a start so refused
   the health file reads `unhealthy`, with the reason `spool` for the first line and `stores` for the second.
-- It ends with one of these eight lines. Each was read at a refused start behind a fault that the measurement laid. Each
-  is a stop: hand the line to whoever owns the deployment, and name first the files that stand behind it here.
+- It ends with one of these eight lines, each read at a refused start behind a fault that the measurement laid (measured
+  at `c3beb43abe59`): stop, and name first the files that stand behind it here.
   - `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
     `crates/tod/src/serve/wire.rs`): the health file's reason is `spool`, and the fault can stand in the record store's
     log, `records/store.db-wal`, which was gone, empty or cut to 20 bytes in three rows.
   - `the record store's adapter refused the store: compare the log with the engine's index failed: other error, code 0`
     (`COMPARE`, `crates/tod-store-sqlite/src/lib.rs`): the header of `records/store.db-wal`.
-  - `compare the log with the engine's index failed: other error, code 0` on a blob compartment (`COMPARE`,
-    `crates/tod-blob-fs/src/write.rs`): the header of that compartment's log. The measurement did not record how this
-    line opens.
+  - `compare the log with the engine's index failed: other error, code 0` on a blob compartment, with no
+    `the record store's adapter` ahead of it (`COMPARE`, `crates/tod-blob-fs/src/write.rs`): the header of that
+    compartment's log. The measurement did not record how this line opens.
   - `spool: <data>/spool: compare the log with the engine's index failed with code 0` (`COMPARE`,
     `crates/tod-intake-spool/src/lib.rs`): the spool's log, `spool/spool.db-wal`. The measurement names the store and not
     the fault.
@@ -320,11 +323,12 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 as an absent or older `sqlite3`, a full disk, a file that does not open, or the process's mask or file size limit, cure it
 and run the same command again. Any other end goes to whoever owns the deployment, with the command's whole output.
 
-A line need not name a full disk. Under a stand-in that refuses writes and is no full volume, a start and a word ended
-with a line that holds `I/O error, code 4874` or `I/O error, code 4618`, which do not say that a volume is full, and a
-start and a running service ended with one that holds `full error, code 13` (`failed`, `crates/tod-blob-fs/src/error.rs`
-and `crates/tod-store-sqlite/src/error.rs`). A volume that is full in fact was not read. At any of the three, read the
-room of the volume first, by `df -h "${data:?}"`.
+Under a stand-in that refuses writes and is no full volume (measured at `c3beb43abe59`), a start and a word ended with a
+line that holds `I/O error, code 4874` or `I/O error, code 4618`, which do not say that a volume is full, and a start and
+a running service ended with one that holds `full error, code 13` (`failed`, `crates/tod-blob-fs/src/error.rs` and
+`crates/tod-store-sqlite/src/error.rs`). A volume that is full in fact was not read. At any of the three, read the room of
+the volume first, by `df -h "${data:?}"`. Where it shows no room, that is a full disk: cure it as above, and remove no
+copy and no moved directory of this recovery for it. Where it shows room, stop.
 
 ## 6. The laying of one whole copy
 
@@ -444,23 +448,28 @@ The line of the word that opens with `status at_ms=` holds `paused=yes` or `paus
 `crates/tod/src/render.rs`), as the copy held it. Where the store was paused at the refusal, or you cannot tell, run
 `env -u TOD_FRONT_FOR tod pause "${data:?}"`. Good end: status 0 with `paused=yes`. Where the line reads `paused=yes` and
 the store was not paused at the refusal, run `env -u TOD_FRONT_FOR tod resume "${data:?}"`. Good end: status 0 with
-`paused=no`. Then replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. It
-ends in one of three ways (`cancel`, `crates/tod/src/operator.rs`):
+`paused=no`. Where the list of the cancels since the copy is incomplete, take "The stop of a cancel" below. Otherwise
+replay each recorded cancel since the copy: `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end
+(`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
-- **Status 1 with `tod cancel: <id>: no task stands at the id`:** read the time of the arrival whose task the cancel names
-  in the deployment's record of that cancel, against the time of the copy that you wrote down. An arrival behind the copy
-  is a good end, since the laying took the arrival and its task together. An arrival ahead of the copy is the stop below.
-  Where the record holds no time of the arrival, or you cannot tell the side, the stop stands too
+- **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record the time of the
+  arrival whose task the cancel names, and the time at which the copy's read back ended (`a-copy-of-the-data-directory.md`,
+  point 3). The unit stood stopped from the copy to that end. The time in a copy's name is set ahead of the stop, so it
+  tells no side. An arrival behind the end of the read back is behind the copy: a good end, since the laying took the
+  arrival and its task together. An arrival ahead of it is "The stop of a cancel". Where the record does not hold the
+  arrival's time, or you cannot tell the side, that stop stands too
   (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
+- **Any other end:** lay the mark again and stop.
 
 **The stop of a cancel.** Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
-(`crates/tod-kernel/src/router/mod.rs`). At this stop, or if the list of cancels is incomplete, run
+(`crates/tod-kernel/src/router/mod.rs`). Run
 `env -u TOD_FRONT_FOR tod pause "${data:?}"`, read its status, lay the mark again and stop even if the pause failed.
 Keep the copies and cancellation records for reconciliation against the original arrivals before any start or resume.
-At any other cancel error, lay the mark again and stop. A paused service reads healthy
+
+A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
 could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of the word and of check 1, the
 pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured. The read of the arrival's
@@ -479,15 +488,16 @@ no good end by itself: a start that was refused beside a holder ended at status 
 the service by hand, that both read the same a minute later, and that the lines of this start hold no refusal. The file
 is one line with the members `v`, `status`, `reason`, `at_ms`, `started_at_ms`, `pid`, `mode` and `region`
 (`HealthFile::line`, `crates/tod/src/serve/health.rs`). A clean stop writes nothing to it (`run`,
-`crates/tod/src/serve/run.rs`), so the `healthy` of an ended process stays. It stays too where a service ended by itself
-and its last write of the file was refused (measured). What tells both is `process=gone`, with `at_age_ms`, on the
-`service` line of the word (check 3 of step 5). Read the file and the process
+`crates/tod/src/serve/run.rs`), and the last write of a service that ended by itself can be refused (measured), so the
+`healthy` of an ended process stays. In both cases `process=gone`, with `at_age_ms`, on the `service` line of the word
+(check 3 of step 5) says that the process has ended. Read the file and the process
 id together, in this order:
 
 - **`MainPID=0`,** or the child that you started by hand has ended: no process of this start runs. Read the lines of this
   start, as below.
 - **Another `pid` than `MainPID`, or `starting`:** the start is under way. `starting` stands for the whole of a first
-  open. Read both again.
+  open. Read both again. Where the file holds another `pid` at each read, the manager starts the unit again and again:
+  read the lines of this start, as below.
 
   How long the first start behind a laying stood in `starting`, on a root of 2.1 GB with 2,010 keys (measured):
 
@@ -516,12 +526,11 @@ id together, in this order:
 The refusal is the newest line that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`;
 `-o short-iso` in the place of `-o cat` prints the time of each line. Behind step 5, read it as step 5 says; a failed
 check then takes steps 1 and 6. Where no such line stands and a line of the manager ends with
-`Start request repeated too quickly.`, the unit was at its start limit and the manager ran no program. `systemctl start`
-then ended at status 1 with two lines of its own, which these lines do not quote (played). The health file can keep
-`healthy` with the pid of a stopped process while the unit has failed: a start that ends with
-`another process holds the root` writes no health file (`wire`, `crates/tod/src/serve/wire.rs`). Run
-`systemctl reset-failed <unit>`, which sets that count to zero (`systemctl(1)`), and take this step again. The command
-ended at status 0, and the start behind it read healthy (played).
+`Start request repeated too quickly.`, the unit was at its start limit and the manager ran no program. Run
+`systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this step
+again once. The command ended at status 0, and the start behind it read healthy (played). Where the same two readings come
+again, stop. At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote
+(played). The health file can keep `healthy` with the pid of a stopped process while the unit has failed.
 With neither line, and everywhere else, stop.
 
 ## Cleanup after recovery
@@ -579,15 +588,17 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   events whose payloads are gone. This is why the copy aside is taken under the lease.
 - **A statement and a check with no lease.** Beside a fed service the statement alone left the record store's log under
   1 MB. The integrity check held the log open and grew it: the first check, on files out of the cache, ran 214 s and the
-  log reached 268 MB (record store 539.5 MB). No answered arrival was lost in either row. Such a command holds the
-  service's work for as long as it runs. In two rows the log stood at its bound of 256 MiB for 65 s and for 32 s, the
+  log reached 268 MB (record store 539.5 MB). No answered arrival was lost in either row. At the log's bound such a
+  command holds the service's work for as long as it runs. In two rows the log stood at its bound of 256 MiB for 65 s and
+  for 32 s, the
   service handled nothing meanwhile, and behind the reader's end every answered goal was handled, 12,000 of 12,000 and
   24,000 of 24,000. The `sqlite3` commands that these lines give for a file of the root run under the lease, so on a
   stopped root alone. Two later sets of rows at `7d937f78650c` looked into a running root by another program ("The later
   rows"): while it held one read transaction and the log stood under its bound, every post was answered 202 and every
   task was done in two rows, one look read `pending=19` where the control read at most 1, and the store's log grew for as
-  long as the look stood. Behind such a look the service folds the log into the main file by itself, so an operator who
-  sees a long log on a running root once the look has ended has nothing to do.
+  long as the look stood. Behind such a look at the record store the service folds that store's log into the main file by
+  itself, so an operator who sees that log long on a running root once the look has ended has nothing to do. The spool's
+  log behind a look is unread.
 - **The tell of such a hold.** The health file, standard error and the `status` of the health document (`GET /v1/health`;
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
@@ -741,8 +752,9 @@ was the play's test program over the service's entry, with no root's rights.
 - **Faults laid into a stopped root (the state and step 5).** Read at `c3beb43abe59` on one host (aarch64, XFS), where a
   test program of the measurement ran the service's library entry. The measurement laid each fault once, into a copy of
   one root that was killed while it took in, and none is a state that the service made: three rows of the line on the
-  acknowledged position, six refusals with an engine's code, four faults of `blobs/LAYOUT` and two rows of the `(tail)`
-  line. With `spool/spool.lock` moved away, twice, the two starts of each time ended at status 1 after 5 s with
+  acknowledged position, with the record store's log gone, empty or cut to 20 bytes, six refusals with an engine's code,
+  four faults of `blobs/LAYOUT` and two rows of the `(tail)` line.
+  With `spool/spool.lock` moved away, twice, the two starts of each time ended at status 1 after 5 s with
   `hold the live spool failed with code 0`, and the health file read `unhealthy` with `spool`. The word ended at status 0
   on that root, and no start made the file. With an empty file of mode 600 at that name the start entered, and its 24 runs
   finished.
@@ -763,7 +775,7 @@ was the play's test program over the service's entry, with no root's rights.
   the spool's at 14,844,392 against 4,140,632, each read once when the reader left. The adapters fold a log at 1,000
   frames. Unread: a reader held until a bound of the volume.
 - **Behind such a look.** Played at `7d937f78650c` in the setting of the row above, but for the provider's answer time,
-  which was not recorded, and on one XFS volume. Under a look 100 tasks were done and the record store's log stood at
+  which that row does not name, and on one XFS volume. Under a look 100 tasks were done and the record store's log stood at
   31,143,112 bytes beside a main file of 69,632. The look ended at 40 s, and the main file read 69,632 at 41 s and 356,352
   at 46 s. The log's file kept its length, 31,151,352 bytes, in every look of the next 57 s, and a clean stop left no log
   file. A start on a root killed by signal 9 with a log of about 93 MB under a held look read healthy in 683, 791 and
@@ -788,7 +800,8 @@ copy and the sync; a writeback failure during copying, which the flush session i
 shares no blocks; a root larger than 2.1 GB laid by reference; a workload that changes pages in place on a root laid by
 reference; a copy laid from another volume; the end `database is locked` of steps 4 and 5, which is read in SQLite's
 documents; the ends at which steps 4 and 5 stop, which are read from what each command needs, but for status 2 of check
-2; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit; a host restart inside the
+2 and the refused writes at check 3; a line `-- Boot <id> --` in step 2, read in the output of systemd 252 on another unit;
+a host restart inside the
 procedure; an `sqlite3` older than 3.37.0 at the first command of step 4; a read of the holders on a root whose directory
 is a mount point; the room ahead of a copy; the second run
 of the five acts; the read of the arrival's time in step 6; the operand of the cleanup's
