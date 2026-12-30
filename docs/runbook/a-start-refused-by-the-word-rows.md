@@ -926,14 +926,14 @@ Where the lines of this start hold no refusal and a line of the manager ends wit
 restart policy (`systemd` 252; this look was not played).
 
 - **One stands:** a process of the unit ended, or the manager set a restart. Read what ended the last one by
-  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal`, such as with 9 as the number of the signal, or at
-  `Result=oom-kill`, something outside ended it, and no hand-over is owed. End what sends the signal, or raise the
-  memory ceiling. Then run `systemctl reset-failed <unit>`, and take this step again (played for 9). Once the limit's
-  interval has passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit does not reset the count
-  (played). At every other reading the two texts do not show that the program ran. It can have run and ended with no
-  refusal of its own, or the manager can have failed to run it, which a line that holds `Failed at step` says. Or the
-  line is of a loop that ended in the second that `from` names. Stop, run no `systemctl reset-failed`, and hand these
-  lines over.
+  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal` with 9 as the number of the signal, or at
+  `Result=oom-kill`, something outside ended it, and no hand-over is owed. End what sends the signal, or raise the memory
+  ceiling. Then run `systemctl reset-failed <unit>`, and take this step again (played for 9). Once the limit's interval has
+  passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit does not reset the count
+  (played). At every other reading, such as a signal 6 or 11 of the program's own, the two texts do not show that the
+  program ran. It can have run and ended with no refusal of its own, or the manager can have failed to run it, which a
+  line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop, run no
+  `systemctl reset-failed`, and hand these lines over.
 - **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
   used the limit up stand ahead of `from`: the command above prints them with `-o short-iso` and an earlier time as `from`.
   Where one of them is neither one of the refused starts that began this recovery nor a start of these steps, something that
