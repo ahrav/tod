@@ -59,7 +59,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
 
-  The run needs every variable whose name opens with `TOD_COMPARISON_` unset: with one set, the case
+  The run needs every variable whose name opens with `TOD_COMPARISON_` or `TOD_PASS` unset. With one of the second kind set,
+  `comparison::the_records_of_a_pass` fails, or reads the saved pass that `TOD_PASS` names and compares no text. With one of the first,
   `comparison::the_host_s_inputs` of `tod-sim` fails or writes the host's inputs into the directory that
   `TOD_COMPARISON_INPUTS` names.
 - `cargo nextest run -p tod --features agent --test start`, the 223 cases behind the feature `agent` that run without the

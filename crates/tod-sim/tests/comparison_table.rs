@@ -22,8 +22,10 @@ mod comparison {
     use tod::serve::{host::HostFns, setup::every_main_file};
     use tod::stores::{create as create_stores, lock, open_as_found};
     use tod_core::ports::record_store::{Expect, Record as Stored, RecordStore, Transaction};
+    use tod_core::ports::record_store::{InMemoryRecordStore, RecordKind};
+    use tod_core::records::TaskState::{self, Cancelled, Done};
     use tod_core::records::{self as kept, AlertKind, CompartmentId, ContentHash, ScopeId};
-    use tod_sim::comparison::arm::{Decision, Record, Rule, exact, grouped, stronger};
+    use tod_sim::comparison::arm::{Decision, Record, Rule, exact, grouped, lines, stronger};
     use tod_sim::comparison::labels::Defect;
     use tod_sim::comparison::labels::Severity::{S1, S2};
     use tod_sim::comparison::marks::{Export, Marks, export};
@@ -979,6 +981,26 @@ mod comparison {
         is_file.then(|| fs::read(path)).ok_or_else(other)?
     }
 
+    fn named<E: Debug>(name: &str) -> impl Fn(E) -> String {
+        move |fault| format!("{name}: {fault:?}")
+    }
+
+    type Saved<T> = Result<(Vec<u8>, Root, T), String>;
+
+    fn saved<T>(name: &str, folder: &Path, look: impl FnOnce(&dyn RecordStore) -> T) -> Saved<T> {
+        let document = regular(&folder.join("reports.json")).map_err(named(name))?;
+        let data = folder.join("data");
+        let _lease = lock(&data).map_err(named(name))?;
+        let mains = every_main_file(&data).map_err(named(name))?;
+        let host = HostFns::system();
+        host.drop_logs(&mains).map_err(named(name))?;
+        let torn = host.read_pairs(&mains).map(|(_, word)| word);
+        torn.map_or(Ok(()), Err).map_err(named(name))?;
+        let stores = open_as_found(&data).map_err(named(name))?;
+        let root = Root::read(&stores.records).map_err(named(name))?;
+        Ok((document, root, look(&stores.records)))
+    }
+
     fn entry(held: &dyn Fn(&str) -> Option<OsString>, dev: &Part) -> Result<String, String> {
         if NAMES.iter().all(|name| held(name).is_none()) {
             let rule = stronger(dev).map_err(|no| no.place)?;
@@ -1008,16 +1030,8 @@ mod comparison {
         for (own, name) in iter::zip(&mut passes, &NAMES[5..]) {
             let folder = path(name);
             if folder != not_run {
-                let document = regular(&folder.join("reports.json")).map_err(said(name))?;
-                let data = folder.join("data");
-                let _lease = lock(&data).map_err(said(name))?;
-                let mains = every_main_file(&data).map_err(said(name))?;
-                let host = HostFns::system();
-                host.drop_logs(&mains).map_err(said(name))?;
-                let torn = host.read_pairs(&mains).map(|(_, word)| word);
-                torn.map_or(Ok(()), Err).map_err(said(name))?;
-                let stores = open_as_found(&data).map_err(said(name))?;
-                let root = Root::read(&stores.records).map_err(said(name))?;
+                let variable = format!("TOD_COMPARISON_{name}");
+                let (document, root, ()) = saved(&variable, &folder, |_| ())?;
                 let mut ids = root.arrivals.keys().cloned();
                 if !ids.all(|id| arrivals.insert(id)) {
                     return Err(said(name)("an event row of an earlier pass"));
@@ -1056,19 +1070,24 @@ mod comparison {
         Ok(lines.public)
     }
 
-    fn lay(store: &dyn RecordStore, part: &Part) {
-        let first = &part.manifest.events[0];
-        let at = kept::Timestamp::from_millis(first.at_ms);
+    fn arrived(part: &Part, event: &Event) -> kept::Event {
+        let at = kept::Timestamp::from_millis(event.at_ms);
         let scope = ScopeId::mint(at, 1).expect("an id");
-        let (own, sent) = (CompartmentId::of(scope), enveloped(first));
-        let arrival = delivery(part, &first.case)["event"].take();
+        let (own, sent) = (CompartmentId::of(scope), enveloped(event));
+        let arrival = delivery(part, &event.case)["event"].take();
         let id = arrival.as_str().expect("a text").parse().expect("an id");
-        let source = kept::SourceId::new("made").expect("a name");
-        let key = kept::DeliveryKey::new(&first.case).expect("a key");
+        let source = ["triage", "intake"][usize::from(event.malformed.is_some())];
+        let source = kept::SourceId::new(source).expect("a name");
+        let key = kept::DeliveryKey::new(&event.case).expect("a key");
         let key = kept::DeliveryId::new(source, key);
         let kind = kept::EventKind::new("made").expect("a kind");
         let sent = ContentHash::of(sent.as_bytes());
-        let event = kept::Event::new(id, key, kind, sent, scope, own, at);
+        kept::Event::new(id, key, kind, sent, scope, own, at)
+    }
+
+    fn lay(store: &dyn RecordStore, part: &Part) {
+        let event = arrived(part, &part.manifest.events[0]);
+        let (at, scope, own) = (event.created_at, event.scope, event.compartment);
         let id = kept::NoteId::mint(at, 5).expect("an id");
         let alert = ContentHash::of(AlertKind::Budget.text().as_bytes());
         let note = kept::Note::new(id, alert, scope, own, at);
@@ -1231,5 +1250,251 @@ mod comparison {
         let refusal = entry(&whole).expect_err("marks at the output's name");
         assert!(refusal.starts_with("TOD_COMPARISON_EXPORT"), "{refusal}");
         fs::remove_dir_all(root).expect("the directory is removed");
+    }
+
+    const PASS: [&str; 3] = ["TOD_PASS", "TOD_PASS_PART", "TOD_PASS_FREEZE"];
+
+    fn completed(part: &Part, store: &dyn RecordStore) -> Result<bool, String> {
+        let scan = |kind| store.scan(kind).map_err(named(PASS[0]));
+        let (tasks, rows) = (scan(RecordKind::Task)?, scan(RecordKind::Event)?);
+        let ended = tasks.iter().all(|row| {
+            matches!(row.record(), Stored::Task(task) if [Done, Cancelled].contains(&task.state))
+        });
+        let events = part.manifest.events.iter();
+        let sound = events.filter(|event| event.malformed.is_none());
+        let sent = |event: &Event| ContentHash::of(enveloped(event).as_bytes());
+        let owed = sound.map(|event| ("triage", &*event.case, sent(event)));
+        let mut owed: BTreeSet<_> = owed.collect();
+        let is_of = |id, row: &Stored| matches!(row, Stored::Task(task) if task.id == id);
+        let stands = |id| tasks.iter().any(|row| is_of(id, row.record()));
+        for row in &rows {
+            if let Stored::Event(event) = row.record()
+                && event.task.is_some_and(stands)
+            {
+                let (source, key) = (event.delivery_id.source(), event.delivery_id.key());
+                owed.remove(&(source.as_str(), key.as_str(), event.payload_hash));
+            }
+        }
+        Ok(ended && owed.is_empty())
+    }
+
+    fn printed(part: &Part, document: &[u8], root: &Root, whole: bool) -> Result<String, Refusal> {
+        let text = lines(&records(part, document, root)?);
+        let rows = text.lines().map(|line| format!("\ntod-record {line}"));
+        let ids = root.arrivals.keys().map(|id| format!("{id}\n"));
+        let arrivals = hash(ids.collect::<String>().as_bytes());
+        let (digest, events) = (&part.digest, part.manifest.events.len());
+        let (capped, cost) = (root.capped, root.cost_billionths);
+        let pass = format!(
+            r#"tod-pass {{"part":"{digest}","events":{events},"completed":{whole},"capped":{capped},"cost_billionths":{cost},"arrivals":"{arrivals}"}}"#
+        );
+        Ok(pass + &rows.collect::<String>())
+    }
+
+    fn pass_text(all: Vec<(OsString, OsString)>, dev: &Part) -> Result<Option<String>, String> {
+        let own = all.into_iter();
+        let own = own.map(|(name, value)| (name.to_string_lossy().into_owned(), value));
+        let held: BTreeMap<_, _> = own.filter(|(name, _)| name.starts_with(PASS[0])).collect();
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let [pass, laid, freeze] = PASS;
+        for name in held.keys().map(|name| &**name).chain([pass, laid]) {
+            let own = held.get(name).map_or(Path::new(""), Path::new);
+            if !(PASS.contains(&name) && own.is_absolute() && own.exists()) {
+                return Err(named(name)("not one of three absolute paths that stand"));
+            }
+        }
+        let beside = held.get(freeze).map(|own| regular(own.as_ref()));
+        let beside = beside.transpose().map_err(named(freeze))?;
+        let files = files(held[laid].as_ref()).map_err(named(laid))?;
+        let part = read(&files, beside.as_deref().map(|bytes| (dev, bytes)));
+        let by = [laid, "TOD_PASS_PART by TOD_PASS_FREEZE"][usize::from(beside.is_some())];
+        let part = &part.map_err(named(by))?;
+        let folder = held[pass].as_ref();
+        let (document, root, whole) = saved(pass, folder, |store| completed(part, store))?;
+        let text = printed(part, &document, &root, whole?);
+        text.map(Some).map_err(named(pass))
+    }
+
+    fn lay_pass(store: &dyn RecordStore, part: &Part, absent: &str, loose: &str, state: TaskState) {
+        let first = arrived(part, &part.manifest.events[0]);
+        let (at, scope, own) = (first.created_at, first.scope, first.compartment);
+        let id = |draw| kept::TaskId::mint(at, draw).expect("an id");
+        let tasks = [(2, Done), (3, state), (4, Done)].map(|(draw, state)| {
+            let task = kept::Task::new(id(draw), kept::Serves::Goal, scope, own, at);
+            Stored::Task(kept::Task { state, ..task })
+        });
+        let events = part.manifest.events.iter();
+        let events = events.filter(|event| event.case != absent);
+        let events = events.map(|event| {
+            let mut row = arrived(part, event);
+            row.task = (event.case != loose && event.malformed.is_none()).then(|| id(2));
+            Stored::Event(row)
+        });
+        let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
+        let rows = events.chain(tasks).fold(Transaction::new(), put);
+        store.commit(rows).expect("the rows stand");
+    }
+
+    #[test]
+    fn the_records_of_a_pass() {
+        let dev = fixture();
+        if let Some(text) = pass_text(env::vars_os().collect(), &dev).expect("the records") {
+            return println!("{text}");
+        }
+        let document = told(&dev, "new+5=a\nb repeat+7=dev-0001 quiet", 3);
+        let mut root = root(&dev);
+        root.cost_billionths = 11;
+        let text = printed(&dev, &document, &root, true).expect("the records");
+        println!("{text}");
+        let mut expected = r#"tod-pass {"part":"29b21e0f2501ac367e009a8d6272757275904387e191af473a5f5438b9fdb6c9","events":44,"completed":true,"capped":false,"cost_billionths":11,"arrivals":"4007269c2fde31f54dcb565860b164b480f149da79cbeb7f34a9601ffe35173c"}
+tod-record {"event":"dev-0001","decision":"new","with":null,"cause":"a\nb","elapsed_ms":5,"cost_billionths":3}
+tod-record {"event":"dev-0002","decision":"repeat","with":"dev-0001","cause":null,"elapsed_ms":7,"cost_billionths":3}
+tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elapsed_ms":0,"cost_billionths":3}"#.to_owned();
+        for Event { case, .. } in &dev.manifest.events[3..] {
+            let word = ["none", "refused"][usize::from(case == "dev-0041")];
+            expected += &format!(
+                "\ntod-record {{\"event\":\"{case}\",\"decision\":\"{word}\",\"with\":null,\"cause\":null,\"elapsed_ms\":0,\"cost_billionths\":0}}"
+            );
+        }
+        assert_eq!(text, expected);
+        root.capped = true;
+        let capped = text.replace(r#""capped":false"#, r#""capped":true"#);
+        assert_eq!(printed(&dev, &document, &root, true), Ok(capped));
+        for (absent, loose, state, whole) in [
+            ("", "", Done, true),
+            ("dev-0041", "", Cancelled, true),
+            ("dev-0044", "", Done, false),
+            ("dev-0041", "dev-0044", Done, false),
+            ("dev-0041", "", TaskState::Pending, false),
+            ("dev-0041", "", TaskState::Running, false),
+            ("dev-0041", "", TaskState::Waiting, false),
+        ] {
+            let store = InMemoryRecordStore::new();
+            lay_pass(&store, &dev, absent, loose, state);
+            assert_eq!(
+                completed(&dev, &store),
+                Ok(whole),
+                "{absent} {loose} {state:?}"
+            );
+        }
+        let [first, last] = [0, 43].map(|index| arrived(&dev, &dev.manifest.events[index]));
+        for (absent, source, task, whole) in [
+            ("dev-0044", "triage", 2, true),
+            ("dev-0044", "triage", 9, false),
+            ("", "other", 2, false),
+        ] {
+            let store = InMemoryRecordStore::new();
+            lay_pass(&store, &dev, absent, "dev-0044", Done);
+            let mut row = last.clone();
+            row.id = kept::EventId::mint(first.created_at, 6).expect("an id");
+            let source = kept::SourceId::new(source).expect("a name");
+            row.delivery_id = kept::DeliveryId::new(source, row.delivery_id.key().clone());
+            row.task = kept::TaskId::mint(first.created_at, task);
+            let row = Transaction::new().put(Stored::Event(row), Expect::Absent);
+            store.commit(row).expect("the row stands");
+            assert_eq!(completed(&dev, &store), Ok(whole), "{absent} {task}");
+        }
+        let store = InMemoryRecordStore::new();
+        lay_pass(&store, &self::dev(), "", "", Done);
+        let read = [self::dev(), part(&development())].map(|part| completed(&part, &store));
+        assert_eq!(read, [Ok(true), Ok(false)], "one event has another build");
+    }
+
+    #[test]
+    fn a_saved_pass_is_read_by_its_three_variables() {
+        let scratch = create(Path::new(env!("CARGO_TARGET_TMPDIR")), "comparison-pass");
+        let write = |path: &str, text: &[u8]| fs::write(scratch.join(path), text).expect("a file");
+        for folder in "part/cases part/evidence dev/cases dev/evidence pass open bare".split(' ') {
+            fs::create_dir_all(scratch.join(folder)).expect("a directory");
+        }
+        let laid = Laid::sound("holdout", 2_000_000_000_000, ["f21", "f22", "f23"]).files();
+        let (dev, freeze) = (fixture(), freeze(&laid).to_string().into_bytes());
+        let part = read(&laid, Some((&dev, &freeze))).expect("a sound part");
+        for (name, files) in [("part", laid), ("dev", development().files())] {
+            for (path, text) in files {
+                write(&format!("{name}/{path}"), &text);
+            }
+        }
+        write("freeze", &freeze);
+        let [told, none] = ["new+5=lease", "none"].map(|words| told(&part, words, 3));
+        let made = [("pass", &told), ("open", &told), ("bare", &none)];
+        let [pass, open, bare] = made.map(|(name, document)| {
+            write(&format!("{name}/reports.json"), document);
+            create_stores(&scratch.join(name).join("data")).expect("both stores are made")
+        });
+        lay_pass(&pass.records, &part, "", "", Done);
+        lay_pass(&open.records, &part, "", "", TaskState::Running);
+        let copy = [scratch.join("pass"), scratch.join("copy")];
+        let copy = Command::new("/bin/cp").arg("-a").args(copy).status();
+        assert!(copy.expect("cp runs").success());
+        drop([pass, open, bare]);
+        let stores = scratch.join("copy/data/records");
+        let files = ["store.db", "store.db-wal"].map(|name| fs::read(stores.join(name)));
+        let rows = files.map(|own| own.expect("a file").windows(5).any(|text| text == b"hold-"));
+        assert_eq!(rows, [false, true], "the log alone holds the rows");
+
+        let at = format!("{}/", scratch.display());
+        let read = |values: &str| {
+            let names = "TOD_PASS TOD_PASS_PART TOD_PASS_FREEZE TOD_PASSES".split(' ');
+            let own = iter::zip(names, values.split(' ')).filter(|(_, value)| *value != "-");
+            let own = own.map(|(name, value)| (name.into(), value.replace('@', &at).into()));
+            pass_text(own.collect(), &dev).map(|text| text.expect("a variable"))
+        };
+        let main = fs::File::open(stores.join("store.db")).expect("a main file");
+        let refusal = read("@copy @part @freeze").expect_err("a main file that is open");
+        assert!(refusal.starts_with("TOD_PASS: Held("), "{refusal}");
+        drop(main);
+        let data = scratch.join("pass/data");
+        let own = saved(PASS[0], &scratch.join("pass"), |_| lock(&data).err());
+        let held = Some(tod::stores::Unlocked::Held);
+        assert_eq!(own.map(|(.., refused)| refused), Ok(held));
+        let pass = printed(&part, &told, &root(&part), true).expect("the records");
+        let open = pass.replace(r#""completed":true"#, r#""completed":false"#);
+        let bare = printed(&part, &none, &Root::default(), false).expect("the records");
+        let read_as = |name| read(&format!("@{name} @part @freeze")).expect("the records");
+        let texts = ["pass", "pass", "copy", "copy", "open", "bare"].map(read_as);
+        assert_eq!(texts, [&*pass, &pass, &pass, &pass, &open, &bare]);
+        let [own, other] = [&pass, &bare].map(|text| text.split('"').nth(15));
+        assert_ne!(own, other, "the 16th piece is the value of arrivals");
+        let values = ["pass", "part", "freeze"].map(|name| scratch.join(name));
+        let mut own = Command::new(env::current_exe().expect("the test binary"));
+        let name = "comparison::the_records_of_a_pass";
+        own.args(["--exact", name, "--show-output"]);
+        own.env_clear().envs(iter::zip(PASS, values));
+        let own = own.output().expect("the test binary runs");
+        let shown = String::from_utf8(own.stdout).expect("a text");
+        let whole = format!("\n---- {name} stdout ----\n{pass}\n\n\nsuccesses:\n");
+        assert!(own.status.success() && shown.contains(&whole), "{shown}");
+        write("copy/reports.json", b"{");
+        let by = "TOD_PASS_PART by TOD_PASS_FREEZE";
+        for (values, name, word) in [
+            ("@pass - -", "TOD_PASS_PART", "stand"),
+            ("- @part -", "TOD_PASS", "stand"),
+            ("- - @freeze", "TOD_PASS", "stand"),
+            (" - -", "TOD_PASS", "stand"),
+            (" @part -", "TOD_PASS", "stand"),
+            ("@pass @part ", "TOD_PASS_FREEZE", "stand"),
+            ("@pass @part src", "TOD_PASS_FREEZE", "stand"),
+            ("@pass @part @absent", "TOD_PASS_FREEZE", "stand"),
+            ("@pass src -", "TOD_PASS_PART", "stand"),
+            ("@absent @part -", "TOD_PASS", "stand"),
+            ("- - - @pass", "TOD_PASSES", "stand"),
+            ("@pass @part @freeze @pass", "TOD_PASSES", "stand"),
+            ("@pass @part @pass", "TOD_PASS_FREEZE", "no regular file"),
+            ("@pass @freeze @freeze", "TOD_PASS_PART", "NotADirectory"),
+            ("@pass @part -", "TOD_PASS_PART", "alone"),
+            ("@pass @part @pass/reports.json", by, "freeze"),
+            ("@pass @dev @freeze", by, "frozen"),
+            ("@pass @dev -", "TOD_PASS", "unknown"),
+            ("@part @part @freeze", "TOD_PASS", "NotFound"),
+            ("@copy @part @freeze", "TOD_PASS", "document"),
+        ] {
+            let refusal = read(values).expect_err(values);
+            let is_named = refusal.starts_with(&format!("{name}: "));
+            assert!(is_named && refusal.contains(word), "{values}: {refusal}");
+        }
+        fs::remove_dir_all(scratch).expect("the directory is removed");
     }
 }
