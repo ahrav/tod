@@ -1287,6 +1287,23 @@ fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_abs
 }
 
 #[test]
+#[cfg_attr(
+    target_env = "musl",
+    ignore = "SQLite reads the double-slash path as a URI authority"
+)]
+fn the_last_position_as_found_accepts_two_leading_slashes() {
+    let mut case = case("last-as-found-slashes");
+    let (dir, handle) = spool(&mut case);
+    drop(handle);
+    let dir = std::fs::canonicalize(dir).expect("resolve the directory");
+    let twice = Path::new("//").join(dir.strip_prefix("/").unwrap());
+    let fed = source("producer");
+    assert_eq!(IntakeSpool::last_as_found(&dir, &fed), Ok(at(BASE)));
+    assert_eq!(IntakeSpool::last_as_found(&twice, &fed), Ok(at(BASE)));
+    case.remove();
+}
+
+#[test]
 fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
     let mut case = case("last-as-found");
     let (dir, handle) = spool(&mut case);
@@ -14824,6 +14841,46 @@ mod a_first_block_not_as_written {
             let walked = walked.map_err(|error| error.kind());
             assert_eq!(walked, answer, "a failed seek: {fault:?}");
         }
+        case.remove();
+    }
+
+    #[test]
+    fn past_zeros_judges_an_answer_at_its_ranges_end_below_the_asked_offset_or_failed() {
+        use recorded::unnoted::SEEK_FAULT;
+        use std::os::unix::fs::FileExt;
+        const MIB: u64 = 1 << 20;
+        const DATA: u64 = 3 * MIB + (1 << 19);
+        let mut case = case("first-block-answers");
+        let path = case.file(case.path().join("log"));
+        std::fs::write(&path, [7; 32]).expect("make the log");
+        let log = File::options().write(true).read(true).open(&path);
+        let log = log.expect("open the log");
+        log.write_all_at(&[8], DATA).expect("write the log");
+        let judged = |log: &File, end: u64, answer: u64, read: &[u64]| {
+            drop(positioned());
+            let walked = super::super::past_zeros(log, 32..end).expect("read the log");
+            let failed = SEEK_FAULT.get();
+            assert_eq!(walked, answer, "to {end}; a failed seek: {failed:?}");
+            let read = read.iter().map(|n| 32 + n * MIB);
+            let read: Vec<_> = read
+                .map(|at| ("read", at, MIB.min(end - at) as usize))
+                .collect();
+            assert_eq!(positioned(), read, "to {end}; a failed seek: {failed:?}");
+        };
+        judged(&log, DATA + 1, DATA, &[0, 3]);
+        judged(&log, DATA, DATA, &[0]);
+        judged(&log, DATA - 1, DATA - 1, &[0]);
+        for code in [1, 5, 9, 22, 29, 38, 75, 95, 117] {
+            SEEK_FAULT.set(Some(rustix::io::Errno::from_raw_os_error(code)));
+            judged(&log, DATA + 1, DATA, &[0, 1, 2, 3]);
+        }
+        SEEK_FAULT.set(None);
+        let zeros = File::open("/dev/zero").expect("open the device");
+        let asked = rustix::fs::seek(&zeros, rustix::fs::SeekFrom::Data(2 * MIB));
+        assert_eq!(asked, Ok(0), "the device answers below the asked offset");
+        recorded::FAULT.set(Some(("read", 0, 5)));
+        judged(&zeros, 32 + 3 * MIB, 32 + 3 * MIB, &[0, 1, 2]);
+        recorded::FAULT.set(None);
         case.remove();
     }
 

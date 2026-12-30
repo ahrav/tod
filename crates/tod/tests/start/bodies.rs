@@ -31,6 +31,7 @@ fn consecutive(bodies: &[Vec<u8>]) -> Vec<[usize; 3]> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_port_is_handed_the_shaped_bodies_and_the_figure_of_each_consecutive_pair_is_read_there() {
     let mut world = World::new(SEED, &["session".to_owned()]);
     let (model, rules) = (&world.policy.model, &world.policy.instructions);

@@ -299,9 +299,13 @@ fn owns(task: &Task, holder: Option<TaskId>, compartment: CompartmentId) -> bool
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/triage_inputs_doubles.rs"]
+mod doubles;
+
+#[cfg(test)]
 mod tests {
-    use tod_core::port_error::PortError;
-    use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::failure_bundles::finding;
     use tod_core::ports::record_store::{
         Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
@@ -313,12 +317,9 @@ mod tests {
 
     use super::{Bundle, Delivered, Delivery, ENVELOPE_MAX, Observed, delivered, typed};
 
-    use tod_core::port_error::PortErrorKind;
-    use tod_core::ports::record_store::{
-        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, Versioned,
-    };
     use tod_core::records::{CorrelationId, Key};
 
+    use super::doubles::{Away, Bounded, Bounds, Down, Unscanned, away};
     use super::{Outcome, intended, judgment, replayed, snapshot};
     use crate::peer::{Course, Event as Woken, Move};
     use crate::triage::course::Triage;
@@ -349,28 +350,6 @@ mod tests {
 
     fn found() -> Serves {
         Serves::Finding(finding("b", 7, "i").unwrap())
-    }
-
-    struct Bounded<'a>(Option<&'a InMemoryBlobStore>);
-
-    impl BlobStore for Bounded<'_> {
-        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-            panic!("a read puts a blob")
-        }
-
-        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-            panic!("a blob is read with no bound")
-        }
-
-        fn get_within(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-            bound: u64,
-        ) -> Result<BoundedBlob, PortError> {
-            let blobs = self.0.expect("no blob is read");
-            blobs.get_within(home, hash, bound)
-        }
     }
 
     struct Stores {
@@ -564,84 +543,6 @@ mod tests {
             let read = delivered(&stores.records, &stores.blobs, task).unwrap();
             let read = read.map(|read| read.delivery);
             assert_eq!(read, Some(delivery(event)), "{task}");
-        }
-    }
-
-    struct Away {
-        rows: InMemoryRecordStore,
-        task: bool,
-        pending: Rows,
-    }
-
-    fn away() -> PortError {
-        PortError::new(PortErrorKind::Unavailable, "the store is away")
-    }
-
-    type Rows = Result<Vec<Versioned>, PortError>;
-
-    impl RecordStore for Away {
-        fn max_version(&self) -> u64 {
-            self.rows.max_version()
-        }
-
-        fn now(&self) -> Result<Timestamp, PortError> {
-            self.rows.now()
-        }
-
-        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            if self.task {
-                return Err(away());
-            }
-            self.rows.get(key)
-        }
-
-        fn scan(&self, kind: RecordKind) -> Rows {
-            self.rows.scan(kind)
-        }
-
-        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-            self.rows.event_by_delivery(id)
-        }
-
-        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-            self.rows.pending_event_summary(source)
-        }
-
-        fn pending_events_by_correlation(
-            &self,
-            correlation: CorrelationId,
-            after: Option<EventId>,
-            limit: PageLimit,
-        ) -> Rows {
-            let rows = &self.rows;
-            rows.pending_events_by_correlation(correlation, after, limit)
-        }
-
-        fn open_waits_of_task(
-            &self,
-            task: TaskId,
-            after: Option<CorrelationId>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.open_waits_of_task(task, after, limit)
-        }
-
-        fn records_with(&self, _: &IndexEntry, _: Option<&Key>, _: PageLimit) -> Rows {
-            self.pending.clone()
-        }
-
-        fn records_due(
-            &self,
-            index: DueIndex,
-            through: Timestamp,
-            after: Option<&(Timestamp, Key)>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.records_due(index, through, after, limit)
-        }
-
-        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-            self.rows.commit(transaction)
         }
     }
 
@@ -922,32 +823,6 @@ mod tests {
         replays(&stores, &stores.blobs, Some(Outcome::Untyped(job(1))));
     }
 
-    struct Bounds<'a>(&'a InMemoryBlobStore, AtomicU64);
-
-    impl BlobStore for Bounds<'_> {
-        fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-            self.0.put(home, bytes)
-        }
-
-        fn get(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-        ) -> Result<Option<Vec<u8>>, PortError> {
-            self.0.get(home, hash)
-        }
-
-        fn get_within(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-            bound: u64,
-        ) -> Result<BoundedBlob, PortError> {
-            self.1.store(bound, Ordering::Relaxed);
-            self.0.get_within(home, hash, bound)
-        }
-    }
-
     #[test]
     fn a_result_line_is_asked_of_the_blob_store_at_16_bytes() {
         let stores = waited(WaitState::Completed);
@@ -956,18 +831,6 @@ mod tests {
         let read = replayed(&stores.records, &blobs, &stores.task).unwrap();
         assert!(matches!(read, Some(Outcome::Exited(_))), "{read:?}");
         assert_eq!(blobs.1.load(Ordering::Relaxed), 16);
-    }
-
-    struct Down;
-
-    impl BlobStore for Down {
-        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-            Err(away())
-        }
-
-        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-            Err(away())
-        }
     }
 
     #[test]
@@ -980,75 +843,6 @@ mod tests {
         };
         assert_eq!(replayed(&records, &stores.blobs, &stores.task), Err(away()));
         assert_eq!(intended(&records, &stores.blobs, &stores.task), Err(away()));
-    }
-
-    struct Unscanned {
-        rows: InMemoryRecordStore,
-        gets: AtomicUsize,
-    }
-
-    impl RecordStore for Unscanned {
-        fn max_version(&self) -> u64 {
-            self.rows.max_version()
-        }
-
-        fn now(&self) -> Result<Timestamp, PortError> {
-            self.rows.now()
-        }
-
-        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.gets.fetch_add(1, Ordering::Relaxed);
-            self.rows.get(key)
-        }
-
-        fn scan(&self, _: RecordKind) -> Rows {
-            Err(away())
-        }
-
-        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-            self.rows.event_by_delivery(id)
-        }
-
-        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-            self.rows.pending_event_summary(source)
-        }
-
-        fn pending_events_by_correlation(
-            &self,
-            correlation: CorrelationId,
-            after: Option<EventId>,
-            limit: PageLimit,
-        ) -> Rows {
-            let rows = &self.rows;
-            rows.pending_events_by_correlation(correlation, after, limit)
-        }
-
-        fn open_waits_of_task(
-            &self,
-            task: TaskId,
-            after: Option<CorrelationId>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.open_waits_of_task(task, after, limit)
-        }
-
-        fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Rows {
-            self.rows.records_with(entry, after, limit)
-        }
-
-        fn records_due(
-            &self,
-            index: DueIndex,
-            through: Timestamp,
-            after: Option<&(Timestamp, Key)>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.records_due(index, through, after, limit)
-        }
-
-        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-            self.rows.commit(transaction)
-        }
     }
 
     #[test]

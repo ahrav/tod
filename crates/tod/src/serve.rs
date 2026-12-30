@@ -1,4 +1,6 @@
 #[cfg(feature = "host-os")]
+pub mod account;
+#[cfg(feature = "host-os")]
 pub mod across;
 pub mod agent;
 pub mod args;

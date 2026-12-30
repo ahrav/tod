@@ -41,6 +41,7 @@ fn program(root: &Path) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_its_cost() {
     let (case, clock) = (Case::new("start-crossing"), StoreClock::at(START));
     let (keys, read) = (support::keys(), Arc::new(Mutex::new(None)));
@@ -95,6 +96,7 @@ fn payload(line: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_none() {
     let cases = ["sim::i6::one", "sim::i6::other"];
     let files = cases.map(|case| Bundle::new("b", case, 7, &FailureId::NotLive));

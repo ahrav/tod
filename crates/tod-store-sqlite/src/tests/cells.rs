@@ -8,6 +8,7 @@ use rusqlite::types::Value as Cell;
 use rusqlite::{Connection, ErrorCode};
 
 use super::{fresh, remove};
+use crate::read_first_values;
 use crate::trees::seam::{READS, Read};
 use crate::{NotJudged, TreeKind, Value, checksum, frame_sum, read_cells};
 
@@ -849,4 +850,254 @@ fn a_named_tree_has_one_schema_row_of_its_kind_and_a_row_of_another_name_is_pass
         read(&format!("{name} stated as {kind}"), tree, Err(other));
     }
     made.finish();
+}
+
+const FRONT: &str = "SELECT source, position, key, kind FROM posted";
+
+fn posted(key: usize, payload: usize) -> String {
+    format!(
+        "INSERT INTO posted SELECT CAST('intake' AS BLOB), count(*) + 70000, CAST(printf('%0{key}d', count(*)) AS BLOB),
+           CAST('feed.mail' AS BLOB), CAST(printf('%.*c', {payload}, 'p') AS BLOB), NULL FROM posted;"
+    )
+}
+
+impl Made {
+    fn posted(size: usize, rows: &str) -> Self {
+        let made = Self::new(size, 1);
+        let table = "CREATE TABLE posted (source BLOB, position INTEGER, key BLOB, kind BLOB, payload BLOB, task BLOB) STRICT;";
+        let engine = made.engine();
+        let whole = [table, rows].concat();
+        engine.execute_batch(&whole).expect("the posted rows");
+        engine.close().expect("a clean close");
+        made
+    }
+
+    fn chained(&self) -> Vec<u32> {
+        let pages = "SELECT pageno FROM dbstat WHERE name = 'posted' AND pagetype = 'overflow'";
+        let page = |row: &Vec<Cell>| match row[..] {
+            [Cell::Integer(page)] => u32::try_from(page).expect("a page"),
+            _ => panic!("a page's number: {row:?}"),
+        };
+        self.rows(pages).iter().map(page).collect()
+    }
+
+    fn fronts(&self, chained: &[u32]) -> Result<Vec<Vec<Cell>>, NotJudged> {
+        let main = File::open(&self.main).expect("the main file");
+        let log = File::open(self.log()).ok();
+        let mut rows = Vec::new();
+        READS.take();
+        let read = read_first_values(&main, log.as_ref(), NUMBERS, "posted", &mut |values| {
+            rows.push(values.iter().map(owned).collect());
+            true
+        });
+        let reads = READS.take();
+        self.bounded(log.is_some(), &reads);
+        let followed = reads.iter().filter(|read| match read {
+            Read::Walk | Read::Header => false,
+            Read::Main(page) | Read::Frame(page) => chained.contains(page),
+        });
+        assert_eq!(followed.count(), 0, "a page of a chain is fetched");
+        read.map(|()| rows)
+    }
+}
+
+#[test]
+fn the_first_four_values_of_each_row_are_the_engine_s_with_no_page_of_a_chain_fetched() {
+    for (size, step) in [(512, 13), (4_096, 97)] {
+        let lengths = (0..3 * size).step_by(step);
+        let rows: String = lengths.map(|length| posted(4, length)).collect();
+        let made = Made::posted(size, &rows);
+        let agree = |what: &str| {
+            let chained = made.chained();
+            let read = made.fronts(&chained).expect("a known file");
+            assert_eq!(sorted(read), sorted(made.rows(FRONT)), "{size} {what}");
+            chained.len()
+        };
+        for kind in ["internal", "overflow"] {
+            assert!(!made.pages("posted", kind).is_empty(), "{size}: {kind}");
+        }
+        let chained = agree("at rest");
+        let main = fs::read(&made.main).expect("the main file at rest");
+        let later = [
+            posted(4, 0),
+            posted(4, 5 * size),
+            "UPDATE posted SET kind = CAST('feed.dst' AS BLOB) WHERE position % 9 = 0;".to_owned(),
+        ];
+        made.write_and_keep_the_log(&later.concat());
+        let log = fs::read(made.log()).expect("the kept log");
+        assert!(log.len() > 32, "{size}: a log with frames");
+        let logged = agree("beside a log");
+        assert!(logged > chained, "{size}: the log alone holds a chain");
+        let behind = [&made.main, &made.log()].map(|file| fs::read(file).expect("a kept file"));
+        assert!(behind == [main, log], "{size}: the reads leave both files");
+        made.finish();
+    }
+}
+
+#[test]
+fn a_row_whose_chain_names_no_page_hands_over_its_first_four_values() {
+    for size in [512, 4_096] {
+        let rows = [posted(4, 2 * size), posted(4, 0), posted(4, 5 * size)];
+        let made = Made::posted(size, &rows.concat());
+        let engine = sorted(made.rows(FRONT));
+        let chained = made.pages("posted", "overflow");
+        let mut led = 0;
+        for leaf in made.pages("posted", "leaf") {
+            made.page(leaf, |image| {
+                for page in &chained {
+                    let pointer = page.to_be_bytes();
+                    let at = image.windows(4).position(|bytes| bytes == pointer);
+                    if let Some(at) = at {
+                        image[at..at + 4].fill(0xff);
+                        led += 1;
+                    }
+                }
+            });
+        }
+        assert_eq!(led, 2, "{size}: the pointer of each chain");
+        let read = made.fronts(&chained).expect("a chain that names no page");
+        assert_eq!(sorted(read), engine, "{size}");
+        made.finish();
+    }
+}
+
+#[test]
+fn a_row_whose_first_four_values_pass_the_bytes_kept_on_its_page_does_not_read() {
+    let rows = [
+        (512, 13, 960, true),
+        (512, 14, 960, false),
+        (512, 100, 508, true),
+        (512, 100, 507, false),
+        (512, 100, 858, true),
+        (512, 100, 859, false),
+        (512, 4, 956, true),
+        (4_096, 462, 7_700, true),
+        (4_096, 463, 7_700, false),
+        (4_096, 1_000, 4_092, true),
+        (4_096, 1_000, 4_091, false),
+        (4_096, 1_000, 7_126, true),
+        (4_096, 1_000, 7_127, false),
+        (4_096, 4, 8_124, true),
+    ];
+    for (size, key, payload, whole) in rows {
+        let made = Made::posted(size, &posted(key, payload));
+        let chained = made.pages("posted", "overflow");
+        assert!(!chained.is_empty(), "{size}: a chain");
+        let leaf = made.pages("posted", "leaf")[0];
+        let told = match whole {
+            true => Ok(made.rows(FRONT)),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(
+            made.fronts(&chained),
+            told,
+            "{size}: a key of {key} bytes and a payload of {payload}"
+        );
+        made.finish();
+    }
+}
+
+#[test]
+fn a_table_that_gives_no_four_values_or_that_its_caller_refuses_is_not_judged() {
+    let made = Made::posted(512, &posted(4, 2_000));
+    let leaf = |tree| made.pages(tree, "leaf")[0];
+    let main = File::open(&made.main).expect("the main file");
+    let read = |table: &str, answer: bool| {
+        let mut handed = 0;
+        let read = read_first_values(&main, None, NUMBERS, table, &mut |values| {
+            handed += values.len();
+            answer
+        });
+        (read, handed)
+    };
+    assert_eq!(read("posted", true), (Ok(()), 4), "the control");
+    let refused = |tree| Err(NotJudged::Page(leaf(tree)));
+    assert_eq!(read("posted", false), (refused("posted"), 4));
+    assert_eq!(read("plain", true), (refused("plain"), 0), "two values");
+    assert_eq!(read("keyed", true), (refused("keyed"), 0), "no rowid");
+    let absent = NotJudged::Schema { known: 0, other: 0 };
+    assert_eq!(read("absent", true), (Err(absent), 0));
+    let numbers = (NUMBERS.0, NUMBERS.1 + 1);
+    let other = read_first_values(&main, None, numbers, "posted", &mut |_| true);
+    assert_eq!(other, Err(NotJudged::Layout(7)), "another layout");
+    made.finish();
+}
+
+#[test]
+fn a_record_of_nineteen_nulls_reads_and_one_of_twenty_is_refused() {
+    let made = Made::new(1_024, 1);
+    for (table, count, whole) in [("wide", 19, true), ("wider", 20, false)] {
+        let columns: Vec<_> = (0..count).map(|column| format!("c{column}")).collect();
+        let columns = columns.join(", ");
+        let engine = made.engine();
+        let sql = format!("CREATE TABLE {table} ({columns}); INSERT INTO {table} DEFAULT VALUES;");
+        engine.execute_batch(&sql).expect("a row of nulls");
+        engine.close().expect("a clean close");
+        let leaf = made.pages(table, "leaf")[0];
+        let row = [vec![Cell::Null; count], vec![Cell::Integer(1)]].concat();
+        let told = match whole {
+            true => Ok(vec![vec![row]]),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(made.read(&[(table, TreeKind::Rowid)]), told, "{table}");
+    }
+    made.finish();
+}
+
+#[test]
+fn a_surplus_of_the_most_bytes_of_a_leaf_is_kept_and_one_byte_more_is_not() {
+    let rows = [
+        (512, 100, 858, true),
+        (512, 100, 859, false),
+        (4_096, 1_000, 7_126, true),
+        (4_096, 1_000, 7_127, false),
+    ];
+    for (size, key, payload, whole) in rows {
+        let made = Made::posted(size, &posted(key, payload));
+        let chained = made.pages("posted", "overflow");
+        assert!(!chained.is_empty(), "{size}: a chain");
+        let leaf = made.pages("posted", "leaf")[0];
+        let told = match whole {
+            true => Ok(made.rows(FRONT)),
+            false => Err(NotJudged::Page(leaf)),
+        };
+        assert_eq!(
+            made.fronts(&chained),
+            told,
+            "{size}: a key of {key} bytes and a payload of {payload}"
+        );
+        made.finish();
+    }
+}
+
+#[test]
+fn the_first_four_values_are_the_engine_s_where_a_log_stands_at_the_read() {
+    for (size, step) in [(512, 13), (4_096, 97)] {
+        let lengths = (0..3 * size).step_by(step);
+        let rows: String = lengths.map(|length| posted(4, length)).collect();
+        let made = Made::posted(size, &rows);
+        let later = [
+            posted(4, 5 * size),
+            "UPDATE posted SET kind = CAST('feed.dst' AS BLOB) WHERE position % 9 = 0;".to_owned(),
+            "DELETE FROM posted WHERE position % 7 = 0;".to_owned(),
+        ];
+        made.write_and_keep_the_log(&later.concat());
+        let engine = sorted(made.rows(FRONT));
+        let frames = fs::metadata(made.log()).expect("the log").len();
+        assert!(frames > 32, "{size}: a log with frames stands at the read");
+        let read = made.fronts(&[]).expect("a known file");
+        assert_eq!(sorted(read), engine, "{size}: beside a log");
+        let main = File::open(&made.main).expect("the main file");
+        let mut alone = Vec::new();
+        let read = read_first_values(&main, None, NUMBERS, "posted", &mut |values| {
+            alone.push(values.iter().map(owned).collect());
+            true
+        });
+        assert_ne!(
+            read.map(|()| sorted(alone)),
+            Ok(engine),
+            "{size}: the main file alone"
+        );
+        made.finish();
+    }
 }
