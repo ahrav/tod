@@ -34,6 +34,7 @@ use crate::peer::{self, GRACE, Part};
 use crate::peer_loop::{NO_FIFO, VARIABLE};
 use crate::support::{self, Case, Keys, Log, START, Seen, StoreClock};
 
+mod account;
 mod members;
 
 const ALPHA: &str = "acme/alpha";
@@ -1072,10 +1073,17 @@ fn status_lines(door: &Door) -> Vec<String> {
 
 /// The word `tod status` over the stopped root, with no name of the agent in its environment.
 fn word_lines(service: &Service, word: &str) -> (Option<i32>, Vec<String>, String) {
+    word_with_record(service, word, None)
+}
+
+type Ended = (Option<i32>, Vec<String>, String);
+
+fn word_with_record(service: &Service, word: &str, record: Option<&Path>) -> Ended {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command
         .arg(word)
         .arg(service.case.layout().data())
+        .args(record)
         .env_clear();
     let ran = support::ran_with(command, word, "");
     let out = String::from_utf8(ran.stdout).expect("UTF-8");
@@ -1465,11 +1473,15 @@ fn the_operator_s_status_shows_the_reservation_of_a_call_in_flight_and_its_charg
 }
 
 fn damaged(layout: &Layout) {
+    damaged_of(layout, RecordKind::Spend);
+}
+
+fn damaged_of(layout: &Layout, kind: RecordKind) {
     let store = layout.data().join(tod::stores::RECORDS).join("store.db");
     let store = rusqlite::Connection::open(store).expect("the case's connection");
-    let kind = RecordKind::Spend.code();
+    let kind = kind.code();
     let damaged = store.execute("UPDATE record SET body = x'00' WHERE kind = ?1", [kind]);
-    assert_eq!(damaged, Ok(1), "the one spend row");
+    assert_eq!(damaged, Ok(1), "the one row of its kind");
 }
 
 #[test]

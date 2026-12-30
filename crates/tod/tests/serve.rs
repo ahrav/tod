@@ -16709,8 +16709,8 @@ mod the_status_judges_a_root_as_a_start_does {
                             r#""id":"a","feed":["mail"]"#,
                             r#""id":"a","hash":null"#,
                             r#""id":"a","hash":7"#,
-                            r#""id":"a","project":"tod""#,
-                            r#""id":"a","project":null"#,
+                            r#""id":"a","project":"a/b","project":"a/b""#,
+                            r#""id":"a","project":null,"project":null"#,
                             r#""id":"","project":1"#,
                             r#""id":"a","hash":"0","project":1"#,
                             r#""id":"a","other":}"#,
@@ -16719,6 +16719,17 @@ mod the_status_judges_a_root_as_a_start_does {
                     );
                     let twice = format!(r#""id":"a","hash":"{digits}","hash":"{digits}""#);
                     rows.push(form(&twice));
+                    let part = "b".repeat(100);
+                    let named = |name: &str| format!(r#"{{"id":"a","project":"{name}"}}"#);
+                    let unhashed =
+                        |name: &str| format!(r#"{{"id":"a","hash":"0","project":"{name}"}}"#);
+                    rows.extend([
+                        (named("tod"), "line 1: project"),
+                        (named(&format!("a/{part}b")), "line 1: project"),
+                        (r#"{"id":"","project":"tod"}"#.to_owned(), "line 1: id"),
+                        (unhashed("tod"), "line 1: project"),
+                        (unhashed("a/b"), "line 1: hash"),
+                    ]);
 
                     let record = root.case.root().join("record");
                     let absent = root.case.root().join("absent");
@@ -16751,7 +16762,27 @@ mod the_status_judges_a_root_as_a_start_does {
                         (longest, "absent"),
                         (hash(&digits), "other"),
                         (format!("{}\r", id("a")), "done"),
+                        (r#"{"id":"a","project":null}"#.to_owned(), "done"),
                     ]);
+                    let further = named(&format!("a/{part}"));
+                    let lacking = refusal("not judged: a project of the record");
+                    assert_eq!(root.told(&further), lacking);
+                    let stray = SourceId::new("stray").expect("a source");
+                    let base = root.spool().last(&stray).expect("the base's position");
+                    root.cursor(&stray, base.get());
+                    let null = |id: &str| format!(r#"{{"id":"{id}","project":null}}"#);
+                    root.accounts(&[(null("a"), "done"), (null("nothing"), "absent")]);
+                    assert_eq!(root.told(id("a")), refusal("not judged: a stored project"));
+                    let absent = TaskId::mint(Timestamp::from_millis(START), 99);
+                    root.stored(2, &posted("mail", "unnamed", "1"), absent);
+                    let both = format!("{}\n{further}", null("unnamed"));
+                    assert_eq!(root.told(both), lacking, "ahead of a stored task");
+                    root.undecode(RecordKind::Task);
+                    assert_eq!(root.told(&further), refusal("not judged: a stored body"));
+                    change(&root.blobs(), "DELETE FROM blob");
+                    let landed = said(&root.case, &root.data);
+                    assert!(landed.2.contains(" class=payload"), "{landed:?}");
+                    assert_eq!(root.told(named("a/b")), landed, "behind each class");
                     root.case.finish();
                 }
 
