@@ -172,16 +172,16 @@ the start had its trust anchor.
 - **Yes,** a newer file or an older one: step 3, then steps 6 and 7.
 - **Not sure:** the answer is yes.
 
-This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and
-leave a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not
-made the main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two
-cases alone (both played on roots laid by hand). The later life changed a page inside the older length that the kept log
-does not name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the
-acknowledged position (step 5). Else the start works a task that the later life had cancelled. The laid file is the one
-that looks most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each
-`tod pause`, `tod resume`, `tod cancel` and `tod spend` said since: a loss that the age of the copy bounds. On a
-configured root an unfinished task can run another session and incur another charge after a resume. The spend record and
-the reports fall back to the copy's: step 6 says where both stand.
+This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
+a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
+main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two cases
+alone (both played on roots laid by hand). The later life changed a page inside the older length that the kept log does not
+name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the acknowledged position
+(step 5). Else the start works a task that the later life had cancelled. The laid file is the one that looks
+most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
+`tod resume`, `tod cancel` and `tod spend` said since: a loss that the age of the copy bounds. On a configured root an unfinished
+task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
+step 6 says where both stand.
 
 ## 3. The copy aside
 
@@ -565,13 +565,16 @@ stands already.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
   opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the record store. Go
   on with `tod status`.
-- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word,
-  and write down the first reading of that step (not played behind this word). It shows the unit at one instant, and
-  does not show that no start ran. Then lay the mark again, and stop, with every directory kept. The mark was away, so
-  record this directory as one that a start may have run on, with that reading and the time of this end: arrivals that
-  such a start answered stand in this directory alone. A line with `class=operation` or `class=trace` is read in point 4
-  of `a-copy-of-the-data-directory.md`. A line with `class=receipt` or `class=shared` names at most two tasks, which can
-  be of two projects. No word pairs a task with a project (not played).
+- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word, and
+  write down the first reading of that step (not played behind this word). It shows the unit at one instant, and does not
+  show that no start ran. Then lay the mark again, and stop, with every directory kept. The mark was away, so record this
+  directory as one that a start may have run on, with that reading and the time of this end: arrivals that such a start
+  answered stand in this directory alone.
+
+  Point 4 of `a-copy-of-the-data-directory.md` says what a line with `class=operation` or `class=trace` means. On a laid
+  root this stop stands at it: "`<root>` serves on" there is of a root that stands beside `<new>`. A line with
+  `class=receipt` or `class=shared` names at most two tasks, which can be of two projects. No word pairs a task with a
+  project (not played).
 
 The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
 compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`). With
@@ -646,6 +649,8 @@ record's lines. The word reads the record ahead of the root, takes the lease as 
 
 - **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line matched a
   done task. Apply the identity check below before withholding any delivery. Then go on with the next record and `tod status`.
+  `hashed=<n>` on that line counts the lines that hold a `hash`, which the word compares with the event's own: no line above
+  writes one.
 - **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
   each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
 - **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
@@ -737,13 +742,14 @@ run check 1 of step 5, to its good end.
 **A configured root is paused ahead of step 7.** Where `tod status` prints a line that opens with `source=triage`
 (`fleet`, `crates/tod/src/render.rs`; no landed case asserts it on a service's root), run the `tod pause` below behind
 check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the cancels only behind
-its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again
-by the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money
-and is meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status`
-prints the spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens.
-`tod resume` lifts the pause: undone sessions can then run again, so it waits for the carry below. Point 10 of
-`a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside data beside `<data>`
-before the resume. Say so to whoever owns the deployment.
+its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again by
+the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
+meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status` prints the
+spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens. `tod resume` lifts
+the pause: undone sessions can then run again, so it waits for the carry below.
+Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
+data beside `<data>` before the resume. Say so to whoever owns the
+deployment.
 
 Where `tod status` ends at the line that names the pending layout steps, a configured root goes no further: that line
 counts as any other end. `tod status` prints no source there, so the deployment's record alone tells such a root.
@@ -823,37 +829,44 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
   can have failed or stand in part.
 
 **Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7,
-on a configured root behind the carry below. Where it is incomplete, take "The stop of a cancel". A paused service reads
-healthy and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it
-because you could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of
-check 1, the pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured;
-`tod check` is not; for a configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`.
-The read of the arrival's time was not played.
+on a configured root behind the carry below.
+Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
+and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
+could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of check 1, the
+pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; `tod check` is not; for a
+configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The read of the arrival's
+time was not played.
 
 **The carry of the spend,** on a configured root behind the last cancel, only where the list of the cancels is complete, and
 with the store paused throughout (each word played once, this order not):
 
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again by row 3 of "The refusal lines"
    of `a-first-configured-start-on-a-fresh-root.md`, with no start behind it.
-2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record. Where one is
-   absent here, take step 7 and then step 1: that start gains each project of `TOD_PROJECTS` that the copy lacks, and makes
-   no call. Then take a copy of the stopped root by points 1 to 3 of `a-copy-of-the-data-directory.md`. Where none is
-   absent, the copy that was laid serves in its place.
-3. Run this once with no name, for the root, and once for each project that has such a line:
+2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record. A project that
+   the unit's `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry: write its line into the
+   record for act 4. Where another one is absent here, take step 7 and then step 1: that start gains each project of
+   `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped root by points
+   1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start named there is
+   act 4 here: the unit stays stopped until then. Where none is absent, the copy that was laid serves in its place.
+3. Run this once with no name, for the root, and once for each other project that has such a line:
 
        tod spend "${data:?}" carry <billionths> [<owner>/<name>]
 
    `<billionths>` is `settled_billionths` with `reserved_billionths` of that scope's `spend` line on the root moved aside,
-   or of the last such line in the record. Good end: status 0 with the scope's line, `settled_billionths` at the figure and
-   `written=yes`, or `written=no` where it stood there. A `reserved_billionths` on that line counts on top.
-4. Start the unit by step 7, still paused. The resume is the word of whoever owns the deployment.
+   or of the last such line in the record. A line of the record is as old as its read, and what was charged since is
+   missing: write the time of the read beside the carry, and take no line that is no newer than the laid copy. Good end:
+   status 0 with the scope's line, `settled_billionths` at the figure and `written=yes`, or `written=no` where it stood
+   there. A `reserved_billionths` on that line counts on top.
+4. Start the unit by step 7, still paused. Hand over each carry with its figure and the time of its line, and the line of
+   each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
+   carry holds.
 
-- **No line gives a figure:** leave the root paused, and ask whoever owns the deployment.
+- **No line gives a figure:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`.
 - **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
   word that was killed had written with no line in 22 of 25 tries on one host.
 - **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.
-- **Any other end:** stop, with the store paused.
+- **Any other end:** stop, with the store paused, and hand over the carries as act 4 has it.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
@@ -937,7 +950,10 @@ id together, in this order:
 change. Identify the invocation before acting on a line: read the manager's start boundary and the emitting process's pid
 with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
-the refusal is the newest that opens with `tod serve: ` and is no start line, `tod serve: started on <address>`. Behind
+the refusal is the newest that opens with `tod serve: ` and is none of the three behind which a process can serve on:
+the start line, `tod serve: started on <address>`; `tod serve: task <id>: no session is launched: <cause>`; and, for a sweep
+that failed, `tod serve: stores: <data>/sandbox: <error>`. The last form can end the process too: it is the refusal where
+the manager says of that process `code=exited, status=1` and no later line of it stands (read in the code). Behind
 step 5, read it as step 5 says; a failed check then takes steps 1 and 6.
 
 `from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
@@ -948,17 +964,24 @@ lines are no ground for step 6 and none for `systemctl reset-failed`.
 Where the lines of this start hold no refusal and a line of the manager ends with
 `Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
 `Scheduled restart job`, the manager's texts for a process of the unit that ended with a failure and for a start by the
-restart policy (`systemd` 252; this look was not played).
+restart policy (`systemd` 252).
 
-- **One stands:** a process of the unit ended, or the manager set a restart. Read what ended the last one by
-  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal` with 9 as the number of the signal, or at
-  `Result=oom-kill`, something outside ended it, and no hand-over is owed. End what sends the signal, or raise the memory
-  ceiling. Then run `systemctl reset-failed <unit>`, and take this step again (played for 9). Once the limit's interval has
-  passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit does not reset the count
-  (played). At every other reading, such as a signal 6 or 11 of the program's own, the two texts do not show that the
-  program ran. It can have run and ended with no refusal of its own, or the manager can have failed to run it, which a
-  line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop, run no
-  `systemctl reset-failed`, and hand these lines over.
+- **One stands:** a process of the unit ended, or the manager set a restart. Read there what ended the last one: a signal 9
+  reads `process exited, code=killed, status=9/KILL`, and a kill for memory `Failed with result 'oom-kill'.` (not played).
+  At either, something outside the program ended it. Name that first. The kernel's lines, where your user may read them,
+  name the control group whose ceiling was met, or the host's memory, which no ceiling of the unit cures:
+
+      journalctl -k --since "<an earlier time>" -g 'Killed process|out of memory'
+
+  Where you cannot name the cause, where it is a process of someone else, or where the kills began with a new build, stop,
+  and hand these lines over. Else end the cause, run `systemctl reset-failed <unit>`, and take this step again once
+  (played for 9). At the same end again stop. No reset is needed once the limit's interval has passed. On `systemd` 252 a
+  `systemctl daemon-reload` cleared the count too, and a stop of the failed unit did not (played).
+
+  At every other reading, such as a signal 6 or 11 of the program's own, the two texts do not show that the program ran.
+  It can have run and ended with no refusal of its own, or the manager can have failed to run it,
+  which a line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop,
+  run no `systemctl reset-failed`, and hand these lines over.
 - **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
   used the limit up stand ahead of `from`: the command above prints them with `-o short-iso` and an earlier time as `from`.
   Where one of them is neither one of the refused starts that began this recovery nor a start of these steps, something that
@@ -1243,6 +1266,11 @@ was the play's test program over the service's entry, with no root's rights.
   named no process was run at steps 3 and 5. One start beside a holder ran five times, each run refused. The next was at
   the start limit, and the one behind `reset-failed` read `healthy` twice. The command of step 5 made `spool/spool.lock`,
   and the start entered. `tod status: the stores did not open` was read under the mark and with the data directory absent.
+
+*Played on 30 December 2026* on one host, once each, on a made root of the build that these lines came with: `tod spend`
+with a carry that wrote, the same figure again and a lower one; and the look at the start limit behind six kills by signal 9
+in a unit of the user's manager (`systemd` 252), to its `reset-failed` and the start behind it. The counts and the cases
+that the text above gives as an outside play, or as played on roots laid by hand, are of plays of others.
 
 **Not measured:** each end of the word `tod check` that this page does not mark as played, but for its time and memory in
 step 6; the command that makes a mark

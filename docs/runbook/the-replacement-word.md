@@ -153,7 +153,7 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
 - **The lines (step 2).** Five refusal lines were met once each: the held lease, the deliveries not acknowledged, the whole
   range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
   the word to status 0. At `7be82d48` the line on the sole lease was met in two rows, one run each, by the host's `sqlite3`
-  3.40.0 holding the spool's main file open: no name changed, and the start behind it read healthy. Played later, on a
+  3.40.0 holding the spool's main file open: no name changed, and the start behind it read healthy. In a later outside play, on a
   killed root of a configured service whose worker had tasks waiting: the act of the line on a source's deliveries that
   are not acknowledged. One start finished the tasks and came to rest. Behind its stop the word ended at status 0, and
   each of 36 confirmed operations stood as one line of the sink.

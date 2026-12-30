@@ -9,9 +9,9 @@ one procedure:
   `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
 - The same page, its step 7: the unit reads `ActiveState=failed` while `tod status` ends at status 0 with
   `service status=healthy ... process=gone`. The process has ended, and `health.json` is its last word. Set the names there,
-  and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no line of the last process that opens with
-  `tod serve: `, is no start line and holds no `no session is launched`, start the unit by that step, which has the look at
-  the start limit. At such a line read "The line of a refusal" of its step 5.
+  and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no refusal among those of the last process, as
+  that step tells one, start the unit by it: it has the look at the start limit. At a refusal read "The line of a refusal"
+  of its step 5.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
@@ -38,7 +38,10 @@ one procedure:
   the way on is `tod spend`, by row 3 of "The refusal lines" of `a-first-configured-start-on-a-fresh-root.md`. No word
   moves a project's share.
 - No page holds this state either: `tod status` at the operator's endpoint ends with `tod status: the status read failed`,
-  and the service then ends `unhealthy` with `stores`. The spend row of an idle scope can be damaged.
+  and the service ends `unhealthy` with `stores` behind it, for example at a damaged spend row of an idle scope. Say no
+  further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
+  the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

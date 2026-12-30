@@ -223,10 +223,10 @@ wait for point 8, since a start refuses a root of another user and the standing 
 
 ## 7. The compare of each sender's ids
 
-**One word for each sender's record, and a stop at each open id.** The compare is with the keys that the standing root
-holds. It takes in the ids that each sender holds as acknowledged, and each id that it still holds to send, whatever
-answer it read or missed. Only 202 and 400 retire an event at its sender
-(`docs/decisions/219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`, "The sender's
+**One word for each sender's record, and a stop at each unsettled id.**
+The compare is with the keys that the standing root holds. It takes in the ids that each sender
+holds as acknowledged, and each id that it still holds to send, whatever answer it read or missed. Only 202 and 400 retire
+an event at its sender (`docs/decisions/219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`, "The sender's
 rule"): behind a 503, an answer of the front's own, a timeout or a closed connection the delivery may stand on the root.
 
 A *key* is the decoded `id` of a posted body, one namespace across every feed of the source `intake` (the same file). On
@@ -237,13 +237,13 @@ engine that opens a store can write into its directory.
 
 If an id acknowledged with 202 is absent, stop: the sender retired it, but the drained root has no event for it. Reconcile
 that discrepancy before a transfer. The compare passes only when every 202 is held and every id still queued for retry is
-classified as held or absent. A read that fails or leaves one open is a stop. Record the held ids and the absent ids still
+classified as held or absent. A read that fails or leaves one unsettled is a stop. Record the held ids and the absent ids still
 queued at each sender: point 9 uses both lists.
 
 `tod check "${data:?}" "<record>"` makes the compare on the stopped root, one record a run. "The senders' records" of step 6
-says how a record is made and what each end means. The class `absent` is an absent id, `other` an open one, and each other
-class a held one. At a stop, and where a sender has no record, send nothing again and take no first configured start (the
-word is played, this compare is not).
+says how a record is made and what each end means. The class `absent` is an absent id, `other` an unsettled one, and each
+other class, `open` among them, a held one. At a stop, and where a sender has no record, send nothing again and take no first
+configured start (the word is played, this compare is not).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no
@@ -406,8 +406,10 @@ waits for the recorded word of whoever owns the deployment.
 
       tod peer: task <id> ended with no result: call-recover
 
-  A cause that kills the service inside each call is bounded by these grants and not by the manager's start limit, since
-  the lease spaces the starts. The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
+  A cause that kills the service inside each call is bounded for each task by these grants. Where one task alone is undone,
+  its lease of 30 s spaces the starts. With more tasks undone a start takes another at once, and the unit can reach its
+  start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
+  The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
@@ -501,7 +503,8 @@ taken out starts unconfigured and needs none of it.
     as configured and `<cap>` as its cap.
   - Where the names were taken out on purpose, where the record does not say, and where the line holds `unread` for
     `<cap>`, stop.
-  - Where the record names another cap for this root, move the stored one, with the unit stopped (played once):
+  - Where the record names another cap for this root, move the stored one, with the unit stopped (played once, on 30 December
+    2026 on a made root, with the start behind it refused under the earlier `TOD_SPEND_CAP` and healthy under the new one):
 
         tod spend "${data:?}" cap <billionths>
 
@@ -512,7 +515,7 @@ taken out starts unconfigured and needs none of it.
     task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). The word moves
     the root's cap and no project's share.
 
-  Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure was not played.
+  Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.
 - **Row 4** (`crates/tod/src/serve/agent.rs`). Two of its lines read as quoted in the play at `6df62ae314a5`, and its
   cures were not played. It is read in the code, in the names' file and in three landed cases:
   `a_needed_name_that_is_absent_beside_a_set_one_ends_the_start_with_its_line` and
@@ -557,10 +560,10 @@ names for them, and keep the copy where it names none. This page removes nothing
 *Played:* an outside play of 28 December 2026 at `a61af22a016d`, whose `docs/runbook/` equals that of `7d937f78650c`,
 on one host with XFS. The build held the feature `agent`. The play's test program started the library's entry of the
 service in units of the user's manager with `Restart=on-failure` and `RestartSec=500ms`. A stand-in provider called
-nothing, and the repository's test agent ran each session under `TOD_SESSION_TEST_NO_UNIT` with no unit. A test build
-alone reads that name. In a build that ships a session with no unit settings ends with
-`tod peer: no session runs outside a test`, and its bundle stays pending. A row is one run where it gives no count, and
-no figure is a bound. The text marks its rows of this play, and these stand beside them:
+nothing, and the repository's test agent ran each session under `TOD_SESSION_TEST_NO_UNIT` with no unit. A row is one
+run where it gives no count, and no figure is a bound. The text marks its rows of this play, and these stand beside
+them. A test build alone reads that name: in a build that ships a session with no unit settings ends with
+`tod peer: no session runs outside a test`, and its bundle stays pending.
 
 - **The way out:** 14 plays of 41 commands, each command at its good end.
 - **An early stop** ahead of the drain (point 5): four plays.
@@ -585,7 +588,8 @@ a stand-in provider.
 - **An early stop:** the word read `pending=889` at status 0, and one repeat of the cure read 0 and 0.
 - **The refusals:** rows 1 to 3 and two lines of row 4, each line as quoted.
 
-**Not played:** the compare by a landed word; a session's unit; a real provider, agent or sender; the default build's
+**Not played:** the compare by a landed word; a session's unit, but for its state behind a clean end of the service;
+a real provider, agent or sender; the default build's
 binary as the standing service; the system's manager; a read of the holders with root's rights; a boot. Of this page's
 own acts the rows of neither play name these, and the list names the main ones alone:
 
@@ -593,5 +597,5 @@ own acts the rows of neither play name these, and the list names the main ones a
 - the way back to `<root>` behind a refused first start, and a later try;
 - a held id kept out by a sender's own filter;
 - the user or the place of a copy or of a directory beside `<data>`, changed or taken back;
-- the entry at the refusal lines with no name set, and their cures;
+- the entry at the refusal lines with no name set, and their cures but the cap word of row 3;
 - the cleanup as another user.

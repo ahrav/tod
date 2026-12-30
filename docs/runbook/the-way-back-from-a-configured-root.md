@@ -65,11 +65,11 @@ where one is not so or the record does not say: nothing is changed yet. No lande
   deployment that a count above 0 in point 3 then ends this page with the root paused.
 - *The root kept aside.* A start refuses `var`, `var/tod`, a `var/tod/client` that stands and the parts of the data
   directory where another user than its own holds them (`make_owned_dir`, `crates/tod/src/stores.rs`; `kept`,
-  `crates/tod/src/serve/setup.rs`), and its user has to reach `<root>` itself. A `var/tod/client` of its own user that
-  this user cannot enter is set to mode 0700 by the start, and one with any right for the group or for others is
-  refused. Where the standing unit's user lacks one of these, the record says what hands it back. Point 4 does so, and
-  not before. The root was left drained and with no pause: where the record does not say this one thing, go on, since
-  act 4 behind the compare reads it.
+  `crates/tod/src/serve/setup.rs`), and its user has to reach `<root>` itself. Where the standing unit's user lacks one
+  of these, the record says what hands it back. Point 4 does so, and not before. The root was left drained and with no
+  pause: where the record does not say this one thing, go on, since act 4 behind the compare reads it.
+  The start sets a `var/tod/client` of its own user that this user cannot enter to mode 0700, and refuses one with any right
+  for the group or for others.
 - *The programs and the room.* The absolute path of the `tod` that each unit starts, since the copy page and act 4 behind
   the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, and what
   stops it. Once the names are set, take the three host reads of point 1 of the copy page, and see that `xfs_io` knows
@@ -151,7 +151,9 @@ needs it.
 **Where the line of "The state" brought you here,** take step 1 on the unit that made the start. A start by hand has no
 unit: see that its process has ended and that nothing starts it again. The start ran with names or a cap that are not as
 the record has them. No landed line sets a unit's names, so hand the line over to whoever owns the deployment, who
-decides which root is to serve. Then, once the new unit's names and its cap are as the record has them:
+decides which root is to serve. Where the record names another cap for this root than the printed `<cap>`, row 3 of "The
+refusal lines" of `a-first-configured-start-on-a-fresh-root.md` moves the stored one, on the stopped unit.
+Then, once the new unit's names and its cap are as the record has them:
 
 - *The configured root serves on* (not played): see that the standing unit is stopped, as "The state" reads it. Take the
   reach read, and stop where one of its lines is not so or the record does not say. Then take step 7 on the new unit,
@@ -395,12 +397,11 @@ Behind the compare, and not before:
 4. `env -u TOD_FRONT_FOR tod status "$data"`, by the `tod` of the standing unit. Good end: status 0 with `paused=no`,
    with `pending=0` on the line `source=intake` and with `unread=0` on the `spool` line. `state=stale` is no bad end
    here, since the root stood aside, and neither is the line beside it that opens with `alert kind=stale subject=intake`
-   (`alert`, `crates/tod/src/render.rs`; read in the code). Point 3 of the copy page says which files the word writes.
-   At `paused=yes` or a count above 0 stop, and hand the lines over. A paused service reads healthy, answers 202 and
-   claims no task, and whoever set the pause decides on its end. Undone work of this root would run at the start,
-   outside the compare. At any other end stop (not played). The word judges the data directory alone (`judged`,
-   `crates/tod/src/serve/wire.rs`): see that the hand-back reached `var`, `var/tod` and `var/tod/client` too, which the
-   start judges.
+   (`alert`, `crates/tod/src/render.rs`; read in the code). At `paused=yes` or a count above 0 stop, and hand the lines
+   over. A paused service reads healthy, answers 202 and claims no task, and whoever set the pause decides on its end.
+   Undone work of this root would run at the start, outside the compare. At any other end stop (not played). The word
+   judges the data directory alone (`judged`, `crates/tod/src/serve/wire.rs`): see that the hand-back reached `var`,
+   `var/tod` and `var/tod/client` too, which the start judges. Point 3 of the copy page says which files the word writes.
 5. Lift what keeps the standing unit off at a boot, as the record names it. Then take step 7 on the standing unit, until
    it has started healthy. Where step 7 names a cure and the same start again, do that first. Where it ends in a stop
    with the standing unit stopped, lay again what keeps that unit off at a boot, as a part of that stop, and hand over
@@ -447,10 +448,10 @@ unit with no pause needs the reach read, for `<root>` and for each copy that sta
 *Played:* an outside play of 28 December 2026 at `a61af22a016d` on one host with XFS, by a build with the feature
 `agent`. The play's test program started the service's library entry in units of the user's manager with
 `Restart=on-failure`. The provider was a stand-in that calls nothing, and the agent was the repository's test agent.
-Each session ran under `TOD_SESSION_TEST_NO_UNIT` with no unit. Where one ran again, each working place
-(`var/tod/agent/work/<task id>`) had been emptied by the operator with the unit stopped, as a session's unit leaves it.
-The standing service was the same library entry with no name set. A row is one run where it gives no count, and no
-figure is a bound. Beside the rows that the text marks:
+Each session ran under `TOD_SESSION_TEST_NO_UNIT` with no unit. Where one ran again, each working place had been emptied
+by the operator (`var/tod/agent/work/<task id>`),
+with the unit stopped, as a session's unit leaves it. The standing service was the same library entry with no name set.
+A row is one run where it gives no count, and no figure is a bound. Beside the rows that the text marks:
 
 - **The landed commands.** Each ended as its line says: 108 of 108 in the four plays with the compare and a full drain,
   27 commands a play, and 158 of 158 in four plays of a copy laid back by step 6. Four acts had no line in the pages as

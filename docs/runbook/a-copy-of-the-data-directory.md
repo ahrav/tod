@@ -134,7 +134,9 @@ its flush, and the end of this command with its time. For as long as the copy is
 `tod resume`, `tod cancel` and `tod spend` said since the copy, one that the running service took too, with its time, its
 end, the task id of a cancel, and the figure and the name of a `tod spend`. Where none was said, write that down: step 6
 needs the cancels and whether the store was paused.
-Write down the `spend` lines of `tod status` too, at each planned stop and with the time of the read: step 6 carries them.
+Write down the `spend` lines of `tod status` too, with the time of the read: at each planned stop, and beside the running
+service through the front at an interval that the deployment's record names. Step 6 carries the last of them, and what was
+charged behind it no line tells. Never open the kept copy for them.
 Write each of these times in UTC, by this host's clock. Beside the end of this command write the error that this host's
 clock had at that time, as far as the deployment knows it, and write that it is not known where it is not: no landed
 line reads it.
@@ -296,20 +298,21 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the
   reads below were not made. Go on with `tod status` below.
 - **A line that ends with `class=operation` or `class=trace`:** the file of a compartment lacks the payload of a stored
-  operation or of a trace entry. Act as at any other end below, and write the line down. It names no id. Three roots end
-  so, and a further copy of each ends so again (not played):
-  - *A copy taken under a running service.* Point 5 discards it.
-  - *A root whose one refusal is an operation of a cancelled task.* The cancel that `alert kind=unheld` asks for leaves the
-    stored operation as it is, so this word refuses the root from then on, with a record and without, while `tod status`
-    passes it. The delivery's key, written down ahead of the cancel, is the one trace of it.
-  - *A root whose document reads `healthy`:* a stored row that the service no longer needs has lost its payload. The
-    service serves on and a start admits the root, so this gate alone refuses it. No word makes the root whole: plan a new
-    root. It is the exception to that end: lay the mark on `<new>` again, and take "`<root>` serves on" of "Which root
-    serves".
+  operation or of a trace entry. It names no id, and a further copy of the root ends so again (not played). Act as at any
+  other end below, and write the line down. A copy taken under a running service is discarded by point 5.
 
-  An only copy that ends at `class=trace` with `operations_unheld=0` lacks no operation's payload. Remove no byte of it,
-  hand it over with the line, and try a start on a duplicate of it alone
-  (`docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`).
+  One case has another end for `<root>`: it served with that row ahead of this copy, and its health document, not
+  `health.json`, read `healthy` ahead of the stop of point 1. The service no longer needs the row then, as behind a
+  `tod cancel` that `alert kind=unheld` asked for: the stored operation stays, `tod status` passes it, and this word refuses
+  the root from then on. No word makes such a root whole: plan a new one. Stop the new unit, lay the mark on `<new>` again,
+  record that path as at any other end, and take "`<root>` serves on" of "Which root serves". Where the first reading of step
+  1 or the new unit's lines show that a start ran on `<new>` meanwhile, both units stay stopped as at status 3.
+
+  An only copy that ends at `class=trace` with `operations_unheld=0` lacks no operation's payload
+  (`docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`). Remove no byte of it, start
+  nothing on it, and hand it over with the line. Whoever owns the deployment decides on a start on a second copy of it, laid
+  in a root that no sender reaches and paused first where it is configured. Where the room holds no second copy, stop. A
+  healthy start there does not show that the copy is whole.
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
   of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can
@@ -338,10 +341,11 @@ owns the deployment has answered, since nothing shows that this root has a mark 
       tod status: the stores did not open: spool: <data>/spool: find the spool file without a rollback journal failed with code 0
 
 Step 6 of the first procedure says what the good end of this word tells. The word walks the record store alone. Behind the
-walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor,
-each receipt of an operation confirmed to `private`, and the payload of each operation and trace entry. With `serves=0`
-on its line the root holds neither a spool nor a sink: take that as any other end. `pending_unheld` on the line counts
-the pending events whose payload is not held, so it is 0 at every good end.
+walk it compares the stores and the sink of this root with each other: each stored event's payload, each stored cursor, the
+payload of each operation and trace entry, and
+each receipt of an operation confirmed to `private`. With `serves=0` on its line the root holds neither a spool
+nor a sink: take that as any other end. `pending_unheld` on the line counts the pending events whose payload is not held, so
+it is 0 at every good end.
 
 The good end leaves two things open (not played). A sink of a later moment than the record store passes: `lines` above
 `receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An operation that
@@ -364,26 +368,9 @@ record of the configuration says whether a project was named. Read that record w
 does not say, take `<new>` as a root that holds projects.
 
 The record is a file that the sender writes, with one line for each delivery that it sent ahead of the copy, those whose
-answer it never read among them. The sender takes a line from the body as it posted it.
-
-Start a fresh record in a private directory outside both roots. Keep the path that this prints as `<record>`:
-
-    record=$(mktemp "<private directory>/sender.XXXXXXXX") && printf '%s\n' "$record"
-
-For each posted body, in send order, run one of two lines. Where the sender read the answer 202 ahead of the copy:
-
-    jq -cse 'if length == 1 then .[0] | {id,feed,status:202} else error("expected one posted body") end' "<posted body>" >> "$record"
-
-For every other delivery:
-
-    jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record"
-
-Good end of each of the three: status 0. At any other end the line prints its fault: leave the partial record unused,
-correct the cause, and start with a fresh record from the first delivery.
-
-The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text.
-Where a sender marked none, write into the deployment's record that its answers were not compared. Behind the last line
-count them with `wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
+answer it never read among them. Make it as "The senders' records" of step 6 has it, from the fresh file to the count of
+its lines, in a private directory outside both roots, and keep its path as `<record>`. A line whose answer 202 the sender
+read ahead of the copy holds `status` 202, the sender's own mark for `absent` below.
 
 The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
 a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 bytes, 394 MB where each line holds a short
@@ -402,8 +389,7 @@ that this prints is the word's status, and `tail -n 1 "<told>"` prints its last 
 beside the two paths. Keep the two files with it, and change neither.
 
 - **Status 0,** with one line that ends with `other=0 done=<n>`: each line matched a done task. Apply the identity check
-  below before withholding any delivery. Then go on with the next record, and then with `tod status` below. `hashed=<n>` on
-  that line counts the lines that hold a `hash`, which the word compares with the event's own: no line above writes one.
+  below before withholding any delivery. Then go on with the next record, and then with `tod status` below.
 - **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
   each line of the record that is not `done`, and `sed -n '<n>p' "<record>"` prints that line of the record. Go by the
   classes below, and then on as at status 0.
@@ -530,9 +516,9 @@ this start" of step 7.
 
 ## 5. A copy that is discarded
 
-A copy taken under a running service is discarded, whatever `tod status` or `tod check` reads on it, but for an only
-copy that ends at `class=trace` (point 4). So is one that points 2 to 4 or point 6 discard. Lay it nowhere, start it
-nowhere, and record its path as discarded. In a new root its mark stays.
+A copy taken under a running service is discarded, whatever `tod status` or `tod check` reads on it, and so is one that
+points 2 to 4 or point 6 discard. Lay it nowhere, start it nowhere, and record its path as discarded. In a new root its
+mark stays. An only copy that ends at `class=trace` is kept, as point 4 has it.
 
 `tod check` is no guard against such a copy. Of 114 copies taken under a running service it refused 7 by its reads across
 the stores and 14 by its walk, and of 32 taken by `cp -a` none (one host, not played here). It does not tell a record
@@ -540,9 +526,13 @@ store that lost its last few commits alone. Its class `payload` tells a root on 
 event with no held payload. A root that it refuses still starts and takes posts, so read it ahead of each start of a laid
 root, as step 6 and point 4 have it.
 
-Where such a copy was started all the same, and one task is claimed and refused at each start, `tod cancel` of that task
-ends it: with the service stopped, or at the operator's endpoint, where the claims end inside one second (played). The
-task's one operation stays stored as dispatched, neither published nor confirmed.
+Where such a copy was started all the same, stop its unit by step 1. Record its path as a root that a start ran on and not
+as a discarded copy, and hand it over as at status 3 of point 4: arrivals that it answered stand there alone. Where one
+task is claimed and refused at each start, take the delivery's key first (point 10 of
+`a-first-configured-start-on-a-fresh-root.md`), or write down that it is not known. `tod cancel` then ends that task, with
+the service stopped and ahead of any mark on the root. In an outside play it was said at the operator's endpoint, and the
+claims ended inside one second. The operation stays stored as dispatched, and the cancel tells nothing of what else the copy
+lacks.
 
 A set of clones by reference of a running root is such a copy, whatever its service is configured for. The word of
 `c68eefe9b67e` refused 139 of 363 such sets of a root whose service was configured for the agent, and 0 of 32 taken under

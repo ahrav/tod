@@ -66,7 +66,7 @@ pub enum RunEnd {
 ///
 /// A run counts as accepted until the runner drops it. The runner may drop an ended run once it retains
 /// `ENDED_RUNS_KEPT` runs it recorded as ended later. The runner keeps every other run: a live run, and an ended run with
-/// fewer later recorded ends.
+/// fewer than that many later recorded ends.
 ///
 /// Requests are numbered from 1 in the peer's order. A request is outstanding from the poll that first hands it
 /// over until `answer` accepts a reply under its number, and every poll in between returns it again, equal. A

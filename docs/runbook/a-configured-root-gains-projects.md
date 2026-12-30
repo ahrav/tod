@@ -62,9 +62,9 @@ What stops each sender and keeps it off until point 7: no line. Set a longest wa
 2 of the way back's page. Read `paused` in the same document or print: a paused service claims no task, so at a pause
 stop, and leave its end to whoever set it. Go on with point 4 once the drain reads 0, or at the end of the wait,
 whatever it reads. A root with an undone bundle under a spent share never reads 0. A stop inside a provider call has its
-price, by the unit's `KillMode`: "What a stop without the sign costs" of `a-deploy-of-a-new-build.md`. It falls on the
-share of that call's project, or on the triage root for a bundle under `triage`, and the start works the bundle again in
-a second session. In one outside play it was 17,551 billionths on that project's share,
+price by the unit's `KillMode` ("What a stop without the sign costs" of `a-deploy-of-a-new-build.md`),
+on the share of that call's project, or on the triage root for a bundle under `triage`, and
+the start works the bundle again in a second session: in one outside play 17,551 billionths on that project's share,
 where the other project's bundle cost 82. What is left under `triage` at a first gain spends on under the root's own
 cap, so the root and its projects can together pass `<cap>`, by the sum of the shares at most (SL6 of file 605).
 
@@ -181,7 +181,8 @@ record of the work since the copy: hand its path over, and remove it on a record
   played).
 - **A long backlog.** Post it in parts. The projects are served in runs of up to 64 bundles, in the order of their source
   labels. On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
-  and the eighth's 1,914 s in; with the same backlog posted in four parts, 144 s in.
+  and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
+  names no project.
 - **A cancelled task** (`tod cancel`) keeps what it spent on its project's share. Its bundle stands in no report, and the
   project's `accepted` counts it all the same: name the bundle to the project by the deployment's own means (not played).
 - **A pause** is of the store and of no project: under it each project's bundle is answered 202, is taken in and stands

@@ -4,7 +4,9 @@
 
 The unit's program is to change from a build whose `tod version` prints `form_level=2`, *the earlier build*, to one that
 prints `form_level=3`, *the new build* (`main`, `crates/tod/src/main.rs`; played). The first start of the new build
-raises a standing record store from level 2 to 3. A word leaves it at 2, and no binary lowers a level.
+raises a standing record store from level 2 to 3. A word leaves it at 2, and no binary lowers a level. Where a front or a
+reader of the reports is to change with the build, points 1 and 8 of `a-deploy-of-a-new-build.md` hold beside this page,
+point 1 there ahead of the stop of point 2 here.
 
 *The entry* is `docs/decisions/528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`, which holds these
 rules. *The first procedure* is `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. `README.md` says how
@@ -149,7 +151,8 @@ Take this point where the deployment goes back to the earlier build. The entry s
 copy is lost with the rollback. A copy of the record store alone is not enough, since a start compares the stored cursor
 with the spool." These lines give no other way back.
 
-1. Stop the unit by step 1.
+1. Stop the unit by step 1. Where the earlier build is one ahead of the pages of the reports, acts 3 and 5 of point 9 of
+   `a-deploy-of-a-new-build.md` hold too, on the readers and on the front.
 2. Change the unit's program to the earlier build, ahead of act 5 of step 6: the removal of the mark can be the start,
    and a start of the new build raises the laid copy. No landed line gives that command. As at point 5, read the loaded
    change and the executable's absolute path from the deployment's record. Its `version` must print `form_level=2`;

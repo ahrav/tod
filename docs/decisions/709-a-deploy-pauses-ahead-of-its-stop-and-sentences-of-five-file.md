@@ -13,15 +13,16 @@ no longer hold. Each landed file keeps its bytes.
   `paused=yes` with `reserved_billionths=0` on each `spend` line says that no call is in flight, which is the part that costs.
 - **What a stop inside a call costs goes by the unit's `KillMode`.** At `mixed`, which
   `223-the-binary-takes-the-word-serve.md` asks of the deployment, the stop signal reaches the service alone. The pass that
-  holds the call runs to its end, and the settle of the call is in that pass (`Kernel::provider_turn`,
-  `crates/tod-kernel/src/model/provider.rs`): the call is charged what it cost. At `control-group` the signal reaches the
+  holds the call runs to its end where `TimeoutStopUSec` gives it the time, and the settle of the call is in that pass
+  (`Kernel::provider_turn`, `crates/tod-kernel/src/model/provider.rs`): the call is charged what it cost. At `control-group` the signal reaches the
   platform's client too, and the cut call is charged as its whole reservation. The page holds a reading of each.
 - **The way back with no copy needs three equal numbers of `tod version`.** An open refuses a record store of a newer form
   level or of a newer layout (`Error::is_newer`, `crates/tod/src/stores.rs`), and a spool of any other layout (`check`,
   `crates/tod-intake-spool/src/lib.rs`). So `form_level` alone does not decide it. The line prints no layout of the blob
   store, whose adapter refuses a newer one as well (`check`, `crates/tod-blob-fs/src/file.rs`), so the page asks the
   deployment's record for that one. A root that gained a project is refused by a build that knows none, whatever the
-  numbers are.
+  numbers are. Nor do equal numbers say that both builds refuse the same logs: an earlier one can empty a log that the new
+  one kept and named. So the page reads the lines of the ended processes ahead of any word and any start.
 
 The pause and its sign stand ahead of the write of the blob store's pages, and that write directly ahead of the stop. The
 write then runs with no session at work, and nothing falls between it and the stop.
@@ -67,7 +68,7 @@ In `652-no-build-that-ships-holds-the-test-switch-of-a-session.md`:
 - "Each of its 23 cases that needs the switch as a whole shows as ignored without the feature: 1 in `tests/start/bodies.rs`,
   2 in `crossing.rs`, 6 in `intake_paths.rs`, 1 in `members.rs`, 1 in `no_result.rs`, 2 in `peer_loop.rs`, 2 in
   `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`." They are 24 since the change of issue 665.
-- "The other 210 run under `agent` alone, the set that a deployment ships." They are 214 since that change. The section
-  "Checks" of `AGENTS.md` holds the count of the head.
+- "The other 210 run under `agent` alone, the set that a deployment ships." They were 214 behind that change, and are 221
+  since the change of issue 666. The section "Checks" of `AGENTS.md` holds the count of the head.
 - "A run under `agent` alone is a part of the check of `start` and no evidence for the 23 cases that show as ignored there, so
   the check needs both lines." It stands, with 24.
