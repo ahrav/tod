@@ -1,8 +1,8 @@
-# Four repairs of test code
+# Three repairs of test code
 Area: Invariant tests
 
-Ticket 663 repairs test code, and no line that a program of the workspace calls changes. Each part below holds one
-repair with its rule and its reason.
+Ticket 663 makes three repairs of test code, and no line that a program of the workspace calls changes. Each of the first
+three parts below holds one repair with its rule and its reason. The last names a gap that stands.
 
 **A double of `tod-model-cli` that implements a port stands outside `src`.** A double is a type of a test that
 implements a port to plant a fault. `tod-model-cli` is the adapter of the model access port. A reader that takes each
@@ -70,34 +70,10 @@ The second passage is on the counts of two runs:
 
 It stands as the record of those two runs. A run from this change on lists no such row.
 
-**A full descriptor table is read by links.** In `crates/tod/tests/serve.rs` a child under the limit `TABLE` of 256
-descriptors fills its table and prints the marks `cleared full=` and `written free=`. Both probes opened `/dev/null`. A
-worker of the listener takes a number at the start of `accept` and gives it back when the wait of 100 ms ends, and then
-takes one again. A probe that opened in that gap got the number and read a full table as free, with no fault of the
-service.
-
-The probes now read the link `/proc/self/fd/<number>` of each number below `TABLE`, which takes no descriptor.
-
-- `full` takes the count of numbers that waiting workers can hold at the mark as its threshold and is true where no more
-  numbers than that show no link. A number that a waiting worker holds shows none. The roles `fault full` and
-  `fault behind a full settle` fill the table behind the start of the workers and pass `tod_listener_https::WORKERS`, 8.
-  Two marks pass 0, so one free number there reads as a table that is not full. The role `fault ahead of the listener`
-  is refused before a listener runs. The role `full at bind` fills the table behind the bind and ahead of the start of
-  the workers, so at its mark `cleared` each `accept` was refused and no worker holds a number. Its mark `stepped`
-  stands behind the release of the filling files and passes 8. The case asks for `full=false` there, and with a
-  threshold of 0 one waiting worker would give that in a table with no free number. On Linux 6.18 with a table filled
-  beside 8 threads in `accept`, each open was refused and 8 numbers showed no link. Behind one connection the number of
-  its thread showed a link.
-- `free` is the count of links to anything but a socket at the mark `cleared`, less the same count at the mark behind the
-  write. A file that the service closes in between reads as 1, also where a worker takes its number at once. In the role
-  `fault ahead of the listener`, which runs no worker, both counts hold every link, so a socket that the service closes
-  in between reads as 1 too. The threshold that a role gives `full` also chooses its count.
-- `filled` still opens files, since that is how it fills the table. The role `limited at the clear` still opens
-  `/dev/null` to read its limit of 0: that limit refuses every open, and the files that stand open keep their links.
-
-Two limits of this reading hold for the marks `cleared` and `written` of the roles whose workers wait there,
-`fault full` and `fault behind a full settle`. Up to eight free numbers read as full, since a free number and a number
-that a waiting worker holds look the same. In the second role `written free=` leaves each socket out, since a worker
-that accepts a connection gains one, so a socket that the service closes between the two marks reads as 0. A worker
-that waits for a readable socket ahead of `accept` would hold no number while it waits. That is a change of the
-listener, and this ticket makes none.
+**The probes of a full descriptor table stand as they landed, with a gap.** Four cases of `crates/tod/tests/serve.rs`
+fill the table of a child and ask by an open of `/dev/null` whether it is full. An idle worker of the listener that waits
+in `accept` holds a number with no file in it, and it gives the number up and takes it again between two waits. A probe
+that opens in that gap reads a full table as free. The campaign's record of 26 December 2026 holds one such failure at a
+gate, and 15 in 4,005 runs at a load average of 60 to 70. This ticket built a probe that read the table by its links.
+Three reviews found it weaker than the landed probe, so it left the change and the gap stands. A later repair has to be
+no weaker than the landed probe in any of the four cases.

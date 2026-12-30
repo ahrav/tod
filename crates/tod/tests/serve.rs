@@ -220,7 +220,6 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
-        #[cfg(target_os = "linux")]
         "fault full" => {
             let mut kept = Vec::new();
             let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -246,29 +245,20 @@ fn child() {
                 if let Stop::Cleared = stop
                     && cleared.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    println!("\n@cleared full={}", full(tod_listener_https::WORKERS));
+                    println!("\n@cleared full={}", full());
                 }
             });
             (dir.clone(), stops)
         }
         #[cfg(target_os = "linux")]
-        "fault behind a full settle" | "fault ahead of the listener" => {
-            let waiting = match role.as_str() {
-                "fault ahead of the listener" => 0,
-                _ => tod_listener_https::WORKERS,
-            };
-            let count = match waiting {
-                0 => || links().len() as isize,
-                _ => open_non_sockets,
-            };
-            let held = Mutex::new((0_u8, None, Vec::new(), 0_isize));
+        "fault behind a full settle" => {
+            let held = Mutex::new((0_u8, None, Vec::new()));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
-                let (clears, kept, filling, at_clear) = &mut *held;
                 match stop {
                     Stop::Cleared => {
-                        *clears += 1;
-                        if *clears == 2 {
+                        held.0 += 1;
+                        if held.0 == 2 {
                             let file = layout
                                 .data()
                                 .join("records")
@@ -278,16 +268,19 @@ fn child() {
                             connection
                                 .execute("DELETE FROM meta", [])
                                 .expect("the meta row is deleted");
-                            *kept = Some(connection);
-                            *filling = filled();
+                            held.1 = Some(connection);
+                            held.2 = filled();
                         }
-                        if *clears >= 2 {
-                            println!("\n@cleared full={}", full(waiting));
-                            *at_clear = count();
+                        if held.0 >= 2 {
+                            println!("\n@cleared full={}", full());
                         }
                     }
-                    Stop::Written(_) if *clears >= 2 => {
-                        println!("\n@written free={}", *at_clear - count());
+                    Stop::Written(_) if held.0 >= 2 => {
+                        let taken = held.2.len();
+                        while let Ok(file) = std::fs::File::open("/dev/null") {
+                            held.2.push(file);
+                        }
+                        println!("\n@written free={}", held.2.len() - taken);
                     }
                     _ => {}
                 }
@@ -303,16 +296,15 @@ fn child() {
                 let mut held = freed.lock().unwrap_or_else(PoisonError::into_inner);
                 let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
-                    // An `accept` that encounters a full table fails before reserving a descriptor slot.
                     Stop::Cleared if filled == Some(false) => {
-                        println!("\n@cleared full={}", full(0))
+                        println!("\n@cleared full={}", full())
                     }
                     Stop::Written(Status::Healthy) => {
                         let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());
                         println!("\n@freed {count}");
                     }
                     Stop::Stepped(_) if filled == Some(true) => {
-                        println!("\n@stepped full={}", full(tod_listener_https::WORKERS))
+                        println!("\n@stepped full={}", full())
                     }
                     _ => {}
                 }
@@ -363,10 +355,7 @@ fn child() {
                 Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
                     let set = setrlimit(7, &[0, limit[1]]) == 0;
                     lowered.store(set, std::sync::atomic::Ordering::SeqCst);
-                    // A soft descriptor limit of 0 leaves existing descriptors open and prevents new allocations.
-                    // Opening `/dev/null` tests whether the limit took effect.
-                    let refused = std::fs::File::open("/dev/null").is_err();
-                    println!("\n@cleared full={refused}");
+                    println!("\n@cleared full={}", full());
                 }
                 Stop::Written(status) if cleared.load(std::sync::atomic::Ordering::SeqCst) == 2 => {
                     let set = setrlimit(7, &limit) == 0;
@@ -573,41 +562,16 @@ fn filled() -> Vec<std::fs::File> {
     full
 }
 
-#[cfg(target_os = "linux")]
-const TABLE: usize = 256;
-
-/// `links` calls `read_link` directly on each numbered path under `/proc/self/fd` below `TABLE`, so it can inspect
-/// those descriptors even when the table is full.
-#[cfg(target_os = "linux")]
-fn links() -> Vec<std::path::PathBuf> {
-    let link = |number| std::fs::read_link(format!("/proc/self/fd/{number}")).ok();
-    (0..TABLE).filter_map(link).collect()
+fn full() -> bool {
+    std::fs::File::open("/dev/null").is_err()
 }
 
-/// `full` allows one unreadable descriptor link per idle listener worker counted by `waiting`. The
-/// `"fault ahead of the listener"` role passes 0. At the descriptor limit `TABLE`, which `capped` sets, `full` can
-/// return true with up to `waiting` free descriptor slots.
-#[cfg(target_os = "linux")]
-fn full(waiting: usize) -> bool {
-    TABLE - links().len() <= waiting
-}
-
-/// A listener worker that accepts a connection gains a socket, so `open_non_sockets` stays independent of the
-/// connections that arrive between two readings.
-#[cfg(target_os = "linux")]
-fn open_non_sockets() -> isize {
-    let socket = |link: &std::path::Path| link.to_string_lossy().starts_with("socket:");
-    links().iter().filter(|link| !socket(link)).count() as isize
-}
-
-/// `capped` limits `command` to `TABLE` open descriptors so `filled` reaches exhaustion within that bound and `links`
-/// inspects every number below the limit.
+/// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
 #[cfg(target_os = "linux")]
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
     limited
-        .arg("-c")
-        .arg(format!("ulimit -n {TABLE} && exec \"$0\" \"$@\""))
+        .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
         .arg(command.get_program())
         .args(command.get_args());
     for (name, value) in command.get_envs() {
@@ -3713,7 +3677,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let sink = case.layout().data().join(tod::serve::layout::SINK);
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
-        let role = "fault ahead of the listener";
+        let role = "fault behind a full settle";
         let command = support::rerun("child", role, case.root(), &LINE);
         let output = support::ran(capped(&command), role);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
