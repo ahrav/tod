@@ -3,6 +3,8 @@
 
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/unheld.rs"]
+mod unheld;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -40,6 +42,8 @@ use support::{Case, LINE, PRINCIPAL, START, StoreClock, declared, post};
 
 #[path = "endpoints/facts.rs"]
 mod facts;
+#[path = "endpoints/pages.rs"]
+mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
 
@@ -182,6 +186,7 @@ impl RecordStore for Counted<dyn RecordStore> {
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
         if self.calls.scan.swap(false, Ordering::SeqCst) {
+            run(&self.calls.scanned);
             return Err(Calls::planted());
         }
         let rows = self.inner.scan(kind);
@@ -305,6 +310,15 @@ impl Read for Upload {
 type Script = Arc<Mutex<Option<Upload>>>;
 type Scripted = (Upload, tod_listener_https::Code, Vec<u8>);
 
+#[derive(Clone)]
+struct Turned(Arc<Mutex<std::time::Instant>>);
+
+impl Turned {
+    fn advance(&self, millis: u64) {
+        *self.0.lock().expect("the clock") += std::time::Duration::from_millis(millis);
+    }
+}
+
 struct Served {
     serving: Option<Serving>,
     address: SocketAddr,
@@ -316,6 +330,7 @@ struct Served {
     health: HealthFile,
     board: Board,
     calls: Calls,
+    turned: Turned,
     hold: Hold,
     reads: Receiver<(u64, u64)>,
     settled: Arc<AtomicBool>,
@@ -363,6 +378,11 @@ impl Served {
             calls: calls.clone(),
         });
         let settled = Arc::new(AtomicBool::new(true));
+        let turned = Turned(Arc::new(Mutex::new(std::time::Instant::now())));
+        let (mut sink, read) = (Sink::new(&layout, &opened), turned.clone());
+        let made = std::time::Instant::now();
+        assert!((sink.clock)() >= made, "the shipped clock runs");
+        sink.clock = Arc::new(move || *read.0.lock().expect("the clock"));
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
             spool: Arc::clone(&opened.spool),
@@ -371,7 +391,7 @@ impl Served {
             shown: board.shown.clone(),
             ports,
             root: case.root().to_path_buf(),
-            sink: Sink::new(&layout, &opened),
+            sink,
             settled: Arc::clone(&settled),
         });
         let hold: Hold = Arc::default();
@@ -419,6 +439,7 @@ impl Served {
             health,
             board,
             calls,
+            turned,
             hold,
             reads,
             settled,
@@ -1585,11 +1606,30 @@ mod ep_13_reports_complete_lines {
 
     fn reports(served: &Served) -> serde_json::Value {
         let document = support::document(&served.exchange(&get("/v1/reports")));
-        assert_eq!(members(&document), ["facts", "reports", "v"]);
+        assert_eq!(
+            members(&document),
+            ["costs_at_ms", "cutoff", "facts", "next", "reports", "v"]
+        );
         document
     }
 
     pub(super) fn listed(lines: &[&[u8]], facts: &[&str]) -> Vec<u8> {
+        let bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+        let costs_at = (!lines.is_empty()).then_some(START);
+        page(lines, facts, (lines.len(), bytes), "null", costs_at)
+    }
+
+    pub(super) fn page(
+        lines: &[&[u8]],
+        facts: &[&str],
+        (count, bytes): (usize, usize),
+        next: &str,
+        costs_at: Option<u64>,
+    ) -> Vec<u8> {
+        let costs_at = costs_at.map_or("null".to_owned(), |at| at.to_string());
+        let totals = format!(
+            r#"],"cutoff":{{"lines":{count},"bytes":{bytes}}},"next":{next},"costs_at_ms":{costs_at}}}"#
+        );
         let lines = lines.join(&b","[..]);
         let facts = facts.join(",");
         [
@@ -1597,7 +1637,7 @@ mod ep_13_reports_complete_lines {
             &lines,
             br#"],"facts":["#,
             facts.as_bytes(),
-            b"]}",
+            totals.as_bytes(),
         ]
         .concat()
     }
@@ -2246,7 +2286,10 @@ mod the_posts_wait_for_the_settled_write {
         let listed = support::exchange(address, &client, &get("/v1/reports"));
         assert_eq!(
             support::document(&listed),
-            serde_json::json!({"v": 1, "reports": [], "facts": []})
+            serde_json::json!({
+                "v": 1, "reports": [], "facts": [],
+                "cutoff": {"lines": 0, "bytes": 0}, "next": null, "costs_at_ms": null,
+            })
         );
         child.feed(b"pass\n");
         let line = line_of(&mut child, tod::serve::STARTED);
@@ -3582,6 +3625,103 @@ mod figures_of_a_pass {
         let doc = support::document(&served.exchange(&get("/v1/health")));
         assert_eq!(intake(&doc)["state"], "unreadable");
         served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_unheld_operations_keeps_the_documents_last_word() {
+        let case = Case::new("figures-unheld");
+        let clock = StoreClock::at(START);
+        let mut wired = settled(&case, &clock);
+        let note = unheld::plant(&wired.opened).alert().id();
+        let note = Key::Note(note.expect("a note id"));
+        wired.fixed.runner = unheld::runner();
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        let (told, shown) = (Arc::new(Mutex::new(Vec::new())), board.shown.clone());
+        let words = Arc::clone(&told);
+        let wait: Wait = Box::new(move |_| {
+            let document: serde_json::Value =
+                serde_json::from_slice(&shown.bytes()).expect("the loop's document");
+            let mut words = words.lock().unwrap_or_else(PoisonError::into_inner);
+            words.push(document["status"].as_str().expect("a word").to_owned());
+            if words.len() == 4 {
+                return Woke::Done;
+            }
+            let failing = (words.len() % 2 == 1).then(|| note.clone());
+            *calls.key.lock().unwrap_or_else(PoisonError::into_inner) = failing;
+            clock.advance(tod::serve::run::ALERTS_MS);
+            Woke::Again
+        });
+        let (wait, stops) = support::guarded(wait, support::no_stops());
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its last wait");
+        let told = told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let want = ["healthy", "healthy", "degraded", "degraded"];
+        assert_eq!(told, want, "a failed read stands second and fourth");
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn the_unheld_operations_are_read_once_a_period_whatever_the_other_alerts_answer() {
+        let case = Case::new("figures-unheld-period");
+        let clock = StoreClock::at(START);
+        let mut wired = settled(&case, &clock);
+        support::pause(&wired.layout, &clock);
+        let made = unheld::plant(&wired.opened);
+        let own = made.operation.clone();
+        let note = made
+            .alert()
+            .note(own.scope, own.compartment, own.created_at);
+        let note = Record::Note(note.expect("a note"));
+        let put = Transaction::new().put(note, Expect::Absent);
+        wired.opened.records.commit(put).expect("the note");
+        let notes = support::rows(&*wired.opened.records, RecordKind::Note).len();
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        calls.fail_get(Key::SourceCursor(support::source()));
+        let (seen, shown) = (Arc::new(Mutex::new(Vec::new())), board.shown.clone());
+        let passes = Arc::clone(&seen);
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&shown.bytes()).expect("the loop's document");
+                let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
+                passes.push((
+                    calls.count.swap(0, Ordering::SeqCst),
+                    document["reason"].clone(),
+                ));
+            }
+        });
+        let (records, mut waits) = (Arc::clone(&wired.opened.records), 0);
+        let wait: Wait = Box::new(move |_| {
+            waits += 1;
+            if waits == 2 {
+                let (mut settled, held) = (own.clone(), made.row(&*records));
+                settled.state = tod_core::records::OperationState::Failed;
+                let expect = Expect::Version(held.version());
+                let put = Transaction::new().put(Record::Operation(settled), expect);
+                records.commit(put).expect("the settled operation");
+            }
+            if waits < 3 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its last wait");
+        let behind = support::rows(&*wired.opened.records, RecordKind::Note).len();
+        assert_eq!(behind, notes, "the old work's note did not land");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let [(_, first), second, third] = &seen[..] else {
+            panic!("three passes: {seen:?}");
+        };
+        assert_eq!(first, "operations_unheld", "at the first pass");
+        assert_eq!(second, third, "no read of the operation inside the period");
+        drop(wired);
         case.finish();
     }
 }

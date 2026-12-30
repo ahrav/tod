@@ -472,6 +472,8 @@ mod acceptance {
                     let posted = self.world.posted();
                     let twice = [&bodies[..], bodies].concat();
                     assert!(posted.ends_with(&twice), "{}", self.at);
+                    let log = self.world.run_tasks();
+                    assert!(log.ends_with(&[parked.task; 2]), "{}: {log:?}", self.at);
                     let runs = self.world.run_tasks().into_iter();
                     let runs = runs.filter(|task| *task == parked.task).count();
                     assert_eq!(runs, 2, "{}: one run asks and one judges", self.at);
@@ -642,7 +644,9 @@ mod acceptance {
                 let bodies = &quiet.script().bodies;
                 let twice = [&bodies[..], bodies].concat();
                 assert!(case.world.posted().ends_with(&twice), "{}", case.at);
-                let runs = case.world.run_tasks().into_iter();
+                let runs = case.world.run_tasks();
+                assert!(runs.ends_with(&[parked.task; 2]), "{}: {runs:?}", case.at);
+                let runs = runs.into_iter();
                 let runs = runs.filter(|task| *task == parked.task).count();
                 assert_eq!(runs, 2, "{}: one run asks and one judges", case.at);
             }
@@ -1002,7 +1006,7 @@ mod versioned {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{Budget, Cost, Key, WaitState};
     use tod_sim::eval::case::{Label, Pin, Verdict, pin, render};
-    use tod_sim::eval::replay::{Memory, Replayed, directory};
+    use tod_sim::eval::replay::{Memory, Outcome, Replayed, directory, replay};
     use tod_sim::eval::version::{Condition, Version};
 
     use crate::pairs::{B, N, case};
@@ -1072,6 +1076,24 @@ mod versioned {
             "a refused session and a second one"
         );
         assert_eq!(exits(&world), [Value::Null]);
+        for (inputs, word) in [
+            (&[&*bundle][..], Verdict::New),
+            (&[&*bundle; 2], Verdict::Repeat),
+        ] {
+            let case = case("outside-the-grammar", Label::Distinct, inputs);
+            let stated = replay(&case, &Agent { world: 0 }, &Condition::Reset);
+            assert_eq!(stated, Outcome::Attempted(Some(word)), "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn the_run_log_holds_a_run_from_its_submit_on() {
+        let mut world = World::new(0);
+        let (bodies, document) = (vec![BODY.to_vec()], r#"{"act":"new"}"#.into());
+        world.host_replays(&crate::hosting::Script { bodies, document }, None);
+        world.deliver(B);
+        world.step_to_idle();
+        assert_eq!(world.run_tasks(), [world.tasks()[0].id]);
     }
 
     #[test]

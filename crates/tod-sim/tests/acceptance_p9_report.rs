@@ -317,7 +317,9 @@ mod t9 {
         candidate: &dyn Version,
     ) -> String {
         let made = report(set, seed, thresholds, &CURRENT, candidate);
-        text(&made.expect("a report"))
+        let rendered = text(&made.expect("a report"));
+        assert!(!rendered.contains('\r'), "{rendered:?}");
+        rendered
     }
 
     pub fn whole(cases: &str) -> String {
@@ -640,6 +642,9 @@ mod acceptance {
                     };
                     let read: Vec<&str> = text.lines().filter(versions).collect();
                     assert_eq!(read, expected, "{thresholds:?}");
+                    for row in expected {
+                        assert!(text.contains(&format!("\n{row}\n")), "{row}");
+                    }
                 }
             }
 
@@ -1577,6 +1582,7 @@ mod acceptance {
                 let holdout = made.holdout().expect("the holdout split");
                 assert_eq!((dev.tally.paired, holdout.paired), (None, None));
                 let rendered = text(&made);
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 assert_eq!(rendered.lines().next(), Some(first));
                 assert_eq!(starting(&rendered, "version arm=candidate"), [candidate]);
                 for prefix in ["change ", "paired", "recovered", "regressed"] {

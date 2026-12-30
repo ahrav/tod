@@ -23,6 +23,7 @@ pub mod projects;
 pub mod replace;
 pub mod run;
 pub mod setup;
+pub mod spend;
 pub mod status;
 pub mod stop;
 #[cfg(feature = "host-os")]

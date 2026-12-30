@@ -1,12 +1,14 @@
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::RecordStore;
-use tod_core::records::{FORM_LEVEL, Position, SourceId};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::records::{FORM_LEVEL, Key, Position, Scope, SourceId};
 use tod_intake_spool::IntakeSpool;
 
 use super::health::Failure;
 use super::run::POSITIONS;
 use super::setup::source;
-use crate::operator::{Projects, Spooled};
+use crate::operator::{Listing, Projects, Spooled};
+use crate::triage::projects::alias;
+use crate::triage::route::Source;
 
 pub const LOW: u64 = POSITIONS / 2;
 
@@ -42,9 +44,35 @@ pub fn projects(
     spool: &IntakeSpool,
     failure: impl Fn(&SourceId) -> Failure,
 ) -> Projects {
-    let stored = super::projects::project_sources(records)?.into_iter();
+    let listed = super::projects::admitted(records).filter(|listed| !listed.root_unread)?;
+    let (named, triage) = (listed.named()?, Source::Triage.id());
+    let root = listed.root.as_ref();
+    let root = root.map(|root| spend(records, &triage, root));
+    let own = listed.stored.iter().map(|(cursor, scope)| {
+        let line = spend(records, &cursor.source, scope)?;
+        Some(format!("{line} project={}", alias(scope)?))
+    });
+    let spend_lines = root.into_iter().chain(own).collect::<Option<_>>()?;
     let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
-    Some(stored.map(read).collect())
+    let named = named.into_iter().map(read).collect();
+    Some(Listing { named, spend_lines })
+}
+
+/// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.
+pub(super) fn spend(records: &dyn RecordStore, source: &SourceId, scope: &Scope) -> Option<String> {
+    let row = records.get(&Key::Spend(scope.id)).ok()?;
+    let (settled, sum) = match row.map(Versioned::into_record) {
+        None => (0, 0),
+        Some(Record::Spend(row)) => (row.settled.billionths(), row.sum()?.billionths()),
+        Some(_) => return None,
+    };
+    Some(format!(
+        "spend source={} scope={} settled_billionths={settled} reserved_billionths={} cap_billionths={}",
+        crate::render::escape(source.as_str()),
+        scope.id,
+        sum - settled,
+        scope.budget.cap().billionths()
+    ))
 }
 
 /// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.
