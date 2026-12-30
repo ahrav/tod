@@ -1328,6 +1328,37 @@ fn a_member_that_moves_ahead_of_any_read_of_a_spend_word_stands_behind_the_word(
     }
 }
 
+#[test]
+fn each_of_eight_shares_is_raised_to_what_the_others_leave_at_the_version_first_read() {
+    let names = ["a/A", "a/a", "a/b", "a/c", "a/d", "a/e", "a/f", "a/g"];
+    let most = u64::MAX - 7;
+    for name in names {
+        let root = Root::new();
+        assert_eq!(root.gain(&names.map(|name| (name, 1))).0, Ok(()));
+        let raised = |figure, name: &str, (method, at), act| {
+            let figure = NonZeroU64::new(figure).expect("a share");
+            let fault = (method, at, Grant::Proceed);
+            root.said(&SpendAct::Share(figure, name.to_owned()), fault, act)
+        };
+        let (unnamed, _) = raised(most, "A/a", (Method::Get, 0), None);
+        let text = "the root holds no project of that name";
+        assert_eq!(unnamed, Err(text.to_owned()), "past the root's cap");
+        assert!(root.says(&cap(u64::MAX)).is_ok(), "the root's cap");
+        for (other, spent) in names.into_iter().zip(50..).filter(|own| own.0 != name) {
+            assert!(root.says(&named(spent, other)).is_ok(), "{other} spent");
+        }
+        let (past, reads) = raised(most + 1, name, (Method::Get, 0), None);
+        assert!(past.is_err(), "{name}: past the sum");
+        let key = Key::Scope(root.project(name).0.id);
+        let act: Act = Box::new(move |records| moved(records, &key));
+        let (answer, _) = raised(most, name, (Method::Get, reads), Some(act));
+        assert_eq!(answer, Err(SPEND_REFUSED.to_owned()), "{name} moves");
+        let (answer, commits) = raised(most, name, (Method::Commit, 0), None);
+        assert_eq!((answer.is_ok(), commits), (true, 1), "{name}: at the sum");
+        assert_eq!(root.project(name).0.budget.cap(), cost(most), "{name}");
+    }
+}
+
 fn share(figure: u64) -> SpendAct {
     let figure = NonZeroU64::new(figure).expect("a share");
     SpendAct::Share(figure, A.0.to_owned())
