@@ -163,10 +163,28 @@ Every landed entry keeps its bytes. Each sentence is quoted whole.
     whose payload is stored.
   - `a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end`: the last document of a fault, with the write of
     `unhealthy` made and with it failed.
+- `a_held_compartment_stays_held_through_each_call_that_commits_nothing_there` (`crates/tod-blob-fs/src/tests.rs`): a
+  busy `BEGIN` behind a whole pass begins no held state. A refused batch begins one. The reader's end, a read of a
+  payload and a busy `BEGIN` keep it, and a batch's commit ends it. `pass_held` runs no statement of the engine.
+- `a_failed_commit_keeps_a_compartment_held_and_a_failed_copy_behind_a_commit_does_not` (the same file): a put whose
+  `COMMIT` fails keeps the state, and a put that commits ends it where the copy of the log behind that commit fails.
+- `a_probe_that_a_shared_cache_locks_holds_no_compartment` (the same file): a put at the cut's length whose probe for
+  the payload is refused as busy sets nothing.
+- `a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads` (`crates/tod/src/serve/health.rs`):
+  the document reads the word where the store's clock or its pause did not read, where the store is paused, and where
+  the source's last append failed.
+- Two cases in the module `the_lines_of_a_held_pass` of `crates/tod/tests/serve.rs` run one pass of the loop in a child
+  process. They read which compartment each line names and leave its words to the cases above.
+  - `two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step`: each of two held compartments takes its
+    begin line at that pass, in ascending order.
+  - `a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop`: standard error is a full pipe,
+    and the document with the word is out ahead of the line. Where the pipe is then drained, the line follows. Where it
+    stays full, the wait of `said` ends and the loop goes on to its end at status 0.
 
-None of these cases holds a busy probe, the wait of a refused put, a standard error that takes no byte, or a reader in
-another process. Box 4 of issue #670 asks for that reader: a host row at the landed bound of 256 MiB, read on the
-change's head by a session that built none of it. The change's description holds that row or says that it is owed.
+None of these cases holds the wait of a refused put or a reader in another process. Box 4 of issue #670 asks for that
+reader: a host row at the landed bound of 256 MiB, read on the change's head by a session that built none of it. The
+change's description holds that row or says that it is owed. No case reads the status code of the health endpoint's
+answer over a `degraded` document: `a_shown_document_answers_200_with_its_bytes` reads it over a `starting` one.
 
 ## The ruling
 
