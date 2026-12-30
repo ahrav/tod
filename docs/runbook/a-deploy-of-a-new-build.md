@@ -7,14 +7,14 @@ root and the rest of the unit's configuration stay as they are. Or the unit was 
 one is to serve again: set the names, and go to point 9. Or a kill fell into a provider call: read point 7.
 
 `<earlier tod>` and `<new tod>` are the paths of the two programs. A bare `tod` is the one that the unit starts at that
-moment: type its path. *The document* is the answer of `GET /v1/health`, which the front alone hands on: the deployment's
-record names the command that asks it. `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status* and *stop*.
-*Step N* is one of *the first procedure*, `a-start-refused-by-the-word-rows.md`. *The copy page* is
+moment: type its path in double quotes. *The document* is the answer of `GET /v1/health`, which the front alone hands on:
+the deployment's record names the command that asks it. `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status*
+and *stop*. *Step N* is one of *the first procedure*, `a-start-refused-by-the-word-rows.md`. *The copy page* is
 `a-copy-of-the-data-directory.md`, *the page of the raise* `a-first-start-that-raises-the-record-store.md`, *the first
 start's page* `a-first-configured-start-on-a-fresh-root.md`, *the page of a gain* `a-configured-root-gains-projects.md`.
 
-*This page's own pause* is the one whose `paused_at_ms` you wrote down at point 2. From there to act 2 of point 6 nobody
-else is to pause or resume this root: agree on it first. At each stop while it stands, hand over that the store is paused.
+*This page's own pause* is the one whose `paused_at_ms` you wrote down at point 2, until act 2 of point 6 strikes it out.
+Until then nobody else is to pause or resume this root: agree on it first. At each stop meanwhile hand over that it is paused.
 
 ## Set the names
 
@@ -42,20 +42,21 @@ not know, as the pages of the reports are one (decision file 667). Where the rec
     systemctl show -p ActiveState,MainPID,ExecStart,WorkingDirectory,Environment,EnvironmentFiles,KillMode,TimeoutStopUSec,NeedDaemonReload <unit>
 
 Good end: status 0 with `ActiveState=active`, a `MainPID` above 0, `path=<earlier tod>` on the line `ExecStart=`,
-`<root>` behind `WorkingDirectory=`, `TimeoutStopUSec` at `1min` or more, and `NeedDaemonReload=no`. At a shorter time the
-manager can kill the service inside its wait for a call: stop. At `NeedDaemonReload=yes` a file of the unit changed since
-the manager read it: stop. At another `ActiveState` or at `MainPID=0` the service is down: say no word of `tod` on the
-root, take the two builds and the record below, then step 1 with the read that point 3 has for `failed`, and go to point 4.
+`<root>` behind `WorkingDirectory=`, `TimeoutStopUSec` at `1min` or more, and `NeedDaemonReload=no`. Stop at a shorter time,
+which can cut a call, and at `NeedDaemonReload=yes`, since a file of the unit changed. At `inactive` or `failed` with
+`MainPID=0` the service is down: say no word of `tod`, take the two builds and the record below, then step 1 with the read
+that point 3 has for `failed`, and go to point 4. At any other state than `active` wait for a settled read, or stop.
 
 **The two builds:**
 
-    <earlier tod> version
-    <new tod> version
-    sha256sum "<earlier tod>" "<new tod>"
+    "<earlier tod>" version
+    "<new tod>" version
+    sha256sum "<earlier tod>" "<new tod>" "<each file of EnvironmentFiles=>"
 
 Good end: status 0 three times, with lines such as `version build=0.1.0 form_level=3 records_layout=4 spool_layout=1`.
-Write all down. Two builds can print one line, and the digests tell them apart: stop where the two are equal, or where the
-deployment's record names another one for a build. Compare `form_level`, `records_layout` and `spool_layout`:
+Write all down, and which file is absent at `ignore_errors=yes`: `EnvironmentFiles=` does not say what a file holds. Two
+builds can print one line, and the digests tell them apart: stop where the two are equal, or where the deployment's record
+names another one for a build. Compare `form_level`, `records_layout` and `spool_layout`:
 
 - **All three are equal:** go on where the deployment's record says that the new build leaves the blob store's layout as it
   is, which no line prints. The earlier build can then serve this root again by point 9. Where it does not say so, stop.
@@ -84,14 +85,13 @@ line. Write each line down that opens with `alert ` or `spend `. At `range=low` 
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
 what is left holds more than two reservations of a call. "The size of a share" of the page of a gain says how one is
-computed, and that line reads one as `reserved_billionths` while a call is in flight; it was 17,396 billionths in the play.
-At less, or where you cannot tell, one cut call can close the project for good: pause only while that line reads
-`reserved_billionths=0`, and where it does not in the time that you set, stop. Leave this read out where no line opens with
-`spend source=`: a build ahead of them can make calls too.
+computed, and that line reads one as `reserved_billionths` while a call is in flight. At less, or where you cannot tell, one
+cut call can close that source for good, and a call can begin between a read and the pause: have the source's senders hold,
+wait until its `source` line reads `pending=0`, and pause then. Behind the pause they send again. Where that cannot be had,
+stop. Leave this read out where no line opens with `spend source=`: a build ahead of them can make calls too.
 
-**The pause.** Within that rule say it while each `spend` line reads `reserved_billionths=0` or has stood unchanged for
-60 s, or at the end of a wait that you set. Inside a call it cuts that session: the call in flight ends, the next one is
-refused, and the journal holds `tod peer: task <id> ended with no result: call-denied`.
+**The pause.** Inside a call it cuts that session: the call in flight ends, the next one is refused, and the journal holds
+`tod peer: task <id> ended with no result: call-denied`.
 
     tod pause "${data:?}"
 
@@ -102,20 +102,20 @@ where nobody did, write its `paused_at_ms` down and go on. At `paused=no` say th
 
 **The sign.** Read the document until one answer holds `"paused":true` and `"leases_held":0`. Then no session is at work. At
 rest the first read does, about 0.1 s on. A call in flight ends within 47 s (`DEADLINE_MS`, `crates/tod/src/serve/agent.rs`;
-`REAP_MS`, `crates/tod-model-cli/src/attempts.rs`): allow it 60 s. With no sign by then take act 2 of point 6, and stop.
+`REAP_MS`, `crates/tod-model-cli/src/attempts.rs`): allow it 60 s. With no sign by then take act 2 of point 6, and stop. On
+the way back leave the pause standing, and take step 1 at the price below.
 
 - `paused=yes` of `tod status` is no sign by itself: it stands ahead of the call's end. `health.json` holds neither member.
 - Where nothing reads the document, run `tod status "${data:?}"` until it prints `paused=yes` and `reserved_billionths=0`
   on each `spend` line: no call is in flight then. A figure that still stands behind the 60 s is of a call that an earlier
   kill cut (point 7): go on then too, since no call lasts so long. With a line `source=triage` and no `spend` line the
-  document alone tells the sign: take act 2 of point 6, and stop. With neither no call is made: `paused=yes` is enough.
+  document alone tells the sign: take the act of no sign. With neither no call is made: `paused=yes` is enough.
 
 **What a stop without the sign costs,** inside a session's call (played). At `KillMode=mixed` it waits for the call, up to
-47 s, and the call is charged what it cost; the journal's line then ends with `ended with no result: host`, with a pause
-ahead of it or none. At `KillMode=control-group`, the manager's default, it ends the call too, and the whole reservation is
-charged, also where the provider has answered already; the cut session leaves no line in the service's journal. A kill ahead
-of the call's end costs the same (point 7), and so does a call that reaches its own bound. In each case, and behind a pause
-that cut a session, that session runs anew: its calls are paid twice.
+47 s, and the call is charged what it cost; the journal's line then ends with `ended with no result: host`. At
+`control-group`, the manager's default, it ends the call too, and the whole reservation is charged, also where the provider
+has answered already. A kill ahead of the call's end costs the same (point 7), and so does a call that reaches its own
+bound. In each case, and behind a pause that cut a session, that session runs anew: its calls are paid twice.
 
 ## 3. When to stop, and the stop
 
@@ -124,14 +124,14 @@ that cut a session, that session runs anew: its calls are paid twice.
     sync -f "${data:?}/blobs"
 
 Good end: status 0 with no line. Where it ends in under 5 s behind a long feed, run it once more: the service can have
-begun to copy its log in that second. Then say the stop at once. At any other end take act 2 of point 6, and stop. The
-command took about 24 s for 1.2 GB on one host, and posts were answered meanwhile. Without it a start right behind the
-stop waits for those pages with the service down, about 20 s behind a stop and 28 s behind a kill there. That is no fault.
+begun to copy its log in that second. Then say the stop at once. At any other end take act 2 of point 6, and stop; on the way
+back stop with the pause standing. The command took about 24 s for 1.2 GB on one host, with posts answered meanwhile. Without
+it a start waited for those pages with the service down, about 20 s behind a stop and 28 s behind a kill: no fault.
 
-**The stop.** Take step 1. Good end: status 0, then `MainPID=0` with `ActiveState=inactive`. The stop took under 0.1 s
-behind the `sync`. A quiet service with some tens of MB in its log took about 13 s, whatever was synced ahead, and a stop
-inside a call at `KillMode=mixed` waits for that call, up to 47 s. The manager kills the service at the `TimeoutStopUSec`
-of point 2. At `ActiveState=failed` write down what ended the last process:
+**The stop.** Take step 1. Good end: status 0, then `MainPID=0` with `ActiveState=inactive`. A quiet service with about 60
+MB in its log took 12.6 s, twice on one host, whatever was synced ahead, and a stop inside a call at `KillMode=mixed` waits
+for that call, up to 47 s. The manager kills the service at the `TimeoutStopUSec` of point 2. At `ActiveState=failed` write
+down what ended the last process:
 
     systemctl show -p Result,ExecMainPID,ExecMainCode,ExecMainStatus <unit>
 
@@ -150,10 +150,11 @@ start's page asks of it ahead of point 5.
 ## 5. The program and the start
 
 1. Change the unit's program to `<new tod>`. The act is the deployment's own. Then run `systemctl daemon-reload`.
-2. Run `systemctl show -p ExecStart,NeedDaemonReload <unit>`, which prints what the manager will start, and
-   `sha256sum "<new tod>"`. Good end: `path=<new tod>` with `NeedDaemonReload=no`, and the digest of point 2. At any other
-   end start nothing, and take act 1 once more. At a second bad end the deploy waits, as below.
-3. Start the unit by step 7. Good end: started healthy. `health.json` and the one line of a good start read so:
+2. Run `systemctl show -p ExecStart,NeedDaemonReload <unit>`, which prints what the manager will start, and the `sha256sum`
+   of point 2 again. Good end: `path=<new tod>` with `NeedDaemonReload=no`, and each digest of point 2. Where a file of
+   `EnvironmentFiles=` changed, came or went, start nothing, and stop: those of point 2 are what the earlier build served
+   with. At any other end start nothing, and take act 1 once more. At a second bad end the deploy waits, as below.
+3. Start the unit by step 7, and write its `from` and `MainPID` down. Good end: started healthy, with lines such as these:
 
        {"v":1,"status":"healthy","reason":null,"at_ms":1798621283471,"started_at_ms":1798621283315,"pid":2888180,"mode":"shadow","region":"r1"}
        tod serve: started on 127.0.0.1:18443
@@ -161,8 +162,11 @@ start's page asks of it ahead of point 5.
 **Where the deploy waits,** the new build has not started. Take acts 1 to 3 with `<earlier tod>`, and then point 6. At a line
 of the first row of the table take that row first. At a bad end of these acts stop.
 
-At a refused start take step 1, so that no restart policy starts the unit again. Read the line by "The lines of this
-start" of step 7, and take the first row that fits:
+At a refused start take step 1, so that no restart policy starts the unit again. Then *read the tries*, with `from` at that
+build's first start: `journalctl -r -o short-iso --since "${from:?}" -u <unit>`. Good end: they hold the line of that start,
+or the one that refused it, as "The lines of this start" of step 7 tells one. A journal that lacks both ends at status 0 too:
+then run no word, start neither build, and hand over. Where a line of any try holds a text of the first row, take that row,
+and else the first one that fits the newest refusal:
 
 | The line holds | Go to |
 |---|---|
@@ -174,43 +178,41 @@ start" of step 7, and take the first row that fits:
 
 A changed `TOD_PROJECTS` can gain a project for good: without a copy of point 4 change no entry, and take point 9. With one
 take no second copy, and go on at `paused=yes` there only where it is this page's own pause. The row there on an unknown
-outcome holds as it stands. Behind a healthy start by one of these pages come back to point 6. Where a cure is not at hand,
-or the start ended with no line, take point 9, but not at the first row. Where `<earlier tod>` is refused there, stop.
+outcome holds as it stands. Behind a healthy start by one of these pages come back to point 6. Where no line refuses, or a
+cure is not at hand, take point 9, but not at the first row. Where `<earlier tod>` is refused there, stop.
 
 ## 6. Behind the start
 
 Set the front's names of point 2 first where this shell lacks them. With no front acts 1 to 3 fall away, and started healthy
 is the last read. Where no pause of this page stands, act 1 reads `paused=no` and act 2 falls away. Where step 6 laid a copy
 on a configured root, act 1 goes by the `paused_at_ms` of its pause, and act 2 waits for the word of the deployment's owner.
+Behind a service that has died `tod status` reads the root itself and can end at status 0. At acts 1 and 3 run
+`systemctl show -p MainPID <unit>` behind it: at 0 or another than the healthy start's, go on as point 5 has a refused start.
 
 1. Run `tod status "${data:?}"`. Good end: status 0 with `paused=yes` and the `paused_at_ms` of point 2, the line
    `alert kind=pause subject=store`, and `store form_level=<n> layout=<n>` with the new build's `form_level` and
    `records_layout`, which the earlier one can have too. The `spool` lines read as at point 2, and an `alert kind=pending` is
-   of the pause. The pause stands so behind a build with no `spend` line too, and the new build's then have nothing to be
-   set beside. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. Else go to point 9.
+   of the pause. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. Else go to point 9.
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
-   `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop.
+   `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop. Once a line reads
+   `paused=no`, strike this page's `paused_at_ms` out of the record, since a later pause can carry the same figure.
 3. A minute on run `tod status "${data:?}"`, and once more 10 minutes behind it, the most that one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). At `alert kind=pause` someone paused the store anew: stop, and leave its end to them.
    Judge each source line with `pending` above 0 the first time, but for `source=intake` beside a `source=triage`. Good end:
    on one of them a lower `pending`, or an `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel`
    said between. With no line to judge no session of the new build was seen: write that down, and the deploy ends. Else go to
    point 9 where no alert of the kind `budget` or `restarts` stands and the unit's lines since the start say `ended with no
-   result` again and again. At any other end stop, and hand over both prints with the alerts of point 2 (`README.md` for
-   `budget`): such an alert neither blames nor clears the new build. A cut session began again within 1 s of the resume
-   where its lease had run out by then, and else 15 to 25 s behind it.
+   result` again and again. At any other end stop, and hand over both prints with the alerts of point 2.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: no row stands on an address other than
-   `127.0.0.1` and `[::1]`, but for the service's own at the address of its start line. Another row, such as a remote shell
-   that the boot started, is not of the deployment: tell whoever owns the host.
+   `127.0.0.1` and `[::1]`, but for the service's own at the address of its start line. At one, tell whoever owns the host.
 
-The deploy ends here. `tod check` is no step of a deploy that goes well, since it needs a stopped root. There it ends at
-status 0 with one line that opens with `check records=whole` and holds `serves=1` (step 6).
+The deploy ends here. `tod check` is no step of it, since it needs a stopped root.
 
 ## 7. Behind a kill inside a call
 
-A kill of the service or a loss of the host can fall into a session's call. Type nothing for it, and hold no start back:
-the call is charged whole whenever the start comes. Let the restart policy start the unit, or start it by step 7, with its
-look at the start limit where the unit reads `ActiveState=failed`.
+A kill of the service or a loss of the host can fall into a session's call. Type nothing for it. Hold no start back where
+nobody stopped the unit on purpose: let the restart policy start it, or start it by step 7. Whenever the start comes the
+call is charged whole, and by a later run: no start charges it.
 
 Its sign is a `spend` line of `tod status` with `reserved_billionths` above 0 while the document reads `"leases_held":0`.
 What a start does goes by the time since that call *began*, which no line tells (each row played twice, equal ends):
@@ -224,8 +226,7 @@ What a start does goes by the time since that call *began*, which no line tells 
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same
 bundle, or of its project once that bundle is done or cancelled. With no further bundle of that project it stays on its
 line without end, which is no fault. Once charged it stands inside `settled_billionths`, and while the share has room no
-line warns of it. That room does not come back by itself, and the cap word of `tod spend` raises the root's cap alone
-(`README.md`). A call that finds none is denied, and `alert kind=budget subject=<scope>` names its scope.
+line warns of it. That room does not come back by itself ("A spent share" of the page of a gain).
 
 ## 8. What a reader of the reports does
 
@@ -234,37 +235,35 @@ line warns of it. That room does not come back by itself, and the cap word of `t
   `cutoff` holds the last two, and `next` is `null` or opens above the first. Not each lost query shows so (file 667).
 - **`"cost_billionths":null` is no figure,** and no cost of 0. A line newer than the last scan of the costs reads so. The
   reader leaves it out of a sum, and asks for the same page again 10 s on, until `costs_at_ms` changed or its own time is up.
-- **Behind a 502** it asks again: during the deploy that is the host's stop. Where it stays, name a smaller `limit`.
-- **It names a `limit` or a `cursor` only once the new host serves.** A host of a build ahead of the pages answers such a
-  query with 403 and no list.
+- **Behind a 502** it asks again: during the deploy that is the host's stop. Where it stays, read first that the query has
+  its form and that the host answers, and name a smaller `limit` only then.
+- **It names a `limit` or a `cursor` only once the new host serves:** one ahead of the pages answers with 403 and no list.
 
 ## 9. The way back
 
 **Where the three numbers of point 2 are equal, the record says that the blob store's layout stayed, and the root gained no
 project since the earlier build served it,** that build serves the root on with what it holds. Behind a gain point 1 of the
-page of a gain says which builds refuse the root. In a new shell take "The two builds" of point 2 first.
+page of a gain says which builds refuse the root. In a new shell hold "The two builds" of point 2 against the record first.
 
 1. Where the new build runs and answers, take point 2 from "The front's names" on, and then point 3. Where its start was
    refused, where it ends again and again, or where no answer or no sign comes inside 60 s, take step 1 at once, at the
-   price of "What a stop without the sign costs". Behind either stop read the unit's lines since the new build's first
-   start, each restart's among them, by `journalctl -r -o short-iso -u <unit>`. Where one holds a text of the first row of the
-   table in point 5, run no word, start neither build, and take the first procedure from its start: no status 0 clears that
-   line, and an earlier build can empty the log that it names.
+   price of "What a stop without the sign costs". Behind either stop read the tries, as point 5 has it, with `from` at the
+   new build's first start. At a text of the first row of the table there run no word, start neither build, and take the
+   first procedure from its start: no status 0 clears that line, and an earlier build can empty the log that it names.
 2. Run one status word of the new build on the stopped root:
 
-       env -u TOD_FRONT_FOR <new tod> status "${data:?}"
+       env -u TOD_FRONT_FOR "<new tod>" status "${data:?}"
 
-   Good end: status 0. An `unread` above 0 on a `spool` line is as it should be behind a stop under a feed: each answered
-   post stands in the spool, and the next start takes it in. At any other end start no build, and read the line by "The
-   line of a refusal" of step 5.
+   Good end: status 0. An `unread` above 0 on a `spool` line is no fault: the next start takes those posts in. At any other
+   end start no build, and read the line by "The line of a refusal" of step 5.
 3. Where the earlier build is one ahead of the pages of the reports, stop each reader that names a `limit` or a `cursor`,
    until the front is back too. Then take acts 1 to 3 of point 5 with `<earlier tod>` in the place of `<new tod>`.
 4. Take acts 1 to 3 of point 6, with the earlier build's numbers. At a bad end there stop.
-5. Take the front back last, where point 1 was taken. An earlier front that stands before the new host drops a reader's
-   query, and that reader reads the first page again and again.
+5. Take the front back last, where point 1 was taken: an earlier front before the new host drops a reader's query.
 
 **Where `form_level` rose from 2 to 3,** count the store as raised from the first start of the new build on, also behind a
-refused one. The way back is point 7 of the page of the raise: it lays a copy, and everything since that copy is lost.
+refused one. The way back is point 7 of the page of the raise: it lays a copy, and the posts answered since are lost. Ahead
+of the stop the senders hold, and the deployment's owner records what becomes of those. Without that word lay no copy.
 
 ## Cleanup
 
@@ -273,16 +272,17 @@ point 4 by "Cleanup after recovery" of the first procedure.
 
 ## What was measured
 
-*Played* on 30 December 2026, one run a row and no bound: one host (aarch64, XFS, systemd 252), a unit of the user's
-manager, a root with one project. A test program ran the service's library entry with the feature `agent`, a stand-in for
-the provider and a test agent; a test client stood in the front's place. At `3c2d01023`, with one build under two paths,
-points 2, 3, 5 and 6 and point 9 back had each act at its good end but for a second read of act 3. A stop inside a call took
-8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. An outside operator with such a
-client, provider and program, on one host, played this page of `3ed7218bb` three times, once each: a stop 3 s into a call
-charged 17,387 with no pause; it took 17 s and charged 41 at `KillMode=mixed`; behind the pause of a build with no `spend`
-line the call was charged 41. The rows of point 7 and the sentence behind them were played apart. The figures of point 3 are
-of a play with no session at work, and the 15 to 25 s of point 6 of five others.
+The plays are of earlier forms of this page. *Played* on 30 December 2026, one run a row and no bound: one host (aarch64,
+XFS, systemd 252), a unit of the user's manager, a root with one project. A test program ran the service's library entry
+with the feature `agent`, a stand-in for the provider and a test agent; a test client stood in the front's place. At
+`3c2d01023`, with one build under two paths, points 2, 3, 5 and 6 and point 9 back had each act at its good end but for a
+second read of act 3. A stop inside a call took 8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at
+`control-group`. An outside operator with such a setting played it at `3ed7218bb` three times: a stop 3 s into a call charged
+17,387 with no pause; it took 17 s and charged 41 at `KillMode=mixed`; behind the pause of a build with no `spend` line the
+call was charged 41. The rows of point 7 and the sentence behind them, and the figures of point 3, with no session at work,
+are of plays apart.
 
-**Not played:** what changed here behind those three (the digests, the rule of the room, `paused_at_ms` against `at_ms`, a
-`failed` unit, the ages in point 6, the lines in point 9); a word or a read through a front; points 1, 4 and 8, and point 7
-inside a deploy; a host restart; a real provider or agent; the system's manager; a refused start but one at `TOD_PROJECTS`.
+**Not played:** what changed here behind those three (the digests, the senders that hold, `paused_at_ms` against `at_ms`, a
+`failed` unit, the `MainPID` and the ages in point 6, the read of the tries); a word or a read through a front; points 1, 4
+and 8, and point 7 inside a deploy; a host restart; a real provider or agent; the system's manager; a refused start but one
+at `TOD_PROJECTS`.

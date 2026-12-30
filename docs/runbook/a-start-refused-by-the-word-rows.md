@@ -849,12 +849,13 @@ with the store paused throughout (each word played once, this order not):
    root by points 1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start
    named there is act 4 here: the unit stays stopped until then. Where none is absent, the copy that was laid serves in its
    place.
-3. Run this once with no name, for the root, and once for each other project of `TOD_PROJECTS`:
+3. Ahead of the first carry read the figure of each scope once, and write it down: `settled_billionths` with
+   `reserved_billionths` of its `spend` line on the root that the laying moved aside, or of the last such line in the record.
+   Then run this once with no name, for the root, and once for each other project of `TOD_PROJECTS`:
 
        tod spend "${data:?}" carry <billionths> [<owner>/<name>]
 
-   `<billionths>` is `settled_billionths` with `reserved_billionths` of that scope's `spend` line on the root moved aside,
-   or of the last such line in the record. A line of the record is as old as its read, and what was charged since is
+   `<billionths>` is the figure as written down. A line of the record is as old as its read, and what was charged since is
    missing: write the time of the read beside the carry, and take no line that is no newer than the laid copy. Good end:
    status 0 with the scope's line, `settled_billionths` at the figure and `written=yes`, or `written=no` where it stood
    there. A `reserved_billionths` on that line counts on top.
@@ -863,7 +864,9 @@ with the store paused throughout (each word played once, this order not):
    carry holds.
 
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
-- **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`.
+- **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`,
+  and carry the figures that act 3 wrote down. The directory that this laying moves aside gives none: it holds the mistyped
+  one.
 - **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
   word that was killed had written with no line in 22 of 25 tries on one host.
 - **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.

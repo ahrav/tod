@@ -206,8 +206,9 @@ again before point 4.
    point 1 stops the new unit by step 1: from there on keep that unit off at a boot too, as the record names it.
    - Status 0 of its closing word, with `paused=no` on the line that opens with `status at_ms=`: go on with point 3 of
      this page, in the place of the start that the copy page names there.
-   - Status 0 with `paused=yes`: someone else set a pause. Stop, and leave its end to whoever set it. Behind a deploy by
-     `a-deploy-of-a-new-build.md` it can be that page's own, told by the `paused_at_ms` that its point 2 wrote down.
+   - Status 0 with `paused=yes`: stop. Where it is the pause of a deploy that still stands, told by the `paused_at_ms` that
+     point 2 of `a-deploy-of-a-new-build.md` wrote down, hand back to whoever runs that deploy. Else leave its end to whoever
+     set it.
    - Its lines ask for a start: the one ahead of a new copy, or step 7 of the first procedure behind a line that holds
      `are not of one life`. Either runs with no pause. Take the reach read ahead of it, for the copy of this act and for
      the copy aside of step 3 too, and stop where it does not hold or the record does not say (not played).
@@ -412,7 +413,9 @@ Behind the compare, and not before:
 6. Send only bodies on the checked send list. A body set apart needs both the deployment owner's decision to send it and
    the same destination check. Send no body that a done task on the configured root handled, and at most one body of an id.
    The deployment's record names each sender, and `tod carry` sends the bodies that stand as files in a directory of their
-   own (`the-carry-word.md`; not played here). Good end: the answer 202 for each body. It says
+   own (`the-carry-word.md`; not played here). Give it a fresh record for this root and this batch: a new directory, with no
+   `.carried` beside it ahead of the first pass. Good end: the answer 202 for each body, and behind `tod carry` a `202` line
+   in that record for each one, since `left=0` alone does not say it. The answer says
    that the body is durable, and not that it ran (the endpoints' file). A body answered 400 is refused for good: hand its
    id over. At any other outcome the sender sends that body again under the same `id`, and the root drops a repeat (the
    same file).
