@@ -85,13 +85,12 @@ pub fn delivery(part: &Part, case: &str) -> Value {
 pub fn framed(lines: impl IntoIterator<Item = (String, Value, String, u64, u64)>) -> Value {
     let (mut reports, mut facts) = (Vec::new(), Vec::new());
     for (key, payload, told, at_ms, cost) in lines {
-        let line =
-            json!({"key": key, "destination": "00", "payload": payload, "payload_hash": told});
-        reports.push(line);
+        reports.push(json!({"key": key, "destination": "00", "payload": payload,
+            "payload_hash": told, "receipt": format!("line-{}", reports.len() + 1)}));
         facts.push(json!({"key": key, "at_ms": at_ms, "cost_billionths": cost}));
     }
     let cutoff = json!({"lines": reports.len(), "bytes": 900});
-    json!({"v": 1, "reports": reports, "facts": facts, "cutoff": cutoff})
+    json!({"v": 1, "reports": reports, "facts": facts, "cutoff": cutoff, "next": null})
 }
 
 pub type Row<'a> = (&'a str, &'a str, Option<&'a str>, u64, u64);
@@ -110,6 +109,17 @@ pub fn document(part: &Part, rows: &[Row<'_>]) -> Value {
     }))
 }
 
+fn written(held: &Value) -> String {
+    let order = "v reports facts cutoff next key destination payload payload_hash receipt at_ms cost_billionths lines bytes".split(' ');
+    let member = |name| Some(format!("{name:?}:{}", written(held.get(name)?)));
+    let joined = |texts: Vec<String>| texts.join(",");
+    match held {
+        Value::Array(list) => format!("[{}]", joined(list.iter().map(written).collect())),
+        Value::Object(_) => format!("{{{}}}", joined(order.filter_map(member).collect())),
+        _ => held.to_string(),
+    }
+}
+
 pub fn sealed(mut document: Value) -> Vec<u8> {
     for line in document["reports"].as_array_mut().expect("a list") {
         if line["payload"].is_object() {
@@ -118,7 +128,7 @@ pub fn sealed(mut document: Value) -> Vec<u8> {
             line["payload"] = json!(hex(&bytes));
         }
     }
-    document.to_string().into_bytes()
+    written(&document).into_bytes()
 }
 
 pub fn root(part: &Part) -> Root {

@@ -465,7 +465,6 @@ mod comparison {
         document["facts"].as_array_mut().expect("a list").reverse();
         let judgment = &mut document["reports"][2]["payload"];
         (judgment["home"], judgment["cited"]) = (json!("tod"), json!(["tod"]));
-        document["next"] = json!(null);
         let read = records(&part, &sealed(document), &root(&part)).expect("records");
         let words = said(&part, &read);
         assert_eq!(words, "none new =0002 new quiet none refused none none");
