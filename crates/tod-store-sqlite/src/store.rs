@@ -127,13 +127,17 @@ const PASSES: u16 = 1_023;
 const LONG: u64 = THRESHOLD.unsigned_abs() * (24 + 512);
 const PAUSE: Duration = Duration::from_millis(1);
 
+pub(crate) fn remains(elapsed: Duration, wait: Duration) -> bool {
+    elapsed < wait
+}
+
 pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Result<()> {
     let mut began = Instant::now();
     connection.busy_handler(Some(move |count| {
         if count == 0 {
             began = Instant::now();
         }
-        let waiting = began.elapsed() < wait;
+        let waiting = remains(began.elapsed(), wait);
         if waiting {
             std::thread::sleep(PAUSE);
         }
@@ -329,7 +333,7 @@ pub(crate) fn checkpoint(
     let began = Instant::now();
     let read = timeout(connection)?;
     let wait = own.unwrap_or(read);
-    let waiting = move || patient && began.elapsed() < wait;
+    let waiting = move || patient && remains(began.elapsed(), wait);
     let interrupt = connection.get_interrupt_handle();
     let handler = move |_| {
         if waiting() {
