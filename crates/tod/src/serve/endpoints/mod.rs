@@ -57,7 +57,7 @@ pub fn handler_for(endpoints: Endpoints, projects: Gated) -> Handler {
             answer
         }
         Action::Health => health::answer(&endpoints.shown),
-        Action::Reports => reports::answer(&endpoints.sink, &*endpoints.ports.record_store),
+        Action::Reports => reports::answer(&endpoints, admission.query()),
     })
 }
 

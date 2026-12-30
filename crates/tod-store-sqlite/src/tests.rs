@@ -12987,6 +12987,130 @@ mod directory_sync {
                 remove(&dir);
             }
 
+            struct Told<'a> {
+                bytes: Writes<'a>,
+                zeros: u64,
+                data: rustix::io::Result<u64>,
+                reads: RefCell<Vec<u64>>,
+            }
+
+            impl FileExt for Told<'_> {
+                fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    self.reads.borrow_mut().push(at);
+                    assert!(self.reads.borrow().len() < 9, "the walk ends");
+                    into.fill(0);
+                    for (from, bytes) in self.bytes.iter().filter(|held| held.0 >= at) {
+                        let skip = (from - at) as usize;
+                        if let Some(held) = into.get_mut(skip..skip + bytes.len()) {
+                            held.copy_from_slice(bytes);
+                        }
+                    }
+                    Ok(into.len())
+                }
+
+                fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                    unreachable!("the walk writes nothing")
+                }
+            }
+
+            impl crate::Log for Told<'_> {
+                fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+                    if from <= self.zeros {
+                        return Ok(self.zeros);
+                    }
+                    self.data
+                }
+            }
+
+            #[test]
+            fn each_walk_judges_an_answer_at_its_ranges_end_below_the_asked_offset_or_failed() {
+                let (made, _) = made(false, FRAME, "XFF");
+                let head = made.first_chunk().expect("the log's header");
+                type Finds<'a> = &'a dyn Fn(&Told<'_>, u64) -> bool;
+                let rows: [(u64, &[u8], Finds); 2] = [
+                    (1 << 20, &[8], &|log, end| {
+                        crate::past_zeros(log, 32..end).expect("read the log") == end - 1
+                    }),
+                    (254 * FRAME as u64, &made[32..], &|log, end| {
+                        let walked = crate::later_commit(log, 32..end, FRAME as u64, head, [0, 0]);
+                        walked.expect("read the log")
+                    }),
+                ];
+                for (each, bytes, finds) in rows {
+                    let ends = |pieces: u64| 32 + pieces * each + 100 * FRAME as u64;
+                    let judged = |end: u64,
+                                  zeros,
+                                  data: rustix::io::Result<u64>,
+                                  found: bool,
+                                  read: &[u64]| {
+                        let (bytes, reads) =
+                            (&[(end - bytes.len() as u64, bytes)], RefCell::default());
+                        let log = Told {
+                            bytes,
+                            zeros,
+                            data,
+                            reads,
+                        };
+                        assert_eq!(finds(&log, end), found, "{data:?}, pieces of {each}");
+                        let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                        assert_eq!(log.reads.into_inner(), read, "{data:?}, pieces of {each}");
+                    };
+                    let (zeros, end) = (32 + 2 * each, ends(4));
+                    judged(end, zeros, Ok(end - 1), true, &[0, 2, 4]);
+                    let end = ends(2);
+                    judged(end, 0, Ok(end - 1), true, &[0, 2]);
+                    judged(end, 0, Ok(end), false, &[0]);
+                    judged(end, 0, Ok(end + 1), false, &[0]);
+                    judged(end, 0, Ok(0), true, &[0, 1, 2]);
+                    for code in [1, 5, 9, 22, 29, 38, 75, 95, 117] {
+                        let failed = rustix::io::Errno::from_raw_os_error(code);
+                        judged(end, 0, Err(failed), true, &[0, 1, 2]);
+                    }
+                }
+            }
+
+            #[test]
+            fn behind_a_hole_later_commit_holds_no_sum_and_no_mark_of_a_frame_ahead_of_it() {
+                let (made, sums) = made(false, FRAME, "XFF");
+                let head = made.first_chunk().expect("the log's header");
+                let frame = |n: usize| &made[at(n)..at(n + 1)];
+                let summed = |sum, n| {
+                    let (mut each, sum) =
+                        (frame(n).to_vec(), crate::frame_sum(sum, frame(n), false));
+                    each[16..24].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                    each
+                };
+                let (each, size) = (254 * FRAME as u64, FRAME as u64);
+                let (ahead, behind) = ((32 + each - size, frame(0)), 32 + 3 * each);
+                let of_zeros = summed([0, 0], 1);
+                let later = summed(crate::frame_sum([0, 0], frame(1), false), 2);
+                let computed = summed(crate::frame_sum([0, 0], frame(0), false), 1);
+                let on_zeros = summed(crate::frame_sum(sums[1], &[0; FRAME], false), 1);
+                let rows: [(Writes, bool); 4] = [
+                    (&[ahead, (behind, &of_zeros)], false),
+                    (&[ahead, (behind, frame(1)), (behind + size, &later)], true),
+                    (&[ahead, (behind, &computed), (behind + size, &later)], true),
+                    (&[ahead, (behind, &on_zeros), (behind + size, &later)], true),
+                ];
+                for (bytes, stands) in rows {
+                    let every = Err(rustix::io::Errno::INVAL);
+                    for (data, read) in [(Ok(behind), &[0, 1, 3][..]), (every, &[0, 1, 2, 3])] {
+                        let reads = RefCell::default();
+                        let log = Told {
+                            bytes,
+                            zeros: 0,
+                            data,
+                            reads,
+                        };
+                        let within = 32..behind + 2 * size;
+                        let walked = crate::later_commit(&log, within, size, head, [0, 0]);
+                        assert_eq!(walked, Ok(stands), "{} frames, {data:?}", bytes.len());
+                        let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                        assert_eq!(log.reads.into_inner(), read, "the reads, {data:?}");
+                    }
+                }
+            }
+
             #[test]
             fn a_mark_and_a_page_number_of_256_are_read_by_their_whole_fields() {
                 for anew in [false, true] {

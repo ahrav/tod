@@ -1,0 +1,25 @@
+tod-sim: case sim::i11::a_writer_that_records_no_cause_is_rejected failed at seed 27
+failure: I1.f: 2 violation(s) at snapshot 16, store time 105002 ms
+  commit_step I1.f: Versioned { record: Event(Event { id: EventId(90670646962987215686961024387), delivery_id: DeliveryId { source: SourceId("alpha"), key: DeliveryKey("t0r1") }, subjects: [], kind: EventKind("request"), payload_hash: ContentHash([236, 144, 145, 95, 162, 106, 176, 18, 168, 154, 136, 236, 200, 180, 126, 77, 215, 108, 74, 223, 214, 171, 209, 252, 16, 227, 33, 176, 252, 161, 141, 29]), status: Pending, task: Some(TaskId(42314205751941379739311212016)), correlation_id: None, scope: ScopeId(54403139383614460892538596094), compartment: CompartmentId(ScopeId(54403139383614460892538596094)), created_at: Timestamp(75001), schema_version: SchemaVersion(2), delivered_by: Connection(ConnectionId("intake")) }), version: 1 }
+  commit_step I6.g: Versioned { record: Task(Task { id: TaskId(42314205751941379739311212016), parent_task: None, serves: Finding(SubjectId(54403234173028016968030755485)), lease_holder: Some(WorkerId(42314115251064355598536308240)), fencing_token: FencingToken(2), state: Running, lease_expires_at: Some(Timestamp(135002)), exposed: true, read_private: false, woken: false, scope: ScopeId(54403139383614460892538596094), compartment: CompartmentId(ScopeId(54403139383614460892538596094)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 4 }
+words: reorder,delay,skew
+digest: 96e75600e9d0eadffae9db474a5f794b476bbb381122a94d7a9c34ac3a75a63f
+the last 16 of 276 decisions, oldest first:
+  #260 kind=272 slot=1 call=31 value=156
+  #261 kind=273 slot=1 call=31 value=59
+  #262 kind=274 slot=1 call=31 value=158
+  #263 kind=272 slot=1 call=32 value=137
+  #264 kind=273 slot=1 call=32 value=38
+  #265 kind=274 slot=1 call=32 value=164
+  #266 kind=768 slot=65535 call=68 value=8589934593
+  #267 kind=1285 slot=1 call=32 value=3
+  #268 kind=1281 slot=1 call=32 value=9
+  #269 kind=1288 slot=1 call=32 value=4294967296
+  #270 kind=272 slot=1 call=33 value=154
+  #271 kind=273 slot=1 call=33 value=70
+  #272 kind=274 slot=1 call=33 value=21
+  #273 kind=272 slot=1 call=34 value=24
+  #274 kind=273 slot=1 call=34 value=49
+  #275 kind=274 slot=1 call=34 value=109
+replay: TOD_SEED=27 cargo test -p tod-sim -- sim::i11::a_writer_that_records_no_cause_is_rejected --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 27 --case sim::i11::a_writer_that_records_no_cause_is_rejected

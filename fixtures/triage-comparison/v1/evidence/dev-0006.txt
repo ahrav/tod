@@ -1,0 +1,23 @@
+tod-sim: case sim::i11::a_writer_that_records_no_cause_is_rejected failed at seed 49
+failure: plant.unrejected: the planted run passed: the oracle rejected no entry by I11.W7
+words: crash,reorder
+digest: ce78319c5b0ca04fe4fff3d822810f0c76283fdba11b87ab00f0c038f9e9fc19
+the last 16 of 1077 decisions, oldest first:
+  #1061 kind=1289 slot=0 call=208 value=4294967296
+  #1062 kind=1285 slot=0 call=219 value=0
+  #1063 kind=1280 slot=0 call=219 value=10
+  #1064 kind=1281 slot=0 call=219 value=97
+  #1065 kind=1285 slot=0 call=226 value=1
+  #1066 kind=1280 slot=0 call=226 value=4
+  #1067 kind=1281 slot=0 call=226 value=83
+  #1068 kind=1285 slot=1 call=111 value=1
+  #1069 kind=1280 slot=1 call=111 value=6
+  #1070 kind=1281 slot=1 call=111 value=104
+  #1071 kind=1285 slot=0 call=226 value=5
+  #1072 kind=1281 slot=0 call=226 value=60
+  #1073 kind=1280 slot=0 call=226 value=1
+  #1074 kind=1285 slot=1 call=111 value=1
+  #1075 kind=1280 slot=1 call=111 value=4
+  #1076 kind=1281 slot=1 call=111 value=102
+replay: TOD_SEED=49 cargo test -p tod-sim -- sim::i11::a_writer_that_records_no_cause_is_rejected --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 49 --case sim::i11::a_writer_that_records_no_cause_is_rejected
