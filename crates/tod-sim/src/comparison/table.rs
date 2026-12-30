@@ -90,11 +90,11 @@ pub fn review_minutes<'a>(scores: &Scores<'a>, marks: Option<&Marks>, each: &Min
     let of_flake = |row: &&Row<'_>| row.label.made == Some(Made::Flake);
     let flakes = reports.clone().filter(of_flake).count() as i64;
     let mut units = BTreeMap::from([("flake", flakes * i64::from(each.r#false))]);
-    let minutes = |(earlier, row): (usize, &Row<'_>)| match row.record.cause {
+    let minutes = |(earlier, row)| match marks.and_then(|marks| marks.supported(row)) {
         _ if earlier > 0 => each.redundant,
         None => each.useful,
-        Some(_) if marks.is_some_and(|marks| marks.supported(row)) => each.supported,
-        Some(_) => each.unsupported,
+        Some(true) => each.supported,
+        Some(false) => each.unsupported,
     };
     for one in &scores.defects {
         let own = reports.clone().filter(|row| row.label.names(one.defect));
@@ -309,8 +309,8 @@ impl<'a> Run<'a> {
         let shift_ms = part.manifest.shift_ms.unwrap_or(u64::MAX);
         let is_ahead = |row: &Row<'_>| row.event.at_ms < shift_ms;
         let ahead = |word| score(word).filter(|(row, _)| is_ahead(row)).count();
-        let causes = rows.iter().filter(|(row, _)| row.record.cause.is_some());
-        let causes = causes.map(|(row, _)| marks.is_some_and(|marks| marks.supported(row)));
+        let reports = rows.iter().filter(|(row, _)| row.is_report());
+        let causes = reports.filter_map(|(row, _)| marks?.supported(row));
         let unanswered = |row: &Row<'_>| row.record.decision == Decision::None;
         let times: Vec<u64> = defects.iter().filter_map(|one| one.time_ms).collect();
         let accepted = marks.map(|marks| marks.accepted(&scores));
