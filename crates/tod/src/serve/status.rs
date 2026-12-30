@@ -59,7 +59,7 @@ pub fn projects(
 }
 
 /// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.
-fn spend(records: &dyn RecordStore, source: &SourceId, scope: &Scope) -> Option<String> {
+pub(super) fn spend(records: &dyn RecordStore, source: &SourceId, scope: &Scope) -> Option<String> {
     let row = records.get(&Key::Spend(scope.id)).ok()?;
     let (settled, sum) = match row.map(Versioned::into_record) {
         None => (0, 0),
