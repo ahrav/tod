@@ -133,7 +133,10 @@ impl FsBlobStore {
     /// durability section states. A connection that the store did not open or adopt, another program's or a
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and
     /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
-    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
+    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. The caller
+    /// closes its own connections on a compartment's file before a [`Durability::Full`] handle opens it: `beside_another`
+    /// counts `Share` values, so a handle can close with an unsynced copy while such a connection stands, and that
+    /// connection's next commit can restart the log before any sync covers the copied pages. A
     /// restore copies one snapshot into a new directory, places the marker last and must close every
     /// descriptor it opened on a restored file before any
     /// connection opens that file; under `Full` it syncs the restored files, any
@@ -311,10 +314,13 @@ impl FsBlobStore {
             compartment,
             Compartment {
                 slices: None,
+                named: state.named.remove(&self.path(compartment)),
+                durability: self.durability,
                 path: self.path(compartment),
                 connection,
                 synced: false,
                 used: false,
+                catching_up: false,
                 page,
                 close: deferred.then_some(close),
                 wait: saved.is_none().then_some(BUSY_TIMEOUT),
@@ -871,6 +877,11 @@ impl Share {
     pub(crate) fn log_length(&self) -> u64 {
         let end = self.1.as_ref().map(|mut log| log.seek(SeekFrom::End(0)));
         end.and_then(Result::ok).unwrap_or(0)
+    }
+
+    pub(crate) fn beside_another(&self) -> bool {
+        let another = |index: &Index| index.file == self.0 && index.shares > 1;
+        indexes().iter().any(another)
     }
 
     /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached

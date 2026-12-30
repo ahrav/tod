@@ -46,7 +46,11 @@ hides a pass that the volume lost, and the root needs the whole copy.
 
 - A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
-  `crates/tod-blob-fs/src/write.rs`).
+  `crates/tod-blob-fs/src/write.rs`). Behind two power cuts inside two puts over a long log of a compartment (4,096 frames or
+  more that its index does not count as copied, about 2 MB), this line can stand on a root that lost no answered put (laid from
+  files, not played;
+  `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits"). The copy aside
+  keeps the root whole. Lay no older copy over it on this line alone.
 - A service that came up ends with
   `tod serve: stores: <data>/blobs: find no whole commit behind a frame that fails failed: other error, code 0`
   (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
@@ -526,8 +530,10 @@ the names", and run the five acts again, the read of the holders among them, wit
 keep it. Where the mark stands, it refused the start and no such start came: go on by the statuses of the acts.
 
 **Behind act 5, and ahead of step 7, read the laid root,** by three reads in this order: `tod check`, `tod status` and
-check 1 of step 5. `tod check` comes first, since the first run of `tod status` at status 0 folds the logs, and the root
-is then no longer as laid (the lines on `tod check` are not played):
+check 1 of step 5. A run of `tod status` at status 0 uses the logs, and a compartment's log of 4,096 frames or more that is not
+yet in its main file stays beside it. So the `-wal` files of the directory `blobs` travel with their main files, and none of
+them is removed by hand. The root is no longer as laid from that run on, so `tod check` comes first (the lines on `tod check`
+are not played):
 
     tod check "${data:?}"
 
@@ -888,6 +894,16 @@ id together, in this order:
     `--sparse=always` beside it, and with no sync.
 
   So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
+
+  A start right behind a stop or a kill can stand in `starting` where the service was still writing a copied log into a
+  compartment's main file. The kernel then writes that copy's pages first. The wait was about 20 s behind an end by TERM, with
+  1.2 to 1.3 GB of such pages on a main file of 1.33 GB (outside readings), 25.9 s behind a stop (one preview), and 17 to 28 s
+  behind a kill (outside readings to 17.4 s, one preview of 28.1 s). Ahead of a planned stop, a `sync -f` on the directory of
+  the blob files, `<data>/blobs`, said again until it returns at once, brings the next start to about 2 s (outside readings of
+  an earlier build of issue 682, on one host). None of it was played. The wait grows with those pages and with a slower volume.
+  No line and no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
+  for it: read both again, as above (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`,
+  "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
@@ -1031,8 +1047,10 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   took 1.65 to 1.71 s and the quick check 0.62 to 0.68 s. The first check on a root just put back from a copy by reference,
   whichever check it was, read the whole store from the device and took 66.3 to 67.5 s with no line meanwhile. Neither
   figure is a bound.
-- **`tod status` on a stopped root.** The first word at status 0 folds the three logs: the main files change, and the logs
-  and index files of the record store and the blob store leave. A later one changes the spool's index file alone, and the
+- **`tod status` on a stopped root.** At that commit the first word at status 0 folds the three logs: the main files change, and
+  the logs and index files of the record store and the blob store leave. Since the change of issue 682 a compartment's log of
+  4,096 frames or more that is not yet in its main file stays beside it (not played). A later one changes the spool's index
+  file alone, and the
   first one behind the source's turn to stale writes the record store again. A root read so starts and serves. A root put
   back from a copy on which the word was run passed every check and served at 12 stops of 12. In eight measured refusals
   at status 1, the bytes compared before and after the word were unchanged.

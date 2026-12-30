@@ -7362,13 +7362,20 @@ mod first_use {
             #[test]
             fn with_no_drop_the_long_log_answers_ok() {
                 let (watched, payloads) = long("with_no_drop_the_long_log_answers_ok", 434);
+                let kept = files(&watched.path);
                 watched.arm(|| {});
+                watched.taken();
                 let last = payloads[3].as_slice();
                 assert_eq!(
                     watched.store.put(watched.at, last),
                     Ok(ContentHash::of(last))
                 );
-                assert_eq!(log_len(&watched.path), 0, "the first use empties the log");
+                assert_eq!(
+                    watched.taken(),
+                    ["Begin", "Rollback"],
+                    "the step and no pass"
+                );
+                assert!(files(&watched.path) == kept, "the first use leaves the log");
                 let Watched {
                     dir,
                     root,
@@ -11078,10 +11085,13 @@ mod first_use {
                 assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
                 let entry = crate::Compartment {
                     slices: None,
+                    named: None,
+                    durability: Durability::Full,
                     path: std::path::PathBuf::new(),
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,
                     used: false,
+                    catching_up: false,
                     page,
                     close: None,
                     wait: None,
@@ -13739,7 +13749,7 @@ mod batch {
             "the pass behind the batch's commit copies every frame: {frames} frames, the mark at {mark}"
         );
 
-        store.lock().bound = 2;
+        store.lock().bound = 1;
         let held = fs::symlink_metadata(&log).map_or(0, |found| found.len());
         assert!(
             held > 0,
@@ -15801,7 +15811,7 @@ mod put_off {
         let (ahead, _) = burst.log();
         let length = burst.length().expect("the log stands");
         let mut state = burst.store.lock();
-        (state.bound, state.threshold) = (2, 1);
+        (state.bound, state.threshold) = (1, 1);
         drop(state);
         burst.put();
         let (behind, mark) = burst.log();
@@ -15879,7 +15889,7 @@ mod put_off {
             Authorization::Allow
         };
         let mut state = burst.store.lock();
-        state.bound = 2;
+        state.bound = 1;
         let entry = state.open.get_mut(&at()).expect("the compartment is open");
         set_wait(entry, Duration::from_millis(i32::MAX.unsigned_abs().into()));
         entry.connection.authorizer(Some(hook)).expect("the hook");

@@ -1,24 +1,27 @@
-//! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
+//! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md` and
+//! `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 
 use std::cell::Cell;
 use std::fs::File;
 use std::io::ErrorKind;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rusqlite::Connection;
 use tod_core::port_error::PortErrorKind::{self, OutcomeUnknown, Unavailable};
 
 use crate::error::{Failure, Fault};
-use crate::file::{open_file, sidecar};
-use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, pass};
-use crate::{Compartment, FsBlobStore};
+use crate::file::{Share, open_file, sidecar};
+use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, is_long, pass};
+use crate::{Compartment, Durability, FsBlobStore, ReadRange};
 
 /// At 512 bytes per page, `LONG` pages total 2 MiB.
-pub(crate) const LONG: i64 = 4_096;
+pub const LONG: i64 = 4_096;
 /// With `Durability::Full`, `write` uses `AGAIN` as `long` when `entry.slices` is `Some` and `self.slice(entry)?` returns
 /// `false`.
 pub(crate) const AGAIN: i64 = 1_024;
-pub(crate) const RANGE: u64 = 1 << 18;
+pub const RANGE: u64 = 1 << 18;
 pub(crate) const SLICE: Duration = Duration::from_millis(10);
 pub(crate) const PAST: u64 = 1 << 43;
 
@@ -30,9 +33,38 @@ pub(crate) struct Slices {
     _reader: Connection,
     sync: Cell<Option<Sync>>,
     at: Cell<u64>,
+    long: bool,
 }
 
+pub(crate) type Named = (std::vec::IntoIter<Range<u64>>, ReadRange);
+
 impl FsBlobStore {
+    /// `main` is the path of a compartment's file, as this store names it. While `pieces` remain, each `put` or `put_batch`
+    /// that commits into that compartment defers log copying and passes pieces to `read` in order, stopping after the first
+    /// piece that brings elapsed time to at least 10 ms. An error from `read` discards the remaining pieces.
+    pub fn read_behind_puts(&self, main: PathBuf, pieces: Vec<Range<u64>>, read: ReadRange) {
+        self.lock().named.insert(main, (pieces.into_iter(), read));
+    }
+
+    pub(crate) fn pieces_left(&self, entry: &mut Compartment) -> bool {
+        entry.named = self.read_pieces(entry);
+        entry.named.is_some()
+    }
+
+    fn read_pieces(&self, entry: &mut Compartment) -> Option<Named> {
+        let (mut pieces, read) = entry.named.take()?;
+        entry.share.as_mut()?.main(&entry.path)?;
+        let main = entry.share.as_ref()?.2.as_ref()?;
+        let began = (self.clock)();
+        for piece in pieces.by_ref() {
+            read(main, piece.start, piece.end.saturating_sub(piece.start)).ok()?;
+            if (self.clock)().saturating_duration_since(began) >= SLICE {
+                break;
+            }
+        }
+        (pieces.len() > 0).then_some((pieces, read))
+    }
+
     pub(crate) fn copy_unsynced(&self, entry: &mut Compartment) -> Result<bool, Failure> {
         let Some((reader, ahead)) = entry.prepared() else {
             return Ok(false);
@@ -41,6 +73,7 @@ impl FsBlobStore {
             _reader: reader,
             sync: Cell::new(Some(self.sync)),
             at: Cell::new(0),
+            long: is_long(&entry.connection),
         });
         let (level, wait) = (self.durability.synchronous(), entry.wait);
         let connection = &mut entry.connection;
@@ -141,7 +174,10 @@ impl Compartment {
             return Ok(());
         };
         sync(main).map_err(|error| self.unsynced(Fault::io(COPY, &error), kind))?;
-        self.cleared(kind)
+        let long = self.slices.as_ref().is_some_and(|slices| slices.long);
+        self.cleared(kind)?;
+        self.catching_up = self.catching_up && (long || is_long(&self.connection));
+        Ok(())
     }
 
     fn cleared(&mut self, kind: PortErrorKind) -> Result<(), Failure> {
@@ -163,6 +199,13 @@ impl Compartment {
 
 impl Drop for Compartment {
     fn drop(&mut self) {
-        drop(self.settled(Unavailable));
+        if self.share.as_ref().is_some_and(Share::beside_another) {
+            drop(self.settled(Unavailable));
+        }
+        let clear = || self.header().is_some_and(|index| index[132..] == [0; 4]);
+        let owed = || self.slices.is_some() || !clear() || is_long(&self.connection);
+        if self.durability == Durability::Full && owed() {
+            drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+        }
     }
 }

@@ -447,8 +447,10 @@ root (not played behind `tod check`):
     env -u TOD_FRONT_FOR tod status "${new:?}/var/tod/data"
 
 It compares each main file with its log as a start does, and opens the stores (`judge_as_found`,
-`crates/tod/src/serve/setup.rs`). Its first run at status 0 folds the logs, so from then on the root is no longer as laid, and
-the read back above tells nothing of it. Write its status and its lines into the deployment's record.
+`crates/tod/src/serve/setup.rs`). A run at status 0 uses the logs, so from then on the root is no longer as laid, and the read
+back above tells nothing of it. A compartment's log of 4,096 frames or more that is not yet in its main file stays beside it,
+so the `-wal` files of the directory `blobs` travel with their main files, and none of them is removed by hand. Write its
+status and its lines into the deployment's record.
 
 - **Good end:** status 0. Go on with "Which root serves".
 - **The line of step 5 that names the pending layout steps:** the store loses nothing at this refusal, and the act is a

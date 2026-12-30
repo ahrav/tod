@@ -123,7 +123,7 @@
 //! point is the engine's one sync of the log at that commit, for a transaction that writes a row; if another
 //! connection commits every payload the probe missed before the batch acquires the write lock, that connection's
 //! commit sync makes those rows durable. Beside the commit's sync stand the header's sync of a log that restarts, the
-//! syncs of a `pass` in `copy` or when `length >= bound` and, at a connection's first sync of its log, the engine's sync of the
+//! syncs of a `pass` in `copy` or when `length >= cut` and, at a connection's first sync of its log, the engine's sync of the
 //! root; frames that the connection spills into the log ahead of the commit, where the batch outgrows its page
 //! cache and its cache spill is on, carry no commit mark, and that one sync covers them. Each failure takes the
 //! class, the quarantine and the fault of a put's step, and a failed step rolls back a transaction that is still
@@ -142,14 +142,18 @@
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
 //! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
-//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= bound` and, under `Full`, in a pass behind a commit when `length >= bound / 2`,
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= cut` and, under `Full`, in a pass behind a commit when `standing >= bound.div_ceil(2)`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
-//! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
+//! after a restart, until the compartment's last connection closes with a close-time checkpoint; a close that skips
+//! that checkpoint leaves the log in place. A truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
 //! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
 //! An index word marks a log copy awaiting sync. The handle that set the word clears it after syncing the copy.
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
-//! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `index(entry)` returns `Ok(Some(_))`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `clear()` returns `false`, or `is_long` returns `true`.
+//! Skipping the checkpoint leaves the compartment's WAL in place.
+//! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
 //! # Errors and the quarantine
@@ -202,7 +206,7 @@
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
 //! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
-//! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
+//! When the log reaches or exceeds `cut` bytes, a `TRUNCATE` checkpoint result of `Pass::Held` or an `ErrorClass::Busy` engine error makes the put return `PortErrorKind::Unavailable` and leaves the handle usable.
 //! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
 //! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
 //! attempts to enable `NO_CHECKPOINT_ON_CLOSE` on the compartment's connection.
@@ -226,7 +230,8 @@
 //! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty
 //! log or index of one link at another mode without a group or other bit, which a process killed between
 //! those two steps leaves, 0000 included. The adapter opens the log, and `Share::header` opens the index into
-//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor. A `Compartment`
+//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor and each main-file descriptor in
+//! `retired`; closing a descriptor releases every POSIX lock that this process holds on that file. A `Compartment`
 //! drops its `connection` ahead of its `share`. The repair
 //! compares a second metadata read with the first and changes the mode by path, since closing any
 //! descriptor of the index would release the locks this process's connections hold on it. Two effects
@@ -266,6 +271,7 @@ use rusqlite::Connection;
 use tod_core::records::CompartmentId;
 
 pub use error::{ErrorClass, Fault, OpenError};
+pub use slices::{LONG as LONG_LOG, RANGE as LONGEST_PIECE};
 
 /// How a store syncs a put, fixed at `create` in the marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +295,10 @@ impl Durability {
 /// `SyncRange` writes dirty pages in the range and waits for writeback to finish. It returns the error of an earlier failed
 /// write of the file for a range past the file's end too.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
+
+/// The arguments of a `ReadRange` function are the file, the range's byte offset and its byte length. `read_pieces`
+/// ignores the returned count, so a short read at the file's end consumes the piece.
+pub type ReadRange = fn(&File, u64, u64) -> std::io::Result<u64>;
 
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
 /// opens its file. One mutex guards the handle's compartments, so calls on one handle run one at a time across its
@@ -316,24 +326,32 @@ struct State {
     /// `threshold` counts frames of 1,024-byte pages. [`Compartment::pass_at`] converts that byte count to frames at the
     /// file's page size.
     threshold: u64,
-    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
-    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
+    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write while `catching_up` is `false`.
+    /// When `catching_up` is `true`, `cut` equals `bound + 3 * (bound / 4)`, with integer division.
+    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound.div_ceil(2)`.
     bound: u64,
     /// A put whose `TRUNCATE` pass at `bound` is refused as busy inserts its compartment, and the compartment's next
     /// commit removes it.
     pass_held: BTreeSet<CompartmentId>,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
+    named: BTreeMap<PathBuf, slices::Named>,
 }
 
 struct Compartment {
     slices: Option<slices::Slices>,
+    named: Option<slices::Named>,
+    durability: Durability,
     path: PathBuf,
     connection: Connection,
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
     used: bool,
+    /// `catching_up` raises the log-length cutoff from `bound` to `bound + (bound / 4) * 3`.
+    /// `first_use` sets `catching_up` when it leaves a log in place. `settled` keeps `catching_up` set while `long` or
+    /// `is_long` holds.
+    catching_up: bool,
     /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
     /// of 512 bytes.
     page: u64,
@@ -376,6 +394,7 @@ impl FsBlobStore {
                 bound: write::LOG_BOUND,
                 pass_held: BTreeSet::new(),
                 noted: None,
+                named: BTreeMap::new(),
             }),
         }
     }
@@ -415,8 +434,9 @@ impl FsBlobStore {
     }
 
     /// `arrivals` notes the reading of `clock`. While that note is under 250 ms old, a put or a batch into any
-    /// compartment of this handle can defer the pass its commit finds due. A put at `bound` runs `TRUNCATE` before
-    /// writing, even during the 250 ms.
+    /// compartment of this handle can defer the pass its commit finds due. A put whose log holds at least `cut` bytes
+    /// runs `TRUNCATE` before writing, even during the 250 ms window. `cut` equals `bound` when `catching_up` is `false`
+    /// and `bound + 3 * (bound / 4)` when `true`, with integer division.
     pub fn arrivals(&self) {
         self.notes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.lock();

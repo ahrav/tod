@@ -152,10 +152,12 @@ impl FsBlobStore {
             return Ok(());
         }
         let length = entry.share.as_ref().map_or(0, |share| share.log_length());
-        if length >= bound {
+        let cut = bound + u64::from(entry.catching_up) * (bound / 4 * 3);
+        if length >= cut {
+            entry.named = None;
             entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
-                Ok(Pass::Whole(..)) => {}
+                Ok(Pass::Whole(..)) => entry.catching_up = false,
                 Ok(Pass::Held) => {
                     pass_held.insert(compartment);
                     return Err(busy(COPY).usable());
@@ -210,12 +212,12 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         let ended = entry.slices.is_some();
-        if ended && self.slice(entry)? {
+        if (ended && self.slice(entry)?) || self.pieces_left(entry) {
             return Ok(());
         }
         let full = self.durability == Durability::Full;
-        let standing = if length < bound { length } else { 0 };
-        let half = full && standing >= bound / 2;
+        let standing = if length < cut { length } else { 0 };
+        let half = full && standing >= bound.div_ceil(2);
         let statement = if half { TRUNCATE } else { FULL };
         if ended || length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let pass_at = if ended { 0 } else { entry.pass_at(threshold) };
@@ -229,6 +231,10 @@ impl FsBlobStore {
             };
             if long_due(entry, long)? && !self.copy_unsynced(entry)? {
                 long_due(entry, None)?;
+            }
+            if entry.catching_up && entry.slices.is_none() {
+                let counts = answer(&entry.connection, NOOP);
+                entry.catching_up = !matches!(counts, Ok((0, log, mark)) if log == mark);
             }
         }
         Ok(())
@@ -258,27 +264,42 @@ impl FsBlobStore {
             if !matches!(ahead, Ok(Some(_))) {
                 entry.hold();
             }
-            let again = |ahead: Option<_>| ahead.map_or(Ok(None), |_| index(entry));
+            let again = |ahead: Option<[u8; 100]>| {
+                let header = ahead.and_then(|_| entry.header())?;
+                header.first_chunk().copied()
+            };
             ahead
                 .and_then(|ahead| rewrite(&entry.connection, &log, || again(ahead), sync, failed))
-                .and_then(|()| empty(&mut entry.connection, entry.wait))
+                .and_then(|uncopied| match index(entry)? {
+                    None => Err(busy(EMPTY).usable()),
+                    Some(_) if uncopied < LONG => {
+                        empty(&mut entry.connection, entry.wait).map(|()| false)
+                    }
+                    Some(_) if entry.connection.is_autocommit() => Ok(true),
+                    Some(_) => {
+                        let mut locked = busy(EMPTY);
+                        locked.code = ffi::SQLITE_LOCKED;
+                        Err(locked.usable())
+                    }
+                })
         } else {
-            Ok(())
+            Ok(false)
         };
-        let step = step.and_then(|()| sync(&log).map_err(failed));
+        let step = step.and_then(|long| sync(&log).map(|()| long).map_err(failed));
         if held && step.is_err() && !matches!(index(entry), Ok(Some(_))) {
             entry.hold();
         }
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
-        step?;
+        let long = step?;
         if let Some(close) = entry.close {
             let restored = entry
                 .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
             restored.map_err(|error| write_failure(EMPTY, &error, false))?;
         }
+        entry.catching_up = long;
         entry.used = true;
         Ok(())
     }
@@ -368,6 +389,11 @@ fn copy(
             Err(error)
         }
     })
+}
+
+/// `is_long` treats the log as long when `answer(connection, NOOP)` returns an error or a nonzero status.
+pub(crate) fn is_long(connection: &Connection) -> bool {
+    !matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark < LONG)
 }
 
 pub(crate) fn busy_class(error: &rusqlite::Error) -> bool {
@@ -476,10 +502,10 @@ const fn busy(step: &'static str) -> Fault {
 fn rewrite(
     connection: &Connection,
     log: &File,
-    index: impl FnOnce() -> Result<Option<[u8; 100]>, Failure>,
+    index: impl FnOnce() -> Option<[u8; 100]>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
     failed: impl Fn(std::io::Error) -> Failure,
-) -> Result<(), Failure> {
+) -> Result<i64, Failure> {
     let engine = |error: rusqlite::Error| {
         if busy_class(&error) {
             drop(connection.release_memory());
@@ -495,9 +521,14 @@ fn rewrite(
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
-    let written = index().and_then(|index| compare(log, index, page, sync, &failed));
+    let index = index();
+    let uncopied = index.map_or(0, |index| {
+        let count = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks().0[at / 4]));
+        count(16) - count(96)
+    });
+    let written = compare(log, index, page, sync, &failed);
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
-    written.and(rolled)
+    written.and(rolled).map(|()| uncopied)
 }
 
 /// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
