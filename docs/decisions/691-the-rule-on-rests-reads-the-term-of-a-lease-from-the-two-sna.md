@@ -1,11 +1,12 @@
 # The rule on rests reads the term of a lease from the two snapshots of a commit
 Area: Simulation rig
 
-A claim and a renewal each write the time at which a lease ends: the store's clock plus one term. The rig judged when a
-renewal comes and when a task at its restart bound is granted again, and it judged no term that a commit writes. An
-outside search changed one line of the kernel at a time. A kernel whose grant lasts no term, half a term or two terms
-passed every line of the rig, and so did one whose renewal lasts two terms. A short lease lets a second worker take a
-task from one that still works, and a long one keeps a dead worker's task from every other.
+A claim and a renewal each write the time at which a lease ends: the store's clock plus one term. The rig judged three
+things of it: when a renewal comes, that a due one reaches a whole term (`renewal.late`), and when a task at its restart
+bound is granted again. It judged no term of a grant and no renewal that is too long. An outside search changed one line
+of the kernel at a time. A kernel whose grant lasts no term, half a term or two terms passed every line of the rig, and so
+did one whose renewal lasts two terms. A short lease lets a second worker take a task from one that still works, and a
+long one keeps a dead worker's task from every other.
 
 `slot::rests` now reads the term from the two snapshots of a change, by one lower and one upper side. No line of the
 kernel, of a port or of an adapter changes, and no listed case, stored form, digest or count of calls moves.
@@ -46,11 +47,11 @@ reads it once, behind that fetch, is a stated cost of the kernel, held by the ke
 `CLAIM_CALLS`: `215-claim-refuses-under-the-store-s-pause.md`, "What a claim costs".
 
 **The wrong kernels.** Each is one changed line of `Kernel::claim` or `Kernel::renew`, planted in a scratch copy of
-`ed6fec159` that holds the rule, and run over the 108 seeds of `sim/seeds.txt` and over the 15 listed cases at the seeds 0
-to 9,215. Each cell counts the lines that fail, and every one of them fails by the clause of the last column. The figures
-of the outside search stand beside them: the seed file of 1,425 lines and the listed lines at `3bc34ded7718`, and the seed
-file with the 13 seeds of issue 664 at `80e7f538100e`. The default branch gained those seeds behind the search's first
-reading.
+`ed6fec159` that holds the rule, and run over the 108 seeds that `sim/seeds.txt` held there and over the 15 listed cases
+at the seeds 0 to 9,215. Each cell counts the lines that fail, and every one of them fails by the clause of the last
+column. The figures of the outside search stand beside them: the seed file of 1,425 lines and the listed lines at
+`3bc34ded7718`, and the seed file with the 13 seeds of issue 664 at `80e7f538100e`. The default branch gained those seeds
+behind the search's first reading.
 
 | The kernel | Seed file, of 1,620 | The search, of 1,620 | The search, of 1,425 | Listed, of 138,240 | The search, listed | Clause |
 |---|---|---|---|---|---|---|
@@ -62,9 +63,17 @@ reading.
 Two more were planted for the sentences below and run over the seed file alone. A claim that takes another worker's live
 lease fails 918 lines, and one that takes it at the exact instant of its expiry fails 219, each by `grant.short`.
 
-**The control.** The unchanged kernel passes every line of both. Each of the 1,620 lines of the seed run and each of the
-138,240 listed lines is equal to the base's in every byte. By the outside search, no line of the unchanged kernel moved on
-786,432 forced lines, and no line of three right kernels with another count or place of the clock reading failed.
+**The seed.** `sim/seeds.txt` gains seed 451, by the lead's ruling. It reads a kernel that ends a lease past one term at a
+grant of a task that stood at more than ten grants, and the seed file read none of that class before. On the unchanged
+kernel the grants at the bound and above it are of tasks that stood at 8, 9 and 10 grants in the 108 seeds, and 451 holds
+one of a task at 11, in `sim::i6::a_worker_runs_a_task_at_the_restart_bound_behind_its_rest`. A kernel whose grant runs two
+terms above ten grants, one changed line in a scratch copy, passes each of the 1,620 lines and fails that case at 451 by
+`lease.long`.
+
+**The control.** The unchanged kernel passes every line of both, and the 15 lines of seed 451. Each of the 1,620 lines of
+the seed run, each of those 15 and each of the 138,240 listed lines is equal to the base's in every byte. By the
+outside search, no line of the unchanged kernel moved on 786,432 forced lines, and no line of three right kernels with
+another count or place of the clock reading failed.
 
 **The unit cases.** Two stand beside those of `rests` in `slot.rs`.
 `rests_fails_a_grant_whose_lease_ends_ahead_of_its_floor` reads each floor of the table at its millisecond and 1 ms less, a
@@ -87,10 +96,10 @@ the package `tod-sim` under the rule: the first by `grant.short`, the five other
 | `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`, `engine/tests/work.rs` | the edited scenario, which stores an expiry of 2^50 ms, runs with the oracle on | it runs with the oracle off |
 | `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed`, the same file | the same | the same |
 
-The last two need their far expiry, and no form of `lease.long` passes over one. With the oracle off no rule judges the
-edited run, so `passed(&edited)` says nothing of it under the rules of the rig; a bound, a panic, `not-live` or an
-unclassified error still fails it. The landed rules passed both edited runs ahead of this entry. The scenario as the kernel
-leaves it still runs with the oracle on in both cases.
+Two fixtures, the last two, run with the oracle off: they need their far expiry, and no form of `lease.long` passes over
+one. With the oracle off no rule judges the edited run, so `passed(&edited)` says nothing of it under the rules of the
+rig; a bound, a panic, `not-live` or an unclassified error still fails it. The landed rules passed both edited runs ahead
+of this entry. The scenario as the kernel leaves it still runs with the oracle on in both cases.
 
 **The sentences that this entry changes.** Each file named here keeps its bytes. In
 `164-the-probe-s-checks-of-the-wait-cases-and-the-limits-of-their.md`, under "What the wait cases leave unjudged":
