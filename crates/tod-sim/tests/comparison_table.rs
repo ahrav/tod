@@ -21,7 +21,6 @@ mod comparison {
     use serde_json::{Value, json};
     use tod::serve::{host::HostFns, setup::every_main_file};
     use tod::stores::{create as create_stores, lock, open_as_found};
-    use tod_core::port_error::PortError;
     use tod_core::ports::record_store::{Expect, Record as Stored, RecordStore, Transaction};
     use tod_core::ports::record_store::{InMemoryRecordStore, RecordKind};
     use tod_core::records::TaskState::{self, Cancelled, Done};
@@ -988,7 +987,7 @@ mod comparison {
 
     type Saved<T> = Result<(Vec<u8>, Root, T), String>;
 
-    fn saved<T>(name: &str, folder: &Path, look: impl Fn(&dyn RecordStore) -> T) -> Saved<T> {
+    fn saved<T>(name: &str, folder: &Path, look: impl FnOnce(&dyn RecordStore) -> T) -> Saved<T> {
         let document = regular(&folder.join("reports.json")).map_err(named(name))?;
         let data = folder.join("data");
         let _lease = lock(&data).map_err(named(name))?;
@@ -1031,8 +1030,8 @@ mod comparison {
         for (own, name) in iter::zip(&mut passes, &NAMES[5..]) {
             let folder = path(name);
             if folder != not_run {
-                let whole = format!("TOD_COMPARISON_{name}");
-                let (document, root, ()) = saved(&whole, &folder, |_| ())?;
+                let variable = format!("TOD_COMPARISON_{name}");
+                let (document, root, ()) = saved(&variable, &folder, |_| ())?;
                 let mut ids = root.arrivals.keys().cloned();
                 if !ids.all(|id| arrivals.insert(id)) {
                     return Err(said(name)("an event row of an earlier pass"));
@@ -1254,12 +1253,13 @@ mod comparison {
 
     const PASS: [&str; 3] = ["TOD_PASS", "TOD_PASS_PART", "TOD_PASS_FREEZE"];
 
-    fn completed(part: &Part, store: &dyn RecordStore) -> Result<bool, PortError> {
+    fn completed(part: &Part, store: &dyn RecordStore) -> Result<bool, String> {
         let events = part.manifest.events.iter();
         let sound = events.filter(|event| event.malformed.is_none());
         let mut owed: BTreeSet<_> = sound.map(|event| &*event.case).collect();
-        let [tasks, events] = [RecordKind::Task, RecordKind::Event].map(|kind| store.scan(kind));
-        for row in tasks?.iter().chain(&events?) {
+        let scan = |kind| store.scan(kind).map_err(named(PASS[0]));
+        let tasks = scan(RecordKind::Task)?;
+        for row in tasks.iter().chain(&scan(RecordKind::Event)?) {
             match row.record() {
                 Stored::Event(event) => _ = owed.remove(event.delivery_id.key().as_str()),
                 Stored::Task(task) if [Done, Cancelled].contains(&task.state) => {}
@@ -1270,8 +1270,8 @@ mod comparison {
     }
 
     fn printed(part: &Part, document: &[u8], root: &Root, whole: bool) -> Result<String, Refusal> {
-        let lines = lines(&records(part, document, root)?);
-        let lines = lines.lines().map(|line| format!("\ntod-record {line}"));
+        let text = lines(&records(part, document, root)?);
+        let rows = text.lines().map(|line| format!("\ntod-record {line}"));
         let ids = root.arrivals.keys().map(|id| format!("{id}\n"));
         let arrivals = hash(ids.collect::<String>().as_bytes());
         let (digest, events) = (&part.digest, part.manifest.events.len());
@@ -1279,13 +1279,18 @@ mod comparison {
         let pass = format!(
             r#"tod-pass {{"part":"{digest}","events":{events},"completed":{whole},"capped":{capped},"cost_billionths":{cost},"arrivals":"{arrivals}"}}"#
         );
-        Ok(pass + &lines.collect::<String>())
+        Ok(pass + &rows.collect::<String>())
     }
 
-    fn passed(held: &BTreeMap<String, OsString>, dev: &Part) -> Result<String, String> {
+    fn pass_text(all: Vec<(OsString, OsString)>, dev: &Part) -> Result<Option<String>, String> {
+        let own = all.into_iter();
+        let own = own.map(|(name, value)| (name.to_string_lossy().into_owned(), value));
+        let held: BTreeMap<_, _> = own.filter(|(name, _)| name.starts_with(PASS[0])).collect();
+        if held.is_empty() {
+            return Ok(None);
+        }
         let [pass, laid, freeze] = PASS;
-        let names = held.keys().map(|name| &**name);
-        for name in names.chain([pass, laid]) {
+        for name in held.keys().map(|name| &**name).chain([pass, laid]) {
             let own = held.get(name).map_or(Path::new(""), Path::new);
             if !(PASS.contains(&name) && own.is_absolute() && own.exists()) {
                 return Err(named(name)("not one of three absolute paths that stand"));
@@ -1294,47 +1299,46 @@ mod comparison {
         let beside = held.get(freeze).map(|own| regular(own.as_ref()));
         let beside = beside.transpose().map_err(named(freeze))?;
         let files = files(held[laid].as_ref()).map_err(named(laid))?;
-        let part = read(&files, beside.as_deref().map(|freeze| (dev, freeze)));
+        let part = read(&files, beside.as_deref().map(|bytes| (dev, bytes)));
         let part = &part.map_err(named(laid))?;
         let folder = held[pass].as_ref();
         let (document, root, whole) = saved(pass, folder, |store| completed(part, store))?;
-        let whole = whole.map_err(named(pass))?;
-        printed(part, &document, &root, whole).map_err(named(pass))
+        let text = printed(part, &document, &root, whole?);
+        text.map(Some).map_err(named(pass))
     }
 
-    fn stored(store: &dyn RecordStore, part: &Part, lost: &str, state: TaskState) {
+    fn lay_pass(store: &dyn RecordStore, part: &Part, left_out: &str, state: TaskState) {
         let first = arrived(part, &part.manifest.events[0]);
         let (at, scope, own) = (first.created_at, first.scope, first.compartment);
-        let id = kept::TaskId::mint(at, 2).expect("an id");
-        let task = kept::Task::new(id, kept::Serves::Goal, scope, own, at);
-        let task = Stored::Task(kept::Task { state, ..task });
+        let tasks = [(2, Done), (3, state), (4, Done)].map(|(draw, state)| {
+            let id = kept::TaskId::mint(at, draw).expect("an id");
+            let task = kept::Task::new(id, kept::Serves::Goal, scope, own, at);
+            Stored::Task(kept::Task { state, ..task })
+        });
         let events = part.manifest.events.iter();
-        let events = events.filter(|event| event.case != lost);
-        let rows = events.map(|event| Stored::Event(arrived(part, event)));
+        let events = events.filter(|event| event.case != left_out);
+        let events = events.map(|event| Stored::Event(arrived(part, event)));
         let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
-        let rows = rows.chain([task]).fold(Transaction::new(), put);
+        let rows = events.chain(tasks).fold(Transaction::new(), put);
         store.commit(rows).expect("the rows stand");
     }
 
     #[test]
     fn the_records_of_a_pass() {
-        let own = env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value));
-        let own: BTreeMap<_, _> = own.filter(|(name, _)| name.starts_with(PASS[0])).collect();
         let dev = fixture();
-        if !own.is_empty() {
-            return println!("{}", passed(&own, &dev).expect("the records of a pass"));
+        if let Some(text) = pass_text(env::vars_os().collect(), &dev).expect("the records") {
+            return println!("{text}");
         }
-        let document = told(&dev, "new+5=lease repeat+7=dev-0001 quiet new+9=a\nb", 3);
+        let document = told(&dev, "new+5=a\nb repeat+7=dev-0001 quiet", 3);
         let mut root = root(&dev);
         root.cost_billionths = 11;
         let text = printed(&dev, &document, &root, true).expect("the records");
         println!("{text}");
         let mut expected = r#"tod-pass {"part":"29b21e0f2501ac367e009a8d6272757275904387e191af473a5f5438b9fdb6c9","events":44,"completed":true,"capped":false,"cost_billionths":11,"arrivals":"4007269c2fde31f54dcb565860b164b480f149da79cbeb7f34a9601ffe35173c"}
-tod-record {"event":"dev-0001","decision":"new","with":null,"cause":"lease","elapsed_ms":5,"cost_billionths":3}
+tod-record {"event":"dev-0001","decision":"new","with":null,"cause":"a\nb","elapsed_ms":5,"cost_billionths":3}
 tod-record {"event":"dev-0002","decision":"repeat","with":"dev-0001","cause":null,"elapsed_ms":7,"cost_billionths":3}
-tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elapsed_ms":0,"cost_billionths":3}
-tod-record {"event":"dev-0004","decision":"new","with":null,"cause":"a\nb","elapsed_ms":9,"cost_billionths":3}"#.to_owned();
-        for Event { case, .. } in &dev.manifest.events[4..] {
+tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elapsed_ms":0,"cost_billionths":3}"#.to_owned();
+        for Event { case, .. } in &dev.manifest.events[3..] {
             let word = ["none", "refused"][usize::from(case == "dev-0041")];
             expected += &format!(
                 "\ntod-record {{\"event\":\"{case}\",\"decision\":\"{word}\",\"with\":null,\"cause\":null,\"elapsed_ms\":0,\"cost_billionths\":0}}"
@@ -1344,16 +1348,17 @@ tod-record {"event":"dev-0004","decision":"new","with":null,"cause":"a\nb","elap
         root.capped = true;
         let capped = text.replace(r#""capped":false"#, r#""capped":true"#);
         assert_eq!(printed(&dev, &document, &root, true), Ok(capped));
-        for (lost, state, whole) in [
+        for (left_out, state, whole) in [
             ("dev-0041", Done, true),
             ("dev-0041", Cancelled, true),
             ("dev-0044", Done, false),
+            ("dev-0041", TaskState::Pending, false),
+            ("dev-0041", TaskState::Running, false),
             ("dev-0041", TaskState::Waiting, false),
         ] {
             let store = InMemoryRecordStore::new();
-            stored(&store, &dev, lost, state);
-            let read = completed(&dev, &store).expect("the rows");
-            assert_eq!(read, whole, "{lost} {state:?}");
+            lay_pass(&store, &dev, left_out, state);
+            assert_eq!(completed(&dev, &store), Ok(whole), "{left_out} {state:?}");
         }
     }
 
@@ -1361,51 +1366,56 @@ tod-record {"event":"dev-0004","decision":"new","with":null,"cause":"a\nb","elap
     fn a_saved_pass_is_read_by_its_three_variables() {
         let scratch = create(Path::new(env!("CARGO_TARGET_TMPDIR")), "comparison-pass");
         let write = |path: &str, text: &[u8]| fs::write(scratch.join(path), text).expect("a file");
-        for folder in ["part/cases", "part/evidence", "pass", "bare", "copy"] {
+        for folder in "part/cases part/evidence dev/cases dev/evidence pass bare copy".split(' ') {
             fs::create_dir_all(scratch.join(folder)).expect("a directory");
         }
-        for (path, text) in twelve() {
-            write(&format!("part/{path}"), &text);
+        for (name, files) in [("part", twelve()), ("dev", development().files())] {
+            for (path, text) in files {
+                write(&format!("{name}/{path}"), &text);
+            }
         }
         write("freeze", &sealing(RULED));
         let part = frozen(&dev(), RULED);
         let [told, none] = ["new+5=lease", "none"].map(|words| told(&part, words, 3));
-        let [pass, _] = [("pass", &told), ("bare", &none)].map(|(name, document)| {
+        let [pass, bare] = [("pass", &told), ("bare", &none)].map(|(name, document)| {
             write(&format!("{name}/reports.json"), document);
             create_stores(&scratch.join(name).join("data")).expect("both stores are made")
         });
-        stored(&pass.records, &part, "", Done);
-        drop(pass);
+        lay_pass(&pass.records, &part, "", Done);
+        drop([pass, bare]);
         let copy = [scratch.join("pass/."), scratch.join("copy")];
         let copy = Command::new("/bin/cp").arg("-a").args(copy).status();
         assert!(copy.expect("cp runs").success());
 
-        let names = [PASS[0], PASS[1], PASS[2], "TOD_PASSES"];
+        let at = format!("{}/", scratch.display());
         let read = |values: &str| {
+            let names = "TOD_PASS TOD_PASS_PART TOD_PASS_FREEZE TOD_PASSES".split(' ');
             let own = iter::zip(names, values.split(' ')).filter(|(_, value)| *value != "-");
-            let held = own.map(|(name, value)| match value {
-                "" | "src" => (name.to_owned(), value.into()),
-                _ => (name.to_owned(), scratch.join(value).into_os_string()),
-            });
-            passed(&held.collect(), &dev())
+            let own = own.map(|(name, value)| (name.into(), value.replace('@', &at).into()));
+            pass_text(own.collect(), &dev()).map(|text| text.expect("a variable"))
         };
         let pass = printed(&part, &told, &root(&part), true).expect("the records");
         let bare = printed(&part, &none, &Root::default(), false).expect("the records");
-        let read_as = |name| read(&format!("{name} part freeze")).expect("the records");
+        let read_as = |name| read(&format!("@{name} @part @freeze")).expect("the records");
         let texts = ["pass", "pass", "copy", "bare"].map(read_as);
         assert_eq!(texts, [&*pass, &pass, &pass, &bare]);
         let [own, other] = [&pass, &bare].map(|text| text.split('"').nth(15));
-        assert_ne!(own, other, "the arrivals");
+        assert_ne!(own, other, "the 16th piece is the value of arrivals");
         write("copy/reports.json", b"{");
         for (values, name, word) in [
-            ("pass - -", PASS[1], "stand"),
-            ("- part -", PASS[0], "stand"),
-            ("- - freeze", PASS[0], "stand"),
-            (" part -", PASS[0], "stand"),
-            ("pass src -", PASS[1], "stand"),
-            ("- - - pass", "TOD_PASSES", "stand"),
-            ("pass part -", PASS[1], "alone"),
-            ("copy part freeze", PASS[0], "document"),
+            ("@pass - -", "TOD_PASS_PART", "stand"),
+            ("- @part -", "TOD_PASS", "stand"),
+            ("- - @freeze", "TOD_PASS", "stand"),
+            (" @part -", "TOD_PASS", "stand"),
+            ("@pass src -", "TOD_PASS_PART", "stand"),
+            ("@absent @part -", "TOD_PASS", "stand"),
+            ("- - - @pass", "TOD_PASSES", "stand"),
+            ("@pass @part @freeze @pass", "TOD_PASSES", "stand"),
+            ("@pass @part @pass", "TOD_PASS_FREEZE", "no regular file"),
+            ("@pass @part -", "TOD_PASS_PART", "alone"),
+            ("@pass @dev -", "TOD_PASS", "unknown"),
+            ("@part @part @freeze", "TOD_PASS", "NotFound"),
+            ("@copy @part @freeze", "TOD_PASS", "document"),
         ] {
             let refusal = read(values).expect_err(values);
             let is_named = refusal.starts_with(&format!("{name}: "));

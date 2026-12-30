@@ -17,9 +17,10 @@ text therefore holds no label, no score, no path and no other text of the part.
 ## One reader
 
 The function `saved` reads the folder of a pass for both cases: the document's bytes, the lock on `data`, the look at the logs,
-the open of the stores as found, and the root. It takes the variable's whole name for its refusals. The stores close ahead of
-the lock's end. Each case then gives the document and the root to `reports::records`. The entry looks for an event row of an
-earlier pass between the two, so its refusals keep their order. Its text and its files are those of ticket 697.
+the open of the stores as found, the root, and what its caller looks up in the open store. It takes the variable's whole name
+for its refusals. The stores close ahead of the lock's end. Each case then gives the document and the root to
+`reports::records`. The entry looks for an event row of an earlier pass between the two, so its refusals keep their order. Its
+text and its files are those of ticket 697.
 
 ## The variables
 
@@ -34,13 +35,14 @@ earlier pass between the two, so its refusals keep their order. Its text and its
 | `TOD_PASS_FREEZE` | the part's freeze file: given for a part whose manifest says `holdout`, left out for one that says `dev` |
 
 A held-back part is read beside the development part of this repository, as the entry reads it. Each path is absolute and
-stands. The case fails ahead of its first printed line, and the message opens with the name of the variable at fault:
+stands. The case fails ahead of its first printed line, and the refusal opens with the name of the variable at fault:
 
 - a variable that is empty, relative or names no path that stands, and any other name that opens with `TOD_PASS`;
 - `TOD_PASS` or `TOD_PASS_PART` where it is absent and another variable of the prefix is set;
 - `TOD_PASS_FREEZE` where it is no regular file;
 - `TOD_PASS_PART` where the part's reader refuses, with that reader's word: `alone` for a held-back part with no freeze file,
-  and `frozen` for a part of another digest than the freeze file's;
+  `frozen` for a part of another digest than the freeze file's, and `freeze`, `version` or `form` at the place `freeze` or at a
+  line and column for a freeze file that the reader refuses;
 - `TOD_PASS` where the document, the lock, the logs, the stores or the root is refused.
 
 With no variable of the prefix the case reads a made pass over the development part of this repository, prints it and compares
@@ -75,6 +77,7 @@ the cause that the agent wrote. A line end in a cause prints as an escape of its
 - The judge counts the `tod-record` lines against `events`.
 - The case opens the stores of `data`, which can write there, so it is handed a copy.
 - `completed` is `false` too for a pass in which one event got no answer by its stop time, since that event's task stays open.
-  It tells a pass that broke off from a whole one, and it does not tell why.
-
-No sentence of ticket 697's file says that one entry alone reads a saved pass, so this file replaces none.
+  It does not tell why a pass broke off.
+- `completed` is `true` for a root in which an event's row stands and its task does not yet. The intake stores the row in one
+  commit and the router makes the task in a later one, and a paused scope leaves the row with no task. The record of such an
+  event reads `none`.
