@@ -523,7 +523,8 @@ fn beside_seven_held_reads_a_further_read_is_503_with_no_store_call_and_a_post_i
         assert!(!ended, "each of the seven reads is at work");
         std::thread::yield_now();
     }
-    for query in ["?limit=0", "?limit=0", "", ""] {
+    served.turned.advance(10_000);
+    for query in ["?limit=0"; READS].into_iter().chain(["", ""]) {
         let answer = served.exchange(&asked(query));
         assert_eq!(answer, support::UNAVAILABLE, "{query:?} past the seventh");
     }
@@ -542,7 +543,7 @@ fn beside_seven_held_reads_a_further_read_is_503_with_no_store_call_and_a_post_i
 }
 
 #[test]
-fn a_read_behind_eight_failed_or_panicking_reads_in_turn_is_served_whole() {
+fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
     let case = Case::new("ep-pages-permits-back");
     let served = Served::new(&case, &StoreClock::at(START), quiet());
     append(&served, &numbered(0..1));
@@ -552,15 +553,21 @@ fn a_read_behind_eight_failed_or_panicking_reads_in_turn_is_served_whole() {
         let panics: CommitStop = Box::new(|| panic!("a planted panic"));
         *calls.scanned.lock().expect("the hook") = Some(panics);
     };
-    let ends: [(&str, fn(&Calls), &[u8]); 2] = [
-        ("a failed scan", Calls::fail_scan, support::UNAVAILABLE),
-        ("a scan that panics", panics, b""),
+    let ends = [
+        (
+            "a failed scan",
+            Calls::fail_scan as fn(&Calls),
+            "",
+            support::UNAVAILABLE,
+        ),
+        ("a scan that panics", panics, "", b""),
+        ("a limit out of its range", |_| {}, "?limit=0", REFUSED),
     ];
-    for (row, arm, answer) in ends {
+    for (row, arm, query, answer) in ends {
         for turn in 1..=tod_listener_https::WORKERS {
             arm(&served.calls);
             served.turned.advance(10_000);
-            assert_eq!(served.exchange(&asked("")), answer, "{row}, read {turn}");
+            assert_eq!(served.exchange(&asked(query)), answer, "{row}, read {turn}");
         }
         assert_eq!(served.exchange(&asked("")), whole, "behind {row}");
     }

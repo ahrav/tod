@@ -67,7 +67,7 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The per-sink read limit reserves one listener worker for other requests.
+/// While `READS` calls of `page` hold a permit, a post can still reach a listener worker outside `page`.
 const READS: usize = WORKERS - 1;
 const _: () = assert!(READS > 0);
 
