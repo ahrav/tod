@@ -154,9 +154,9 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
   range left, the spool's held lock and the handle that stops the exchange. At the four that have an act, that act brought
   the word to status 0. At `7be82d48` the line on the sole lease was met in two rows, one run each, by the host's `sqlite3`
   3.40.0 holding the spool's main file open: no name changed, and the start behind it read healthy. Played later, on a
-  killed root of a configured service whose worker had tasks waiting: the act of the line on a source's deliveries that are
-  not acknowledged, by one start that finished the tasks and came to rest, a stop, and the word at status 0, with each of 36
-  confirmed operations as one line of the sink.
+  killed root of a configured service whose worker had tasks waiting: the act of the line on a source's deliveries that
+  are not acknowledged. One start finished the tasks and came to rest. Behind its stop the word ended at status 0, and
+  each of 36 confirmed operations stood as one line of the sink.
 - **A writer with no lease (step 1).** At `8508533e` a writer that opened the spool behind the word's look and held its
   handle across the exchange was answered a position in 5 of 5 tries on a spool with range left, and each of the five
   deliveries stood unread in the retired spool. With the old spool at its range's end the same append was refused, 1 of 1.

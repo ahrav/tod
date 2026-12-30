@@ -86,7 +86,6 @@ pub trait Runner: Send + Sync {
     /// child-process runner) and answers `Unavailable` where the reap has not finished by then; the adapter
     /// finishes the reap, and a later successful `poll` returns `RunPoll::Ended` while the runner keeps the run.
     /// `poll` returns only `Unavailable` or `Refused` errors.
-    /// After the runner drops a run, `poll` on its `CorrelationId` returns an error of kind `Refused`.
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError>;
 
     /// `answer` accepts `reply` for the outstanding request `seq` and returns `Ok`. The adapter hands an accepted

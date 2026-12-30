@@ -57,8 +57,8 @@ until the copy is laid.
   `tod cancel` end with the same line without `stores: <data>: `. The log is `records/store.db-wal`.
 
 **Four more lines end there.** The forms of the record store and of a compartment were each played once on a copy, by an
-operator session that built none of these lines, and the form of the spool and the last entry were read in the code
-alone. Each names a log that the refusal kept
+operator session that built none of these lines, and the form of the spool was read in the code alone. The last entry
+says what was read of it. Each names a log that the refusal kept
 (`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`):
 
 - A start, `tod status` or `tod replace-spool` ends with
@@ -172,14 +172,12 @@ the start had its trust anchor.
 - **Yes,** a newer file or an older one: step 3, then steps 6 and 7.
 - **Not sure:** the answer is yes.
 
-This question is the only guard. The checks tell a root of two lives only where the later life changed a page inside the
-older length that the kept log does not name. Where the later life took a delivery, `tod status`, read in this page's
-order, refuses by the line on the acknowledged position (step 5). No line tells a later life that took none: every check
-passes, and the start works a task that the later life had cancelled (both played on roots laid by hand).
-
-After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
+This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
 a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
-main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
+main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two cases alone
+(both played on roots laid by hand). The later life changed a page inside the older length that the kept log does not
+name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the acknowledged
+position (step 5). Else the start works a task that the later life had cancelled. The laid file is the one that looks
 most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
 `tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root an unfinished
 task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
@@ -314,8 +312,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 **The line of a refusal,** at this word and at the start of step 7, is read so:
 
 - It holds `are not of one life`: a failed check.
-- Status 3, or a line that ends with one of these: a program holds the root or one of its files, but for the second cause
-  below.
+- Status 3, or a line that ends with one of these: a program holds the root or one of its files, but for the second and
+  the third cause below.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of each command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
@@ -357,13 +355,13 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     health file reads `healthy` twice by step 7 (played). At the same line again, stop. The remedy was decided on one root
     (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`), and the root of the play at
     `92a9c3140e05` is a second.
+  - **No row names one, a start ended with that line, `spool.lock` stands, and the root took no delivery:** the third cause of
+    the line is a spool's file that a hand put into the journal mode `delete`. `tod replace-spool` answers there that nothing
+    is to replace. Take a new root by point 4 of `a-copy-of-the-data-directory.md`, or a fresh one (not played).
   - **No row names one, in every other case,** a `spool.lock` that stands among them, as a file or as a link: the holder can
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
     was read with the name absent alone.
-  - **A third cause of `hold the live spool failed with code 0`,** on a root that took no delivery (not played): a hand put the
-    spool's file into the journal mode `delete`. `tod replace-spool` answers there that nothing is to replace. Take a fresh
-    root.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
@@ -405,8 +403,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   its result. At the same line again, stop. The store loses nothing at this refusal. This row rests on the landed case
   `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was
   not played on a host.
-- Any other line: stop. Where the stores refuse a start while this word ends at status 0, run `tod check "${data:?}"` ahead
-  of the hand-over: it names a zeroed page of a compartment's file, which the status word passes (not played).
+- Any other line: where the stores refuse a start while this word ends at status 0, run `tod check "${data:?}"` first. It
+  tells a zeroed page of the index of a compartment's hashes, which the status word passes, by a line such as
+  `tod check: not judged: blobs: page <n>`, and no zeroed page of the payloads (not played). Then stop.
 
 **Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
 as an absent or older `sqlite3`, a full disk, a file that does not open, or the process's mask or file size limit, cure it
@@ -564,17 +563,16 @@ stands already.
 - **`tod check: not judged: layout <n>`,** or a `tod` that holds no such word, which answers at status 2 with a line that
   opens with `usage: tod status`: this read is no gate for the root. Record that the word did not judge the record store. Go
   on with `tod status`.
-- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word, and
-  write down the first reading of that step (not played behind this word). It shows the unit at one instant, and does not
-  show that no start ran. Then lay the mark again, and stop, with every directory kept. The mark was away, so record this
-  directory as one that a start may have run on, with that reading and the time of this end: arrivals that such a start
-  answered stand in this directory alone. A line with `class=operation` or `class=trace` is read in point 4 of
-  `a-copy-of-the-data-directory.md`. A line with `class=receipt` or `class=shared` names at most two tasks. The report of an
-  operation is line `<n>` of `sink.jsonl` by its receipt `line-<n>`, and the two operations of one receipt can be of two
-  projects. No word of this build pairs a task with a project (not played).
+- **Any other end:** stop the unit by step 1, since a start that waited for the lease can have come up behind the word,
+  and write down the first reading of that step (not played behind this word). It shows the unit at one instant, and
+  does not show that no start ran. Then lay the mark again, and stop, with every directory kept. The mark was away, so
+  record this directory as one that a start may have run on, with that reading and the time of this end: arrivals that
+  such a start answered stand in this directory alone. A line with `class=operation` or `class=trace` is read in point 4
+  of `a-copy-of-the-data-directory.md`. A line with `class=receipt` or `class=shared` names at most two tasks, which can
+  be of two projects. No word pairs a task with a project (not played).
 
 The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
-compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`; not played). With
+compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`). With
 `serves=1` on its line, the good end also says four things:
 
 - The blob store holds the hash of each stored event's payload, in the file of the event's own compartment.
@@ -620,12 +618,12 @@ Every other delivery takes the plain line, whether its answer was another one, c
 
     jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record"
 
-Good end of each of the three: status 0. At any other end the line prints its fault: stop there.
+Good end of each of the three: status 0. At any other end the line prints its fault: leave the partial record unused,
+correct the cause, and start with a fresh record from the first delivery.
 
-The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text. Where a
-sender marked none, write into the deployment's record that its answers were not compared. If any extraction fails, leave the
-partial record unused. Correct the cause and start with a fresh record from the first delivery. After all extractions succeed, count the lines with
-`wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
+The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text.
+Where a sender marked none, write into the deployment's record that its answers were not compared. Behind the last line
+count them with `wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
 
 The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
 a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 bytes, 394 MB where each line holds a short
@@ -705,7 +703,8 @@ What each class says of sending the delivery again:
   holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
   an id of its own there.
 - `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
-  and the write of an `open` one can stand at its destination already. There are two exceptions:
+  and the write of an `open` one can stand at its destination already. There are three exceptions, the first of them the
+  bundle and the envelope of one id that point 4 of `a-copy-of-the-data-directory.md` gives:
   - While the store is paused, an `unbound` event waits for the pause to lift.
   - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
@@ -925,11 +924,15 @@ Where the lines of this start hold no refusal and a line of the manager ends wit
 `Scheduled restart job`, the manager's texts for a process of the unit that ended with a failure and for a start by the
 restart policy (`systemd` 252; this look was not played).
 
-- **One stands:** a process of the unit ended, or the manager set a restart. The two texts do not show that the program ran.
-  It can have run and ended with no refusal of its own, for example by a signal, or the manager can have failed to run it,
-  which a line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Read
-  first whether a signal ended each process, as the paragraph behind this list has it. Where none did, stop, run no
-  `systemctl reset-failed`, and hand these lines over.
+- **One stands:** a process of the unit ended, or the manager set a restart. Read what ended the last one by
+  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal` with 9 or 15 as the number of the signal, or at
+  `Result=oom-kill`, something outside ended it, and no hand-over is owed. End what sends the signal, or raise the
+  memory ceiling. Then run `systemctl reset-failed <unit>`, and take this step again (played for 9). Once the limit's
+  interval has passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit is none
+  (played). At every other reading the two texts do not show that the program ran. It can have run and ended with no
+  refusal of its own, or the manager can have failed to run it, which a line that holds `Failed at step` says. Or the
+  line is of a loop that ended in the second that `from` names. Stop, run no `systemctl reset-failed`, and hand these
+  lines over.
 - **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
   used the limit up stand ahead of `from`: the command above prints them with `-o short-iso` and an earlier time as `from`.
   Where one of them is neither one of the refused starts that began this recovery nor a start of these steps, something that
@@ -937,15 +940,6 @@ restart policy (`systemd` 252; this look was not played).
   `systemctl reset-failed <unit>`, which sets the manager's count of its starts to zero (`systemctl(1)`), and take this
   step again once. The command ended at status 0, and the start behind it read healthy (played). Where the lines of that
   second start too hold no refusal and hold the same line of the manager, stop (not played).
-
-**Where a signal ended each process,** by hand or by the manager, no hand-over is owed. This names it:
-
-    systemctl show -p Result,NRestarts <unit>
-
-`Result=signal` stands behind a kill and `Result=oom-kill` behind a memory ceiling, and the restart policy starts the unit
-again behind each until the limit. End what sends the signal, or raise the ceiling, and only then run
-`systemctl reset-failed <unit>` and take this step again (played for `signal`; `oom-kill` not). Once the limit's interval
-has passed no reset is needed, and a reload of the unit or a stop by hand begins the count of starts anew.
 
 With neither a refusal nor that line of the manager, and everywhere else, stop. Behind a laying each stop of this step takes
 "The hand-over of a stop" of step 6 too.
