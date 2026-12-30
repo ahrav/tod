@@ -14,5 +14,7 @@ macro_rules! words {
 pub mod arm;
 pub mod extract;
 pub mod labels;
+pub mod marks;
 pub mod reports;
+pub mod scores;
 pub mod set;
