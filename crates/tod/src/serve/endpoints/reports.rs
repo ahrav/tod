@@ -18,6 +18,7 @@ const CHUNK: usize = 64 * 1024;
 
 const LINES: u64 = 256;
 const MOST: u64 = 1_024;
+/// `BYTES + MOST * ENTRY` and the rest of the body stay under `ANSWER_BYTES` of `tod-front`, 4 MiB.
 const BYTES: usize = 3 * 1024 * 1024;
 
 /// After a scan ends, the next scan starts at least `max(REST, SHARE * previous_scan_duration)` later.
@@ -88,6 +89,8 @@ fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     let tail =
         format!(r#","cutoff":{{"lines":{lines},"bytes":{end}}},"next":{next},"costs_at_ms":"#);
     let mut tail = tail.into_bytes();
+    // Reserving space for up to 20 digits and the closing brace puts any capacity increase `tail` needs for the final
+    // write before `facts` can scan the store.
     tail.try_reserve(20 + b"}".len()).ok()?;
     let (facts, costs_at) = facts(&bytes, sink, store)?;
     write!(tail, "{}}}", or_null(costs_at)).ok()?;
@@ -133,8 +136,9 @@ fn counted(sink: &Sink, file: &File) -> Option<Cutoff> {
     Some(*counted)
 }
 
-/// `read_lines` scans `from..end` up to the `most`th newline or the end of the range. Once the scan has covered `BYTES`
-/// bytes and a newline, the result ends at the last newline scanned.
+/// `read_lines` scans `from..end` up to the `most`th newline or the end of the range. The scan also stops once it has
+/// covered at least `BYTES` bytes with at least one newline among them, and the result then ends at the last newline
+/// scanned.
 fn read_lines(file: &File, from: u64, end: u64, most: u64) -> Option<Vec<u8>> {
     let (mut bytes, mut left, mut whole) = (Vec::new(), most, 0);
     for at in (from..end).step_by(CHUNK) {
