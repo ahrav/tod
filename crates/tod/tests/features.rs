@@ -447,6 +447,10 @@ fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
         "projects_onboarded",
         "projects_spanned",
         "cross_project_changes",
+        "relationship_rediscoveries",
+        "contention_delay_s",
+        "hot_bytes_over_limit",
+        "runs_over_host",
     ] {
         assert_eq!(holding(&format!("fn {name}(")), [&target], "{name}");
         assert!(
@@ -456,5 +460,5 @@ fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
     }
     let cases = inside.matches("    #[test]\n    fn ").count();
     let hidden = ["[cfg", "#[ignore"].map(|word| text.matches(word).count());
-    assert_eq!((cases, hidden), (3, [0, 0]));
+    assert_eq!((cases, hidden), (7, [0, 0]));
 }
