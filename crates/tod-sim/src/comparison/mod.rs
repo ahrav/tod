@@ -17,6 +17,8 @@ pub mod arm;
 pub mod extract;
 pub mod labels;
 pub mod marks;
+pub mod paired;
 pub mod reports;
 pub mod scores;
 pub mod set;
+pub mod table;
