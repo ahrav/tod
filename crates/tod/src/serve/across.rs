@@ -32,9 +32,9 @@ const _: () = assert!(
 
 type Stamps = [Option<Stamp>; 4];
 pub(super) type Open<'a> = &'a dyn Fn(&Path) -> io::Result<Option<File>>;
-/// `Payloads` maps each compartment and payload hash to `(stored events, pending events among them)`.
+/// `Payloads` maps each compartment and payload hash to `(stored events, pending events among them)` in
+/// `Stored::payloads`, and to `(operations, trace entries)` in `Stored::others`.
 type Payloads = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
-type Others = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
 type Line = (u64, TaskId);
 
 /// `stamps` returns stamps in order: `own`, each file in `mains`, the `blobs` and `spool` directories, then the sink.
@@ -86,7 +86,7 @@ pub struct Stored {
     undecoded: bool,
     undecoded_entry: bool,
     payloads: Payloads,
-    others: Others,
+    others: Payloads,
     cursors: Vec<(SourceId, Position)>,
     receipts: Vec<Option<Line>>,
 }
@@ -493,9 +493,11 @@ mod tests {
             opened(path)
         };
         let earlier = CompartmentId::of(ScopeId::mint(at, 0).expect("an id"));
+        let undecoded_entry = std::cell::Cell::new(false);
         let answer = |mains: &[PathBuf], payloads: Payloads, counts: (u64, u64)| {
             let owed = HashMap::from([(*hash.as_bytes(), counts)]);
             let stored = Stored {
+                undecoded_entry: undecoded_entry.get(),
                 payloads,
                 others: BTreeMap::from([(earlier, HashMap::new()), (compartment, owed)]),
                 ..Stored::default()
@@ -511,13 +513,34 @@ mod tests {
         let changed = Err("a file changed under the walk".to_owned());
         let unlisted = answer(&[], none(), (1, 2));
         assert_eq!(unlisted, (changed, 0), "no open of its file");
+        undecoded_entry.set(true);
+        let body = Err("a stored body".to_owned());
+        let undecoded = answer(&[], none(), (1, 2));
+        assert_eq!(undecoded, (body, 0), "ahead of an unlisted file");
+        undecoded_entry.set(false);
         let other = CompartmentId::of(ScopeId::mint(at, 2).expect("an id"));
-        let event = HashMap::from([(*hash.as_bytes(), (1, 0))]);
-        let refused = answer(&[], Payloads::from([(other, event)]), (1, 2));
+        let event = || {
+            let owed = HashMap::from([(*hash.as_bytes(), (1, 0))]);
+            Payloads::from([(other, owed)])
+        };
+        let refused = answer(&[], event(), (1, 2));
         assert_eq!(refused, (Ok(None), 1), "behind a class of the first read");
         fs::remove_file(&held).expect("the compartment's file goes");
         let lacking = (Ok(Some((1, 2))), 2);
         assert_eq!(answer(&[], none(), (1, 2)), lacking, "an absent file");
+        fs::remove_dir_all(data.join(BLOBS)).expect("the compartments go");
+        fs::write(data.join(BLOBS), "").expect("a file at their name");
+        let failed = || (Err("a read failed: not a directory".to_owned()), 0);
+        assert_eq!(
+            answer(&[], none(), (1, 2)),
+            failed(),
+            "the fourth read's look"
+        );
+        assert_eq!(
+            answer(&[], event(), (1, 2)),
+            failed(),
+            "the first read's look"
+        );
         fs::remove_dir_all(&data).expect("the root goes");
         let made = [case.path().to_path_buf()];
         case.remove(&[], &made).expect("the case's directory goes");

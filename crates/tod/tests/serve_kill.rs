@@ -13,7 +13,8 @@ use tod::serve::health::Status;
 use tod::serve::layout::Layout;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
-use tod_core::ports::record_store::RecordKind;
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::records::PayloadRef;
 use tod_kernel::{EndCause, PassKind};
 
 use kill::Tally;
@@ -364,7 +365,12 @@ fn the_word_check_passes_a_root_killed_at_a_claim_and_at_a_finished_pass() {
         let clock = StoreClock::at(START);
         let records = support::open_records(&case.layout(), &clock);
         let entries = support::rows(&records, RecordKind::TraceEntry);
-        assert!(!entries.is_empty(), "{point}: the run's trace entries");
+        let names_bytes = |row: &Record| match row {
+            Record::TraceEntry(entry) => matches!(entry.payload_ref, PayloadRef::Stored(_)),
+            _ => false,
+        };
+        let some = entries.iter().any(names_bytes);
+        assert!(some, "{point}: an entry of the run that names stored bytes");
         drop(records);
         case.finish();
     }

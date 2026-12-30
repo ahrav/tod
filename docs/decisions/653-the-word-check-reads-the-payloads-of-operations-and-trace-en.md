@@ -41,7 +41,8 @@ The account runs only on a root that passes the four reads, so such a refusal st
 - `PayloadRef::Fetchable` points to bytes held outside the root. The read passes such an entry over and counts it nowhere.
 
 `Stored::row` in `crates/tod/src/serve/across.rs` decodes trace entries beside its three kinds. A trace entry's body that does
-not decode is `not judged: a stored body`, told where the fourth read runs and so ahead of no landed end.
+not decode is `not judged: a stored body`, told where the fourth read runs: behind the second look and each landed end of the
+walk and of the three reads, and ahead of the account's reasons, rows and counts.
 
 ## The read
 
@@ -73,7 +74,9 @@ fourth read, on standard error at status 1 with nothing on standard output:
 | `operation` | an operation whose payload its own compartment's file lacks | `operations_unheld` |
 | `trace` | a trace entry whose stored bytes its own compartment's file lacks, where no operation fails so | `traces_unheld` |
 
-A landed refusal gains neither member. No line holds a hash, a path or a stored row's content.
+A landed refusal gains neither member. No line holds a hash, a path or the body of a stored row. Of stored values a line holds
+`receipt=<n>`, the highest stored receipt. A refusal holds the positions of the first cursor that stands apart, where `apart`
+is above 0, and behind `class=receipt` or `class=shared` the ids of at most two tasks.
 
 The two members stand behind `shared` because entry 620 keeps that place for a later member. Entry 626 names a later member's
 place behind `done`, on both lines of the account, so the panel rules between the two. The other form puts both last on the
@@ -88,9 +91,10 @@ the walk's order, as ` task=<id>` behind the class:
     tod check: events=<n> ... lineless=<n> shared=<n> class=<receipt|shared> task=<id> task=<id>
 
 For `receipt` these are the operations whose receipt stands above the sink's whole lines. For `shared` they are those whose
-receipt an operation earlier in the walk holds, so a pair of operations on one line names the later one's task. An operation
-is named by itself, so one id stands twice where both are of one task. The two operations of one refusal can be of two
-projects. Where `payload` or `position` leads, the line names no task, whatever `lineless` and `shared` count.
+receipt an operation earlier in the walk holds, so a pair of operations on one line names the later one's task. The line does
+not tell which of the two has its report in the sink. An operation is named by itself, so one id stands twice where both are
+of one task. The two operations of one refusal can be of two projects. Where `payload` or `position` leads, the line names no
+task, whatever `lineless` and `shared` count.
 
 The reason is the ruling's: an operator finds the scope of the task, and so the project, by the reports list and the status
 word. The word prints no project's name. In this build neither of the two prints a task's id beside a scope. A report's line
@@ -111,8 +115,10 @@ word with one value. The record is still judged ahead of the lock, so a record t
 With one value the word prints on such a root what it prints on any other.
 
 An outside reading at `ed2a3e7d515e` found why. On roots that hold two projects and were fed on the bare path, 193 of 194
-lines that read `absent` named a delivery that the root holds. On a root that holds projects the bare path is a project's
-own path too, and the account reads no project's source. The account by project, a later ticket, lifts this end.
+lines that read `absent` named a delivery that the root holds. The bare path is the own path of a configured project that has
+no path word, so each of those roots had one such project. Where each configured project has a path word, the gate refuses the
+bare path, and with no configured project it is the ordinary intake. A path word is configuration alone, and no stored row
+tells it. The account reads no project's source in any of the three. The account by project, a later ticket, lifts this end.
 
 ## A changed file ahead of a read's reason
 
@@ -122,12 +128,25 @@ the change. A reason is told where both looks agree.
 
 ## What the operator does at the new end
 
-A refusal by `operation` or by `trace` says that the copy was taken under a running service. The copy is discarded as point 5
-of `docs/runbook/a-copy-of-the-data-directory.md` has it, whatever a start does on it. Where point 4 of that page keeps a new
-root's directory as one that a start may have run on, that holds as well. This change edits no runbook page. The new end, and
-the sentence of `docs/runbook/a-start-refused-by-the-word-rows.md` and of the page of a copy that the word compares no payload
-of a record other than an event, are a row for a later ticket of those pages. So is their sentence that a delivery of a
-project's path reads `absent`: the word ends there as `not judged: a stored project`.
+A refusal by `operation` or by `trace` says that a stored row names a hash that the file of its own compartment does not hold,
+or that this compartment has no file. It does not say how the root came to that state. The measured cause is a copy taken under
+a running service. Such a copy is discarded as point 5 of `docs/runbook/a-copy-of-the-data-directory.md` has it, whatever a
+start does on it. A compartment's file of an earlier moment and a compartment's log that was cut short end the same way. So
+does a sound copy of a stopped root that lacks the payload already, and a further copy of that root ends so again: it comes to
+"Any other end" behind the word, on that page and in `docs/runbook/a-start-refused-by-the-word-rows.md`, and is kept and handed
+over as each page has it. Where point 4 of the page of a copy keeps a new root's directory as one that a start may have run on,
+that holds as well, with its stop, its mark and its keeping.
+
+This change edits no runbook page. These lines of the two pages are a row for a later ticket of theirs:
+
+- the new end;
+- the sentence that the word compares no payload of a record other than an event, on both;
+- the sentence that a delivery of a project's path reads `absent`: the word ends there as `not judged: a stored project`;
+- what the good end says: the list behind "the good end also says three things" in the page of a start, and "each stored
+  event's payload, each stored cursor and each receipt of an operation confirmed to `private`" in the page of a copy. The good
+  end also says that the file of the row's own compartment holds the hash of each stored operation's payload, in every state,
+  and of each trace entry's stored bytes;
+- "the three reads below were not made", on both. The word makes four.
 
 ## The cases
 
@@ -141,20 +160,23 @@ copy of the root.
 | `an_operation_whose_payload_its_compartment_s_file_lacks_is_refused` | an earlier compartment's file beside a later record store, with the operation dispatched and confirmed; the payload in the log alone, which passes; that log cut short of the commit |
 | `an_operation_is_read_in_each_state` | each of the five states alone, and five operations on one payload |
 | `each_row_is_read_against_the_file_of_its_own_compartment` | an operation of another compartment whose bytes stand in the root's own file alone, with no file of its own and beside one that lacks them; a trace entry of each of the two compartments whose bytes stand in the other's file alone |
-| `a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes` | the service's own entries; one and two entries on absent bytes; a fetchable one; both counts above 0 |
-| `a_landed_end_keeps_its_line_beside_what_the_fourth_read_would_tell` | `payload`, `position`, `receipt`, `shared` and `not judged: a receipt`, each beside absent payloads, undecoded entries and a file of another layout; each of the three alone as the control; undecoded entries beside an absent payload and beside a file of another layout |
+| `a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes` | the service's own entries, of which one names stored bytes at the least; one and two entries on absent bytes; a fetchable one; both counts above 0 |
+| `a_landed_end_keeps_its_line_beside_what_the_fourth_read_would_tell` | `payload`, `position`, `receipt`, `shared` and `not judged: a receipt`, each beside absent payloads, undecoded entries and a file of another layout; each of the three alone as the control; undecoded entries beside an absent payload and beside a file of another layout; that file beside an absent payload |
 | `a_refusal_by_receipt_and_one_by_shared_each_name_the_task_that_they_count` | one id for each class; one task twice, where both counted operations are its own |
 | `a_refusal_that_counts_three_operations_names_the_tasks_of_the_first_two` | two ids of three, for each class |
 | `a_file_that_changes_during_a_read_is_told_ahead_of_what_the_read_found` | under the tracer: another directory laid at `blobs` while the word opens the compartment's file for the first read and for the fourth, once of another layout and once with no payload of the operation; the same directory from the start on, whose reason or class is told |
-| `an_account_runs_on_no_root_that_the_fourth_read_refuses` | a record beside a refusal by `operation`, on a root that the account alone does not judge |
-| `a_record_on_a_root_that_holds_a_project_is_not_judged` | a project with no delivery; a line held under the project's source, one that is done and one of no delivery; a refused record; the order beside the account's other reasons and beside a class; the triage pair with no project, which is judged |
+| `an_account_runs_on_no_root_that_the_fourth_read_refuses` | a record beside a refusal by `operation`, on a root that the account alone does not judge; no open of the spool beyond those of a run with no record |
+| `a_record_on_a_root_that_holds_a_project_is_not_judged` | a project with no delivery; a line held under the project's source, one that is done and one of no delivery; no open of the spool beyond those of a run with no record; a refused record; the order beside the account's other reasons and beside a class; the triage pair with no project, which is judged |
+| `a_record_beside_a_cursor_of_no_project_is_not_judged` | two cursors, one of a source that is no project's |
 | `a_root_that_holds_a_project_reads_as_any_whole_root_with_no_record` | the line of a whole root, with three cursors |
 
 In `crates/tod/src/serve/across.rs`,
-`an_unlisted_file_of_an_operation_s_compartment_ends_the_fourth_read_unopened` holds the list ahead of the read, and that a
-class of the first read keeps the fourth from running. In `crates/tod/tests/serve_kill.rs`,
+`an_unlisted_file_of_an_operation_s_compartment_ends_the_fourth_read_unopened` holds the list ahead of the read, an entry that
+does not decode ahead of the list, a failed look at a compartment's name in the first read and in the fourth, and that a class
+of the first read keeps the fourth from running. In `crates/tod/tests/serve_kill.rs`,
 `the_word_check_passes_a_root_killed_at_a_claim_and_at_a_finished_pass` holds a killed root with frames in the logs of the
-record store and of a compartment. The harness of that file stores no operation.
+record store and of a compartment, and with a trace entry that names stored bytes. The harness of that file stores no
+operation.
 
 The landed rows that change: the line of a whole root in `a_whole_root_ends_at_status_0_with_the_engine_s_counts_and_moves_no_entry`
 and in `Root::passes`; the ids behind `receipt` and `shared` in
@@ -184,7 +206,8 @@ made operations name.
 - A stored cursor beside `intake` and `triage` that is no project's reads as `a stored project` too. A start refuses such a
   root.
 - A root whose spool holds a project's deliveries while its record store holds no project's cursor, as a copy of two moments
-  can, holds no stored project. Its account passes over those rows of the spool, as before.
+  can, holds no stored project. Its account passes over those rows of the spool, as before, so a line that names one of those
+  deliveries reads `absent`.
 
 ## The sentences of landed entries that this change ends
 
@@ -219,7 +242,7 @@ and `trace`.
   `tod_core::records::decode` and keeps what the three reads compare." It decodes each trace entry too, and keeps what the
   four reads compare.
 - "A body of those kinds that does not decode ends the word as not judged." For a trace entry it does so where the fourth
-  read runs, and ahead of no landed end.
+  read runs, behind the second look and each landed end of the walk and of the three reads, and ahead of the account.
 - "Rows of other kinds are passed over." The kinds that `Stored::row` decodes are four, and it passes over the rest.
 - "So ahead of the first read, behind the look at the spool and the sink, the word ends as `a file changed under the walk`
   where a main file that a read would open stands and the list lacks it." For the compartments of the fourth read the word
@@ -287,7 +310,8 @@ it.
   a root that holds a project no line takes a class.
 - "The word runs as entries 610 and 620 state it to the end of the second look, and each end of theirs that is no pass keeps
   its status and its line with nothing on standard output." It runs as this file states it. The refusals by `receipt` and by
-  `shared` name tasks, and each other landed end keeps its status and its line.
+  `shared` name tasks, and a file that changed is told ahead of a read's reason. Each other landed end keeps its status and
+  its line.
 - "No line holds an id, a hash, a feed or a path." With a record too, a refusal by `receipt` or by `shared` holds the ids of at
   most two tasks. No line holds a delivery's id.
 - "A row of any source that the constructors take, a project's among them, passes." It passes on a root with no stored
@@ -300,9 +324,9 @@ it.
 - "Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of:". `a stored project` stands ahead
   of the three.
 - "The account reads no project's source. A delivery that was posted on a project's path reads `absent`, until a ticket behind
-  this one and issue 606 brings the account by project." On a root that holds projects the bare path is a project's own path
-  too. No such line reads `absent` there from this change on: the word does not judge the record. The account by project, a
-  later ticket, lifts this refusal.
+  this one and issue 606 brings the account by project." The bare path too is a project's own where a configured project has no
+  path word. No such line reads `absent` on a root with a stored project from this change on: the word does not judge the
+  record. The account by project, a later ticket, lifts this refusal.
 - "Eleven members stand behind `shared` with a record, on the line of a whole root alone." The two members of this change stand
   behind `shared`, on the line of a whole root and on the fourth read's refusal, and the eleven follow them.
 - "The refusal's line and each line of a call with one value gain none." The line of a whole root gains the two members with
@@ -319,5 +343,5 @@ it.
 
 - The account by project.
 - A line that pairs a task's id with its scope or its project.
-- The lines of the two runbook pages at the new end, and a play of them.
+- The lines of the two runbook pages that "What the operator does at the new end" lists, and a play of the new end.
 - A read of the bytes behind a hash that stands.

@@ -13931,6 +13931,12 @@ mod the_status_judges_a_root_as_a_start_does {
                     )));
                 }
 
+                fn undecode(&self, kind: RecordKind) {
+                    let kind = kind.code();
+                    let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+                    change(&self.main, &sql);
+                }
+
                 fn publish(&self, draws: impl IntoIterator<Item = u128>) {
                     let sink = FileDestination::open(&self.sink()).expect("the sink opens");
                     let sent = draws.into_iter().map(|draw| {
@@ -13990,9 +13996,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     let copy = self.case.root().join("copy");
                     copied(&self.data, &copy);
                     assert_eq!(told, counted(&copy, &self.clock), "{members}");
-                    let others = lacking(&copy, &self.clock);
+                    let [operations_unheld, traces_unheld] = lacking(&copy, &self.clock);
                     fs::remove_dir_all(copy).expect("the copy goes");
-                    others
+                    [operations_unheld, traces_unheld]
                 }
             }
 
@@ -14803,12 +14809,6 @@ mod the_status_judges_a_root_as_a_start_does {
                     CompartmentId::of(id.expect("an id"))
                 }
 
-                fn undecode_the_entries(root: &Root) {
-                    let kind = RecordKind::TraceEntry.code();
-                    let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
-                    change(&root.main, &sql);
-                }
-
                 #[test]
                 fn an_operation_whose_payload_its_compartment_s_file_lacks_is_refused() {
                     let root = Root::new("others-operation");
@@ -14906,7 +14906,14 @@ mod the_status_judges_a_root_as_a_start_does {
                 fn a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes() {
                     let root = Root::new("others-traces");
                     let own = support::rows(&root.stores().records, RecordKind::TraceEntry);
-                    assert!(!own.is_empty(), "the entries that the service wrote");
+                    let names_bytes = |row: &Record| match row {
+                        Record::TraceEntry(entry) => {
+                            matches!(entry.payload_ref, PayloadRef::Stored(_))
+                        }
+                        _ => false,
+                    };
+                    let some = own.iter().any(names_bytes);
+                    assert!(some, "an entry of the service that names stored bytes");
                     let locator = Locator::new("elsewhere/1").expect("a locator");
                     let hash = ContentHash::of(ABSENT);
                     root.entry(1, root.own, PayloadRef::Fetchable { locator, hash });
@@ -14929,7 +14936,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.publish([1, 2]);
                     root.logged().passes(&members(2));
                     let sound = bytes_under(&root.data);
-                    undecode_the_entries(&root);
+                    root.undecode(RecordKind::TraceEntry);
                     let undecoded = refusal("not judged: a stored body");
                     assert_eq!(said(&root.case, &root.data), undecoded, "the control");
                     root.commit(Record::Operation(root.naming(8, root.own, ABSENT)));
@@ -14946,7 +14953,10 @@ mod the_status_judges_a_root_as_a_start_does {
                     of_another_layout();
                     let layout = refusal("not judged: blobs: layout 2");
                     assert_eq!(said(&root.case, &root.data), layout, "the control");
-                    undecode_the_entries(&root);
+                    root.commit(Record::Operation(root.naming(7, root.own, ABSENT)));
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, layout, "beside an absent payload");
+                    root.undecode(RecordKind::TraceEntry);
                     let told = said(&root.case, &root.data);
                     assert_eq!(told, undecoded, "beside a file of another layout");
                     let absent = || {
@@ -14999,7 +15009,9 @@ mod the_status_judges_a_root_as_a_start_does {
                     ];
                     let beside: [(&str, &dyn Fn()); 3] = [
                         ("absent payloads", &absent),
-                        ("undecoded entries", &|| undecode_the_entries(&root)),
+                        ("undecoded entries", &|| {
+                            root.undecode(RecordKind::TraceEntry)
+                        }),
                         ("a file of another layout", &of_another_layout),
                     ];
                     for (line, bring) in ends {
@@ -16075,8 +16087,19 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.lacks(&members, [1, 0], "operation");
                     let refused = said(&root.case, &root.data);
                     assert_eq!(root.told(&record), refused);
-                    assert_eq!(root.told(id("a")), refused, "a line that reads done");
+                    let (alone, reads) = spool_reads(&root, || said(&root.case, &root.data));
+                    let beside = spool_reads(&root, || root.told(id("a")));
+                    assert_eq!(beside, (alone, reads), "a line that reads done");
                     root.case.finish();
+                }
+
+                fn spool_reads(
+                    root: &Root,
+                    word: impl FnOnce() -> Said,
+                ) -> (Said, Vec<support::watch::Event>) {
+                    use support::watch::{CLOSE_NOWRITE, OPEN, during};
+                    let spool = [root.spooled()];
+                    during(root.case.root(), &spool, OPEN | CLOSE_NOWRITE, word)
                 }
 
                 fn gain_a_project(root: &Root) -> SourceId {
@@ -16113,18 +16136,33 @@ mod the_status_judges_a_root_as_a_start_does {
                     for line in [id("held"), id("a"), id("nothing")] {
                         assert_eq!(root.told(&line), unjudged, "{line}");
                     }
+                    let (_, alone) = spool_reads(&root, || said(&root.case, &root.data));
+                    let (_, beside) = spool_reads(&root, || root.told(id("held")));
+                    assert_eq!(beside, alone, "the account reads no row of the spool");
                     let malformed = "tod check: the record: line 1: form\n".to_owned();
                     assert_eq!(root.told("{}"), (Some(2), String::new(), malformed));
                     let sound = bytes_under(&root.data);
-                    let kind = RecordKind::Task.code();
-                    let undecoded = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
-                    change(&root.main, &undecoded);
+                    root.undecode(RecordKind::Task);
                     assert_eq!(root.told(id("a")), unjudged, "ahead of the other reasons");
                     root.lay("", &sound);
                     root.commit(Record::Operation(root.naming(1, root.own, b"absent")));
                     let refused = said(&root.case, &root.data);
                     assert!(refused.2.ends_with(" class=operation\n"), "{refused:?}");
                     assert_eq!(root.told(id("a")), refused, "behind each class");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_record_beside_a_cursor_of_no_project_is_not_judged() {
+                    let root = Root::new("account-stray-cursor");
+                    root.accounts(&[(id("a"), "done")]);
+                    let stray = SourceId::new("stray").expect("a source");
+                    let base = root.spool().last(&stray).expect("the base's position");
+                    root.cursor(&stray, base.get());
+                    let members = format!("events=3 {HELD} cursors=2 apart=0 {UNSENT}");
+                    root.logged().passes(&members);
+                    let unjudged = refusal("not judged: a stored project");
+                    assert_eq!(root.told(id("a")), unjudged);
                     root.case.finish();
                 }
 
