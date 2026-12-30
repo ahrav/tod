@@ -350,6 +350,12 @@ too.
   one, which opens ahead of it, reads neither, and a put into the second reads both.
 - `a_round_whose_count_fails_keeps_the_longer_cut`: behind a first use the engine's count is denied as two short rounds begin.
   Behind the settle of the first one a put past the lowered bound runs a slice and no pass.
+- `the_longer_cut_ends_with_the_handle_...`: a peer empties the log behind a first use of a long one, and the next handle runs
+  its pass at the lowered bound.
+- `the_longer_cut_of_one_compartment_...`: beside a compartment under the longer cut, a second one of the same handle runs its
+  pass at the lowered bound. The first one still runs slices past it.
+- `the_longer_cut_begins_at_4096_frames_...`: a first use that finds 4,095 frames empties the log and keeps the bound. One that
+  finds 4,096 leaves the log and gives the longer cut, and the pass runs at seven quarters of the lowered bound.
 
 One end of a close stands with no case that can fail on it. The reading connection of a copy could close with the engine's
 checkpoint on and turn no case red, since it always closes ahead of the handle's own connection and so is never the file's last.
