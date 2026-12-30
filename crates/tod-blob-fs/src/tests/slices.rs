@@ -2307,3 +2307,69 @@ fn a_put_reads_the_pieces_of_its_own_compartment_alone() {
     MAIN.set(case.main.clone());
     case.reads_all();
 }
+
+fn cuts(ran: &[Call]) -> bool {
+    matches!(ran, [Call::Main { word: 1, .. }, Call::Cut { word: 0, .. }])
+}
+
+#[test]
+fn the_longer_cut_of_one_compartment_leaves_the_bound_to_another() {
+    let (mut case, bound) = Case::used("cut_two", 100, &[]);
+    let other = compartment(678);
+    let main = case.store().path(other);
+    case.dir.made_database(main.clone());
+    let put = |case: &Case, row: Vec<u8>| {
+        assert_eq!(case.store().put(other, &row), Ok(ContentHash::of(&row)));
+        Stand::of(&main).log
+    };
+    let long = usize::try_from(bound).expect("a length");
+    assert!(put(&case, numbered(0, long)) >= bound, "past the bound");
+    assert!(copies(&case.ran(100)), "the copy behind the first use");
+    assert!(case.stand().log >= bound, "past the bound");
+    assert!(put(&case, numbered(1, 100)) < bound, "the pass there");
+    calls();
+    assert!(slices(&case.ran(100)), "no pass here");
+    case.reads_all();
+}
+
+#[test]
+fn the_longer_cut_ends_with_the_handle_behind_a_log_that_a_peer_emptied() {
+    let (mut case, bound) = Case::used("cut_closed", 100, &[]);
+    assert!(!held(&case.peer()), "a peer's pass empties the log");
+    case.reopened(&[]);
+    case.store().lock().bound = bound;
+    let long = usize::try_from(bound).expect("a length");
+    assert!(copies(&case.ran(long)), "a copy behind the first use");
+    assert!(case.stand().log >= bound, "past the bound");
+    assert!(cuts(&case.ran(100)), "the pass at the bound");
+    case.reads_all();
+}
+
+#[test]
+fn the_longer_cut_begins_at_4096_frames_of_a_first_use_and_ends_at_seven_quarters_of_the_bound() {
+    let first = sized(LONG);
+    for (short, name) in [(1, "cut_4095"), (0, "cut_4096")] {
+        let mut case = Case::new(name, Durability::Full);
+        case.store().lock().threshold = u64::from(u32::MAX);
+        let ahead = usize::try_from(case.stand().frames).expect("a count");
+        assert_eq!(case.put(first - 508 * (ahead + short)), Ok(()));
+        let laid = bytes(&case.main);
+        drop(case.store.take());
+        lay(&case.main, &laid);
+        case.reopened(&[]);
+        assert_eq!(case.get(), Ok(()), "{name}");
+        assert_eq!(case.stand().log == 0, short == 1, "{name}");
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        calls();
+        let quarter = case.stand().log / 7;
+        if short == 0 {
+            case.store().lock().bound = (quarter + 1) * 4;
+            assert!(slices(&case.ran(100)), "{name}: under the longer cut");
+            case.store().lock().bound = case.stand().log / 7 * 4;
+        } else {
+            case.store().lock().bound = quarter * 7;
+        }
+        assert!(cuts(&case.ran(100)), "{name}: the pass at the cut");
+        case.reads_all();
+    }
+}
