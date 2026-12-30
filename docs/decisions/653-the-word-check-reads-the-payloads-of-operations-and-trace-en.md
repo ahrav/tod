@@ -79,7 +79,7 @@ A landed refusal gains neither member. No line holds a hash, a path or the body 
 is above 0, and behind `class=receipt` or `class=shared` the ids of at most two tasks.
 
 The two members stand behind `shared` because entry 620 keeps that place for a later member. Entry 626 names a later member's
-place behind `done`, on both lines of the account, so the panel rules between the two. The other form puts both last on the
+place behind `done`, on both lines of the account, and the panel ruled for the first. The other form puts both last on the
 line, behind `done`. It ends the good end that both runbook pages read as "ends with `other=0 done=<n>`". Two new classes
 stand, since the class `payload` would read beside `unheld=0`.
 
@@ -126,6 +126,19 @@ The word keeps the answer of its reads as a value, makes the second look, and te
 does with the walk's answer. A file that changes while the word reads can be what the read stumbles over, so the line names
 the change. A reason is told where both looks agree.
 
+## The ruling
+
+The decision panel ruled on 30 December 2026 on the form as built at `f237283fb6a6`. It admits the three points as built:
+
+1. a trace entry without its bytes refuses the root, as an operation does;
+2. the two members stand directly behind `shared`;
+3. the refusal has two classes of its own, `operation` and `trace`.
+
+It also admits as built the three forms that the lead had ruled: the tasks that a refusal by `receipt` or by `shared` names,
+the end of a record on a root that holds a project, and a changed file told ahead of a read's reason. No line of the code
+changes for the ruling. The form returns to the panel where a killed root, an image or a sound copy gains a refusal in the
+host rows, the readings of kept roots that box 10 of issue 653 asks for.
+
 ## What the operator does at the new end
 
 A refusal by `operation` or by `trace` says that a stored row names a hash that the file of its own compartment does not hold,
@@ -137,9 +150,19 @@ does a sound copy of a stopped root that lacks the payload already, and a furthe
 over as each page has it. Where point 4 of the page of a copy keeps a new root's directory as one that a start may have run on,
 that holds as well, with its stop, its mark and its keeping.
 
+*An only copy that ends at `class=trace`.* The line itself says `operations_unheld=0`: no operation lacks its payload, so the
+root is not in the state that a start does not heal. No byte of the copy is removed. The copy goes to whoever owns the
+deployment, with the line, and a start is tried on a duplicate of it alone. Point 5 of the page of a copy says "Lay it nowhere,
+start it nowhere" of every copy taken under a running service, an only one too. By the ruling this paragraph is the exception.
+The word bars no start: it ends with a line and a status, and a start reads neither.
+
+The end is a refusal and no softer line. Both runbook pages read the good end as status 0 with one line that opens with
+`check records=whole` and holds `serves=1`. A pass line with `traces_unheld` above 0 would meet that to the letter and lead on
+to a start with the loss unread.
+
 This change edits no runbook page. These lines of the two pages are a row for a later ticket of theirs:
 
-- the new end;
+- the new end, and point 5 of the page of a copy, which makes no exception for an only copy that ends at `class=trace`;
 - the sentence that the word compares no payload of a record other than an event, on both;
 - the sentence that a delivery of a project's path reads `absent`: the word ends there as `not judged: a stored project`;
 - what the good end says: the list behind "the good end also says three things" in the page of a start, and "each stored
@@ -201,6 +224,13 @@ made operations name.
   operation's task too, and so does each operation that `receipt` or `shared` counts. No time and no memory is measured here.
 - No read of the word tells what the service says of an effect that is refused with `PayloadMissing`, a record store of an
   older life under positions of the spool that agree, or a sink of a later moment than the record store.
+- A compartment's log can hold whole commits behind a frame that fails. The word reads a compartment through the log's valid
+  frames, so it does not see those commits. With nothing lost ahead of that frame, and with each payload that a row names in
+  what the word reads, the root passes. `tod status` and a start refuse it by
+  `588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md` where they open that compartment: the one of the root
+  scope of `intake`, and the one of `triage` on a root that holds both sources. Entry 610 says the same of the record store's
+  log. A lost write leaves the form in which a row names a payload of those commits. The word refuses that one too. No case
+  lays either form for this word.
 - The word calls whole the two roots of issue 598 that entry 620 names under its limits, which `tod status` and a start refuse.
   That is a row for a later ticket.
 - A stored cursor beside `intake` and `triage` that is no project's reads as `a stored project` too. A start refuses such a
