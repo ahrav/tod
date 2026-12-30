@@ -1,0 +1,24 @@
+tod-sim: case sim::i4::a_bind_and_a_send_commit_under_the_stored_authority failed at seed 94
+failure: admitted.mark: 1 violation(s) at snapshot 34, store time 45001 ms
+  admitted admitted.mark: Versioned { record: Operation(Operation { id: OperationId([113, 77, 245, 136, 102, 12, 6, 28, 213, 232, 107, 224, 235, 190, 240, 201, 170, 233, 154, 93, 85, 179, 29, 150, 148, 123, 97, 127, 69, 147, 176, 138]), task: TaskId(108805123379556148548392783306), payload_hash: ContentHash([181, 235, 157, 140, 12, 151, 64, 35, 116, 124, 165, 13, 236, 75, 7, 138, 37, 186, 115, 127, 73, 215, 158, 168, 75, 48, 55, 73, 174, 109, 7, 223]), receipt: None, state: Dispatched, destination: DestinationId("mail"), scope: ScopeId(54402918416251146978551512890), compartment: CompartmentId(ScopeId(54402918416251146978551512890)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 4 }
+words: duplicate,reorder,skew
+digest: 9b442227118c691487e52160a83a3b5695e6501034ec34a33631156cb7278159
+the last 16 of 830 decisions, oldest first:
+  #814 kind=272 slot=2 call=62 value=7
+  #815 kind=273 slot=2 call=62 value=11
+  #816 kind=274 slot=2 call=62 value=6
+  #817 kind=272 slot=2 call=63 value=1
+  #818 kind=273 slot=2 call=63 value=15
+  #819 kind=274 slot=2 call=63 value=5
+  #820 kind=272 slot=2 call=64 value=5
+  #821 kind=273 slot=2 call=64 value=281474976710659
+  #822 kind=274 slot=2 call=64 value=5
+  #823 kind=1536 slot=3 call=12 value=30064771072
+  #824 kind=272 slot=3 call=13 value=8
+  #825 kind=273 slot=3 call=13 value=562949953421314
+  #826 kind=274 slot=3 call=13 value=10
+  #827 kind=272 slot=3 call=14 value=1
+  #828 kind=273 slot=3 call=14 value=10
+  #829 kind=274 slot=3 call=14 value=281474976710657
+replay: TOD_SEED=94 cargo test -p tod-sim -- sim::i4::a_bind_and_a_send_commit_under_the_stored_authority --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 94 --case sim::i4::a_bind_and_a_send_commit_under_the_stored_authority

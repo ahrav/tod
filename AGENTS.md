@@ -124,6 +124,9 @@ states the figures in its description.
 `fixtures/retrieval/v1/` holds the fixture set of the first retrieval contract with the contract's document, and
 `cargo nextest run --locked -p tod-core conformance::retrieval::` plays it against the scripted provider.
 
+`fixtures/triage-comparison/v1/` holds the development part of the triage comparison's labeled set, and
+`cargo nextest run --locked -p tod-sim --test comparison_set` reads it whole.
+
 ## Public text
 
 The repository is public. Its files, commits, issues and pull requests name no company-internal system,

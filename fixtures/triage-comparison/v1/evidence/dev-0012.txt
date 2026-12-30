@@ -1,0 +1,24 @@
+tod-sim: case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed at seed 12
+failure: I11.W5: 1 violation(s) at snapshot 47, store time 45001 ms
+  fact_paths I11.W5: Versioned { record: Operation(Operation { id: OperationId([13, 150, 126, 106, 29, 91, 99, 201, 170, 64, 42, 88, 43, 198, 125, 123, 127, 104, 96, 249, 72, 55, 212, 114, 32, 25, 195, 177, 188, 252, 237, 160]), task: TaskId(66493304251504508012016897424), payload_hash: ContentHash([114, 244, 79, 60, 41, 82, 95, 111, 11, 28, 137, 30, 26, 218, 129, 47, 236, 52, 61, 79, 34, 78, 100, 123, 253, 161, 116, 115, 234, 19, 103, 123]), receipt: Some(Receipt("receipt-1")), state: Confirmed, destination: DestinationId("mail"), scope: ScopeId(54403241182222571674916387591), compartment: CompartmentId(ScopeId(54403241182222571674916387591)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 4 }
+words: duplicate,skew
+digest: d86c112d17493bbcbf762fc486ecabf47fb283f4439d2a73222d5cec2fa782b1
+the last 16 of 780 decisions, oldest first:
+  #764 kind=274 slot=0 call=111 value=123
+  #765 kind=272 slot=0 call=112 value=82
+  #766 kind=273 slot=0 call=112 value=23
+  #767 kind=274 slot=0 call=112 value=96
+  #768 kind=272 slot=0 call=113 value=155
+  #769 kind=273 slot=0 call=113 value=87
+  #770 kind=274 slot=0 call=113 value=64
+  #771 kind=272 slot=0 call=114 value=39
+  #772 kind=273 slot=0 call=114 value=47
+  #773 kind=274 slot=0 call=114 value=83
+  #774 kind=272 slot=0 call=115 value=3
+  #775 kind=273 slot=0 call=115 value=83
+  #776 kind=274 slot=0 call=115 value=132
+  #777 kind=272 slot=0 call=116 value=156
+  #778 kind=273 slot=0 call=116 value=57
+  #779 kind=274 slot=0 call=116 value=40
+replay: TOD_SEED=12 cargo test -p tod-sim -- sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 12 --case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task
