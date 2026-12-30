@@ -16050,6 +16050,10 @@ mod the_status_judges_a_root_as_a_start_does {
                     ]);
                     let lacking = refusal("not judged: a project of the record");
                     assert_eq!(root.told(named(&format!("a/{part}"))), lacking);
+                    change(&root.blobs(), "DELETE FROM blob");
+                    let landed = said(&root.case, &root.data);
+                    assert!(landed.2.contains(" class=payload"), "{landed:?}");
+                    assert_eq!(root.told(named("a/b")), landed, "behind each class");
                     root.case.finish();
                 }
 

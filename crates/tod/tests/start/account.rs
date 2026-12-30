@@ -16,15 +16,10 @@ fn hashed(line: &str, body: &str) -> String {
     with(line, "hash", &support::hex(hash.as_bytes()))
 }
 
-fn told(service: &Service, lines: &[&str]) -> (Option<i32>, String, String) {
+fn told(service: &Service, lines: &[&str]) -> Ended {
     let record = service.case.root().join("record");
     std::fs::write(&record, lines.join("\n")).expect("the record");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-    let data = service.case.layout().data().to_owned();
-    command.arg("check").arg(data).arg(record);
-    let ran = support::ran_with(command, "check", "");
-    let text = |bytes| String::from_utf8(bytes).expect("UTF-8");
-    (ran.status.code(), text(ran.stdout), text(ran.stderr))
+    word_beside(service, "check", Some(&record))
 }
 
 /// `lines` pairs each record line with its expected `tod check` class. At least one class must differ from `done`,
@@ -32,18 +27,16 @@ fn told(service: &Service, lines: &[&str]) -> (Option<i32>, String, String) {
 fn accounts(service: &Service, lines: &[(String, &str)]) {
     let record: Vec<_> = lines.iter().map(|(line, _)| &line[..]).collect();
     let (status, rows, counts) = told(service, &record);
-    let rows_of = |(at, (_, class)): (i32, &(String, &str))| match *class {
-        "done" => String::new(),
-        class => format!("line={at} class={class}\n"),
+    let row = |(at, (_, class)): (i32, &(String, &str))| {
+        (*class != "done").then(|| format!("line={at} class={class}"))
     };
-    let expected: String = (1..).zip(lines).map(rows_of).collect();
+    let expected = (1..).zip(lines).filter_map(row).collect();
     assert_eq!((status, rows), (Some(1), expected), "{record:#?} {counts}");
 }
 
 fn unjudged(service: &Service, lines: &[&str], reason: &str) {
-    let ended = format!("tod check: not judged: {reason}\n");
-    let ended = (Some(1), String::new(), ended);
-    assert_eq!(told(service, lines), ended, "{lines:#?}");
+    let line = format!("tod check: not judged: {reason}\n");
+    assert_eq!(told(service, lines), (Some(1), Vec::new(), line));
 }
 
 fn ahead_of_the_gain(service: &Service, bodies: &[String]) {
@@ -91,8 +84,9 @@ fn one_id_on_two_paths_and_ahead_of_the_gain_is_three_deliveries_with_a_class_ea
     }
     lines.push((with(&line("alone", None), "feed", "dst"), "done"));
     accounts(&service, &lines);
-    let whole = told(&service, &[&lines[3].0, &lines[4].0]);
-    assert!(whole.1.ends_with(" other=0 done=2\n"), "{whole:?}");
+    let (status, out, _) = told(&service, &[&lines[3].0, &lines[4].0]);
+    let whole = status == Some(0) && out[0].ends_with(" other=0 done=2");
+    assert!(whole, "{out:?}");
     service.finish();
 }
 
@@ -110,8 +104,7 @@ fn a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_
     appended.expect("a delivery");
     let unread = std::iter::once("unread".to_owned());
     fill(&service.case.layout(), ALPHA, unread);
-    let one = line("one", Some(ALPHA));
-    let waits = line("waits", Some(ALPHA));
+    let [one, waits] = ["one", "waits"].map(|id| line(id, Some(ALPHA)));
     accounts(
         &service,
         &[
@@ -121,6 +114,7 @@ fn a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_
             (waits.clone(), "spooled"),
             (with(&waits, "feed", "dst"), "other"),
             (line("waits", Some(BETA)), "absent"),
+            (line("waits", None), "absent"),
             (line("unread", Some(ALPHA)), "spooled"),
             (one.clone(), "unbound"),
             (with(&one, "feed", "mail"), "unbound"),
@@ -147,7 +141,7 @@ fn a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_
         unjudged(&service, &[&own, silent, &null], stored);
         for name in ["acme/gamma", "acme/Alpha"] {
             let further = line("k", Some(name));
-            unjudged(&service, &[&own, &further, &null], lacking);
+            unjudged(&service, &[&own, &further, &own, &null], lacking);
             unjudged(&service, &[&further, silent], stored);
         }
     };

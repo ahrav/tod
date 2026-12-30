@@ -1071,10 +1071,17 @@ fn status_lines(door: &Door) -> Vec<String> {
 
 /// The word `tod status` over the stopped root, with no name of the agent in its environment.
 fn word_lines(service: &Service, word: &str) -> (Option<i32>, Vec<String>, String) {
+    word_beside(service, word, None)
+}
+
+type Ended = (Option<i32>, Vec<String>, String);
+
+fn word_beside(service: &Service, word: &str, record: Option<&Path>) -> Ended {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command
         .arg(word)
         .arg(service.case.layout().data())
+        .args(record)
         .env_clear();
     let ran = support::ran_with(command, word, "");
     let out = String::from_utf8(ran.stdout).expect("UTF-8");

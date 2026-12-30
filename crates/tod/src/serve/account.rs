@@ -1,9 +1,9 @@
 //! `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md` defines how `check` accounts for
-//! a sender's record, and
-//! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines when `check` reports
-//! `a stored project`.
+//! a sender's record.
+//! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` adds the reason
+//! `a stored project`, and
 //! `docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md` defines the member `project` of a
-//! record's line and when `check` reports `a project of the record`.
+//! record's line and when `check` reports `a stored project` and `a project of the record`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -24,7 +24,7 @@ use tod_store_sqlite::{KEY_COLUMN, NotJudged, OPERATION_TASK_COLUMN, read_first_
 
 use super::across::{Found, Open, SPOOLED, kind_of, reason, record_of};
 use super::layout::SPOOL;
-use super::projects::{Project, source};
+use super::projects::{self, Project};
 use crate::stores;
 use crate::triage::envelope::object;
 use crate::triage::projects::named;
@@ -80,6 +80,7 @@ struct Posted {
     feed: Option<String>,
     #[serde(default, deserialize_with = "given")]
     hash: Option<String>,
+    /// `None`: the line has no member `project`. `Some(None)`: the member is null.
     #[serde(default, deserialize_with = "given")]
     project: Option<Option<String>>,
 }
@@ -161,7 +162,7 @@ struct Work {
 
 pub struct Account {
     lines: Vec<Line>,
-    unstated: bool,
+    project_unstated: bool,
     projects: HashSet<SourceId>,
     keys: HashMap<Vec<u8>, usize>,
     finds: Vec<Find>,
@@ -208,7 +209,7 @@ impl Account {
         let mut record = BufReader::new(File::open(record).map_err(unread)?);
         let mut account = Self {
             lines: Vec::new(),
-            unstated: false,
+            project_unstated: false,
             projects: HashSet::new(),
             keys: HashMap::new(),
             finds: Vec::new(),
@@ -245,15 +246,15 @@ impl Account {
         let posted = object::<Posted>(text).ok_or("form")?;
         let Posted { id, feed, hash, .. } = posted;
         let id = DeliveryKey::try_from(id).map_err(|_| "id")?;
-        self.unstated |= posted.project.is_none();
-        let (own, held) = match posted.project.flatten() {
-            None => (Source::Triage.id(), id.clone()),
-            Some(name) if named(&name) => {
-                let own = source(&name);
-                self.projects.insert(own.clone());
-                (own, Project::held_key_of(&name, &id))
+        self.project_unstated |= posted.project.is_none();
+        let (source, held_key) = match posted.project {
+            None | Some(None) => (Source::Triage.id(), id.clone()),
+            Some(Some(name)) if named(&name) => {
+                let source = projects::source(&name);
+                self.projects.insert(source.clone());
+                (source, Project::held_key_of(&name, &id))
             }
-            Some(_) => return Err("project"),
+            Some(Some(_)) => return Err("project"),
         };
         let hash = hash.map(|hash| digest(&hash).ok_or("hash")).transpose()?;
         let feed = match feed.map(|feed| EventKind::try_from(format!("feed.{feed}"))) {
@@ -261,7 +262,7 @@ impl Account {
             Some(Ok(kind)) => Feed::Kind(kind),
             Some(Err(_)) => Feed::NoKind,
         };
-        let keys = [(Source::Held.id(), held), (own, id)].map(|(source, id)| {
+        let keys = [(Source::Held.id(), held_key), (source, id)].map(|(source, id)| {
             let next = self.keys.len();
             let key = DeliveryId::new(source, id).to_bytes();
             *self.keys.entry(key).or_insert(next)
@@ -325,7 +326,7 @@ impl Account {
     }
 
     pub fn read(mut self, data: &Path, found: &Found, open: Open<'_>) -> Result<Accounted, String> {
-        if self.unstated && !found.projects.is_empty() {
+        if self.project_unstated && !found.projects.is_empty() {
             return Err("a stored project".to_owned());
         }
         if !self.projects.is_subset(&found.projects) {

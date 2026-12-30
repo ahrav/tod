@@ -580,26 +580,34 @@ each sender, one record a run.
 On a root that holds projects each line of the record states `project`, and the word looks the delivery up by it.
 A configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's record
 of the configuration says whether a project was named. Read that record whichever build served the root or the copy. Where
-it does not say, take the root as one that holds projects. What `project` holds (this part was not played):
+it does not say, take the root as one that holds projects. A run of this revision's `tod` on a record with no `project`
+tells it too: it ends by the first of the two ends below on such a root, and gives classes on any other. Where the names
+cannot be found, write into the deployment's record that this comparison was not made, and go on. What `project` holds (this
+part was not played):
 
 - **The project's name,** `<owner>/<name>`, for each delivery that a start took on a path while that path named the project.
   Read the name in the deployment's record of each start's `TOD_PROJECTS`. The landed path `/v1/intake` is a project's path
   too, where that start named a project with no path word.
-- **`null`,** for each delivery from ahead of the first start that named a project.
+- **`null`,** for each delivery that was posted while its path was no project's, as each one from ahead of the first start
+  that named a project.
 - **One line for each place where it can stand, one with `null` among them,** for a delivery that the sender cannot place:
   one with no answer read across such a start, or one behind a path word that moved. Send it only where each of its lines
-  reads `absent`: its mark of 202 is a stop in that case alone. Each line past its first adds one to the count of lines
-  below.
+  reads `absent`, and then one time: its mark of 202 is a stop in that case alone. Each line past its first adds one to the
+  count of lines below.
 
-Run these two in the place of the two extractions below, with the name in both. For `null` write `--argjson project null` in
-the place of `--arg project "<owner>/<name>"`:
+Make the record file as below, and run these two in the place of the two extractions there, with the name in both. For `null`
+write `--argjson project null` in the place of `--arg project "<owner>/<name>"`:
 
     jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
     jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
 
-A line with the wrong project's name reads `absent` although the root holds the delivery, so the name comes from the
-deployment's record and never from memory. An `absent` delivery is sent on the path that names its project now, and one whose
-line holds `null` on the path that its sender posts on now.
+A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
+delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
+memory. An `absent` delivery is sent on the path that names its project now, and one whose line holds `null` or that has
+several lines on the path that its sender posts on now. This prints each id with more than one line. Read all lines of such an
+id ahead of any sending, since `<absent>` below holds one of them also where the root holds the delivery by another:
+
+    jq -c .id "<record>" | sort | uniq -d
 
 Two ends at status 1 ask for another record. They are not the "Any other end" of the list below:
 
@@ -612,12 +620,17 @@ Two ends at status 1 ask for another record. They are not the "Any other end" of
 
   Correct a name that differs, in the case of a letter too, and run the word again. Where they agree, the root is of a moment
   ahead of that project's gain, the start that first named it: its lines are `absent` there, and the word runs on the record
-  without them:
+  without them. `<rest>` is the `<record>` of that run, with a `<told>` of its own:
 
+      jq -c --arg project "<owner>/<name>" 'select(.project == $project)' "<record>" > "<lacking>"
       jq -c --arg project "<owner>/<name>" 'select(.project != $project)' "<record>" > "<rest>"
 
-  The word does not say which name the root lacks. With `==` in the place of `!=` the command writes the lines of one name
-  alone, and the word ends so on them where the root lacks that name.
+  `<lacking>` stands beside `<absent>`: read the sender's marks in it by the two commands below, where a 202 is the same stop,
+  and send its deliveries as those of `<absent>`. The word does not say which name the root lacks: it ends so on the lines
+  of one name alone where the root lacks that name.
+
+A `tod` from ahead of this page's revision refuses each such line with the reason `form`. Leave the member on the lines, and
+write that this comparison was not made.
 
 The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
 those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
@@ -672,7 +685,8 @@ record's lines. The word reads the record ahead of the root, takes the lease as 
 - **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
   shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
   `tod` that takes no record.
-- **Any other end,** an end by a signal among them: as at the run with no record. What `<told>` holds then says no class.
+- **Any other end** but the two of `not judged` above, an end by a signal among them: as at the run with no record. What
+  `<told>` holds then says no class.
 
 `<n>` is the number of the line in the record. Behind status 1 with the line of the counts, this writes the record's lines of
 one class, here `absent`, into a new file and counts them. It reads the kept files, so it serves behind the start of step 7
@@ -708,14 +722,15 @@ body of another feed reads `other`. A later one of the same feed reads the class
 them, behind a start too. Where its bytes are not those of the first, it takes an id of its own, as at `other`. Where they
 are, it is a repeat and is not sent beside the first. Where the sender does not know which one the service stored first, hand
 them to whoever owns the deployment ahead of any sending. On a root that is configured for the agent, a bundle and an empty
-delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each.
+delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each. On a
+root that holds projects judge the bodies of each path apart: one id on two paths is two deliveries, and the root keeps both.
 
 What each class says of sending the delivery again:
 
 - `done` and `published` are not sent: the root ended the work, or published for it.
-- `absent` is sent, behind the good end of step 7: no store of this root holds the id. There is one exception, and it is a
-  stop. Where the first command on the marks prints a line, the sender read the answer 202 ahead of the copy, and this copy
-  lacks what its root had answered: take that as any other end.
+- `absent` is sent, behind the good end of step 7: no store of this root holds the id, by the line's `project`
+  where it states one. There is one exception, and it is a stop. Where the first command on the marks prints a line, the
+  sender read the answer 202 ahead of the copy, and this copy lacks what its root had answered: take that as any other end.
 - `other` is sent, behind the good end of step 7: the root holds the id with another feed, or with another body where the line
   holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
   an id of its own there.
