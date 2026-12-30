@@ -112,7 +112,7 @@ mod comparison {
             ("quiet new+41", "Late101 Missed Missed Missed"),
             ("new+61 repeat", "Found61 Missed Missed Missed"),
             ("new+10 new", "Found10 Missed Missed Missed"),
-            ("new+150 new", "Found60 Missed Missed Missed"),
+            ("new+150 new+30 new", "Found70 Missed Missed Missed"),
             (
                 "none none none new+100 new+101",
                 "Missed Found100 Late101 Missed",

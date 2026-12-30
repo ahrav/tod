@@ -78,15 +78,16 @@ file that maps an item to an arm or an event.
 reasons: its members come from the manifest and the labels alone, and A reports each distinct bundle once, so in an export that
 holds A's records the report items are A's reports whatever the other arms did. An id and the order tell nothing either, since
 an id is a hash of the item's own members and the order follows the ids. A cause item tells by its form that C or D wrote it,
-since a rule arm states no cause, and a report item of the same bundle then tells it too. So the host hands the seats the list
-`reports` first, and the list `causes` once those marks are in. The companion's limit L9 says "The mark `actionable` is made
-with no cause in sight": that holds by the host's step and by no line of this code. L9 also leans on two bracket readings,
-"the reading is printed beside its two brackets", which ticket 697 does not print. A cause's text can quote what D alone is
-handed, the event's extract, which L9 names, or that of an earlier report. Its length, and the count of cause items on one bundle
-or one fix, can lean to an arm. These stay as limits. A path in a cause would tell the arm, and the name `<case>.bundle.json` of
-D's file the event. It is kept out by the name under which the host hands the file, the path of the session's own `bundle.json`
-as for C, and by no line of this code. That path still holds the root of the pass and the task's id. The export carries a
-cause's text unchanged, and no function here judges or refuses it.
+since a rule arm states no cause, and beside it the report item of the same bundle shows that C or D reported that bundle too. So
+the host hands the seats the list `reports` first, and the list `causes` once those marks are in. The companion's limit L9 says
+"The mark `actionable` is made with no cause in sight": that holds by the host's step and by no line of this code. L9 also leans
+on two bracket readings, "the reading is printed beside its two brackets", which ticket 697 does not print. A cause's text can
+quote what D alone is handed, the event's extract, which L9 names, or that of an earlier report. Its length, and the count of
+cause items on one bundle or one fix, can lean to an arm. These stay as limits. A cause can also quote the path of the session's
+file. D's file as this program names it, `<case>.bundle.json`, would tell the arm and the event. Both are kept out by the name
+under which the host hands the file, the path of the session's own `bundle.json` as for C, and by no line of this code. The path
+still holds the root of the pass and the task's id, so a quoted path can tell which causes come from one pass. The export
+carries a cause's text unchanged, and no function here judges or refuses it.
 
 ## The marks file
 
@@ -111,4 +112,5 @@ object's place and a word written as an object, and neither changes a mark.
 pass, and read the item that its content gives, so one mark counts for every report that gives the item. A report that states
 no cause, or states one on an event with no defect, is not supported. A row whose item is not in the export that the marks were
 read against ends the run with a panic. So the arms that a caller scores by these functions stand in that export, and the caller
-hands over rows of reports alone: for a suppression `actionable` panics, or gives the mark that another arm's report earned.
+hands over rows of reports alone: for a suppression `actionable` panics, or gives the mark that a report of the same bundle
+earned.
