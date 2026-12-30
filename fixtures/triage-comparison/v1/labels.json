@@ -34,13 +34,13 @@
 {"case":"dev-0007","defect":"d6","first":true,"repeat_ok":false,"made":null},
 {"case":"dev-0008","defect":"d7","first":true,"repeat_ok":false,"made":null},
 {"case":"dev-0009","defect":"d7","first":false,"repeat_ok":false,"made":null},
-{"case":"dev-0010","defect":"d7","first":false,"repeat_ok":false,"made":null},
+{"case":"dev-0010","defect":"d7","first":false,"repeat_ok":true,"made":null},
 {"case":"dev-0011","defect":"d7","first":false,"repeat_ok":false,"made":null},
 {"case":"dev-0012","defect":"d7","first":false,"repeat_ok":false,"made":null},
 {"case":"dev-0013","defect":"d7","first":false,"repeat_ok":false,"made":null},
 {"case":"dev-0014","defect":"d7","first":false,"repeat_ok":false,"made":null},
-{"case":"dev-0015","defect":"d7","first":false,"repeat_ok":false,"made":null},
-{"case":"dev-0016","defect":"d6","first":false,"repeat_ok":false,"made":null},
+{"case":"dev-0015","defect":"d7","first":false,"repeat_ok":true,"made":null},
+{"case":"dev-0016","defect":"d6","first":false,"repeat_ok":true,"made":null},
 {"case":"dev-0017","defect":"d8","first":true,"repeat_ok":false,"made":null},
 {"case":"dev-0018","defect":"d8","first":false,"repeat_ok":false,"made":null},
 {"case":"dev-0019","defect":"d8","first":false,"repeat_ok":true,"made":null},
@@ -70,5 +70,5 @@
 {"case":"dev-0043","defect":"d22","first":false,"repeat_ok":false,"made":"repeat"},
 {"case":"dev-0044","defect":"d22","first":false,"repeat_ok":false,"made":"repeat"}
 ],
-"agreement":{"defect":{"agreed":0,"third":0,"again":0},"family":{"agreed":0,"third":0,"again":0},"first":{"agreed":0,"third":0,"again":0},"repeat_ok":{"agreed":0,"third":0,"again":0},"severity":{"agreed":0,"third":0,"again":0},"left":0}
+"agreement":{"defect":{"agreed":44,"third":0,"again":0},"family":{"agreed":44,"third":0,"again":0},"first":{"agreed":44,"third":0,"again":0},"repeat_ok":{"agreed":40,"third":4,"again":0},"severity":{"agreed":22,"third":0,"again":0},"left":0}
 }

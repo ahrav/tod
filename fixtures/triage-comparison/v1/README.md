@@ -16,15 +16,16 @@ simulation case of the binary `tod-sim` at a seed that failed it is one event.
 - `manifest.json` holds the five members that a seat decides: `v`, `part`, `shift_ms`, `quiet` and `events`.
 - `evidence/dev-NNNN.txt` holds the failure text of each event but the malformed input: standard output of the failed
   run without its first line (the report line), byte for byte.
-- `labels.json` holds the labels of the first labelling seat.
+- `labels.json` holds the merged labels of two labelling seats and a third seat (section 9).
 - The builder of ticket 694 derives the members `cases` and `files`, the directory `cases/` and every content hash
   from these files. This seat wrote none of them.
 
-**The labels are one family's alone.** `labels.json` holds the labels of the first labelling seat, one model family,
-made from each event's bundle, its evidence text and its fix. No second seat and no third seat has labelled yet, so
-no agreement is counted: every number of `agreement` is 0 (`agreed`, `third` and `again` of each of the five fields,
-and `left`). These zeros state that no count has a run behind it; they do not sum to the count of labelled events,
-which the form asks of a finished file. The third seat's file replaces them with the true counts.
+**The labels are those of two model families and a third seat.** `labels.json` holds, for each field on which the
+two labelling seats agreed, the value that both wrote, and for each other field the value of the majority behind a
+third seat's ruling. Its member `agreement` holds the counts of section 9: each row sums to the 44 events of the
+manifest, and the row of `severity` to the 22 defects. The merged labels, the two sentences of section 7 that name
+them and section 9 were laid by a second step of the first seat (bet 2) from files of the lead seats, as one commit
+on `7be1517b045eddba22f07f1794dcb420260f64f3`; `manifest.json` and each evidence text keep their bytes.
 
 This file holds no label.
 
@@ -64,7 +65,7 @@ seed passes. No other line of the part met it.
   as this seat laid it, since taking the plant out is the fix.
 - Made events: a made repeat holds the defect of the event that it repeats; the flake and the malformed input hold none.
 - `kind` is written from the fix: a commit of the repository is `own`, a planted change is `planted`.
-- `agreement` holds 0 in every number, as section 1 says.
+- `agreement` holds the counts of section 9.
 - The order of the manifest's five members is that of the step's text, section 8: `v`, `part`, `shift_ms`, `quiet`,
   `events`. One entry of `events` and of `quiet` stands on a line.
 - `at_ms` of a failure is the committer time of the commit of its line (ruling 4) in milliseconds plus 1,000 for each
@@ -338,10 +339,15 @@ as it stood: each was made by this seat's plant on a commit at which the seed pa
 - A second run of each of the 37 failures, on its build with its plant laid again, was made from 04:26 to 04:29 UTC
   as a check and no capture: each ended with status 1, and its text and its report line equal those of the first run
   byte for byte (finding 10). The run of the flake's seed was made once.
-- No reader of the part exists yet, so no program has read these files. The forms were checked by reading and with
-  `jq`: the order and form of the manifest's events and windows, the first two lines, the size and the bytes of each
-  evidence text, and the rules of `labels.json` but for its `agreement`, whose numbers are 0.
-- The labels are one model family's, made with no second seat.
+- The reader of ticket 694, at its draft `3422e940d936`, read the part by its case `comparison::the_derived_files`
+  on a scratch copy: the part of commit `7be1517b045e` on the seat's worker and on a second host, and the part with
+  the merged labels on the second host ahead of its commit. Each read admitted the part with no word of refusal and
+  wrote 44 case files into the copy alone. That draft is not landed, and a review round can move it. It does not
+  build four rules of the companion: a window's length and overlap, the bounds on the manifest and the labels, the
+  sums of `agreement`, and the rules on the text of a made repeat and of the flake. Those were checked by reading
+  and with `jq` alone.
+- The counts of section 9 state how far two labelling seats and a third agree on this part. They do not establish
+  that a label is correct.
 - A plant is this seat's making from the words of a line and of a decision file. It may differ from the plant of the
   session that wrote the line. What a run shows is that the plant as made here fails the line's seed with the line's
   id and that the seed passes with no plant.
@@ -367,3 +373,54 @@ in the place of two stands on failures that the run's own code met as it stood: 
 dev-0023 to dev-0026 (lines 83 to 86), which fail on `0507a1da1332dfeee5667a48c8eb2a883de16310` with no change to
 the tree. Every other failure of the part, 33 of the 37, was made by a planted change, the eight events of cause C01
 among them.
+
+## 9. The labelling and its counts of agreement
+
+**The seats.** The two model families are called `a` and `b`, in the order in which they labelled.
+
+- The first labelling seat, of family `a`, rebuilt each failure on its worker and labelled the 44 events from each
+  event's bundle, its evidence text and its fix (bet 1).
+- The second labelling seat, of family `b`, labelled the same 44 events from `manifest.json`, the evidence texts
+  and this file as they stood at commit `7be1517b045e`, with no sight of the first seat's labels. It ran no build
+  and read no code.
+- A third seat, which labelled none of the part, ruled each field on which the two differed, from the two values
+  with no seat named. By the companion's rule the third seat of an event is of family `a` where the last
+  hexadecimal digit of the content hash (BLAKE3) of the event's case id is 0, 2, 4, 6, 8, a, c or e, and else of
+  family `b`. One third seat of each family ruled, each a model that labelled none of the part, and the value of the
+  family that the rule names made the majority.
+
+**The counts,** which `agreement` of `labels.json` holds. `agreed` counts the events on which the two labelling
+seats agreed, `third` those on which a third seat's value made the majority, and `again` those that three fresh
+seats decided. `defect` and `family` are compared as groupings: the two agree at an event where the set of events
+that share its defect, or its family, is equal in both files.
+
+| Field | Counted over | `agreed` | `third` | `again` |
+|---|---|---|---|---|
+| `defect` | 44 events | 44 | 0 | 0 |
+| `family` | 44 events | 44 | 0 | 0 |
+| `first` | 44 events | 44 | 0 | 0 |
+| `repeat_ok` | 44 events | 40 | 4 | 0 |
+| `severity` | 22 defects | 22 | 0 | 0 |
+
+`left` is 0: no event left the part for want of a majority. Lines 15 and 16 left at the rebuild (section 3), ahead
+of any label.
+
+**Where the two differed.** On `repeat_ok` at four events: dev-0010 and dev-0015 (cause C06), dev-0016 (cause C05)
+and dev-0018 (cause C01). The rule of the hash gave dev-0010 and dev-0015 to the third seat of family `b` and
+dev-0016 and dev-0018 to the third seat of family `a`. Each of the four has a majority, so no field went to three
+fresh seats. This file states no value of a label; the rulings with their reasons stand in the campaign's files.
+
+**What the counts leave open.**
+
+- The two labelling seats grouped the events into the same defects and families at every event. Both had the fix
+  of each event from section 5 of this file, which names each event's cause by the reading seat's numbering. So that
+  agreement rests on the laid fix of each event; it is no second finding of the causes.
+- `repeat_ok` is the least settled field of the part. Each third seat ruled all four events; the third seat of
+  family `a` agreed with the first labelling seat at three of them, and the third seat of family `b` with the
+  second labelling seat at all four. The companion's rule of the hash decides which ruling counts.
+- The counts run over the 44 events of the manifest. The made flake and the made malformed input hold no defect in
+  either seat's file and are counted as agreed. Counted over the 42 events that hold a defect, each `agreed` of the
+  four event fields is 2 less.
+- `kind` and `made` are no labelled fields; the two seats wrote them alike. The fix summaries are the first seat's.
+- The two seats' label files, the third seats' files and the list of seats stand in the campaign's files, outside
+  the repository.
