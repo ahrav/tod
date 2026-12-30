@@ -1,0 +1,24 @@
+tod-sim: case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed at seed 13
+failure: I11.W5: 1 violation(s) at snapshot 17, store time 345003 ms
+  fact_paths I11.W5: Versioned { record: Operation(Operation { id: OperationId([206, 251, 206, 105, 67, 210, 233, 169, 214, 109, 193, 126, 21, 133, 99, 197, 31, 121, 52, 193, 234, 56, 222, 233, 183, 173, 18, 9, 30, 124, 181, 233]), task: TaskId(368725240124009967766150592503), payload_hash: ContentHash([198, 15, 96, 189, 110, 170, 121, 114, 117, 223, 13, 224, 197, 146, 133, 181, 48, 108, 77, 206, 184, 33, 234, 131, 229, 219, 23, 112, 113, 51, 99, 103]), receipt: Some(Receipt("receipt-1")), state: Confirmed, destination: DestinationId("tracker"), scope: ScopeId(54403276992093005757804427715), compartment: CompartmentId(ScopeId(54403276992093005757804427715)), created_at: Timestamp(345003), schema_version: SchemaVersion(1) }), version: 3 }
+words: crash,delay,skew
+digest: b490967127eb004c21f412a6fb7fdd4235fbe1099894a70faaca7c36b00aa296
+the last 16 of 459 decisions, oldest first:
+  #443 kind=1284 slot=1 call=40 value=1
+  #444 kind=272 slot=1 call=41 value=9
+  #445 kind=273 slot=1 call=41 value=6
+  #446 kind=274 slot=1 call=41 value=3
+  #447 kind=272 slot=1 call=42 value=3
+  #448 kind=273 slot=1 call=42 value=0
+  #449 kind=274 slot=1 call=42 value=562949953421314
+  #450 kind=272 slot=1 call=43 value=562949953421314
+  #451 kind=273 slot=1 call=43 value=6
+  #452 kind=274 slot=1 call=43 value=6
+  #453 kind=272 slot=1 call=44 value=562949953421314
+  #454 kind=273 slot=1 call=44 value=5
+  #455 kind=274 slot=1 call=44 value=11
+  #456 kind=272 slot=1 call=45 value=562949953421314
+  #457 kind=273 slot=1 call=45 value=1
+  #458 kind=274 slot=1 call=45 value=6
+replay: TOD_SEED=13 cargo test -p tod-sim -- sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 13 --case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task

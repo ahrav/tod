@@ -1,0 +1,24 @@
+tod-sim: case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed at seed 63210
+failure: end_work(I6.i): 1 violation(s) at snapshot 46, store time 755010 ms
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(272011571843895441055744794788), parent_task: None, serves: Finding(SubjectId(54403504143924748884568795378)), lease_holder: Some(WorkerId(54403438451138189521995956605)), fencing_token: FencingToken(9), state: Running, lease_expires_at: Some(Timestamp(755009)), exposed: true, read_private: false, woken: true, grants_since_step: 8, scope: ScopeId(54403923196059864136421112408), compartment: CompartmentId(ScopeId(54403923196059864136421112408)), created_at: Timestamp(225002), schema_version: SchemaVersion(1) }), version: 14 }
+words: duplicate,delay
+digest: 371f0bd1dabb2a0f9e0f260e41d5f0aa490549cad431fc960d5b3d6a2a24963a
+the last 16 of 1256 decisions, oldest first:
+  #1240 kind=512 slot=0 call=132 value=4294967296
+  #1241 kind=1285 slot=0 call=136 value=0
+  #1242 kind=1280 slot=0 call=136 value=22
+  #1243 kind=1281 slot=0 call=136 value=10
+  #1244 kind=1285 slot=1 call=154 value=3
+  #1245 kind=1281 slot=1 call=154 value=71
+  #1246 kind=512 slot=1 call=154 value=4294967296
+  #1247 kind=1285 slot=1 call=158 value=0
+  #1248 kind=1280 slot=1 call=158 value=22
+  #1249 kind=1281 slot=1 call=158 value=27
+  #1250 kind=1285 slot=0 call=136 value=5
+  #1251 kind=1281 slot=0 call=136 value=54
+  #1252 kind=1280 slot=0 call=136 value=10
+  #1253 kind=1285 slot=1 call=158 value=1
+  #1254 kind=1280 slot=1 call=158 value=20
+  #1255 kind=1281 slot=1 call=158 value=33
+replay: TOD_SEED=63210 cargo test -p tod-sim -- sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 63210 --case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task

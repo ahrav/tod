@@ -1,0 +1,23 @@
+tod-sim: case sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for failed at seed 699
+failure: unclassified-error: Unproven(ProtectedCheck)
+words: reorder,delay,skew
+digest: bd7eb423896714a7f5f03fd40e860815cf5eeb05fad5021db872b8bf41d57c24
+the last 16 of 802 decisions, oldest first:
+  #786 kind=274 slot=0 call=40 value=26
+  #787 kind=272 slot=0 call=41 value=41
+  #788 kind=273 slot=0 call=41 value=9
+  #789 kind=274 slot=0 call=41 value=21
+  #790 kind=272 slot=2 call=115 value=12
+  #791 kind=273 slot=2 call=115 value=16
+  #792 kind=274 slot=2 call=115 value=22
+  #793 kind=272 slot=2 call=116 value=24
+  #794 kind=273 slot=2 call=116 value=29
+  #795 kind=274 slot=2 call=116 value=14
+  #796 kind=272 slot=2 call=117 value=38
+  #797 kind=273 slot=2 call=117 value=32
+  #798 kind=274 slot=2 call=117 value=26
+  #799 kind=272 slot=2 call=118 value=38
+  #800 kind=273 slot=2 call=118 value=29
+  #801 kind=274 slot=2 call=118 value=41
+replay: TOD_SEED=699 cargo test -p tod-sim -- sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 699 --case sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for

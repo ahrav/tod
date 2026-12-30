@@ -459,10 +459,35 @@ pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
 #[cfg(test)]
 type TestJudgment = Box<dyn Fn(&Run, &Point<'_>, &Report) + Send + Sync>;
 
+/// `Run::judge` drops each violation of `rule` and `clause` at a task that `row` accepts, and adds it to `count`.
+#[cfg(test)]
+pub(crate) struct TestAside {
+    pub(crate) rule: &'static str,
+    pub(crate) clause: &'static str,
+    pub(crate) row: Box<dyn Fn(&tod_core::records::Task) -> bool + Send + Sync>,
+    pub(crate) count: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl TestAside {
+    fn takes(&self, found: &tod_core::predicates::Violation, after: &Snapshot) -> bool {
+        let row = match found.concern {
+            Concern::Key(Key::Task(id)) => after.task(id),
+            _ => None,
+        };
+        let named = (found.function, found.clause) == (self.rule, self.clause);
+        let taken = named && row.is_some_and(&self.row);
+        self.count.fetch_add(u64::from(taken), Ordering::Relaxed);
+        taken
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
     judgment: Option<TestJudgment>,
+    #[cfg(test)]
+    pub(crate) aside: Option<TestAside>,
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
@@ -1469,6 +1494,10 @@ impl Run {
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
+        }
+        #[cfg(test)]
+        if let Some(aside) = &self.hooks.aside {
+            tally.violations.retain(|found| !aside.takes(found, &after));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]

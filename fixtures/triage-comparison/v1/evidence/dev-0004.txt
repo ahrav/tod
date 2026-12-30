@@ -1,0 +1,24 @@
+tod-sim: case sim::i3::waits_settle_once_under_racing_settlers failed at seed 1351
+failure: I6.c, I6.d: 1 violation(s) at snapshot 26, store time 525007 ms
+  i6_c I6.c, I6.d: Versioned { record: Task(Task { id: TaskId(344549016754298869663746713250), parent_task: None, serves: Finding(SubjectId(54403564362678275201625035346)), lease_holder: Some(WorkerId(139028746922444534356392287665)), fencing_token: FencingToken(2), state: Running, lease_expires_at: Some(Timestamp(555007)), exposed: true, read_private: false, scope: ScopeId(54403137060909875208563306667), compartment: CompartmentId(ScopeId(54403137060909875208563306667)), created_at: Timestamp(285004), schema_version: SchemaVersion(1) }), version: 3 }
+words: crash,duplicate,reorder,delay,skew
+digest: 4c596cd142aed6473e8ccf01557842de89d2954774d030b845caf7a0fc916b69
+the last 16 of 662 decisions, oldest first:
+  #646 kind=274 slot=1 call=76 value=7
+  #647 kind=272 slot=1 call=77 value=3
+  #648 kind=273 slot=1 call=77 value=7
+  #649 kind=274 slot=1 call=77 value=10
+  #650 kind=272 slot=2 call=34 value=7
+  #651 kind=273 slot=2 call=34 value=4
+  #652 kind=274 slot=2 call=34 value=6
+  #653 kind=272 slot=2 call=35 value=3
+  #654 kind=273 slot=2 call=35 value=6
+  #655 kind=274 slot=2 call=35 value=7
+  #656 kind=272 slot=2 call=36 value=4
+  #657 kind=273 slot=2 call=36 value=7
+  #658 kind=274 slot=2 call=36 value=4
+  #659 kind=272 slot=2 call=37 value=5
+  #660 kind=273 slot=2 call=37 value=3
+  #661 kind=274 slot=2 call=37 value=9
+replay: TOD_SEED=1351 cargo test -p tod-sim -- sim::i3::waits_settle_once_under_racing_settlers --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 1351 --case sim::i3::waits_settle_once_under_racing_settlers
