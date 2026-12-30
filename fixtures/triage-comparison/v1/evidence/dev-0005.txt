@@ -1,0 +1,25 @@
+tod-sim: case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed at seed 4
+failure: I11.W7: 2 violation(s) at snapshot 62, store time 75002 ms
+  fact_paths I11.W7: Versioned { record: TraceEntry(TraceEntry { id: TraceId(54402953445937017536762613496), task: TaskId(54403374403932821964559289755), run: RunId(54403459680273137890301868979), kind: TraceKind("receipt"), model_version: None, instruction_version: None, payload_ref: Stored(ContentHash([175, 19, 73, 185, 245, 249, 161, 166, 160, 64, 77, 234, 54, 220, 201, 73, 155, 203, 37, 201, 173, 193, 18, 183, 204, 154, 147, 202, 228, 31, 50, 98])), cost: Cost(0), scope: ScopeId(54403047476750387863179248261), compartment: CompartmentId(ScopeId(54403047476750387863179248261)), created_at: Timestamp(75002), schema_version: SchemaVersion(2), trace: None, cause: By(TraceEntry(TraceId(54403008906828357308182890075))), inputs: [Operation(OperationId([222, 107, 186, 89, 201, 108, 34, 174, 234, 64, 74, 126, 249, 140, 180, 205, 216, 104, 128, 112, 57, 61, 244, 219, 127, 113, 34, 16, 78, 16, 20, 87]))], started_at: None, ended_at: None, component: None, outcome: Some(Completed) }), version: 1 }
+  fact_paths I11.W7: Versioned { record: TraceEntry(TraceEntry { id: TraceId(54403081660109824863105058044), task: TaskId(54403374403932821964559289755), run: RunId(54403459680273137890301868979), kind: TraceKind("receipt"), model_version: None, instruction_version: None, payload_ref: Stored(ContentHash([175, 19, 73, 185, 245, 249, 161, 166, 160, 64, 77, 234, 54, 220, 201, 73, 155, 203, 37, 201, 173, 193, 18, 183, 204, 154, 147, 202, 228, 31, 50, 98])), cost: Cost(0), scope: ScopeId(54403047476750387863179248261), compartment: CompartmentId(ScopeId(54403047476750387863179248261)), created_at: Timestamp(75002), schema_version: SchemaVersion(2), trace: None, cause: By(TraceEntry(TraceId(54403008906828357308182890075))), inputs: [Operation(OperationId([207, 104, 37, 218, 16, 232, 99, 228, 226, 126, 187, 1, 192, 182, 15, 207, 123, 5, 177, 161, 43, 170, 88, 93, 64, 80, 84, 185, 164, 57, 245, 93]))], started_at: None, ended_at: None, component: None, outcome: Some(Completed) }), version: 1 }
+words: crash,duplicate,skew
+digest: 23f3ad353776d8dacaffd94fb6a64baffb819fff272e68f3015e509f6cc99728
+the last 16 of 1209 decisions, oldest first:
+  #1193 kind=1285 slot=0 call=185 value=5
+  #1194 kind=1281 slot=0 call=185 value=85
+  #1195 kind=1289 slot=0 call=185 value=4294967297
+  #1196 kind=1285 slot=0 call=196 value=2
+  #1197 kind=1281 slot=0 call=196 value=77
+  #1198 kind=1288 slot=0 call=196 value=8589934593
+  #1199 kind=769 slot=65535 call=320 value=6
+  #1200 kind=1285 slot=0 call=202 value=2
+  #1201 kind=1281 slot=0 call=202 value=34
+  #1202 kind=1288 slot=0 call=202 value=4294967296
+  #1203 kind=1285 slot=0 call=206 value=3
+  #1204 kind=513 slot=0 call=206 value=4294967296
+  #1205 kind=514 slot=0 call=206 value=3
+  #1206 kind=1285 slot=0 call=220 value=4
+  #1207 kind=1280 slot=0 call=220 value=15
+  #1208 kind=1296 slot=0 call=220 value=4294967336
+replay: TOD_SEED=4 cargo test -p tod-sim -- sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 4 --case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task

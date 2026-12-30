@@ -1,0 +1,25 @@
+tod-sim: case sim::i2::one_action_one_write_across_workers failed at seed 15
+failure: end_operations(I2.m): 2 violation(s) at snapshot 54, store time 615008 ms
+  end_operations I2.m: Versioned { record: Operation(Operation { id: OperationId([252, 201, 59, 39, 14, 29, 213, 224, 204, 81, 7, 246, 82, 10, 51, 29, 176, 146, 157, 21, 49, 164, 43, 127, 51, 229, 244, 146, 69, 159, 230, 140]), task: TaskId(284102142258213555876830633187), payload_hash: ContentHash([211, 10, 147, 18, 38, 143, 62, 254, 33, 114, 165, 219, 244, 199, 81, 54, 151, 106, 227, 2, 102, 101, 203, 192, 249, 244, 134, 254, 192, 173, 42, 161]), receipt: None, state: Intended, destination: DestinationId("mail"), scope: ScopeId(54403857407007703127121166093), compartment: CompartmentId(ScopeId(54403857407007703127121166093)), created_at: Timestamp(525007), schema_version: SchemaVersion(1) }), version: 2 }
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(284102142258213555876830633187), parent_task: None, serves: Goal, lease_holder: Some(WorkerId(398950602212799963157971470455)), fencing_token: FencingToken(3), state: Running, lease_expires_at: Some(Timestamp(615008)), scope: ScopeId(54403857407007703127121166093), compartment: CompartmentId(ScopeId(54403857407007703127121166093)), created_at: Timestamp(225003), schema_version: SchemaVersion(1) }), version: 6 }
+words: crash,duplicate,reorder,delay,skew
+digest: 855fed64eb33efc67cb09a064055b4e25a3852dd1490e485bdf20c97c80b5579
+the last 16 of 1252 decisions, oldest first:
+  #1236 kind=1281 slot=1 call=113 value=54
+  #1237 kind=1285 slot=2 call=78 value=4
+  #1238 kind=1280 slot=2 call=78 value=3
+  #1239 kind=1281 slot=2 call=78 value=43
+  #1240 kind=1285 slot=0 call=106 value=5
+  #1241 kind=1281 slot=0 call=106 value=4
+  #1242 kind=512 slot=0 call=106 value=4294967297
+  #1243 kind=1285 slot=0 call=108 value=5
+  #1244 kind=1281 slot=0 call=108 value=18
+  #1245 kind=1280 slot=0 call=108 value=2
+  #1246 kind=1285 slot=1 call=113 value=4
+  #1247 kind=1280 slot=1 call=113 value=0
+  #1248 kind=1281 slot=1 call=113 value=11
+  #1249 kind=1285 slot=2 call=78 value=0
+  #1250 kind=1280 slot=2 call=78 value=5
+  #1251 kind=1281 slot=2 call=78 value=29
+replay: TOD_SEED=15 cargo test -p tod-sim -- sim::i2::one_action_one_write_across_workers --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 15 --case sim::i2::one_action_one_write_across_workers

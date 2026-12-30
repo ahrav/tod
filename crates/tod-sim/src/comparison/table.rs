@@ -288,7 +288,7 @@ impl<'a> Run<'a> {
         inputs: &[u8],
         passes: [Option<Pass>; 4],
     ) -> Result<Self, Refusal> {
-        rule(dev.manifest.part == PartWord::Dev, "part", "development")?;
+        let rule = stronger(dev)?;
         let inputs = Inputs::read(part, inputs)?;
         let events = &part.manifest.events;
         let rules = [exact(events), grouped(events, &part.evidence)];
@@ -297,7 +297,7 @@ impl<'a> Run<'a> {
         Ok(Self {
             part,
             inputs,
-            rule: stronger(dev),
+            rule,
             arms: rules.into_iter().chain(passes).collect(),
         })
     }

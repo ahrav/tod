@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::extract::{extract, key};
 use super::reports::answers;
-use super::set::{Event, Part, Refusal, refusal};
+use super::set::{Event, MANIFEST, Part, PartWord, Refusal, refusal, rule};
 
 const REPORTED_BYTES: usize = 32_768;
 
@@ -45,7 +45,7 @@ pub fn lines(records: &[Record]) -> String {
 
 #[must_use]
 pub fn exact(events: &[Event]) -> Vec<Record> {
-    answered(events, |event| event.body.clone())
+    answered(events, Event::key)
 }
 
 #[must_use]
@@ -54,17 +54,17 @@ pub fn grouped(events: &[Event], evidence: &BTreeMap<String, Vec<u8>>) -> Vec<Re
     answered(events, group)
 }
 
-fn answered(events: &[Event], group: impl Fn(&Event) -> String) -> Vec<Record> {
-    let (mut by_body, mut by_group) = (BTreeMap::new(), BTreeMap::new());
+fn answered<'a, K: Ord>(events: &'a [Event], group: impl Fn(&'a Event) -> K) -> Vec<Record> {
+    let (mut by_bundle, mut by_group) = (BTreeMap::new(), BTreeMap::new());
     let mut records = Vec::new();
     for event in events {
         let mut record = Record::unanswered(event);
         if event.malformed.is_none() {
-            let group = group(event);
-            let earlier = by_body.get(&event.body).or_else(|| by_group.get(&group));
+            let (own, group) = (event.key(), group(event));
+            let earlier = by_bundle.get(&own).or_else(|| by_group.get(&group));
             record.with = earlier.cloned();
             record.decision = Decision::Repeat;
-            by_body.entry(&event.body).or_insert(event.case.clone());
+            by_bundle.entry(own).or_insert(event.case.clone());
             if record.with.is_none() {
                 record.decision = Decision::New;
                 by_group.insert(group, event.case.clone());
@@ -81,8 +81,8 @@ pub enum Rule {
     B,
 }
 
-#[must_use]
-pub fn stronger(development: &Part) -> Rule {
+pub fn stronger(development: &Part) -> Result<Rule, Refusal> {
+    rule(development.manifest.part == PartWord::Dev, "part", MANIFEST)?;
     let reported = |records: Vec<Record>| -> BTreeSet<_> {
         let labelled = iter::zip(&development.labels.events, records);
         let new = labelled.filter(|(_, record)| record.decision == Decision::New);
@@ -90,11 +90,8 @@ pub fn stronger(development: &Part) -> Rule {
     };
     let events = &development.manifest.events;
     let by_b = reported(grouped(events, &development.evidence));
-    if reported(exact(events)).is_subset(&by_b) {
-        Rule::B
-    } else {
-        Rule::A
-    }
+    let within = reported(exact(events)).is_subset(&by_b);
+    Ok(if within { Rule::B } else { Rule::A })
 }
 
 impl Event {
@@ -115,14 +112,26 @@ struct Handed<'a> {
 }
 
 pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Refusal> {
+    let no_file = |event: &Event| refusal("no-file", &event.case);
+    let extracted = |event: &Event| {
+        let text = part.evidence.get(&event.case);
+        let text = text.ok_or_else(|| no_file(event))?;
+        Ok(extract(&event.build, text))
+    };
+    let answers = answers(part, document)?;
+    let mut ahead = part.manifest.events.iter();
+    let own = ahead.position(|one| one.case == event.case);
+    let own = own.ok_or_else(|| no_file(event))?;
+    for answer in &answers {
+        rule(answer.index < own, "ahead", &answer.record.event)?;
+    }
     let mut left = REPORTED_BYTES;
     let mut reported = Vec::new();
-    for answer in answers(part, document)?.iter().rev() {
+    for answer in answers.iter().rev() {
         if answer.record.decision != Decision::New {
             continue;
         }
-        let earlier = &part.manifest.events[answer.index];
-        let extract = extract(&earlier.build, &part.evidence[&earlier.case]);
+        let extract = extracted(&part.manifest.events[answer.index])?;
         if reported.contains(&extract) {
             continue;
         }
@@ -132,13 +141,11 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         left = rest;
         reported.push(extract);
     }
-    let own = event.invariant().zip(part.evidence.get(&event.case));
-    let (invariant, text) = own.ok_or_else(|| refusal("no-file", &event.case))?;
     let handed = Handed {
         build: &event.build,
         seed: &event.seed,
-        invariant,
-        extract: extract(&event.build, text),
+        invariant: event.invariant().ok_or_else(|| no_file(event))?,
+        extract: extracted(event)?,
         reported,
     };
     Ok(serde_json::to_string(&handed).expect("five texts have a JSON form"))

@@ -12,8 +12,9 @@ pub struct Laid(pub Value);
 impl Laid {
     pub fn sound(part: &str, start: u64, families: [&str; 3]) -> Self {
         let defect = |(id, family): (&str, usize)| {
-            let fix = "end_work keeps the lease";
-            json!({"id": id, "family": families[family], "kind": "own", "severity": "s1", "fix": fix})
+            let (kind, severity) = (["own", "planted"][family % 2], ["s1", "s2", "s3"][family]);
+            json!({"id": id, "family": families[family], "kind": kind, "severity": severity,
+                "fix": "end_work keeps the lease"})
         };
         let defects = [("d1", 0), ("d2", 1), ("d3", 0), ("d4", 2)].map(defect);
         let counts = json!({"agreed": 8, "third": 1, "again": 0});
@@ -104,7 +105,7 @@ pub fn development() -> Laid {
 }
 
 pub fn holdout() -> Laid {
-    Laid::sound("holdout", 1_000, ["f4", "f5", "f6"])
+    Laid::sound("holdout", 1_000, ["f4", "f5", "f9"])
 }
 
 pub fn hash(bytes: &[u8]) -> String {

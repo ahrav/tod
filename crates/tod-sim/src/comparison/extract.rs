@@ -56,6 +56,6 @@ pub fn extract(build: &str, evidence: &[u8]) -> String {
 
 #[must_use]
 pub fn key(extract: &str) -> &str {
-    let last = extract.rfind("\nfaults ").map_or(0, |end| end + 1);
-    &extract[..last]
+    let last = extract.rfind("\nfaults ");
+    last.map_or(extract, |end| &extract[..=end])
 }

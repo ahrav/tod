@@ -106,25 +106,24 @@ struct Item<'a> {
     content: &'a Content<'a>,
 }
 
-#[derive(Serialize)]
-struct Items<'a> {
-    v: u64,
-    reports: Vec<Item<'a>>,
-    causes: Vec<Item<'a>>,
-}
-
 impl Export<'_> {
     #[must_use]
-    pub fn text(&self) -> String {
-        let items = self.0.iter().map(|(item, content)| Item { item, content });
-        let (reports, causes) =
-            items.partition(|item| matches!(item.content, Content::Report { .. }));
-        let items = Items {
-            v: 1,
-            reports,
-            causes,
-        };
-        serde_json::to_string(&items).expect("the items have a JSON form")
+    pub fn reports_text(&self) -> String {
+        self.text("reports", |item| matches!(item, Content::Report { .. }))
+    }
+
+    #[must_use]
+    pub fn causes_text(&self) -> String {
+        self.text("causes", |item| matches!(item, Content::Cause { .. }))
+    }
+
+    fn text(&self, list: &str, holds: fn(&Content<'_>) -> bool) -> String {
+        let items = self.0.iter().filter(|(_, content)| holds(content));
+        let items: Vec<_> = items
+            .map(|(item, content)| Item { item, content })
+            .collect();
+        let items = serde_json::to_string(&items).expect("the items have a JSON form");
+        format!(r#"{{"v":1,"{list}":{items}}}"#)
     }
 }
 

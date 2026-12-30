@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use super::set::{Event, LABELS, Refusal, rule, shape};
+use super::set::{Event, LABELS, Refusal, canonical, rule, shape};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,9 +61,7 @@ pub struct Counts {
 }
 
 fn numbered(id: &str, letter: char) -> bool {
-    let digits = id.strip_prefix(letter).unwrap_or_default();
-    let number: Option<u64> = digits.parse().ok();
-    number.is_some_and(|number| number.to_string() == digits)
+    id.strip_prefix(letter).and_then(canonical).is_some()
 }
 
 impl Labelled {
@@ -99,14 +97,14 @@ impl Labels {
             let made = |word| label.made == Some(word);
             let no_failure = made(Made::Flake) || made(Made::Malformed);
             rule(bare == no_failure, "null-defect", case)?;
-            let marked = event.malformed.is_some();
+            let marked = event.failed().is_none();
             rule(made(Made::Malformed) == marked, "made-malformed", case)?;
             let known = bare || labels.family(label).is_some();
             rule(known, "unknown-defect", case)?;
             let later = !bare && !label.first;
             rule(later || !label.repeat_ok, "repeat-ok", case)?;
             let earlier = events.iter().zip(&labels.events).take(index);
-            let alike = earlier.filter(|(other, _)| other.body == event.body);
+            let alike = earlier.filter(|(other, _)| other.key() == event.key());
             let one_defect = alike.clone().all(|(_, other)| other.defect == label.defect);
             rule(one_defect, "two-defects", case)?;
             let founded = !made(Made::Repeat) || alike.clone().next().is_some();
@@ -115,7 +113,7 @@ impl Labels {
         Ok(labels)
     }
 
-    pub fn family(&self, label: &Labelled) -> Option<&str> {
+    pub(super) fn family(&self, label: &Labelled) -> Option<&str> {
         let defect = self.defects.iter().find(|defect| label.names(defect))?;
         Some(&defect.family)
     }

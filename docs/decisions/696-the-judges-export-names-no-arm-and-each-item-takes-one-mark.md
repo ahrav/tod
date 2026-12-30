@@ -9,8 +9,17 @@ family*, where a mark is meant, is one of the two model families of those seats,
 `docs/properties/triage-comparison.md` at commit `1237a0799044681028d21ced0600587da7ecea65` of the branch
 `tod/tod-1/shape-127`.
 
-**The ruling.** Open. The decision panel rules on the forms below at the ticket's draft, and this paragraph takes the ruling
-with its date. No line lands ahead of it.
+**The ruling.** The decision panel admitted the form as built at commit `72d9fe5ff407` on 30 December 2026 at 07:11 UTC, by two
+votes of two. It admitted five parts: the scoring rules, a defect's outcome, the export, the marks file, and the rule that a
+mark counts where both families give it. Four rules of the host stand with them, and the export's section gives their detail:
+
+1. Both agent arms get their file under one name.
+2. The roots of the passes have neutral names.
+3. The host searches both texts of the export for the part's case ids and for the roots, ahead of any judge.
+4. The host hands out the list `reports` ahead of the list `causes`.
+
+The export as two texts came behind that ruling, by the lead of the run on the same day. It returns to nobody, since no scoring
+rule, no item and no rule on when a mark counts changes.
 
 **The rule.** The program computes what the labels and an arm's records decide: `scores::scores` gives each record's score and
 each defect's outcome. Two families of judging seats mark the rest. `marks::export` gives the items that they mark, in one
@@ -58,8 +67,13 @@ defect. Both arms' scores are of one part at one deadline: the caller holds to t
 
 ## The export
 
-`Export::text` writes one JSON object with no white space between its tokens and no line end: `v`, which is 1, `reports` and
-`causes`. The form is closed at that `v`, as the marks file is, and a change of its members takes another one.
+`Export::reports_text` writes one JSON object with `v`, which is 1, and `reports`. `Export::causes_text` writes one with `v`,
+which is 1, and `causes`. Neither text has white space between its tokens or a line end. Each form is closed at its `v`, as the
+marks file is, and a change of its members takes another one.
+
+**Two texts** stand in the place of the companion's one. A judge marks `reports` with no cause in sight, and no file holds both
+lists ahead of those marks, since no function writes both into one text. The text of the reports also holds no count of the
+causes. The one marks file covers both lists.
 
 | Item | Members, in this order | Stands for |
 |---|---|---|
@@ -83,27 +97,28 @@ file that maps an item to an arm or an event.
 reasons: its members come from the manifest and the labels alone, and A reports each distinct bundle once, so in an export that
 holds A's records the report items are A's reports whatever the other arms did. An id and the order tell nothing either, since
 an id is a hash of the item's own members and the order follows the ids. A cause item tells by its form that C or D wrote it,
-since a rule arm states no cause, and beside it the report item of the same bundle shows that C or D reported that bundle too. A
-cause's text can quote what D alone is handed, the event's extract, which the companion's limit L9 names, or that of an earlier
-report. Its length, and the count of cause items on one bundle or one fix, can lean to an arm. These stay as limits. A cause can
-also quote the path of the session's file, and D's file as this program names it, `<case>.bundle.json`, would tell the arm and
-the event. The export carries a cause's text unchanged, and no function here judges or refuses it.
+since a rule arm states no cause, and beside it the report item of the same bundle shows that C or D reported that bundle too.
+With both lists in sight, a report item with no cause item leans to a rule arm, for the same reason. A cause's text can quote
+what D alone is handed, the event's extract, which the companion's limit L9 names, or that of an earlier report. Its length, and
+the count of cause items on one bundle or one fix, can lean to an arm. These stay as limits. A cause can also quote the path of
+the session's file, and D's file as this program names it, `<case>.bundle.json`, would tell the arm and the event. The export
+carries a cause's text unchanged, and no function here judges or refuses it.
 
-**Two steps of the host.** The campaign's lead ruled on 30 December 2026 that the export's form stands and that the run's host
-takes the two steps below. Each holds by the host's step and by no line of this code. The decision panel's ruling above is on the
-forms, and this one is on the host's steps.
+**The four rules of the host.** The campaign's lead set them on 30 December 2026, and the panel's ruling above admits the form
+with them. Each holds by a step of the host and by no line of this code.
 
-- *The reports first,* in the place of the single handing of the companion's H8. The host hands the seats the rubric and the list
-  `reports`, and the list `causes` once the marks of the reports are final. It cuts both lists from the one text of
-  `Export::text`, and joins the marks of both rounds into the one marks file that `Marks::read` takes. Where the export holds a
-  cause item, a file with the marks of the reports alone is refused with `missing`. The limit L9 says "The mark `actionable` is
-  made with no cause in sight", which this step holds. L9 also leans on two bracket readings, "the reading is printed beside its
-  two brackets", which ticket 697 does not print.
-- *The path of D's file,* in the place of the path that K11 of the specification and the companion's H3 give a session of D. The
-  host hands D's file under the path of the session's own `bundle.json`, as C's is, so no session is given the name
-  `<case>.bundle.json`. That path still holds the root of the pass and the task's id, so a quoted path can tell which causes come
-  from one pass. The host gives the passes' roots neutral names, and it searches the export for the part's case ids and for the
-  roots' paths ahead of the seats' start.
+- *The reports first,* in the place of the single handing of the companion's H8. The host hands the seats the rubric and the text
+  of `Export::reports_text`, and the text of `Export::causes_text` once the marks of the reports are final. It joins the marks of
+  both rounds into the one marks file that `Marks::read` takes. Where the export holds a cause item, a file with the marks of the
+  reports alone is refused with `missing`, so the host checks by a count of ids and families that those marks are whole before it
+  hands out the causes. The limit L9 says "The mark `actionable` is made with no cause in sight", which this rule holds. L9 also
+  leans on two bracket readings, "the reading is printed beside its two brackets", which ticket 697 does not print.
+- *One file name for both agent arms,* in the place of the path that K11 of the specification and the companion's H3 give a
+  session of D. The host hands D's file under the path of the session's own `bundle.json`, as C's is, so no session is given the
+  name `<case>.bundle.json`.
+- *Roots with neutral names.* The path of `bundle.json` still holds the root of the pass and the task's id, so a quoted path can
+  tell which causes come from one pass. A neutral name keeps the root from telling which arm that is.
+- *A search ahead of any judge.* The host searches both texts for the part's case ids and for the roots' paths.
 
 **A cause's text can instruct a judge.** The cause items of every arm and pass stand in one list, so a seat that is handed the
 list reads one text while it marks the others, and that text can steer their marks beside its own. The rubric's sentence "A

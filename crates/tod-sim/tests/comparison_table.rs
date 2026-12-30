@@ -30,17 +30,23 @@ mod comparison {
     use tod_sim::comparison::paired::{Paired, is_rare, ratio_holds};
     use tod_sim::comparison::reports::{Root, records};
     use tod_sim::comparison::scores::{Scores, scores};
-    use tod_sim::comparison::set::{self, Event, Files, Part, Refusal, read};
+    use tod_sim::comparison::set::{Event, Files, Part, Refusal, files, read};
     use tod_sim::comparison::table::{Facts, Inputs, Lines, OnMiss, Pass, Reading, Run};
     use tod_sim::comparison::table::{gate, nearest_rank, part_line, pass_reading};
     use tod_sim::comparison::table::{review_minutes, run_reading};
 
     use crate::bundle_directory::create;
-    use crate::comparison_documents::{delivery, document, root, sealed};
+    use crate::comparison_documents::{delivery, document, enveloped, root, sealed};
     use crate::comparison_part::{self, Laid, development, freeze, hash, put};
 
     fn part(laid: &Laid) -> Part {
         read(&laid.files(), None).expect("a sound part")
+    }
+
+    fn fixture() -> Part {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
+        read(&files(&root).expect("the fixture reads"), None).expect("a whole part")
     }
 
     /// `new+40=lease` answers `new` after 40 ms with the cause `lease`, and an event past the last word reads `none`.
@@ -120,6 +126,17 @@ mod comparison {
         }
     }
 
+    #[test]
+    fn two_events_of_one_time_and_a_sum_at_its_end_are_judged() {
+        let laid = development().with("/manifest/events/1/at_ms", json!(10));
+        let part = part(&laid.with("/labels/events/2/repeat_ok", json!(true)));
+        let read = ["new quiet new", "quiet new new"].map(|own| kinds(&part, &answers(&part, own)));
+        let own = ["useful right useful", "wrong useful useful"];
+        assert_eq!(read, own.map(|own| own.to_owned() + " - - - - - -"));
+        assert!(outcomes(&part, &format!("new+{}", u64::MAX - 10)).is_ok());
+        assert!(outcomes(&part, &format!("new new+{}", u64::MAX)).is_err());
+    }
+
     fn outcomes(part: &Part, words: &str) -> Result<String, Refusal> {
         let records = answers(part, words);
         let scores = scores(part, &records, 100)?;
@@ -156,13 +173,18 @@ mod comparison {
         assert_eq!((refusal.word, &*refusal.place), ("overflow", "dev-0002"));
     }
 
+    fn texts(export: &Export<'_>) -> [String; 2] {
+        [export.reports_text(), export.causes_text()]
+    }
+
     fn marked(export: &Export<'_>, favors: impl Fn(&Value, &str) -> bool) -> Value {
-        let items: Value = serde_json::from_str(&export.text()).expect("one object");
+        let [reports, causes] = texts(export);
         let mut marks = Vec::new();
-        for (list, words) in [
-            ("reports", ["not-actionable", "actionable"]),
-            ("causes", ["unsupported", "supported"]),
+        for (text, list, words) in [
+            (reports, "reports", ["not-actionable", "actionable"]),
+            (causes, "causes", ["unsupported", "supported"]),
         ] {
+            let items: Value = serde_json::from_str(&text).expect("one object");
             for item in items[list].as_array().expect("a list") {
                 for family in ["a", "b"] {
                     let mark = words[usize::from(favors(item, family))];
@@ -220,25 +242,38 @@ mod comparison {
     }
 
     #[test]
+    fn a_critical_miss_is_new_only_where_the_rule_found_the_defect() {
+        let part = part(&development().with("/labels/defects/1/severity", json!("s2")));
+        let [r, x] = ["new none none none new", "none"].map(|words| answers(&part, words));
+        let [r, x] = [&r, &x].map(|list| scores(&part, list, 100).expect("scores"));
+        let [new, s2] = [x.new_critical_misses(&[S1], &r), x.critical_misses(&[S2])];
+        assert_eq!((r.recall(), new.len(), s2.len()), (2, 2, 1));
+    }
+
+    #[test]
     fn the_export_has_equal_bytes_for_every_order_of_the_arms_and_passes() {
-        let part = part(&development());
-        let [a, b] = rule_arms(&part);
         let one = "new=lease quiet none new=lease new none none none new=clock";
+        every_order_gives_equal_bytes(&part(&development()), one);
+        every_order_gives_equal_bytes(&fixture(), &format!("{one} new"));
+    }
+
+    fn every_order_gives_equal_bytes(part: &Part, one: &str) {
+        let [a, b] = rule_arms(part);
         let two = "quiet new none new=clock none none none none new=clock";
-        let passes = [a, b, answers(&part, one), answers(&part, two)];
+        let passes = [a, b, answers(part, one), answers(part, two)];
         let read = |order: [usize; 4]| {
             let arms = order.map(|nth| &*passes[nth]);
-            export(&part, &arms).expect("an export").text()
+            texts(&export(part, &arms).expect("an export"))
         };
-        let text = read([0, 1, 2, 3]);
+        let both = read([0, 1, 2, 3]);
         let orders = (0..256).map(|nth| [nth / 64, nth / 16 % 4, nth / 4 % 4, nth % 4]);
         let orders = orders.filter(|order| BTreeSet::from(*order).len() == 4);
         assert_eq!(orders.clone().count(), 24);
         for order in orders {
-            assert_eq!(read(order), text, "{order:?}");
+            assert_eq!(read(order), both, "{order:?}");
         }
 
-        let items: Value = serde_json::from_str(&text).expect("one object");
+        let items: Value = serde_json::from_str(&both[0]).expect("one object");
         let place = |item: &Value| {
             let [build, seed] = ["build", "seed"].map(|key| &item["bundle"][key]);
             let mut events = part.manifest.events.iter();
@@ -292,15 +327,40 @@ mod comparison {
             cause(1, r#""clock","fix":"end_work keeps the lease""#),
         ]);
         let read = export(&part, &arms.each_ref().map(Vec::as_slice));
-        let text = read.expect("an export").text();
-        let expected = format!(r#"{{"v":1,"reports":[{reports}],"causes":[{causes}]}}"#);
-        assert_eq!(text, expected);
+        let read = texts(&read.expect("an export"));
+        let reports = format!(r#"{{"v":1,"reports":[{reports}]}}"#);
+        let causes = format!(r#"{{"v":1,"causes":[{causes}]}}"#);
+        assert_eq!(read, [reports, causes]);
     }
 
     fn ends<T>(read: impl FnOnce() -> T) -> String {
         let ended = catch_unwind(AssertUnwindSafe(read)).err();
         let message = ended.expect("a panic").downcast::<String>();
         *message.expect("a message")
+    }
+
+    #[test]
+    fn a_redundant_report_and_each_cause_of_one_event_have_items_of_their_own() {
+        let laid = development().with("/labels/defects/0/fix", json!("f".repeat(512)));
+        let mut laid = laid.with("/labels/events/1/repeat_ok", json!(false));
+        let defects = laid.0["labels"]["defects"].as_array_mut();
+        defects.expect("a list").reverse();
+        let part = part(&laid);
+        let [mut c, d] = ["new=lease new new new new", "new=Lease"].map(|own| answers(&part, own));
+        c[1].cause = Some([" ", &"\u{e9}".repeat(2_047), " "].concat());
+        let export = export(&part, &[&c, &d]).expect("an export");
+        let both = texts(&export);
+        assert!(both[1].contains(&json!(c[1].cause).to_string()));
+        let fixes = both.map(|text| text.matches(&"f".repeat(512)).count());
+        assert_eq!(fixes, [2, 3]);
+        let marks = marked(&export, |item, _| item["cause"] != "lease");
+        let marks = intake(&export, &marks).expect("the marks");
+        let [c, d] = [&c, &d].map(|list| scores(&part, list, 100).expect("scores"));
+        let supported = [&c, &d].map(|scores| marks.supported(&scores.rows[0].0));
+        assert_eq!(
+            (supported, marks.accepted(&c)),
+            ([Some(false), Some(true)], 3)
+        );
     }
 
     #[test]
@@ -315,11 +375,12 @@ mod comparison {
         let rows = scores(&part, &beyond, 100).expect("scores").rows;
         let (report, cause) = (rows[1].0, rows[3].0);
         assert!(marks.actionable(&cause));
-        let other: Value = serde_json::from_str(&other.text()).expect("one object");
-        for (ended, list, seed) in [
-            (ends(|| marks.actionable(&report)), "reports", "2"),
-            (ends(|| marks.supported(&cause)), "causes", "3"),
+        let [reports, causes] = texts(&other);
+        for (ended, text, list, seed) in [
+            (ends(|| marks.actionable(&report)), reports, "reports", "2"),
+            (ends(|| marks.supported(&cause)), causes, "causes", "3"),
         ] {
+            let other: Value = serde_json::from_str(&text).expect("one object");
             let mut items = other[list].as_array().expect("a list").iter();
             let item = items.find(|item| item["bundle"]["seed"] == seed);
             let id = item.expect("an item")["item"].as_str().expect("an id");
@@ -365,6 +426,23 @@ mod comparison {
             assert_eq!(refusal.word, word, "{pointer}: {refusal:?}");
             let placed = places.any(|place| place == refusal.place);
             assert!(placed, "{pointer}: {refusal:?}");
+        }
+    }
+
+    #[test]
+    fn each_mark_left_out_and_each_word_outside_the_form_is_refused() {
+        for part in [part(&development()), fixture()] {
+            let records = answers(&part, "new=lease");
+            let export = export(&part, &[&records]).expect("an export");
+            let sound = marked(&export, |_, _| true);
+            for nth in 0..4 {
+                let [mut third, mut mark, mut less] = [(); 3].map(|()| sound.clone());
+                third["marks"][nth]["family"] = json!("c");
+                mark["marks"][nth]["mark"] = json!("c");
+                less["marks"].as_array_mut().expect("a list").remove(nth);
+                let read = |marks| intake(&export, &marks).expect_err("a refusal").word;
+                assert_eq!([third, mark, less].map(read), ["marks", "marks", "missing"]);
+            }
         }
     }
 
@@ -655,6 +733,7 @@ mod comparison {
         }
         let laid = laid.with("/manifest/events/3/at_ms", json!(1_049));
         let laid = laid.with("/manifest/events/3/build", json!("b4"));
+        let laid = laid.with("/labels/defects/1/severity", json!("s1"));
         let laid = laid.with("/labels/defects/3/severity", json!("s2"));
         laid.with("/manifest/shift_ms", json!(1_050)).files()
     }
@@ -814,7 +893,8 @@ mod comparison {
 
     fn entry(held: &dyn Fn(&str) -> Option<OsString>, dev: &Part) -> Result<String, String> {
         if NAMES.iter().all(|name| held(name).is_none()) {
-            let word = gate(dev, None, stronger(dev), false).expect("a word of the gate");
+            let rule = stronger(dev).map_err(|no| no.place)?;
+            let word = gate(dev, None, rule, false).expect("a word of the gate");
             return Ok(format!("{}none {word}\n", part_line(dev)));
         }
         let path = |name| PathBuf::from(held(name).unwrap_or_default());
@@ -829,8 +909,8 @@ mod comparison {
             }
         }
         let freeze = regular(&path("FREEZE")).map_err(said("FREEZE"))?;
-        let files = set::files(&path("HOLDOUT")).map_err(said("HOLDOUT"))?;
-        let part = read(&files, Some((dev, &freeze)));
+        let laid = files(&path("HOLDOUT")).map_err(said("HOLDOUT"))?;
+        let part = read(&laid, Some((dev, &freeze)));
         let part = &part.map_err(said("HOLDOUT by TOD_COMPARISON_FREEZE"))?;
         let ruled = regular(&path("RULED")).map_err(said("RULED"))?;
         Inputs::read(part, &ruled).map_err(said("RULED"))?;
@@ -863,7 +943,7 @@ mod comparison {
         let lines = lines.map_err(said("MARKS by TOD_COMPARISON_HOLDOUT"))?;
         let (name, text) = match marked {
             true => ("costs.jsonl", lines.private),
-            false => ("export.json", run.export().map_err(said("HOLDOUT"))?.text()),
+            false => ("export.json", run.export().map_err(said("HOLDOUT"))?.reports_text()),
         };
         let folder = path("EXPORT").canonicalize().map_err(said("EXPORT"))?;
         let staged = folder.join(format!("{}.new", process::id()));
@@ -882,14 +962,15 @@ mod comparison {
         let first = &part.manifest.events[0];
         let at = kept::Timestamp::from_millis(first.at_ms);
         let scope = ScopeId::mint(at, 1).expect("an id");
-        let (own, made) = (CompartmentId::of(scope), ContentHash::of(b"made"));
+        let (own, sent) = (CompartmentId::of(scope), enveloped(first));
         let arrival = delivery(part, &first.case)["event"].take();
         let id = arrival.as_str().expect("a text").parse().expect("an id");
         let source = kept::SourceId::new("made").expect("a name");
         let key = kept::DeliveryKey::new(&first.case).expect("a key");
         let key = kept::DeliveryId::new(source, key);
         let kind = kept::EventKind::new("made").expect("a kind");
-        let event = kept::Event::new(id, key, kind, made, scope, own, at);
+        let sent = ContentHash::of(sent.as_bytes());
+        let event = kept::Event::new(id, key, kind, sent, scope, own, at);
         let id = kept::NoteId::mint(at, 5).expect("an id");
         let alert = ContentHash::of(AlertKind::Budget.text().as_bytes());
         let note = kept::Note::new(id, alert, scope, own, at);
@@ -900,19 +981,13 @@ mod comparison {
 
     #[test]
     fn the_entry() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = root.join("../../fixtures/triage-comparison/v1");
-        let files = root.exists().then(|| set::files(&root));
-        let files = files.map(|files| files.expect("the fixture reads"));
-        let fixture = files.map(|files| read(&files, None).expect("a whole part"));
         let prefix = "TOD_COMPARISON_";
         let names = env::vars_os().filter_map(|(name, _)| name.into_string().ok());
         let names = names.filter_map(|name| name.strip_prefix(prefix).map(str::to_owned));
         let names: Vec<String> = names.collect();
         let known = |name: &String| NAMES.contains(&&**name);
         assert!(names.iter().all(known), "{names:?}");
-        assert!(fixture.is_some() || names.is_empty(), "no development part");
-        let dev = fixture.unwrap_or_else(dev);
+        let dev = fixture();
         let lines = entry(&|name| env::var_os(format!("{prefix}{name}")), &dev).expect("the lines");
         print!("{lines}");
         let expected = part_line(&dev) + "none dev-part\n";

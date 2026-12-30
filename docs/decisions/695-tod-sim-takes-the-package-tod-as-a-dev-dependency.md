@@ -8,7 +8,9 @@ package `tod`.
 **The rule.** `crates/tod-sim/Cargo.toml` holds `tod = { path = "../tod" }` under `[dev-dependencies]` and names no
 feature. Its first user is the test target `comparison_arms`, which calls `tod::triage::route::route`,
 `tod::stores::create` and `tod::stores::open_as_found`, and mounts four support files of `crates/tod/tests/p7/` by path.
-Through `world.rs`, one of the four, it also takes `crates/tod-kernel/tests/support/script.rs`. No file under
+Through `world.rs`, one of the four, it also takes `crates/tod-kernel/tests/support/script.rs`, and through `peer.rs` the
+bytes of `crates/tod/goal/triage.md`, which that file compares with the prompt that a session is handed. The four files
+themselves call `tod::link`, `tod::peer`, `tod::session`, `tod::serve::run` and `tod::triage`. No file under
 `crates/tod-sim/src/` names the package `tod`: the reads of a root take a `&dyn RecordStore` of the core.
 
 **The landed sentence on the crate's dependencies.** `694-the-frozen-set-of-the-triage-comparison-is-read-whole-or-ref.md`
