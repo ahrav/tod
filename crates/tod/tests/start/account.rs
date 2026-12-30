@@ -212,3 +212,27 @@ fn a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body() {
     }
     service.finish();
 }
+
+#[test]
+fn a_project_s_name_and_an_id_count_to_each_letter_and_space_and_its_lines_are_counted_by_class() {
+    let name = format!("Acme/{}", "Alpha-".repeat(16));
+    let service = Service::new("account-letters");
+    let bodies = [bundle(" Id ", 1), envelope("mail", " Id ", "1")];
+    let phases = vec![posts(&bodies.map(|body| (FIRST, body)))];
+    service.served("fixed", &format!("{name}:5000000000:first"), phases);
+    let [own, trimmed] = [" Id ", "Id"].map(|id| line(id, Some(&name)));
+    let [bundled, mailed] = ["dst", "mail"].map(|feed| with(&own, "feed", feed));
+    let rows = ["line=2 class=unbound", "line=3 class=absent"].map(str::to_owned);
+    let counts = "tod check: ids=3 hashed=0 absent=1 spooled=0 unbound=1 open=0 halted=0 \
+                  published=0 cancelled=0 other=0 done=1\n";
+    let ended = (Some(1), rows.to_vec(), counts.to_owned());
+    assert_eq!(told(&service, &[&bundled, &mailed, &trimmed]), ended);
+    let further = line(" Id ", Some(&format!("{name}x")));
+    unjudged(&service, &[&own, &further], "a project of the record");
+    for spaced in [format!(" {name}"), format!("{name} ")] {
+        let line = line(" Id ", Some(&spaced));
+        let refused = "tod check: the record: line 1: project\n".to_owned();
+        assert_eq!(told(&service, &[&line]), (Some(2), Vec::new(), refused));
+    }
+    service.finish();
+}
