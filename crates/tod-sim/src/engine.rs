@@ -96,9 +96,9 @@ struct Flight {
     completion_pending: bool,
     /// `first_reads` holds each `Key` that `credits` in `Run::reading` accepted as the sole row key of a `Reading`.
     first_reads: BTreeSet<Key>,
-    /// `refused` counts the port calls of a `Bind` or a `Dispatch` that started in the liveness phase while
-    /// `stands_moved` returned `true`. An applied commit of the verb sets `refused` to `None`.
-    refused: Option<u32>,
+    /// `refused_calls` counts the port calls of a `Bind` or a `Dispatch` that started in the liveness phase while
+    /// `stands_moved` returned `true`. An applied commit of the verb sets `refused_calls` to `None`.
+    refused_calls: Option<u32>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -293,7 +293,7 @@ struct Core {
     /// `Run::fail_at_bound` adds
     /// `rung_credit` to the run's cap; the liveness phase retains its own bound.
     rung_credit: u32,
-    /// `refused_calls` accumulates `Flight::refused` from flights that `end` removes, treating `None` as zero and
+    /// `refused_calls` accumulates `Flight::refused_calls` from flights that `end` removes, treating `None` as zero and
     /// saturating at `u32::MAX`.
     refused_calls: u32,
     passed_claims: [BTreeMap<TaskId, u32>; 2],
@@ -412,7 +412,7 @@ impl Core {
     }
 
     fn refused(&self) -> u32 {
-        let flights = self.flights.values().filter_map(|flight| flight.refused);
+        let flights = self.flights.values().filter_map(|f| f.refused_calls);
         flights.fold(self.refused_calls, u32::saturating_add)
     }
 
@@ -848,7 +848,8 @@ impl Run {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
             let refused = core.refused();
             let planned = self.planned_bound;
-            let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
+            let tasked = !self.expected.tasks.is_empty();
+            let adds_intake = tasked && intake > 0;
             clipped[0] = false;
             guarded[0] = None;
             let terms = match (adds_intake, liveness) {
@@ -860,7 +861,7 @@ impl Run {
                     " {planned} planned, {intake} for the intake of its arrivals and {liveness} for the passes of its workers,"
                 ),
                 (false, _) => {
-                    let rest = bound.saturating_sub(liveness).saturating_sub(refused);
+                    let rest = core.intake_cost.bound(planned, tasked);
                     let term = if rest == planned {
                         "planned"
                     } else {
@@ -1930,7 +1931,7 @@ impl Engine for Run {
             let phase = core.phase_index();
             core.spent[phase] = core.spent[phase].saturating_add(1);
             if let Some(flight) = core.flights.get_mut(&slot) {
-                flight.refused = flight.refused.map(|calls| calls.saturating_add(1));
+                flight.refused_calls = flight.refused_calls.map(|calls| calls.saturating_add(1));
             }
             if bounded {
                 // Once the fault phase's spent and silent counts total at least FAULT_BOUND, each fault-phase
@@ -2260,7 +2261,7 @@ impl Engine for Run {
             };
             flight.has_applied |= applied;
             if applied {
-                flight.refused = None;
+                flight.refused_calls = None;
             }
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
             let mut sent = false;
@@ -2390,7 +2391,7 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let refused = matches!(verb, Verb::Bind(_) | Verb::Dispatch(_))
+        let counted = matches!(verb, Verb::Bind(_) | Verb::Dispatch(_))
             && self.in_liveness()
             && self.stands_moved();
         let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
@@ -2433,7 +2434,7 @@ impl Engine for Run {
             marked: None,
             completion_pending,
             first_reads: BTreeSet::new(),
-            refused: refused.then_some(0),
+            refused_calls: counted.then_some(0),
         };
         core.flights.insert(slot, flight);
     }
@@ -2467,8 +2468,8 @@ impl Engine for Run {
                 core.probed_failures = core.probed_failures.wrapping_add(1);
             }
             let flight = core.flights.remove(&slot);
-            let refused = flight.as_ref().and_then(|flight| flight.refused);
-            core.refused_calls = core.refused_calls.saturating_add(refused.unwrap_or(0));
+            let counted = flight.as_ref().and_then(|flight| flight.refused_calls);
+            core.refused_calls = core.refused_calls.saturating_add(counted.unwrap_or(0));
             core.acks.ended(slot);
             if core
                 .stale

@@ -19,8 +19,8 @@ none of these calls.
 
 **The first term.** `Run::start` asks `Run::stands_moved` at the start mark of each `bind` and `dispatch` of the liveness
 phase. The question reads the host's scope rows and makes no port call. The fixture's list of destinations is at the
-engine's hand, so a narrowed row counts beside a paused one. Where a row is moved, `Flight::refused` counts the verb's port
-calls as they are made. An applied commit of the verb drops its count, and the end mark adds what is left to
+engine's hand, so a narrowed row counts beside a paused one. Where a row is moved, `Flight::refused_calls` counts the verb's
+port calls as they are made. An applied commit of the verb drops its count, and the end mark adds what is left to
 `Core::refused_calls`. `Run::phase_bound` adds both, so a refused verb never meets the bound in its middle.
 
 - The run's cap gains nothing by it, and `credit[1]`, which both budgets hold, takes no part in it. A verb that is refused
@@ -124,9 +124,11 @@ another, and a step that plans up to eight times still counts each read past the
 
 - `a_verb_that_a_moved_row_refuses_raises_the_liveness_phase_s_bound_by_its_calls`: a held `bind` adds 4 and a denied
   `dispatch` 10, and in the fault phase neither adds a call; a `dispatch` under a lost lease with no moved row and a `bind`
-  that commits beside narrowed rows add none; a `dispatch` that starts 5 calls under the bound ends denied; and the text at
-  the raised bound of 80 keeps the figures of the plan and the passes and names the 24 calls.
-- `a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap`: at 1,200 calls.
+  that commits beside narrowed rows add none, and neither do 43 reads inside a verb of another kind beside those rows; a
+  `dispatch` that starts 5 calls under the bound ends denied; and the text at the raised bound of 80 keeps the figures of
+  the plan and the passes and names the 24 calls.
+- `a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap`: at 1,200 calls, with the scopes of both sources paused and
+  the root as the fixture laid it, so one moved row among several is enough.
 - `a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s_row`: 63 with the oracle off and on and
   where the step plans twice, 0 for a step of 62, and 1 for a finish of 63 that reads one intent's row by key and the task's
   one operation by page. The `bind` and the `dispatch` ahead of each step add none, and the phase's bound stays.

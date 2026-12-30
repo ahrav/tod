@@ -728,7 +728,8 @@ fn a_verb_that_a_moved_row_refuses_raises_the_liveness_phase_s_bound_by_its_call
             did: PassKind::Started,
         });
         let ports = wrappers(&cell, ctx, SlotId(0));
-        (run.spent() + 5..run.liveness_bound()).for_each(|_| read_row(&ports, &Key::Event(event)));
+        let fill = (run.spent() + 5..run.liveness_bound()).map(|_| Key::Event(event));
+        read_rows(ctx, &ports, &fill.collect::<Vec<_>>());
         assert_eq!(send(ctx, &lease, id), denied, "5 calls under the bound");
         scan_to_the_cap(&ports);
         Ok(Did::Idle)
@@ -745,7 +746,7 @@ fn a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap() {
     let role = script(move |ctx| {
         if ctx.phase() == Phase::Liveness {
             let event = open_work(ctx).0;
-            edit_scopes(ctx, |scope| scope.paused_at = Some(scope.created_at));
+            edit_scopes(ctx, |s| s.paused_at = s.parent.map(|_| s.created_at));
             let binds = 0..RUN_BOUND;
             let _ = binds.take_while(|_| bind(ctx, event).is_ok()).count();
         }
@@ -788,8 +789,7 @@ fn a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s
             scan_to_the_cap(&wrappers(&cell, ctx, SlotId(0)));
             Ok(Did::Acted)
         });
-        let setup = scenario(vec![vec![role]], vec![]);
-        let (report, _) = execute(setup, CASE, 0, oracle, hooks);
+        let (report, _) = execute(scenario(vec![vec![role]], vec![]), CASE, 0, oracle, hooks);
         assert_eq!(credit(report), credited, "{calls} calls, {oracle:?}");
     }
 }
