@@ -12482,8 +12482,8 @@ mod the_status_judges_a_root_as_a_start_does {
 
         const LATE: &[u8] = b"a payload behind the copy";
 
-        fn at_the_first_range(file: &File, _: u64, _: u64) -> io::Result<()> {
-            if CUT.with_borrow(Option::is_none) {
+        fn at_the_first_range(file: &File, _: u64, length: u64) -> io::Result<()> {
+            if length > 1 && CUT.with_borrow(Option::is_none) {
                 CUT.set(Some(Image::of(&advised(file)?)));
             }
             Ok(())
@@ -12562,6 +12562,42 @@ mod the_status_judges_a_root_as_a_start_does {
                 Image([stands, log, index]).lay(&main);
                 reads_every_payload(case, &main, &[&long(), LATE]);
             }
+        }
+
+        #[test]
+        fn s20_a_start_over_a_later_range_without_an_earlier_one_reads_every_event() {
+            for (name, last) in [("unsynced-copy-odd", false), ("unsynced-copy-last", true)] {
+                let (case, main, [before, _, cut]) = copied(name);
+                let [whole, log, index] = cut.0;
+                let [mut old, ..] = before.0;
+                old.resize(whole.len(), 0);
+                let ranges = whole.len().div_ceil(1 << 18);
+                let kept = |n: usize| if last { n + 1 == ranges } else { n % 2 == 1 };
+                let mut stands = old.clone();
+                let mut away = 0;
+                for n in 0..ranges {
+                    let range = n << 18..((n + 1) << 18).min(whole.len());
+                    let differs = old[range.clone()] != whole[range.clone()];
+                    if kept(n) {
+                        assert!(differs && away > 0, "{name}: range {n} behind one away");
+                        stands[range.clone()].copy_from_slice(&whole[range]);
+                    } else {
+                        away += usize::from(differs);
+                    }
+                }
+                holds(&main, &stands, &log);
+                Image([stands, log, index]).lay(&main);
+                reads_every_payload(case, &main, &[&long(), LATE]);
+            }
+        }
+
+        #[test]
+        fn s20_a_start_over_the_whole_copy_beside_the_word_reads_every_event() {
+            let (case, main, [_, _, cut]) = copied("unsynced-copy-whole");
+            assert_eq!(cut.0[2][132..136], 1_u32.to_ne_bytes(), "the word");
+            holds(&main, &cut.0[0], &cut.0[1]);
+            cut.lay(&main);
+            reads_every_payload(case, &main, &[&long(), LATE]);
         }
 
         #[test]

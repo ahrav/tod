@@ -9,6 +9,9 @@ thread_local! {
     static RANGES: RefCell<Vec<(i64, i64, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
+// SAFETY: the signature equals the C prototype of `sync_file_range`. The definition replaces the system's call for this
+// test binary alone, whose assertions read the recorded calls. A case that needs real writeback belongs in another
+// test target.
 #[unsafe(export_name = "sync_file_range")]
 extern "C" fn recorded(_: libc::c_int, at: i64, length: i64, flags: libc::c_uint) -> libc::c_int {
     RANGES.with_borrow_mut(|ranges| ranges.push((at, length, flags)));

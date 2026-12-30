@@ -1,11 +1,12 @@
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::time::Duration;
 
 use rusqlite::Connection;
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::PortErrorKind::{self, OutcomeUnknown, Unavailable};
 
 use crate::error::{Failure, Fault};
 use crate::file::{open_file, sidecar};
@@ -19,14 +20,16 @@ pub(crate) const LONG: i64 = 4_096;
 pub(crate) const AGAIN: i64 = 1_024;
 pub(crate) const RANGE: u64 = 1 << 18;
 pub(crate) const SLICE: Duration = Duration::from_millis(10);
+pub(crate) const PAST: u64 = 1 << 62;
+
+type Sync = fn(&File) -> std::io::Result<()>;
 
 pub(crate) struct Slices {
     /// `prepared` begins a read transaction on this connection. Any connection holding a read mark above 0 blocks SQLite
     /// from restarting the log.
     _reader: Connection,
-    sync: fn(&File) -> std::io::Result<()>,
-    at: u64,
-    failed: bool,
+    sync: Cell<Option<Sync>>,
+    at: Cell<u64>,
 }
 
 impl FsBlobStore {
@@ -36,9 +39,8 @@ impl FsBlobStore {
         };
         entry.slices = Some(Slices {
             _reader: reader,
-            sync: self.sync,
-            at: 0,
-            failed: false,
+            sync: Cell::new(Some(self.sync)),
+            at: Cell::new(0),
         });
         let (level, wait) = (self.durability.synchronous(), entry.wait);
         let connection = &mut entry.connection;
@@ -48,42 +50,60 @@ impl FsBlobStore {
         let restored = connection
             .execute_batch(&format!("PRAGMA synchronous = {level}"))
             .and_then(|()| connection.query_one("PRAGMA synchronous", [], |row| row.get(0)));
-        let fault = match (copied, restored) {
-            (Err(error), _) if !busy_class(&error) => Fault::engine(COPY, &error),
-            (_, Err(error)) => Fault::engine(COPY, &error),
-            (_, Ok(read)) if level != read => Fault::other(COPY),
-            (Ok(Pass::Whole(..)), _) => return Ok(true),
-            _ if entry.mark() != Some(ahead) => Fault::other(COPY),
-            _ => return entry.cleared(PortErrorKind::OutcomeUnknown).map(|()| true),
-        };
-        Err(entry.unsynced(fault, PortErrorKind::OutcomeUnknown))
+        let whole = judged(copied, restored, level, || entry.mark() == Some(ahead));
+        if !whole.map_err(|fault| entry.unsynced(fault, OutcomeUnknown))? {
+            entry.cleared(OutcomeUnknown)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn slice(&self, entry: &mut Compartment) -> Result<bool, Failure> {
         let began = (self.clock)();
-        let main = entry.share.as_ref().and_then(|share| share.2.as_ref());
-        let mut ranged = || -> std::io::Result<bool> {
-            let (Some(slices), Some(main), Some(range)) = (&mut entry.slices, main, self.range)
-            else {
+        let run = || -> std::io::Result<bool> {
+            let (Some((_, main, at)), Some(range)) = (entry.round(), self.range) else {
                 return Ok(false);
             };
             let length = main.metadata()?.len();
-            while slices.at < length {
-                range(main, slices.at, RANGE)?;
-                slices.at += RANGE;
+            while at.get() < length {
+                range(main, at.get(), RANGE)?;
+                at.set(at.get() + RANGE);
                 if (self.clock)().saturating_duration_since(began) >= SLICE {
                     break;
                 }
             }
-            Ok(slices.at < length)
+            Ok(at.get() < length)
         };
-        let left = ranged().map_err(|error| {
-            entry.unsynced(Fault::io(COPY, &error), PortErrorKind::OutcomeUnknown)
-        })?;
+        let left =
+            run().map_err(|error| entry.unsynced(Fault::io(COPY, &error), OutcomeUnknown))?;
         if !left {
-            entry.settled(PortErrorKind::OutcomeUnknown)?;
+            entry.settled(OutcomeUnknown)?;
         }
         Ok(left)
+    }
+
+    pub(crate) fn intact(&self, entry: &Compartment) -> Result<(), Failure> {
+        let told = match (entry.round(), self.range) {
+            _ if entry.slices.is_none() => return Ok(()),
+            (Some((_, main, _)), Some(range)) => range(main, PAST, 1),
+            (Some((sync, main, _)), None) => sync(main),
+            _ => Err(ErrorKind::Other.into()),
+        };
+        told.map_err(|error| entry.unsynced(Fault::io(COPY, &error), Unavailable))
+    }
+}
+
+pub(crate) fn judged(
+    copied: rusqlite::Result<Pass>,
+    restored: rusqlite::Result<i64>,
+    level: i64,
+    unmoved: impl FnOnce() -> bool,
+) -> Result<bool, Fault> {
+    match (copied, restored) {
+        (Err(error), _) if !busy_class(&error) => Err(Fault::engine(COPY, &error)),
+        (_, Err(error)) => Err(Fault::engine(COPY, &error)),
+        (Ok(Pass::Whole(..)), Ok(read)) if level == read => Ok(true),
+        (_, Ok(read)) if level == read && unmoved() => Ok(false),
+        _ => Err(Fault::other(COPY)),
     }
 }
 
@@ -91,51 +111,50 @@ impl Compartment {
     fn prepared(&mut self) -> Option<(Connection, [u8; 4])> {
         self.share.as_mut()?.main(&self.path)?;
         let reader = open_file(&self.path).ok()?;
-        reader
-            .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
-            .and_then(|_| reader.execute_batch("BEGIN; SELECT id FROM meta"))
-            .ok()?;
+        reader.set_db_config(NO_CHECKPOINT_ON_CLOSE, true).ok()?;
+        reader.execute_batch("BEGIN; SELECT id FROM meta").ok()?;
         self.share.as_mut()?.main(&self.path)?;
         let ahead = self.mark()?;
-        (self.word(Some(1)) == Some(1)).then_some((reader, ahead))
+        self.set_word(1).map(|()| (reader, ahead))
     }
 
     fn mark(&self) -> Option<[u8; 4]> {
-        self.header()?[96..].try_into().ok()
+        self.header()?[96..100].try_into().ok()
     }
 
-    pub(crate) fn header(&self) -> Option<[u8; 100]> {
+    pub(crate) fn header(&self) -> Option<[u8; 136]> {
         self.share.as_ref()?.header(&sidecar(&self.path, "-shm"))
     }
 
-    pub(crate) fn word(&self, write: Option<u32>) -> Option<u32> {
+    fn set_word(&self, word: u32) -> Option<()> {
         let share = self.share.as_ref()?;
-        share.word(&sidecar(&self.path, "-shm"), write)
+        share.set_word(&sidecar(&self.path, "-shm"), word)
+    }
+
+    fn round(&self) -> Option<(Sync, &File, &Cell<u64>)> {
+        let (slices, share) = self.slices.as_ref().zip(self.share.as_ref())?;
+        Some((slices.sync.get()?, share.2.as_ref()?, &slices.at))
     }
 
     pub(crate) fn settled(&mut self, kind: PortErrorKind) -> Result<(), Failure> {
-        let Some(slices) = self.slices.as_ref().filter(|slices| !slices.failed) else {
+        let Some((sync, main, _)) = self.round() else {
             return Ok(());
         };
-        let main = self.share.as_ref().and_then(|share| share.2.as_ref());
-        let main = main.ok_or_else(|| ErrorKind::NotFound.into());
-        if let Err(error) = main.and_then(slices.sync) {
-            return Err(self.unsynced(Fault::io(COPY, &error), kind));
-        }
+        sync(main).map_err(|error| self.unsynced(Fault::io(COPY, &error), kind))?;
         self.cleared(kind)
     }
 
     fn cleared(&mut self, kind: PortErrorKind) -> Result<(), Failure> {
-        if self.word(Some(0)) != Some(0) {
+        if self.set_word(0).is_none() {
             return Err(self.unsynced(Fault::other(COPY), kind));
         }
         self.slices = None;
         Ok(())
     }
 
-    fn unsynced(&mut self, fault: Fault, kind: PortErrorKind) -> Failure {
-        if let Some(slices) = &mut self.slices {
-            slices.failed = true;
+    fn unsynced(&self, fault: Fault, kind: PortErrorKind) -> Failure {
+        if let Some(slices) = &self.slices {
+            slices.sync.set(None);
         }
         drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         fault.quarantine(kind)
@@ -144,6 +163,6 @@ impl Compartment {
 
 impl Drop for Compartment {
     fn drop(&mut self) {
-        drop(self.settled(PortErrorKind::Unavailable));
+        drop(self.settled(Unavailable));
     }
 }

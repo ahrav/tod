@@ -877,7 +877,7 @@ impl Share {
     /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
     /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
     /// `STRAYS` and returns `None`.
-    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
+    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 136]> {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
         let named = fs::symlink_metadata(index).ok();
@@ -897,41 +897,35 @@ impl Share {
             }
             entry.retired.extend(entry.descriptor.replace(opened));
         }
-        let mut header = [0; 100];
+        let mut header = [0; 136];
         let descriptor = entry.descriptor.as_ref()?;
         descriptor.read_exact_at(&mut header, 0).ok()?;
         Some(header)
     }
 
-    pub(crate) fn word(&self, index: &Path, write: Option<u32>) -> Option<u32> {
+    pub(crate) fn set_word(&self, index: &Path, word: u32) -> Option<()> {
         self.header(index)?;
         let list = indexes();
         let entry = list.iter().find(|entry| entry.file == self.0)?;
         let held = entry.descriptor.as_ref()?;
-        let read = || {
-            let mut word = [0; 4];
-            held.read_exact_at(&mut word, WORD).ok()?;
-            Some(u32::from_ne_bytes(word))
-        };
-        if let Some(word) = write {
-            if word > 0 && read()? > 0 {
-                return None;
-            }
-            held.write_all_at(&word.to_ne_bytes(), WORD).ok()?;
+        let mut stands = [0; 4];
+        held.read_exact_at(&mut stands, WORD).ok()?;
+        if word > 0 && stands != [0; 4] {
+            return None;
         }
-        read()
+        held.write_all_at(&word.to_ne_bytes(), WORD).ok()?;
+        held.read_exact_at(&mut stands, WORD).ok()?;
+        (stands == word.to_ne_bytes()).then_some(())
     }
 
     pub(crate) fn main(&mut self, path: &Path) -> Option<()> {
-        let same = |found: Metadata| (found.dev(), found.ino()) == self.0;
-        if !fs::symlink_metadata(path).is_ok_and(same) {
-            return None;
-        }
+        let same = |found: &Metadata| (found.dev(), found.ino()) == self.0;
+        fs::symlink_metadata(path).ok().filter(same)?;
         if self.2.is_none() {
             let mut options = File::options();
             let options = options.read(true).custom_flags(READ_FLAGS);
             let opened = options.open(path).ok()?;
-            if !opened.metadata().is_ok_and(same) {
+            if opened.metadata().ok().filter(same).is_none() {
                 strays(&mut indexes()).push(opened);
                 return None;
             }

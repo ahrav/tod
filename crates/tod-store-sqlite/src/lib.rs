@@ -1756,7 +1756,7 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
 /// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
 /// index, differing header copies, or salts from another log.
 /// Those cases yield `false`. After a successful header read with matching copies and salts, the third value reports
-/// whether the native-endian `u32` at byte 132 is nonzero.
+/// whether the native-endian `u32` at byte 132 is nonzero. A nonzero value marks a log copy awaiting sync.
 fn index_counts(
     index: &Path,
     named: Option<&fs::Metadata>,

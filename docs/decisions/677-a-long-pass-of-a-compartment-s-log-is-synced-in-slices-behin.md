@@ -38,6 +38,12 @@ read* is the transaction of a second connection that holds the log's end, and *a
    until 10 ms have passed. Behind the last range the handle syncs the file, clears the word and then ends the read. Where
    1,024 uncopied frames or more then stand in the log, the copy runs again behind a new read. Else the landed pass runs,
    with its own syncs. A store that was handed no range function syncs the file in one step at its first slice.
+   While the copy stands unsynced the engine reads copied pages from the main file, and the system can drop a page whose
+   write failed. So behind the last read of a put's transaction and ahead of its COMMIT, and behind the statement of each
+   read, the handle asks whether the system has told its descriptor of a failed write. It asks by the range function, with
+   one byte at 2^62, where no page lies, so the call writes nothing. A store with no range function asks by its sync. The
+   system records the error ahead of the page's drop, so an answer behind the read covers every page that the read took.
+   An error turns the put back with no frame in the log, and the put or the read ends by rule 7.
 4. **From half on a pass truncates.** The pass behind a commit takes the truncating statement where the log's file
    held half the bound or more ahead of the write, and the full statement below. The handle reads the file's length and no
    count of live frames. A full pass keeps that length, so behind one long log the note would put nothing off in any
@@ -52,14 +58,23 @@ read* is the transaction of a second connection that holds the log's end, and *a
    counts every frame of the copy. A sync there would prove nothing, since the system reports a failed write once, to a
    descriptor that is gone. A commit there would start the log anew. Once the other process has ended with the log in
    place, the next first open makes the index anew and the first use copies every frame again.
+   The word is read ahead of the step's transaction and once more behind its `BEGIN IMMEDIATE`, since another handle can
+   set it and copy every frame while the step waits for that lock. While the step holds the lock no copy of this crate
+   passes. A copy that the lock turns away sets the word for a moment, so the step can answer this refusal once with no copy
+   standing, and a later call goes on. A step that ends with a failure over a word that is set or does not read leaves the
+   close with no checkpoint.
+   A retry on the refused handle goes on where the setter syncs its copy and clears the word. Where the setter ended with
+   the word set, the refused handle's own connection keeps the index too: every connection of the file, that one included,
+   has to end with the log in place before an open makes the index anew.
    A word that does not read beside a log that holds bytes ends the first use as an index that does not read ends it: the
    refusal of `compare the log with the engine's index`, with the quarantine, ahead of any write. The close's checkpoint is
    held off ahead of the step's first statement. Beside an empty log the word is not read.
-7. **Failures.** A copy, a range or a sync of the file that fails, a held or busy answer of a copy over a mark that moved, a
-   level that does not read back and a word that does not clear each quarantine the handle at the step
-   `copy the compartment's log`. The put answers `OutcomeUnknown` behind a commit and `Unavailable` at the bound. The close
-   of that connection runs no checkpoint. From then on the handle keeps
-   the read to its end, clears no word of that compartment and runs no further sync of its main file. The handle's other
+7. **Failures.** A copy, a range or a sync of the file that fails, a failed write that the question of rule 3 finds, a held
+   or busy answer of a copy over a mark that moved, a level that does not read back and a word that does not clear each
+   quarantine the handle at the step `copy the compartment's log`. The put answers `OutcomeUnknown` behind a commit and
+   `Unavailable` ahead of one. The close of that connection runs no checkpoint. From then on the handle keeps the read to
+   its end, clears no word of that compartment, runs no further sync of its main file and answers each read of it with
+   `Unavailable`, since the system tells an error once. The handle's other
    compartments close as entry 292 has it, each by its own descriptor.
 8. **The start's reads.** `read_pair` and `read_held` read the word beside the index's counts, under the counts' own
    conditions: two equal copies of the header, and the log's salts. A word above 0 is set.
@@ -136,7 +151,11 @@ The landed entries keep their bytes. Each sentence is quoted whole.
 | The same entry: "A failed sync of the compartment's file inside the pass is such an error: the engine returns it ahead of the mark's store, so the mark stands where it stood and the log keeps every frame; a caller's progress handler that turns it into an interrupt hides it, as "The answers" above states." | It holds for a pass with its own sync. Behind a failed range or sync of a slice the mark stands past the frames of the copy, and the log keeps every frame by the read, by the held close and by the word. |
 | `38-two-durability-modes.md`: "`Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one log sync for each new payload, beside the header syncs of a log restart and the syncs of each checkpoint." | The handle's connection stands at `synchronous=OFF` for the statement of a copy alone, with no transaction open, and each commit runs at `FULL`. A checkpoint of a copy runs no sync, and the handle syncs the main file itself. The second connection holds the read and writes nothing. |
 | The same entry: "Each connection's setting is set and read back when its compartment's file opens." | It is set and read back behind each copy too. |
-| The same entry: "The promise also needs every connection that writes or checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds, lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that only read, since the engine checkpoints and removes the log at that close; a write or a checkpoint at a lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers (the third delta round's C20)." | It holds for every connection but the handle's own at its copy, whose frames the read, the word and the later sync of the main file cover. Beside a copy that a kill left unsynced a peer at the store's level is not enough: the first limit below. |
+| The same entry: "The promise also needs every connection that writes or checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds, lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that only read, since the engine checkpoints and removes the log at that close; a write or a checkpoint at a lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers (the third delta round's C20)." | It holds for every connection but the handle's own at its copy, whose frames the read, the word and the later sync of the main file cover. Beside a copy that a kill left unsynced a peer at the store's level is not enough: the first three limits below. |
+| `38-two-durability-modes.md`: "The log is the one engine file the adapter opens beside the engine, since the engine holds its locks on the database file and the shared-memory index, and closing any descriptor of a file releases every POSIX lock the process holds on it; the repair of a log's or an index's mode at open works by path, as "The engine files stand at 0600 whatever the umask" states." | `348-a-handle-s-first-use-compares-the-log-with-the-engine-s-inde.md` narrowed it to the log and a read of the index. The adapter now opens the index for reading and writing, and the main file for reading. The cost is one descriptor of the main file for each handle that prepared a copy of the compartment. It serves the handle's later rounds and stays open behind the handle's end until the file's last `Share` drops. The repair by path stands. |
+| `38-the-quarantine-and-its-results.md`: "Every later put on it, into any compartment, returns `Unavailable` before any engine or filesystem call, for good, and the handle keeps the first error as its fault; `get` still answers and returns what other handles and processes put later; the detail of a quarantined put names the quarantine and the first fault." | A `get` of the compartment whose copy failed answers `Unavailable`, by rule 7. A `get` of any other compartment still answers, and the rest stands. |
+| `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`: "From then on the quarantine holds as "The quarantine and its results" has it: every later put, into any compartment, answers `Unavailable` ahead of any engine call, `get` still answers, and `fault()` names the step." | The same, for a copy. Behind a failed pass with its own sync the sentence stands. |
+| `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`: "`crates/tod-host-os` holds a module `cache` with three public functions." | `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md` counts a fourth, `lock_index`. `sync_range` is a fifth. |
 | `600-a-blob-compartment-puts-off-the-copy-of-its-log-while-arriva.md`, rule 3: "At a due reading inside the window `copy` runs no pass and answers as it answers a reading that is not due." | It holds below half. From half on, on a store of `Durability::Full`, the due pass runs whatever the note says. The pass or the copy behind the last slice of a round also runs inside the window. |
 | The same entry, rule 4: "A due reading 250 ms or more behind the note, or on a handle with no note, runs the pass with the full statement, not patient, as landed. The window alone ends the hold: no length of the log, no count of frames and no count of passes put off ends it sooner." | Such a reading runs a copy over 4,096 uncopied frames or more, and else the pass with its own syncs, with the truncating statement from half on. A log's file of half the bound ends the hold, and so does the end of a round of slices. |
 | The same entry, rule 5: "The truncating pass ahead of a write at `bound`, patient, whatever the note says." and "The last close, which copies the log and removes it." | Both stand behind the step of rule 5 above. |
@@ -181,7 +200,14 @@ stands there.
   gives up the log.
 - A whole copy that answers held, behind an interrupt, or busy, beside a sibling that locks the schema, ends as a failed one.
   No hook of the engine stands between the read back of the busy timeout and that of the level, so in the second row both
-  fail.
+  fail. The function that judges a copy's answer has a table of its own, which holds a busy answer over a mark that moved
+  beside a level that reads back.
+- Beside older pages of the main file and a failed write that the system tells once, a read answers `Unavailable` in the
+  place of an absent payload, and a put ends ahead of its COMMIT with no frame in the log. Each later read of that
+  compartment is refused, and a new handle reads every payload. Both hold with a range function and with none.
+- A copy that another handle makes at the first use's `BEGIN IMMEDIATE`, and leaves unsynced at its end, ends that first
+  use with the refusal, no pass and a held close. The same handle stays refused, and a new one reads every payload.
+- A busy first use over a word that does not read holds the close of an adopted connection too.
 - A first use over an index that ends ahead of the word is refused, and the three files keep their bytes to the last close.
 - A sync or a clearing that first fails at a close leaves the log and the word, and a second compartment of that handle
   still syncs its own copy.
@@ -195,8 +221,10 @@ stands there.
 files at the word 0, 1 and 4,294,967,295. Four cases S20 of `crates/tod/tests/serve.rs` start the service's stores over a
 copy that the store made, with the log and the index as they stood at the first range of a later put's slice. The main file
 from ahead of the copy, with none, one and four of the copy's ranges laid over it, comes up with every event and payload.
+So does that file with each second range alone, with the last range alone, and the whole copy beside the word.
 The same files at the word 0 and a log short of the copied count are refused by `index`, and the word beside no log is not
 read. `slices_run_the_host_s_call_...` of `crates/tod/src/stores.rs` runs a round through the host's call.
+`crates/tod/tests/ranges.rs` records that call and its descriptor on each road that opens the stores.
 
 Five landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one truncating pass more behind the commit, since
 the case lowers the bound to 1 byte. One reads that pass in the place of the full one. One sets its bound past twice the
@@ -214,13 +242,24 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
   a slice, or is the last to close the file, it starts the log anew or removes it with no sync of the main file. A
   power loss right behind that, or a write of the main file that failed ahead of it, can lose those pages. So behind a
   start that a first use refused over the word, such a process is ended by KILL, which leaves the log.
+  Two passes of a second handle of this crate count here too. One is its truncating pass at the bound, which reads no word.
+  The other is the pass of a first use whose word read 0 behind `BEGIN IMMEDIATE`: another handle's copy can start
+  between that step's `ROLLBACK` and the locks of its pass. Where the copy's owner then ends with no sync while the pass
+  waits, the pass cuts the log.
+- **A failed write that no descriptor of the handle hears of.** The question of rule 3 covers what the system reports to
+  the handle's own descriptor. It covers no write that the device lost with no report, and no read of the same file by a
+  second handle or a process from outside while a copy stands unsynced.
 - **A handle that ended with the word set and no frame behind its copy,** quarantined or by a sync that failed at its
   close. Its own close leaves the log. A process from outside or a second handle that closes last then lets the log go with
   no sync of the main file, as the first limit says behind a kill.
-- **A handle that adopted a connection beside an empty log or none, ahead of its first use.** The connection keeps the
-  caller's checkpoint on close until that first use reads the word. Where another handle has since set the word and ended, by
-  a kill or as in the limit above, with no frame behind its copy, and the adopted connection closes last, its close lets
+- **A connection that was admitted beside an empty log or none, ahead of its first use.** A caller handed it over, or the
+  handle opened it and its first use ended early, by a failed sync of the root or of the empty log for one. The connection
+  keeps its checkpoint on close until a first use reads the word. Where another handle has since set the word and ended, by
+  a kill or as in the limit above, with no frame behind its copy, and this connection closes last, its close lets
   the log go in the same way.
+- **A handle that meets the word of a setter that has ended.** A handle refused at its first use keeps the index by its own
+  connection, so each put and read of that compartment answers `Unavailable` until the handle ends. A handle past its
+  first use makes no copy there, and each long pass runs with its own sync, until every connection has closed the file.
 - A connection outside the service that writes below the store's level leaves frames that no sync of the log covers, and a
   copy syncs no log. The crate's text asks the store's level of every writer.
 - Two handles that set the word in one moment from two processes can both read it as 0. A handle's later copy can then
@@ -236,14 +275,15 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
   behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file.
   Their sum was not read. The stop inside 5 s is claimed for the lengths at which the measured form was read.
 - A round past about 30 s meets the system's own flush of old pages, which was not read.
-- The put that begins slices pays the first copy whole. How long a memory limit of the unit makes it was not read. The put
-  that ends a round pays its slice, the file's sync and the next copy or the last pass.
+- The put that begins slices pays the first copy whole. How long a memory limit of the unit or the system's own limits of
+  dirty pages make it was not read. The put that ends a round pays its slice, the file's sync and the next copy or the
+  last pass.
 - A first pass over fewer than 4,096 uncopied frames keeps its own sync on the loop, as before. So does the landed pass in
   the place of a copy that could not be prepared, over every uncopied frame.
 - From half on a put beside a reader that holds the log tries the copy again, with its second connection and its two changes
   of the level. What that costs was not read.
-- A process outside the service whose own pass moves the mark while a copy is held back ends the handle by rule 7, since the
-  mark does not say who moved it. No row is at stake there.
+- A process outside the service, or a second handle, whose own pass moves the mark while a copy is held back ends the
+  handle by rule 7, since the mark does not say who moved it. No row is at stake there.
 - **The cut from half on.** Behind it the next burst appends to a file that grows from nothing. Entry 600 read such a
   burst's write at 2.13 ms at the median, against 1.07 ms over the kept file, by one pair of runs on its rig.
 - **A long burst.** On the measured form two bursts of 100 s in three held no second with a post over 100 ms, and the third
@@ -251,11 +291,14 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
   there first syncs at once what is left, and the truncating pass then copies the later frames with a second sync.
 - A word that was written and does not read back stays at 1 with no handle to clear it, until every connection has closed
   the file. Until then each long pass there runs with its own sync, and a first use beside a log is refused.
-- A sync that fails at a close keeps the log and the word, and the handle's fault does not name it, as no failure of the
-  engine's own last pass is named.
+- A sync or a clearing that fails at a close keeps the log and the word, and the handle's fault does not name it, as no
+  failure of the engine's own last pass is named.
 - No put comes to an idle compartment, so its copy stays unsynced until the next put or the close. The log keeps every
   frame until then.
 - A store of `Durability::Full` whose handle has no range function, off Linux among them, runs the whole sync in one slice.
+  It runs that sync ahead of the commit too, by the question of rule 3, and at a read while the copy stands unsynced.
+- A start behind a kill in a round first writes the copy's dirty pages at its advice on the main file, and the first use
+  then copies the log again. Issue 682 holds that wait.
 - No power was cut. The state of a power cut is laid from files.
 
 ## The ruling
@@ -277,4 +320,5 @@ holds bytes is refused where the word does not read, by rule 6. Admitted are:
   that failed keeps the word and the log of the compartment whose sync failed, while its other compartments close as before.
 
 The truncating statement of rule 4 and the quarantine behind a word that does not clear, in rule 7, are this entry's own:
-issue 677 states neither.
+issue 677 states neither. So are the question of rule 3 and the second reading of the word in rule 6, which came behind
+that ruling.
