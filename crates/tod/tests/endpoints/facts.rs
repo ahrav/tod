@@ -259,7 +259,7 @@ fn the_first_count_reads_a_sink_of_many_chunks_with_no_block_above_one_chunk() {
     let arms: CommitStop = Box::new(|| REFUSES.set(Some(Refuses::Above(CHUNK))));
     *served.calls.entered.lock().expect("the hook") = Some(arms);
     let answer = served.exchange(&get(&format!("/v1/reports?cursor={}", sink.len())));
-    let idle = page(&[], &[], (count, sink.len()), "null");
+    let idle = page(&[], &[], (count, sink.len()), "null", None);
     assert_eq!(support::parts(&answer).2, idle);
     assert_eq!(REFUSED.swap(0, Ordering::SeqCst), 0, "no larger block");
     served.close();

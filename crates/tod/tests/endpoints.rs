@@ -1608,14 +1608,15 @@ mod ep_13_reports_complete_lines {
         let document = support::document(&served.exchange(&get("/v1/reports")));
         assert_eq!(
             members(&document),
-            ["cutoff", "facts", "next", "reports", "v"]
+            ["costs_at_ms", "cutoff", "facts", "next", "reports", "v"]
         );
         document
     }
 
     pub(super) fn listed(lines: &[&[u8]], facts: &[&str]) -> Vec<u8> {
         let bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
-        page(lines, facts, (lines.len(), bytes), "null")
+        let costs_at = (!lines.is_empty()).then_some(START);
+        page(lines, facts, (lines.len(), bytes), "null", costs_at)
     }
 
     pub(super) fn page(
@@ -1623,8 +1624,12 @@ mod ep_13_reports_complete_lines {
         facts: &[&str],
         (count, bytes): (usize, usize),
         next: &str,
+        costs_at: Option<u64>,
     ) -> Vec<u8> {
-        let totals = format!(r#"],"cutoff":{{"lines":{count},"bytes":{bytes}}},"next":{next}}}"#);
+        let costs_at = costs_at.map_or("null".to_owned(), |at| at.to_string());
+        let totals = format!(
+            r#"],"cutoff":{{"lines":{count},"bytes":{bytes}}},"next":{next},"costs_at_ms":{costs_at}}}"#
+        );
         let lines = lines.join(&b","[..]);
         let facts = facts.join(",");
         [
@@ -2283,7 +2288,7 @@ mod the_posts_wait_for_the_settled_write {
             support::document(&listed),
             serde_json::json!({
                 "v": 1, "reports": [], "facts": [],
-                "cutoff": {"lines": 0, "bytes": 0}, "next": null,
+                "cutoff": {"lines": 0, "bytes": 0}, "next": null, "costs_at_ms": null,
             })
         );
         child.feed(b"pass\n");

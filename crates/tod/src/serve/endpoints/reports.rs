@@ -18,6 +18,7 @@ const CHUNK: usize = 64 * 1024;
 
 const LINES: u64 = 256;
 const MOST: u64 = 1_024;
+const BYTES: usize = 3 * 1024 * 1024;
 
 /// After a scan ends, the next scan starts at least `max(REST, SHARE * previous_scan_duration)` later.
 const REST: Duration = Duration::from_secs(10);
@@ -84,11 +85,15 @@ fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     let bytes = read_lines(&file, offset, end, limit)?;
     let next = offset + u64::try_from(bytes.len()).ok()?;
     let next = or_null((next < end).then(|| format!("{next}.{end}.{lines}")));
-    let tail = format!(r#","cutoff":{{"lines":{lines},"bytes":{end}}},"next":{next}}}"#);
-    let facts = facts(&bytes, sink, store)?;
+    let tail =
+        format!(r#","cutoff":{{"lines":{lines},"bytes":{end}}},"next":{next},"costs_at_ms":"#);
+    let mut tail = tail.into_bytes();
+    tail.try_reserve(20 + b"}".len()).ok()?;
+    let (facts, costs_at) = facts(&bytes, sink, store)?;
+    write!(tail, "{}}}", or_null(costs_at)).ok()?;
     Some(Answer {
         code: Code::Ok,
-        body: listed(&bytes, &facts, tail.as_bytes())?,
+        body: listed(&bytes, &facts, &tail)?,
     })
 }
 
@@ -128,15 +133,19 @@ fn counted(sink: &Sink, file: &File) -> Option<Cutoff> {
     Some(*counted)
 }
 
+/// `read_lines` scans `from..end` up to the `most`th newline or the end of the range. Once the scan has covered `BYTES`
+/// bytes and a newline, the result ends at the last newline scanned.
 fn read_lines(file: &File, from: u64, end: u64, most: u64) -> Option<Vec<u8>> {
-    let (mut bytes, mut left) = (Vec::new(), most);
+    let (mut bytes, mut left, mut whole) = (Vec::new(), most, 0);
     for at in (from..end).step_by(CHUNK) {
         let held = bytes.len();
         read_chunk(file, at, end, &mut bytes)?;
         for place in held..bytes.len() {
-            left -= u64::from(bytes[place] == b'\n');
-            if left == 0 {
-                bytes.truncate(place + 1);
+            if bytes[place] == b'\n' {
+                (whole, left) = (place + 1, left - 1);
+            }
+            if left == 0 || (whole > 0 && place + 1 >= BYTES) {
+                bytes.truncate(whole);
                 return Some(bytes);
             }
         }
@@ -190,16 +199,17 @@ fn summed(store: &dyn RecordStore) -> Option<Arc<Costs>> {
     Some(costs)
 }
 
-fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<Vec<u8>> {
+fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<(Vec<u8>, Option<u64>)> {
     let count = complete(lines).count();
     let mut list = Vec::new();
     let most = count.checked_mul(ENTRY)?.checked_add(b"[]".len())?;
     list.try_reserve_exact(most).ok()?;
     list.push(b'[');
+    let mut costs = None;
     if count > 0 {
         scan_if_due(sink, store)?;
+        costs = lock(&sink.costs).clone();
     }
-    let costs = lock(&sink.costs).clone();
     for (at, line) in complete(lines).enumerate() {
         if at > 0 {
             list.push(b',');
@@ -217,7 +227,7 @@ fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<Vec<u8>> 
         render(&mut list, found.map(|(key, _)| key), figures).ok()?;
     }
     list.push(b']');
-    Some(list)
+    Some((list, costs.map(|costs| costs.at.as_millis())))
 }
 
 fn render(list: &mut Vec<u8>, key: Option<&str>, figures: [Option<u64>; 2]) -> io::Result<()> {

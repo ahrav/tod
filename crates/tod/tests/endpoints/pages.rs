@@ -1,6 +1,7 @@
-use super::ep_13_reports_complete_lines::{listed, page};
+use super::ep_13_reports_complete_lines::page;
 use super::facts::{deliver, entry, fact, key, lines, operation, put, task};
 use super::*;
+use std::cell::Cell;
 use tod_core::records::Operation;
 
 fn asked(query: &str) -> Vec<u8> {
@@ -8,7 +9,11 @@ fn asked(query: &str) -> Vec<u8> {
 }
 
 fn read(served: &Served, query: &str) -> (Vec<u64>, (u64, u64), Option<String>) {
-    let document = support::document(&served.exchange(&asked(query)));
+    shown(&served.exchange(&asked(query)))
+}
+
+fn shown(answer: &[u8]) -> (Vec<u64>, (u64, u64), Option<String>) {
+    let document = support::document(answer);
     let listed = document["reports"].as_array().expect("a list");
     let facts = document["facts"].as_array().expect("a list");
     assert_eq!(listed.len(), facts.len(), "one fact a line");
@@ -60,7 +65,8 @@ fn a_walk_reads_each_line_of_its_cutoff_once_beside_a_feed_and_an_idle_poll_read
     });
     let facts = facts.each_ref().map(String::as_str);
     let next = format!("\"{}.{}.1100\"", 2 * line, 1_100 * line);
-    let whole = page(&lines(&two), &facts, (1_100, two.len() * 550), &next);
+    let totals = (1_100, two.len() * 550);
+    let whole = page(&lines(&two), &facts, totals, &next, Some(START));
     let answer = served.exchange(&asked("?limit=2"));
     assert_eq!(support::parts(&answer).2, whole, "a page's bytes");
     for (first, size) in [
@@ -233,9 +239,10 @@ fn bytes_read() -> u64 {
     count.expect("the bytes read").parse().expect("a count")
 }
 
+const CHUNK: u64 = 64 * 1024;
+
 #[test]
 fn a_page_makes_the_same_calls_and_reads_the_same_bytes_over_a_hundred_times_the_lines() {
-    const CHUNK: u64 = 64 * 1024;
     let mut work = Vec::new();
     for lines in [300, 30_000] {
         let case = Case::new("ep-pages-work");
@@ -273,6 +280,93 @@ fn a_page_makes_the_same_calls_and_reads_the_same_bytes_over_a_hundred_times_the
     }
 }
 
+const BYTES: usize = 3 * 1024 * 1024;
+
+fn sized(n: u64, length: usize) -> String {
+    let line = |pad: &str| format!("{{\"n\":{n},\"pad\":\"{pad}\"}}\n");
+    line(&"a".repeat(length - line("").len()))
+}
+
+fn walk(served: &Served, first: String) -> Vec<Vec<u64>> {
+    let (mut pages, mut query) = (Vec::new(), first);
+    loop {
+        let answer = served.exchange(&asked(&query));
+        let (numbers, _, next) = shown(&answer);
+        assert!(!numbers.is_empty(), "{query}: a page with no line");
+        let body = support::parts(&answer).2.len();
+        assert!(body < 4 * 1024 * 1024, "{query}: {body} bytes");
+        pages.push(numbers);
+        let Some(next) = next else { return pages };
+        query = format!("?cursor={next}");
+    }
+}
+
+#[test]
+fn a_walk_over_long_lines_ends_its_pages_at_the_byte_count_and_reads_no_chunk_behind_it() {
+    const LINE: usize = 17_000;
+    let mut work = Vec::new();
+    for count in [300, 600] {
+        let case = Case::new("ep-pages-long");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let numbers: Vec<u64> = (0..count).collect();
+        let sink: String = numbers.iter().map(|n| sized(*n, LINE)).collect();
+        append(&served, sink.as_bytes());
+        let pages: Vec<_> = numbers.chunks(BYTES / LINE).collect();
+        assert_eq!(walk(&served, String::new()), pages, "{count} lines");
+
+        let inside = format!("?cursor={}.{}.{count}&limit=1024", 100 * LINE, sink.len());
+        let ahead = bytes_read();
+        assert_eq!(read(&served, &inside).0, numbers[100..][..BYTES / LINE]);
+        work.push(bytes_read() - ahead);
+        served.close();
+        case.finish();
+    }
+    assert!(work[0].abs_diff(work[1]) < CHUNK, "{work:?} bytes");
+    assert!(work[1] < BYTES as u64 + CHUNK, "{work:?} bytes");
+}
+
+type Row<'a> = (&'a str, &'a [usize], &'a [&'a [u64]]);
+
+#[test]
+fn a_page_holds_the_line_that_ends_at_the_byte_count_and_a_longer_first_line_alone() {
+    let case = Case::new("ep-pages-count");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let mut from = 0;
+    let third = BYTES - 2_000_000;
+    let rows: [Row; 5] = [
+        (
+            "three lines of the count",
+            &[1_000_000, 1_000_000, third, 40],
+            &[&[0, 1, 2], &[3]],
+        ),
+        (
+            "one byte more",
+            &[1_000_000, 1_000_000, third + 1, 40],
+            &[&[0, 1], &[2, 3]],
+        ),
+        ("a first line of the count", &[BYTES, 40], &[&[0], &[1]]),
+        (
+            "a first line of one byte more",
+            &[BYTES + 1, 40, 40],
+            &[&[0], &[1, 2]],
+        ),
+        (
+            "a line of more than the count inside a walk",
+            &[40, BYTES + 200_000, 40, 40],
+            &[&[0], &[1], &[2, 3]],
+        ),
+    ];
+    for (row, lengths, pages) in rows {
+        let lines = (0..).zip(lengths).map(|(n, length)| sized(n, *length));
+        let sink: String = lines.collect();
+        append(&served, sink.as_bytes());
+        assert_eq!(walk(&served, format!("?cursor={from}")), pages, "{row}");
+        from += sink.len();
+    }
+    served.close();
+    case.finish();
+}
+
 fn uncovered(operation: &Operation) -> String {
     let (key, at) = (key(operation), operation.created_at.as_millis());
     format!(r#"{{"key":"{key}","at_ms":{at},"cost_billionths":null}}"#)
@@ -283,13 +377,14 @@ struct Table {
     clock: StoreClock,
     old: Operation,
     new: Operation,
+    costs_at: Cell<Option<u64>>,
 }
 
 impl Table {
-    fn new(case: &Case) -> Self {
+    fn new(case: &Case, later: u64) -> Self {
         let clock = StoreClock::at(START);
         let served = Served::new(case, &clock, quiet());
-        let [old, new] = [(2, START - 1), (3, START)]
+        let [old, new] = [(2, START - 1), (3, later)]
             .map(|(draw, created)| operation("report", task(draw), created));
         let rows = [&old, &new].map(|row| Record::Operation(row.clone()));
         let table = Self {
@@ -297,6 +392,7 @@ impl Table {
             clock,
             old,
             new,
+            costs_at: Cell::new(None),
         };
         put(table.records(), rows);
         deliver(
@@ -316,7 +412,13 @@ impl Table {
 
     fn expected(&self, facts: [String; 2]) -> Vec<u8> {
         let sink = std::fs::read(self.served.layout.data().join(SINK)).expect("the sink");
-        listed(&lines(&sink), &facts.each_ref().map(String::as_str))
+        let (held, facts) = (lines(&sink), facts.each_ref().map(String::as_str));
+        page(&held, &facts, (2, sink.len()), "null", self.costs_at.get())
+    }
+
+    fn steps(&self) -> u64 {
+        self.clock.advance(1);
+        self.clock.now()
     }
 
     fn takes(&self, millis: u64) {
@@ -329,6 +431,9 @@ impl Table {
     }
 
     fn reads(&self, row: &str, scans: bool, facts: [String; 2]) {
+        if scans {
+            self.costs_at.set(Some(self.steps()));
+        }
         let calls = self.served.calls.count();
         let answer = self.served.exchange(&asked(""));
         assert_eq!(support::parts(&answer).2, self.expected(facts), "{row}");
@@ -340,7 +445,7 @@ impl Table {
 #[test]
 fn a_line_shows_its_cost_behind_the_scan_that_covers_it_and_a_charge_at_the_next_scan() {
     let case = Case::new("ep-pages-table");
-    let table = Table::new(&case);
+    let table = Table::new(&case, START + 1);
     let (old, new, turned) = (&table.old, &table.new, table.served.turned.clone());
     table.charge(10, new.task, 5);
     table.takes(100);
@@ -359,9 +464,20 @@ fn a_line_shows_its_cost_behind_the_scan_that_covers_it_and_a_charge_at_the_next
     let sink = std::fs::read(table.served.layout.data().join(SINK)).expect("the sink");
     let held = lines(&sink);
     let answer = asked(&format!("?cursor={}", held[0].len() + 1));
-    let later = page(&held[1..], &[&fact(new, 5)], (2, sink.len()), "null");
+    let costs_at = table.costs_at.get();
+    let later = page(
+        &held[1..],
+        &[&fact(new, 5)],
+        (2, sink.len()),
+        "null",
+        costs_at,
+    );
     let answer = support::parts(&table.served.exchange(&answer)).2;
     assert_eq!(answer, later, "the second line with its own fact");
+    let behind = asked(&format!("?cursor={}", sink.len()));
+    let answer = support::parts(&table.served.exchange(&behind)).2;
+    let empty = page(&[], &[], (2, sink.len()), "null", None);
+    assert_eq!(answer, empty, "no line, while a table stands");
 
     table.takes(3_000);
     turned.advance(10_000);
@@ -382,13 +498,14 @@ fn a_line_shows_its_cost_behind_the_scan_that_covers_it_and_a_charge_at_the_next
 #[test]
 fn a_failed_scan_answers_503_leaves_the_table_and_counts_as_the_last_scan() {
     let case = Case::new("ep-pages-failed");
-    let table = Table::new(&case);
+    let table = Table::new(&case, START + 1_000);
     let (old, new, turned) = (&table.old, &table.new, table.served.turned.clone());
     let fails = [
         ("a failed scan", Calls::fail_scan as fn(&Calls)),
         ("a failed read of the time", Calls::fail_now),
     ];
     let failed = |row: &str, fail: fn(&Calls)| {
+        table.steps();
         fail(&table.served.calls);
         assert_eq!(
             table.served.exchange(&asked("")),
@@ -429,6 +546,7 @@ fn a_failed_scan_answers_503_leaves_the_table_and_counts_as_the_last_scan() {
     table.scanned(|| panic!("a planted panic"));
     turned.advance(10_000);
     table.charge(12, old.task, 1);
+    table.steps();
     assert_eq!(table.served.exchange(&asked("")), b"", "a scan that panics");
     table.reads("behind the panic", false, [fact(old, 8), uncovered(new)]);
     turned.advance(9_999);
@@ -443,6 +561,7 @@ fn a_failed_scan_answers_503_leaves_the_table_and_counts_as_the_last_scan() {
     });
     turned.advance(10_000);
     table.charge(13, old.task, 1);
+    table.steps();
     assert_eq!(
         table.served.exchange(&asked("")),
         b"",
@@ -460,7 +579,7 @@ fn a_failed_scan_answers_503_leaves_the_table_and_counts_as_the_last_scan() {
 #[test]
 fn a_read_beside_a_held_scan_waits_at_no_lock_of_the_table() {
     let case = Case::new("ep-pages-held");
-    let table = Table::new(&case);
+    let table = Table::new(&case, START + 1);
     let (old, new) = (&table.old, &table.new);
     let beside = |row: &str, standing: [String; 2], scanned: [String; 2]| {
         let (enters, entered) = mpsc::channel();
@@ -472,6 +591,7 @@ fn a_read_beside_a_held_scan_waits_at_no_lock_of_the_table() {
             let _ = released.recv();
         });
         let (address, client) = (table.served.address, table.served.client.clone());
+        let costs_at = table.steps();
         let held = std::thread::spawn(move || support::exchange(address, &client, &asked("")));
         entered
             .recv_timeout(support::DEADLINE)
@@ -479,6 +599,7 @@ fn a_read_beside_a_held_scan_waits_at_no_lock_of_the_table() {
         table.served.turned.advance(100_000);
         table.reads(row, false, standing);
         drop(release);
+        table.costs_at.set(Some(costs_at));
         let answer = held.join().expect("the scanning read");
         assert_eq!(
             support::parts(&answer).2,
