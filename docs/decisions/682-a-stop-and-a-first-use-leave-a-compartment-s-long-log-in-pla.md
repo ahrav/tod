@@ -30,8 +30,9 @@ A start on the large root behind a kill at 250 MiB took 50.9 s to its start line
 `b5929201c023` gives 10.0 s to the read back, about 3.5 s to the reads and the second write of the log with its sync, and
 23.3 s to the one sync of the main file at the first use. The record store's own read takes most of the rest.
 
-The rows of the build of this entry are owed in the description of the pull request, beside a preview by its author. The
-preview times the drop of the opened stores in a program of its own, one run a cell. It is no reading of the service's stop,
+Two rows of the build of this entry were read from outside, a start behind an end and one behind a kill, each inside a round.
+They stand under "The limits". Its other rows are owed in the description of the pull request, beside a preview by its author.
+The preview times the drop of the opened stores in a program of its own, one run a cell. It is no reading of the service's stop,
 which the table above gives. On a main file of 1.97 GB that drop took 21.5 and 26.8 s at logs of 110 and 133 MB on the build
 before, and under 3 ms on this one. What a stop inside a slice moves to the next start stands under "The limits".
 
@@ -497,20 +498,30 @@ fail. Each other assertion of theirs stands.
 - **A start or a `tod` word right behind a stop or a kill inside a round misses the aim of 10 s** of issue 682. The unsynced copy
   leaves its pages of the main file dirty in the cache. The start's step asks the kernel to drop that file's cached pages, and
   the kernel first begins to write each dirty one, all in one call. The wait grows with the pages that the copy left and with a
-  slower volume, and these figures give no rate for a page. Each is a reading of its own:
+  slower volume. In each row below of a build of this change with no `sync` ahead of the start, the start stood over 10 s and
+  under 30 s. No reading gives a rate for a page. Each row is a reading of its own, by an outside reader or in the author's
+  preview, and *the call* is the one on the main file:
 
-  | Behind | Read | What | Dirty pages |
-  |---|---|---|---|
-  | a stop | outside | the wait, about 20 s | about 1.3 GB |
-  | a kill | outside | the wait, about 28 s | about 1.3 GB |
-  | a kill | outside, one run | the start, 17.4 s, on a main file of 1.33 GB | not read |
-  | a kill, the build before | in the preview, one run | the call, 17.7 s | 1.3 GB |
-  | a stop | in the preview, one run | the call, 14.7 s of a set-up of 15.6 s, on a main file of 2.17 GB | 215 MB |
-  | a stop, and a `sync` behind it | in the preview, one run | the call, 1.7 ms | none |
+  | Ahead of the start | Read by | Build | The root, by its main file | Dirty pages | What was read |
+  |---|---|---|---|---|---|
+  | an end by TERM inside a round | outside, two runs | `ac8fcbf66866` | a made root, 1.33 GB | 1.22 GB at the start's call | 19.58 and 19.56 s to the start line, 18.1 s of it in the call; the end itself took 52 and 96 ms |
+  | an end by TERM at a copy's begin | outside, three starts | drafts of this change with the landed start | the same made root | 1.3 GB | 20.6 to 20.8 s to the start line, about 19 s of it in the call; one of the three began 30.8 s behind the end, and the kernel had written none of the pages by then |
+  | a kill inside a round | outside, two runs | `ac8fcbf66866` | a root of 45,565 reports with a log of 135 MB, its main file not stated | not read | 17.30 and 17.23 s to the start line, 9.62 and 9.63 s of it in the call |
+  | a kill inside a round | outside, one run | a draft of this change | another root, 649 MB | 350,272 KB shortly behind the kill | 17.4 s to the start line |
+  | a kill inside a round | the preview, one run | `59c41b51c71a` | 2.12 to 2.52 GB | 383 MB | the start 28.1 s, 27.2 s of it in the call |
+  | a kill | the preview, one run | the build before | not stated | 1.3 GB | the call, 17.7 s |
+  | a stop | the preview, one run | a draft of this change | 2.17 GB | 215 MB | the call, 14.7 s of a set-up of 15.6 s |
+  | a stop, and a `sync` behind it | the preview, one run | a draft of this change | not stated | none | the call, 1.7 ms |
 
-  An outside trace reads 9.65 s for the call behind a stop. A stop when the feed has been quiet for the time of a round leaves
-  few such pages. The drop stays, for the reason under "Why the log may stay". "The ruling" names the most that a start may
-  take; the code enforces no such bound.
+  Beside the first row, the default branch at `f6ced90d992c` spent that time in the end, 23.41 and 23.29 s, and started in
+  0.25 s, so from the signal to the first healthy answer this change reads 20.4 and 20.6 s at a log of 135 MB, and the default
+  branch 23.9 and 23.7 s at one of 268 MB. Beside the third, the default branch at `f6ced90d992c` took 27.31 and 27.35 s on the
+  same root with a log of 268 MB, since its round begins at 256 MiB and this one at 128 MiB, so the two are no reading at one
+  length of log. On the root of the fourth, in the same hours, issue 677 alone took 32.5 to 33.5 s and the default branch 23.7 s.
+
+  An outside trace reads 9.65 s for the call behind a stop; its build and its root are not named here. A stop when the feed has
+  been quiet for the time of a round leaves few such pages. The drop stays, for the reason under "Why the log may stay". "The
+  ruling" names the most that a start may take; the code enforces no such bound.
 - **A log near the bound.** In the preview of the built cut, 64 puts a second behind a stop at 262 MB ran two rounds. The first
   copy began at 15.6 s and settled at 49.9 s. The second held 12,370 frames and ended 1.8 s later, and the pass behind its
   last slice cut the log in 73.5 ms. The log's greatest length was 259.4 MiB. The longest put took 615 ms, the one that began

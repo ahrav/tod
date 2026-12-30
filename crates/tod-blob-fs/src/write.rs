@@ -384,6 +384,7 @@ fn copy(
     })
 }
 
+/// `is_long` treats the log as long when `answer(connection, NOOP)` returns an error or a nonzero status.
 pub(crate) fn is_long(connection: &Connection) -> bool {
     !matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark < LONG)
 }

@@ -17,7 +17,6 @@ use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, is_long
 use crate::{Compartment, Durability, FsBlobStore, ReadRange};
 
 /// At 512 bytes per page, `LONG` pages total 2 MiB.
-/// `is_long` returns `true` when `answer(connection, NOOP)` returns `Ok((0, frames, mark))` with `frames - mark >= LONG`.
 pub const LONG: i64 = 4_096;
 /// With `Durability::Full`, `write` uses `AGAIN` as `long` when `entry.slices` is `Some` and `self.slice(entry)?` returns
 /// `false`.

@@ -205,7 +205,7 @@
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
 //! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
-//! At a log of `LOG_BOUND` bytes or more, `Pass::Held` and engine errors of class `ErrorClass::Busy` from the put's `TRUNCATE` checkpoint return `PortErrorKind::Unavailable` and leave the handle usable.
+//! When the log reaches or exceeds `cut` bytes, a `TRUNCATE` checkpoint result of `Pass::Held` or an `ErrorClass::Busy` engine error makes the put return `PortErrorKind::Unavailable` and leaves the handle usable.
 //! `failed` quarantines the handle with `PortErrorKind::Unavailable` for all other engine errors of that checkpoint.
 //! When `copied` returns an error, `failed` quarantines the handle with `PortErrorKind::OutcomeUnknown` and
 //! attempts to enable `NO_CHECKPOINT_ON_CLOSE` on the compartment's connection.
