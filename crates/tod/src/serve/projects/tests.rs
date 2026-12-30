@@ -772,19 +772,14 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
 #[test]
 fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     let root = Root::new();
-    plant_intake(&root);
+    let apart = plant_apart(&root, "intake", 8);
     assert_eq!(root.gain(&[A, B]).0, Ok(()));
     let foreign = |draw: u128| plant_apart(&root, &format!("held-{draw}"), draw);
-    let held = foreign(20);
     let read = || scopes(root.family.record_store(), CompartmentId::of(root.id));
     let (kept, other) = (root.project(A.0).0, root.project(B.0).0.id);
     let whole = Ok(vec![(other, B.0.to_owned()), (kept.id, A.0.to_owned())]);
-    assert_eq!(
-        read(),
-        whole,
-        "a root scope under a foreign label is passed over"
-    );
-    for parent in [None, Some(held.id), Some(other)] {
+    assert_eq!(read(), whole);
+    for parent in [None, Some(apart.id), Some(other)] {
         for aliases in [kept.aliases.clone(), AliasSet::empty()] {
             let mut moved = kept.clone();
             (moved.parent, moved.aliases) = (parent, aliases);
@@ -798,18 +793,24 @@ fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     }
     replace_scope(&root, kept);
     assert_eq!(read(), whole);
+    let held = foreign(20);
+    let error = read().expect_err("a root scope under a foreign label");
+    assert!(error.detail().contains(&held.id.to_string()), "{error}");
     let mut below = held.clone();
     below.parent = Some(other);
     replace_scope(&root, below);
     let error = read().expect_err("a foreign label over a scope below a project");
     assert!(error.detail().contains(&held.id.to_string()), "{error}");
-    replace_scope(&root, held);
-    assert_eq!(read(), whole);
     for draw in 21..30 {
         foreign(draw);
     }
     let cut = read().expect_err("a page that ends ahead of a project");
     assert_eq!(cut.detail(), CUT);
+    let sound = Root::new();
+    assert_eq!(sound.gain(&[A, B]).0, Ok(()));
+    let own = |name: &str| (sound.project(name).0.id, name.to_owned());
+    let table = scopes(sound.family.record_store(), CompartmentId::of(sound.id));
+    assert_eq!(table, Ok(vec![own(B.0), own(A.0)]));
 }
 
 #[test]
