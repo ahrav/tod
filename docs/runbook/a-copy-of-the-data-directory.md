@@ -302,7 +302,8 @@ owns the deployment has answered, since nothing shows that this root has a mark 
     passes it. The delivery's key, written down ahead of the cancel, is the one trace of it.
   - *A root whose document reads `healthy`:* a stored row that the service no longer needs has lost its payload. The
     service serves on and a start admits the root, so this gate alone refuses it. No word makes the root whole: plan a new
-    root. Until then leave the mark on `<new>`, and take "`<root>` serves on" of "Which root serves".
+    root. It is the exception to that end: lay the mark on `<new>` again, and take "`<root>` serves on" of "Which root
+    serves".
 
   An only copy that ends at `class=trace` with `operations_unheld=0` lacks no operation's payload. Remove no byte of it,
   hand it over with the line, and try a start on a duplicate of it alone

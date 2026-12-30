@@ -8,9 +8,10 @@ one procedure:
   `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
   `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
 - The same page, its step 7: the unit reads `ActiveState=failed` while `tod status` ends at status 0 with
-  `service status=healthy ... process=gone`. The process has ended, and `health.json` is its last word. Read the unit's last
-  lines by `journalctl -r -o cat -u <unit>`. With no line there that opens with `tod serve: ` and is no start line, take the
-  look at the start limit of that step. At such a line read "The line of a refusal" of its step 5.
+  `service status=healthy ... process=gone`. The process has ended, and `health.json` is its last word. Set the names there,
+  and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no line of the last process that opens with
+  `tod serve: ` and is no start line, start the unit by that step, which has the look at the start limit. At such a line
+  read "The line of a refusal" of its step 5.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`

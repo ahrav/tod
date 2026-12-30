@@ -355,9 +355,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     health file reads `healthy` twice by step 7 (played). At the same line again, stop. The remedy was decided on one root
     (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`), and the root of the play at
     `92a9c3140e05` is a second.
-  - **No row names one, a start ended with that line, `spool.lock` stands, and the root took no delivery:** the third cause of
-    the line is a spool's file that a hand put into the journal mode `delete`. `tod replace-spool` answers there that nothing
-    is to replace. Take a new root by point 4 of `a-copy-of-the-data-directory.md`, or a fresh one (not played).
+  - **No row names one, a start ended with that line, `spool.lock` stands, and the root took no delivery:** run the start
+    again once, since the holder can have ended. At the same line again the third cause of the line can stand: a spool's
+    file that a hand put into the journal mode `delete`. `tod replace-spool` answers there that nothing is to replace. Take a
+    fresh root, since a copy of this one holds the same file (not played).
   - **No row names one, in every other case,** a `spool.lock` that stands among them, as a file or as a link: the holder can
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
@@ -925,10 +926,10 @@ Where the lines of this start hold no refusal and a line of the manager ends wit
 restart policy (`systemd` 252; this look was not played).
 
 - **One stands:** a process of the unit ended, or the manager set a restart. Read what ended the last one by
-  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal` with 9 or 15 as the number of the signal, or at
+  `systemctl show -p Result,ExecMainStatus <unit>`. At `Result=signal`, such as with 9 as the number of the signal, or at
   `Result=oom-kill`, something outside ended it, and no hand-over is owed. End what sends the signal, or raise the
   memory ceiling. Then run `systemctl reset-failed <unit>`, and take this step again (played for 9). Once the limit's
-  interval has passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit is none
+  interval has passed, or behind a reload of the unit, no reset is needed, and a stop of the failed unit does not reset the count
   (played). At every other reading the two texts do not show that the program ran. It can have run and ended with no
   refusal of its own, or the manager can have failed to run it, which a line that holds `Failed at step` says. Or the
   line is of a loop that ended in the second that `from` names. Stop, run no `systemctl reset-failed`, and hand these

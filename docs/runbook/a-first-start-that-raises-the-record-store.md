@@ -27,9 +27,9 @@ The entry says:
 > store whatever the length of its rows. A store with no provider wired holds no hold: the peer that `tod serve` wires
 > asks for no model call and no provider call, and `reserve_spend` has no caller outside the tests.
 
-No command of `tod` makes that call (`Line`, `crates/tod/src/cli.rs`), so these lines give none. The status word of the
-new build prints the sum of a row's holds as `reserved_billionths=` on that scope's `spend` line, at point 4. The earlier
-build prints no such line, which says nothing of a hold.
+No command of `tod` makes that call (`Line`, `crates/tod/src/cli.rs`), so these lines give none. On a root with a source
+`triage` the status word of the new build prints the sum of a row's holds as `reserved_billionths=` on a `spend` line, at
+point 4. On a root of `intake` alone, and by the earlier build, no such line stands, which says nothing of a hold.
 
 - **A store that only the service of `tod serve` wrote** holds no hold, by the last sentence, which holds at both builds
   (`FixedPeer`, `crates/tod/src/serve/peer.rs`). Go on with point 2.
