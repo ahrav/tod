@@ -313,7 +313,7 @@ impl Intake for Counted<InMemoryIntake> {
     }
 
     fn last(&self, source: &SourceId) -> Result<Position, PortError> {
-        self.inner.last(source)
+        self.count().last(source)
     }
 }
 

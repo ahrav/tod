@@ -1965,6 +1965,8 @@ mod acceptance {
                 cleared,
                 "the backlog cleared, and the commit changes the onset alone"
             );
+            let notes = world.notes();
+            assert_eq!(notes, vec![built], "the first episode leaves its one note");
 
             world.pause(ScopeId::STORE);
             world.pause(world.rig.scope);
@@ -2010,6 +2012,22 @@ mod acceptance {
             assert_eq!(world.raise(), vec![third], "the young event's own episode");
             let onset = Some(Timestamp::from_millis(born + threshold));
             assert_eq!(world.cursor(&source).pending_alert_at, onset);
+        }
+
+        #[test]
+        fn one_intake_call_stores_a_backlog_of_six() {
+            let world = World::new();
+            let source = &world.rig.source;
+            let keys: Vec<_> = (0..6).map(|n| format!("waiting {n}")).collect();
+            for key in &keys {
+                world.rig.ports.intake().push(source, arrival(key));
+            }
+            let taken = world.kernel().intake(source, keys.len()).unwrap();
+            let stored = taken.stored.iter().map(|id| world.event_row(*id).0);
+            let stored: Vec<_> = stored
+                .map(|event| event.delivery_id.key().as_str().to_owned())
+                .collect();
+            assert_eq!(stored, keys, "each waiting delivery is stored by one call");
         }
 
         #[test]

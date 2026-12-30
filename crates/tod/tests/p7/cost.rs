@@ -22,7 +22,8 @@ pub fn read(pairs: &[Pair], out: &mut impl Write) {
     }
     let line = cost_line(spend, count).expect("a settled spend and a confirmed report");
     let text = format!("{line}\n");
-    out.write_all(text.as_bytes()).expect("the line is written");
+    let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    written.expect("the line is written");
 }
 
 fn settled(world: &World) -> Cost {
@@ -120,5 +121,13 @@ mod tests {
         let put = Transaction::new().put(Record::Spend(held), Expect::Version(stored.version()));
         store.commit(put).expect("the row is put");
         settled(&world);
+    }
+
+    #[test]
+    #[should_panic(expected = "the line is written")]
+    fn a_flush_that_fails_behind_the_line_fails_the_reading() {
+        let mut full: [u8; 0] = [];
+        let mut out = std::io::BufWriter::new(&mut full[..]);
+        super::read(&crate::pairs::pairs()[..1], &mut out);
     }
 }

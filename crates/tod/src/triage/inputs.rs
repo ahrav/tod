@@ -554,6 +554,7 @@ mod tests {
             let records = Away {
                 rows,
                 task,
+                sources: Vec::new(),
                 pending,
             };
             let read = delivered(&records, &stores.blobs, stores.task.id);
@@ -572,6 +573,7 @@ mod tests {
         let records = Away {
             rows: stores.records.worker(),
             task: false,
+            sources: Vec::new(),
             pending: Ok(vec![listed]),
         };
         let read = delivered(&records, &stores.blobs, stores.task.id);
@@ -839,6 +841,7 @@ mod tests {
         let records = Away {
             rows: stores.records.worker(),
             task: false,
+            sources: Vec::new(),
             pending: Err(away()),
         };
         assert_eq!(replayed(&records, &stores.blobs, &stores.task), Err(away()));
@@ -968,6 +971,49 @@ mod tests {
         let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
         let error = read.expect_err("a project under no triage root");
         assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_further_label_over_a_scope_with_no_parent_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let root = |label: &str, draw: u128| {
+            let (home, no) = (stores.task.compartment, Authority::empty());
+            let budget = Budget::capped_at(Cost::from_billionths(1));
+            let own = Scope::new(scope(draw), no, budget, home, AT);
+            stored_project(&stores, label, own.id, Some(own));
+        };
+        let read = || snapshot(&stores.records, &stores.blobs, stores.task.id);
+        root("intake", 2);
+        root("triage", 3);
+        assert_eq!(read().map(|read| read.projects), Ok(Vec::new()));
+        root("held", 4);
+        let error = read().expect_err("a scope that is no project's");
+        let found = format!(
+            "a stored project's scope {}, its parent or its one name bound to the cursor did not read",
+            scope(4)
+        );
+        assert_eq!(error, PortError::new(PortErrorKind::Unavailable, &found));
+    }
+
+    #[test]
+    fn a_row_of_the_source_index_that_is_no_cursor_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let event = stores.event(1, BUNDLE.as_bytes());
+        let unstored = Key::SourceCursor(SourceId::new("p-1").unwrap());
+        let keys = [unstored, Key::Event(event.id)];
+        stores.pend(event);
+        stored_project(&stores, "p-1", scope(2), None);
+        let listed = keys.map(|key| stores.records.get(&key).unwrap().unwrap());
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            sources: listed.into(),
+            pending: Ok(Vec::new()),
+        };
+        let read = snapshot(&records, &stores.blobs, stores.task.id);
+        let found = "a row of the source index is no source cursor";
+        let error = PortError::new(PortErrorKind::Unavailable, found);
+        assert_eq!(read, Err(error));
     }
 
     #[test]

@@ -640,6 +640,9 @@ mod acceptance {
                     };
                     let read: Vec<&str> = text.lines().filter(versions).collect();
                     assert_eq!(read, expected, "{thresholds:?}");
+                    for row in expected {
+                        assert!(text.contains(&format!("\n{row}\n")), "{row}");
+                    }
                 }
             }
 
