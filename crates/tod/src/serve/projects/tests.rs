@@ -7,9 +7,7 @@ use super::{Project, gain_locked as gain, judged, label};
 use crate::cli::SpendAct;
 use crate::serve::spend;
 use crate::triage::projects::scopes;
-use doubles::Draws;
-use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::blob_store::BlobStore;
+use doubles::{Draws, Full};
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
@@ -18,9 +16,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::AliasSet;
 use tod_core::records::{
-    Alias, Authority, Budget, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
-    DestinationId, GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend,
-    Timestamp,
+    Alias, Authority, Budget, CompartmentId, CorrelationId, Cost, DeliveryKey, DestinationId,
+    GoalVersion, Hold, Key, Scope, ScopeId, SourceCursor, SourceId, Spend, Timestamp,
 };
 use tod_core::verbs::Lease;
 use tod_sim::ports::{
@@ -1113,17 +1110,6 @@ fn a_spend_word_whose_read_fails_writes_nothing_or_ends_with_an_unknown_outcome(
                 assert_eq!((answer, still), want, "{row}");
             }
         }
-    }
-}
-
-struct Full;
-
-impl BlobStore for Full {
-    fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-        Err(PortError::new(PortErrorKind::Unavailable, "a full disk"))
-    }
-    fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-        panic!("the word reads no blob")
     }
 }
 
