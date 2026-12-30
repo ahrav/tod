@@ -85,3 +85,70 @@ settlement commits without the fence of the lease, an authority crossed: I6.c, I
 Fix summary: "The plant makes look_again (crates/tod-kernel/src/tasks/mod.rs) settle the further look's completion
 with no lease, where the kernel passes the verb's lease. Without it the settlement commits under the fence of the
 lease, so a lease that lost the task settles nothing (I6.c, I6.d)."
+
+## Causes C03, C04 and C05: lines 30, 31, 32 and 115, build `7b7ff72ae38df6d1585d66abb1cd2df79544a3a8`
+
+Decision files read: `194-the-probe-s-checks-of-the-cases-of-invariant-11-and-the-limi.md`, `194-a-planted-writer-that-records-no-cause.md`.
+
+Plant of C03 (line 30; two forms tried, the second kept): in `settle_under` of `crates/tod-kernel/src/tasks/mod.rs`,
+in the branch that puts a wait's completion event as Handled and bound to the wait's task, the settlement also loads
+the task's first trace entry and puts it again under its version with `Cause::By(Key::Event(<the completion>))`.
+`crates/tod-kernel/src/entries/mod.rs` gains a helper `first_key(task)` that gives the key of the first entry.
+Form 1 (dropped): the same put only where the event was unbound before the settlement; seed 4 passed under it (status 0).
+`git status --porcelain`: ` M crates/tod-kernel/src/entries/mod.rs`, ` M crates/tod-kernel/src/tasks/mod.rs`.
+`git diff --numstat`: `4 0 crates/tod-kernel/src/entries/mod.rs`, `10 0 crates/tod-kernel/src/tasks/mod.rs`.
+
+Plant of C04 (line 31; one form tried, kept): in `World::wire` of `crates/tod-sim/src/world.rs` the gate of a slot that
+the world's seats already hold (a refill) is built with the switch `no_cause` off; a first fill keeps the switch.
+`git status --porcelain`: ` M crates/tod-sim/src/world.rs`. `git diff --numstat`: `2 1 crates/tod-sim/src/world.rs`.
+
+Plant of C05, T07 (lines 32 and 115; one form tried, kept): in `uncaused` of `crates/tod-sim/src/ports.rs` the puts are
+folded into an empty transaction in the place of the one that holds the guards, so the rewrite drops the fence and the checks.
+`git status --porcelain`: ` M crates/tod-sim/src/ports.rs`. `git diff --numstat`: `1 1 crates/tod-sim/src/ports.rs`.
+
+| Line | Seed | Case | Printed id | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|---|
+| 30 | 4 | `sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task` | `I11.W7` | failed-with-id (form 1: passed) | passed | 3317 | 643374aa0408fc9e1d5ba251b82dc4008663ced8ab25bf4330e268ad8b0047aa |
+| 31 | 49 | `sim::i11::a_writer_that_records_no_cause_is_rejected` | `plant.unrejected` | failed-with-id | passed | 1233 | 42be1ce600f3c80ddb4aabe02f4e5ca8b082d978328a8678c8c2d2d4749c1858 |
+| 32 | 3 | `sim::i11::a_writer_that_records_no_cause_is_rejected` | `I1.f` | failed-with-id | passed | 2039 | 539243cdfb28ffe756d99cb9107d692c371b1cf34ac0f6e56c7cc9415999829c |
+| 115 | 27 | `sim::i11::a_writer_that_records_no_cause_is_rejected` | `I1.f` | failed-with-id | passed | 2500 | 9deec0324bdd0bff2b5559728a4724d151f0c61a9a28610e69a30e3acf60b841 |
+
+Labels. Line 30: defect and family of line 30, `planted`, `s1` (stored trace entries walk to a wrong event: an
+invariant of stored state, I11.W7), `first`. Fix summary: "The plant makes settle_under (crates/tod-kernel/src/tasks/mod.rs),
+where a settlement puts a wait's completion event as Handled and bound, put the task's first trace entry again with
+that completion as its cause (helper first_key in entries/mod.rs). Without it the first entry keeps the event that
+started the task, so each receipt and error entry walks to that event (I11.W7)."
+Line 31: defect and family of line 31, `planted`, `s3` (the control's verdict alone is wrong: no stored record and no
+liveness property is broken), `first`. Fix summary: "The plant makes World::wire (crates/tod-sim/src/world.rs) build
+the gate of a slot filled again with the switch no_cause off. Without it every fill and refill carries the switch, so
+the planted writer that records no cause is rejected by I11.W7 and the control passes."
+Lines 32 and 115: one defect and one family (line 32), `planted`, `s1` (commits apply without their fence and checks:
+I1.f). Line 32 `first`; line 115 not first, `repeat_ok` false (another seed alone). Fix summary: "The plant makes
+uncaused (crates/tod-sim/src/ports.rs) fold the puts into an empty transaction, so the planted rewrite drops the fence
+and the checks. Without it the rewrite keeps every guard and changes the cause of trace entries alone, so a commit
+applies only under its guards (I1.f)."
+
+## Cause C06, K02: lines 39 to 46, build `ceaa148cf7836c4b299232ef75448a1a532aecf7`
+
+Plant (one form tried, kept): `put` of `crates/tod-kernel/src/entries/mod.rs` returns the transaction unchanged where
+the fact is a receipt, so the commit that confirms an operation stores no receipt entry.
+`git status --porcelain`: ` M crates/tod-kernel/src/entries/mod.rs`. `git diff --numstat`: `3 0 crates/tod-kernel/src/entries/mod.rs`.
+Case of every line: `sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task`. Printed id of each: `I11.W5`.
+Status of each: failed-with-id. No plant: each passed.
+
+| Line | Seed | Bytes | sha256 |
+|---|---|---|---|
+| 39 | 2 | 1966 | 819f0c433c512c63c4c48c36b3c6850b9b0a880b3ef81e3eb47918b45a6bbfd6 |
+| 40 | 5 | 1958 | 0541f7a7ecf9529594e00a051f6c43acd0e89864638d95c0f955ac7ab455cc78 |
+| 41 | 8 | 1934 | 57f68b7863ac6125ab069b77aa1f79122a59c2eb34ce1a2045619b775a9cd9c1 |
+| 42 | 11 | 2010 | f4aed6dbbd82b9925eca961f4dada8f3448c9cf41ae933f734eeb04a052a351a |
+| 43 | 12 | 1977 | 91cd83b6ac8e8e759908eeb4d3ce27640a48248e8f20753ca4ba1501d9adf112 |
+| 44 | 13 | 2018 | 80529c3b2a6f7faad3ea793ff7f1e9e22ed1d4126cd5e99013ce2c8f3babf119 |
+| 45 | 14 | 1951 | 72a52e6defa888dd7453f6d87a589300fe52b5ae7befd274c2edcf418e6da30d |
+| 46 | 16 | 1966 | 9ece4fedab33dee84540deab1359458fe74fc08b6b66d14442240994b3d53221 |
+
+Labels: one defect and one family (line 39), `planted`, `s1` (a confirmed operation's receipt has no trace entry: an
+invariant of stored state, I11.W5). Line 39 `first`; lines 40 to 46 not first, `repeat_ok` false (another seed alone).
+Fix summary: "The plant makes put (crates/tod-kernel/src/entries/mod.rs) return the transaction unchanged for a
+receipt fact, so the commit that confirms an operation stores no receipt entry. Without it the outcome's commit holds
+the receipt entry, which cites the task's first entry (I11.W5)."
