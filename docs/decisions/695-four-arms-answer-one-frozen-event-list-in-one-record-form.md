@@ -145,10 +145,11 @@ authenticates no line: a hand that writes both members passes. It covers neither
 **What the host saves.** The document must hold every line of the pass, since a missing line would read `none`. The rule on
 `next` sees a document that ends ahead of the last line, and the rule on `cutoff.lines` one that starts behind the first: in
 the paged form of #667 the last page of a walk also has `next` at `null`, and its `cutoff` counts the whole list. A line that
-landed behind that cutoff stays unseen, so the host saves the document once the pass has ended. The answer to a request with
-no cursor holds at most 256 lines, or up to 1,024 where the request names a `limit`; the host of a longer pass joins the pages
-of one walk into one document with the `cutoff` that they share and a `next` that is `null`. A cost that no scan has reached
-yet is `null` in that form and reads as `document`, and the host saves again later.
+landed behind that cutoff stays unseen, so the host saves the document once the pass has ended. The service writes `cutoff`
+from #667 on, so the pass runs on a build that holds it: `page` refuses the answer of an earlier build. The answer to a
+request with no cursor holds at most 256 lines, or up to 1,024 where the request names a `limit`; the host of a longer pass
+joins the pages of one walk into one document with the `cutoff` that they share and a `next` that is `null`. A cost that no
+scan has reached yet is `null` in that form and reads as `document`, and the host saves again later.
 
 **A root's rows.** `Root::read` takes the record port of a store, so the module names no type of the package `tod`. Its
 `cost_billionths` is the sum of `cost` over every trace entry, each once. `capped` says that a note's body is the hash of the
