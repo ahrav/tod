@@ -1261,6 +1261,7 @@ mod comparison {
         let tasks = scan(RecordKind::Task)?;
         for row in tasks.iter().chain(&scan(RecordKind::Event)?) {
             match row.record() {
+                Stored::Event(event) if event.task.is_none() => {}
                 Stored::Event(event) => _ = owed.remove(event.delivery_id.key().as_str()),
                 Stored::Task(task) if [Done, Cancelled].contains(&task.state) => {}
                 _ => return Ok(false),
@@ -1307,17 +1308,21 @@ mod comparison {
         text.map(Some).map_err(named(pass))
     }
 
-    fn lay_pass(store: &dyn RecordStore, part: &Part, left_out: &str, state: TaskState) {
+    fn lay_pass(store: &dyn RecordStore, part: &Part, absent: &str, loose: &str, state: TaskState) {
         let first = arrived(part, &part.manifest.events[0]);
         let (at, scope, own) = (first.created_at, first.scope, first.compartment);
+        let id = |draw| kept::TaskId::mint(at, draw).expect("an id");
         let tasks = [(2, Done), (3, state), (4, Done)].map(|(draw, state)| {
-            let id = kept::TaskId::mint(at, draw).expect("an id");
-            let task = kept::Task::new(id, kept::Serves::Goal, scope, own, at);
+            let task = kept::Task::new(id(draw), kept::Serves::Goal, scope, own, at);
             Stored::Task(kept::Task { state, ..task })
         });
         let events = part.manifest.events.iter();
-        let events = events.filter(|event| event.case != left_out);
-        let events = events.map(|event| Stored::Event(arrived(part, event)));
+        let events = events.filter(|event| event.case != absent);
+        let events = events.map(|event| {
+            let mut row = arrived(part, event);
+            row.task = (event.case != loose).then(|| id(2));
+            Stored::Event(row)
+        });
         let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
         let rows = events.chain(tasks).fold(Transaction::new(), put);
         store.commit(rows).expect("the rows stand");
@@ -1348,17 +1353,19 @@ tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elap
         root.capped = true;
         let capped = text.replace(r#""capped":false"#, r#""capped":true"#);
         assert_eq!(printed(&dev, &document, &root, true), Ok(capped));
-        for (left_out, state, whole) in [
-            ("dev-0041", Done, true),
-            ("dev-0041", Cancelled, true),
-            ("dev-0044", Done, false),
-            ("dev-0041", TaskState::Pending, false),
-            ("dev-0041", TaskState::Running, false),
-            ("dev-0041", TaskState::Waiting, false),
+        for (absent, loose, state, whole) in [
+            ("dev-0041", "", Done, true),
+            ("dev-0041", "", Cancelled, true),
+            ("dev-0044", "", Done, false),
+            ("dev-0041", "dev-0044", Done, false),
+            ("dev-0041", "", TaskState::Pending, false),
+            ("dev-0041", "", TaskState::Running, false),
+            ("dev-0041", "", TaskState::Waiting, false),
         ] {
             let store = InMemoryRecordStore::new();
-            lay_pass(&store, &dev, left_out, state);
-            assert_eq!(completed(&dev, &store), Ok(whole), "{left_out} {state:?}");
+            lay_pass(&store, &dev, absent, loose, state);
+            let row = format!("{absent} {loose} {state:?}");
+            assert_eq!(completed(&dev, &store), Ok(whole), "{row}");
         }
     }
 
@@ -1381,7 +1388,7 @@ tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elap
             write(&format!("{name}/reports.json"), document);
             create_stores(&scratch.join(name).join("data")).expect("both stores are made")
         });
-        lay_pass(&pass.records, &part, "", Done);
+        lay_pass(&pass.records, &part, "", "", Done);
         drop([pass, bare]);
         let copy = [scratch.join("pass/."), scratch.join("copy")];
         let copy = Command::new("/bin/cp").arg("-a").args(copy).status();

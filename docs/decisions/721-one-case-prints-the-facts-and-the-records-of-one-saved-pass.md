@@ -57,13 +57,18 @@ lines. The first line is `tod-pass` and a JSON object of six members in this ord
 |---|---|
 | `part` | the content hash of `manifest.json`, 64 hexadecimal digits |
 | `events` | the count of the manifest's events |
-| `completed` | `true` where the root holds an event row for each event that is not malformed and each task of the root is done or cancelled |
+| `completed` | `true` where each event that is not malformed has an event row whose `task` is set, and each task of the root is done or cancelled |
 | `capped` | whether the root holds the note of a budget alert |
 | `cost_billionths` | the sum over the root's trace entries |
 | `arrivals` | the content hash of the ids of the root's event rows, sorted by their bytes, each with a line end |
 
 An event row belongs to the event whose `case` is the row's delivery key. The members' order is written by hand, since the
 workspace's JSON values print their members by name.
+
+**Why a row counts with its task alone.** The intake stores an event's row in one commit, and the router makes its task in a
+later one. A paused scope leaves the row with no task. A pass that broke off there holds each row and no open task, and the
+events that no task took print `none`, as an unanswered event does. `completed` is there to tell such a pass from a whole one.
+The ticket's text asks for the row, and the specification's owner ruled on 30 December 2026 that the row's `task` is set too.
 
 Then one line for each event in the manifest's order: `tod-record` and the record's own line of `arm::lines`. The record holds
 the cause that the agent wrote. A line end in a cause prints as an escape of its JSON text, so a cause opens no line.
@@ -77,7 +82,4 @@ the cause that the agent wrote. A line end in a cause prints as an escape of its
 - The judge counts the `tod-record` lines against `events`.
 - The case opens the stores of `data`, which can write there, so it is handed a copy.
 - `completed` is `false` too for a pass in which one event got no answer by its stop time, since that event's task stays open.
-  It does not tell why a pass broke off.
-- `completed` is `true` for a root in which an event's row stands and its task does not yet. The intake stores the row in one
-  commit and the router makes the task in a later one, and a paused scope leaves the row with no task. The record of such an
-  event reads `none`.
+  It tells a pass that broke off from a whole one, and it does not tell why.
