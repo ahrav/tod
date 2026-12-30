@@ -62,10 +62,10 @@ Each is quoted whole from file 607.
 |---|---|---|
 | `crates/tod/tests/p7/world.rs` | the held source is registered as `intake`, in the place of `held` | production gives the held source that name, and the launch now refuses `held` |
 | `crates/tod/tests/support/triage_inputs_doubles.rs` | `Away` answers the source index from a field `sources`, and each other index as before | the double answered the source index with an event, which the launch now refuses |
-| `crates/tod/tests/acceptance_p7.rs` | the run log of a quiet ends with two runs of its task; the two rows of a build that admits no replay also run through the rig's `replay` | a needless run of another task, and a rig that refuses the case's input, passed |
+| `crates/tod/tests/acceptance_p7.rs` | the run log of a quiet ends with two runs of its task; the two rows of a build that admits no replay also run through the rig's `replay`; one new case holds that the run log has the one run of a delivery's task, from its submit on | a needless run of another task, and a rig that refuses the case's input, passed |
 | `crates/tod/tests/p7/cost.rs` | the writer of a measure's line checks its flush, and one case holds a flush that fails | a line that never left its buffer passed |
-| `crates/tod/tests/acceptance_p8.rs` | the counting intake counts `last` | a command that calls `last` passed |
-| `crates/tod-kernel/tests/acceptance_p8_alerts.rs` | the notes behind the first episode are the first alone; one new case takes in six waiting deliveries by one call | an intake that stops at four deliveries a call passed, and no check read the stored notes between the end of the episode and the next backlog |
+| `crates/tod/tests/acceptance_p8.rs` | the counting intake counts `last`; one new case holds that it counts each of two calls | a command that calls `last` passed |
+| `crates/tod-kernel/tests/acceptance_p8_alerts.rs` | the notes behind the first episode are the first alone; one new case takes in six waiting deliveries by one call; another holds that the end of an old-work episode leaves each stored note at its version while a young event waits | an intake that stops at four deliveries a call passed, and no check read the stored notes between the end of the episode and the next backlog |
 | `crates/tod-sim/tests/acceptance_p9_report.rs` | each threshold line, those with `threshold=not-met` among them, is compared with its line end in the report's bytes | `str::lines` drops a carriage return ahead of the line end |
 
 No assertion of these files leaves, loosens or changes its expected value.
