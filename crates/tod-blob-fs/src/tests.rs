@@ -13599,6 +13599,11 @@ mod batch {
             "the new handle's first use empties the log ahead of the batch's probes"
         );
         assert_eq!(rows(&root, at), 11, "the repeated batch stores no row");
+        assert_eq!(
+            next.get(at, &ContentHash::of(&between)),
+            Ok(Some(between.clone())),
+            "the payload of the put under the gate reads back"
+        );
         for bytes in &new {
             assert_eq!(
                 next.get(at, &ContentHash::of(bytes)),
