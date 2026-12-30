@@ -64,7 +64,7 @@ resident memory:
   in that time waits for each try ahead of it: one beside eight readers, and up to N - 7 beside N. The wait of one second
   above keeps the tries of one reader apart.
 - **No late post tells any longer how long a scan has grown,** since the reads that wait for a scan hold seven workers at
-  most, however long it is. A counted row reads the length of a scan by itself.
+  most, however long it is. In a counted row the longest read of a page bounds the length of a scan from above.
 
 ## The sentences this changes
 
