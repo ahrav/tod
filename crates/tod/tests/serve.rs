@@ -222,6 +222,7 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        #[cfg(target_os = "linux")]
         "fault full" => {
             let mut kept = Vec::new();
             let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -247,14 +248,15 @@ fn child() {
                 if let Stop::Cleared = stop
                     && cleared.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    println!("\n@cleared full={}", full(tod_listener_https::WORKERS));
+                    println!("\n@cleared full={}", full());
                 }
             });
             (dir.clone(), stops)
         }
         #[cfg(target_os = "linux")]
-        "fault behind a full settle" => {
-            let held = Mutex::new((0_u8, None, Vec::new(), 0));
+        "fault behind a full settle" | "full ahead of the bind" => {
+            let serving = usize::from(role == "fault behind a full settle");
+            let held = Mutex::new((0_u8, None, Vec::new()));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
                 match stop {
@@ -271,17 +273,15 @@ fn child() {
                                 .execute("DELETE FROM meta", [])
                                 .expect("the meta row is deleted");
                             held.1 = Some(connection);
-                            let bound = usize::from(!support::listeners().is_empty());
-                            held.3 = bound * tod_listener_https::WORKERS;
-                            held.2 = filled(held.3);
+                            held.2 = filled(serving * tod_listener_https::WORKERS);
                         }
                         if held.0 >= 2 {
-                            println!("\n@cleared full={}", full(held.3));
+                            println!("\n@cleared full={}", full());
                         }
                     }
                     Stop::Written(_) if held.0 >= 2 => {
-                        let free = unlinked().cast_signed() - held.3.cast_signed();
-                        println!("\n@written free={free}");
+                        let fill = AT_FILL.get().expect("a fill").cast_signed();
+                        println!("\n@written free={}", linkless().cast_signed() - fill);
                     }
                     _ => {}
                 }
@@ -298,14 +298,15 @@ fn child() {
                 let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
                     Stop::Cleared if filled == Some(false) => {
-                        println!("\n@cleared full={}", full(0))
+                        println!("\n@cleared full={}", full())
                     }
                     Stop::Written(Status::Healthy) => {
                         let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());
                         println!("\n@freed {count}");
                     }
                     Stop::Stepped(_) if filled == Some(true) => {
-                        println!("\n@stepped full={}", full(tod_listener_https::WORKERS))
+                        let full = linkless() <= tod_listener_https::WORKERS;
+                        println!("\n@stepped full={full}")
                     }
                     _ => {}
                 }
@@ -356,8 +357,7 @@ fn child() {
                 Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
                     let set = setrlimit(7, &[0, limit[1]]) == 0;
                     lowered.store(set, std::sync::atomic::Ordering::SeqCst);
-                    // If `setrlimit` succeeds, the zero soft descriptor limit blocks `open` even when a descriptor
-                    // number is free. `full` measures descriptor occupancy through links in `/proc/self/fd`.
+                    // If `setrlimit` succeeds, the zero soft limit blocks `open` even when a descriptor number is free.
                     let refused = std::fs::File::open("/dev/null").is_err();
                     println!("\n@cleared full={refused}");
                 }
@@ -539,6 +539,7 @@ fn child() {
     };
     #[cfg(target_os = "linux")]
     let before = (role == "bind").then(stderr_handles);
+    #[cfg(target_os = "linux")]
     let _full = (role == "no user").then(|| filled(0));
     let status = tod::serve::entry(words, &root, host, references, &client, Default::default());
     #[cfg(target_os = "linux")]
@@ -557,34 +558,38 @@ fn held() {
         .expect("the parent closes its input");
 }
 
+#[cfg(target_os = "linux")]
 const TABLE: usize = 256;
+#[cfg(target_os = "linux")]
+static AT_FILL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn filled(workers: usize) -> Vec<std::fs::File> {
     let mut full = Vec::new();
-    while let Ok(file) = std::fs::File::open("/dev/null") {
-        full.push(file);
+    for _ in workers..linkless() {
+        full.push(std::fs::File::open("/dev/null").expect("a number beside the workers"));
     }
-    // A worker retrying `accept` can claim a descriptor slot released by `full.truncate`.
-    let starved = workers.saturating_sub(unlinked());
-    full.truncate(full.len() - starved);
     assert!(!full.is_empty(), "the table took a descriptor");
     let start = std::time::Instant::now();
     while std::fs::File::open("/dev/null").is_ok() {
-        let count = unlinked();
+        let count = linkless();
         let inside = start.elapsed() < support::DEADLINE / 2;
-        assert!(inside, "{count} unlinked numbers for {workers} workers");
+        assert!(inside, "an open passed: {count} linkless, {workers} wanted");
     }
-    assert_eq!(unlinked(), workers, "unlinked numbers at the fill");
+    assert_eq!(linkless(), workers, "linkless numbers at the fill");
+    AT_FILL.set(workers).expect("one fill in each child");
     full
 }
 
-fn unlinked() -> usize {
+#[cfg(target_os = "linux")]
+fn linkless() -> usize {
     let gone = |number: &usize| std::fs::read_link(format!("/proc/self/fd/{number}")).is_err();
     (0..TABLE).filter(gone).count()
 }
 
-fn full(workers: usize) -> bool {
-    unlinked() <= workers
+#[cfg(target_os = "linux")]
+fn full() -> bool {
+    linkless() <= *AT_FILL.get().expect("a fill")
 }
 
 /// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
@@ -592,8 +597,7 @@ fn full(workers: usize) -> bool {
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
     limited
-        .arg("-c")
-        .arg(format!("ulimit -n {TABLE} && exec \"$0\" \"$@\""))
+        .args(["-c", &format!("ulimit -n {TABLE} && exec \"$0\" \"$@\"")])
         .arg(command.get_program())
         .args(command.get_args());
     for (name, value) in command.get_envs() {
@@ -4047,7 +4051,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let case = Case::new("serve-fault-full");
         let command = support::rerun("child", "fault full", case.root(), &LINE);
         let output = support::ran(capped(&command), "fault full");
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         let out = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             marks(&out),
@@ -4069,7 +4073,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let role = "fault behind a full settle";
         let command = support::rerun("child", role, case.root(), &LINE);
         let output = support::ran(capped(&command), role);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         let out = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             marks(&out),
@@ -4097,10 +4101,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let sink = case.layout().data().join(tod::serve::layout::SINK);
         std::fs::remove_file(&sink).expect("the sink is removed");
         std::fs::create_dir(&sink).expect("a directory at the sink's name");
-        let role = "fault behind a full settle";
+        let role = "full ahead of the bind";
         let command = support::rerun("child", role, case.root(), &LINE);
         let output = support::ran(capped(&command), role);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         let out = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             marks(&out),
@@ -5135,7 +5139,7 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         let case = Case::new("serve-row-full");
         let command = support::rerun("child", "full at bind", case.root(), &LINE);
         let output = support::ran(capped(&command), "full at bind");
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let out = String::from_utf8_lossy(&output.stdout);
         let marks = marks(&out);
         let (cleared, rest) = marks.split_first().expect("a mark at the clear");
@@ -17845,7 +17849,7 @@ mod the_state_directories_at_the_entry {
         let case = Case::new("serve-run-user");
         let command = support::rerun("child", "no user", case.root(), &LINE);
         let ran = support::ran(capped(&command), "no user");
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(ran.status.code(), Some(1), "{}", stderr(&ran));
         let full = std::io::Error::from_raw_os_error(24);
         let line = format!("tod serve: root: the run's user: {full}\n");
         assert_eq!(stderr(&ran), line);
