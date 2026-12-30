@@ -2065,7 +2065,7 @@ fn a_cap_stands_at_or_above_the_spend_with_its_reserved_sum_and_the_sum_of_the_s
 #[test]
 fn a_spend_word_takes_the_road_of_the_stopped_root_s_words() {
     const USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | \
-                         tod spend <root> cap <billionths as decimal digits>\n";
+                         tod spend <root> cap <billionths as decimal digits> [<owner>/<name>]\n";
     let ended = |code, text: &str| (Some(code), String::new(), format!("tod spend: {text}\n"));
     let service = Service::new("paths-spend-road");
     let (layout, clock) = (service.case.layout(), service.clock.clone());
@@ -2177,5 +2177,126 @@ fn a_spend_word_holds_the_root_s_lease_at_each_reading_of_the_store_s_clock() {
         "{read:?}"
     );
     drop(tod::stores::lock(&data).expect("the lease is free behind the word"));
+    service.finish();
+}
+
+fn share_line(service: &Service, figures: [u64; 2], share: u64) -> String {
+    let lines = spend_lines(service, [0; 2], figures, [0; 2]);
+    let line = lines.into_iter().find(|line| line.ends_with(ALPHA));
+    let (landed, own) = (SHARES[0], format!("cap_billionths={share} "));
+    let line = line.expect("the project's line");
+    line.replace(&format!("cap_billionths={landed} "), &own)
+}
+
+fn moves_share(service: &Service, figures: [u64; 2], was: u64, share: u64) {
+    let key = Key::Scope(service.scope(&label(ALPHA)).id);
+    let line = share_line(service, figures, share);
+    let text = format!("tod spend v1: cap from {was} to {share}");
+    service.writes(&format!("cap {share} {ALPHA}"), (&line, was), &text, &key);
+}
+
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_project_at_its_share_comes_back_behind_the_cap_word_and_its_denied_task_is_done() {
+    let service = Service::new("paths-share-word");
+    let (former, share, beside) = (HOLD - 1, 2 * HOLD, SHARES[1]);
+    let projects = |share| format!("{ALPHA}:{share}:first {BETA}:{beside}:second");
+    let both = posts(&[(FIRST, bundle("one", 1)), (SECOND, bundle("two", 2))]);
+    let counts = service.sessions(Some(&projects(former)), |_, own| own, vec![both]);
+    assert_eq!(counts, [2, 2, 1], "the first project's call is denied");
+    assert_eq!(verdicts(&service.lines()), pairs(&[("new", "two")]));
+    let mut own = service.scope(&label(ALPHA));
+    let task = || {
+        let mut tasks = support::tasks(&service.records());
+        tasks.retain(|task| task.scope == own.scope);
+        let [task] = &tasks[..] else {
+            panic!("one task: {tasks:?}");
+        };
+        (task.id, task.state, task.grants_since_step)
+    };
+    let denied = task();
+    assert_eq!((denied.1, denied.2), (TaskState::Running, 1), "no step");
+    let budgets = || {
+        let (code, lines, err) = word_lines(&service, "status");
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        budget_alerts(&lines).join("\n")
+    };
+    assert_eq!(budgets(), budget_line(&own));
+    moves_share(&service, [0; 2], former, share);
+    assert_eq!(budgets(), "", "behind the word");
+    let role = format!("none|{ALPHA}:{former} {BETA}:{beside}");
+    let dir = service.case.root();
+    let ran = support::spawn("projects::child", &role, dir, &support::LINE);
+    let line = format!("{ALPHA} in TOD_PROJECTS differs from the stored cap, {share}\n");
+    let refused = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(1), "a start that names {former}");
+    assert!(refused.ends_with(&line), "{refused}");
+    let place = service.case.layout().tod().join("agent/work");
+    let place = place.join(denied.0.to_string());
+    std::fs::remove_dir_all(place).expect("with no unit, a program's files stay on the host");
+    let counts = service.sessions(Some(&projects(share)), |_, own| own, vec![posts(&[])]);
+    assert_eq!(counts, [1, 1, 1], "the denied task's session");
+    let done = pairs(&[("new", "two"), ("new", "one")]);
+    assert_eq!(verdicts(&service.lines()), done);
+    assert_eq!(task(), (denied.0, TaskState::Done, 0));
+    own.budget = Budget::capped_at(Cost::from_billionths(share));
+    assert_eq!(service.scope(&label(ALPHA)), own, "the share alone");
+    service.finish();
+}
+
+#[test]
+fn a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap() {
+    let service = Service::new("paths-share-refused");
+    service.served("fixed", BOTH, Vec::new());
+    let (own, share) = (label(ALPHA), SHARES[0]);
+    let act = |figure: u64| format!("cap {figure} {ALPHA}");
+    let over = |figure, cap: u64| {
+        let sum = "the shares with this raise and the triage root's spend, 27, sum to more than";
+        service.refuses(&act(figure), &format!("{sum} its cap, {cap}"));
+    };
+    service.refuses("cap 5 acme/other", "the root holds no project of that name");
+    planted(&service.records(), "triage", 20, &[3, 4]);
+    planted(&service.records(), &own, 10, &[1, 2]);
+    planted(&service.records(), &label(BETA), 9, &[2]);
+    service.repeats(&act(share), &share_line(&service, [10, 3], share), share);
+    let before = service.rows();
+    let held = tod::stores::lock(service.case.layout().data()).expect("the lease");
+    let text = "tod spend: the root is not stopped: another process holds its lease\n";
+    let refused = (Some(3), String::new(), text.to_owned());
+    assert_eq!(service.says(&act(share - 1)), refused, "a held root");
+    drop(held);
+    assert_eq!(service.rows(), before, "a held root");
+    moves_share(&service, [10, 3], share, share - 1);
+    over(share, CAP);
+    let (cap, spent) = (CAP + 20 + HELD + 5, share + 9);
+    assert_eq!(service.says(&format!("cap {cap}")).0, Some(0));
+    over(share + 6, cap);
+    moves_share(&service, [10, 3], share - 1, share + 5);
+    planted(&service.records(), &own, spent, &[]);
+    for figure in [share + 5, spent - 1] {
+        let below = "is below the stored spend with its reserved sum";
+        let sums = format!("{spent} (settled {spent}, reserved 0)");
+        service.refuses(&act(figure), &format!("the cap {figure} {below}, {sums}"));
+    }
+    service.finish();
+}
+
+#[test]
+fn a_share_at_the_spend_with_its_reserved_sum_is_written_and_denies_the_next_call() {
+    let service = Service::new("paths-share-lowered");
+    service.served("fixed", BOTH, Vec::new());
+    let own = label(ALPHA);
+    planted(&service.records(), &own, 20, &[3, 4]);
+    let (row, key) = (service.spend(&own), Key::Scope(service.scope(&own).id));
+    let below =
+        "the cap 26 is below the stored spend with its reserved sum, 27 (settled 20, reserved 7)";
+    service.refuses(&format!("cap 26 {ALPHA}"), below);
+    moves_share(&service, [20, 7], SHARES[0], 27);
+    let projects = format!("{ALPHA}:27:first {BETA}:{}:second", SHARES[1]);
+    let one = vec![posts(&[(FIRST, bundle("one", 1))])];
+    let counts = service.sessions(Some(&projects), |_, _| denied(0), one);
+    assert_eq!(counts, [1, 0, 0], "the next call is denied");
+    assert_eq!(service.spend(&own), row);
+    assert_eq!(alerts(&service.records(), AlertKind::Budget), [vec![key]]);
     service.finish();
 }
