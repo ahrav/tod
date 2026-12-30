@@ -31,6 +31,13 @@ the service, and not
 the one that holds the read: where you cannot name that one, stop. Without independent confirmation, stop rather than end
 a process or replace a spool on the strength of the 503 alone.
 
+Read the document's age, by that `host_ms`, beside the log's size and not alone: the age grows during a provider call
+with no fault too (15.2 s in one outside play at `ea7c52eec9b6`). Under a failed append a project's entry of `projects`
+reads `unreadable` while its source line reads `state=quiet` with no event pending. Start the unit with every stored
+project in `TOD_PROJECTS`. Where one is left out and holds an unread delivery, the word ends at the line of step 2 on
+deliveries of a source that are not acknowledged. That line's act is to start the unit, and the start is then refused by
+`TOD_PROJECTS`. With every stored project set the delivery is worked, and the word then passes (an outside play).
+
 ## Set the name
 
     data=$(realpath -e "<root>/var/tod/data") && test -d "$data/records" && echo "$data"

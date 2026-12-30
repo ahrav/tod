@@ -380,6 +380,10 @@ waits for the recorded word of whoever owns the deployment.
 - **A drain** is read on the row `triage` of the document of the running service, at `unread` 0 and `pending` 0. The
   word on a stopped root is no such read, and its `spool` line is of `intake` alone: on 15 of 216 stops of one timing
   it read drained with a bundle undone (played, three bundles a stop and sessions about 60 ms apart).
+  A root that holds projects has bundles that this row does not count, and a `spool` line for each project too: its
+  drain is the reading of act 3 of point 2 of `the-way-back-from-a-configured-root.md`, whose word prints alerts too.
+  Where no front is named, that word ends at status 3, and no command of this page reads a project's bundle beside the
+  running service: wait to the end of the longest wait, or stop the unit and read each project's lines of `tod status`.
 - **The row `intake`** reads `busy` with `pending` above 0 for good once a body of another feed is held (played, two
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
@@ -525,6 +529,8 @@ taken out starts unconfigured and needs none of it.
   root keep its recorded project configuration. A line that names it is of the file on that name (point 1). A start refused so
   touches no path of its root (`start_under`, `crates/tod/src/serve.rs`), so a `health.json` that stands is of an earlier
   start.
+  On a root that served configured, read a line that names `TOD_PROJECTS` by "The refusals" of
+  `a-configured-root-gains-projects.md` ahead of every act of this row.
 
 ## Cleanup
 
