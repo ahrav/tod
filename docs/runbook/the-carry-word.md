@@ -7,7 +7,9 @@ A directory holds event files that a sender wrote, and they are to reach the int
 `usage: tod carry <directory>`, which says that the line held no directory or more than one.
 
 An *event file* is a regular file at any depth below the directory whose name ends in `.json`. The word passes over a
-link. It reads no byte of a file as JSON: the deployment's intake judges the body.
+link. It reads no byte of a file as JSON: the deployment's intake judges the body. Where a body names a build, its sender
+writes it in one spelling, the commit's 40 hexadecimal digits in lower case: another spelling is another build to every
+reader of the reports (`finding`, `crates/tod-core/src/ports/failure_bundles.rs`; not played).
 
 ## Set the names
 

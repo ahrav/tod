@@ -101,7 +101,7 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `outside its form` | The line names no entry. Compare each one with point 2, with no space at either end of the value. |
 | `more than 8 entries` | Take out entries that the root lacks. |
 | `one name twice` | Take out one of the two. A stored project keeps its stored share. |
-| `the shares sum to more than TOD_SPEND_CAP` | Lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or raise the cap (point 2). |
+| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` takes the stored cap, `cap_billionths=` on the line `spend source=triage` of `tod status`. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or raise the cap (point 2). |
 | `two entries with no path word` | Give a word to each project that the root lacks. |
 | `one path word twice` | Give another word to a project that the root lacks. |
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |

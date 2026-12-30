@@ -36,7 +36,8 @@ what it holds or who sends to it. Beside a running service, and behind a kill, `
 compare reads again. Read it as a user that can, with no hand-back of `<root>`. Where nobody can, stop.
 
 Then read the following in the deployment's record, ahead of act 1 of point 2, while the new unit still serves. Stop
-where one is not so or the record does not say: nothing is changed yet. No landed line gives a command for any of them.
+where one is not so or the record does not say: nothing is changed yet. But for the compare and the send of chosen bodies
+no landed line gives a command for any of them.
 
 - *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
@@ -205,7 +206,8 @@ again before point 4.
    point 1 stops the new unit by step 1: from there on keep that unit off at a boot too, as the record names it.
    - Status 0 of its closing word, with `paused=no` on the line that opens with `status at_ms=`: go on with point 3 of
      this page, in the place of the start that the copy page names there.
-   - Status 0 with `paused=yes`: someone else set a pause. Stop, and leave its end to whoever set it.
+   - Status 0 with `paused=yes`: someone else set a pause. Stop, and leave its end to whoever set it. Behind a deploy by
+     `a-deploy-of-a-new-build.md` it can be that page's own, told by the `paused_at_ms` that its point 2 wrote down.
    - Its lines ask for a start: the one ahead of a new copy, or step 7 of the first procedure behind a line that holds
      `are not of one life`. Either runs with no pause. Take the reach read ahead of it, for the copy of this act and for
      the copy aside of step 3 too, and stop where it does not hold or the record does not say (not played).
@@ -408,8 +410,9 @@ Behind the compare, and not before:
    that act 6 has not begun. A unit that step 7 leaves running, as at the reason `gate`, stays as it runs (this end not
    played).
 6. Send only bodies on the checked send list. A body set apart needs both the deployment owner's decision to send it and
-   the same destination check. Send no body that a done task on the configured root handled, and at most one body of an id. No
-   landed line sends a body: the deployment's record names each sender. Good end: the answer 202 for each body. It says
+   the same destination check. Send no body that a done task on the configured root handled, and at most one body of an id.
+   The deployment's record names each sender, and `tod carry` sends the bodies that stand as files in a directory of their
+   own (`the-carry-word.md`; not played here). Good end: the answer 202 for each body. It says
    that the body is durable, and not that it ran (the endpoints' file). A body answered 400 is refused for good: hand its
    id over. At any other outcome the sender sends that body again under the same `id`, and the root drops a repeat (the
    same file).

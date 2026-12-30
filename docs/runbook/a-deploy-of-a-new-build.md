@@ -84,9 +84,10 @@ line. Write each line down that opens with `alert ` or `spend `. At `range=low` 
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
 what is left holds more than two reservations of a call. "The size of a share" of the page of a gain says how one is
-computed; it was 17,396 billionths in the play. At less, or where you cannot tell, one cut call can close the project for
-good: pause only while that line reads `reserved_billionths=0`, and where it does not in the time that you set, stop. Leave
-this read out where no line opens with `spend source=`: a build ahead of them can make calls too.
+computed, and that line reads one as `reserved_billionths` while a call is in flight; it was 17,396 billionths in the play.
+At less, or where you cannot tell, one cut call can close the project for good: pause only while that line reads
+`reserved_billionths=0`, and where it does not in the time that you set, stop. Leave this read out where no line opens with
+`spend source=`: a build ahead of them can make calls too.
 
 **The pause.** Within that rule say it while each `spend` line reads `reserved_billionths=0` or has stood unchanged for
 60 s, or at the end of a wait that you set. Inside a call it cuts that session: the call in flight ends, the next one is
@@ -99,21 +100,22 @@ root this word set that pause: write it down. At a lower one a pause stood alrea
 `tod status "${data:?}"`. At `paused=yes` ask who else can have said it: where someone did, stop, and leave its end to them;
 where nobody did, write its `paused_at_ms` down and go on. At `paused=no` say the pause once more, and at a second one stop.
 
-**The sign.** Read the document until one answer holds both `"paused":true` and `"leases_held":0`. Then no session is at
-work. A call in flight ends within 47 s (`DEADLINE_MS`, `crates/tod/src/serve/agent.rs`; `REAP_MS`,
-`crates/tod-model-cli/src/attempts.rs`), so allow 60 s. With no sign by then take act 2 of point 6, and stop.
+**The sign.** Read the document until one answer holds `"paused":true` and `"leases_held":0`. Then no session is at work. At
+rest the first read does, about 0.1 s on. A call in flight ends within 47 s (`DEADLINE_MS`, `crates/tod/src/serve/agent.rs`;
+`REAP_MS`, `crates/tod-model-cli/src/attempts.rs`): allow it 60 s. With no sign by then take act 2 of point 6, and stop.
 
 - `paused=yes` of `tod status` is no sign by itself: it stands ahead of the call's end. `health.json` holds neither member.
 - Where nothing reads the document, run `tod status "${data:?}"` until it prints `paused=yes` and `reserved_billionths=0`
   on each `spend` line: no call is in flight then. A figure that still stands behind the 60 s is of a call that an earlier
-  kill cut (point 7): go on then too, since no call lasts so long. With no `spend` line beside a line `source=triage` there
-  is no sign: take act 2 of point 6, and stop. With neither line no call is made, and `paused=yes` is enough.
+  kill cut (point 7): go on then too, since no call lasts so long. With a line `source=triage` and no `spend` line the
+  document alone tells the sign: take act 2 of point 6, and stop. With neither no call is made: `paused=yes` is enough.
 
-**What a stop without the sign costs,** inside a session's call (each played once). At `KillMode=mixed` it waits for the
-call, up to 47 s, and the call is charged what it cost; the journal's line then ends with `ended with no result: host`. At
-`KillMode=control-group`, the manager's default, it ends the call too, and the whole reservation is charged, also where
-the provider has answered already. A kill ahead of the call's end costs the same (point 7), and so does a call that reaches
-its own bound. In each case, and behind a pause that cut a session, that session runs anew: its calls are paid twice.
+**What a stop without the sign costs,** inside a session's call (played). At `KillMode=mixed` it waits for the call, up to
+47 s, and the call is charged what it cost; the journal's line then ends with `ended with no result: host`, with a pause
+ahead of it or none. At `KillMode=control-group`, the manager's default, it ends the call too, and the whole reservation is
+charged, also where the provider has answered already; the cut session leaves no line in the service's journal. A kill ahead
+of the call's end costs the same (point 7), and so does a call that reaches its own bound. In each case, and behind a pause
+that cut a session, that session runs anew: its calls are paid twice.
 
 ## 3. When to stop, and the stop
 
@@ -128,8 +130,8 @@ stop waits for those pages with the service down, about 20 s behind a stop and 2
 
 **The stop.** Take step 1. Good end: status 0, then `MainPID=0` with `ActiveState=inactive`. The stop took under 0.1 s
 behind the `sync`. A quiet service with some tens of MB in its log took about 13 s, whatever was synced ahead, and a stop
-inside a call at `KillMode=mixed` waits for that call. The manager kills the service at the `TimeoutStopUSec` of point 2.
-At `ActiveState=failed` write down what ended the last process:
+inside a call at `KillMode=mixed` waits for that call, up to 47 s. The manager kills the service at the `TimeoutStopUSec`
+of point 2. At `ActiveState=failed` write down what ended the last process:
 
     systemctl show -p Result,ExecMainPID,ExecMainCode,ExecMainStatus <unit>
 
@@ -184,7 +186,8 @@ on a configured root, act 1 goes by the `paused_at_ms` of its pause, and act 2 w
 1. Run `tod status "${data:?}"`. Good end: status 0 with `paused=yes` and the `paused_at_ms` of point 2, the line
    `alert kind=pause subject=store`, and `store form_level=<n> layout=<n>` with the new build's `form_level` and
    `records_layout`, which the earlier one can have too. The `spool` lines read as at point 2, and an `alert kind=pending` is
-   of the pause. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. Else go to point 9.
+   of the pause. The pause stands so behind a build with no `spend` line too, and the new build's then have nothing to be
+   set beside. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. Else go to point 9.
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
    `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop.
 3. A minute on run `tod status "${data:?}"`, and once more 10 minutes behind it, the most that one session takes (`LIMITS`,
@@ -194,7 +197,8 @@ on a configured root, act 1 goes by the `paused_at_ms` of its pause, and act 2 w
    said between. With no line to judge no session of the new build was seen: write that down, and the deploy ends. Else go to
    point 9 where no alert of the kind `budget` or `restarts` stands and the unit's lines since the start say `ended with no
    result` again and again. At any other end stop, and hand over both prints with the alerts of point 2 (`README.md` for
-   `budget`): such an alert neither blames nor clears the new build. A cut session began again inside 25 s in six plays.
+   `budget`): such an alert neither blames nor clears the new build. A cut session began again within 1 s of the resume
+   where its lease had run out by then, and else 15 to 25 s behind it.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: no row stands on an address other than
    `127.0.0.1` and `[::1]`, but for the service's own at the address of its start line. Another row, such as a remote shell
    that the boot started, is not of the deployment: tell whoever owns the host.
@@ -209,7 +213,7 @@ the call is charged whole whenever the start comes. Let the restart policy start
 look at the start limit where the unit reads `ActiveState=failed`.
 
 Its sign is a `spend` line of `tod status` with `reserved_billionths` above 0 while the document reads `"leases_held":0`.
-What a start does goes by the time since that call *began*, which no line tells (played once a row):
+What a start does goes by the time since that call *began*, which no line tells (each row played twice, equal ends):
 
 | The start comes | The bundle runs anew | The reservation |
 |---|---|---|
@@ -218,8 +222,10 @@ What a start does goes by the time since that call *began*, which no line tells 
 | from 60 s on | at once | is charged whole by that run |
 
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same
-bundle, or of its project once that bundle is done or cancelled. The sum then moves to `settled_billionths`, so no room
-comes back. A call that finds none is denied, and `alert kind=budget subject=<scope>` names its scope (`README.md`).
+bundle, or of its project once that bundle is done or cancelled. With no further bundle of that project it stays on its
+line without end, which is no fault. Once charged it stands inside `settled_billionths`, and while the share has room no
+line warns of it. That room does not come back by itself, and the cap word of `tod spend` raises the root's cap alone
+(`README.md`). A call that finds none is denied, and `alert kind=budget subject=<scope>` names its scope.
 
 ## 8. What a reader of the reports does
 
@@ -271,10 +277,12 @@ point 4 by "Cleanup after recovery" of the first procedure.
 manager, a root with one project. A test program ran the service's library entry with the feature `agent`, a stand-in for
 the provider and a test agent; a test client stood in the front's place. At `3c2d01023`, with one build under two paths,
 points 2, 3, 5 and 6 and point 9 back had each act at its good end but for a second read of act 3. A stop inside a call took
-8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. Two outside plays went from
-`728c10efe547` to that build by this page as it stood at `3ed7218bb`: a stop 3 s into a call of 20 s took 17 s. The figures
-of point 3 are of another play, at `728c10efe547` with no session at work, and so are five of the six in point 6.
+8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. An outside operator with such a
+client, provider and program, on one host, played this page of `3ed7218bb` three times, once each: a stop 3 s into a call
+charged 17,387 with no pause; it took 17 s and charged 41 at `KillMode=mixed`; behind the pause of a build with no `spend`
+line the call was charged 41. The rows of point 7 and the sentence behind them were played apart. The figures of point 3 are
+of a play with no session at work, and the 15 to 25 s of point 6 of five others.
 
-**Not played:** what changed here behind those plays (the digests, the rule of the room, `paused_at_ms` against `at_ms`, a
-`failed` unit, the ages in point 6, the lines in point 9); a word or a read through a front, its rollout and its way back;
-point 4; a host restart; a real provider or agent; the system's manager; a refused start but one at `TOD_PROJECTS`.
+**Not played:** what changed here behind those three (the digests, the rule of the room, `paused_at_ms` against `at_ms`, a
+`failed` unit, the ages in point 6, the lines in point 9); a word or a read through a front; points 1, 4 and 8, and point 7
+inside a deploy; a host restart; a real provider or agent; the system's manager; a refused start but one at `TOD_PROJECTS`.

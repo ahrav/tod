@@ -32,7 +32,8 @@ sends events to one. One file holds one procedure:
   start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
-  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`. Behind the cap word of `tod spend` the cure is the
+  same, `TOD_SPEND_CAP` at `<cap>`, and no way back is owed.
 - No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
   `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
   `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap. For the root's own cap

@@ -1,4 +1,4 @@
-# A deploy pauses ahead of its stop, and sentences of five files end
+# A deploy pauses ahead of its stop, and sentences of six files end
 Area: Service
 
 The page `docs/runbook/a-deploy-of-a-new-build.md` takes an operator from one build of `tod` to another on one root, and
@@ -72,3 +72,9 @@ In `652-no-build-that-ships-holds-the-test-switch-of-a-session.md`:
   since the change of issue 666. The section "Checks" of `AGENTS.md` holds the count of the head.
 - "A run under `agent` alone is a part of the check of `start` and no evidence for the 23 cases that show as ignored there, so
   the check needs both lines." It stands, with 24.
+
+In `635-tod-carry-posts-event-files-to-a-front-s-intake-and-keeps-th.md`:
+
+- "A directory that does not read whole ends the word with no call." It does not hold for a directory whose open descriptor
+  names another path, as behind a move during the walk. The walk passes over it with no line, and the counts leave out the
+  files below it (`listed`, `crates/tod/src/carry.rs`).
