@@ -1,28 +1,31 @@
 # What the mutation runs of ticket 662 added
 Area: Invariant tests
 
-The entries of tickets 645, 646 and 647 call seven missed mutants of the run of 29 December 2026 limits: each changes
-what the program does, and the code had no seam where a case could lay its fault. Each of the seven has a seam and a
-case that fails it now. No port changes, and no function answers otherwise than before. The tool is cargo-mutants
-27.1.0 under `.cargo/mutants.toml`, and the run is that at `c68eefe9b67e`. A row below is one of the seven.
+The mutation run of 29 December 2026 missed seven mutants that change what the program does, and the entries of tickets
+645, 646 and 647 call them limits, since the code had no seam where a case could lay the fault. Each of the seven has a
+seam now and a case that fails under it. No port changes, and no function answers otherwise than before. The tool is
+cargo-mutants 27.1.0 under `.cargo/mutants.toml`, and the run is that at `c68eefe9b67e`. Rows 1 to 7 are the seven.
 
 **The seams.**
 
-- `remains` stands once in `tod-store-sqlite`, for `poll` and `checkpoint`, and once in `tod-intake-spool`, for
-  `run_checkpoint`, `begin` and `wait_to_retry`. It compares the elapsed time with the wait. Each caller passes the
-  elapsed time that it read before, so no clock became a parameter. A shared home would add a dependency for one
-  comparison, so each crate holds its own.
+- `remains` compares an elapsed time with a wait. It stands once in `tod-store-sqlite`, for `poll` and `checkpoint`,
+  and once in `tod-intake-spool`, for `run_checkpoint`, `begin` and `wait_to_retry`. Each caller reads the elapsed
+  time where it did before and passes the value, so no clock became a parameter. Each crate holds its own: for one
+  comparison a shared home would be a third crate to depend on, or a helper of two adapters in the public surface of
+  `tod-core`.
 - `pass_together` is the gate of `race`. It takes its pause as a value, and `race` gives `std::thread::yield_now`. A
-  case on one thread, with no clock, stands in for the second worker inside the pause.
-- `race` asserts, ahead of the permits, that it spawned as many workers as `count`. A panic there drops the permits, and
-  no worker delivers.
+  case on one thread, with no clock, stands in for the second worker inside the pause. The case judges the gate. No case
+  judges the count that `race` passes to it, and the tool makes no mutant of that argument.
+- `race` asserts, before it sends a permit, that it spawned as many workers as `count`. A panic there drops the permits,
+  and no worker delivers.
 - `preflight_by` holds the body of `preflight` and takes the read of the log's metadata as a value. `preflight` keeps
   its signature and its callers and gives `fs::symlink_metadata`.
 
-**The seven rows.** Each change, laid by hand where the seam puts its operator, fails the case beside it, and the
-unchanged code passes that case.
+**The seven rows.** Each change was laid by hand where the seam puts its operator. The case beside it fails under the
+change and passes on the unchanged code. The landed case of row 1 stands in the `mod tests` of `destination.rs`, and
+that of rows 5 and 6 in `crates/tod-intake-spool/src/tests.rs`.
 
-| # | File | Function | The change | The seam | The case that fails it |
+| # | File | Function | The change | The seam | The case that fails under it |
 |---|---|---|---|---|---|
 | 1 | `crates/tod-core/src/ports/destination.rs` | `race` | `replace * with /` | the assertion in `race` | the landed `a_round_with_every_spawn_delivers_through_each_worker`, by the assertion: 8 workers against a count of 0 |
 | 2 | the same | `race` | `replace < with >` | `pass_together` | `the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in`, in the file's `mod tests` |
@@ -32,20 +35,26 @@ unchanged code passes that case.
 | 6 | the same | `begin` | `replace < with <=` | `remains` | the same case |
 | 7 | `crates/tod-store-sqlite/src/lib.rs` | `preflight` | `replace match guard !absent(&error) with false` | `preflight_by` | `a_log_whose_metadata_cannot_be_read_fails_the_preflight`, in `crates/tod-store-sqlite/src/tests.rs` |
 
-Rows 3 and 4 are one mutant of `remains` now, and so are rows 5 and 6.
-
 **What the three entries say of the seven.** The three files keep their bytes. Each text below is quoted as it landed,
-and the line under it names the case that fails the row now.
+and the line under it names the case that fails under the row now. Neither the hook in a worker that the entry of ticket
+645 names nor the clock that the other two name was added: the assertion and `pass_together` judge `race`, and `remains`
+judges the comparison. The places of ticket 645's entry are of `c68eefe9b67e`, those of the other two of `aa7b66c22`.
 
 `645-what-the-mutation-runs-of-ticket-645-added.md`:
 
-> **The limits, 2 mutants.** Both stand in `race` of `destination.rs`, and both count as missed.
+> **The limits, 2 mutants.** Both stand in `race` of `destination.rs`, and both count as missed. The two builds return the
+> same receipts and admit the same orders of the eight deliveries. The fault in each is a schedule that starts one
+> delivery ahead of the others' release. The absent seam is a hook in a worker between `barrier.wait()` and
+> `released.fetch_add`: with one worker held there, `released` stays at 7 or below, so in the code no worker enters
+> `deliver`, and under either mutant another worker can. The code has no such hook today. The hook `spawning` runs ahead of
+> every permit and orders no delivery, and a handle's `deliver` stands behind the gate and is reached by every worker in
+> each build. So the two builds differ by the chance of an overlap, which no made schedule of the suite parts.
 >
 > - `431:31: replace * with /`: `count` is 0, so the barrier lets each worker through at once and the gate holds none.
 > - `452:59: replace < with >`: `released` never exceeds `count`, so the gate holds no worker behind the barrier.
 
-Row 1 fails `a_round_with_every_spawn_delivers_through_each_worker`. Row 2 fails
-`the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in`.
+`a_round_with_every_spawn_delivers_through_each_worker` fails under the first, row 1.
+`the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in` fails under the second, row 2.
 
 `646-what-the-mutation-runs-of-ticket-646-added.md`:
 
@@ -57,8 +66,8 @@ Row 1 fails `a_round_with_every_spawn_delivers_through_each_worker`. Row 2 fails
 > | `store.rs` | `poll` | `136:39: replace < with <=` | a clock reading equal to the wait | `poll` takes its wait as a value and reads the system's clock inside its handler; a wait of zero parts the builds only where two readings are equal |
 > | `store.rs` | `checkpoint` | `332:54: replace < with <=` | a clock reading equal to the wait | `checkpoint` reads the system's clock at its entry and in its handler, as `poll` does |
 
-The row of `preflight` is row 7 and fails `a_log_whose_metadata_cannot_be_read_fails_the_preflight`. Those of `poll` and
-`checkpoint` are rows 3 and 4 and fail `time_remains_below_the_wait_and_none_at_it_or_past_it`.
+`a_log_whose_metadata_cannot_be_read_fails_the_preflight` fails under the row of `preflight`, row 7.
+`time_remains_below_the_wait_and_none_at_it_or_past_it` fails under those of `poll` and `checkpoint`, rows 3 and 4.
 
 `647-what-the-mutation-runs-of-ticket-647-added.md`:
 
@@ -66,8 +75,12 @@ The row of `preflight` is row 7 and fails `a_log_whose_metadata_cannot_be_read_f
 >
 > - `1613:41: replace < with <= in run_checkpoint`, in `crates/tod-intake-spool/src/lib.rs`.
 > - `2084:65: replace < with <= in begin`, in the same file.
+>
+> The fault is a clock reading equal to the busy timeout, to the nanosecond: there the mutant waits one `STEP` more. The
+> absent seam is a clock. Each function reads the system's clock inside its body, by `Instant::now` and `elapsed`, where
+> `until` of the same file takes its clock as a value.
 
-Both are rows 5 and 6 and fail `an_open_lock_retry_requires_time_left_after_the_wait`.
+`an_open_lock_retry_requires_time_left_after_the_wait` fails under both, rows 5 and 6.
 
 Five more sentences of the three entries count limits and name no row: the openings of tickets 645 and 647, and one
 sentence of "The counts" or "Counts" in each of the three. They report finished runs and stay true of those runs.
@@ -87,21 +100,22 @@ changes the function or the printed text of eleven. A place on the left is that 
 | 647 | `1613:41: replace < with > in run_checkpoint` | `replace < with > in remains` of the spool |
 | 647 | `2084:31: replace match guard busy(&error) && started.elapsed() < timeout with true in begin` | `replace match guard busy(&error) && remains(started.elapsed(), timeout) with true in begin` |
 
-**The three timed-out rows of `race`.** The entry of ticket 645 names three. In a run that ends a mutant's cases at the
-first failure, each reads caught now:
+**The three timed-out rows of `race`.** The entry of ticket 645 names three, and two forms of a run read them. In the
+form that ends a mutant's cases at the first failure, each reads caught now:
 
-- `431:31: replace * with +` fails `a_round_with_every_spawn_delivers_through_each_worker` by the assertion in `race`, 8
-  workers against a count of 6, and no worker reaches the barrier. It reads caught in either form.
-- `452:59: replace < with <=` and `replace < with ==`, now of `pass_together`, fail
-  `the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in` at once: the first pauses a second time, and the
-  second not at all.
+- `431:31: replace * with +`: `a_round_with_every_spawn_delivers_through_each_worker` fails by the assertion in `race`,
+  8 workers against a count of 6, and no worker reaches the barrier.
+- `452:59: replace < with <=` and `replace < with ==`, now of `pass_together`:
+  `the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in` fails at once, since the first pauses a second time
+  and the second not at all.
 
-In nextest's default form, which starts no further case behind a failure and waits for those that still run, the two
-rows of the gate read timed out where a round of a landed case has started, since its workers wait at the gate behind
-the new case's failure, and caught where none has, so the order in which the cases start decides.
+In nextest's default form, which starts no further case behind a failure and waits for those that still run, both rows
+of the gate still read timed out in the builder's run, since a landed round that has started waits at the gate behind
+the new case's failure, and which case starts first decides.
 
 **The counts of the four files.** Those before are of the run at `c68eefe9b67e`, which stands ahead of the cases of
-tickets 645 to 647 as well.
+tickets 645 to 647 as well. Those after are of a run over the four files at this change's head, by a session that built
+none of the cases, and the pull request's text takes them.
 
 | File | Mutants | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|---|
@@ -110,15 +124,11 @@ tickets 645 to 647 as well.
 | `tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
 | `tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
 
-The counts after are those of the run over the four files at this change's head, by a session that built none of the
-cases, and the pull request's text takes them. Ahead of that run the builder ran the tool over the 29 mutants of the
-added and changed lines, in the form that ends at the first failure: 24 are caught, 4 do not compile and 1 times out.
-The one that times out is `replace && with || in run_checkpoint`, whose loop ticket 647's entry names at `1613:20`.
-
 **The counts of the run at `c68eefe9b67e` by file.** Each row below is of that run and that commit: the files that
-issues 644 to 647 name, and the line for all 88 files of the kernel's crates. These are the counts before the change
-that the four descriptions of those issues name as not met. The line for all holds the 156 mutants of
-`tod-kernel/src/retrieval/mod.rs` as missed, since that run built the crate without the feature of that file.
+issues 644 to 647 name, and the line for all 88 files of the kernel's crates. The descriptions of the pull requests of
+those four issues name the counts before as not met, and the four entries call them not stated: these are those
+counts. The line for all holds the 156 mutants of `tod-kernel/src/retrieval/mod.rs` as missed, since that run built
+the crate without the feature of that file.
 
 | Issue | File | Mutants | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|---|---|
@@ -159,16 +169,16 @@ that the four descriptions of those issues name as not met. The line for all hol
 
 **Four mutants of the retrieval consumer.** `tod-kernel/src/retrieval/mod.rs` stands behind the feature `retrieval`. A
 run with that feature over its 156 mutants, at `2fc070facde4`, listed four as missed. Two cases in
-`crates/tod-kernel/tests/retrieval.rs` fail them:
+`crates/tod-kernel/tests/retrieval.rs` fail under them:
 
-| Function | The change | The case that fails it |
+| Function | The change | The case that fails under it |
 |---|---|---|
 | `Retriever::gather` | `268:21: replace && with \|\|` | `an_off_state_answers_a_subject_with_no_claim_ahead_of_the_scope_chain` |
 | `Retriever::gather` | `269:21: replace && with \|\|` | the same case |
 | `Retriever::gather` | `269:53: replace & with \|` | the same case |
 | `Retriever::provider_part` | `454:30: replace > with >=` | `a_find_that_carries_a_candidate_is_sent_where_the_clock_reads_the_deadline` |
 
-47 further missed mutants stand in `crates/tod-core/src/proofs.rs`, the prover's own file of harnesses, which no
-ordinary build compiles, and the case
-`each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks` of `xtask` over the harness text
-fails each of them.
+47 further ones of the 396 missed mutants stand in `crates/tod-core/src/proofs.rs`, the prover's own file of
+harnesses, which no ordinary build compiles, and the case
+`each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks` of `xtask` over the harness
+text fails under each of them.
