@@ -752,3 +752,39 @@ fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
     served.close();
     case.finish();
 }
+
+#[test]
+fn six_held_reads_keep_their_permits_beside_five_early_ends() {
+    let case = Case::new("ep-pages-permits-beside");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    served.exchange(&asked(""));
+    let hold = |_| {
+        let (address, client) = (served.address, served.client.clone());
+        let read = move || support::exchange(address, &client, &asked("?cursor=0"));
+        let (calls, held) = (served.calls.count(), std::thread::spawn(read));
+        while served.calls.count() == calls {
+            assert!(!held.is_finished(), "a permit is free");
+            std::thread::yield_now();
+        }
+        held
+    };
+    let row_reads = served.calls.key.lock().expect("the row reads' lock");
+    let mut held: Vec<_> = (2..tod_listener_https::WORKERS).map(hold).collect();
+    let panics: CommitStop = Box::new(|| panic!("a planted panic"));
+    *served.calls.scanned.lock().expect("the hook") = Some(panics);
+    served.turned.advance(10_000);
+    served.exchange(&asked(""));
+    served.calls.fail_now();
+    served.turned.advance(10_000);
+    for query in ["", "?limit=0", "?cursor=1", "?cursor=0.0.0"] {
+        served.exchange(&asked(query));
+    }
+    held.push(hold(0));
+    let eighth = served.exchange(&asked("?limit=0"));
+    assert_eq!(eighth, support::UNAVAILABLE, "past the seventh");
+    drop(row_reads);
+    held.into_iter().for_each(|read| drop(read.join()));
+    served.close();
+    case.finish();
+}
