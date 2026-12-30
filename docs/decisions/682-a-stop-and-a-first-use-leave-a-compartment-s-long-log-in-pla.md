@@ -350,6 +350,26 @@ too.
   still answers `Ok`, and behind the reader the copy runs in slices.
 - `from_half_the_bound_a_note_puts_nothing_off_and_a_pass_cuts_...`: at four fifths of the bound, and past the bound, the
   copy begins under a young note, and the pass behind the last slice truncates.
+- `each_other_road_that_closes_a_handle_leaves_the_log`: four closes keep each byte of the main file and the log, and the word:
+  an adopted connection over a long log with no copy, a connection retired inside its transaction over its own unsynced copy, a
+  handle refused over the word of another, and a handle over its own unsynced copy. At the last two the index stands away from
+  its name, so no word reads. Two tests of the code keep the log at each of these two, the word that does not read and either the
+  setting of the refusal or the handle's own copy. The case fails there where both are gone.
+- `a_close_empties_a_settled_log_and_one_restarted_behind_a_first_use`: over a log of 4,096 frames or more that are all copied and
+  synced, a close runs its pass and the log leaves. So it does behind a first use of a long log, once the slices have ended and a
+  put has started the log anew, since that first use gives the engine's own checkpoint on close back.
+- `a_first_use_of_a_long_log_writes_each_of_its_bytes_again`: by the kernel's count for the thread, a first `get` writes as many
+  bytes between its `BEGIN IMMEDIATE` and its `ROLLBACK` as the log's file holds.
+- `one_piece_left_holds_the_copy_back_at_half_the_bound_and_the_engines_lock_stands`: at a log of half the bound with three pieces
+  handed on, the first put reads two and begins no copy. The next put reads the third and then copies. Behind the reads the
+  engine's lock on the main file stands, which the close of a new descriptor of that file would drop.
+- `a_put_reads_the_pieces_of_its_own_compartment_alone`: two pieces are handed on for a second compartment. A put into the first
+  one, which opens ahead of it, reads neither, and a put into the second reads both.
+
+Two ends of a close stand with no case that can fail on them. The reading connection of a copy could close with the engine's
+checkpoint on and turn no case red, since it always closes ahead of the handle's own connection and so is never the file's last.
+A connection retired inside its transaction over a long log with no copy asks for the counts there and is refused, so its close
+takes the reading as failed and runs the landed pass, and the put that fails waits for the main file.
 
 `the_read_back_hands_on_the_pieces_...` of `crates/tod/src/stores.rs` holds the count of 4,096 frames, the name of a
 compartment and the cut at 256 KiB. `a_start_over_a_long_log_leaves_its_blocks_to_the_puts_...` of
