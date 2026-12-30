@@ -32,6 +32,7 @@ mod search;
 pub mod bundle;
 pub mod cases;
 pub mod cli;
+pub mod comparison;
 pub mod engine;
 pub mod eval;
 pub mod facts;

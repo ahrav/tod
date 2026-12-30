@@ -1,0 +1,24 @@
+tod-sim: case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task failed at seed 11
+failure: I11.W5: 1 violation(s) at snapshot 24, store time 495003 ms
+  fact_paths I11.W5: Versioned { record: Operation(Operation { id: OperationId([203, 233, 205, 186, 89, 223, 97, 179, 213, 103, 196, 82, 202, 131, 146, 50, 104, 254, 6, 62, 29, 86, 246, 185, 20, 253, 219, 83, 0, 37, 144, 149]), task: TaskId(217608437722904874059718568250), payload_hash: ContentHash([115, 174, 98, 33, 24, 46, 189, 181, 33, 43, 21, 154, 44, 0, 252, 122, 217, 150, 120, 19, 253, 73, 79, 173, 88, 51, 187, 96, 82, 248, 189, 204]), receipt: Some(Receipt("receipt-1")), state: Confirmed, destination: DestinationId("tracker"), scope: ScopeId(54403357257525885498789334117), compartment: CompartmentId(ScopeId(54403357257525885498789334117)), created_at: Timestamp(465002), schema_version: SchemaVersion(1) }), version: 4 }
+words: reorder,delay,skew
+digest: e5f93f74fdd177f471a5d0862d77521d0952cfe93914646dea08f5add85a243e
+the last 16 of 587 decisions, oldest first:
+  #571 kind=274 slot=1 call=63 value=11
+  #572 kind=272 slot=1 call=64 value=4
+  #573 kind=273 slot=1 call=64 value=562949953421313
+  #574 kind=274 slot=1 call=64 value=5
+  #575 kind=272 slot=1 call=65 value=4
+  #576 kind=273 slot=1 call=65 value=2
+  #577 kind=274 slot=1 call=65 value=10
+  #578 kind=272 slot=0 call=78 value=10
+  #579 kind=273 slot=0 call=78 value=5
+  #580 kind=274 slot=0 call=78 value=6
+  #581 kind=272 slot=0 call=79 value=562949953421312
+  #582 kind=273 slot=0 call=79 value=562949953421312
+  #583 kind=274 slot=0 call=79 value=11
+  #584 kind=272 slot=0 call=80 value=562949953421314
+  #585 kind=273 slot=0 call=80 value=2
+  #586 kind=274 slot=0 call=80 value=6
+replay: TOD_SEED=11 cargo test -p tod-sim -- sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 11 --case sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task

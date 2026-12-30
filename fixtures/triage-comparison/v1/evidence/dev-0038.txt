@@ -1,0 +1,23 @@
+tod-sim: case sim::i6::a_step_over_the_bound_is_refused_under_its_lease failed at seed 438
+failure: unclassified-error: TooLarge
+words: duplicate,reorder,skew
+digest: 479711b4da987f16313b1d3290c0514b3398c2fde6ddc8d76cac7ab72da46547
+the last 16 of 1729 decisions, oldest first:
+  #1713 kind=274 slot=0 call=230 value=11
+  #1714 kind=272 slot=0 call=231 value=3
+  #1715 kind=273 slot=0 call=231 value=3
+  #1716 kind=274 slot=0 call=231 value=10
+  #1717 kind=272 slot=0 call=232 value=5
+  #1718 kind=273 slot=0 call=232 value=562949953421313
+  #1719 kind=274 slot=0 call=232 value=4
+  #1720 kind=272 slot=0 call=233 value=8
+  #1721 kind=273 slot=0 call=233 value=7
+  #1722 kind=274 slot=0 call=233 value=9
+  #1723 kind=272 slot=0 call=234 value=4
+  #1724 kind=273 slot=0 call=234 value=11
+  #1725 kind=274 slot=0 call=234 value=10
+  #1726 kind=272 slot=0 call=235 value=5
+  #1727 kind=273 slot=0 call=235 value=11
+  #1728 kind=274 slot=0 call=235 value=6
+replay: TOD_SEED=438 cargo test -p tod-sim -- sim::i6::a_step_over_the_bound_is_refused_under_its_lease --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 438 --case sim::i6::a_step_over_the_bound_is_refused_under_its_lease
