@@ -793,3 +793,43 @@ fn a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s
         assert_eq!(credit(report), credited, "{calls} calls, {oracle:?}");
     }
 }
+
+#[test]
+fn the_ceiling_the_start_mark_and_a_commit_each_hold_a_term_back() {
+    let (hooks, cell) = run_handle();
+    let mut opened = None;
+    let role = script(move |ctx| {
+        let (event, lease, id) = opened.get_or_insert_with(|| open_work(ctx)).clone();
+        let run = hold(&cell, "run").upgrade().expect("a live run");
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        if ctx.phase() == Phase::Fault {
+            let effects = (0..63).map(crate::plan_tasks::bulk_request).collect();
+            let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+            for _ in run.spent()..PASS_CREDIT + 50 {
+                let (verb, key) = (crate::roles::step_verb(&step), Key::Operation(id));
+                let _ = ctx.call(verb, Some(&lease), |_| Ok(ports.record_store.get(&key)));
+            }
+            assert_eq!(run.core().rung_credit, PASS_CREDIT, "a read in each step");
+            return Ok(Did::Idle);
+        }
+        let added = |paused: bool, commits: &[Expect]| {
+            let (sent, bound) = (Verb::Dispatch(id), run.liveness_bound());
+            edit_scopes(ctx, |s| s.paused_at = paused.then_some(s.created_at));
+            run.start(SlotId(0), &sent, Some(&lease));
+            edit_scopes(ctx, |s| s.paused_at = (!paused).then_some(s.created_at));
+            for expect in commits {
+                let check = Transaction::new().check(Key::Event(event), *expect);
+                let _ = ports.record_store.commit(check);
+            }
+            run.end(SlotId(0), &sent, None);
+            run.liveness_bound() - bound
+        };
+        let (refused, applied) = (Expect::Absent, Expect::Version(1));
+        assert_eq!(added(false, &[refused]), 0, "a pause behind the start mark");
+        assert_eq!(added(true, &[refused]), 1, "a pause lifted behind it");
+        assert_eq!(added(true, &[refused, applied, refused]), 0, "a commit");
+        Ok(Did::Idle)
+    });
+    let setup = scenario(vec![vec![role]], vec![]);
+    assert_eq!(execute(setup, CASE, 0, Oracle::Off, hooks).0.failure, None);
+}
