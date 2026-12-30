@@ -213,17 +213,20 @@ impl Reader {
         Ok((status.code(), output))
     }
 
-    /// `post` starts the client at most once.
+    /// `post` starts the client at most once. It writes `word` unescaped behind `/v1/intake/` in the model's
+    /// `requestUri`, so callers must supply any `word` in a form suitable for a single URI path segment.
     ///
     /// # Errors
     ///
     /// `Fault::Home` and `Fault::Start` precede the call. On `Fault::Late`, `Fault::Long` or `Fault::Status`, the front
     /// may already hold the event.
-    pub fn post(&self, front: &str, event: &[u8]) -> Result<Operated, Fault> {
+    pub fn post(&self, front: &str, word: Option<&str>, event: &[u8]) -> Result<Operated, Fault> {
+        let text =
+            word.map(|word| INTAKE_MODEL.replace("/v1/intake", &format!("/v1/intake/{word}")));
         let mut words = INTAKE_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         let ahead = |home: &Path| {
-            let model = Placed::new(home, INTAKE_MODEL)?;
+            let model = Placed::new(home, text.as_deref().unwrap_or(INTAKE_MODEL))?;
             let copy = Copied::new(home, event).map_err(|_| Fault::Home)?;
             Ok((model, copy))
         };

@@ -13,10 +13,8 @@ use tod_core::records::{
 
 use super::setup::{STALE_AFTER_MS, read_root_of};
 pub use crate::triage::projects::label;
-use crate::triage::projects::{CURSORS, alias, named, push_hex};
+use crate::triage::projects::{CURSORS, alias, named, push_hex, worded};
 pub(super) use crate::triage::projects::{MOST, landed};
-
-const WORD: usize = 64;
 
 const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
@@ -73,8 +71,12 @@ impl Project {
 
     #[must_use]
     pub fn held_key(&self, id: &DeliveryKey) -> DeliveryKey {
+        Self::held_key_of(&self.name, id)
+    }
+
+    pub(super) fn held_key_of(name: &str, id: &DeliveryKey) -> DeliveryKey {
         let hash = ContentHash::of(id.as_str().as_bytes());
-        let mut key = label(&self.name);
+        let mut key = label(name);
         key.push('/');
         push_hex(&mut key, hash.as_bytes());
         DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
@@ -147,17 +149,12 @@ fn project(entry: &str) -> Option<Project> {
     })
 }
 
-fn worded(text: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
-    matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
-}
-
 fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
     let mut shares = projects.iter().map(|project| project.share);
     shares.try_fold(first, Cost::checked_add)
 }
 
-fn source(name: &str) -> SourceId {
+pub(super) fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
 }
 

@@ -1699,7 +1699,11 @@ fn read_files(main: File, log: File, index: &Path) -> Option<HeldRead> {
     if uncovered(size, pages, valid.last, &named) {
         return Some(HeldRead::Mismatch("cover"));
     }
-    let (copied, admitted) = index_counts(index, indexed.as_ref(), salts)?;
+    let (copied, admitted, unsynced) = index_counts(index, indexed.as_ref(), salts)?;
+    if unsynced && copied > valid.frames.len() {
+        return Some(HeldRead::ShortIndex);
+    }
+    let copied = if unsynced { 0 } else { copied };
     let complete = copied == 0 || (copied <= admitted && admitted <= valid.frames.len());
     let (first, later) = valid.frames.split_at(copied.min(valid.frames.len()));
     let pair = Pair {
@@ -1752,25 +1756,27 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
 
 /// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
 /// index, differing header copies, or salts from another log.
+/// Those cases yield `false`. After a successful header read with matching copies and salts, the third value reports
+/// whether the native-endian `u32` at byte 132 is nonzero. A nonzero value marks a log copy awaiting sync.
 fn index_counts(
     index: &Path,
     named: Option<&fs::Metadata>,
     salts: [u8; 8],
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let mut header = [0; 136];
     let Some(named) = named.filter(|named| named.len() >= 136) else {
-        return Some((0, 0));
+        return Some((0, 0, false));
     };
     same_file(index, named)?
         .read_exact_at(&mut header, 0)
         .ok()?;
     if header[..48] != header[48..96] || header[32..40] != salts {
-        return Some((0, 0));
+        return Some((0, 0, false));
     }
     let words = header.as_chunks::<4>().0;
     let count =
         |at: usize| usize::try_from(u32::from_ne_bytes(words[at / 4])).unwrap_or(usize::MAX);
-    Some((count(96), count(16)))
+    Some((count(96), count(16), count(132) > 0))
 }
 
 struct Pair {
@@ -1980,6 +1986,13 @@ fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {
 /// step, and an entry at the name that is no regular file is refused as `NotRegularFile`; `admit` then refuses a
 /// connection whose file another entry at the name replaced.
 fn preflight(main: &Path) -> Result<(), OpenError> {
+    preflight_by(main, fs::symlink_metadata)
+}
+
+fn preflight_by(
+    main: &Path,
+    read_log: impl FnOnce(PathBuf) -> std::io::Result<fs::Metadata>,
+) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
@@ -1992,7 +2005,7 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     }
     one_name_and_owner(&found, user)?;
     let mut unread = Ok(());
-    match fs::symlink_metadata(sidecar(main, "-wal")) {
+    match read_log(sidecar(main, "-wal")) {
         Ok(log) if log.is_file() => bounded(&log)?,
         Err(error) if !absent(&error) => unread = Err(OpenError::io(LOG_LENGTH)(error)),
         _ => {}

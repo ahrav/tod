@@ -31,11 +31,30 @@ line on the log, and a later start can print `index` in its place. `tod version`
 Where you cannot say which build refused, or which build a command runs, run no `tod` and start no service on that root
 until the copy is laid.
 
+**One line by `index` takes no whole copy.** This entry holds only where the line names a file of the blob store,
+`<data>/blobs/<compartment>.db`, and the start or the word ahead of it ended with
+`stores: <data>/blobs: the blob of no bytes does not read back: unavailable: the compartment's file: set the synchronous level failed: other error, code 1`.
+Such a root is no root for the whole copy of step 6: its log holds every frame, and the copy would throw away what the
+root holds. A process held the engine's shared lock on that compartment's index, `<data>/blobs/<compartment>.db-shm`, which
+had lost its end at a loss of power
+(`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
+start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
+not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
+names each process that has the index open, the one with the lock among them: end each. Then take that one index file away,
+and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
+
+**Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
+hides a pass that the volume lost, and the root needs the whole copy.
+
 **Three lines end at the copy aside.** Each names a log that the refusal kept:
 
 - A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
-  `crates/tod-blob-fs/src/write.rs`).
+  `crates/tod-blob-fs/src/write.rs`). Behind two power cuts inside two puts over a long log of a compartment (4,096 frames or
+  more that its index does not count as copied, about 2 MB), this line can stand on a root that lost no answered put (laid from
+  files, not played;
+  `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits"). The copy aside
+  keeps the root whole. Lay no older copy over it on this line alone.
 - A service that came up ends with
   `tod serve: stores: <data>/blobs: find no whole commit behind a frame that fails failed: other error, code 0`
   (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
@@ -144,9 +163,9 @@ reason `stores` (`ended`, `crates/tod/src/serve/run.rs`):
     tod serve: stores: <data>/records: read failed: corrupt error, code 11
 
 So a start counts as the last one that came up where its process wrote the start line and no refusal line, neither ahead
-of the start line nor behind it. A thread of its own writes the start line, so the code sets no order between the two
-(`announce`, `crates/tod/src/serve.rs`). This command prints each start line with its time, the newest first (measured,
-on systemd 252):
+of the start line nor behind it. A line that step 7 names as one of a running service is no refusal line. A thread of its
+own writes the start line, so the code sets no order between the two (`announce`, `crates/tod/src/serve.rs`). This
+command prints each start line with its time, the newest first (measured, on systemd 252):
 
     journalctl -r -o short-iso -g 'tod serve: started on ' -u <unit>
 
@@ -235,6 +254,8 @@ beside a live holder (measured).
 
 Run no `tod status` on this copy. Even on a sound copy the word can rewrite files. Status 1 does not prove that the bytes
 are unchanged: `status` can commit an alert before its output fails (`crates/tod/src/operator.rs`).
+Read the files of a compartment on a copy made for that read alone, since the engine's own program changes them at its
+close: it copies the log into the main file and removes the log and the index.
 
 ## 4. The statement
 
@@ -527,8 +548,10 @@ the names", and run the five acts again, the read of the holders among them, wit
 keep it. Where the mark stands, it refused the start and no such start came: go on by the statuses of the acts.
 
 **Behind act 5, and ahead of step 7, read the laid root,** by three reads in this order: `tod check`, `tod status` and
-check 1 of step 5. `tod check` comes first, since the first run of `tod status` at status 0 folds the logs, and the root
-is then no longer as laid (the good end of `tod check` and its status 3 are played, on a root that no copy was laid on):
+check 1 of step 5. A run of `tod status` at status 0 uses the logs, and a compartment's log of 4,096 frames or more that is not
+yet in its main file stays beside it. So the `-wal` files of the directory `blobs` travel with their main files, and none of
+them is removed by hand. The root is no longer as laid from that run on, so `tod check` comes first (its good end and its
+status 3 are played, on a root that no copy was laid on):
 
     tod check "${data:?}"
 
@@ -603,11 +626,103 @@ delivery in every store alike, and so does a whole copy of an earlier moment. Be
 `tod status` and of every start on this root but the one start of the pending layout steps below, hand the word the record of
 each sender, one record a run.
 
-Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
-there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. A
-configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's
-record of the configuration says whether a project was named. Read that record whichever build served the root or the
-copy. Where it does not say, take the root as one that holds projects.
+On a root that holds projects each line of the record states `project`, and the word looks the delivery up by it.
+A configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's record
+of the configuration says whether a project was named. Read that record whichever build served the root or the copy. Where
+it does not say, take the root as one that holds projects. A run of this revision's `tod` on a record with no `project`
+tells it too: it ends by the first of the two ends below on such a root, and gives classes on any other. An older `tod` can
+give classes on a root with projects. So first hand the `tod` of the comparison a file outside the data directory and the copy
+that holds the one line `{"id":"x","project":"tod"}`:
+
+    tod check "${data:?}" "<probe>"; echo "$?"
+
+**Good end:** `tod check: the record: line 1: project` and status 2. The word refuses that file ahead of the root, so this
+says nothing of a delivery. At any other end, `form` and a usage line among them, the `tod` is an older one, and its classes
+do not show that the root holds no project.
+
+What `project` holds (this part was played once on made roots, with the word alone, and without the sending, a split record,
+the correction of a name and the addition of a line):
+
+- **The project's name,** `<owner>/<name>`, for each delivery that a start took on a path while that path named the project.
+  Read the name in the deployment's record of each start's `TOD_PROJECTS`. The landed path `/v1/intake` is a project's path
+  too, where that start named a project with no path word.
+- **`null`,** for each delivery that was posted while its path was no project's, as each one from ahead of the first start
+  that named a project.
+- **One line for each place where it can stand, one with `null` among them,** for a delivery that the sender cannot place:
+  one with no answer read across such a start, or one behind a path word that moved. Each line past its first adds one to the
+  count of lines below. Write down which lines are of one delivery, since the record does not say it.
+
+**The rule of several lines.** A delivery with several lines is sent only where each of them reads `absent`, and then one
+time. Its mark of 202 is a stop in that case alone: at `done`, `absent` and `absent` it is none, and nothing is sent. Take its
+lines from every part of a split record. A line of a `<lacking>` below counts as `absent` behind the proof there, and a run
+that ends as not judged gives no class. A line that reads `other` is not `absent`, and it does not show that the root holds the
+delivery: settle that delivery by the identity check below. Two deliveries that share an id on two paths are no such delivery.
+Judge each by its own line, where `absent` with a 202 is the stop whatever the other line reads.
+
+Make the record file as below, from "Start a fresh record in a private directory" on. Run these two in the place of the
+two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
+`--arg project "<owner>/<name>"`:
+
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+
+A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
+delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
+memory. An `absent` delivery is sent on the path that names its project now, and one whose line holds `null` or that has
+several lines on the path that its sender posts on now.
+
+Ahead of any split, count the lines of the whole record by what `project` holds, and print each id with more than one line.
+`<projects>` and `<ids>` are new files beside `<record>`:
+
+    jq -r 'if has("project") then .project // "null" else "no member" end' "<record>" > "<projects>"; echo "$?"
+    sort "<projects>" | uniq -c
+    jq -c .id "<record>" > "<ids>"; echo "$?"
+    sort "<ids>" | uniq -d
+
+**Good end:** each `jq` prints 0, no line has `no member`, and the sender can account for each line with `null`: a delivery from
+ahead of the first start that named a project, or one line of a delivery with several. A program that writes `null` where it
+knows no name passes the word, and the root's deliveries then read `absent`. The count does not show that a line is right. Read
+all lines of an id that the last command prints ahead of any sending, since `<absent>` below holds one of them also where the
+root holds the delivery by another.
+
+Two ends at status 1 ask for another record. They are not the "Any other end" of the list below:
+
+- **`tod check: not judged: a stored project`:** the root holds a project, and a line has no `project`. Write the member on
+  each line, and run the word again.
+- **`tod check: not judged: a project of the record`:** the root lacks a project that a line names. Print the names of the
+  record, and set them beside those of the deployment's record:
+
+      jq -r '.project // empty' "<record>" > "<names>"; echo "$?"
+      sort -u "<names>"
+
+  At any status but 0 the list is not whole. Correct a name that differs, in the case of a letter too, and run the word again.
+  Where they agree, the root shows no cursor of one of these projects at least. The word does not say which, and each try is a
+  run. At status 0 `env -u TOD_FRONT_FOR tod status "${data:?}"` prints each stored project behind `project=` in one read, and
+  the root is then no longer as laid. Take one name at a time, first one that this read lacks. The proof stays the word on
+  `<lacking>` alone, with the deployment's record. `<lacking>` and `<rest>` take new names at each:
+
+      name="<owner>/<name>"
+      jq -c --arg project "$name" 'select(.project == $project)' "<record>" > "<lacking>"; echo "$?"
+      jq -c --arg project "$name" 'select(.project != $project)' "<record>" > "<rest>"; echo "$?"
+      for file in "<record>" "<lacking>" "<rest>"; do awk 'END { print NR }' "$file"; done
+
+  **Good end:** both `jq` print 0, `<lacking>` holds a line at least, and the last two counts add up to the first. At any other
+  end use neither file: correct the cause, and run all of it again. The counts do not show that the root lacks this name. Run
+  the word on `<lacking>` alone, with a `<told>` of its own:
+
+      tod check "${data:?}" "<lacking>" > "<told>" 2>&1; echo "$?"
+
+  - **`tod check: not judged: a project of the record` at status 1:** each line of `<lacking>` counts as `absent` where the
+    deployment's record shows that this copy was taken ahead of the start that first named the project. Else stop, and hand the
+    root to whoever owns the deployment: a project's cursor under another valid kind gives the same line. The file stands beside
+    `<absent>`: take the second look below for it, read the sender's marks in its own `<send>`, where a 202 is the same stop, and
+    send its deliveries as those of `<absent>`, both under the rule of several lines. `<rest>` is the `<record>` of the next
+    run, with a `<told>` of its own. Where `<rest>` is empty there is no further run.
+  - **Counts, at status 0 or 1:** the root holds this project. Use neither file, and take another name of the record.
+  - **Any other end** says nothing of the name: go by the list below.
+
+A `tod` from ahead of this page's revision refuses each such line with the reason `form`. Leave the member on the lines, and
+pass this comparison over as the end of this part says. So do where the names of the root's projects cannot be found.
 
 The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
 those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
@@ -636,7 +751,9 @@ a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 by
 the tasks of the store ("Limits" of `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`).
 Where the host lacks that room, split the record at its line ends ahead of the run, and take each part as a record of its own,
 with its lines counted from 1. A part lowers the share of the lines and of their events. Each part still walks the whole store
-and holds its tasks.
+and holds its tasks. A line with a project's name and an id of 14 bytes holds keys of 42 and 99 bytes, where a plain line
+holds 22 and 22: about 115 MB more at 1,048,576 lines, by two readings and no bound
+(`docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md`).
 
 Run the word once for each record, with both of its streams in a file that you keep:
 
@@ -655,14 +772,16 @@ record's lines. The word reads the record ahead of the root, takes the lease as 
   each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
 - **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
   again. `line <n>: ` names the first line at fault. `long` is a line past 4,096 bytes, and `many` a record past 1,048,576
-  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id`, `feed` or `hash` twice
-  or as no text, or holds `project`. `id` is an id of no byte or of more than 256. `hash` is one of other than 64 lowercase
-  hexadecimal digits. With no line named, `no line` is an empty file, and `a read failed: <kind>` one that does not open or
-  read.
+  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id`, `feed`, `hash` or
+  `project` twice, or holds one of them as no text, where `project` can also be null. `id` is an id of no byte or of more
+  than 256. `project` is a name that is not `<owner>/<name>`, each part 1 to 100 ASCII letters, digits, `-`, `_` and `.`.
+  `hash` is one of other than 64 lowercase hexadecimal digits. With no line named, `no line` is an empty file, and
+  `a read failed: <kind>` one that does not open or read.
 - **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
   shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
   `tod` that takes no record.
-- **Any other end,** an end by a signal among them: as at the run with no record. What `<told>` holds then says no class.
+- **Any other end** but the two of `not judged` above, an end by a signal among them: as at the run with no record. What
+  `<told>` holds then says no class.
 
 `<n>` is the number of the line in the record. Behind status 1 with the line of the counts, this writes the record's lines of
 one class, here `absent`, into a new file and counts them. It reads the kept files, so it serves behind the start of step 7
@@ -675,16 +794,64 @@ too, where the word is not run again:
 At any other count one of the files did not open or is of another run: correct the paths, and run both lines again. An equal
 count does not show that the two files are of one run, so go by the two paths that the deployment's record holds for it.
 
-Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout steps
-below:
+**A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
+project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
+of any sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
+Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
+record of no line:
 
-    jq -c 'select(.status == 202)' "<absent>"; echo "$?"
-    jq -c 'select(has("status") and .status != 202)' "<absent>"; echo "$?"
+    env -u TOD_FRONT_FOR tod status "${data:?}" > "<status>"; echo "$?"
+    sed -n 's/^spend .* project=//p' "<status>" > "<held>"
+    jq -c --rawfile held "<held>" '. as $line | ($held / "\n" - [""] + [null])[] | select(. != $line.project) | $line + {project: .}' "<absent>" > "<elsewhere>"; echo "$?"
+    wc -l "<absent>" "<held>" "<elsewhere>"
+
+**Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
+`<lacking>` times one more. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
+look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
+`tod status` go by its step below. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
+word on it as on a record, with a `<told>` of its own:
+
+- **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record by the two
+  lines below, send nothing for it, take its 202 for no stop, and run the word on the corrected record. In two cases the first
+  line stands. Where the other place is another line of a delivery with several, their rule holds. Where the sender's
+  records show a post of that id on both paths, the hit is the other delivery's. One wrong name prints the same lines, and the
+  count of posts alone tells the two apart: but for a delivery with several, the record holds one line for each post, and its
+  count was held against the sender's own ahead of the first run. The command for `<send>` leaves such a line out, and the one
+  behind it adds the line, ahead of the marks. Where it cannot be shown which delivery the hit is, send nothing for either, and
+  write the id of each with its project into the operator's record. With this look left out and a wrong name sent, the root
+  takes a second delivery: with equal bytes its destination gets one line more at no charge, and with other bytes the wrong
+  project pays a session and the destination gets a second finding under that key (each played once).
+
+  The first line writes the corrected record, and the second counts the lines changed. `<id>` is the text behind `"id":` with
+  its quotes, each `'` in it typed `'\''`. For null write `--argjson from null` or `--argjson to null`:
+
+      jq -c --argjson id '<id>' --arg from "<former name>" --arg to "<owner>/<name>" 'if .id == $id and .project == $from then .project = $to else . end' "<record>" > "<corrected>"; echo "$?"
+      jq -c . "<record>" | diff - "<corrected>" | grep -c '^>'
+
+  **Good end:** 0, then 1. `<corrected>` is the `<record>` of the next run, and the old one stays. At any other end do not use
+  it. Above 1 more lines hold both: add `and .feed == "<feed>"` behind `$from`.
+- **Each line of a delivery reads `absent`:** the root holds it nowhere, which no single line shows. With the `<told>` of this
+  run, this writes the lines of `<absent>` to send, by the marks below and the rule of several lines, into a new file, `<send>`:
+
+      sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | jq -nc --slurpfile first "<absent>" --slurpfile second "<elsewhere>" 'def key: del(.project) | tojson; (reduce inputs as $n ([]; .[$n - 1] = true)) as $read | (reduce range($second | length) as $at ({}; .[$second[$at] | key] |= (. != false and $read[$at]))) as $send | $first[] | select($send[key])' > "<send>"; echo "$?"
+
+  This adds the lines of the two posts above, once, by their numbers in `<absent>` (`cat -n`), and counts `<send>`:
+
+      added=$(printf '%s\n' '<n>' '<n>' | awk 'NR == FNR { n[$1]; next } FNR in n { print; delete n[FNR] } END { for (left in n) exit 1 }' - "<absent>") && printf '%s\n' "$added" | tee -a "<send>"; echo "$?"; wc -l < "<send>"
+
+  **Good end:** those lines, 0, and a count that is higher by as many. A number that names no line ends it at 1, and nothing is
+  added.
+
+Then read the sender's marks in `<send>`, or in `<absent>` where no second look was taken, ahead of any sending and of any start
+but the one start of the pending layout steps below. `<absent>` and `<lacking>` stay as they are, as evidence:
+
+    jq -c 'select(.status == 202)' "<send>"; echo "$?"
+    jq -c 'select(has("status") and .status != 202)' "<send>"; echo "$?"
 
 **Good end:** each prints 0 as its last line. At any other status its output says nothing: correct it, and run it again. A
-line that the first prints is the stop at `absent` below. A line that the second prints holds a mark of another form: settle
-with the sender what it read ahead of the copy, and act on that. Neither shows a delivery with no mark or with one of another
-name.
+line that the first prints is the stop at `absent` below, and for a delivery with several lines by their rule above alone. A
+line that the second prints holds a mark of another form: settle with the sender what it read ahead of the copy, and act on
+that. Neither shows a delivery with no mark or with one of another name.
 
 **Identity check, at status 0 and at status 1 with counts.** Compare the original posted bodies across senders and records,
 including split parts, before using a class to send or withhold a delivery. One `dst` bundle and a `dst` envelope with `body:1`
@@ -698,17 +865,19 @@ body of another feed reads `other`. A later one of the same feed reads the class
 them, behind a start too. Where its bytes are not those of the first, it takes an id of its own, as at `other`. Where they
 are, it is a repeat and is not sent beside the first. Where the sender does not know which one the service stored first, hand
 them to whoever owns the deployment ahead of any sending. On a root that is configured for the agent, a bundle and an empty
-delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each.
+delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each. On a
+root that holds projects judge the bodies of each path apart: one id on two paths is two deliveries, and the root keeps both.
 
 What each class says of sending the delivery again:
 
 - `done` and `published` are not sent: the root ended the work, or published for it.
-- `absent` is sent, behind the good end of step 7: no store of this root holds the id. There is one exception, and it is a
-  stop. Where the first command on the marks prints a line, the sender read the answer 202 ahead of the copy, and this copy
-  lacks what its root had answered: take that as any other end.
+- `absent` is sent, behind the good end of step 7: no store of this root holds the id, by the line's `project`
+  where it states one. There is one exception, and it is a stop. Where the first command on the marks prints a line, the
+  sender read the answer 202 ahead of the copy, and this copy lacks what its root had answered: take that as "Any other
+  end" of the run with no record. A delivery with several lines is sent, and is that stop, by the rule of several lines alone.
 - `other` is sent, behind the good end of step 7: the root holds the id with another feed, or with another body where the line
   holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
-  an id of its own there.
+  an id of its own there. A delivery with several lines goes by their rule.
 - `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
   and the write of an `open` one can stand at its destination already. There are three exceptions, the first of them the
   bundle and the envelope of one id that point 4 of `a-copy-of-the-data-directory.md` gives:
@@ -723,7 +892,8 @@ What each class says of sending the delivery again:
 - `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
   bound, or a cancel.
 
-Where the root holds projects, where no sender has a record, where the `tod` takes none, or where the run with no record
+Where no sender has a record, where the `tod` takes none or refuses the member `project`, where the names of the root's
+projects cannot be found, or where the run with no record
 ended at a line of an older `tod` above, write into the deployment's record that this comparison was not made, apart from
 the reads that the word did not make, and go on. So do at `not judged: layout <n>`, but where the pending layout steps below
 bring the comparison behind their start.
@@ -943,6 +1113,16 @@ id together, in this order:
     `--sparse=always` beside it, and with no sync.
 
   So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
+
+  A start right behind a stop or a kill can stand in `starting` where the service was still writing a copied log into a
+  compartment's main file. The kernel then writes that copy's pages first. The wait was about 20 s behind an end by TERM, with
+  1.2 to 1.3 GB of such pages on a main file of 1.33 GB (outside readings), 25.9 s behind a stop (one preview), and 17 to 28 s
+  behind a kill (outside readings to 17.4 s, one preview of 28.1 s). Ahead of a planned stop, a `sync -f` on the directory of
+  the blob files, `<data>/blobs`, said again until it returns at once, brings the next start to about 2 s (outside readings of
+  an earlier build of issue 682, on one host). None of it was played. The wait grows with those pages and with a slower volume.
+  No line and no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
+  for it: read both again, as above (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`,
+  "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
@@ -959,11 +1139,13 @@ id together, in this order:
 change. Identify the invocation before acting on a line: read the manager's start boundary and the emitting process's pid
 with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
-the refusal is the newest that opens with `tod serve: ` and is none of the three behind which a process can serve on:
-the start line, `tod serve: started on <address>`; `tod serve: task <id>: no session is launched: <cause>`; and, for a sweep
-that failed, `tod serve: stores: <data>/sandbox: <error>`. The last form can end the process too: it is the refusal where
-the manager says of that process `code=exited, status=1` and no later line of it stands (read in the code). Behind
-step 5, read it as step 5 says; a failed check then takes steps 1 and 6.
+the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
+nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
+`crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
+`crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
+it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
+process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
+step 5 says; a failed check then takes steps 1 and 6.
 
 `from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
 a start), and on a host whose zone is UTC the play at `92a9c3140e05` read the same three lines of one start by it and by
@@ -1077,7 +1259,13 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
-  answered 202 through a hold of 600 s and handled behind its end.
+  answered 202 through a hold of 600 s and handled behind its end. From the build that holds
+  `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
+  of these rows, a hold of the log of a compartment of the blob store at its bound of 256 MiB shows in the document, whose
+  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread, and
+  in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
+  come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
+  `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`).
 - **The question (step 2).** Of 18 layings of a newer main file beside an older log, every check passed in 7 of the 7 where
   the later life had not made the main file longer; in 3 of those 7 the later life only repeated old keys. Where it had
   made the file longer, the engine told 11 of 11: the statement ended at status 11 in 9, and in 2 the statement passed,
@@ -1092,8 +1280,10 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   took 1.65 to 1.71 s and the quick check 0.62 to 0.68 s. The first check on a root just put back from a copy by reference,
   whichever check it was, read the whole store from the device and took 66.3 to 67.5 s with no line meanwhile. Neither
   figure is a bound.
-- **`tod status` on a stopped root.** The first word at status 0 folds the three logs: the main files change, and the logs
-  and index files of the record store and the blob store leave. A later one changes the spool's index file alone, and the
+- **`tod status` on a stopped root.** At that commit the first word at status 0 folds the three logs: the main files change, and
+  the logs and index files of the record store and the blob store leave. Since the change of issue 682 a compartment's log of
+  4,096 frames or more that is not yet in its main file stays beside it (not played). A later one changes the spool's index
+  file alone, and the
   first one behind the source's turn to stale writes the record store again. A root read so starts and serves. A root put
   back from a copy on which the word was run passed every check and served at 12 stops of 12. In eight measured refusals
   at status 1, the bytes compared before and after the word were unchanged.

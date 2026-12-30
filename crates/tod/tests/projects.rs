@@ -166,11 +166,15 @@ fn the_label_of_one_name_is_a_literal_and_the_case_of_a_letter_changes_it() {
 
 #[test]
 fn a_held_key_is_the_label_and_the_digits_of_the_id_s_hash() {
-    let read = judged(Some(OsStr::new("acme/alpha:1:a")), cost(CAP)).expect("one project");
+    let read = judged(Some(OsStr::new("acme/alpha:1:a acme/beta:1:b")), cost(CAP));
+    let read = read.expect("two projects");
     let held = |id: &str| read[0].held_key(&DeliveryKey::new(id).expect("a delivery id"));
     let key = held("t-1");
     let longest = "i".repeat(DeliveryKey::MAX_LEN);
-    let keys = ["t-1", "t-2", &longest[1..], &longest].map(held);
+    let second = read[1].held_key(&DeliveryKey::new("t-1").expect("a delivery id"));
+    let ids = ["t-1", "t-2", &longest[1..], &longest, second.as_str()];
+    let mut keys = ids.map(held).to_vec();
+    keys.push(second);
     assert!(keys.iter().all(|key| key.as_str().len() == 91), "{keys:?}");
     let apart: std::collections::BTreeSet<_> = keys.iter().collect();
     assert_eq!(apart.len(), keys.len(), "{keys:?}");

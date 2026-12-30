@@ -10,7 +10,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
-use tod_core::records::{CompartmentId, ContentHash, EvidenceRef, ScopeId, Timestamp};
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::records::{
+    Authority, Budget, CompartmentId, ContentHash, Cost, DestinationId, EvidenceRef, Scope,
+    ScopeId, Spend, Timestamp, decode, encode,
+};
 use tod_core::trace::{Manifest, TraceError};
 
 /// The largest single allocation the armed allocator grants.
@@ -479,4 +483,38 @@ fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
     let (answer, largest) = measure(&store, len);
     assert!(largest >= blob.len());
     assert_eq!(answer, Ok(BoundedBlob::Within(blob)));
+}
+
+#[test]
+fn a_decode_asks_for_no_block_of_the_bodys_length() {
+    let at = Timestamp::from_millis(3);
+    let id = ScopeId::mint(at, 1).expect("time 3 lies inside the id range");
+    let compartment = CompartmentId::of(id);
+    let authority = (0..40).fold(Authority::empty(), |authority, n| {
+        let name = format!("{n:0256}");
+        authority.with_publish(DestinationId::new(&name).expect("a name of the longest length"))
+    });
+    let budget = Budget::capped_at(Cost::from_billionths(0));
+    let scope = Record::Scope(Scope::new(id, authority, budget, compartment, at));
+    let spend = Record::Spend(Spend::new(id, compartment, at));
+    let largest_of = |run: &dyn Fn()| {
+        LARGEST.set(Some(0));
+        run();
+        LARGEST.take().expect("the probe was set")
+    };
+    let present = |record: &Record| encode(record).expect("a record at the level encodes");
+    let level_1 = postcard::to_allocvec(&(1_u64, 0_u64, 0_u64, id, compartment, at, 1_u64))
+        .expect("a level 1 spend with no holds encodes");
+    for (kind, body, record) in [
+        (RecordKind::Scope, present(&scope), &scope),
+        (RecordKind::Spend, present(&spend), &spend),
+        (RecordKind::Spend, level_1, &spend),
+    ] {
+        let written = largest_of(&|| drop(encode(record)));
+        assert!(written >= body.len(), "the probe sees a buffer of a body");
+        let read = RefCell::new(None);
+        let largest = largest_of(&|| *read.borrow_mut() = Some(decode(kind, &body)));
+        assert_eq!(read.take(), Some(Ok(record.clone())));
+        assert!(largest < body.len(), "{largest} of {}", body.len());
+    }
 }

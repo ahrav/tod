@@ -20,7 +20,7 @@ use crate::eval::replay::check;
 use crate::report::FailureId;
 
 pub(super) const LABELS: &str = "labels.json";
-const MANIFEST: &str = "manifest.json";
+pub(super) const MANIFEST: &str = "manifest.json";
 const LIMITS: Limits = Limits {
     text: 65_536,
     inputs: 16,
@@ -35,7 +35,7 @@ pub struct Refusal {
     pub place: String,
 }
 
-fn refusal(word: &'static str, place: impl Display) -> Refusal {
+pub(super) fn refusal(word: &'static str, place: impl Display) -> Refusal {
     let place = place.to_string();
     Refusal { word, place }
 }
@@ -144,7 +144,7 @@ fn text<'a>(files: &'a Files, path: &str) -> Result<&'a [u8], Refusal> {
     stands.ok_or_else(|| refusal("moved", path))
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     hex(ContentHash::of(bytes).as_bytes())
 }
 
@@ -243,6 +243,9 @@ pub fn read(files: &Files, beside: Option<(&Part, &[u8])>) -> Result<Part, Refus
     manifest.covers(files)?;
     let labels = Labels::read(text(files, LABELS)?, &manifest.events)?;
     controls(&manifest, &labels)?;
+    let ends = manifest.events.first().zip(manifest.events.last());
+    let within = |at| ends.is_some_and(|(first, last)| first.at_ms <= at && at <= last.at_ms);
+    rule(manifest.shift_ms.is_none_or(within), "form", "shift_ms")?;
     let mut evidence = BTreeMap::new();
     for event in &manifest.events {
         if let Some((sim_case, failure)) = event.failed() {

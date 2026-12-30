@@ -24,10 +24,12 @@ what to do at any other end, in a new shell and where the host restarted.
 
 ## 1. What no word undoes
 
-A project's name and its share stand for the life of the root: no word and no page takes a project off it, renames it or
-changes its share. A mistyped name that passes the form is a project for good, and so is a share of 3 where
-3,000,000,000 was meant. Such a project keeps one of the root's 8 places and its share of `<cap>`, which no later entry
-can use. The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
+A project's name stands for the life of the root: no word and no page takes a project off it or renames it. A mistyped
+name that passes the form is a project for good, and keeps one of the root's 8 places. A project's share moves by the
+word `tod spend <data> cap <share> <owner>/<name>` alone, so a share of 3 where 3,000,000,000 was meant is raised by it:
+`a-scope-at-its-cap.md` says how. A share can be lowered to the project's spend with its reserved sum, and to no less
+than 1: what it gives up of `<cap>` is free for a later entry.
+The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
 other project all work since, and each later gain. The root of two then stands moved beside `data`. An earlier build is
 no way back: one of form level 3 with no projects refuses such a root at its start, `status` and `replace-spool` with
 `the store holds another count of source cursors than one`, and opens it at `pause`, `resume` and `cancel`. One of form
@@ -57,6 +59,10 @@ and compare it with the repository's own name, letter for letter and case for ca
 it: no line. Set it behind point 4 alone, since any start with it gains the project.
 
 ## 3. The senders stopped, and the drain
+
+Each `tod carry` whose path or whose path's project changes stands still from ahead of the start with the new value until
+its own act of point 7 is done. A pass in between can end at status 0 with `left=0` while its new files become events of
+another project, and another sender then meets a 403 (the play in `the-carry-word.md`).
 
 What stops each sender and keeps it off until point 7: no line. Set a longest wait, and read the drain by act 3 of point
 2 of the way back's page. Read `paused` in the same document or print: a paused service claims no task, so at a pause
@@ -133,8 +139,16 @@ line of a refusal" of step 5.
 
 ## 7. The senders' turn
 
-A sender posts to its project's path. Where every project has a word, `POST /v1/intake` answers 403. What binds and
-starts a sender: no line. A delivery from ahead of the first gain, sent again, is a second event (ticket 606's entry).
+A sender posts to its project's path, and one that uses `tod carry` gives it that path's word, or none at `/v1/intake`
+(`the-carry-word.md`). Where every project has a word, `POST /v1/intake` answers 403. Where a sender's path changed, a
+`tod carry` stands still by point 3 until it has changed its word and moved its record away by step 3 of that page. The
+next pass sends every file that still stands in the directory. A path that was given to another project counts as a
+changed one, though its text is the same. The first gain is no such case for a file with a `202` line: the root holds
+that event, and the record retires it rightly. What binds and starts a sender: no line. A delivery from ahead of the
+first gain, sent again, can be a second event (SL7 of ticket 606's entry, with the one held body that is dropped as a
+repeat), and so can one that another project's path took, sent to this one. Each such file leaves the directory ahead of
+that move.
+
 While the service starts, a post is answered 503 or, by the front, 502. `accepted` of a project's entry in the document
 counts answered posts and no events, and a held body counts under `intake` and under no project. The member `home` of a
 report's line names the project under which the delivery was worked (not played).
@@ -149,8 +163,14 @@ report's line names the project under which the delivery was worked (not played)
 5. Take step 1, run the word of point 6, and leave the unit stopped until act 6. Good end: status 0 with the projects of
    the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
 6. `tod resume` lifts the pause, on the word of whoever owns the deployment. Then take step 7. Each sender goes back to
-   its path beside the earlier value; one with none stays stopped: `/v1/intake` can be another project's, and no line
-   tells of it. That owner decides on each delivery answered since the copy: a resend is a new event, charged anew.
+   its path beside the earlier value, a `tod carry` as in point 7; one with none stays stopped: `/v1/intake` can be
+   another project's, and no line tells of it. That owner decides on each delivery answered since the copy: a resend can
+   be a new event, charged anew. So a `tod carry` makes no pass until each file that it would send, that can have been
+   answered since the copy and that the owner has not chosen to send again is out of its directory (step 3 of that
+   page); where those files cannot be told, it stays stopped. One whose path changes would send every file. One whose
+   path stays keeps its record and would send each file with no `202` line, also where the reply was lost or the line was
+   not written. That record retires each other file answered since the copy, though this root does not hold it: for one
+   that the owner chose to send again, take its lines out by that page's "A copy in the record's place".
 
 "Cleanup after recovery" of the first procedure keeps and removes each copy of point 4, behind a good gain too, on that
 owner's recorded word and as the user that the record names for it. The directory that step 6 moved can hold the only
@@ -163,17 +183,17 @@ record of the work since the copy: hand its path over, and remove it on a record
   more: at 50, five deaths in three orders cost five of the fifty, and no reservation was charged twice (outside plays).
   A reservation is `TOD_PRICE_IN` for each byte of the request's body and 1,024 more, and `TOD_PRICE_OUT` for each of
   2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code). A share
-  with room for one reservation beside its expected spend denies every later call for good once a cut call has cost that
-  one (point 7 of `a-deploy-of-a-new-build.md`).
-- **A spent share** stands as `alert kind=budget subject=<scope>`, with the scope of that project's `spend` line, from
-  the first denied call on. What an operator does then: no line, since `tod spend` moves the root's cap alone. A figure
-  that `tod spend ... carry` wrote for a project stands for good too, but for a copy of the stopped root taken ahead of
-  it. The project's source line stands at `state=busy` with `pending` above 0, and behind the eighth grant of a task an
-  alert, `alert kind=restarts subject=<task id>`, names it. The other projects' bundles are worked meanwhile (an outside
-  play).
+  with room for one reservation beside its expected spend denies each later call once a cut call has cost that one (point 7
+  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it.
+- **A spent share.** A call denied at a share prints `alert kind=budget subject=<the project's scope id>` in
+  `tod status`: go to `a-scope-at-its-cap.md`. The project's source line stands at `state=busy` with `pending` above 0,
+  and behind the eighth grant of a task a second alert, `alert kind=restarts subject=<task id>`, names the task. The
+  other projects' bundles are worked meanwhile (an outside play). A figure that `tod spend ... carry` wrote for a project
+  stands for good, but for a copy of the stopped root taken ahead of it.
 - **A path word that moves.** Change a word only where the drain reads 0, by point 5, and move each sender to its
-  project's new path in the same change. Behind a swap with a session dead and its bundle undone, the second post was
-  worked and charged under the other project, and no start, word or answer told of it (an outside play).
+  project's new path in the same change, a `tod carry` by its new word and with its record moved away (points 3 and 7).
+  Behind a swap with a session dead and its bundle undone, the second post was worked and charged under the other
+  project, and no start, word or answer told of it (an outside play).
 - **One failure that several projects post.** One project pays the session, and each other reads a repeat that cites the
   paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
