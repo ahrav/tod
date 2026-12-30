@@ -906,7 +906,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 20] = [
+    const READS: [(&str, &str); 18] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -928,11 +928,6 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PROJECTS\")"),
-        ("src/main.rs", "std::env::var_os::<&str>(\"TOD_FRONT\")"),
-        (
-            "src/main.rs",
-            "std::env::var_os::<&str>(\"TOD_FRONT_REGION\")",
-        ),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -1070,7 +1065,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -10000,16 +9995,13 @@ mod cq_17_a_root_has_one_owning_process {
             guarded(main),
             "the held arm and held stand as the guard reads them"
         );
-        let (first, second) = (
-            "std::env::var_os(\"TOD_FRONT_FOR\"),",
-            "std::env::var_os(\"TOD_FRONT\"),",
-        );
+        let (first, second) = ("std::env::var_os(\"TOD_FRONT_FOR\"),", "front,");
         let refused = [
             main.replace(
                 "Err(Unopened::Held) => held(&command, &mut out, &mut err),",
                 "Err(Unopened::Held) => { let _ = held(&command, &mut out, &mut err); leased(&command).err().map_or(Exit::Held, |_| Exit::Held) }",
             ),
-            main.replace(&format!("{first}\n        {second}"), &format!("{second}\n        {first}")),
+            main.replace(&format!("{first} {second}"), &format!("{second} {first}")),
             main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
         ];
         for planted in &refused {
@@ -10021,7 +10013,7 @@ mod cq_17_a_root_has_one_owning_process {
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
         let arm = "Err(Unopened::Held)=>held(&command,&mutout,&muterr),Err(Unopened::Refused(refusal))=>{";
-        let body = "fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),];forward::held(command,values,Client::system(),out,err)}";
+        let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(command,values,Client::system(),out,err)}";
         kept.matches(arm).count() == 1
             && kept.matches(body).count() == 1
             && kept.matches("held(").count() == 3

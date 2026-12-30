@@ -23,9 +23,9 @@ other count prints `usage: tod carry <directory>` at status 2. `cli::Command` an
 the operator's endpoint refuses it, and `USAGE` keeps its bytes. The word asks no lease.
 
 `main` reads `TOD_FRONT` and `TOD_FRONT_REGION` for the word and hands them in that order to `tod::carry::carry` with
-`Client::system()`. The two reads are written `std::env::var_os::<&str>("...")`, a text apart from the reads in `held`,
-since the closed list of the environment's reads counts each text once. `forward::front` holds the rule for an address
-and a region. `forward::named` and this word both call it. The word takes no root, so it does not read `TOD_FRONT_FOR`.
+`Client::system()`. One function of `main.rs`, `front`, reads the two names for both words, and `held` calls it too.
+`forward::front` holds the rule for an address and a region. `forward::named` and this word both call it. The word
+takes no root, so it does not read `TOD_FRONT_FOR`.
 
 The word posts under the identity that its host runs under. The client reads that credential and signs in its own
 process. The word names no principal, and this ticket builds no grant and names none.
@@ -269,6 +269,5 @@ nothing else. So the sentences of entry 381, of `544-a-model-call-starts-the-pla
 `218-the-reader-of-referenced-values-is-a-child-of-the-platform-s.md` on the error text and the null device stand for
 this call too.
 
-An entry that counts the binary's words, the reads of the environment in `main` or the names of
-`the_sources_read_the_environment_by_the_closed_list_alone` counts this word's beside them. That list gains two rows,
-`std::env::var_os::<&str>("TOD_FRONT")` and `std::env::var_os::<&str>("TOD_FRONT_REGION")`.
+An entry that counts the binary's words counts this word beside them. The reads of the environment in `main` and the
+names of `the_sources_read_the_environment_by_the_closed_list_alone` keep their count, since `front` reads for both.
