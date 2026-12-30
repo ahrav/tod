@@ -26,8 +26,9 @@ cargo-mutants 27.1.0 under `.cargo/mutants.toml`, and the run is that at `c68eef
   its signature and its callers and gives `fs::symlink_metadata`.
 
 **The seven rows.** Each change was laid by hand where the seam puts its operator. The case beside it fails under the
-change and passes on the unchanged code. The landed case of row 1 stands in the `mod tests` of `destination.rs`, and
-that of rows 5 and 6 in `crates/tod-intake-spool/src/tests.rs`.
+change and passes on the unchanged code. The session that made the run of the counts after laid the seven too, and that
+run reads the five mutants behind them as caught, each by the case beside it. The landed case of row 1 stands in the
+`mod tests` of `destination.rs`, and that of rows 5 and 6 in `crates/tod-intake-spool/src/tests.rs`.
 
 | # | File | Function | The change | The seam | The case that fails under it |
 |---|---|---|---|---|---|
@@ -119,18 +120,67 @@ In nextest's default form, which starts no further case behind a failure and wai
 of the gate still read timed out in that builder's run, since a landed round that has started waits at the gate behind
 the new case's failure, and which case starts first decides.
 
-**The counts of the four files, before.** They are of the run at `c68eefe9b67e`, which stands ahead of the cases of
-tickets 645 to 647 as well. The counts after are owed here. They come from a run over the four whole files in the form
-that ends a mutant's cases at the first failure, by a session that built none of the cases, and they stand with the
-commit that the run reads. The cases and the lines that landed between the two runs move the counts too, so the
-difference is not this change's alone.
+**The counts of the four files, before and after.** Those before are of the run at `c68eefe9b67e`, which stands ahead
+of the cases of tickets 645 to 647 as well. Those after are of one run at `fe3bfd6f2da0`, on Linux on aarch64 with
+glibc, over the four whole files, by a session that built none of the cases. Its form ends a mutant's cases at the first
+failure: `cargo mutants --no-shuffle -vV --jobserver=false --jobs 4 --minimum-test-timeout 60`, then
+`-- --max-fail=1:immediate --test-threads=8`. It took 115 minutes and was not repeated. `destination.rs` changed behind
+that commit, by the assertion behind the gate and the gate's row for three callers. The tool read it again at
+`cd61137e9278` and gave the same five numbers. The three production files keep their bytes since `fe3bfd6f2da0`, and
+their crates gained cases alone, so the counts stand for them. The cases and the lines that landed between the two runs
+move the counts too, so the difference is not this change's alone.
 
-| File | Mutants | Caught | Missed | Timed out | Unviable |
-|---|---|---|---|---|---|
-| `crates/tod-core/src/ports/destination.rs` | 52 | 29 | 7 | 3 | 13 |
-| `crates/tod-store-sqlite/src/store.rs` | 235 | 200 | 4 | 2 | 29 |
-| `crates/tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
-| `crates/tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
+| File | | Commit | Mutants | Caught | Missed | Timed out | Unviable |
+|---|---|---|---|---|---|---|---|
+| `crates/tod-core/src/ports/destination.rs` | before | `c68eefe9b67e` | 52 | 29 | 7 | 3 | 13 |
+| | after | `fe3bfd6f2da0` and `cd61137e9278` | 53 | 38 | 2 | 0 | 13 |
+| `crates/tod-store-sqlite/src/store.rs` | before | `c68eefe9b67e` | 235 | 200 | 4 | 2 | 29 |
+| | after | `fe3bfd6f2da0` | 233 | 203 | 1 | 0 | 29 |
+| `crates/tod-store-sqlite/src/lib.rs` | before | `c68eefe9b67e` | 614 | 521 | 28 | 3 | 62 |
+| | after | `fe3bfd6f2da0` | 696 | 615 | 13 | 5 | 63 |
+| `crates/tod-intake-spool/src/lib.rs` | before | `c68eefe9b67e` | 596 | 501 | 13 | 11 | 71 |
+| | after | `fe3bfd6f2da0` | 812 | 713 | 12 | 5 | 82 |
+
+The builder's own run over `destination.rs` at `ce0f71493210` gave the same five numbers as the two runs after. In the
+form above both `<=` and `==` of the gate read caught.
+
+**What is left, 28 missed and 10 timed out.** None of the seven is among them. Each missed mutant is an equal build that
+one of the three entries names, and no other mutant is missed. The place on the left is that of `fe3bfd6f2da0`, the one
+on the right that of the entry.
+
+| File | Missed | Function | Count | The entry's row |
+|---|---|---|---|---|
+| `destination.rs` | `189:49`, `312:49`: `\|` as `^` | `conformance`, `conformance_shared` | 2 | 645, the same places |
+| `store.rs` | `1088:43`: `<` as `<=` | `records_due` | 1 | 646, `1084:43` |
+| the record store's `lib.rs` | `725:26`: the guard as `true` | `SqliteStore::adopt` | 1 | 646, `723:26` |
+| the same | `2047:9`, `2048:9`, `2049:9`: `\|` as `^` | `open_file` | 3 | 646, `1990:9`, `1991:9`, `1992:9` |
+| the same | `132:12`, `139:11`, `141:14`, `152:12`: `\|` as `^` | `READ_FLAGS` | 4 | 646, `130:12`, `137:11`, `139:14`, `150:12` |
+| the same | `139:11`, `141:14`, `152:12`: `\|` as `&` | `READ_FLAGS` | 3 | 646, `137:11`, `139:14`, `150:12` |
+| the same | `2161:52`: `-` as `+` and as `/` | `migration_page_limit` | 2 | 646, `2104:52` |
+| the spool's `lib.rs` | `955:21`, `956:21`: `\|` as `^` | `IntakeSpool::admit_as` | 2 | 647, the same places |
+| the same | `2211:51`: `\|` as `^` | `connect` | 1 | 647, `2194:51` |
+| the same | `2520:38`, `2553:30`, `2553:65`: `\|` as `^` | `quiescent` | 3 | 647, `2503:38`, `2536:30`, `2536:65` |
+| the same | `2545:29`: `\|\|` as `&&` | `quiescent` | 1 | 647, `2528:29` |
+| the same | `120:12`, `126:12`: `\|` as `^`, and `126:12`: `\|` as `&` | `READ_FLAGS` | 3 | 647, the same places |
+| the same | `1944:49`: `\|` as `^` | `told` | 1 | 647, `1938:49` |
+| the same | `1952:45`: `\|` as `^` | `varint` | 1 | 647, `1946:45` |
+
+| File | Timed out | Function | Count | Where its loop is named |
+|---|---|---|---|---|
+| the record store's `lib.rs` | `1470:23`: `-` as `/` | `not_as_written` | 1 | 646, `1430:23` |
+| the same | `1483:14`: `<` as `<=` | `past_zeros` | 1 | the entry of ticket 657, "What stays" |
+| the same | `1525:14`: `<` as `<=` and as `==` | `later_commit` | 2 | the same |
+| the same | `1520:39`: `*` as `/` | `later_commit` | 1 | below |
+| the spool's `lib.rs` | `1619:20`: `&&` as `\|\|` | `run_checkpoint` | 1 | 647, `1613:20` |
+| the same | `1876:16`: `<` as `<=` and as `==` | `walk` | 2 | 647, `1870:16` |
+| the same | `1996:23`: `-` as `/` | `not_as_written` | 1 | 647, `1990:23` |
+| the same | `2663:46`: the guard as `true` | `until` | 1 | 647, `2646:46` |
+
+`1520:39: replace * with /` in `later_commit` of the record store has its loop in no landed entry, and this change does
+not touch its line: where a page has 4,096 bytes the span is 0, so each turn of the piece loop reads no byte and stays
+in place, and four cases fail under it by an assertion of their own where every case runs. Five of the caught ones end
+by a refused allocation or by the memory bound and by no assertion: the spool's `1829:14` and `2017:14`, and the record
+store's `1520:23`, `1603:23` and `1873:23`.
 
 **The counts of the run at `c68eefe9b67e` by file.** Each row below is of that run and that commit: the files that
 issues 644 to 647 name, and the line for all 88 files of the kernel's crates. The descriptions of the pull requests of
