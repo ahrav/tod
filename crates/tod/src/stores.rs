@@ -2480,16 +2480,16 @@ mod tests {
             let log = super::beside(&main, "-wal");
             let file = File::create(&main).expect("a main file");
             file.set_len(100 * 4_096).expect("100 blocks");
-            let pages = [30, 60, 70].map(|block| 8 * block + 1).into_iter();
+            let pages = [30, 33, 60, 70].map(|block| 8 * block + 1).into_iter();
             let pages = pages.cycle().take(frames);
             let frames = pages.flat_map(|page| frame(page, [7; 8]));
             let bytes: Vec<u8> = header(512).into_iter().chain(frames).collect();
             fs::write(&log, bytes).expect("a log");
             let left = super::read_named_blocks(std::slice::from_ref(&main), ranged);
-            let pieces = [30, 60, 70].map(|block| block * 4_096..(block + 1) * 4_096);
+            let pieces = [30..34, 60..61, 70..71].map(|run| run.start * 4_096..run.end * 4_096);
             let expected = [(main.clone(), pieces.to_vec())];
             assert_eq!(left, expected[..usize::from(handed)], "{name}");
-            let read = [(30, 30), (60, 70)];
+            let read = [(30, 33), (60, 70)];
             assert_eq!(RANGES.take(), read[usize::from(handed) * 2..], "{name}");
             files.extend([log, main]);
         }

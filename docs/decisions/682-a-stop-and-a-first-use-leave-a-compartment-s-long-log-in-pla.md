@@ -164,6 +164,8 @@ too.
 - `a_first_use_of_a_long_log_beside_a_read_...`: a second connection's read holds nothing back. A close with no put ahead of
   it keeps every byte. The main file beside a log cut behind its last synced commit reads every answered payload. A failed
   sync of the log quarantines and leaves both files.
+- `a_first_use_of_a_log_that_a_live_index_counts_as_copied_...`: a log of over 4,096 frames whose index a live peer keeps, with
+  every frame counted as copied, is emptied as landed.
 - `a_long_log_that_does_not_stand_as_it_was_written_...`: a log unlike the index of a live peer, a first block of zeros, and
   a failing frame with later commits behind it are each refused with their bytes kept.
 - `the_named_pieces_are_read_behind_the_puts_...`: two pieces a put at 5 ms a piece, none at a `get` or a repeat, and the
