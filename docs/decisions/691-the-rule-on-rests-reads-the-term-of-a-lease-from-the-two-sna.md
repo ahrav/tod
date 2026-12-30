@@ -121,13 +121,14 @@ the package `tod-sim` under the rule: the first by `grant.short`, the five other
 | `a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under`, `engine/tests/passes.rs` | a put moves the held expiry 1 ms on, at the time of the claim | the clock moves 1 ms ahead of that put |
 | `a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_place`, the same file | the same | the same |
 | `the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_guard`, the same file | the same | the same |
-| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`, `engine/tests/work.rs` | the edited scenario, which stores an expiry of 2^50 ms, runs with the oracle on | it runs with the oracle off, and a run of it with the oracle on is added, which fails by `lease.long` |
-| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed`, the same file | the same | it runs with the oracle off |
+| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`, `engine/tests/work.rs` | the edited scenario, which stores an expiry of 2^50 ms, runs with the oracle on | the same run sets aside `lease.long` at the task that holds this expiry, and at least one such violation is set aside |
+| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed`, the same file | the same | the same |
 
-Two fixtures, the last two, run with the oracle off: they need their far expiry, and no form of `lease.long` passes over
-one. With the oracle off no rule judges the edited run, so `passed(&edited)` says nothing of it under the rules of the
-rig; a bound, a panic, `not-live` or an unclassified error still fails it. The landed rules passed both edited runs ahead
-of this entry. The scenario as the kernel leaves it still runs with the oracle on in both cases.
+The last two need their far expiry, and `lease.long` fails at it. The hook `aside` of `Hooks` in `engine.rs`, which tests
+alone compile, names a rule, a clause and a row, and `Run::judge` drops and counts each violation that matches before it
+takes the change's failure, so that every other clause judges the edited run to its end, as the landed rules did ahead of
+this entry. `a_violation_set_aside_leaves_a_second_one_of_its_snapshot`, beside the two, puts a grant that fails `rest.count`
+and `lease.long` at one row: with the second set aside, the run still fails by the first.
 
 **The sentences that this entry changes.** Each file named here keeps its bytes. In
 `164-the-probe-s-checks-of-the-wait-cases-and-the-limits-of-their.md`, under "What the wait cases leave unjudged":

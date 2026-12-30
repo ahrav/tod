@@ -15,7 +15,7 @@ use tod_core::verbs::{Lease, Settlement, Step, StepEnd};
 use super::{
     CASE, Hooks, arrival, execute, one_arrival, passed, pump, run, scenario, taken, witness,
 };
-use crate::engine::Point;
+use crate::engine::{Point, TestAside};
 use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
 use crate::ports::{Call, Grant, Keys, Method, OperationPut, Outcome, SlotId, Verb, hold};
 use crate::report::{Failure, FailureId, Oracle, Report};
@@ -1934,30 +1934,37 @@ fn stored_task(ctx: &SlotContext) -> Option<(Task, u64)> {
     }
 }
 
-/// With `Oracle::On`, the first snapshot containing a task with `lease_expires_at == Some(far)` must report
-/// `lease.long` as its sole violation.
-fn fails_by_lease_long_alone(scenario: Scenario, seed: u64, far: Timestamp) {
-    let shown = Arc::new(Mutex::new(None));
-    let sink = Arc::clone(&shown);
-    let check: crate::engine::TestCheck = Box::new(move |_, after, ordinal| {
-        let mut tasks = after.tasks();
-        if let Some(task) = tasks.find(|task| task.lease_expires_at == Some(far)) {
-            let row = &after.records()[&Key::Task(task.id)];
-            let ms = after.at().as_millis();
-            hold(&sink, "shown").get_or_insert(format!(
-                "1 violation(s) at snapshot {ordinal}, store time {ms} ms\n  rests lease.long: {row:?}"
-            ));
-        }
-        Tally::default()
+fn long_lease_aside(hooks: &mut Hooks, expiry: Timestamp) -> Arc<AtomicU64> {
+    let count = Arc::new(AtomicU64::new(0));
+    hooks.aside = Some(TestAside {
+        rule: "rests",
+        clause: "lease.long",
+        row: Box::new(move |task| task.lease_expires_at == Some(expiry)),
+        count: Arc::clone(&count),
     });
-    let hooks = Hooks {
-        check: Some(check),
-        ..Hooks::default()
-    };
-    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
-    let detail = hold(&shown, "shown").take().expect("a stored far expiry");
-    let id = FailureId::Clause("lease.long".to_owned());
-    assert_eq!(report.failure, Some(Failure { id, detail }), "seed {seed}");
+    count
+}
+
+#[test]
+fn a_violation_set_aside_leaves_a_second_one_of_its_snapshot() {
+    let far = Timestamp::from_millis(1 << 50);
+    for (named, aside) in [(far, 1), (Timestamp::from_millis(1), 0)] {
+        let mut hooks = Hooks::default();
+        let long = long_lease_aside(&mut hooks, named);
+        let regrant = move |ctx: &mut SlotContext| {
+            let (mut task, version) = stored_task(ctx).filter(|_| ctx.lease().is_some())?;
+            task.fencing_token = task.fencing_token.successor().expect("a later token");
+            task.lease_expires_at = Some(far);
+            host_put(ctx, Record::Task(task), Some(version));
+            None
+        };
+        let mut scenario = working(vec![IDLE, IDLE], &[], false);
+        scenario.slots[0][1] = behind(regrant, worker(PLAIN));
+        let (report, _) = execute(scenario, CASE, 0, Oracle::On, hooks);
+        let clause = report.failure.map(|failure| failure.id);
+        assert_eq!(clause, Some(FailureId::Clause("rest.count".to_owned())));
+        assert_eq!(long.load(Ordering::Relaxed), aside, "{named:?}");
+    }
 }
 
 #[test]
@@ -1985,22 +1992,13 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
         scenario
     };
     let seed = seed_of(2);
-    // `Oracle::Off` turns off the predicates, the call rules and the end conditions, so `passed` rejects only other
-    // failures here, such as a bound, a panic, `not-live` or an unclassified error of a role step.
-    let edited = run(scenario(true), CASE, seed, Oracle::Off);
+    let mut hooks = Hooks::default();
+    let long = long_lease_aside(&mut hooks, far);
+    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::On, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "{}", edited.line());
     assert_eq!(count(&edited, witness::ROW_13_REGISTER_WAIT), 0);
-    let judged = run(scenario(true), CASE, seed, Oracle::On);
-    let clause = judged.failure.as_ref().map(|failure| &failure.id);
-    let long = FailureId::Clause("lease.long".to_owned());
-    assert_eq!(
-        clause,
-        Some(&long),
-        "an expiry of 2^50 ms: {}",
-        judged.line()
-    );
-    fails_by_lease_long_alone(scenario(true), seed, far);
+    assert_ne!(long.load(Ordering::Relaxed), 0, "`lease.long` set aside");
     let stored = run(scenario(false), CASE, seed, Oracle::On);
     passed(&stored);
     assert_eq!(
@@ -2080,9 +2078,8 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
             seen.store(true, Ordering::Relaxed);
         }
     }));
-    // `Oracle::Off` turns off the predicates, the call rules and the end conditions, so `passed` rejects only other
-    // failures here, such as a bound, a panic, `not-live` or an unclassified error of a role step.
-    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::Off, hooks);
+    let long = long_lease_aside(&mut hooks, far);
+    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::On, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "seed {seed}: {}", edited.line());
     assert_eq!(
@@ -2095,7 +2092,7 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
         "seed {seed}: in the fault phase, a register_wait commit creates its wait while the task stores the \
          far expiry"
     );
-    fails_by_lease_long_alone(scenario(true), seed, far);
+    assert_ne!(long.load(Ordering::Relaxed), 0, "seed {seed}: set aside");
 }
 
 #[test]
