@@ -218,6 +218,9 @@ impl Flavor for BoundedSize {
 /// `Unmatched` holds the remaining bytes of a stored body. `try_extend` consumes `bytes` when the remaining body
 /// starts with `bytes`; otherwise it returns `SerializeBufferFull`. `finalize` succeeds only when the remaining
 /// body is empty.
+///
+/// A prefix mismatch leaves the remaining body unchanged, so the encoder must propagate `SerializeBufferFull` from
+/// `try_extend`.
 struct Unmatched<'a>(&'a [u8]);
 
 impl Flavor for Unmatched<'_> {
@@ -255,6 +258,8 @@ fn body<T: Serialize, F: Flavor>(
         });
     }
     postcard::serialize_with_flavor(&(version.get(), record), output).map_err(|error| match error {
+        // A mismatch in `Unmatched` arrives here as `SerializeBufferFull`. The last arm of `decode` returns
+        // `NotCanonical` for this `TooLarge`.
         postcard::Error::SerializeBufferFull => FormError::TooLarge,
         other => from_postcard(other),
     })

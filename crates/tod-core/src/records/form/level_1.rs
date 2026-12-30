@@ -74,6 +74,7 @@ fn frozen<T: Serialize + DeserializeOwned>(
     }
     match postcard::serialize_with_flavor(&(tag, &value), Unmatched(bytes)) {
         Ok(()) => Ok(value),
+        // `Err` covers both a byte mismatch in `Unmatched` and a serialization error from `T`.
         Err(_) => Err(FormError::NotCanonical),
     }
 }
