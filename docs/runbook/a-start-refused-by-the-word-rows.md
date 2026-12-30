@@ -646,8 +646,8 @@ Two ends at status 1 ask for another record. They are not the "Any other end" of
       sort -u "<names>"
 
   At any status but 0 the list is not whole. Correct a name that differs, in the case of a letter too, and run the word again.
-  Where they agree, the root is of a moment ahead of the gain of one of these projects at least, the start that first named it. The
-  word does not say which, so take one name at a time. `<lacking>` and `<rest>` take new names at each:
+  Where they agree, the root shows no cursor of one of these projects at least. The word does not say which, so take one name at
+  a time. `<lacking>` and `<rest>` take new names at each:
 
       name="<owner>/<name>"
       jq -c --arg project "$name" 'select(.project == $project)' "<record>" > "<lacking>"; echo "$?"
@@ -655,15 +655,17 @@ Two ends at status 1 ask for another record. They are not the "Any other end" of
       for file in "<record>" "<lacking>" "<rest>"; do awk 'END { print NR }' "$file"; done
 
   **Good end:** both `jq` print 0, `<lacking>` holds a line at least, and the last two counts add up to the first. At any other
-  end use neither file: correct the cause, and run all of it again. The counts do not show that the root lacks this name. The
-  word on `<lacking>` alone does, with a `<told>` of its own:
+  end use neither file: correct the cause, and run all of it again. The counts do not show that the root lacks this name. Run
+  the word on `<lacking>` alone, with a `<told>` of its own:
 
       tod check "${data:?}" "<lacking>" > "<told>" 2>&1; echo "$?"
 
-  - **`tod check: not judged: a project of the record` at status 1:** the root lacks this project, and each line of
-    `<lacking>` counts as `absent`. The file stands beside `<absent>`: read the sender's marks in it by the two commands below,
-    where a 202 is the same stop, and send its deliveries as those of `<absent>`, both under the rule of several lines. `<rest>`
-    is the `<record>` of the next run, with a `<told>` of its own. Where `<rest>` is empty there is no further run.
+  - **`tod check: not judged: a project of the record` at status 1:** each line of `<lacking>` counts as `absent` where the
+    deployment's record shows that this copy was taken ahead of the start that first named the project. Else stop, and hand the
+    root to whoever owns the deployment: a project's cursor under another valid kind gives the same line. The file stands beside
+    `<absent>`: take the second look below for it, read the sender's marks in its own `<send>`, where a 202 is the same stop, and
+    send its deliveries as those of `<absent>`, both under the rule of several lines. `<rest>` is the `<record>` of the next
+    run, with a `<told>` of its own. Where `<rest>` is empty there is no further run.
   - **Counts, at status 0 or 1:** the root holds this project. Use neither file, and take another name of the record.
   - **Any other end** says nothing of the name: go by the list below.
 
@@ -740,7 +742,8 @@ count does not show that the two files are of one run, so go by the two paths th
 **A second look at each `absent` line, on a root that holds projects** (not played). A line with the name of another project
 that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead of any
 sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
-Take it for `<absent>` and for each `<lacking>`:
+Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
+record of no line:
 
     env -u TOD_FRONT_FOR tod status "${data:?}" > "<status>"; echo "$?"
     sed -n 's/^spend .* project=//p' "<status>" > "<held>"
@@ -748,24 +751,29 @@ Take it for `<absent>` and for each `<lacking>`:
     wc -l "<absent>" "<held>" "<elsewhere>"
 
 **Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
-`<lacking>` times one more. At another status of `tod status` go by its step below. `<elsewhere>` holds each line once for each
-other place where the root can hold it. Run the word on it as on a record, with a `<told>` of its own:
+`<lacking>` times one more. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
+look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
+`tod status` go by its step below. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
+word on it as on a record, with a `<told>` of its own:
 
 - **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record, send
-  nothing for it, take its 202 for no stop, and run the word on the first record again. Where the sender's records show a post
-  of that id on both paths, or where the other place is another line of a delivery with several, the first line stands, and the
-  command below leaves it out. With this look left out and a wrong name sent, the root takes a second delivery: with equal bytes
-  its destination gets one line more at no charge (played once), and with other bytes under that id nothing was played.
+  nothing for it, take its 202 for no stop, and run the word on the first record again. In two cases the first line stands.
+  Where the other place is another line of a delivery with several, their rule holds. Where the sender's records show a post of
+  that id on both paths, the hit is the other delivery's, and the command below leaves the line out: behind that command add it
+  to `<send>` by hand, ahead of the marks. Where it cannot be shown which delivery the hit is, send nothing for either, and write
+  the id of each with its project into the operator's record. With this look left out and a wrong name sent, the root takes a
+  second delivery: with equal bytes its destination gets one line more at no charge (played once), and with other bytes under
+  that id nothing was played.
 - **Each line of a delivery reads `absent`:** the root holds it nowhere, which no single line shows. With the `<told>` of this
-  run, this prints the lines of `<absent>` to send, by the marks below and the rule of several lines:
+  run, this writes the lines of `<absent>` to send, by the marks below and the rule of several lines, into a new file, `<send>`:
 
-      sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | jq -nc --slurpfile first "<absent>" --slurpfile second "<elsewhere>" 'def key: del(.project) | tojson; (reduce inputs as $n ([]; .[$n - 1] = true)) as $read | (reduce range($second | length) as $at ({}; .[$second[$at] | key] |= (. != false and $read[$at]))) as $send | $first[] | select($send[key])'; echo "$?"
+      sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | jq -nc --slurpfile first "<absent>" --slurpfile second "<elsewhere>" 'def key: del(.project) | tojson; (reduce inputs as $n ([]; .[$n - 1] = true)) as $read | (reduce range($second | length) as $at ({}; .[$second[$at] | key] |= (. != false and $read[$at]))) as $send | $first[] | select($send[key])' > "<send>"; echo "$?"
 
-Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout steps
-below:
+Then read the sender's marks in `<send>`, or in `<absent>` where no second look was taken, ahead of any sending and of any start
+but the one start of the pending layout steps below. `<absent>` and `<lacking>` stay as they are, as evidence:
 
-    jq -c 'select(.status == 202)' "<absent>"; echo "$?"
-    jq -c 'select(has("status") and .status != 202)' "<absent>"; echo "$?"
+    jq -c 'select(.status == 202)' "<send>"; echo "$?"
+    jq -c 'select(has("status") and .status != 202)' "<send>"; echo "$?"
 
 **Good end:** each prints 0 as its last line. At any other status its output says nothing: correct it, and run it again. A
 line that the first prints is the stop at `absent` below, and for a delivery with several lines by their rule above alone. A

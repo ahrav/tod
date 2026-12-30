@@ -54,10 +54,11 @@ answers, its refusals and its lines to the byte, with projects and without.
 
 Issue 707 set `a project of the record` ahead of `a stored body`. The lead turned the two on 30 December 2026, at round 1 of the
 review: a root in which a row did not read cannot say which projects it holds. A project's cursor under a kind that is none, or
-with the body of another cursor, would else read as a root from ahead of the gain, whose lines the runbook has sent again. So a
-record with no `project` also ends as `a stored body` on a root with such a cursor. The root's one project can have lost its
-name that way, and its held deliveries would read `absent`. `tod check <root>` with no record keeps each answer, since
-`Stored::row` makes no such comparison.
+with the body of another cursor, would else read as a root from ahead of the gain, whose lines the runbook has sent again. So,
+behind the reads that stand ahead of the account, a line with no member `project` still ends the record as `a stored project`
+where another project is counted. Else a row that did not read ends the account as `a stored body`, ahead of the look at the
+names, a record with no `project` too: the root's one project can have lost its name that way, and its held deliveries would
+read `absent`. `tod check <root>` with no record keeps each answer, since `Stored::row` makes no such comparison.
 
 ## The memory
 
