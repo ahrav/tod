@@ -891,6 +891,9 @@ id together, in this order:
     `--sparse=always` beside it, and with no sync.
 
   So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
+
+  A start right behind a stop or a kill inside a round can stand in `starting` for about 20 to 28 s: the wait is the write of the
+  copy's pages and no fault (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
