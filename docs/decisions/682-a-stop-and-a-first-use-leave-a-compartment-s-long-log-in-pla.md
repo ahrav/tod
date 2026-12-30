@@ -498,26 +498,35 @@ fail. Each other assertion of theirs stands.
 - **A start or a `tod` word right behind a stop or a kill inside a round misses the aim of 10 s** of issue 682. The unsynced copy
   leaves its pages of the main file dirty in the cache. The start's step asks the kernel to drop that file's cached pages, and
   the kernel first begins to write each dirty one, all in one call. The wait grows with the pages that the copy left and with a
-  slower volume. In each row below of a build of this change with no `sync` ahead of the start, the start stood over 10 s and
-  under 30 s. No reading gives a rate for a page. Each row is a reading of its own, by an outside reader or in the author's
-  preview, and *the call* is the one on the main file:
+  slower volume. In each row below of a build of this change with no `sync` ahead of the start, the start, or the word in its
+  place, stood over 10 s and under 30 s. No reading gives a rate for a page. Each row is a reading of its own, by an outside
+  reader or in the author's preview, and *the call* is the one on the main file:
 
   | Ahead of the start | Read by | Build | The root, by its main file | Dirty pages | What was read |
   |---|---|---|---|---|---|
   | an end by TERM inside a round | outside, two runs | `ac8fcbf66866` | a made root, 1.33 GB | 1.22 GB at the start's call | 19.58 and 19.56 s to the start line, 18.1 s of it in the call; the end itself took 52 and 96 ms |
   | an end by TERM at a copy's begin | outside, three starts | drafts of this change with the landed start | the same made root | 1.3 GB | 20.6 to 20.8 s to the start line, about 19 s of it in the call; one of the three began 30.8 s behind the end, and the kernel had written none of the pages by then |
-  | a kill inside a round | outside, two runs | `ac8fcbf66866` | a root of 45,565 reports with a log of 135 MB, its main file not stated | not read | 17.30 and 17.23 s to the start line, 9.62 and 9.63 s of it in the call |
-  | a kill inside a round | outside, one run | a draft of this change | another root, 649 MB | 350,272 KB shortly behind the kill | 17.4 s to the start line |
+  | a kill inside a round | outside, two runs | `ac8fcbf66866` | the grown root of 45,565 reports, 649 MB, with a log of 135 MB | not read | 17.30 and 17.23 s to the start line, 9.62 and 9.63 s of it in the call |
+  | a kill inside a round | outside, one run | a draft of this change | the same grown root | 350,272 KB shortly behind the kill | 17.4 s to the start line |
   | a kill inside a round | the preview, one run | `59c41b51c71a` | 2.12 to 2.52 GB | 383 MB | the start 28.1 s, 27.2 s of it in the call |
+  | a stop in a slice | the preview, one run | `59c41b51c71a` | 2.12 to 2.52 GB | 349 MB | the start 25.9 s, 24.9 s of it in the call |
+  | another such stop, with `tod status` in the place of the start | the preview, one run | `59c41b51c71a` | 2.12 to 2.52 GB | 341 MB | `tod status` took 26.9 s |
   | a kill | the preview, one run | the build before | not stated | 1.3 GB | the call, 17.7 s |
   | a stop | the preview, one run | a draft of this change | 2.17 GB | 215 MB | the call, 14.7 s of a set-up of 15.6 s |
   | a stop, and a `sync` behind it | the preview, one run | a draft of this change | not stated | none | the call, 1.7 ms |
+  | a `sync -f` on the directory of the blob files, and a planned stop behind it | outside, one run of each | `984b571db5b9`, a joined head of issues 677 and 682 | the made root | not stated; 0.95 to 1.29 GB behind the early sync | begun 1 s behind the round's begin, the sync took 19.7 to 19.8 s, the stop 42 to 59 ms and the start 2.16 s to its start line behind one `tod status`, 1.48 s with none; begun in the round's first instant, the sync ended early and the start took 15.07 s |
 
   Beside the first row, the default branch at `f6ced90d992c` spent that time in the end, 23.41 and 23.29 s, and started in
   0.25 s, so from the signal to the first healthy answer this change reads 20.4 and 20.6 s at a log of 135 MB, and the default
   branch 23.9 and 23.7 s at one of 268 MB. Beside the third, the default branch at `f6ced90d992c` took 27.31 and 27.35 s on the
   same root with a log of 268 MB, since its round begins at 256 MiB and this one at 128 MiB, so the two are no reading at one
-  length of log. On the root of the fourth, in the same hours, issue 677 alone took 32.5 to 33.5 s and the default branch 23.7 s.
+  length of log. On that grown root, in the hours of the fourth row, issue 677 alone took 32.5 to 33.5 s and the default branch
+  23.7 s. No start behind a kill of a build with issues 677 and 682 was read from outside on the made root of 1.33 GB. The
+  reading of the default branch there stands under "The figures", and issue 677 alone took 53.3 s.
+
+  So ahead of a planned stop an operator says the sync of the last row, and says it again until it returns at once. The build of
+  that row still held the start's step that came out later ("The forms not taken"). This entry holds no reading of a later build
+  behind such a sync.
 
   An outside trace reads 9.65 s for the call behind a stop; its build and its root are not named here. A stop when the feed has
   been quiet for the time of a round leaves few such pages. The drop stays, for the reason under "Why the log may stay". "The

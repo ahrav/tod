@@ -897,9 +897,11 @@ id together, in this order:
 
   A start right behind a stop or a kill can stand in `starting` where the service was still writing a copied log into a
   compartment's main file. The kernel then writes that copy's pages first. The wait was about 20 s behind an end by TERM, with
-  1.2 to 1.3 GB of such pages on a main file of 1.33 GB (outside readings), and 17 to 28 s behind a kill (outside readings to
-  17.4 s, one preview of 28.1 s). None of it was played. The wait grows with those pages and with a slower volume. No line and
-  no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
+  1.2 to 1.3 GB of such pages on a main file of 1.33 GB (outside readings), 25.9 s behind a stop (one preview), and 17 to 28 s
+  behind a kill (outside readings to 17.4 s, one preview of 28.1 s). Ahead of a planned stop, a `sync -f` on the directory of
+  the blob files, `<data>/blobs`, said again until it returns at once, brings the next start to about 2 s (outside readings of
+  an earlier build of issue 682, on one host). None of it was played. The wait grows with those pages and with a slower volume.
+  No line and no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
   for it: read both again, as above (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`,
   "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
