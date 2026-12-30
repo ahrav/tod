@@ -59,6 +59,8 @@ const TASK: &str = "TOD_TRANSFER_TASK";
 const PACE: &str = "TOD_TRANSFER_PACE_MS";
 const PROJECTS: &str = "TOD_TRANSFER_PROJECTS";
 const INTAKE_PATH: &str = "TOD_TRANSFER_PATH";
+const UNIT: &str = "TOD_TRANSFER_UNIT";
+const WRAP: &str = "TOD_TRANSFER_WRAP";
 const CALLS: usize = 2;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -71,6 +73,8 @@ extern "C" fn become_tod() {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
             strip_unit(&mut words);
             let _ = Command::new(TOD).args(words).exec();
+        } else if std::env::var_os(UNIT).is_some() {
+            let _ = Command::new(TOD).args(words).env_remove(UNIT).exec();
         }
         exit(1);
     }
@@ -213,7 +217,7 @@ fn configured(side: &Path) -> Names {
     [
         text(words),
         text(agent::pairs().join(" ")),
-        text("/usr/bin/wrap --user".to_owned()),
+        text(std::env::var(WRAP).unwrap_or_else(|_| "/usr/bin/wrap --user".to_owned())),
         text(MODEL.to_owned()),
         text(std::env::var(SPEND_CAP).unwrap_or_else(|_| CAP.to_string())),
         text("region-b region-a".to_owned()),
@@ -251,13 +255,20 @@ fn serve(side: &Path) -> i32 {
     });
     let wake_at_stop = wake.clone();
     let caught = tod_host_os::signals::on_stop(move || wake_at_stop());
+    let in_unit = std::env::var_os(UNIT).is_some();
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
         wake,
         stop_asked: Arc::new(caught.expect("the stop signals are caught")),
         stops: support::no_stops(),
-        on_launch: Arc::new(|launch| launch.env(VARIABLE, "1")),
+        on_launch: Arc::new(move |launch| {
+            if in_unit {
+                launch.env(UNIT, "1")
+            } else {
+                launch.env(VARIABLE, "1")
+            }
+        }),
         fns: HostFns::system(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: Box::new(tod_reference_reader::Ended::within),
