@@ -11,6 +11,7 @@ layer = "tool"
 [dependencies]
 tod-core = { path = "../tod-core" }
 tod-kernel = { path = "../tod-kernel" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [[bin]]

@@ -17029,6 +17029,128 @@ mod commits_behind_a_failing_frame {
         dir.finish();
     }
 
+    struct Told<'a> {
+        bytes: Writes<'a>,
+        zeros: u64,
+        data: rustix::io::Result<u64>,
+        reads: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl FileExt for Told<'_> {
+        fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+            self.reads.borrow_mut().push(at);
+            assert!(self.reads.borrow().len() < 9, "the walk ends");
+            into.fill(0);
+            for (from, bytes) in self.bytes.iter().filter(|held| held.0 >= at) {
+                let skip = (from - at) as usize;
+                if let Some(held) = into.get_mut(skip..skip + bytes.len()) {
+                    held.copy_from_slice(bytes);
+                }
+            }
+            Ok(into.len())
+        }
+
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+            unreachable!("the walk writes nothing")
+        }
+    }
+
+    impl Log for Told<'_> {
+        fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+            if from <= self.zeros {
+                return Ok(self.zeros);
+            }
+            self.data
+        }
+    }
+
+    #[test]
+    fn each_walk_judges_an_answer_at_its_ranges_end_below_the_asked_offset_or_failed() {
+        let (made, _) = made(false, "RFF");
+        let head = made.first_chunk().expect("the log's header");
+        type Finds<'a> = &'a dyn Fn(&Told<'_>, u64) -> bool;
+        let rows: [(u64, &[u8], Finds); 2] = [
+            (1 << 20, &[8], &|log, end| {
+                past_zeros(log, 32..end).expect("read the log") == end - 1
+            }),
+            (1_956 * FRAME as u64, &made[32..], &|log, end| {
+                later_commit(log, 32..end, FRAME, head, (0, 0)).expect("read the log")
+            }),
+        ];
+        for (each, bytes, finds) in rows {
+            let ends = |pieces: u64| 32 + pieces * each + 100 * FRAME as u64;
+            let judged =
+                |end: u64, zeros, data: rustix::io::Result<u64>, found: bool, read: &[u64]| {
+                    let bytes = &[(end - bytes.len() as u64, bytes)];
+                    let reads = std::cell::RefCell::default();
+                    let log = Told {
+                        bytes,
+                        zeros,
+                        data,
+                        reads,
+                    };
+                    assert_eq!(finds(&log, end), found, "{data:?}, pieces of {each}");
+                    let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                    assert_eq!(log.reads.into_inner(), read, "{data:?}, pieces of {each}");
+                };
+            let (zeros, end) = (32 + 2 * each, ends(4));
+            judged(end, zeros, Ok(end - 1), true, &[0, 2, 4]);
+            let end = ends(2);
+            judged(end, 0, Ok(end - 1), true, &[0, 2]);
+            judged(end, 0, Ok(end), false, &[0]);
+            judged(end, 0, Ok(end + 1), false, &[0]);
+            judged(end, 0, Ok(0), true, &[0, 1, 2]);
+            for code in [1, 5, 9, 22, 29, 38, 75, 95, 117] {
+                let failed = rustix::io::Errno::from_raw_os_error(code);
+                judged(end, 0, Err(failed), true, &[0, 1, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn behind_a_hole_later_commit_holds_no_sum_and_no_mark_of_a_frame_ahead_of_it() {
+        let (made, sums) = made(false, "RFF");
+        let head = made.first_chunk().expect("the log's header");
+        let frame = |n: usize| &made[place(n)..place(n + 1)];
+        let over = |sum, n| {
+            let sum = checksum(false, sum, &frame(n)[..8]);
+            checksum(false, sum, &frame(n)[24..])
+        };
+        let summed = |sum, n| {
+            let mut each = frame(n).to_vec();
+            each[16..24].copy_from_slice(&stored(over(sum, n)));
+            each
+        };
+        let (each, size) = (1_956 * FRAME as u64, FRAME as u64);
+        let (ahead, behind) = ((32 + each - size, frame(0)), 32 + 3 * each);
+        let (of_zeros, later) = (summed((0, 0), 1), summed(over((0, 0), 1), 2));
+        let computed = summed(over((0, 0), 0), 1);
+        let on_zeros = summed(checksum(false, sums[1], &[0; FRAME - 16]), 1);
+        let rows: [(Writes, bool); 4] = [
+            (&[ahead, (behind, &of_zeros)], false),
+            (&[ahead, (behind, frame(1)), (behind + size, &later)], true),
+            (&[ahead, (behind, &computed), (behind + size, &later)], true),
+            (&[ahead, (behind, &on_zeros), (behind + size, &later)], true),
+        ];
+        for (bytes, stands) in rows {
+            let every = Err(rustix::io::Errno::INVAL);
+            for (data, read) in [(Ok(behind), &[0, 1, 3][..]), (every, &[0, 1, 2, 3])] {
+                let reads = std::cell::RefCell::default();
+                let log = Told {
+                    bytes,
+                    zeros: 0,
+                    data,
+                    reads,
+                };
+                let walked = later_commit(&log, 32..behind + 2 * size, FRAME, head, (0, 0));
+                let walked = walked.expect("read the log");
+                assert_eq!(walked, stands, "{} frames, {data:?}", bytes.len());
+                let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                assert_eq!(log.reads.into_inner(), read, "the reads, {data:?}");
+            }
+        }
+    }
+
     fn failing_ahead(kill: &Kill) -> (Vec<u8>, usize) {
         let (ahead, last) = (kill.span(1), kill.span(2));
         assert!(last.len() > 2, "{last:?} frames of the last put");
