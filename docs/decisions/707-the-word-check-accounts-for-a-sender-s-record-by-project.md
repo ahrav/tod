@@ -7,7 +7,7 @@ delivery was posted, and the word looks it up there and nowhere else. This file 
 `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`, which describe the word. *A project*, *its source*,
 *its label* and *its held key* are those of `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md` and
 `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`. *The gain* of a project is the commit of a configured
-start that adds the project's two rows to the root, by the first of the two.
+start that adds the project's two rows to the root, as file 605 has it.
 
 An operator who moves a root, copies it or goes back from it sends again what a record's line reads as `absent`. The door of a
 root with projects stores a bundle or an empty delivery of the feed `dst` under its project's source, and any other body under
@@ -64,8 +64,8 @@ with two projects or with none, in the build with the feature `agent`.
 | Case | What it holds |
 |---|---|
 | `one_id_on_two_paths_and_ahead_of_the_gain_is_three_deliveries_with_a_class_each` | one id on two paths, done and open, and `absent` by null; one id that is done on both paths beside an open task of it under `triage` from ahead of the gain; an id from ahead of the gain alone, a bundle and a body of another feed; a cancelled task of a project; a record whose lines with names are all `done` |
-| `a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_of_its_id` | a body of another feed on a path, taken in and in the spool alone, by its own name, by the other and by null; an empty delivery in the spool alone; such a body beside a bundle of its id, parted by `feed` and by `hash` |
-| `a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged` | both reasons, their order and their place ahead of `a stored body`; a name in another case, and one ahead of a name that the root holds; each with and with no spool and sink, on a root with projects and on one without |
+| `a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_of_its_id` | a body of another feed on a path, taken in and in the spool alone, by its own name, by the other and by null; an empty delivery in the spool alone; a body of another feed beside a bundle of its id, parted by `feed` and by `hash` |
+| `a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged` | both reasons, their order and their place ahead of `a stored body`; a name in another case; a name that the root lacks ahead of one that it holds; each with and with no spool and sink, on a root with projects and on one without |
 | `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root`, in `crates/tod/tests/serve.rs` | the reason `project` with its place between `id` and `hash`; the longest part of a name and one byte more; the member twice; null on a root with no project; `a project of the record` behind the class `payload` |
 
 Two landed rows of the last case change: the text `tod` is refused by `project` in the place of `form`, and null is judged.

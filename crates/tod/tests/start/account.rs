@@ -1,10 +1,9 @@
-use serde_json::json;
 use tod::serve::layout::SINK;
 
 use super::*;
 
 fn line(id: &str, project: Option<&str>) -> String {
-    json!({"id": id, "project": project}).to_string()
+    serde_json::json!({"id": id, "project": project}).to_string()
 }
 
 fn with(line: &str, member: &str, text: &str) -> String {
@@ -19,7 +18,7 @@ fn hashed(line: &str, body: &str) -> String {
 fn told(service: &Service, lines: &[&str]) -> Ended {
     let record = service.case.root().join("record");
     std::fs::write(&record, lines.join("\n")).expect("the record");
-    word_beside(service, "check", Some(&record))
+    word_with_record(service, "check", Some(&record))
 }
 
 /// `lines` pairs each record line with its expected `tod check` class. At least one class must differ from `done`,
@@ -36,7 +35,8 @@ fn accounts(service: &Service, lines: &[(String, &str)]) {
 
 fn unjudged(service: &Service, lines: &[&str], reason: &str) {
     let line = format!("tod check: not judged: {reason}\n");
-    assert_eq!(told(service, lines), (Some(1), Vec::new(), line));
+    let ended = (Some(1), Vec::new(), line);
+    assert_eq!(told(service, lines), ended, "{lines:#?}");
 }
 
 fn ahead_of_the_gain(service: &Service, bodies: &[String]) {
@@ -84,9 +84,9 @@ fn one_id_on_two_paths_and_ahead_of_the_gain_is_three_deliveries_with_a_class_ea
     }
     lines.push((with(&line("alone", None), "feed", "dst"), "done"));
     accounts(&service, &lines);
-    let (status, out, _) = told(&service, &[&lines[3].0, &lines[4].0]);
-    let whole = status == Some(0) && out[0].ends_with(" other=0 done=2");
-    assert!(whole, "{out:?}");
+    let ended = told(&service, &[&lines[3].0, &lines[4].0]);
+    let whole = ended.0 == Some(0) && ended.1[0].ends_with(" other=0 done=2");
+    assert!(whole, "{ended:?}");
     service.finish();
 }
 

@@ -332,9 +332,8 @@ On a root that holds projects each line of the record states `project`, and the 
 A configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's record
 of the configuration says whether a project was named. Read that record whichever build served `<root>`. Where it does not
 say, take `<new>` as a root that holds projects. A run of this revision's `tod` on a record with no `project` tells it too:
-it ends by the first of the two ends below on such a root, and gives classes on any other. Where the names cannot be found,
-write into the deployment's record that this comparison was not made, and go on. What `project` holds (this part was not
-played):
+it ends by the first of the two ends below on such a root, and gives classes on any other. What `project` holds
+(this part was not played):
 
 - **The project's name,** `<owner>/<name>`, for each delivery that a start took on a path while that path named the project.
   Read the name in the deployment's record of each start's `TOD_PROJECTS`. The landed path `/v1/intake` is a project's path
@@ -355,8 +354,9 @@ write `--argjson project null` in the place of `--arg project "<owner>/<name>"`:
 A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
 delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
 memory. An `absent` delivery is sent on the path that names its project now, and one whose line holds `null` or that has
-several lines on the path that its sender posts on now. This prints each id with more than one line. Read all lines of such an
-id ahead of any sending, since `<absent>` below holds one of them also where the root holds the delivery by another:
+several lines on the path that its sender posts on now. This prints each id with more than one line. Run it on
+the whole record, ahead of any split and of `<rest>` below. Read all lines of such an id ahead of any sending, since
+`<absent>` below holds one of them also where the root holds the delivery by another:
 
     jq -c .id "<record>" | sort | uniq -d
 
@@ -371,17 +371,18 @@ Two ends at status 1 ask for another record. They are not the "Any other end" of
 
   Correct a name that differs, in the case of a letter too, and run the word again. Where they agree, the root is of a moment
   ahead of that project's gain, the start that first named it: its lines are `absent` there, and the word runs on the record
-  without them. `<rest>` is the `<record>` of that run, with a `<told>` of its own:
+  without them. `<rest>` is the `<record>` of that run, with a `<told>` of its own. Both files take a new name at each
+  such project:
 
       jq -c --arg project "<owner>/<name>" 'select(.project == $project)' "<record>" > "<lacking>"
       jq -c --arg project "<owner>/<name>" 'select(.project != $project)' "<record>" > "<rest>"
 
   `<lacking>` stands beside `<absent>`: read the sender's marks in it by the two commands below, where a 202 is the same stop,
-  and send its deliveries as those of `<absent>`. The word does not say which name the root lacks: it ends so on the lines
-  of one name alone where the root lacks that name.
+  and send its deliveries as those of `<absent>`. Where `<rest>` is empty there is no further run. The word does not say which
+  name the root lacks: it ends so on the lines of one name alone where the root lacks that name.
 
 A `tod` from ahead of this page's revision refuses each such line with the reason `form`. Leave the member on the lines, and
-write that this comparison was not made.
+pass this comparison over as the end of this part says. So do where the names of the root's projects cannot be found.
 
 The record is a file that the sender writes, with one line for each delivery that it sent ahead of the copy, those whose
 answer it never read among them. The sender takes a line from the body as it posted it. The first form is for a delivery
@@ -485,7 +486,8 @@ What the classes say of sending a delivery again, where `<new>` serves:
     owns the deployment ahead of any sending.
 - `halted` and `cancelled` are settled first by whoever operates the deployment.
 
-Where no sender has a record, where the `tod` takes none, or where the run with no record
+Where no sender has a record, where the `tod` takes none or refuses the member `project`, where the names of the root's
+projects cannot be found, or where the run with no record
 ended at a line of an older `tod` above, write into the deployment's record that this comparison was not made, apart from
 the reads that the word did not make, and go on. So do at `not judged: layout <n>`, but where the pending layout steps bring
 the comparison behind their start, as step 6 says.
