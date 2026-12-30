@@ -297,6 +297,7 @@ fn filling(ranges: u64) -> usize {
 fn a_long_copy_is_synced_by_ranges_between_the_puts_and_then_the_log_is_let_go() {
     assert_eq!(SLICE, Duration::from_millis(10));
     assert_eq!((LONG, AGAIN, RANGE), (4_096, 1_024, 262_144));
+    const { assert!(PAST > 512_u64 << 32 && PAST < 4_096_u64 << 32) };
     let long = filling(9);
     let mut case = Case::new("slices", Durability::Full);
     case.hook(full(&case.main));
