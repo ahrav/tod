@@ -33,10 +33,9 @@ mod store;
 mod tests;
 mod trees;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -120,8 +119,6 @@ const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const ZERO_RUN: usize = PIECE / 4_096;
 const PAIR_FRAMES: u64 = 1 << 20;
-const BLOCK: u64 = 4_096;
-const MOST_DIRECT: u64 = 4_096 * BLOCK;
 /// `READ_FLAGS` combines `O_NOFOLLOW` and `O_NONBLOCK` on the listed Linux architectures and equals `0` elsewhere.
 pub const READ_FLAGS: i32 = if !cfg!(target_os = "linux") {
     0
@@ -1646,16 +1643,12 @@ pub fn read_pair(main: &Path) -> Option<&'static str> {
     if logged.len() <= LOG_HEADER {
         return None;
     }
-    let main = same_file(main, &named)?;
-    read_files(main, same_file(&log, &logged)?, &index, None)?.word()
+    read_files(same_file(main, &named)?, same_file(&log, &logged)?, &index)?.word()
 }
-
-pub type ReadBlock = fn(&File, u64) -> std::io::Result<Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeldRead {
     Silent,
-    Unsynced,
     Mismatch(&'static str),
     ShortIndex,
 }
@@ -1664,7 +1657,7 @@ impl HeldRead {
     #[must_use]
     pub fn word(self) -> Option<&'static str> {
         match self {
-            Self::Silent | Self::Unsynced => None,
+            Self::Silent => None,
             Self::Mismatch(word) => Some(word),
             Self::ShortIndex => Some("index"),
         }
@@ -1681,19 +1674,12 @@ impl HeldRead {
 #[must_use]
 pub fn read_held(main: &File, log: &File, path: &Path) -> Option<HeldRead> {
     let index = sidecar(path, "-shm");
-    read_files(main.try_clone().ok()?, log.try_clone().ok()?, &index, None)
+    read_files(main.try_clone().ok()?, log.try_clone().ok()?, &index)
 }
 
-#[must_use]
-pub fn read_direct(main: &File, log: &File, path: &Path, block: ReadBlock) -> Option<HeldRead> {
-    let (main, log) = (main.try_clone().ok()?, log.try_clone().ok()?);
-    read_files(main, log, &sidecar(path, "-shm"), Some(block))
-}
-
-fn read_files(main: File, log: File, index: &Path, direct: Option<ReadBlock>) -> Option<HeldRead> {
+fn read_files(main: File, log: File, index: &Path) -> Option<HeldRead> {
     let indexed = regular(index).ok()?;
     let held = main.metadata().ok()?.len();
-    let main = Main(main, direct, RefCell::default());
     let mut header = [0; 100];
     main.read_exact_at(&mut header, 0).ok()?;
     let size = match u16::from_be_bytes([header[16], header[17]]) {
@@ -1742,14 +1728,8 @@ fn read_files(main: File, log: File, index: &Path, direct: Option<ReadBlock>) ->
     }
     let counts = rows::read(&header, &pair, &valid, rows::BUDGET).ok()?;
     let told = counts.is_some_and(|counts| counts.tell());
-    let span = size.max(BLOCK);
-    let named = left.iter().map(|one| u64::from(one.0));
-    let named = named.filter(|page| (1..=pages).contains(page));
-    let spans: BTreeSet<_> = named.map(|page| (page - 1) * size / span).collect();
     if told {
         Some(HeldRead::Mismatch("rows"))
-    } else if unsynced && spans.len() as u64 * span <= MOST_DIRECT {
-        Some(HeldRead::Unsynced)
     } else {
         complete.then_some(HeldRead::Silent)
     }
@@ -1799,29 +1779,8 @@ fn index_counts(
     Some((count(96), count(16), count(132) > 0))
 }
 
-struct Main(File, Option<ReadBlock>, RefCell<(u64, Vec<u8>)>);
-
-impl FileExt for Main {
-    fn read_at(&self, bytes: &mut [u8], at: u64) -> std::io::Result<usize> {
-        let Self(file, direct, block) = self;
-        let Some(direct) = direct else {
-            return file.read_at(bytes, at);
-        };
-        let (mut held, start) = (block.borrow_mut(), at / BLOCK * BLOCK);
-        if held.1.is_empty() || held.0 != start {
-            *held = (start, direct(file, start)?);
-        }
-        let from = usize::try_from(at - start).unwrap_or(PIECE);
-        held.1.get(from..).unwrap_or_default().read(bytes)
-    }
-
-    fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
-        Err(ErrorKind::Unsupported.into())
-    }
-}
-
 struct Pair {
-    main: Main,
+    main: File,
     log: File,
     size: u64,
     pages: u64,

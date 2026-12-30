@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::FileExt;
 
@@ -274,7 +275,7 @@ impl Table<'_> {
     }
 }
 
-pub(crate) fn page_at(file: &impl FileExt, at: u64) -> Result<[u8; PAGE]> {
+pub(crate) fn page_at(file: &File, at: u64) -> Result<[u8; PAGE]> {
     let mut page = [0; PAGE];
     file.read_exact_at(&mut page, at)?;
     Ok(page)

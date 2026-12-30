@@ -15097,12 +15097,10 @@ mod directory_sync {
                 SubjectId, Timestamp,
             };
 
-            use std::cell::RefCell;
-
             use super::super::super::live;
             use super::*;
             use crate::rows::{self, Counts};
-            use crate::{HostClock, Main, Pair};
+            use crate::{HostClock, Pair};
 
             const SEEDED: i64 = 44;
             const NAMED: i64 = 2;
@@ -15341,7 +15339,7 @@ mod directory_sync {
                 let dir = image(main, log, &[]);
                 let open = |path| File::open(path).expect("a file of the pair");
                 let pair = Pair {
-                    main: Main(open(dir.join(FILE_NAME)), None, RefCell::default()),
+                    main: open(dir.join(FILE_NAME)),
                     log: open(super::log(&dir)),
                     size: 4_096,
                     pages: u64::try_from(main.len() / PAGE).expect("a count of pages"),
@@ -16410,7 +16408,7 @@ mod directory_sync {
             #[test]
             fn a26_the_word_of_an_unsynced_copy_leaves_index_no_frame_and_needs_every_counted_one()
             {
-                use crate::HeldRead::{Mismatch, ShortIndex, Silent, Unsynced};
+                use crate::HeldRead::{Mismatch, ShortIndex, Silent};
 
                 let (first, passed) = lives(3, Second::Passes);
                 let (older, grown) = older_main();
@@ -16432,10 +16430,9 @@ mod directory_sync {
                 let [index, cover, tail] =
                     ["index", "cover", "tail"].map(|word| Some(Mismatch(word)));
                 let (silent, short) = (Some(Silent), Some(ShortIndex));
-                let unsynced = Some(Unsynced);
                 let rows = [
-                    (beside(&first.main, &passed, 3), index, unsynced),
-                    (beside(&passed.main, &passed, 3), silent, unsynced),
+                    (beside(&first.main, &passed, 3), index, silent),
+                    (beside(&passed.main, &passed, 3), silent, silent),
                     (beside(&passed.main, &passed, 2), short, short),
                     (more, None, short),
                     (beside(&first.main, &passed, 2), short, short),
@@ -16598,7 +16595,7 @@ mod directory_sync {
                     .write(true)
                     .open(dir.join(FILE_NAME));
                 let pair = Pair {
-                    main: Main(main.expect("the main file"), None, RefCell::default()),
+                    main: main.expect("the main file"),
                     log: File::open(super::log(&dir)).expect("the log"),
                     size: 4_096,
                     pages: u64::try_from(files.main.len() / PAGE).expect("a count of pages"),
@@ -16612,7 +16609,7 @@ mod directory_sync {
                 };
                 assert_eq!(read(), Ok(true), "each page loads");
                 for length in [4_096, 0] {
-                    pair.main.0.set_len(length).expect("a shorter main file");
+                    pair.main.set_len(length).expect("a shorter main file");
                     let failed = Err(std::io::ErrorKind::UnexpectedEof);
                     assert_eq!(read(), failed, "a main file of {length} bytes");
                 }
