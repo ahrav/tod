@@ -2,7 +2,8 @@
 
 This directory holds the development part of a labelled set of simulation failures. Four triage arms (#684) answer its
 events, and their answers are scored against its labels. This file is for the person who maintains the part: where each
-event comes from, how its text is taken again and how its labels came about. This file holds no label.
+event comes from, how its text is taken again and how its labels came about. This file discloses the labels, and it is
+withheld from every arm and from every labeller, as `labels.json` is.
 
 ## The files
 
@@ -36,7 +37,9 @@ defects has one such event for each.
 
 A line is a line of `sim/seeds.txt` at commit `ed6fec159206c02bb3912fdefd2d7e9744fb7c2c`, which has 119 lines. A build
 is the commit at which the failure was made, and the manifest holds its 40 digits. C01 to C18 number the causes in the
-order of that list. They are a reading of the list and no label. The seven made events stand in a section of their own.
+order of that list. The causes, the kinds of the defects and the made events below are the labels' values in other words, so
+this file discloses the labels, and it is withheld from every arm and from every labeller, as `labels.json` is. The seven
+made events stand in a section of their own.
 
 | Event | Line | Seed | Build | Simulation case | Cause |
 |---|---|---|---|---|---|
@@ -170,9 +173,12 @@ for an even digit, that of `b` for an odd one. The majority of the three stands 
 it. The flake and the malformed input have no defect in either labelling and count as agreed. No event left the part for
 want of a majority. The four events that a third decided are dev-0010, dev-0015, dev-0016 and dev-0018.
 
-**Two limits.** Both labellers read the fix of each event, and the fixes name the causes. So their agreement on defects
+**Three limits.** Both labellers read the fix of each event, and the fixes name the causes. So their agreement on defects
 and families rests on those fixes and is no second finding of the causes. And `repeat_ok` is the least settled field:
-the two third labellers differed on three of its four events, so the rule of the digit decided there.
+the two third labellers differed on three of its four events, so the rule of the digit decided there. The third limit is the
+flake, dev-0040. It holds the text of dev-0001, which an earlier build printed. So its text lacks the four fields that a task
+record has at the build that the manifest gives it: `exposed`, `read_private`, `woken` and `grants_since_step`. An arm that is
+tuned on this part can learn to tell the copy by that. The held-back part makes its flake from a text of its own build.
 
 The counts say how far the labellers agree, and an agreed label can still be wrong. A plant was made from the words of
 its line and may differ from the one that its author ran.
