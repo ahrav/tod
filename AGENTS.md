@@ -58,6 +58,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
+
+  The run needs every variable whose name opens with `TOD_COMPARISON_` unset: with one set, the case
+  `comparison::the_host_s_inputs` of `tod-sim` fails or writes the host's inputs into the directory that
+  `TOD_COMPARISON_INPUTS` names.
 - `cargo nextest run -p tod --features agent --test start`, the 221 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
