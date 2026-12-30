@@ -319,6 +319,8 @@ mod t9 {
         let made = report(set, seed, thresholds, &CURRENT, candidate);
         let rendered = text(&made.expect("a report"));
         assert!(!rendered.contains('\r'), "{rendered:?}");
+        assert!(!rendered.contains("\n\n"), "{rendered:?}");
+        assert!(!rendered.starts_with('\n'), "{rendered:?}");
         rendered
     }
 
