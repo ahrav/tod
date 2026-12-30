@@ -15,7 +15,7 @@ use tod_core::verbs::{Lease, Settlement, Step, StepEnd};
 use super::{
     CASE, Hooks, arrival, execute, one_arrival, passed, pump, run, scenario, taken, witness,
 };
-use crate::engine::Point;
+use crate::engine::{Point, TestAside};
 use crate::faults::{KIND_FIRED, KIND_STEP_CLOCK, Profile};
 use crate::ports::{Call, Grant, Keys, Method, OperationPut, Outcome, SlotId, Verb, hold};
 use crate::report::{Failure, FailureId, Oracle, Report};
@@ -1136,6 +1136,73 @@ fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
     passed(&report);
 }
 
+/// The search targets the grant that seed 451 exercises in `sim/seeds.txt`.
+#[test]
+fn a_task_that_stood_above_ten_grants_is_granted_at_a_searched_seed() {
+    use crate::plan_tasks::TaskPlan;
+    use crate::roles::restarts::Restarts;
+    use crate::roles::worker::Stepper;
+    use crate::scenarios::tasks::{captured, scenario};
+    use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_RESTED, cases};
+    const SEARCH_BOUND: u64 = 1_024;
+    let rested = |seed: u64, oracle: Oracle| {
+        let (mut hooks, cell) = super::run_handle();
+        let ahead: Arc<Mutex<Option<(SlotId, Task)>>> = Arc::default();
+        let grants: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let (sent, sends) = (Arc::clone(&cell), Arc::clone(&ahead));
+        hooks.grant = Some(Box::new(move |slot, call: &Call, _| {
+            let Keys::Puts(puts) = &call.keys else {
+                return;
+            };
+            let run = hold(&sent, "run").upgrade().expect("the run stands");
+            let stored = puts.iter().find_map(|key| match key {
+                Key::Task(id) => run.world.task(*id),
+                _ => None,
+            });
+            *hold(&sends, "ahead") = stored.map(|task| (slot, task));
+        }));
+        let seen = Arc::clone(&grants);
+        hooks.watch = Some(Box::new(move |slot, _: &Call, _, _| {
+            let put = hold(&ahead, "ahead").take_if(|(from, _)| *from == slot);
+            let Some((_, before)) = put else {
+                return;
+            };
+            let run = hold(&cell, "run").upgrade().expect("the run stands");
+            let after = run.world.task(before.id).expect("the stored task");
+            let granted = after.state == TaskState::Running
+                && after.fencing_token > before.fencing_token
+                && after.lease_expires_at.is_some();
+            if granted && before.grants_since_step > 10 {
+                hold(&seen, "grants").push(before.grants_since_step);
+            }
+        }));
+        let report = captured(I6_RESTED, seed, || {
+            let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_RESTED, seed);
+            plan.worker = true;
+            let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+            let plan = Arc::new(plan);
+            scenario.slots[0].push(Box::new(Restarts::new(Arc::clone(&plan))));
+            scenario.slots.push(vec![Box::new(Stepper::new(plan))]);
+            execute(scenario, I6_RESTED, seed, oracle, hooks).0
+        });
+        let grants = std::mem::take(&mut *hold(&grants, "grants"));
+        (report, grants)
+    };
+    let premise = "an applied commit grants a task that stood at more than ten grants";
+    let reached = |seed: u64| (!rested(seed, Oracle::Off).1.is_empty()).then_some(());
+    let (seed, ()) = crate::search::first_seed(0..SEARCH_BOUND, premise, reached);
+    let (report, grants) = rested(seed, Oracle::On);
+    assert!(!grants.is_empty(), "seed {seed}: {premise}");
+    passed(&report);
+    let listed = cases().into_iter().find(|case| case.name == I6_RESTED);
+    let listed = (listed.expect("the listed case").run)(seed, Oracle::On);
+    assert_eq!(
+        report.digest(),
+        listed.digest(),
+        "seed {seed}: the listed run"
+    );
+}
+
 fn puts_wait(call: &Call) -> bool {
     matches!(&call.keys, Keys::Puts(puts) if puts.contains(&Key::Wait(super::correlation())))
 }
@@ -1867,6 +1934,39 @@ fn stored_task(ctx: &SlotContext) -> Option<(Task, u64)> {
     }
 }
 
+fn long_lease_aside(hooks: &mut Hooks, expiry: Timestamp) -> Arc<AtomicU64> {
+    let count = Arc::new(AtomicU64::new(0));
+    hooks.aside = Some(TestAside {
+        rule: "rests",
+        clause: "lease.long",
+        row: Box::new(move |task| task.lease_expires_at == Some(expiry)),
+        count: Arc::clone(&count),
+    });
+    count
+}
+
+#[test]
+fn a_violation_set_aside_leaves_a_second_one_of_its_snapshot() {
+    let far = Timestamp::from_millis(1 << 50);
+    for (named, aside) in [(far, 1), (Timestamp::from_millis(1), 0)] {
+        let mut hooks = Hooks::default();
+        let long = long_lease_aside(&mut hooks, named);
+        let regrant = move |ctx: &mut SlotContext| {
+            let (mut task, version) = stored_task(ctx).filter(|_| ctx.lease().is_some())?;
+            task.fencing_token = task.fencing_token.successor().expect("a later token");
+            task.lease_expires_at = Some(far);
+            host_put(ctx, Record::Task(task), Some(version));
+            None
+        };
+        let mut scenario = working(vec![IDLE, IDLE], &[], false);
+        scenario.slots[0][1] = behind(regrant, worker(PLAIN));
+        let (report, _) = execute(scenario, CASE, 0, Oracle::On, hooks);
+        let clause = report.failure.map(|failure| failure.id);
+        assert_eq!(clause, Some(FailureId::Clause("rest.count".to_owned())));
+        assert_eq!(long.load(Ordering::Relaxed), aside, "{named:?}");
+    }
+}
+
 #[test]
 fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
     let far = Timestamp::from_millis(1 << 50);
@@ -1892,10 +1992,13 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
         scenario
     };
     let seed = seed_of(2);
-    let edited = run(scenario(true), CASE, seed, Oracle::On);
+    let mut hooks = Hooks::default();
+    let long = long_lease_aside(&mut hooks, far);
+    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::On, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "{}", edited.line());
     assert_eq!(count(&edited, witness::ROW_13_REGISTER_WAIT), 0);
+    assert_ne!(long.load(Ordering::Relaxed), 0, "`lease.long` set aside");
     let stored = run(scenario(false), CASE, seed, Oracle::On);
     passed(&stored);
     assert_eq!(
@@ -1975,6 +2078,7 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
             seen.store(true, Ordering::Relaxed);
         }
     }));
+    let long = long_lease_aside(&mut hooks, far);
     let (edited, _) = execute(scenario(true), CASE, seed, Oracle::On, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "seed {seed}: {}", edited.line());
@@ -1988,6 +2092,7 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
         "seed {seed}: in the fault phase, a register_wait commit creates its wait while the task stores the \
          far expiry"
     );
+    assert_ne!(long.load(Ordering::Relaxed), 0, "seed {seed}: set aside");
 }
 
 #[test]
