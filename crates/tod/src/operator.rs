@@ -97,6 +97,7 @@ pub struct Spooled {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
+    pub triage: Option<Spooled>,
     pub named: Vec<(String, Spooled)>,
     pub spend_lines: Vec<String>,
 }
@@ -262,6 +263,7 @@ fn status(
             render::spool(spooled, position, fleet.at)
         };
         lines.push(line(spooled));
+        lines.extend(listing.triage.iter().map(line));
         for (name, spooled) in &listing.named {
             lines.push(format!("{} project={name}", line(spooled)));
         }

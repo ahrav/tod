@@ -2288,9 +2288,12 @@ mod acceptance {
             let scope = ScopeId::mint(at, 1).unwrap();
             let mut intake = cursor("intake", scope, at);
             intake.position = Position::new(7).unwrap();
+            let mut triage = cursor("triage", scope, at);
+            triage.position = intake.position;
             let records = vec![
                 Record::Scope(scope_record(scope, at)),
                 Record::SourceCursor(intake),
+                Record::SourceCursor(triage),
             ];
             put(&memory.records, records);
             let command = Command::Status {
@@ -2355,6 +2358,22 @@ mod acceptance {
                 line("intake", "-"),
                 "no acknowledged position"
             );
+            let mut own = spooled.clone();
+            own.source = "triage".to_owned();
+            let listing = Some(operator::Listing {
+                triage: Some(own),
+                ..Default::default()
+            });
+            let beside = operator::Beside {
+                spooled: Some(behind),
+                ..Default::default()
+            };
+            let (ports, mut out) = (memory.ports(memory.records.worker()), Vec::new());
+            let err = &mut Vec::new();
+            let exit = operator::run_over(&command, &ports, &beside, &listing, &mut out, err);
+            let out = String::from_utf8(out).unwrap();
+            let own = line("triage", "3");
+            assert!(exit == Exit::Ran && out.contains(&own), "{out}");
             let elsewhere = operator::Spooled {
                 source: "elsewhere".to_owned(),
                 ..spooled

@@ -758,6 +758,17 @@ fn replace_spool(case: &Case) -> (Option<i32>, String, String) {
     (ran.status.code(), text(ran.stdout), text(ran.stderr))
 }
 
+fn status_reads(case: &Case, unread: u64) {
+    let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
+    word.arg("status").arg(case.layout().data());
+    let ran = support::ran_with(word, "status", "");
+    let out = String::from_utf8(ran.stdout).expect("UTF-8");
+    assert_eq!(ran.status.code(), Some(0), "{out}");
+    let own = &out[out.find("\nsource=triage ").expect("the source's line")..];
+    let spool = format!("\nspool source=triage layout=1 left=1048575 unread={unread} ");
+    assert!(own.contains(" pending=0 ") && own.contains(&spool), "{out}");
+}
+
 #[test]
 fn the_spool_word_asks_its_drain_of_both_sources() {
     let case = Case::new("start-replace");
@@ -786,8 +797,10 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     );
     assert_eq!((code, err), (Some(1), undrained));
     assert_eq!(support::inode(&spool), inode, "the spool keeps its place");
+    status_reads(&case, 1);
     let drained = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(drained, 0, "a start takes the delivery in");
+    status_reads(&case, 0);
     let (code, out, err) = replace_spool(&case);
     assert!(
         code == Some(0) && out.starts_with("spool source=intake "),
