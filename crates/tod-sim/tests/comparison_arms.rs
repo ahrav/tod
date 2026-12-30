@@ -219,6 +219,13 @@ mod comparison {
         assert_eq!(json!(stronger(&part).ok()), json!("A"));
     }
 
+    #[test]
+    fn the_stronger_rule_reads_a_later_report_of_a_defect() {
+        let laid = development().with("/labels/events/1", label("dev-0002", "d4", true));
+        let part = apart(&laid.with("/labels/events/8/first", json!(false)), "3");
+        assert_eq!(json!(stronger(&part).ok()), json!("B"));
+    }
+
     fn fixture() -> Part {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
@@ -382,6 +389,15 @@ mod comparison {
         }
     }
 
+    #[test]
+    fn d_s_file_lists_a_reported_extract_that_equals_the_event_s_own() {
+        let part = made();
+        let document = sealed(document(&part, &[("dev-0001", "new", None, 20, 1)]));
+        let file = handed(&part, event(&part, "dev-0003"), &document).expect("a file");
+        let file: Value = serde_json::from_str(&file).expect("one object");
+        assert_eq!(file["reported"], json!([file["extract"]]));
+    }
+
     type Failing = (String, Vec<u8>);
 
     fn reported(held: &[Failing]) -> Value {
@@ -389,12 +405,10 @@ mod comparison {
         for (nth, (build, text)) in held.iter().enumerate().rev() {
             let told = String::from_utf8_lossy(text);
             let words: Vec<&str> = told.split_whitespace().take(9).collect();
-            let defect = format!("d1{nth:02}");
+            let (defect, family) = (format!("d1{nth:02}"), format!("f1{nth:02}"));
+            let more = json!({"id": defect, "family": family, "kind": "own", "severity": "s1", "fix": "x"});
             let defects = laid.0["labels"]["defects"].as_array_mut();
-            defects
-                .expect("a list")
-                .push(json!({"id": defect, "kind": "own",
-                "family": format!("f1{nth:02}"), "severity": "s1", "fix": "x"}));
+            defects.expect("a list").push(more);
             let (seed, failure) = ((10 + nth).to_string(), words[8].trim_end_matches(':'));
             laid.push(200, [build, &seed, failure], Some(&defect), None);
             laid.0["manifest"]["events"][9 + texts.len()]["sim_case"] = json!(words[2]);
@@ -482,6 +496,7 @@ mod comparison {
         let spaced = enveloped(event(&part, "dev-0002")) + " ";
         let [spaced, not_new] = [&*spaced, "dev-0002"].map(|text| json!(hash(text.as_bytes())));
         let [malformed, first] = ["dev-0007", "dev-0001"].map(|case| delivery(&part, case));
+        let other_row = first["event"].clone();
         let places = "document - - next facts @1 @2 @1 @1 @2 @1 @2 @3 @1 x @2 @7 @2 @1 @3 @2";
         let places = places.replace('@', "dev-000");
         let faults = [
@@ -502,11 +517,7 @@ mod comparison {
             ("unknown", "/reports/1/payload/delivery/key", json!("x")),
             ("envelope", "/reports/1/payload/delivery/payload", spaced),
             ("malformed", "/reports/1/payload/delivery", malformed),
-            (
-                "no-row",
-                "/reports/1/payload/delivery/event",
-                first["event"].clone(),
-            ),
+            ("no-row", "/reports/1/payload/delivery/event", other_row),
             ("twice", "/reports/2/payload/delivery", first),
             ("repeats", "/reports/2/payload/repeats/operation", not_new),
             ("no-row", "/reports/1/payload/delivery/event", json!("0")),
