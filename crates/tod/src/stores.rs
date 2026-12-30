@@ -371,6 +371,9 @@ pub(crate) use readback::read_named_blocks;
 mod readback {
     use super::{File, FileExt, OpenOptionsExt, PIECE, Path, PathBuf, READ_FLAGS, beside, io};
     use std::collections::BTreeSet;
+    use std::ops::Range;
+
+    use tod_blob_fs::{LONG_LOG, is_compartment_file};
 
     const LOG_HEADER: usize = 32;
     /// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
@@ -379,40 +382,56 @@ mod readback {
     const BLOCK: u64 = 4_096;
     /// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
     const GAP: u64 = 16;
+    const PIECE_BLOCKS: u64 = (256 << 10) / BLOCK;
 
     pub(crate) fn read_named_blocks(
         mains: &[PathBuf],
         read: fn(&File, u64, u64) -> io::Result<u64>,
-    ) {
+    ) -> Vec<(PathBuf, Vec<Range<u64>>)> {
+        let mut named = Vec::new();
         for main in mains {
-            let _ = read_blocks_of(main, read);
+            let left = read_blocks_of(main, read).unwrap_or_default();
+            if !left.is_empty() {
+                named.push((main.clone(), left));
+            }
         }
+        named
     }
 
-    fn read_blocks_of(main: &Path, read: fn(&File, u64, u64) -> io::Result<u64>) -> io::Result<()> {
+    fn read_blocks_of(
+        main: &Path,
+        read: fn(&File, u64, u64) -> io::Result<u64>,
+    ) -> io::Result<Vec<Range<u64>>> {
         let mut options = File::options();
         let options = options.read(true).custom_flags(READ_FLAGS);
         let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
-        let blocks = named_blocks(&log, file.metadata()?.len())?;
-        for run in blocks.chunk_by(|one, next| next - one <= GAP + 1) {
+        let (frames, blocks) = named_blocks(&log, file.metadata()?.len())?;
+        let long = frames >= LONG_LOG && main.file_name().is_some_and(is_compartment_file);
+        let parted = |one: &u64, next: &u64| long && one / PIECE_BLOCKS != next / PIECE_BLOCKS;
+        let mut left = Vec::new();
+        for run in blocks.chunk_by(|one, next| next - one <= GAP + 1 && !parted(one, next)) {
             let (first, last) = (run[0], run[run.len() - 1]);
+            if long {
+                left.push(first * BLOCK..(last + 1) * BLOCK);
+                continue;
+            }
             read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
         }
-        Ok(())
+        Ok(left)
     }
 
     /// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
     /// whose salts differ from the header's. A log of another page size than `PAGE` yields an empty list. See item 3 of
     /// "The read back" in
     /// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
-    fn named_blocks(log: &File, main_length: u64) -> io::Result<Vec<u64>> {
+    fn named_blocks(log: &File, main_length: u64) -> io::Result<(i64, Vec<u64>)> {
         let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let mut header = [0; LOG_HEADER];
         log.read_exact_at(&mut header, 0)?;
         if u64::from(word(&header[8..])) != PAGE {
-            return Ok(Vec::new());
+            return Ok((0, Vec::new()));
         }
-        let mut blocks = BTreeSet::new();
+        let (mut frames, mut blocks) = (0, BTreeSet::new());
         let end = log.metadata()?.len();
         let span = PIECE / FRAME * FRAME;
         let mut piece = vec![0; span];
@@ -423,12 +442,13 @@ mod readback {
                 if frame[8..16] != header[16..24] {
                     break 'walk;
                 }
+                frames += 1;
                 let index = word(frame).checked_sub(1);
                 let block = index.map(|index| u64::from(index) * PAGE / BLOCK);
                 blocks.extend(block.filter(|block| block * BLOCK < main_length));
             }
         }
-        Ok(blocks.into_iter().collect())
+        Ok((frames, blocks.into_iter().collect()))
     }
 }
 
@@ -2441,6 +2461,38 @@ mod tests {
         super::read_named_blocks(&[short.clone(), main.clone()], ranged);
         assert_eq!(RANGES.take(), [(0, 0)], "the store behind the short log");
         let files = [short_log, log, short, main];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_hands_on_the_pieces_of_a_compartments_long_log_and_reads_every_other_store() {
+        let case = scratch("named-blocks-long");
+        let compartment = "0".repeat(32) + ".db";
+        let mut files = Vec::new();
+        for (name, frames, handed) in [
+            (compartment.as_str(), 4_096, true),
+            (&"1".repeat(32), 4_096, false),
+            (compartment.as_str(), 4_095, false),
+            ("store.db", 4_096, false),
+        ] {
+            let main = case.path().join(name);
+            let log = super::beside(&main, "-wal");
+            let file = File::create(&main).expect("a main file");
+            file.set_len(100 * 4_096).expect("100 blocks");
+            let pages = [30, 60, 70].map(|block| 8 * block + 1).into_iter();
+            let pages = pages.cycle().take(frames);
+            let frames = pages.flat_map(|page| frame(page, [7; 8]));
+            let bytes: Vec<u8> = header(512).into_iter().chain(frames).collect();
+            fs::write(&log, bytes).expect("a log");
+            let left = super::read_named_blocks(std::slice::from_ref(&main), ranged);
+            let pieces = [30, 60, 70].map(|block| block * 4_096..(block + 1) * 4_096);
+            let expected = [(main.clone(), pieces.to_vec())];
+            assert_eq!(left, expected[..usize::from(handed)], "{name}");
+            let read = [(30, 30), (60, 70)];
+            assert_eq!(RANGES.take(), read[usize::from(handed) * 2..], "{name}");
+            files.extend([log, main]);
+        }
         case.remove(&files, &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }

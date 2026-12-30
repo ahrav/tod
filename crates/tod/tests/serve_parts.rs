@@ -5666,6 +5666,21 @@ mod the_set_ups_syncs {
         }
     }
 
+    /// The log has a 32-byte header followed by 536-byte frames. Each frame contains a 24-byte header and a 512-byte page.
+    fn named_blocks(main: &Path, log: &[u8]) -> Vec<u64> {
+        assert_eq!(log[8..12], 512_u32.to_be_bytes(), "the log's page size");
+        let end = length(main);
+        log[32..]
+            .as_chunks::<536>()
+            .0
+            .iter()
+            .take_while(|frame| frame[8..16] == log[16..24])
+            .map(|frame| u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]))
+            .map(|page| u64::from(page - 1) / 8 * 4_096)
+            .filter(|start| *start < end)
+            .collect()
+    }
+
     #[test]
     fn a_start_reads_back_the_blocks_that_a_compartments_log_names_behind_every_judging_read() {
         const CASE: &str = "the_set_ups_syncs::a_start_reads_back_the_blocks_that_a_compartments_log_names_behind_every_judging_read";
@@ -5682,19 +5697,7 @@ mod the_set_ups_syncs {
         for (file, copy) in parts(&main).iter().zip(parts(&second)) {
             fs::copy(file, copy).expect("a second compartment's file");
         }
-        let (end, log) = (length(&main), fs::read(log).expect("the log"));
-        assert_eq!(log[8..12], 512_u32.to_be_bytes(), "the log's page size");
-        // The test log has a 32-byte header followed by 536-byte frames. Each frame contains a 24-byte header and a
-        // 512-byte page.
-        let named: Vec<u64> = log[32..]
-            .as_chunks::<536>()
-            .0
-            .iter()
-            .take_while(|frame| frame[8..16] == log[16..24])
-            .map(|frame| u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]))
-            .map(|page| u64::from(page - 1) / 8 * 4_096)
-            .filter(|start| *start < end)
-            .collect();
+        let named = named_blocks(&main, &fs::read(log).expect("the log"));
         assert!(!named.is_empty(), "the log names blocks of the main file");
         let opened = set_up_with(&case, START, noted_fns(), &no_stops());
         drop(opened.expect("the set-up comes up"));
@@ -5716,6 +5719,65 @@ mod the_set_ups_syncs {
             }
         }
         case.finish(&parts(&second), &[]);
+    }
+
+    #[test]
+    fn a_start_over_a_long_log_leaves_its_blocks_to_the_puts_and_the_copy_begins_behind_the_last() {
+        let case = Case::new("read-back-behind");
+        let opened = set_up_with(&case, START, fns(), &no_stops()).expect("a first start");
+        let at = CompartmentId::of(case.scope());
+        let put = |opened: &Opened, bytes: &[u8]| {
+            let stored = opened.blobs.put(at, bytes);
+            assert_eq!(stored, Ok(ContentHash::of(bytes)));
+        };
+        let large = vec![7; 2_200_000];
+        put(&opened, &large);
+        drop(opened);
+        let [main, log, ..] = files(&case);
+        let word = || {
+            let index = format!("{}-shm", main.display());
+            fs::read(index).expect("the index")[132]
+        };
+        assert_eq!(word(), 1, "the stop leaves an unsynced copy");
+        let named = named_blocks(&main, &fs::read(log).expect("the log"));
+        assert!(named.len() > 4_096, "a long log");
+        let opened = set_up_with(&case, START, noted_fns(), &no_stops());
+        let opened = opened.expect("a second start");
+        let mut read = Vec::new();
+        let mut reads = || {
+            for (_, file, range) in CALLS
+                .take()
+                .iter()
+                .filter(|(call, ..)| *call == "read_range")
+            {
+                assert_eq!(*file, main);
+                assert!(range.end - range.start <= 1 << 18, "{range:?}");
+                read.push(range.clone());
+            }
+            let holds = |start: &&u64| read.iter().filter(|range| range.contains(start)).count();
+            let counts: Vec<_> = named.iter().map(|start| holds(&start)).collect();
+            assert!(counts.iter().all(|count| *count <= 1), "each block once");
+            counts.iter().filter(|count| **count == 0).count()
+        };
+        assert_eq!(reads(), named.len(), "the start reads none of its blocks");
+        let mut puts = 0_u64;
+        loop {
+            put(&opened, &puts.to_be_bytes());
+            puts += 1;
+            let left = reads();
+            assert_eq!(
+                word() == 1,
+                left == 0,
+                "the copy begins behind the last piece"
+            );
+            if left == 0 {
+                break;
+            }
+        }
+        let stored = opened.blobs.get(at, &ContentHash::of(&large));
+        assert!(stored == Ok(Some(large)), "the payload");
+        drop(opened);
+        case.finish(&[], &[]);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::scratch::Scratch;
 use super::{compartment, created, fresh, made_store, numbered, open, synchronous};
 use crate::file::{open_file, sidecar};
 use crate::slices::{AGAIN, LONG, RANGE, SLICE};
+use crate::write::FIRST_USE;
 use crate::{Durability, FsBlobStore};
 
 const LARGE: usize = 2_200_000;
@@ -28,10 +29,11 @@ const HELD: &str = "empty the compartment's log failed: busy error, code 5";
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Call {
     Range { at: u64, length: u64 },
+    Piece { at: u64, length: u64 },
+    Log,
     Main { word: u32, frames: bool, held: bool },
     Full { word: u32, open: usize },
     Cut { word: u32 },
-    Close { word: u32, frames: bool },
 }
 
 thread_local! {
@@ -62,6 +64,12 @@ fn range(_: &File, at: u64, length: u64) -> io::Result<()> {
 fn sync(file: &File) -> io::Result<()> {
     let main = MAIN.with_borrow(Clone::clone);
     if file.metadata()?.ino() != fs::metadata(&main)?.ino() {
+        let log = fs::metadata(sidecar(&main, "-wal"));
+        if log.is_ok_and(|log| {
+            log.len() > 0 && file.metadata().is_ok_and(|file| file.ino() == log.ino())
+        }) {
+            called(Call::Log, "log")?;
+        }
         return file.sync_all();
     }
     let held = PEER.with_borrow(|peer| peer.as_ref().is_some_and(held));
@@ -336,7 +344,7 @@ fn a_copy_runs_from_4096_frames_and_again_from_1024() {
 }
 
 #[test]
-fn the_pass_at_the_bound_and_a_close_sync_the_main_file_and_clear_the_word_first() {
+fn the_pass_at_the_bound_syncs_the_main_file_and_clears_the_word_first() {
     let mut case = Case::new("slices_bound", Durability::Full);
     assert_eq!(case.put(LARGE), Ok(()));
     let long = case.stand();
@@ -348,28 +356,6 @@ fn the_pass_at_the_bound_and_a_close_sync_the_main_file_and_clear_the_word_first
     assert_eq!(calls(), [main_synced(true), Call::Cut { word: 0 }]);
     assert!(case.stand().log < long.log, "the pass cuts the log");
     PEER.set(None);
-    case.store().lock().bound = crate::write::LOG_BOUND;
-    assert_eq!(case.put(LARGE), Ok(()));
-    assert!(case.stand().unsynced(), "a copy again");
-    calls();
-    let main = case.main.clone();
-    let closing = move |event: TraceEvent<'_>| {
-        if let TraceEvent::Close(_) = event {
-            let Stand { word, log, .. } = Stand::of(&main);
-            let frames = log > 32;
-            CALLS.with_borrow_mut(|calls| calls.push(Call::Close { word, frames }));
-        }
-    };
-    let mut state = case.store().lock();
-    let entry = state.open.get_mut(&at()).expect("the compartment is open");
-    let codes = TraceEventCodes::SQLITE_TRACE_CLOSE;
-    let traced = entry.connection.trace_v2(codes, Some(closing));
-    traced.expect("a trace of the close");
-    drop(state);
-    drop(case.store.take());
-    let (word, frames) = (0, true);
-    assert_eq!(calls(), [main_synced(false), Call::Close { word, frames }]);
-    assert!(!sidecar(&case.main, "-wal").exists(), "the last close");
     case.reads_all();
 }
 
@@ -396,8 +382,7 @@ fn a_first_use_that_finds_the_word_gives_up_nothing_and_writes_nothing() {
         assert_eq!(answer, if fails.is_empty() { Ok(()) } else { failed });
         FAILS.set("");
         drop(case.store.take());
-        assert_eq!(case.stand().word, u32::from(!fails.is_empty()), "{name}");
-        plant(&case.main, 1);
+        assert_eq!(case.stand().word, 1, "{name}: the close");
         let sql = "SELECT count(*) FROM blob";
         let marked = peer.query_row(sql, [], |row| row.get::<_, i64>(0));
         assert!(marked.is_ok(), "{name}: a read mark at the log's end");
@@ -632,4 +617,296 @@ fn the_end_of_a_handle_leaves_the_locks_of_the_handle_beside_it() {
     drop(other);
     case.rows.push(row);
     case.reads_all();
+}
+
+fn lay(main: &Path, laid: &[Vec<u8>; 3]) {
+    for (end, bytes) in ["", "-wal", "-shm"].into_iter().zip(laid) {
+        fs::write(sidecar(main, end), bytes).expect("lay a file of the store");
+    }
+}
+
+fn piece(file: &File, at: u64, length: u64) -> io::Result<u64> {
+    let main = MAIN.with_borrow(|main| fs::metadata(main))?;
+    assert_eq!(file.metadata()?.ino(), main.ino(), "the main file");
+    NOW.set(Some(now() + Duration::from_millis(5)));
+    called(Call::Piece { at, length }, "piece").map(|()| length)
+}
+
+impl Case {
+    fn long(name: &str) -> Self {
+        let mut case = Self::new(name, Durability::Full);
+        case.store().lock().threshold = u64::from(u32::MAX);
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        let stand = case.stand();
+        assert!(i64::from(stand.frames) >= LONG, "{name}: {stand:?}");
+        assert_eq!((stand.word, stand.mark), (0, 0), "{name}: no copy");
+        case
+    }
+
+    fn reopened(&mut self, pieces: &[std::ops::Range<u64>]) {
+        drop(self.store.take());
+        let store = self.handle();
+        store.read_behind_puts(self.main.clone(), pieces.to_vec(), piece);
+        let mut state = store.lock();
+        let opened = store.opened(&mut state, at()).expect("the file opens");
+        assert!(opened.is_some(), "the compartment is open");
+        drop(state);
+        self.store = Some(store);
+        self.hook(full(&self.main));
+        calls();
+    }
+
+    fn get(&self) -> Result<(), PortError> {
+        let row = &self.rows[0];
+        let read = self.store().get(at(), &ContentHash::of(row))?;
+        assert_eq!(read.as_ref(), Some(row));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_close_leaves_a_long_log_and_an_unsynced_copy_with_no_sync_and_no_pass() {
+    let first = sized(LONG);
+    for (name, durability, short, copies, stays) in [
+        ("close_long", Durability::Full, 0, false, true),
+        ("close_short", Durability::Full, 1, false, false),
+        ("close_copied", Durability::Full, 0, true, true),
+        ("close_long_nosync", Durability::NoSync, 0, false, false),
+        ("close_short_nosync", Durability::NoSync, 1, false, false),
+    ] {
+        let mut case = Case::new(name, durability);
+        if !copies {
+            case.store().lock().threshold = u64::from(u32::MAX);
+        }
+        let ahead = usize::try_from(case.stand().frames).expect("a count");
+        assert_eq!(case.put(first - 508 * (ahead + short)), Ok(()));
+        let stand = case.stand();
+        let left = LONG - i64::from(short == 1);
+        assert_eq!(i64::from(stand.frames), left, "{name}");
+        let copied = if copies { (1, stand.frames) } else { (0, 0) };
+        assert_eq!((stand.word, stand.mark), copied, "{name}");
+        calls();
+        let laid = bytes(&case.main);
+        drop(case.store.take());
+        assert_eq!(calls(), [], "{name}: no sync of the main file");
+        assert_eq!(sidecar(&case.main, "-wal").exists(), stays, "{name}");
+        assert!(!stays || bytes(&case.main) == laid, "{name}: every byte");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_handle_that_closes_last_behind_the_unsynced_copy_of_another_leaves_the_log() {
+    let mut case = Case::new("close_beside", Durability::Full);
+    let beside = case.handle();
+    let row = ContentHash::of(&case.rows[0]);
+    let read = beside.get(at(), &row);
+    assert_eq!(read, Ok(Some(case.rows[0].clone())), "its first use");
+    assert_eq!(case.put(LARGE), Ok(()));
+    let copied = case.stand();
+    assert!(copied.unsynced(), "{copied:?}");
+    drop(case.store.take());
+    let laid = bytes(&case.main);
+    drop(beside);
+    assert!(bytes(&case.main) == laid, "behind the last close");
+    case.reads_all();
+}
+
+#[test]
+fn a_first_use_of_a_long_log_syncs_it_again_and_leaves_it_to_the_slices() {
+    for (name, killed, puts) in [
+        ("used_closed_put", false, true),
+        ("used_closed_get", false, false),
+        ("used_killed_put", true, true),
+        ("used_killed_get", true, false),
+    ] {
+        let mut case = if killed {
+            let mut case = Case::new(name, Durability::Full);
+            assert_eq!(case.put(LARGE), Ok(()));
+            case
+        } else {
+            Case::long(name)
+        };
+        let laid = bytes(&case.main);
+        let stood = case.stand();
+        assert_eq!(stood.unsynced(), killed, "{name}: {stood:?}");
+        drop(case.store.take());
+        lay(&case.main, &laid);
+        case.reopened(&[]);
+        case.store().arrivals();
+        let used = if puts { case.put(100) } else { Ok(()) };
+        assert_eq!(used, Ok(()), "{name}");
+        assert_eq!(case.get(), Ok(()), "{name}");
+        assert_eq!(calls(), [Call::Log; 2], "{name}: two syncs and no pass");
+        let stand = case.stand();
+        assert_eq!((stand.word, stand.mark), (0, 0), "{name}");
+        assert_eq!(stand.frames > stood.frames, puts, "{name}: a put appends");
+        let [main, log, _] = bytes(&case.main);
+        assert!(main == laid[0], "{name}: the main file's bytes");
+        assert!(log.starts_with(&laid[1]), "{name}: the log's bytes");
+        NOW.set(Some(now() + Duration::from_millis(250)));
+        assert_eq!(case.put(100), Ok(()));
+        let copied = case.stand();
+        assert!(copied.unsynced() && copied.salts == stood.salts, "{name}");
+        assert!(matches!(calls()[..], [Call::Full { word: 1, .. }]));
+        let slices = (0..20).take_while(|_| {
+            assert_eq!(case.put(100), Ok(()));
+            case.stand().word == 1
+        });
+        assert!(slices.count() > 2, "{name}: the slices");
+        let ended = case.stand();
+        assert_eq!((ended.word, ended.mark), (0, ended.frames), "{name}");
+        assert_eq!(case.put(100), Ok(()));
+        assert!(case.stand().salts != stood.salts, "{name}: the log anew");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_first_use_of_a_log_that_a_live_index_counts_as_copied_cuts_it() {
+    let mut case = Case::new("used_copied", Durability::Full);
+    case.store.as_mut().expect("the handle").range = None;
+    for len in [LARGE, 100] {
+        assert_eq!(case.put(len), Ok(()));
+    }
+    let copied = case.stand();
+    assert_eq!((copied.word, copied.mark), (0, copied.frames), "{copied:?}");
+    assert!(i64::from(copied.frames) >= LONG, "{copied:?}");
+    let peer = case.peer();
+    case.reopened(&[]);
+    assert_eq!(case.get(), Ok(()));
+    assert_eq!(calls(), [Call::Log, Call::Cut { word: 0 }]);
+    assert_eq!(case.stand().log, 0, "the pass cuts the log");
+    drop(peer);
+    case.reads_all();
+}
+
+#[test]
+fn a_first_use_of_a_long_log_beside_a_read_is_done_and_a_close_behind_it_keeps_every_byte() {
+    let mut case = Case::long("used_read");
+    let answered = usize::try_from(case.stand().log).expect("a length");
+    assert_eq!(case.put(100), Ok(()));
+    drop(case.store.take());
+    let ahead = bytes(&case.main);
+    assert!(ahead[1].len() > answered, "one commit more");
+    let reader = case.peer();
+    let snapshot = "BEGIN; SELECT count(*) FROM blob";
+    reader.execute_batch(snapshot).expect("a reader's snapshot");
+    case.reopened(&[]);
+    assert_eq!(case.get(), Ok(()), "beside the read");
+    assert_eq!(calls(), [Call::Log; 2], "no pass");
+    drop(reader);
+    drop(case.store.take());
+    let mut laid = bytes(&case.main);
+    assert!(laid[..2] == ahead[..2], "behind the close");
+    assert_eq!(case.stand().word, 0);
+    laid[1].truncate(answered);
+    lay(&case.main, &laid);
+    case.rows.pop();
+    case.reads_all();
+
+    let mut case = Case::long("used_unsynced");
+    drop(case.store.take());
+    let ahead = bytes(&case.main);
+    case.reopened(&[]);
+    FAILS.set("log");
+    let refused = case.put(100).expect_err("the sync of the log fails");
+    assert_eq!(refused.0, PortErrorKind::Unavailable);
+    let fault = case.store().fault().expect("the quarantine");
+    assert_eq!(fault.step, FIRST_USE[1]);
+    FAILS.set("");
+    drop(case.store.take());
+    assert!(bytes(&case.main)[..2] == ahead[..2], "behind the close");
+    case.reads_all();
+}
+
+#[test]
+fn a_long_log_that_does_not_stand_as_it_was_written_is_refused_with_its_bytes_kept() {
+    for (name, step) in [
+        ("refused_index", FIRST_USE[2]),
+        ("refused_block", FIRST_USE[3]),
+        ("refused_commit", FIRST_USE[4]),
+    ] {
+        let mut case = Case::long(name);
+        let end = usize::try_from(case.stand().log).expect("a length");
+        for _ in 0..3 {
+            assert_eq!(case.put(100), Ok(()));
+        }
+        drop(case.store.take());
+        let peer = (name == "refused_index").then(|| case.peer());
+        let mut log = fs::read(sidecar(&case.main, "-wal")).expect("the log");
+        match name {
+            "refused_block" => log[..4_096].fill(0),
+            "refused_commit" => log[end + 100] ^= 1,
+            _ => log[1_000] ^= 1,
+        }
+        fs::write(sidecar(&case.main, "-wal"), log).expect("lay the log");
+        let ahead = bytes(&case.main);
+        case.reopened(&[]);
+        for answer in [case.get(), case.store().put(at(), b"new").map(drop)] {
+            let kind = answer.map_err(|error| error.kind());
+            assert_eq!(kind, Err(PortErrorKind::Unavailable), "{name}");
+        }
+        let fault = case.store().fault().map(|fault| fault.step);
+        assert_eq!(fault, Some(step), "{name}");
+        assert_eq!(calls(), [], "{name}: no sync and no pass");
+        drop(case.store.take());
+        drop(peer);
+        assert!(bytes(&case.main)[..2] == ahead[..2], "{name}");
+        case.dir.finish();
+    }
+}
+
+#[test]
+fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last() {
+    let ends = [8_192, 8_192 + RANGE, 8_192 + 2 * RANGE];
+    let pieces = [
+        0..4_096,
+        ends[0]..ends[1],
+        ends[1]..ends[2],
+        ends[2]..ends[2] + 4_096,
+    ];
+    let read = |at, length| Call::Piece { at, length };
+    let (one, two) = (read(0, 4_096), read(8_192, RANGE));
+    for name in ["pieces", "pieces_failed", "pieces_bound"] {
+        let mut case = Case::long(name);
+        case.reopened(&pieces);
+        assert_eq!(case.get(), Ok(()), "{name}");
+        assert_eq!(calls(), [Call::Log; 2], "{name}: a first use reads none");
+        if name == "pieces_failed" {
+            FAILS.set("piece");
+            assert_eq!(case.put(100), Ok(()), "{name}");
+            let ran = calls();
+            assert_eq!(ran[0], one, "{name}: {ran:?}");
+            assert!(matches!(ran[1..], [Call::Full { word: 1, .. }]), "{ran:?}");
+            assert_eq!(case.store().fault(), None, "{name}");
+            FAILS.set("");
+            case.reads_all();
+            continue;
+        }
+        assert_eq!(case.put(100), Ok(()));
+        assert_eq!(calls(), [one, two], "{name}: 10 ms at 5 ms a piece");
+        let stand = case.stand();
+        assert_eq!((stand.word, stand.mark), (0, 0), "{name}: no copy");
+        if name == "pieces_bound" {
+            case.store().lock().bound = stand.log;
+            assert_eq!(case.put(100), Ok(()));
+            assert_eq!(calls(), [Call::Cut { word: 0 }], "{name}");
+            assert!(case.stand().log < stand.log, "the pass cuts the log");
+            assert_eq!(case.put(100), Ok(()));
+            assert_eq!(calls(), [], "{name}: the pieces are dropped");
+            case.reads_all();
+            continue;
+        }
+        let repeat = case.store().put(at(), &case.rows[0]);
+        assert_eq!(repeat, Ok(ContentHash::of(&case.rows[0])));
+        assert_eq!(calls(), [], "a repeat commits nothing");
+        assert_eq!(case.put(100), Ok(()));
+        let ran = calls();
+        let last = [read(8_192 + RANGE, RANGE), read(8_192 + 2 * RANGE, 4_096)];
+        assert_eq!(ran[..2], last, "{ran:?}");
+        assert!(matches!(ran[2..], [Call::Full { word: 1, .. }]), "{ran:?}");
+        assert!(case.stand().unsynced(), "the copy behind the last piece");
+        case.reads_all();
+    }
 }

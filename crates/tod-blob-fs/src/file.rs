@@ -311,6 +311,8 @@ impl FsBlobStore {
             compartment,
             Compartment {
                 slices: None,
+                named: state.named.remove(&self.path(compartment)),
+                durability: self.durability,
                 path: self.path(compartment),
                 connection,
                 synced: false,

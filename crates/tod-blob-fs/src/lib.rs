@@ -149,7 +149,9 @@
 //! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
 //! A long pass copies the log frames at `synchronous=OFF`. An index word records whether a log copy is awaiting sync.
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
-//! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, the index word exceeds zero, or `long` reports at least `LONG` uncopied WAL frames.
+//! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
 //! # Errors and the quarantine
@@ -266,6 +268,7 @@ use rusqlite::Connection;
 use tod_core::records::CompartmentId;
 
 pub use error::{ErrorClass, Fault, OpenError};
+pub use slices::LONG as LONG_LOG;
 
 /// How a store syncs a put, fixed at `create` in the marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +290,8 @@ impl Durability {
 
 /// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
+
+pub type ReadRange = fn(&File, u64, u64) -> std::io::Result<u64>;
 
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
 /// opens its file. One mutex guards the handle's compartments, so calls on one handle run one at a time across its
@@ -318,10 +323,13 @@ struct State {
     bound: u64,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
+    named: BTreeMap<PathBuf, slices::Named>,
 }
 
 struct Compartment {
     slices: Option<slices::Slices>,
+    named: Option<slices::Named>,
+    durability: Durability,
     path: PathBuf,
     connection: Connection,
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
@@ -370,6 +378,7 @@ impl FsBlobStore {
                 threshold: write::THRESHOLD,
                 bound: write::LOG_BOUND,
                 noted: None,
+                named: BTreeMap::new(),
             }),
         }
     }

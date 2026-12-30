@@ -579,9 +579,12 @@ fn judge_with(
     }
     // Closing a descriptor drops the process's record locks on that file, so `read_named_blocks` runs before
     // `open_stores`.
-    stores::read_named_blocks(&advised, fns.read_range);
+    let named = stores::read_named_blocks(&advised, fns.read_range);
     let opened =
         open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
+    for (main, pieces) in named {
+        opened.blobs.read_behind_puts(main, pieces, fns.read_range);
+    }
     if let Some(fault) = opened.blobs.root_fault() {
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));

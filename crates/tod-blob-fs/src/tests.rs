@@ -7362,13 +7362,14 @@ mod first_use {
             #[test]
             fn with_no_drop_the_long_log_answers_ok() {
                 let (watched, payloads) = long("with_no_drop_the_long_log_answers_ok", 434);
+                let kept = files(&watched.path);
                 watched.arm(|| {});
                 let last = payloads[3].as_slice();
                 assert_eq!(
                     watched.store.put(watched.at, last),
                     Ok(ContentHash::of(last))
                 );
-                assert_eq!(log_len(&watched.path), 0, "the first use empties the log");
+                assert!(files(&watched.path) == kept, "the first use leaves the log");
                 let Watched {
                     dir,
                     root,
@@ -10825,6 +10826,8 @@ mod first_use {
                 assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
                 let entry = crate::Compartment {
                     slices: None,
+                    named: None,
+                    durability: Durability::Full,
                     path: std::path::PathBuf::new(),
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,

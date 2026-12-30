@@ -151,6 +151,7 @@ impl FsBlobStore {
         }
         let length = entry.share.as_ref().map_or(0, |share| share.log_length());
         if length >= bound {
+            entry.named = None;
             entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => {}
@@ -202,7 +203,7 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         let ended = entry.slices.is_some();
-        if ended && self.slice(entry)? {
+        if (ended && self.slice(entry)?) || self.pieces_left(entry).is_some() {
             return Ok(());
         }
         let full = self.durability == Durability::Full;
@@ -256,9 +257,19 @@ impl FsBlobStore {
             return Err(busy(EMPTY).usable());
         }
         let step = if held {
-            let index = || entry.share.as_ref()?.header(&named);
-            rewrite(&entry.connection, &log, index, sync, failed)
-                .and_then(|()| empty(&mut entry.connection, entry.wait))
+            let mut uncopied = 0;
+            let index = || {
+                let header = entry.share.as_ref()?.header(&named)?;
+                let words = header.as_chunks::<4>().0;
+                let count = |at: usize| i64::from(u32::from_ne_bytes(words[at / 4]));
+                uncopied = count(16) - count(96);
+                Some(header)
+            };
+            let written = rewrite(&entry.connection, &log, index, sync, failed);
+            written.and_then(|()| match uncopied >= LONG {
+                true => Ok(()),
+                false => empty(&mut entry.connection, entry.wait),
+            })
         } else {
             Ok(())
         };
@@ -356,6 +367,10 @@ fn copy(
             Err(error)
         }
     })
+}
+
+pub(crate) fn long(connection: &Connection) -> bool {
+    matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark >= LONG)
 }
 
 pub(crate) fn busy_class(error: &rusqlite::Error) -> bool {
