@@ -5,6 +5,7 @@ mod comparison_part;
 mod comparison {
     use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
 
     use serde_json::{Value, json};
     use tod_sim::comparison::arm::{Decision, Record, exact, grouped};
@@ -12,12 +13,18 @@ mod comparison {
     use tod_sim::comparison::labels::Severity::{S1, S2};
     use tod_sim::comparison::marks::{Export, Marks, export};
     use tod_sim::comparison::scores::{Scores, scores};
-    use tod_sim::comparison::set::{Event, Part, Refusal, read};
+    use tod_sim::comparison::set::{Event, Part, Refusal, files, read};
 
     use crate::comparison_part::{Laid, development, hash, put};
 
     fn part(laid: &Laid) -> Part {
         read(&laid.files(), None).expect("a sound part")
+    }
+
+    fn fixture() -> Part {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
+        read(&files(&root).expect("the fixture reads"), None).expect("a whole part")
     }
 
     /// `new+40=lease` answers `new` after 40 ms with the cause `lease`, and an event past the last word reads `none`.
@@ -223,14 +230,18 @@ mod comparison {
 
     #[test]
     fn the_export_has_equal_bytes_for_every_order_of_the_arms_and_passes() {
-        let part = part(&development());
-        let [a, b] = rule_arms(&part);
         let one = "new=lease quiet none new=lease new none none none new=clock";
+        every_order_gives_equal_bytes(&part(&development()), one);
+        every_order_gives_equal_bytes(&fixture(), &format!("{one} new"));
+    }
+
+    fn every_order_gives_equal_bytes(part: &Part, one: &str) {
+        let [a, b] = rule_arms(part);
         let two = "quiet new none new=clock none none none none new=clock";
-        let passes = [a, b, answers(&part, one), answers(&part, two)];
+        let passes = [a, b, answers(part, one), answers(part, two)];
         let read = |order: [usize; 4]| {
             let arms = order.map(|nth| &*passes[nth]);
-            texts(&export(&part, &arms).expect("an export"))
+            texts(&export(part, &arms).expect("an export"))
         };
         let both = read([0, 1, 2, 3]);
         let orders = (0..256).map(|nth| [nth / 64, nth / 16 % 4, nth / 4 % 4, nth % 4]);
@@ -398,17 +409,18 @@ mod comparison {
 
     #[test]
     fn each_mark_left_out_and_each_word_outside_the_form_is_refused() {
-        let part = part(&development());
-        let records = answers(&part, "new=lease");
-        let export = export(&part, &[&records]).expect("an export");
-        let sound = marked(&export, |_, _| true);
-        for nth in 0..4 {
-            let [mut third, mut mark, mut less] = [(); 3].map(|()| sound.clone());
-            third["marks"][nth]["family"] = json!("c");
-            mark["marks"][nth]["mark"] = json!("c");
-            less["marks"].as_array_mut().expect("a list").remove(nth);
-            let read = |marks| intake(&export, &marks).expect_err("a refusal").word;
-            assert_eq!([third, mark, less].map(read), ["marks", "marks", "missing"]);
+        for part in [part(&development()), fixture()] {
+            let records = answers(&part, "new=lease");
+            let export = export(&part, &[&records]).expect("an export");
+            let sound = marked(&export, |_, _| true);
+            for nth in 0..4 {
+                let [mut third, mut mark, mut less] = [(); 3].map(|()| sound.clone());
+                third["marks"][nth]["family"] = json!("c");
+                mark["marks"][nth]["mark"] = json!("c");
+                less["marks"].as_array_mut().expect("a list").remove(nth);
+                let read = |marks| intake(&export, &marks).expect_err("a refusal").word;
+                assert_eq!([third, mark, less].map(read), ["marks", "marks", "missing"]);
+            }
         }
     }
 
