@@ -1,4 +1,6 @@
 //! `Paired::new` counts subsets of `differences` by sum: `low` counts nonpositive sums, and `high` counts nonnegative sums.
+//! See `docs/decisions/697-the-comparison-prints-one-table-and-reads-it-behind-a-gate.md` for the decision on the
+//! paired counts.
 
 use std::collections::BTreeMap;
 
@@ -44,20 +46,28 @@ fn low(differences: &[i64], shift: i64) -> u64 {
 }
 
 pub fn is_rare(count: u64, units: usize) -> bool {
-    40 * u128::from(count) <= 1 << units
+    40 * u128::from(count) <= 1 << units.min(127)
 }
 
 fn low_end(differences: &[i64]) -> Option<i64> {
     let n = differences.len();
-    let shifts = Vec::from_iter(*differences.iter().min()?..=*differences.iter().max()?);
-    let rare = shifts.partition_point(|shift| is_rare(low(differences, *shift), n));
-    (n >= LEAST_UNITS).then(|| shifts[rare])
+    let least = differences.iter().min().filter(|_| n >= LEAST_UNITS);
+    let (mut least, mut most) = (*least?, *differences.iter().max()?);
+    while least < most {
+        let middle = (least + most).div_euclid(2);
+        match is_rare(low(differences, middle), n) {
+            true => least = middle + 1,
+            false => most = middle,
+        }
+    }
+    Some(least)
 }
 
 impl Paired {
-    pub fn new(differences: &[i64]) -> Result<Self, Refusal> {
+    pub fn new(differences: &[i32]) -> Result<Self, Refusal> {
         let n = differences.len();
         rule(n <= MOST_UNITS, "units", n)?;
+        let differences: &Vec<i64> = &differences.iter().map(|one| i64::from(*one)).collect();
         let negated: Vec<i64> = differences.iter().map(|one| -one).collect();
         let hi = low_end(&negated).map(|shift| -shift);
         Ok(Self {

@@ -1,4 +1,6 @@
 //! `Run::lines` writes the lines of a run, and `gate` gives the first condition that keeps its reading back.
+//! See `docs/decisions/697-the-comparison-prints-one-table-and-reads-it-behind-a-gate.md` for the decision on the
+//! comparison table and its reading gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
@@ -12,7 +14,7 @@ use super::marks::{Export, Marks, export};
 use super::paired::{Cell, LEAST_UNITS, Paired, is_rare, ratio_holds};
 use super::reports::Root;
 use super::scores::{Outcome, Row, Score, Scores, scores};
-use super::set::{Freeze, Part, PartWord, Refusal, digest, rule, shape};
+use super::set::{Freeze, Part, PartWord, Refusal, digest, refusal, rule, shape};
 
 const INPUTS: &str = "inputs";
 const NOT_CONCLUSIVE: &str = "not conclusive";
@@ -90,17 +92,16 @@ pub fn review_minutes<'a>(scores: &Scores<'a>, marks: Option<&Marks>, each: &Min
     let of_flake = |row: &&Row<'_>| row.label.made == Some(Made::Flake);
     let flakes = reports.clone().filter(of_flake).count() as i64;
     let mut units = BTreeMap::from([("flake", flakes * i64::from(each.r#false))]);
-    let minutes = |(earlier, row)| match marks.and_then(|marks| marks.supported(row)) {
-        _ if earlier > 0 => each.redundant,
-        None => each.useful,
-        Some(true) => each.supported,
-        Some(false) => each.unsupported,
+    let first = |row: &Row<'_>| match marks.and_then(|marks| marks.supported(row)) {
+        None => i64::from(each.useful),
+        Some(true) => i64::from(each.supported),
+        Some(false) => i64::from(each.unsupported),
     };
     for one in &scores.defects {
         let own = reports.clone().filter(|row| row.label.names(one.defect));
-        let own = own.enumerate().map(minutes).map(i64::from);
+        let later = own.skip(1).count() as i64 * i64::from(each.redundant);
         *units.entry(&one.defect.family).or_default() += match one.outcome {
-            Outcome::Found => own.sum(),
+            Outcome::Found => one.first_report.as_ref().map_or(0, first) + later,
             Outcome::Late | Outcome::Missed => i64::from(each.missed),
         };
     }
@@ -268,7 +269,7 @@ struct Tally<'a> {
 
 pub struct Run<'a> {
     part: &'a Part,
-    inputs: &'a Inputs,
+    inputs: Inputs,
     rule: Rule,
     arms: Vec<Option<Pass>>,
 }
@@ -281,17 +282,24 @@ pub struct Lines {
 
 impl<'a> Run<'a> {
     /// `passes` contains C1, C2, D1, and D2 in order. `new` computes the A and B records from `part`.
-    pub fn new(dev: &Part, part: &'a Part, inputs: &'a Inputs, passes: [Option<Pass>; 4]) -> Self {
+    pub fn new(
+        dev: &Part,
+        part: &'a Part,
+        inputs: &[u8],
+        passes: [Option<Pass>; 4],
+    ) -> Result<Self, Refusal> {
+        rule(dev.manifest.part == PartWord::Dev, "part", "development")?;
+        let inputs = Inputs::read(part, inputs)?;
         let events = &part.manifest.events;
         let rules = [exact(events), grouped(events, &part.evidence)];
         let rules = rules.map(|records| (records, Root::default()));
         let rules = rules.map(|(records, root)| Some(Pass { records, root }));
-        Self {
+        Ok(Self {
             part,
             inputs,
             rule: stronger(dev),
             arms: rules.into_iter().chain(passes).collect(),
-        }
+        })
     }
 
     pub fn export(&self) -> Result<Export<'_>, Refusal> {
@@ -320,7 +328,7 @@ impl<'a> Run<'a> {
             root,
             figures: Figures {
                 defects: defects.len(),
-                found: outcome(Outcome::Found),
+                found: scores.recall(),
                 late: outcome(Outcome::Late),
                 missed: outcome(Outcome::Missed),
                 accepted: Cell::or(accepted, "none"),
@@ -354,14 +362,16 @@ impl<'a> Run<'a> {
     fn facts(&self, of_rule: &Tally<'_>, own: &Tally<'_>, is_d: bool) -> Result<Facts, Refusal> {
         let (critical, bar) = (&self.inputs.critical, &self.inputs.bar);
         let units = of_rule.units.iter();
-        let differences: Vec<i64> = units.map(|(unit, rule)| rule - own.units[unit]).collect();
+        let differences = units.map(|(unit, rule)| i32::try_from(rule - own.units[unit]));
+        let differences: Result<Vec<_>, _> = differences.collect();
+        let differences = differences.map_err(|_| refusal("overflow", "minutes"))?;
         let critical_misses = own.scores.new_critical_misses(critical, &of_rule.scores);
-        let minutes = [own, of_rule].map(|tally| tally.figures.minutes);
+        let minutes = [own, of_rule].map(|tally| tally.units.values().sum());
         Ok(Facts {
             is_d,
             capped: own.root.capped,
             critical_miss: !critical_misses.is_empty(),
-            lower_recall: own.figures.found < of_rule.figures.found,
+            lower_recall: own.scores.recall() < of_rule.scores.recall(),
             on_miss: bar.on_miss,
             paired: Paired::new(&differences)?,
             ratio_holds: ratio_holds(bar.ratio_per_mille, minutes),
@@ -377,7 +387,8 @@ impl<'a> Run<'a> {
         let mut lines = Lines::default();
         lines.public += &part_line(self.part);
         let mut tallies = Vec::new();
-        for ((arm, nth), slot) in arms().take(if marks.is_some() { 6 } else { 2 }) {
+        let is_told = |((_, nth), _): &((_, usize), _)| marks.is_some() || *nth == 0;
+        for ((arm, nth), slot) in arms().take_while(is_told) {
             let own = slot.as_ref().map(|pass| self.tally(read.as_ref(), pass));
             let (own, pass) = (own.transpose()?, (nth > 0).then_some(nth));
             let figures = Cell::or(own.as_ref().map(|own| &own.figures), NOT_RUN);
@@ -391,7 +402,7 @@ impl<'a> Run<'a> {
 
         let mut readings = [None; 2];
         for ((arm, pass), own) in iter::zip(ARMS, &tallies).filter(|((arm, _), _)| *arm == x) {
-            if let (Some(of_rule), Some(own)) = (&tallies[self.rule as usize], own) {
+            if let (Some(of_rule), Some(own)) = (&tallies[usize::from(self.rule == Rule::B)], own) {
                 let facts = self.facts(of_rule, own, x == "D")?;
                 lines.public += &line(&PairLine {
                     arm,
@@ -403,7 +414,7 @@ impl<'a> Run<'a> {
                 readings[pass - 1] = Some(pass_reading(&facts));
             }
         }
-        if let Some(word) = gate(self.part, Some(self.inputs), self.rule, ran(x)) {
+        if let Some(word) = gate(self.part, Some(&self.inputs), self.rule, ran(x)) {
             lines.public += &format!("none {word}\n");
         } else if let (Some(freeze), Some(marks)) = (&self.part.freeze, marks) {
             lines.public += &line(&ReadingLine {
