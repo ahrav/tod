@@ -87,11 +87,12 @@ hold stands, and the scope's next run start settles a dead one as landed.
   since a hold can settle below its amount.
 - **A project that the laid root does not hold cannot be carried ahead of that start.** A copy taken ahead of the gain of a
   project has no scope for it, and the word ends with `the root holds no project of that name`. A start that names the
-  project gains it at a spend of 0, and until its line is carried its calls count from 0 under its whole share.
+  project gains it at a spend of 0. The order there is: pause, start, stop, carry, resume. A paused root makes no call while
+  its projects are gained and counted from 0: the gain of a start reads no pause, and the loop of a paused store takes
+  deliveries in and claims no task. The start waits for `paused=yes`, and the resume waits until the last carry has ended at
+  status 0.
 - **A root's spend that is carried first can refuse that gain,** since the gain asks that the shares with what the root settled
-  and holds sum to at most the cap. So the gain goes ahead of every carry there. The root is paused, and only behind
-  `paused=yes` does a start gain the project. The unit is then stopped, each line is carried, the root's among them, and the
-  resume waits until the last carry has ended at status 0.
+  and holds sum to at most the cap. So the gain goes ahead of every carry there, the root's among them.
 - **That gain passes only where the shares fit beside what the laid root itself settled and holds.** Where they do not, the
   operator stops, and whoever owns the deployment can name a higher cap for the gain. A second cap word sets it back once
   the project stands, ahead of a carry that would stand above it. It takes a figure at or above the root's spend with its
@@ -186,10 +187,11 @@ line of the road can name a path of the root, as landed.
 ## Limits
 
 - **The figure is typed.** The word knows no other root, and a carry above the true spend stands. For the root the cap word is
-  the way back. For a project no word is, since a share does not move.
-- **Ahead of the laid root's first start the same copy, laid again, takes a carry back,** that of a project too, where the copy
-  holds the project. It also takes back the pause, each cancel and each other `tod spend` said on the laid root, so each is
-  said again. Behind a start it loses what arrived since.
+  the way back. For a project it is a copy of the stopped root, taken ahead of the carry and laid again ahead of the next
+  start, since no word lowers a project's spend and no share moves.
+- **Ahead of the laid root's first start the copy that it was laid from serves as that copy,** where it holds the project. It
+  also takes back the pause, each cancel and each other `tod spend` said on the laid root, so each is said again. Behind a
+  start it loses what arrived since.
 - **Where the replaced root does not open, a carry is as old as the figure that it is typed from.** Such a root prints no
   `spend` line, and the deployment's record can hold an older one or none. The laid root then lacks what was charged since
   that line, and the cap bounds the two roots up to its time alone. A missing line is no spend of 0. The root stays paused
@@ -392,7 +394,7 @@ In `665-tod-status-prints-each-scope-s-spend-and-a-dead-call-s-charg.md`:
 - "No command settles a hold." It stands.
 - "Over calls that ended answered, cut by a stop and cut by a kill the two are equal to the unit once a start has settled the
   last." It holds of a row that no carry raised.
-- "The sums still differ in five cases:" A raise by a carry is a sixth. The row stands above the record by it.
+- "The sums still differ in six cases:" A raise by a carry is a seventh. The row stands above the record by it.
 
 ## The runbook's sentences that the words end, and the steps where a word enters
 
@@ -446,3 +448,8 @@ This change edits no page. The later ticket of the pages takes these.
   and that root has to be stopped.
 - `README.md`: the last entry of the list, "No page holds this state: the service's health document reads `healthy`, and the
   service writes no report." It stands. The way on at a cap is the cap word and a start with the new value.
+
+## The ruling
+
+The decision panel ruled on 30 December 2026 that the form is admitted as built: both words with their notes, the carry
+that only raises, and the two refusals of the cap.
