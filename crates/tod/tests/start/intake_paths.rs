@@ -2140,3 +2140,33 @@ fn a_spend_word_raises_no_store_so_a_carry_below_form_level_3_is_refused_whole()
     assert_eq!(service.scope("triage").budget.cap().billionths(), CAP + 1);
     service.finish();
 }
+
+#[test]
+fn a_spend_word_holds_the_root_s_lease_at_each_reading_of_the_store_s_clock() {
+    let service = Service::new("paths-spend-lease");
+    service.served("fixed", BOTH, Vec::new());
+    let data = service.case.layout().data().to_path_buf();
+    let lease = tod::stores::lock(&data).expect("a stopped root's lease");
+    let mut opened = tod::serve::wire::judged(&data, lease).expect("a sound root");
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (own, kept, host) = (data.clone(), Arc::clone(&read), service.clock.host());
+    let stores = tod::stores::open_as_found_on(
+        &data,
+        Arc::new(move || {
+            let held = matches!(tod::stores::lock(&own), Err(tod::stores::Unlocked::Held));
+            kept.lock().expect("the readings").push(held);
+            host()
+        }),
+    );
+    opened.records = Arc::new(stores.expect("the stores").records);
+    read.lock().expect("the readings").clear();
+    let answer = tod::serve::spend::write(opened, &tod::cli::SpendAct::Carry(5, None));
+    assert!(answer.is_ok_and(|line| line.ends_with("written=yes")));
+    let read = std::mem::take(&mut *read.lock().expect("the readings"));
+    assert!(
+        !read.is_empty() && read.iter().all(|held| *held),
+        "{read:?}"
+    );
+    drop(tod::stores::lock(&data).expect("the lease is free behind the word"));
+    service.finish();
+}

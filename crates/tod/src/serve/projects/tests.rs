@@ -1248,3 +1248,81 @@ fn two_stored_projects_of_one_name_end_each_spend_word_ahead_of_its_text() {
     replace_scope(&root, second);
     root.reads_none(&[named(10, A.0), carry(9), cap(150)], "one name");
 }
+
+#[test]
+fn a_carry_takes_the_project_whose_name_is_equal_in_each_byte() {
+    let root = Root::new();
+    let own = [("acme/Alpha", 7), ("acme/alpha", 9)];
+    assert_eq!(root.gain(&own.map(|(name, _)| (name, 30))).0, Ok(()));
+    for (name, figure) in own {
+        assert!(root.says(&named(figure, name)).is_ok(), "{name}");
+    }
+    for (name, figure) in own {
+        let row = root.row(&Key::Spend(root.project(name).0.id));
+        let Some(Record::Spend(row)) = row.map(Versioned::into_record) else {
+            panic!("no spend of {name}");
+        };
+        assert_eq!(row.settled, cost(figure), "{name}");
+    }
+    let before = root.rows();
+    let unnamed = "the root holds no project of that name";
+    let answer = root.says(&named(20, "acme/ALPHA"));
+    assert_eq!(answer, Err(unnamed.to_owned()));
+    assert_eq!(root.rows(), before);
+}
+
+#[test]
+fn a_cap_is_held_to_the_shares_of_all_eight_projects() {
+    let root = Root::new();
+    let names: Vec<String> = (0..8).map(|at| format!("acme/p{at}")).collect();
+    let shares: Vec<_> = names.iter().map(String::as_str).zip(1..).collect();
+    assert_eq!(root.gain(&shares).0, Ok(()));
+    let below = "the cap 35 is below the sum of the stored projects' shares, 36";
+    assert_eq!(root.says(&cap(35)), Err(below.to_owned()));
+    assert!(root.says(&cap(36)).is_ok(), "the sum itself");
+}
+
+#[test]
+fn a_member_that_moves_ahead_of_any_read_of_a_spend_word_stands_behind_the_word() {
+    fn moves(records: &InMemoryRecordStore, key: &Key) {
+        let row = records.get(key).expect("a read").expect("a row");
+        let at = Expect::Version(row.version());
+        let mut record = row.into_record();
+        match &mut record {
+            Record::Spend(row) => row.settled = cost(70),
+            Record::Scope(scope) => {
+                scope.goal_version = scope.goal_version.successor().expect("a version");
+            }
+            other => panic!("{other:?}"),
+        }
+        let put = Transaction::new().put(record, at);
+        records.commit(put).expect("the row moves");
+    }
+    for word in [carry(9), cap(150)] {
+        let said = |at| {
+            let root = Root::new();
+            root.spend(5, 1);
+            let goal = root.root().goal_version.successor();
+            let of_cap = matches!(word, SpendAct::Cap(_));
+            let keys = [Key::Spend(root.id), Key::Scope(root.id)];
+            let key = keys[usize::from(of_cap)].clone();
+            let act = Box::new(move |records: &InMemoryRecordStore| moves(records, &key));
+            let (_, calls) = root.said(&word, (Method::Get, at, Grant::Proceed), Some(act));
+            let row = root.row(&keys[0]).map(Versioned::into_record);
+            let Some(Record::Spend(row)) = row else {
+                panic!("no spend");
+            };
+            let stands = if of_cap {
+                Some(root.root().goal_version) == goal
+            } else {
+                row.settled == cost(70)
+            };
+            (stands, calls)
+        };
+        let (moved, calls) = said(0);
+        assert!(!moved && calls > 0, "{word:?} with no move");
+        for at in 1..=calls {
+            assert!(said(at).0, "{word:?}: a move ahead of read {at}");
+        }
+    }
+}
