@@ -61,6 +61,7 @@ const PROJECTS: &str = "TOD_TRANSFER_PROJECTS";
 const INTAKE_PATH: &str = "TOD_TRANSFER_PATH";
 const UNIT: &str = "TOD_TRANSFER_UNIT";
 const WRAP: &str = "TOD_TRANSFER_WRAP";
+const QUERY: &str = "TOD_TRANSFER_QUERY";
 const CALLS: usize = 2;
 const ANSWER: &str = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":5}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
@@ -109,7 +110,7 @@ fn role() {
         "serve" => serve(&side),
         "send" => send(&side),
         "health" => shown(&side, "/v1/health"),
-        "reports" => shown(&side, "/v1/reports"),
+        "reports" => shown(&side, &reports_path()),
         "word" => word(&side),
         "rows" => rows(),
         _ => 2,
@@ -341,6 +342,13 @@ fn send(side: &Path) -> i32 {
     }
     println!("sender: acknowledged={taken} unread={unread} other={other}");
     0
+}
+
+fn reports_path() -> String {
+    match std::env::var(QUERY) {
+        Ok(query) if !query.is_empty() => format!("/v1/reports?{query}"),
+        _ => "/v1/reports".to_owned(),
+    }
 }
 
 fn shown(side: &Path, path: &str) -> i32 {
