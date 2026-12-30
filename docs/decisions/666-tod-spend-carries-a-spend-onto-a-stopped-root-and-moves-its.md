@@ -79,7 +79,8 @@ hold stands, and the scope's next run start settles a dead one as landed.
   project gains it at a spend of 0. Its line is then carried on the stopped root behind that start, and until then its calls
   count from 0 under its whole share.
 - **A root's spend that is carried first can refuse that gain.** The gain asks that the shares with what the root settled and
-  holds sum to at most the cap. The operator then raises the cap, or gains the project ahead of the root's carry.
+  holds sum to at most the cap. The operator then raises the cap. Or the project is gained ahead of the root's carry,
+  with the root paused until both carries are said, since the root's calls too count from the copy's figure until then.
 
 ## The cap
 
@@ -118,7 +119,7 @@ tod spend v1: cap from <old> to <new>
 | `scope`, `compartment` | those of the scope row that the act writes for |
 | `created_at` | the store's time that the act read |
 
-The two texts are the first that a word of the binary stores in a note that is no alert's. The kernel's other notes that are
+The two texts are the first that an operator's word stores in a note that is no alert's. The kernel's other notes that are
 no alert's hold a kept read, which opens with `tod kept read v1`, a tool call's command or a question's text. No production
 code put a `Key::Spend` into a note ahead of the carry. No record gains or loses a field and no kind is added.
 
@@ -201,8 +202,8 @@ In `71-the-command-line-its-exit-statuses-and-its-lines.md`:
 
 In `71-the-binary-wires-four-in-memory-ports-beside-the-two-stores.md`:
 
-- "No command mints an id or opens the spool". It holds of the four operator commands. The word mints a note's id from the
-  store's clock and the text, with no draw, and the judgment that it runs opens the spool.
+- "No command mints an id or opens the spool". The word mints a note's id from the store's clock and the text, with no draw,
+  and the judgment that it runs opens the spool.
 
 In `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`:
 
