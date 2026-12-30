@@ -838,7 +838,10 @@ configured root see also "What was measured" of `a-first-configured-start-on-a-f
 time was not played.
 
 **The carry of the spend,** on a configured root behind the last cancel, only where the list of the cancels is complete, and
-with the store paused throughout (each word played once, this order not):
+with the store paused throughout, from the laying on. Where the root was laid with no pause, say it on the stopped root ahead
+of its first start: `env -u TOD_FRONT_FOR tod pause "${data:?}"`. (Outside plays, once each and each at its good end: pause,
+start, stop, carry and resume in this order in units, on a root laid by hand and without the copy of act 2; and that copy
+apart, on a paused root.)
 
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again by row 3 of "The refusal lines"
    of `a-first-configured-start-on-a-fresh-root.md`, with no start behind it.
@@ -869,7 +872,8 @@ with the store paused throughout (each word played once, this order not):
   one.
 - **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
   word that was killed had written with no line in 22 of 25 tries on one host.
-- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.
+- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry, but only where
+  no word of this step wrote for it. Else the figure was typed too high, and `was_billionths` of the word that wrote tells it.
 - **Any other end:** stop, with the store paused, and hand over the carries as act 4 has it.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
