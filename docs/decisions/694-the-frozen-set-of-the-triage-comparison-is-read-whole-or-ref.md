@@ -201,8 +201,8 @@ a hash.
 The case writes each file under a new name beside its place, syncs it and renames it over its place. So the laid manifest
 stays whole until the new one takes its place, also where a write fails or the run is stopped, and a file outside the part
 that shares its bytes with one of the part by a hard link keeps them. The swap is whole for one file and not for the part.
-A name that a stopped run leaves is `stray` at the next run, and the hands take it away. No directory is synced, so a loss
-of power is outside this promise.
+A name that a stopped run leaves is `stray` at the next run, or an I/O error that names it where it holds more than 65,536
+bytes, and the hands take it away. No directory is synced, so a loss of power is outside this promise.
 
 ## What stands in public
 
