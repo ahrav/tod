@@ -5535,6 +5535,35 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn a_path_word_is_read_to_each_byte_of_a_whole_line_and_under_the_lock() {
+            let (sender, beta) = (Sender::new(), headed(Some("beta")));
+            sender.file("a.json", b"a");
+            let kept = |record: &str, word: &str, text: &str| {
+                sender.place_record(record.as_bytes(), 0o600);
+                let found = sender.pass_to(Some(word), 0, taken);
+                assert_eq!(found, unrun(text), "{record:?} under {word}");
+                assert_eq!(sender.recorded(), record);
+            };
+            for word in ["betb", "aeta"] {
+                kept(&beta, word, "the record is another path's");
+            }
+            for path in ["beta ", " beta", "beta\t", "beta\r"] {
+                kept(&headed(Some(path)), "beta", "the record did not read");
+            }
+            sender.place_record(b"", 0o600);
+            let lock = File::open(sender.record()).expect("the record");
+            lock.try_lock().expect("another pass's lock");
+            kept("", "beta", "another pass holds the record");
+            drop(lock);
+            sender.place_record(beta.trim_end().as_bytes(), 0o600);
+            let found = sender.pass_to(Some("bet"), 1, taken);
+            assert_eq!(found, ran([1, 0, 1, 1, 0, 0], None), "a cut line 1");
+            let record = headed(Some("bet")) + &line("202", b"a", "a.json");
+            assert_eq!(sender.recorded(), record);
+            sender.finish();
+        }
+
+        #[test]
         fn a_long_first_line_bounds_the_path_word_that_a_pass_reads() {
             const UNRECORDED: &str = "the record did not read";
             let sender = Sender::new();
