@@ -4615,8 +4615,9 @@ mod held_words_go_through_the_front {
             fn new() -> Self {
                 let (front, place) = (Front::new(), Case::new("carry"));
                 let root = front.dir.root().display();
+                let model = tod_reference_reader::MODEL_PATH;
                 let script = format!(
-                    "#!/bin/sh\necho $$ >> \"{root}/starts\"\nprintf '%s\\n' \"$@\" > \"{root}/words\"\nfor word; do case $word in fileb://*) /bin/cat \"${{word#fileb://}}\" > \"{root}/sent\";; esac; done\nexec 3< \"{root}/answer\"\nread -r status <&3\nexec 3<&-\n/bin/cat \"{root}/error\" >&2\n/bin/cat \"{root}/output\"\n[ \"$status\" = kill ] && kill -9 $$\nexit \"$status\"\n"
+                    "#!/bin/sh\necho $$ >> \"{root}/starts\"\nprintf '%s\\n' \"$@\" > \"{root}/words\"\nfor word; do case $word in fileb://*) /bin/cat \"${{word#fileb://}}\" > \"{root}/sent\";; esac; done\n/bin/cat \"$HOME/{model}\" > \"{root}/model\"\nexec 3< \"{root}/answer\"\nread -r status <&3\nexec 3<&-\n/bin/cat \"{root}/error\" >&2\n/bin/cat \"{root}/output\"\n[ \"$status\" = kill ] && kill -9 $$\nexit \"$status\"\n"
                 );
                 let program = front.dir.root().join("carrier");
                 fs::write(&program, script).expect("the made client");
@@ -4698,9 +4699,13 @@ mod held_words_go_through_the_front {
             }
 
             fn ran_at(&self, address: &str, client: Client) -> Ran {
+                self.ran_to(address, None, client)
+            }
+
+            fn ran_to(&self, address: &str, word: Option<&str>, client: Client) -> Ran {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let names = [Some(address.into()), Some(REGION.into())];
-                let exit = carry(&self.events, names, client, &mut out, &mut err);
+                let exit = carry(&self.events, word, names, client, &mut out, &mut err);
                 let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
                 let scratch = fs::read_dir(self.front.scratch.root()).expect("the scratch");
                 assert_eq!(
@@ -4717,8 +4722,12 @@ mod held_words_go_through_the_front {
             }
 
             fn pass(&self, starts: usize, reply: fn(&[u8]) -> Told) -> Ran {
+                self.pass_to(None, starts, reply)
+            }
+
+            fn pass_to(&self, word: Option<&str>, starts: usize, reply: fn(&[u8]) -> Told) -> Ran {
                 let before = self.front.starts();
-                let ran = self.ran(self.client(reply));
+                let ran = self.ran_to(ADDRESS, word, self.client(reply));
                 assert_eq!(
                     self.front.starts() - before,
                     starts,
@@ -5137,6 +5146,7 @@ mod held_words_go_through_the_front {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let exit = carry(
                 &sender.events,
+                None,
                 [Some(ADDRESS.into()), Some(REGION.into())],
                 client,
                 &mut out,
@@ -5222,7 +5232,7 @@ mod held_words_go_through_the_front {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let names = [Some(ADDRESS.into()), Some(REGION.into())];
                 let (client, before) = (sender.client(taken), count());
-                let exit = carry(&sender.events, names, client, &mut out, &mut err);
+                let exit = carry(&sender.events, None, names, client, &mut out, &mut err);
                 let read = count() - before;
                 let [out, err] = [out, err].map(|text| String::from_utf8(text).expect("UTF-8"));
                 ((exit, out, err), read)
@@ -5424,6 +5434,102 @@ mod held_words_go_through_the_front {
             let due = ran([1, 0, 0, 0, 0, 1], Some(NOTHING));
             assert_eq!(sender.pass(0, taken), due, "listed, and no open takes it");
             assert_eq!(sender.recorded(), record);
+            sender.finish();
+        }
+
+        fn headed(word: Option<&str>) -> String {
+            let tail = word.map_or_else(String::new, |word| format!(" {word}"));
+            HEAD.replace('\n', &(tail + "\n"))
+        }
+
+        #[test]
+        fn a_path_word_stands_in_the_models_request_path_and_in_no_word_of_the_client() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            sender.file("b.json", b"b");
+            let calls = |word: Option<&str>| {
+                let root = sender.front.dir.root().to_path_buf();
+                let (told, calls) = mpsc::channel();
+                let client = sender.client(move |sent| {
+                    let model = fs::read(root.join("model")).expect("the call's model");
+                    let model: serde_json::Value = serde_json::from_slice(&model).expect("JSON");
+                    let path = model["operations"]["Intake"]["http"]["requestUri"].clone();
+                    let words = fs::read_to_string(root.join("words")).expect("its words");
+                    told.send((path, words)).expect("the case takes the call");
+                    taken(sent)
+                });
+                let found = sender.ran_to(ADDRESS, word, client);
+                assert_eq!(found, ran([2, 0, 2, 2, 0, 0], None), "{word:?}");
+                fs::remove_file(sender.record()).expect("the record moved away");
+                calls.into_iter().unzip::<_, _, Vec<_>, Vec<_>>()
+            };
+            let (paths, words) = calls(Some("beta"));
+            assert_eq!(paths, ["/v1/intake/beta"; 2]);
+            let (paths, bare) = calls(None);
+            assert_eq!(paths, ["/v1/intake"; 2]);
+            assert_eq!(words, bare, "the client's words");
+            sender.finish();
+        }
+
+        #[test]
+        fn a_record_stands_for_the_path_that_its_first_line_names() {
+            let sender = Sender::new();
+            for (own, other) in [
+                (None, Some("beta")),
+                (Some("beta"), None),
+                (Some("beta"), Some("bet")),
+                (Some("bet"), Some("beta")),
+            ] {
+                let row = format!("the record of {own:?} under {other:?}");
+                sender.file("a.json", b"a");
+                let found = sender.pass_to(own, 1, taken);
+                assert_eq!(found, ran([1, 0, 1, 1, 0, 0], None), "{row}");
+                let record = headed(own) + &line("202", b"a", "a.json");
+                assert_eq!(sender.recorded(), record, "{row}");
+                let again = sender.pass_to(own, 0, taken);
+                assert_eq!(again, ran([1, 1, 0, 0, 0, 0], None), "{row}: its own path");
+                sender.file("b.json", b"no line rules this file");
+                let found = sender.pass_to(other, 0, taken);
+                assert_eq!(found, unrun("the record is another path's"), "{row}");
+                let front = format!("{ADDRESS}/other");
+                let found = sender.ran_to(&front, other, sender.client(taken));
+                let due = unrun("the record is another front's");
+                assert_eq!(found, due, "{row}: another front and another path");
+                assert_eq!(sender.recorded(), record, "{row}: each byte kept");
+                fs::remove_file(sender.record()).expect("the record moved away");
+                fs::remove_file(sender.events.join("b.json")).expect("the file goes");
+            }
+            let long = "b".repeat(65);
+            for path in [long.as_str(), "Beta", "", "beta bet"] {
+                for place in ["/stage", "/other"] {
+                    let record = headed(Some(path)).replace("/stage", place);
+                    sender.place_record(record.as_bytes(), 0o600);
+                    for word in [None, Some("beta")] {
+                        let found = sender.pass_to(word, 0, taken);
+                        let due = unrun("the record did not read");
+                        assert_eq!(found, due, "{record:?} under {word:?}");
+                        assert_eq!(sender.recorded(), record);
+                    }
+                }
+            }
+            sender.finish();
+        }
+
+        #[test]
+        fn a_long_first_line_bounds_the_path_word_that_a_pass_reads() {
+            const UNRECORDED: &str = "the record did not read";
+            let sender = Sender::new();
+            sender.file("big.json", &vec![b'x'; BOUND + 1]);
+            let address = format!("{ADDRESS}/{}", "x".repeat(8_260));
+            for (word, due) in [
+                ("beta", ran([1, 0, 0, 0, 1, 0], None)),
+                ("beta", ran([1, 1, 0, 0, 0, 0], None)),
+                ("betas", unrun("the record is another path's")),
+                ("bet", unrun(UNRECORDED)),
+            ] {
+                let found = sender.ran_to(&address, Some(word), sender.client(taken));
+                assert_eq!(found, due, "the record of beta under {word}");
+            }
             sender.finish();
         }
 
@@ -5660,7 +5766,7 @@ mod held_words_go_through_the_front {
             let over = |values: [Option<&str>; 2], out: &mut dyn Write, events: &Path| {
                 let mut err = Vec::new();
                 let values = values.map(|value| value.map(OsString::from));
-                let exit = carry(events, values, sender.client(taken), out, &mut err);
+                let exit = carry(events, None, values, sender.client(taken), out, &mut err);
                 (exit, String::new(), String::from_utf8(err).expect("UTF-8"))
             };
             let good = [Some(ADDRESS), Some(REGION)];
@@ -5719,7 +5825,7 @@ mod held_words_go_through_the_front {
             let (mut out, mut err) = (Refused { flush: false }, Vec::new());
             let names = good.map(|name| name.map(OsString::from));
             let client = sender.client(|_| coded("403"));
-            let exit = carry(&sender.events, names, client, &mut out, &mut err);
+            let exit = carry(&sender.events, None, names, client, &mut out, &mut err);
             let text = b"tod carry: standard output failed\n".to_vec();
             assert_eq!((exit, err), (Exit::Failed, text), "ahead of the file left");
             sender.finish();
@@ -5745,8 +5851,13 @@ mod held_words_go_through_the_front {
             let failed = |text: &str| (Some(1), String::new(), format!("tod carry: {text}\n"));
             let events = sender.events.to_str().expect("a UTF-8 path");
             let names = [Some(ADDRESS), Some(REGION)];
-            let usage = "usage: tod carry <directory>\n".to_owned();
-            for words in [&[][..], &[events, events]] {
+            let usage = "usage: tod carry <directory> [<path word>]\n".to_owned();
+            for words in [
+                &[][..],
+                &[events, events],
+                &[events, "Beta"],
+                &[events, "beta", "beta"],
+            ] {
                 assert_eq!(
                     binary(names, words),
                     (Some(2), String::new(), usage.clone())
@@ -5757,8 +5868,15 @@ mod held_words_go_through_the_front {
             }
             assert!(!sender.record().exists());
             let (_, out, err) = ran([1, 0, 0, 0, 1, 0], None);
-            assert_eq!(binary(names, &[events]), (Some(0), out, err));
+            assert_eq!(
+                binary(names, &[events]),
+                (Some(0), out.clone(), err.clone())
+            );
             assert_eq!(sender.recorded(), format!("{HEAD}over 1048577 big.json\n"));
+            fs::remove_file(sender.record()).expect("the record moved away");
+            assert_eq!(binary(names, &[events, "beta"]), (Some(0), out, err));
+            let record = headed(Some("beta")) + "over 1048577 big.json\n";
+            assert_eq!(sender.recorded(), record, "the path word on line 1");
             sender.finish();
         }
     }

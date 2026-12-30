@@ -127,8 +127,11 @@ end read the line by "The line of a refusal" of step 5. A project's share and it
 
 ## 7. The senders' turn
 
-A sender posts to its project's path. Where every project has a word, `POST /v1/intake` answers 403. What binds and
-starts a sender: no line. A delivery from ahead of the first gain, sent again, is a second event (ticket 606's entry).
+A sender posts to its project's path, and one that uses `tod carry` gives it that path's word, or none at `/v1/intake`
+(`the-carry-word.md`). Where every project has a word, `POST /v1/intake` answers 403. Where a sender's path changed, a
+`tod carry` changes its word and moves its record away by step 3 of that page, and the next pass sends every file that
+still stands in the directory. What binds and starts a sender: no line. A delivery from ahead of the first gain, sent
+again, is a second event (ticket 606's entry), so its file leaves the directory ahead of that move.
 
 ## The copy laid back, and the cleanup
 
@@ -140,8 +143,9 @@ starts a sender: no line. A delivery from ahead of the first gain, sent again, i
 5. Take step 1, run the word of point 6, and leave the unit stopped until act 6. Good end: status 0 with the projects of
    the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
 6. `tod resume` lifts the pause, on the word of whoever owns the deployment. Then take step 7. Each sender goes back to
-   its path beside the earlier value; one with none stays stopped: `/v1/intake` can be another project's, and no line
-   tells of it. That owner decides on each delivery answered since the copy: a resend is a new event, charged anew.
+   its path beside the earlier value, a `tod carry` as in point 7; one with none stays stopped: `/v1/intake` can be
+   another project's, and no line tells of it. That owner decides on each delivery answered since the copy: a resend is a
+   new event, charged anew.
 
 "Cleanup after recovery" of the first procedure keeps and removes each copy of point 4, behind a good gain too, on that
 owner's recorded word and as the user that the record names for it. The directory that step 6 moved can hold the only
@@ -158,8 +162,9 @@ record of the work since the copy: hand its path over, and remove it on a record
   and behind the eighth grant of a task an alert, `alert kind=restarts subject=<task id>`, names it. The other projects'
   bundles are worked meanwhile (an outside play).
 - **A path word that moves.** Change a word only where the drain reads 0, by point 5, and move each sender to its
-  project's new path in the same change. Behind a swap with a session dead and its bundle undone, the second post was
-  worked and charged under the other project, and no start, word or answer told of it (an outside play).
+  project's new path in the same change, a `tod carry` by its new word and with its record moved away (point 7). Behind a
+  swap with a session dead and its bundle undone, the second post was worked and charged under the other project, and no
+  start, word or answer told of it (an outside play).
 - **A pause** is of the store and of no project: under it each project's bundle is answered 202, is taken in and stands
   pending under its own project, and no word pauses one project (an outside play).
 

@@ -6,7 +6,7 @@ use tod_core::records::{TaskId, Timestamp};
 
 use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
-use crate::triage::projects::named;
+use crate::triage::projects::{named, worded};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
@@ -18,7 +18,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
-    Carry(PathBuf),
+    Carry(PathBuf, Option<String>),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -122,7 +122,7 @@ pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as deci
 
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
 
-pub const CARRY_USAGE: &str = "usage: tod carry <directory>";
+pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -301,7 +301,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     }
     if args.first().is_some_and(|word| word == "carry") {
         return match &args[1..] {
-            [directory] => Ok(Line::Carry(directory.into())),
+            [directory] => Ok(Line::Carry(directory.into(), None)),
+            [directory, word] => {
+                let word = word.to_str().filter(|word| worded(word));
+                let word = word.ok_or(CARRY_USAGE)?.to_owned();
+                Ok(Line::Carry(directory.into(), Some(word)))
+            }
             _ => Err(CARRY_USAGE),
         };
     }
@@ -523,12 +528,23 @@ mod tests {
     fn the_word_carry_takes_one_directory() {
         use super::{CARRY_USAGE, Line, line};
 
-        let directory = PathBuf::from("d");
-        assert_eq!(line(args(&["carry", "d"])), Ok(Line::Carry(directory)));
-        for words in [args(&["carry"]), args(&["carry", "d", "x"])] {
-            assert_eq!(line(words.clone()), Err(CARRY_USAGE), "{words:?}");
+        let carried = |word: Option<&str>| Ok(Line::Carry("d".into(), word.map(str::to_owned)));
+        assert_eq!(line(args(&["carry", "d"])), carried(None));
+        let (longest, longer) = ("b".repeat(64), "b".repeat(65));
+        for word in ["x", "beta", "b-2", &longest] {
+            assert_eq!(line(args(&["carry", "d", word])), carried(Some(word)));
         }
-        assert_eq!(CARRY_USAGE, "usage: tod carry <directory>");
+        for words in [
+            &["carry"][..],
+            &["carry", "d", &longer],
+            &["carry", "d", "Beta"],
+            &["carry", "d", "a/b"],
+            &["carry", "d", ""],
+            &["carry", "d", "beta", "beta"],
+        ] {
+            assert_eq!(line(args(words)), Err(CARRY_USAGE), "{words:?}");
+        }
+        assert_eq!(CARRY_USAGE, "usage: tod carry <directory> [<path word>]");
         assert_eq!(parse(args(&["carry", "d"])), Err(Usage));
     }
 

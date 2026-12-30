@@ -2,9 +2,10 @@
 
 ## The state
 
-A directory holds event files that a sender wrote, and they are to reach the intake of one deployment. Or a pass of
-`tod carry` ended at status 1 with one line `tod carry: <text>` on standard error, or at status 2 with
-`usage: tod carry <directory>`, which says that the line held no directory or more than one.
+A directory holds event files that a sender wrote, and they are to reach the intake of one deployment, at `/v1/intake` or
+at the path of one project. Or a pass of `tod carry` ended at status 1 with one line `tod carry: <text>` on standard
+error, or at status 2 with `usage: tod carry <directory> [<path word>]`, which says that the line held no directory, a
+path word outside its rule or a third word.
 
 An *event file* is a regular file at any depth below the directory whose name ends in `.json`. The word passes over a
 link. It reads no byte of a file as JSON: the deployment's intake judges the body.
@@ -19,13 +20,23 @@ path stands alone or a line is empty, a name is not in the environment: set and 
 configuration. Where no path is printed, correct the path. Run the command again in each new shell, since every later
 command uses `events`. The word does not read `TOD_FRONT_FOR`. Name the sender's directory and never `<data>`.
 
+    word='<path word>' && echo "/v1/intake${word:+/$word}"
+
+The *path word* is 1 to 64 bytes of lowercase letters, digits and `-`: the last part of the sender's path where the
+root serves projects (point 2 of `a-configured-root-gains-projects.md`). Leave it empty, as `word=''`, where the sender's
+path is `/v1/intake`. Good end: the sender's path, as the deployment's record has it. Run this command too in each new
+shell. On a root that serves projects, a pass with no path word lands each file under the one project that has none,
+whichever sender wrote it, and no line of the word tells of it. Where every project has a path word, that pass lands no
+file: each post is answered 403, and each file is left.
+
 Run each pass as one user, the owner of the record, who can write beside the directory, on a host whose identity the
-front admits to `POST /v1/intake`. The host runs Linux on aarch64, arm, x86, x86_64 or riscv64 and shows the links under
-`/proc/self/fd`. The client reads the credential itself, so no command here holds one.
+front admits to `POST /v1/intake`, or with a path word to `POST /v1/intake/<path word>`. The host runs Linux on aarch64,
+arm, x86, x86_64 or riscv64 and shows the links under `/proc/self/fd`. The client reads the credential itself, so no
+command here holds one.
 
 ## 1. The word
 
-    tod carry "$events"
+    tod carry "$events" ${word?}
 
 Good end: status 0 with one line on standard output that ends with `left=0`:
 
@@ -42,8 +53,8 @@ reads each retired file, so its time grows with the directory. The sender decide
 directory. Step 3 can post no file that has left it.
 
 At status 1, find the text here and do its act. Each new run posts the files left again. The event of a file that was
-posted may stand at the service by then: a repeat with the same bytes to the same front stores no second event, and each
-repeat that the service stores takes one more position of its spool.
+posted may stand at the service by then: a repeat with the same bytes to the same path of the same front stores no second
+event, and each repeat that the service stores takes one more position of its spool.
 
 | Text behind `tod carry: ` | The counts line | Act |
 |---|---|---|
@@ -56,6 +67,7 @@ repeat that the service stores takes one more position of its spool.
 | `the directory did not read` | none | Run `find "${events:?}" -type d > /dev/null` as the user of the pass: each line on standard error names a directory that does not read. Correct the path or the rights, then run the word again. |
 | `the record did not read` | none | Read step 2. The word made no call. |
 | `the record is another front's` | none | Line 1 of the record names the front that it stands for. Set the names of that front, or take step 3. |
+| `the record is another path's` | none | Line 1 of the record names the path that it stands for, by the read of step 2. Set `word` to the path word that line 1 names, or to nothing where it names none, and run the word again. Take step 3 only where the directory is to go to the other path: each file that the first path took then stands under both projects and is charged under both. Where line 1 names a mistyped word and is the only line, no path took a file: take step 3. Never edit line 1. |
 | `another pass holds the record` | none | Read "A pass that runs", then run the word again. |
 | `standard output failed` | none | The pass ran and its record stands. Run the word again to read the counts. |
 
@@ -118,10 +130,10 @@ event, so find it by "Cleanup" and wait for its end too.
 
 A refused file stays in the directory. Each pass posts it again, at one call, and ends at status 1. The line is the first
 text of the table where that file is the last one left. The word does not say which refusal it met. Where every file stays,
-suspect the front ahead of the sender: read whether it admits this host's identity, and whether it hands the service the
-body that it was sent. Where the front's log shows a 202 for the files that stay, the events stand at the service: read
-whether the front hands back the service's answer with its body `{"v":1}`, and whether `/usr/bin/aws --version` prints
-2.38.0.
+suspect the front ahead of the sender: read whether the path of "Set the names" is this sender's, whether the front admits
+this host's identity to it, and whether it hands the service the body that it was sent. Where the front's log shows a 202
+for the files that stay, the events stand at the service: read whether the front hands back the service's answer with its
+body `{"v":1}`, and whether `/usr/bin/aws --version` prints 2.38.0.
 
 Where single files stay while others are accepted, find each one by the first two lists of "Which files are left". A file
 that was retired once and then written anew stands in the second alone. Read it against the event's form, which
@@ -141,7 +153,10 @@ where the entry is a regular file:
     ls -ld -- "${events:?}.carried" "$(dirname -- "$events")"
     test ! -L "${events:?}.carried" && test -f "$events.carried" && cat -- "$events.carried"
 
-Line 1 is `tod-carry 1 <address> <region>`. Each later line is `<outcome> <token> <path>`:
+Line 1 is `tod-carry 1 <address> <region>`, for the path `/v1/intake`. With a path word it is
+`tod-carry 1 <address> <region> <path word>`, for the path `/v1/intake/<path word>`. A `tod` of a build ahead of issue
+719's change ends at `the record did not read` on a line 1 with a path word, and a later build reads it. Each later line
+is `<outcome> <token> <path>`:
 
 - `202`: an answer of status 202 with `v` 1 retired the file. The token is the BLAKE3 digest of its bytes.
 - `over`: the file is above 1,048,576 bytes and was not posted. The token is its length in bytes.
@@ -166,8 +181,9 @@ At `the record did not read`, the entry or the host is at fault. Find the state 
 - A line has another form or another outcome, a whole line holds bytes that are no UTF-8, or a line is longer than 8,260
   bytes with its line end, also where its line end is missing. Find the line by the read below and correct it by "A copy
   in the record's place", ahead of step 3, which posts every file again. Where the long line is line 1 and names this
-  front, it is no fault, since its length is the bound of line 1 alone and each later line keeps the bound of 8,260
-  bytes; where it names another front, it is no fault either: take the act of `the record is another front's`.
+  front and this path, it is no fault, since its length is the bound of line 1 alone and each later line keeps the bound
+  of 8,260 bytes; where it names another front, it is no fault either: take the act of `the record is another front's`;
+  where it names this front and another path word, take the act of `the record is another path's`.
 - The entry is empty or each of its lines is sound, and none of the above holds: the file system failed at the pass's
   start. It is mounted to be read alone, or a change of the mode, a cut, the write of line 1 or a sync failed. Read the
   mount, the space and the health of that file system, then run the word again. Step 3 cures nothing here. A later sync
@@ -184,10 +200,10 @@ The second command needs the locale `C.UTF-8`, as the third list of step 1 does.
 `sed -n '<number>p' -- "${events:?}.carried" | cut -c 1-200 | cat -v`. A last line with no line end that is no longer than
 8,260 bytes is no fault: the word drops it. The two commands are a screen, and the word's own read decides.
 
-A record that the word refuses for its kind, its owner, its mode, its names, its lock, its front or a line keeps every
-byte. Where the file system failed at the pass's start, the record can have mode 0600 by then, a last line with no line end
-can be cut off, and an entry with no whole first line can hold line 1 or nothing. Whole lines of earlier passes stay. An
-entry of at most 8,260 bytes that holds no line feed at all is no record: the word makes it anew.
+A record that the word refuses for its kind, its owner, its mode, its names, its lock, its front, its path or a line keeps
+every byte. Where the file system failed at the pass's start, the record can have mode 0600 by then, a last line with no
+line end can be cut off, and an entry with no whole first line can hold line 1 or nothing. Whole lines of earlier passes
+stay. An entry of at most 8,260 bytes that holds no line feed at all is no record: the word makes it anew.
 
 ### A copy in the record's place
 
@@ -202,7 +218,7 @@ record, a user who can prints it into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
    fault. Where you do not know its true form, take the line out: the next pass posts that one file again. Never write a
-   digest that you did not compute, and never write this front's names over another front's.
+   digest that you did not compute, and never write this front's names or this path's word over those of another record.
 2. Read the copy's entry by `ls -l -- "${from:?}"`, since an editor can put another file in its place: a regular file of
    this user, mode 0600, one name.
 3. Move the old record away by the move of step 3. The count of step 3 is not needed, since the lines are kept.
@@ -213,7 +229,8 @@ The copy keeps other users out only where no other user can write the parent dir
 ## 3. A record that no longer fits
 
 Take this step where the root behind the front was made anew or lost answered events to a power cut, where the directory
-is to go to another front, where a front spoiled bodies that the service took, or where a record cannot be corrected.
+is to go to another front or to another path, where a front spoiled bodies that the service took, or where a record cannot
+be corrected.
 
 The next pass posts every file again. Each repeat that the service stores takes a position of the spool, which holds
 1,048,576 in all, and behind the last one every post is answered 503. So count the files first:
@@ -249,7 +266,7 @@ another one. At any other end, read the names by `ls -ld -- "${events:?}.carried
 
 Then let passes start again, unless a copy or the old record is to go in place first. The first pass behind the move
 prints `retired=0`. Another count says that the old record stands again: stop, and read the names. The kernel stores no
-second event where a file comes again with the same bytes and the root holds its event.
+second event where a file comes again with the same bytes to the same path and the root holds its event.
 
 ### Put a record in place
 
@@ -303,10 +320,15 @@ A record that step 3 moved away is kept as long as its deployment is of interest
   attempt behind a good move, several old records, a record and a link at the old name, another shell and a last sync that
   failed. Each command with `events` unset and empty in another directory: none ended at status 0. The cleanup of a made
   directory.
+- **The path word:** on 30 December 2026 on one host (aarch64), in a made directory with one file above the bound, so with
+  no call to a front. `word` unset, empty and `beta` at the command of step 1; three words outside the rule; the record of
+  `/v1/intake` under `beta`, back under no path word, and moved away by step 3 with a pass to `beta` behind it. Each ended
+  as this page has it.
 - **A sync that fails:** the case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
 
-*Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a front of
-a deployment; whether a front hands the service a body with no content type unchanged; the same for bytes that are no
-UTF-8; the host's own identity; a power cut; an end of a pass that runs and the cleanup behind it; an entry or a parent of
-another user; a cut that fails behind a failed sync; and a client of another version.
+*Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a path word
+under the platform's client; a front of a deployment; whether a front hands the service a body with no content type
+unchanged; the same for bytes that are no UTF-8; the host's own identity; a power cut; an end of a pass that runs and the
+cleanup behind it; an entry or a parent of another user; a cut that fails behind a failed sync; and a client of another
+version.

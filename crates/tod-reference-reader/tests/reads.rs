@@ -1716,7 +1716,7 @@ fn post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_te
     let client = scratch.client("client", &[report, EVENT_CALL, CALL, "exit 254\n"].concat());
     let home = scratch.home();
     let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
-    let posted = guarded(&client, &home).post(FRONT, EVENT_BYTES);
+    let posted = guarded(&client, &home).post(FRONT, None, EVENT_BYTES);
     written(writer);
     assert_eq!(posted, Ok(ended(Some(254), b"the answer")));
     let read = |name: &str| fs::read_to_string(scratch.path(name)).expect("a report");
@@ -1748,6 +1748,23 @@ fn post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_te
     assert_eq!(read("descriptors"), descriptors);
     let entries = fs::read_dir(scratch.home()).expect("the home").count();
     assert_eq!(entries, 0, "behind the call the home holds no entry");
+}
+
+#[test]
+fn post_with_a_path_word_changes_the_models_request_path_alone() {
+    let scratch = Scratch::new("intake-path");
+    let client = scratch.client("client", EVENT_CALL);
+    let home = scratch.home();
+    let longest = "b".repeat(64);
+    for word in ["beta", "b-2", &longest] {
+        let posted = guarded(&client, &home).post(FRONT, Some(word), EVENT_BYTES);
+        assert_eq!(posted, Ok(ended(Some(0), b"")), "{word}");
+        let model = fs::read_to_string(scratch.path("model")).expect("the call's model");
+        let model: serde_json::Value = serde_json::from_str(&model).expect("the model is JSON");
+        let mut due: serde_json::Value = serde_json::from_str(INTAKE_MODEL).expect("JSON");
+        due["operations"]["Intake"]["http"]["requestUri"] = format!("/v1/intake/{word}").into();
+        assert_eq!(model, due, "{word}");
+    }
 }
 
 #[test]
@@ -1789,7 +1806,7 @@ fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
     let scratch = Scratch::new("intake-ends");
     let home = scratch.home();
     let entries = || fs::read_dir(&home).expect("the home").count();
-    let post = |client: &Path| guarded(client, &home).post(FRONT, EVENT_BYTES);
+    let post = |client: &Path| guarded(client, &home).post(FRONT, None, EVENT_BYTES);
     let told = scratch.client("client-told", &[PID, "echo told >&2\nexit 7\n"].concat());
     assert_eq!(post(&told), Ok(ended(Some(7), b"")));
     assert_eq!(entries(), 0);
@@ -1812,7 +1829,7 @@ fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
     let marked = scratch.client("client-marked", MARK);
     let wait: Wait = Box::new(|_: &Ended, _: Duration| false);
     let late = Reader::new(marked.clone(), REGION.to_owned(), home.clone(), GUARD, wait);
-    assert_eq!(late.post(FRONT, EVENT_BYTES).err(), Some(Fault::Late));
+    assert_eq!(late.post(FRONT, None, EVENT_BYTES).err(), Some(Fault::Late));
     assert_eq!(entries(), 0);
     let _ = fs::remove_file(scratch.path("marker"));
     for name in [".aws", "event"] {

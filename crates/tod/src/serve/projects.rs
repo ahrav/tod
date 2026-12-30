@@ -13,10 +13,8 @@ use tod_core::records::{
 
 use super::setup::{STALE_AFTER_MS, read_root_of};
 pub use crate::triage::projects::label;
-use crate::triage::projects::{CURSORS, alias, named, push_hex};
+use crate::triage::projects::{CURSORS, alias, named, push_hex, worded};
 pub(super) use crate::triage::projects::{MOST, landed};
-
-const WORD: usize = 64;
 
 const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
@@ -145,11 +143,6 @@ fn project(entry: &str) -> Option<Project> {
         share: Cost::from_billionths(share),
         word: word.map(str::to_owned),
     })
-}
-
-fn worded(text: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
-    matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
 }
 
 fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
