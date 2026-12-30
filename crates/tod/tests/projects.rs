@@ -167,7 +167,13 @@ fn the_label_of_one_name_is_a_literal_and_the_case_of_a_letter_changes_it() {
 #[test]
 fn a_held_key_is_the_label_and_the_digits_of_the_id_s_hash() {
     let read = judged(Some(OsStr::new("acme/alpha:1:a")), cost(CAP)).expect("one project");
-    let key = read[0].held_key(&DeliveryKey::new("t-1").expect("a delivery id"));
+    let held = |id: &str| read[0].held_key(&DeliveryKey::new(id).expect("a delivery id"));
+    let key = held("t-1");
+    let longest = "i".repeat(DeliveryKey::MAX_LEN);
+    let keys = ["t-1", "t-2", &longest[1..], &longest].map(held);
+    assert!(keys.iter().all(|key| key.as_str().len() == 91), "{keys:?}");
+    let apart: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(apart.len(), keys.len(), "{keys:?}");
     let digits = "84a59a741c8e3ad2f08ef2b7b42dd62d97b80915b0ffb7aab6b3037fb6c2ba27";
     assert_eq!(key.as_str(), format!("p-e34aecf15fe84f1e11c304b7/{digits}"));
 }

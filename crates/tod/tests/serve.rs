@@ -13528,9 +13528,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 assert!(made.expect("mkfifo runs").success(), "a pipe at its name");
             };
             let read_failed = |kind: &str| format!("a read failed: {kind}");
-            let rows: [(&str, Lay<'_>); 13] = [
+            let rows: [(&str, Lay<'_>); 14] = [
                 ("no record store", &|main| fs::remove_file(main).unwrap()),
                 ("page size 8192", &|main| lay(main, 16, &[0x20, 0])),
+                ("page size 65536", &|main| lay(main, 16, &[0, 1])),
                 ("layout 3", &|main| {
                     let back = "DROP INDEX record_at_restart_bound; \
                                 ALTER TABLE record DROP COLUMN at_restart_bound; \
