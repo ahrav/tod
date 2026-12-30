@@ -12,7 +12,7 @@ use tod_core::port_error::PortErrorKind;
 
 use crate::error::{Failure, Fault};
 use crate::file::{open_file, sidecar};
-use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, long, pass};
+use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, is_long, pass};
 use crate::{Compartment, Durability, FsBlobStore, ReadRange, SyncRange};
 
 /// At 512 bytes per page, `LONG` pages total 2 MiB.
@@ -43,7 +43,7 @@ impl FsBlobStore {
         self.lock().named.insert(main, (pieces.into_iter(), read));
     }
 
-    pub(crate) fn pieces_left(&self, entry: &mut Compartment) -> Option<()> {
+    pub(crate) fn read_pieces(&self, entry: &mut Compartment) -> Option<()> {
         let (mut pieces, read) = entry.named.take()?;
         let main = entry.share.as_mut()?.main(&entry.path)?;
         let began = (self.clock)();
@@ -53,7 +53,8 @@ impl FsBlobStore {
                 break;
             }
         }
-        (pieces.len() > 0).then(|| entry.named = Some((pieces, read)))
+        entry.named = (pieces.len() > 0).then_some((pieces, read));
+        entry.named.as_ref().map(drop)
     }
 
     pub(crate) fn copy_unsynced(&self, entry: &mut Compartment) -> Result<bool, Failure> {
@@ -162,7 +163,7 @@ impl Drop for Compartment {
     fn drop(&mut self) {
         let index = sidecar(&self.path, "-shm");
         let word = || self.share.as_ref()?.word(&index, None);
-        let owed = || self.slices.is_some() || word() > Some(0) || long(&self.connection);
+        let owed = || self.slices.is_some() || word() > Some(0) || is_long(&self.connection);
         if self.durability == Durability::Full && owed() {
             drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }

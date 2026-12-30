@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ enum Call {
     Range { at: u64, length: u64 },
     Piece { at: u64, length: u64 },
     Log,
+    Asked,
     Main { word: u32, frames: bool, held: bool },
     Full { word: u32, open: usize },
     Cut { word: u32 },
@@ -621,7 +622,9 @@ fn the_end_of_a_handle_leaves_the_locks_of_the_handle_beside_it() {
 
 fn lay(main: &Path, laid: &[Vec<u8>; 3]) {
     for (end, bytes) in ["", "-wal", "-shm"].into_iter().zip(laid) {
-        fs::write(sidecar(main, end), bytes).expect("lay a file of the store");
+        let path = sidecar(main, end);
+        fs::write(&path, bytes).expect("lay a file of the store");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("its mode");
     }
 }
 
@@ -664,6 +667,26 @@ impl Case {
     }
 }
 
+fn asked(context: AuthContext<'_>) -> Authorization {
+    if let AuthAction::Pragma {
+        pragma_name: "wal_checkpoint",
+        pragma_value: Some("NOOP"),
+    } = context.action
+    {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Asked));
+    }
+    Authorization::Allow
+}
+
+#[test]
+fn a_close_whose_reading_fails_runs_the_landed_pass() {
+    let mut case = Case::long("close_unread");
+    case.hook(denied("wal_checkpoint", Some("NOOP"), 0));
+    drop(case.store.take());
+    assert!(!sidecar(&case.main, "-wal").exists(), "the log leaves");
+    case.reads_all();
+}
+
 #[test]
 fn a_close_leaves_a_long_log_and_an_unsynced_copy_with_no_sync_and_no_pass() {
     let first = sized(LONG);
@@ -685,12 +708,30 @@ fn a_close_leaves_a_long_log_and_an_unsynced_copy_with_no_sync_and_no_pass() {
         assert_eq!(i64::from(stand.frames), left, "{name}");
         let copied = if copies { (1, stand.frames) } else { (0, 0) };
         assert_eq!((stand.word, stand.mark), copied, "{name}");
+        case.hook(asked);
         calls();
         let laid = bytes(&case.main);
         drop(case.store.take());
-        assert_eq!(calls(), [], "{name}: no sync of the main file");
+        let counts = durability == Durability::Full && !copies;
+        let asks = [Call::Asked];
+        assert_eq!(
+            calls(),
+            asks[..usize::from(counts)],
+            "{name}: no sync or range of the store"
+        );
         assert_eq!(sidecar(&case.main, "-wal").exists(), stays, "{name}");
         assert!(!stays || bytes(&case.main) == laid, "{name}: every byte");
+        if counts {
+            lay(&case.main, &laid);
+            case.reopened(&[]);
+            assert_eq!(case.get(), Ok(()), "{name}");
+            let last = if stays {
+                Call::Log
+            } else {
+                Call::Cut { word: 0 }
+            };
+            assert_eq!(calls(), [Call::Log, last], "{name}: the first use");
+        }
         case.reads_all();
     }
 }
@@ -737,6 +778,14 @@ fn a_first_use_of_a_long_log_syncs_it_again_and_leaves_it_to_the_slices() {
         let used = if puts { case.put(100) } else { Ok(()) };
         assert_eq!(used, Ok(()), "{name}");
         assert_eq!(case.get(), Ok(()), "{name}");
+        for row in &case.rows {
+            let read = case.store().get(at(), &ContentHash::of(row));
+            assert!(
+                read == Ok(Some(row.clone())),
+                "{name}: a row of {}",
+                row.len()
+            );
+        }
         assert_eq!(calls(), [Call::Log; 2], "{name}: two syncs and no pass");
         let stand = case.stand();
         assert_eq!((stand.word, stand.mark), (0, 0), "{name}");
@@ -881,6 +930,13 @@ fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last
             assert!(matches!(ran[1..], [Call::Full { word: 1, .. }]), "{ran:?}");
             assert_eq!(case.store().fault(), None, "{name}");
             FAILS.set("");
+            assert_eq!(case.put(100), Ok(()), "{name}");
+            let ran = calls();
+            let ranged = |call: &Call| matches!(call, Call::Range { .. });
+            assert!(
+                ran.iter().all(ranged),
+                "{name}: a slice and no piece: {ran:?}"
+            );
             case.reads_all();
             continue;
         }

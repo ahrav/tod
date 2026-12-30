@@ -7364,10 +7364,16 @@ mod first_use {
                 let (watched, payloads) = long("with_no_drop_the_long_log_answers_ok", 434);
                 let kept = files(&watched.path);
                 watched.arm(|| {});
+                watched.taken();
                 let last = payloads[3].as_slice();
                 assert_eq!(
                     watched.store.put(watched.at, last),
                     Ok(ContentHash::of(last))
+                );
+                assert_eq!(
+                    watched.taken(),
+                    ["Begin", "Rollback"],
+                    "the step and no pass"
                 );
                 assert!(files(&watched.path) == kept, "the first use leaves the log");
                 let Watched {

@@ -373,7 +373,7 @@ mod readback {
     use std::collections::BTreeSet;
     use std::ops::Range;
 
-    use tod_blob_fs::{LONG_LOG, is_compartment_file};
+    use tod_blob_fs::{LONG_LOG, ReadRange, is_compartment_file};
 
     const LOG_HEADER: usize = 32;
     /// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
@@ -382,11 +382,11 @@ mod readback {
     const BLOCK: u64 = 4_096;
     /// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
     const GAP: u64 = 16;
-    const PIECE_BLOCKS: u64 = (256 << 10) / BLOCK;
+    const CUT_BLOCKS: u64 = (256 << 10) / BLOCK;
 
     pub(crate) fn read_named_blocks(
         mains: &[PathBuf],
-        read: fn(&File, u64, u64) -> io::Result<u64>,
+        read: ReadRange,
     ) -> Vec<(PathBuf, Vec<Range<u64>>)> {
         let mut named = Vec::new();
         for main in mains {
@@ -398,24 +398,21 @@ mod readback {
         named
     }
 
-    fn read_blocks_of(
-        main: &Path,
-        read: fn(&File, u64, u64) -> io::Result<u64>,
-    ) -> io::Result<Vec<Range<u64>>> {
+    fn read_blocks_of(main: &Path, read: ReadRange) -> io::Result<Vec<Range<u64>>> {
         let mut options = File::options();
         let options = options.read(true).custom_flags(READ_FLAGS);
         let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
         let (frames, blocks) = named_blocks(&log, file.metadata()?.len())?;
         let long = frames >= LONG_LOG && main.file_name().is_some_and(is_compartment_file);
-        let parted = |one: &u64, next: &u64| long && one / PIECE_BLOCKS != next / PIECE_BLOCKS;
+        let parted = |one: &u64, next: &u64| long && one / CUT_BLOCKS != next / CUT_BLOCKS;
         let mut left = Vec::new();
         for run in blocks.chunk_by(|one, next| next - one <= GAP + 1 && !parted(one, next)) {
             let (first, last) = (run[0], run[run.len() - 1]);
             if long {
                 left.push(first * BLOCK..(last + 1) * BLOCK);
-                continue;
+            } else {
+                read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
             }
-            read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
         }
         Ok(left)
     }

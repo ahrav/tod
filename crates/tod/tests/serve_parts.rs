@@ -5723,7 +5723,32 @@ mod the_set_ups_syncs {
 
     #[test]
     fn a_start_over_a_long_log_leaves_its_blocks_to_the_puts_and_the_copy_begins_behind_the_last() {
-        let case = Case::new("read-back-behind");
+        fn behind() -> HostFns {
+            HostFns {
+                read_range: |file, offset, length| {
+                    let index = format!("{}-shm", target(file).display());
+                    let word = fs::read(index).expect("the index")[132];
+                    assert_eq!(word, 0, "no copy stands ahead of a piece");
+                    noted_range(file, offset, length)
+                },
+                ..noted_fns()
+            }
+        }
+        blocks_are_read_behind("read-back-start", |case| {
+            let opened = set_up_with(case, START, behind(), &no_stops());
+            opened.expect("a second start")
+        });
+        blocks_are_read_behind("read-back-word", |case| {
+            let data = case.data();
+            let lease = tod::stores::lock(&data).expect("the data directory's lock");
+            let user = fs::metadata(&data).expect("the data directory").uid();
+            let judged = setup::judge_as_found(&data, user, &store_clock(START), lease, behind());
+            judged.expect("the road of a word")
+        });
+    }
+
+    fn blocks_are_read_behind(name: &str, again: fn(&Case) -> Opened) {
+        let case = Case::new(name);
         let opened = set_up_with(&case, START, fns(), &no_stops()).expect("a first start");
         let at = CompartmentId::of(case.scope());
         let put = |opened: &Opened, bytes: &[u8]| {
@@ -5741,8 +5766,7 @@ mod the_set_ups_syncs {
         assert_eq!(word(), 1, "the stop leaves an unsynced copy");
         let named = named_blocks(&main, &fs::read(log).expect("the log"));
         assert!(named.len() > 4_096, "a long log");
-        let opened = set_up_with(&case, START, noted_fns(), &no_stops());
-        let opened = opened.expect("a second start");
+        let opened = again(&case);
         let mut read = Vec::new();
         let mut reads = || {
             for (_, file, range) in CALLS
@@ -5760,11 +5784,10 @@ mod the_set_ups_syncs {
             counts.iter().filter(|count| **count == 0).count()
         };
         assert_eq!(reads(), named.len(), "the start reads none of its blocks");
-        let mut puts = 0_u64;
-        loop {
-            put(&opened, &puts.to_be_bytes());
-            puts += 1;
-            let left = reads();
+        let mut left = named.len();
+        for n in 0..named.len() as u64 {
+            put(&opened, &n.to_be_bytes());
+            left = reads();
             assert_eq!(
                 word() == 1,
                 left == 0,
@@ -5774,6 +5797,7 @@ mod the_set_ups_syncs {
                 break;
             }
         }
+        assert_eq!(left, 0, "each put reads a piece");
         let stored = opened.blobs.get(at, &ContentHash::of(&large));
         assert!(stored == Ok(Some(large)), "the payload");
         drop(opened);

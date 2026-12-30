@@ -203,7 +203,7 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         let ended = entry.slices.is_some();
-        if (ended && self.slice(entry)?) || self.pieces_left(entry).is_some() {
+        if (ended && self.slice(entry)?) || self.read_pieces(entry).is_some() {
             return Ok(());
         }
         let full = self.durability == Durability::Full;
@@ -369,7 +369,7 @@ fn copy(
     })
 }
 
-pub(crate) fn long(connection: &Connection) -> bool {
+pub(crate) fn is_long(connection: &Connection) -> bool {
     matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark >= LONG)
 }
 

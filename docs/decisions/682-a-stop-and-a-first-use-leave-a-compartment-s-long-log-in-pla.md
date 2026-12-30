@@ -54,7 +54,8 @@ under 3 ms on this one.
    - A failed read, write or sync of the write-again quarantines the handle as landed, and its close leaves the log.
 3. **The read back.** `stores::read_named_blocks` counts the frames of its walk. Where a compartment's log holds 4,096 or
    more, it reads none of the named blocks and answers their runs, parted at each multiple of 256 KiB, the length of a
-   slice's range. Behind the open the start hands these pieces to the store by `FsBlobStore::read_behind_puts`.
+   slice's range. Behind the open the start hands these pieces to the store by `FsBlobStore::read_behind_puts`. The store
+   takes them when it opens that compartment, so the call stands ahead of the first put or `get` there.
    - While pieces are left, each put or batch that commits into the compartment reads pieces behind its commit, through
      the handle's own descriptor of the main file, until 10 ms have passed. It starts no pass. The put that reads the last
      piece goes on to the due reading, so the copy can begin in that same put.
@@ -74,9 +75,10 @@ No record's shape, no layout, no stored number and no file's name changes. No po
 
 ## Why the log may stay
 
-**Every frame that a stop leaves is on the volume.** A commit under `Full` syncs the log before its put answers. The
-write-again synced the older frames ahead of the handle's first commit. So a stop leaves what a kill leaves, less the
-kill's doubt on the last commit.
+**Every admitted frame that a stop leaves is on the volume.** A commit under `Full` syncs the log before its put answers.
+The write-again synced the older frames ahead of the handle's first commit. So a stop leaves what a kill leaves, less the
+kill's doubt on the last commit. A commit whose own sync failed has frames in the log's file too, outside the index. Its put
+answered `OutcomeUnknown`, and the row on entry 292 below says what becomes of them.
 
 **The truncation is not owed at a first use.** `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` asked for it
 because a log that no sync covers can come back shorter behind a power loss and then stand in front of newer pages of the
@@ -156,7 +158,9 @@ too.
 
 - `a_close_leaves_a_long_log_and_an_unsynced_copy_...`: at 4,096 uncopied frames and with slices left, a close syncs
   nothing and keeps every byte of the main file, the log and the index. At 4,095 frames, and on a `NoSync` store at both
-  lengths, no log stays.
+  lengths, no log stays. A first use over the same files empties the log at 4,095 and leaves it at 4,096. The
+  close beside the handle's own copy asks the engine for no count.
+- `a_close_whose_reading_fails_...`: a denied reading runs the landed pass, and the log leaves.
 - `a_handle_that_closes_last_behind_the_unsynced_copy_of_another_...`: the second of two handles leaves the log and the word.
 - `a_first_use_of_a_long_log_syncs_it_again_and_leaves_it_...`: behind a close and behind the files of a kill in a slice, by
   a put and by a `get`. The log is synced, no pass runs, the main file keeps its bytes and a put appends. Behind the window
@@ -174,8 +178,8 @@ too.
 
 `the_read_back_hands_on_the_pieces_...` of `crates/tod/src/stores.rs` holds the count of 4,096 frames, the name of a
 compartment and the cut at 256 KiB. `a_start_over_a_long_log_leaves_its_blocks_to_the_puts_...` of
-`crates/tod/tests/serve_parts.rs` starts the set-up twice around a stop: the second start reads no named block, later puts
-read each one once, and the copy begins behind the last.
+`crates/tod/tests/serve_parts.rs` brings the stores up again behind a stop, once by the road of a start and once by that of a
+word. Neither reads a named block. Later puts read each one once with the word at 0, and the copy begins behind the last.
 
 Three landed cases change. `with_no_drop_the_long_log_answers_ok` reads the log's bytes kept, where it read an empty log.
 Two cases of entry 677 change at the close: the one of the pass at the bound no longer reads a sync there, and the one of a
@@ -191,7 +195,7 @@ first use over the word reads the word at 1 behind the close.
 - **The pieces first.** Until they are read no copy begins, and the log grows by what is posted. On the large root above
   they are about 10 s of the volume's time, spread over the puts.
 - **The walk counts more than a recovery admits** where a kill left a commit half written. The first use can then empty a
-  log whose pieces stand handed on. Later puts still read them, for no gain.
+  log whose pieces stand handed on. Later puts still read them, for no gain. Read from the code, not laid.
 - **The record store.** A start behind a kill still reads that store's main file page by page where its log holds bytes,
   13.5 s on that root. It takes a ticket of its own.
 - **Room.** The root holds up to 256 MiB more for each compartment until its copy ends.
@@ -209,6 +213,13 @@ first use over the word reads the word at 1 behind the close.
 - **A process from outside** that has the file open and commits or closes last behind a stop in a slice starts the log anew
   or removes it with no sync of the main file, as entry 677 says behind a kill in a slice. So does the commit of a second
   handle of this crate that is past its first use.
+- **Two handles of this crate on one file** meet two states more, read from the code. A handle whose first use found the word
+  keeps the index alive by its own connection, so behind the other handle's close it answers `Unavailable` until it ends
+  itself. And a close tests first and closes later: where another handle makes a whole copy and closes between the two, the
+  engine can still remove the log with no sync of the main file. The service holds one handle.
+- **ext4.** On its default mount a sync behind a failed one can pass and leave the pages off the disk (entries 292 and 294). The
+  write-again's sync then proves nothing about the frames of a failed commit, and puts behind them can be lost at a power
+  cut, where the truncating pass had copied those frames. A start of the service refuses every file system but XFS.
 - **A volume that reports a lost write of the log as done** loses with it what the main file held behind a stop before.
 - **An earlier build** that opens such a root empties the log at its first use, as behind a kill.
 - **Two power cuts.** The first leaves a torn commit behind the last admitted one, and the first use leaves both in the long
