@@ -12863,7 +12863,7 @@ mod directory_sync {
 
             #[test]
             fn behind_a_hole_later_commit_holds_no_sum_and_no_mark_of_a_frame_ahead_of_it() {
-                let (made, _) = made(false, FRAME, "XFF");
+                let (made, sums) = made(false, FRAME, "XFF");
                 let head = made.first_chunk().expect("the log's header");
                 let frame = |n: usize| &made[at(n)..at(n + 1)];
                 let summed = |sum, n| {
@@ -12876,9 +12876,13 @@ mod directory_sync {
                 let (ahead, behind) = ((32 + each - size, frame(0)), 32 + 3 * each);
                 let of_zeros = summed([0, 0], 1);
                 let later = summed(crate::frame_sum([0, 0], frame(1), false), 2);
-                let rows: [(Writes, bool); 2] = [
+                let computed = summed(crate::frame_sum([0, 0], frame(0), false), 1);
+                let on_zeros = summed(crate::frame_sum(sums[1], &[0; FRAME], false), 1);
+                let rows: [(Writes, bool); 4] = [
                     (&[ahead, (behind, &of_zeros)], false),
                     (&[ahead, (behind, frame(1)), (behind + size, &later)], true),
+                    (&[ahead, (behind, &computed), (behind + size, &later)], true),
+                    (&[ahead, (behind, &on_zeros), (behind + size, &later)], true),
                 ];
                 for (bytes, stands) in rows {
                     let every = Err(rustix::io::Errno::INVAL);

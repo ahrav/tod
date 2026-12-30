@@ -17109,7 +17109,7 @@ mod commits_behind_a_failing_frame {
 
     #[test]
     fn behind_a_hole_later_commit_holds_no_sum_and_no_mark_of_a_frame_ahead_of_it() {
-        let (made, _) = made(false, "RFF");
+        let (made, sums) = made(false, "RFF");
         let head = made.first_chunk().expect("the log's header");
         let frame = |n: usize| &made[place(n)..place(n + 1)];
         let over = |sum, n| {
@@ -17124,9 +17124,13 @@ mod commits_behind_a_failing_frame {
         let (each, size) = (1_956 * FRAME as u64, FRAME as u64);
         let (ahead, behind) = ((32 + each - size, frame(0)), 32 + 3 * each);
         let (of_zeros, later) = (summed((0, 0), 1), summed(over((0, 0), 1), 2));
-        let rows: [(Writes, bool); 2] = [
+        let computed = summed(over((0, 0), 0), 1);
+        let on_zeros = summed(checksum(false, sums[1], &[0; FRAME - 16]), 1);
+        let rows: [(Writes, bool); 4] = [
             (&[ahead, (behind, &of_zeros)], false),
             (&[ahead, (behind, frame(1)), (behind + size, &later)], true),
+            (&[ahead, (behind, &computed), (behind + size, &later)], true),
+            (&[ahead, (behind, &on_zeros), (behind + size, &later)], true),
         ];
         for (bytes, stands) in rows {
             let every = Err(rustix::io::Errno::INVAL);

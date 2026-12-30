@@ -47,6 +47,11 @@ fn an_open_passes_a_hole_of_4_gib_and_refuses_the_frames_behind_it() {
         log.set_len(4 << 30).expect("set the length");
         log.write_all_at(header, 0).expect("write the header");
         log.write_all_at(frames, BEHIND).expect("write the frames");
+        if frames.is_empty() {
+            let asked = rustix::fs::seek(&log, rustix::fs::SeekFrom::Data(0));
+            let hole = Err(rustix::io::Errno::NXIO);
+            assert_eq!(asked, hole, "the file system reports the log as a hole");
+        }
         let before = read_bytes();
         let answer = IntakeSpool::open(&dir).map(drop);
         (answer, read_bytes() - before)
