@@ -182,6 +182,19 @@ in place, and four cases fail under it by an assertion of their own where every 
 by a refused allocation or by the memory bound and by no assertion: the spool's `1829:14` and `2017:14`, and the record
 store's `1520:23`, `1603:23` and `1873:23`.
 
+Three more timed-out mutants have their loop in no landed entry:
+
+- `crates/tod-kernel/src/router/mod.rs` `41:28`, `>` as `<` in `bind_events`: with no event the outer loop holds at a
+  length of 0 and plans the empty group again.
+- `crates/tod-store-sqlite/src/trees.rs` `439:39`, `/` as `%` in `seek`: the middle of the search is 0 or 1, so the low
+  end never passes 2, and the loop holds where three or more cells stand and the first two lie below the key.
+- `crates/tod-store-sqlite/src/trees.rs` `441:26`, `+` as `*` in `seek`: the low end becomes the middle, so with one
+  cell left, and that cell below the key, it stays.
+
+These three and `1520:39` are the four that a run over the whole workspace read as timed out with no loop named, and not
+four of the run over this ticket's four files, which lists `1520:39` alone of them; no case is owed for a loop that the
+bound of the run ends.
+
 **The counts of the run at `c68eefe9b67e` by file.** Each row below is of that run and that commit: the files that
 issues 644 to 647 name, and the line for all 88 files of the kernel's crates. The descriptions of the pull requests of
 those four issues name the counts before as not met, and the four entries call them not stated: these are those
