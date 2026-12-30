@@ -1,11 +1,12 @@
 use std::ffi::OsString;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
 
 use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
+use crate::triage::projects::named;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
@@ -15,7 +16,9 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
+    Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
+    Carry(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -23,6 +26,15 @@ pub enum Line {
     PeerForTriage(Vec<OsString>, Option<UnitSettings>, Inputs),
     /// The words behind `serve`, which `serve::start` parses.
     Serve(Vec<OsString>),
+}
+
+/// Each figure of `SpendAct` is in billionths of a dollar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpendAct {
+    /// The spend to carry, and the `<owner>/<name>` of the stored project whose row takes it. `None` names the triage
+    /// root.
+    Carry(u64, Option<String>),
+    Cap(NonZeroU64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +118,11 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
+pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | tod spend <root> cap <billionths as decimal digits>";
+
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
+
+pub const CARRY_USAGE: &str = "usage: tod carry <directory>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -225,6 +241,24 @@ fn peer(args: &[OsString]) -> Option<Line> {
     })
 }
 
+fn spend(args: &[OsString]) -> Option<Line> {
+    let [root, act, figure, name @ ..] = args else {
+        return None;
+    };
+    let text = figure.to_str()?;
+    let figure: u64 = text.parse().ok()?;
+    let act = match (act.to_str()?, name) {
+        ("carry", []) => SpendAct::Carry(figure, None),
+        ("carry", [name]) => {
+            let name = name.to_str().filter(|name| named(name))?;
+            SpendAct::Carry(figure, Some(name.to_owned()))
+        }
+        ("cap", []) => SpendAct::Cap(NonZeroU64::new(figure)?),
+        _ => return None,
+    };
+    (figure.to_string() == text).then(|| Line::Spend(root.into(), act))
+}
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
@@ -232,6 +266,7 @@ fn peer(args: &[OsString]) -> Option<Line> {
 /// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
 /// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
+/// Malformed `spend` commands select `SPEND_USAGE`.
 /// Malformed `check` commands select `CHECK_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
@@ -254,11 +289,20 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             _ => Err(REPLACE_SPOOL_USAGE),
         };
     }
+    if args.first().is_some_and(|word| word == "spend") {
+        return spend(&args[1..]).ok_or(SPEND_USAGE);
+    }
     if args.first().is_some_and(|word| word == "check") {
         return match &args[1..] {
             [root] => Ok(Line::Check(root.into(), None)),
             [root, record] => Ok(Line::Check(root.into(), Some(record.into()))),
             _ => Err(CHECK_USAGE),
+        };
+    }
+    if args.first().is_some_and(|word| word == "carry") {
+        return match &args[1..] {
+            [directory] => Ok(Line::Carry(directory.into())),
+            _ => Err(CARRY_USAGE),
         };
     }
     if args.first().is_some_and(|word| word == "link") {
@@ -423,6 +467,69 @@ mod tests {
         }
         assert_eq!(CHECK_USAGE, "usage: tod check <root> [<record>]");
         assert_eq!(parse(args(&["check", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_spend_takes_a_root_an_act_and_a_figure_as_it_prints() {
+        use super::{Line, NonZeroU64, SPEND_USAGE, SpendAct, line};
+        use std::os::unix::ffi::OsStringExt;
+
+        const MAX: &str = "18446744073709551615";
+        let cap = |figure| SpendAct::Cap(NonZeroU64::new(figure).expect("a cap"));
+        let spend = |words: &[&str]| line(args(&[&["spend"], words].concat()));
+        let named = SpendAct::Carry(7, Some("acme/alpha".to_owned()));
+        for (words, act) in [
+            (&["r", "carry", "0"][..], SpendAct::Carry(0, None)),
+            (&["r", "carry", MAX], SpendAct::Carry(u64::MAX, None)),
+            (&["r", "carry", "7", "acme/alpha"], named),
+            (&["r", "cap", "1"], cap(1)),
+            (&["r", "cap", MAX], cap(u64::MAX)),
+        ] {
+            let parsed = Line::Spend(PathBuf::from("r"), act);
+            assert_eq!(spend(words), Ok(parsed), "{words:?}");
+        }
+        let refused = |words: &[&str]| assert_eq!(spend(words), Err(SPEND_USAGE), "{words:?}");
+        refused(&[]);
+        for words in [
+            "r",
+            "r 5",
+            "r raise 5",
+            "r Carry 5",
+            "r carry",
+            "r cap",
+            "r cap 0",
+            "r cap 5 acme/alpha",
+            "r cap 5 5",
+            "r carry 5 acme/alpha 5",
+        ] {
+            refused(&words.split(' ').collect::<Vec<_>>());
+        }
+        for figure in ",+5,-5, 5,5 ,5.0,05,00,5a,0x5,5_0,18446744073709551616".split(',') {
+            refused(&["r", "carry", figure]);
+            refused(&["r", "cap", figure]);
+        }
+        for name in ",acme,acme/,/alpha,acme/alpha:5,acme/al pha,acme/alpha/x".split(',') {
+            refused(&["r", "carry", "5", name]);
+        }
+        for at in 2..5 {
+            let mut words = args(&["spend", "r", "carry", "5", "acme/alpha"]);
+            words[at] = OsString::from_vec(vec![0xff]);
+            assert_eq!(line(words), Err(SPEND_USAGE), "word {at} outside UTF-8");
+        }
+        assert_eq!(parse(args(&["spend", "r", "carry", "5"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_carry_takes_one_directory() {
+        use super::{CARRY_USAGE, Line, line};
+
+        let directory = PathBuf::from("d");
+        assert_eq!(line(args(&["carry", "d"])), Ok(Line::Carry(directory)));
+        for words in [args(&["carry"]), args(&["carry", "d", "x"])] {
+            assert_eq!(line(words.clone()), Err(CARRY_USAGE), "{words:?}");
+        }
+        assert_eq!(CARRY_USAGE, "usage: tod carry <directory>");
+        assert_eq!(parse(args(&["carry", "d"])), Err(Usage));
     }
 
     #[test]

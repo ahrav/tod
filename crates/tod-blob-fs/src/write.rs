@@ -125,9 +125,11 @@ impl FsBlobStore {
         let (threshold, bound, noted) = (state.threshold, state.bound, state.noted);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
+            self.opened(state, compartment)?;
         }
-        let entry = self
-            .opened(state, compartment)?
+        let (open, pass_held) = (&mut state.open, &mut state.pass_held);
+        let entry = open
+            .get_mut(&compartment)
             .ok_or_else(|| Fault::other("find the built compartment's file").usable())?;
         if !entry.synced {
             self.sync_root()
@@ -156,8 +158,12 @@ impl FsBlobStore {
             entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => entry.catching_up = false,
-                Ok(Pass::Held) => return Err(busy(COPY).usable()),
+                Ok(Pass::Held) => {
+                    pass_held.insert(compartment);
+                    return Err(busy(COPY).usable());
+                }
                 Err(error) if busy_class(&error) => {
+                    pass_held.insert(compartment);
                     return Err(Fault::engine(COPY, &error).usable());
                 }
                 Err(error) => {
@@ -201,6 +207,7 @@ impl FsBlobStore {
             return Err(Fault::other(COMMIT).quarantine(PortErrorKind::OutcomeUnknown));
         }
         drop(guard);
+        pass_held.remove(&compartment);
         let payload = unstored.iter().fold(0_u64, |sum, (_, bytes)| {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });

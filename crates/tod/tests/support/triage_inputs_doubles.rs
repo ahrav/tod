@@ -39,6 +39,7 @@ impl BlobStore for Bounded<'_> {
 pub(super) struct Away {
     pub(super) rows: InMemoryRecordStore,
     pub(super) task: bool,
+    pub(super) sources: Vec<Versioned>,
     pub(super) pending: Rows,
 }
 
@@ -95,7 +96,10 @@ impl RecordStore for Away {
         self.rows.open_waits_of_task(task, after, limit)
     }
 
-    fn records_with(&self, _: &IndexEntry, _: Option<&Key>, _: PageLimit) -> Rows {
+    fn records_with(&self, entry: &IndexEntry, _: Option<&Key>, _: PageLimit) -> Rows {
+        if *entry == IndexEntry::Source {
+            return Ok(self.sources.clone());
+        }
         self.pending.clone()
     }
 

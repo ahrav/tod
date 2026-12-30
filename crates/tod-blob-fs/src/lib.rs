@@ -258,7 +258,7 @@ mod slices;
 mod tests;
 mod write;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -329,6 +329,9 @@ struct State {
     /// When `catching_up` is `true`, `cut` equals `bound + 3 * (bound / 4)`, with integer division.
     /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
     bound: u64,
+    /// A put whose `TRUNCATE` pass at `bound` is refused as busy inserts its compartment, and the compartment's next
+    /// commit removes it.
+    pass_held: BTreeSet<CompartmentId>,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
     named: BTreeMap<PathBuf, slices::Named>,
@@ -388,6 +391,7 @@ impl FsBlobStore {
                 fault: None,
                 threshold: write::THRESHOLD,
                 bound: write::LOG_BOUND,
+                pass_held: BTreeSet::new(),
                 noted: None,
                 named: BTreeMap::new(),
             }),
@@ -442,6 +446,13 @@ impl FsBlobStore {
     #[must_use]
     pub fn notes(&self) -> u64 {
         self.notes.load(Ordering::Relaxed)
+    }
+
+    /// The held compartments in ascending order. A busy `TRUNCATE` result at the log bound leaves the handle usable and
+    /// marks the compartment held until a put commits there.
+    #[must_use]
+    pub fn pass_held(&self) -> Vec<CompartmentId> {
+        self.lock().pass_held.iter().copied().collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

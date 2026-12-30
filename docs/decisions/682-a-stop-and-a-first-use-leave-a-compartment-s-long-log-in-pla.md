@@ -124,6 +124,10 @@ before, and under 3 ms on this one. What a stop inside a slice moves to the next
 
    Where the log then stands above 256 MiB, the next put meets the pass there. At most 4,095 frames stood uncopied at the settle.
    The put of the settle can have copied them with no sync, and the pass then syncs that copy first.
+6. **The held state of entry 670** (`670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md`). The pass that a put
+   pays behind its commit, the one behind a round's last slice among them, makes no compartment *held*, whatever it answers,
+   since that commit has ended the held state ahead of it. A close and a first use that run no pass neither begin nor end that
+   state, so a compartment held by a put at the cut of rule 5 stays held up to its next commit.
 
 No record's shape, no layout, no stored number and no file's name changes. No port changes.
 

@@ -46,7 +46,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, opens, pass_fence, registration, rests, watched, woke,
 };
 use crate::world::World;
 
@@ -72,6 +72,8 @@ struct Flight {
     mark: Mark,
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
+    /// The store's time at the start mark.
+    at: Timestamp,
     has_applied: bool,
     /// A completion eligible for the marked registration was pending at the verb's start.
     pending_completion: bool,
@@ -221,6 +223,8 @@ struct SeenClaim {
 
 #[derive(Debug, Default)]
 struct CurrentPass {
+    /// The store's time at the pass's start mark.
+    at: Option<Timestamp>,
     faulted: bool,
     read_intake: bool,
     seek_credited: bool,
@@ -459,10 +463,35 @@ pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
 #[cfg(test)]
 type TestJudgment = Box<dyn Fn(&Run, &Point<'_>, &Report) + Send + Sync>;
 
+/// `Run::judge` drops each violation of `rule` and `clause` at a task that `row` accepts, and adds it to `count`.
+#[cfg(test)]
+pub(crate) struct TestAside {
+    pub(crate) rule: &'static str,
+    pub(crate) clause: &'static str,
+    pub(crate) row: Box<dyn Fn(&tod_core::records::Task) -> bool + Send + Sync>,
+    pub(crate) count: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl TestAside {
+    fn takes(&self, found: &tod_core::predicates::Violation, after: &Snapshot) -> bool {
+        let row = match found.concern {
+            Concern::Key(Key::Task(id)) => after.task(id),
+            _ => None,
+        };
+        let named = (found.function, found.clause) == (self.rule, self.clause);
+        let taken = named && row.is_some_and(&self.row);
+        self.count.fetch_add(u64::from(taken), Ordering::Relaxed);
+        taken
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
     judgment: Option<TestJudgment>,
+    #[cfg(test)]
+    pub(crate) aside: Option<TestAside>,
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
@@ -1458,6 +1487,9 @@ impl Run {
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
             tally = tally.join(rests(before, &after));
+            if let Some(opened) = rules.opened {
+                tally = tally.join(lease_floor(before, &after, opened));
+            }
             if let Some((slot, guards)) = &rules.pass {
                 let mut core = self.core();
                 if let Some(passes) = core.passes.get_mut(slot) {
@@ -1469,6 +1501,10 @@ impl Run {
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
+        }
+        #[cfg(test)]
+        if let Some(aside) = &self.hooks.aside {
+            tally.violations.retain(|found| !aside.takes(found, &after));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1623,6 +1659,7 @@ impl Run {
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 /// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
 /// `Flight`. `pass_fence` checks those guards against the slot's held lease.
+/// `opened` records the store's time at the start mark of an applied commit's `Claim` or pass.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1630,6 +1667,7 @@ struct Rules {
     admitted: Option<Mark>,
     finished: Option<Mark>,
     pass: Option<(SlotId, Vec<Leased>)>,
+    opened: Option<Timestamp>,
 }
 
 fn minted(before: &Snapshot, after: &Snapshot) -> Option<Leased> {
@@ -2171,10 +2209,13 @@ impl Engine for Run {
                 for (task, event) in starts {
                     core.paths.starts.entry(task).or_insert(event);
                 }
+                let opened = core.passes.get(&slot).and_then(|passes| passes.current.at);
                 drop(core);
                 let fence = call.fences.first().copied().filter(|_| passing);
+                let pass = (passing && applied).then(|| (slot, call.fences.clone()));
                 let rules = Rules {
-                    pass: (passing && applied).then(|| (slot, call.fences.clone())),
+                    opened: pass.as_ref().and(opened),
+                    pass,
                     ..Rules::default()
                 };
                 self.judged(changed, fence, rules);
@@ -2198,6 +2239,7 @@ impl Engine for Run {
             let start = flight.start.clone();
             let mut rules = Rules::default();
             match &mark.verb {
+                Verb::Claim(_) if applied => rules.opened = Some(flight.at),
                 Verb::Bind(event) if applied => {
                     for key in puts {
                         if let Key::Task(task) = key {
@@ -2295,6 +2337,7 @@ impl Engine for Run {
                 .task(lease.task)
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
+        let at = self.world.store_time();
         let position = match verb {
             Verb::Intake(source) => Some(self.stored_position(source)),
             _ => None,
@@ -2335,6 +2378,7 @@ impl Engine for Run {
                 lease: lease.cloned(),
             },
             start: core.last.clone(),
+            at,
             has_applied: false,
             pending_completion,
             commit_attempts: 0,
@@ -2468,6 +2512,7 @@ impl Run {
         let woken =
             last.filter_map(|&entry| Some((entry, self.stands(entry, TaskState::Pending)?)));
         let mut start = CurrentPass {
+            at: Some(at),
             lease,
             kept: kept.to_vec(),
             woken: woken.collect(),

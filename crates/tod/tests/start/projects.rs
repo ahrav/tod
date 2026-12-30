@@ -871,10 +871,11 @@ fn the_word_status_lists_each_project_of_a_stopped_root_and_raises_its_alert() {
             format!("source={label} state=stale "),
             format!("alert kind=stale subject={label} "),
             format!("spool source={label} "),
+            format!("spend source={label} "),
         ];
         let mut pairs = lines.iter().zip(&opens);
         let opened = pairs.all(|(line, opens)| line.starts_with(opens));
-        assert!(lines.len() == 3 && opened, "{out}");
+        assert!(lines.len() == 4 && opened, "{out}");
     }
     let control = "alert kind=stale subject=triage ";
     assert!(out.lines().any(|line| line.starts_with(control)), "{out}");

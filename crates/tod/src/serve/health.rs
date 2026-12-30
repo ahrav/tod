@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
-use tod_core::records::SourceId;
+use tod_core::records::{CompartmentId, SourceId};
 
 use super::Stops;
 use super::args::Region;
@@ -485,16 +485,24 @@ impl HealthDocument {
 }
 
 impl HealthFile {
+    /// `document` derives `status` and `reason` solely from `last`, `unheld`, and `written`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
-        self.listing(&[(route::Source::Held, *figures)], &[])
+        self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
     }
 
-    pub(super) fn listing(
+    /// `listing` returns the document and the held compartments that its status covers. When `last` is
+    /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
+    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the slice is
+    /// empty: the document reads `degraded` with the reason `UNHELD` when `last` is `Status::Healthy` and `unheld` is
+    /// true, and otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
+    /// `written`.
+    pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
         projects: &[(&str, &SourceId, Figures)],
-    ) -> HealthDocument {
+        pass_held: &'a [CompartmentId],
+    ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
         let (word, reason) = if self.unheld && status == Status::Healthy {
@@ -502,11 +510,21 @@ impl HealthFile {
         } else {
             (status.word(), reason(status, self.written))
         };
+        let listed = sources.iter().map(|(_, figures)| figures);
+        let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
+        let degraded = status == Status::Healthy
+            && !pass_held.is_empty()
+            && listed.any(|figures| figures.unread > Some(0));
+        let (word, reason, covered) = if degraded {
+            ("degraded", Some("log_pass_held"), pass_held)
+        } else {
+            (word, reason.as_deref(), &pass_held[..0])
+        };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
             status: word,
-            reason: reason.as_deref(),
+            reason,
             at_ms: figures.at_ms,
             host_ms,
             store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
@@ -531,7 +549,8 @@ impl HealthFile {
                 source: Source::of(source.as_str(), figures),
             })),
         };
-        HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
+        let bytes = serde_json::to_vec(&document).expect("the document's members encode");
+        (HealthDocument(bytes), covered)
     }
 }
 
@@ -612,9 +631,17 @@ fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use tod_core::ports::clock::InMemoryClock;
+    use tod_core::records::{CompartmentId, ScopeId, SourceId, Timestamp};
 
     use super::{Figures, HealthFile, Reason, Status, judge};
     use crate::operator::Process;
+    use crate::serve::args;
+    use crate::serve::layout::Layout;
+    use crate::triage::route;
 
     #[test]
     fn a_stat_entry_reads_its_state_behind_the_last_parenthesis() {
@@ -651,6 +678,121 @@ mod tests {
         let denied = || Err(io::ErrorKind::PermissionDenied.into());
         assert_eq!(judge(denied(), true), Process::Unknown);
         assert_eq!(judge(denied(), false), Process::Unknown);
+    }
+
+    #[test]
+    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        file.last = Some(Status::Healthy);
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
+        let read = Figures {
+            at_ms: Some(1),
+            paused: Some(false),
+            leases_held: 0,
+            state: "busy",
+            accepted: Some(1),
+            pending: Some(0),
+            oldest_pending_age_ms: None,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread: Some(1),
+            pending_after_ms: Some(5),
+            old_work: Some(false),
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 1,
+        };
+        for figures in [
+            read,
+            Figures {
+                at_ms: None,
+                ..read
+            },
+            Figures {
+                paused: Some(true),
+                ..read
+            },
+            Figures {
+                paused: None,
+                ..read
+            },
+            Figures {
+                append_failure_kind: Some("full"),
+                ..read
+            },
+        ] {
+            let (document, told) = file.listing(&[(route::Source::Held, figures)], &[], &held);
+            let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
+            let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+            assert!(text.starts_with(opening), "{text}");
+            assert_eq!(told, held, "{figures:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_pass_degrades_a_healthy_document_beside_an_unread_delivery_alone() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        let figures = |unread| Figures {
+            at_ms: Some(1),
+            paused: Some(false),
+            leases_held: 1,
+            state: "stale",
+            accepted: Some(2),
+            pending: Some(3),
+            oldest_pending_age_ms: Some(4),
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread,
+            pending_after_ms: Some(5),
+            old_work: Some(true),
+            refused_direct: 6,
+            refused_verified: 7,
+            passes: 8,
+        };
+        let project = SourceId::new("acme").expect("a source");
+        let scopes = [1, 2].map(|draw| ScopeId::mint(Timestamp::from_millis(1), draw));
+        let held = scopes.map(|scope| CompartmentId::of(scope.expect("an id")));
+        let values = [None, Some(0), Some(1)];
+        for status in [
+            Status::Starting,
+            Status::Healthy,
+            Status::Unhealthy(Reason::Gate),
+        ] {
+            file.last = Some(status);
+            for row in 0..27 {
+                let counts = [row / 9, row / 3 % 3, row % 3].map(|at| values[at]);
+                let [first, second, third] = counts.map(figures);
+                let sources = [
+                    (route::Source::Triage, first),
+                    (route::Source::Held, second),
+                ];
+                let projects = [("acme", &project, third)];
+                let landed = file.listing(&sources, &projects, &[]).0;
+                let landed = String::from_utf8(landed.bytes().to_vec()).expect("a text");
+                assert!(landed.contains(&format!(r#""status":"{}""#, status.word())));
+                let (document, covered) = file.listing(&sources, &projects, &held);
+                let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
+                if status != Status::Healthy || !counts.contains(&Some(1)) {
+                    let plain = (landed, &held[..0]);
+                    assert_eq!((text, covered), plain, "{status:?} {counts:?}");
+                    continue;
+                }
+                let ahead = r#"{"v":1,"status":"healthy","reason":null,"#;
+                let rest = landed.strip_prefix(ahead).expect("the landed opening");
+                let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+                let degraded = (format!("{opening}{rest}"), &held[..]);
+                assert_eq!((text, covered), degraded, "{counts:?}");
+            }
+        }
     }
 
     #[test]

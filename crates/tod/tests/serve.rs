@@ -3141,6 +3141,74 @@ mod an_effect_refused_for_a_missing_payload {
         drop(watch);
         case.finish();
     }
+
+    #[test]
+    fn a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::Key;
+        let case = Case::new("serve-unheld-held-pass");
+        let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
+        let plant = |opened: &Opened| {
+            let made = unheld::plant(opened);
+            let (scope, home) = (made.operation.scope, made.operation.compartment);
+            let at = Timestamp::from_millis(START);
+            let note = made.alert().note(scope, home, at).expect("a note");
+            let noted = Transaction::new().put(Record::Note(note), Expect::Absent);
+            opened.records.commit(noted).expect("the noted operation");
+            made
+        };
+        let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+            watch.ran("pause", None);
+            let cursor = Key::SourceCursor(support::source());
+            let cursor = watch.opened.records.get(&cursor).expect("a read");
+            let Some(Record::SourceCursor(cursor)) = cursor.map(|row| row.into_record()) else {
+                panic!("the source's cursor");
+            };
+            let at = cursor.compartment;
+            let logged = watch.opened.blobs.put(at, b"a first payload");
+            logged.expect("a put into the log");
+            let file = format!("{}.db", at.scope());
+            let file = layout.data().join("blobs").join(file);
+            let reader = rusqlite::Connection::open(&file).expect("a reader");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            support::append(&layout, &["a"]);
+            let read = |watch: &Watch| {
+                let answer = support::exchange(watch.address, &watch.client, &support::admitted());
+                assert_eq!(support::parts(&answer).0, "HTTP/1.1 200 OK");
+                let document = support::document(&answer);
+                let unread = document["sources"][0]["unread"].as_u64();
+                let listed = watch
+                    .ran("status", None)
+                    .contains(&watch.made.line().into());
+                (told(&document), unread, listed)
+            };
+            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            vec![
+                Box::new(move || {
+                    let held = [json!("degraded"), json!("log_pass_held")];
+                    assert_eq!(read(&first), (held, Some(1), true), "both states stand");
+                    reader.execute_batch("COMMIT").expect("the reader's end");
+                }),
+                Box::new(move || {
+                    let unheld = (degraded(), Some(0), true);
+                    assert_eq!(read(&second), unheld, "the delivery is in");
+                    second.ran("cancel", Some(second.made.operation.task));
+                    second.clock.advance(30_000);
+                }),
+                Box::new(move || assert_eq!(read(&last), (healthy(), Some(0), false))),
+            ]
+        };
+        let watch = looped(&case, &clock, plant, stages);
+        assert_eq!(watch.since(), (vec![], vec![]), "each step stood paused");
+        drop(watch);
+        case.finish();
+    }
 }
 
 mod sv_23_the_loop_exits_on_a_stores_fault {
@@ -4170,6 +4238,499 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
         assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
+    }
+}
+
+mod the_lines_of_a_held_pass {
+    use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ScopeId, Timestamp};
+
+    fn other() -> CompartmentId {
+        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id"))
+    }
+
+    fn told(line: &str, at: CompartmentId) -> bool {
+        line.starts_with(&format!("tod serve: blobs: compartment {}: ", at.scope()))
+    }
+
+    fn registered(case: &Case) -> CompartmentId {
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        CompartmentId::of(support::registered(&records))
+    }
+
+    #[test]
+    fn two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step() {
+        let name = "the_lines_of_a_held_pass::two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(false);
+        }
+        let case = Case::new("serve-held-two");
+        let ran = support::spawn(name, "two", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let mut held = [registered(&case), other()];
+        held.sort_unstable();
+        let text = stderr(&ran);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(told(lines[0], held[0]) && told(lines[1], held[1]), "{text}");
+        assert_eq!(lines[2], "@1 \"degraded\" \"log_pass_held\"");
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop() {
+        let name = "the_lines_of_a_held_pass::a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(true);
+        }
+        for drained in [true, false] {
+            let case = Case::new("serve-held-full");
+            let (unread, writer) = std::io::pipe().expect("a pipe");
+            let filled = support::fill(&writer);
+            let mut command = support::rerun(name, "full", case.root(), &LINE);
+            command.stderr(writer).stdout(std::process::Stdio::piped());
+            let mut child = support::Child::start(command, "full");
+            child.line(support::OUT, "@shown");
+            if drained {
+                let read = unread.try_clone().expect("the pipe's read end");
+                child.attach(support::ERR, read, filled + support::CAPTURE);
+            }
+            let ran = child.ended();
+            assert_eq!(ran.status.code(), Some(0), "drained {drained}: {ran:?}");
+            if drained {
+                let text = stderr(&ran);
+                let mut lines = text.lines().filter(|line| !line.is_empty());
+                let line = lines.next().expect("a line behind the document");
+                assert!(told(line, registered(&case)), "{line}");
+                assert_eq!(lines.next(), None);
+            }
+            drop(unread);
+            case.finish();
+        }
+    }
+
+    fn one_step_beside_held_compartments(full: bool) {
+        let root = std::env::current_dir().expect("the child's working directory");
+        let clock = StoreClock::at(START);
+        let mut wired = support::wired_at(&root, &clock);
+        let settled = wired.health.write(Status::Healthy);
+        settled.expect("the settled line");
+        let at = CompartmentId::of(support::registered(&*wired.opened.records));
+        let blobs = wired.layout.data().join("blobs");
+        let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle");
+        let held = if full { vec![at] } else { vec![at, other()] };
+        let readers = held.iter().map(|at| {
+            let made = wired.opened.blobs.put(*at, b"a first payload");
+            made.expect("the compartment's file");
+            let file = blobs.join(format!("{}.db", at.scope()));
+            let [own, reader] =
+                [&file; 2].map(|file| rusqlite::Connection::open(file).expect("open"));
+            let unwaited = own.busy_timeout(std::time::Duration::ZERO);
+            unwaited.expect("a refused pass answers at once");
+            store.adopt(*at, own).expect("the adopted connection");
+            let logged = store.put(*at, b"a second payload");
+            logged.expect("a put into the log");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            assert!(store.put(*at, b"a third payload").is_err());
+            reader
+        });
+        let readers: Vec<_> = readers.collect();
+        wired.opened.blobs = Arc::new(store);
+
+        let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        support::append(&wired.layout, &["a"]);
+        let shown = board.shown.clone();
+        if full {
+            let shown = shown.clone();
+            std::thread::spawn(move || {
+                while !String::from_utf8_lossy(&shown.bytes()).contains("log_pass_held") {
+                    std::thread::yield_now();
+                }
+                println!("\n@shown");
+            });
+        }
+        let stops = support::stops(move |stop| {
+            if let (Stop::Stepped(_), false) = (stop, full) {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&shown.bytes()).expect("JSON");
+                let [pass, status, reason] =
+                    ["passes", "status", "reason"].map(|name| &document[name]);
+                eprintln!("@{pass} {status} {reason}");
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(status, 0);
+        drop(readers);
+    }
+}
+
+mod a_reader_that_holds_the_pass_of_a_compartments_log {
+    use super::sv_19_the_step_reads_the_pause_first::misshapen;
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tod::serve::layout::Layout;
+    use tod::serve::run::{self, Faults, Stepper};
+    use tod::serve::wire::{self, Wired};
+    use tod_blob_fs::FsBlobStore;
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, EventStatus, Key, Scope, ScopeId, SourceId, Timestamp};
+    use tod_intake_spool::IntakeSpool;
+
+    const CUT: u64 = 1 << 28;
+
+    struct Held {
+        layout: Layout,
+        clock: StoreClock,
+        at: CompartmentId,
+        handle: Arc<FsBlobStore>,
+        producer: Arc<IntakeSpool>,
+        reader: rusqlite::Connection,
+    }
+
+    impl Held {
+        fn say(&self, sql: &str) {
+            self.reader.execute_batch(sql).expect("the reader's word");
+        }
+
+        fn begin(&self) {
+            assert_eq!(self.handle.pass_held(), []);
+            self.say("BEGIN; SELECT count(*) FROM blob;");
+            let name = format!("{}.db-wal", self.at.scope());
+            let log = std::fs::File::options()
+                .write(true)
+                .open(self.layout.data().join("blobs").join(name));
+            log.and_then(|log| log.set_len(CUT))
+                .expect("the log's length");
+        }
+
+        fn refused(&self, bytes: &[u8]) {
+            let refused = self
+                .handle
+                .put(self.at, bytes)
+                .map_err(|error| error.kind());
+            assert_eq!(refused.err(), Some(PortErrorKind::Unavailable));
+            assert_eq!(self.handle.pass_held(), [self.at]);
+            assert_eq!(self.handle.fault(), None, "the handle is left usable");
+        }
+
+        fn commits(&self, bytes: &[u8]) {
+            self.handle.put(self.at, bytes).expect("a commit");
+            assert_eq!(self.handle.pass_held(), []);
+        }
+
+        fn kill_the_producer(&self) {
+            let spool = support::spool_file(&self.layout);
+            let orphan = "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                          VALUES (x'6b', 1, x'6b', x'6b', x'', x'')";
+            spool.execute(orphan, []).expect("a row with no source");
+            let source = SourceId::new("k").expect("a source");
+            assert!(self.producer.last(&source).is_err() && self.producer.is_dead());
+            let repair = "DELETE FROM delivery WHERE source = x'6b'";
+            spool.execute(repair, []).expect("the damage goes");
+        }
+    }
+
+    fn lines(records: &dyn RecordStore) -> [String; 2] {
+        let scope = support::registered(records);
+        [
+            "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands",
+            "the service no longer reports a held pass",
+        ]
+        .map(|text| format!("tod serve: blobs: compartment {scope}: {text}\n"))
+    }
+
+    fn healthy(from: u64, to: u64, step: &str) -> String {
+        String::from_iter((from..=to).map(|n| format!("@{n} {step} \"healthy\" null 0\n")))
+    }
+
+    fn degraded(from: u64, to: u64, step: &str) -> String {
+        let word = r#""degraded" "log_pass_held" 1"#;
+        String::from_iter((from..=to).map(|n| format!("@{n} {step} {word}\n")))
+    }
+
+    fn read(document: &[u8]) -> (serde_json::Value, String) {
+        let document: serde_json::Value = serde_json::from_slice(document).expect("JSON");
+        let unread = &document["sources"][0]["unread"];
+        let word = format!("{} {} {unread}", document["status"], document["reason"]);
+        (document, word)
+    }
+
+    fn served(
+        first: &[&str],
+        waits: usize,
+        act: impl Fn(&Held, u64) -> bool + Send + Sync + 'static,
+    ) {
+        let root = std::env::current_dir().expect("the child's working directory");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            mut health,
+            mut opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = support::wired_at(&root, &clock);
+        health.write(Status::Healthy).expect("the settled line");
+        let settled = std::fs::read(layout.health()).expect("the health file");
+        let at = CompartmentId::of(support::registered(&*opened.records));
+        let blobs = layout.data().join("blobs");
+        let file = blobs.join(format!("{}.db", at.scope()));
+        let [own, reader] = [&file; 2].map(|file| rusqlite::Connection::open(file).expect("open"));
+        let unwaited = own.busy_timeout(std::time::Duration::ZERO);
+        unwaited.expect("a refused pass answers at once");
+        opened.blobs = Arc::new(FsBlobStore::open(&blobs).expect("a second handle"));
+        opened.blobs.adopt(at, own).expect("the adopted connection");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        support::append(&layout, first);
+        let (shown, handle) = (board.shown.clone(), Arc::clone(&opened.blobs));
+        let held = Mutex::new(Held {
+            layout,
+            clock,
+            at,
+            handle,
+            producer,
+            reader,
+        });
+        let asked = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&asked);
+        let stops = support::stops(move |at| {
+            let Stop::Stepped(stepped) = at else { return };
+            let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            let file = std::fs::read(held.layout.health()).expect("the health file");
+            assert_eq!(file, settled, "the health file keeps its bytes");
+            let (document, word) = read(&shown.bytes());
+            let pass = document["passes"].as_u64().expect("a count");
+            let step = match stepped {
+                Stepped::Paused(_) => "paused",
+                Stepped::Unread => "unread",
+                Stepped::Passed(_) => "passed",
+            };
+            eprintln!("@{pass} {step} {word}");
+            stop.store(act(&held, pass), Ordering::SeqCst);
+        });
+        let mut left = waits;
+        let wait = Box::new(move |_| {
+            left -= 1;
+            if left > 0 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let asked: run::StopAsked = Arc::new(move || asked.load(Ordering::SeqCst));
+        let status = run::run(stepper, &faults, wait, &asked, &stops, &mut health, &board);
+        eprintln!("@end {status} {}", read(&board.shown.bytes()).1);
+    }
+
+    #[test]
+    fn the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes";
+        if support::role().is_some() {
+            let put = std::sync::atomic::AtomicU64::new(0);
+            return served(&["a"], 5, move |held, pass| {
+                match pass {
+                    2 => {
+                        held.begin();
+                        held.refused(b"a put that nothing tries again");
+                        put.store(held.handle.puts(), Ordering::SeqCst);
+                    }
+                    3 => support::append(&held.layout, &["b"]),
+                    4 => assert_eq!(held.handle.puts(), put.load(Ordering::SeqCst)),
+                    5 | 11 => held.say("COMMIT"),
+                    10 | 16 => {
+                        held.begin();
+                        support::append(&held.layout, &[if pass == 10 { "c" } else { "d" }]);
+                    }
+                    _ => {}
+                }
+                false
+            });
+        }
+        let case = Case::new("serve-pass-held");
+        let ran = support::spawn(name, "held pass", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        support::ended(&records, 3);
+        let [begun, ended] = lines(&records);
+        let told = [
+            &healthy(1, 3, "passed"),
+            &begun,
+            &degraded(4, 5, "passed"),
+            &ended,
+            &healthy(6, 10, "passed"),
+            &begun,
+            &degraded(11, 11, "passed"),
+            &ended,
+            &healthy(12, 16, "passed"),
+            &begun,
+            &degraded(17, 17, "passed"),
+            "@end 0 \"degraded\" \"log_pass_held\" 1\n",
+        ];
+        assert_eq!(stderr(&ran), told.concat());
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end";
+        if support::role().is_some() {
+            return served(&[], 11, |held, pass| {
+                let (layout, clock) = (&held.layout, &held.clock);
+                let records = support::open_records(layout, clock);
+                let commit = |record, expect| {
+                    let row = Transaction::new().put(record, expect);
+                    records.commit(row).expect("the store's scope row");
+                };
+                match pass {
+                    1 | 6 => {
+                        let expect = if pass == 1 {
+                            held.commits(b"the first use");
+                            Expect::Absent
+                        } else {
+                            let paused = records.get(&Key::Scope(ScopeId::STORE));
+                            let paused = paused.expect("a read").expect("the paused row");
+                            Expect::Version(paused.version())
+                        };
+                        commit(misshapen(), expect);
+                        support::append(layout, &["a"]);
+                        held.begin();
+                        held.refused(b"a put that nothing tries again");
+                    }
+                    2 => {
+                        held.say("COMMIT");
+                        held.commits(b"a commit with no step");
+                    }
+                    3 | 7 => {
+                        let planted = records.get(&Key::Scope(ScopeId::STORE));
+                        let planted = planted.expect("a read").expect("the planted row");
+                        let canonical = Scope::store(Timestamp::from_millis(START));
+                        commit(Record::Scope(canonical), Expect::Version(planted.version()));
+                        support::pause(layout, clock);
+                        if pass == 3 {
+                            held.begin();
+                        }
+                    }
+                    4 => held.say("COMMIT"),
+                    8 => {
+                        let still = "the repeat of a stored payload ends no hold";
+                        assert_eq!(held.handle.pass_held(), [held.at], "{still}");
+                        support::append(layout, &["b"]);
+                    }
+                    _ => {}
+                }
+                pass == 9
+            });
+        }
+        let case = Case::new("serve-pass-held-paused");
+        let ran = support::spawn(name, "held pass", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let [begun, ended] = lines(&records);
+        let told = [
+            &healthy(1, 1, "passed"),
+            &begun,
+            &degraded(2, 2, "unread"),
+            &ended,
+            "@3 unread \"healthy\" null 1\n",
+            &begun,
+            &degraded(4, 4, "paused"),
+            &ended,
+            &healthy(5, 6, "paused"),
+            &begun,
+            &degraded(7, 7, "unread"),
+            &ended,
+            &healthy(8, 8, "paused"),
+            &begun,
+            &degraded(9, 9, "paused"),
+            "@end 0 \"degraded\" \"log_pass_held\" 1\n",
+        ];
+        assert_eq!(stderr(&ran), told.concat());
+        let events = support::events(&records);
+        let pending = |event: &tod_core::records::Event| event.status == EventStatus::Pending;
+        assert!(
+            events.len() == 1 && events.iter().all(pending),
+            "{events:?}"
+        );
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end";
+        if let Some((role, _)) = support::role() {
+            return served(&[], 3, move |held, pass| {
+                match pass {
+                    1 => {
+                        held.commits(b"the first use");
+                        support::append(&held.layout, &["a"]);
+                        held.begin();
+                    }
+                    2 => {
+                        support::append(&held.layout, &["b"]);
+                        if role == "unwritten" {
+                            held.say("COMMIT");
+                            held.commits(b"a commit behind the last reading");
+                            let new = held.layout.health_new();
+                            std::fs::create_dir(new).expect("a directory at the new name");
+                        }
+                        held.kill_the_producer();
+                    }
+                    _ => panic!("a step behind the fault"),
+                }
+                false
+            });
+        }
+        let ends = [
+            (
+                "written",
+                "\"unhealthy\" \"stores\"",
+                support::unhealthy("stores"),
+            ),
+            (
+                "unwritten",
+                "\"degraded\" \"log_pass_held\"",
+                support::healthy(),
+            ),
+        ];
+        for (role, word, file) in ends {
+            let case = Case::new(&format!("serve-pass-held-fault-{role}"));
+            let ran = support::spawn(name, role, case.root(), &LINE);
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            let records = support::open_records(&case.layout(), &StoreClock::at(START));
+            let [begun, _] = lines(&records);
+            let end = format!("@end 1 {word} 2\n");
+            let told = [
+                &healthy(1, 1, "passed"),
+                &begun,
+                &degraded(2, 2, "passed"),
+                &end,
+            ];
+            assert_eq!(stderr(&ran), told.map(String::as_str).concat(), "{role}");
+            assert_eq!(support::status(&case.layout()), file, "{role}");
+            drop(records);
+            case.finish();
+        }
     }
 }
 
@@ -10327,16 +10888,13 @@ mod cq_17_a_root_has_one_owning_process {
             guarded(main),
             "the held arm and held stand as the guard reads them"
         );
-        let (first, second) = (
-            "std::env::var_os(\"TOD_FRONT_FOR\"),",
-            "std::env::var_os(\"TOD_FRONT\"),",
-        );
+        let (first, second) = ("std::env::var_os(\"TOD_FRONT_FOR\"),", "front,");
         let refused = [
             main.replace(
                 "Err(Unopened::Held) => held(&command, &mut out, &mut err),",
                 "Err(Unopened::Held) => { let _ = held(&command, &mut out, &mut err); leased(&command).err().map_or(Exit::Held, |_| Exit::Held) }",
             ),
-            main.replace(&format!("{first}\n        {second}"), &format!("{second}\n        {first}")),
+            main.replace(&format!("{first} {second}"), &format!("{second} {first}")),
             main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
         ];
         for planted in &refused {
@@ -10348,7 +10906,7 @@ mod cq_17_a_root_has_one_owning_process {
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
         let arm = "Err(Unopened::Held)=>held(&command,&mutout,&muterr),Err(Unopened::Refused(refusal))=>{";
-        let body = "fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),];forward::held(command,values,Client::system(),out,err)}";
+        let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(command,values,Client::system(),out,err)}";
         kept.matches(arm).count() == 1
             && kept.matches(body).count() == 1
             && kept.matches("held(").count() == 3
@@ -13341,7 +13899,8 @@ mod the_status_judges_a_root_as_a_start_does {
                 let (pages, frames) = (read.pages, read.frames);
                 let line = format!(
                     "check records=whole pages={pages} frames={frames} rows={rows} indexes={indexes} events=3 \
-                     unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0\n"
+                     unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0 \
+                     operations_unheld=0 traces_unheld=0\n"
                 );
                 ((Some(0), line, String::new()), frames, rows)
             };
@@ -14112,7 +14671,7 @@ mod the_status_judges_a_root_as_a_start_does {
             "opened?;",
             "if journal {\n        return Err(unjudged(\"a rollback journal\"));\n    }",
             "let log = open(&stores::beside(&main, \"-wal\"))?;",
-            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),\n        _ => None,\n    };\n    let across = across.transpose().map_err(|reason| unjudged(&reason))?;\n    let refusal = across.as_ref().and_then(across::Found::refusal);\n    let accounted = account.zip(across.as_ref()).filter(|_| refusal.is_none());\n    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
+            "let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);\n    let across = match &walked {\n        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),\n        _ => None,\n    };\n    let found = across.as_ref().and_then(|read| read.as_ref().ok());\n    let refusal = found.and_then(across::Found::refusal);\n    let accounted = account.zip(found).filter(|_| refusal.is_none());\n    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));\n    let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);\n    let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];\n    let stands = |dir: &File| stores::stands_at(dir, &records);\n    if stamps()? != ahead || handles != ahead[..2] || !pinned.as_ref().is_some_and(stands) {\n        return Err(unjudged(\"a file changed under the walk\"));\n    }",
         ];
 
         fn step(part: &str) -> &'static str {
@@ -14252,8 +14811,9 @@ mod the_status_judges_a_root_as_a_start_does {
             use tod_core::ports::destination::Destination;
             use tod_core::ports::intake::Intake;
             use tod_core::records::{
-                ContentHash, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId,
-                EventKind, EventStatus, Operation, OperationId, OperationState, Receipt,
+                ContentHash, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+                EventId, EventKind, EventStatus, Locator, Operation, OperationId, OperationState,
+                PayloadRef, Receipt, RunId, TraceEntry, TraceId, TraceKind,
             };
             use tod_destination_file::FileDestination;
             use tod_intake_spool::IntakeSpool;
@@ -14283,13 +14843,20 @@ mod the_status_judges_a_root_as_a_start_does {
                     let own = CompartmentId::of(support::registered(&records));
                     let data = case.layout().data().to_path_buf();
                     let main = data.join("records").join(FILE_NAME);
-                    Self {
+                    let root = Self {
                         case,
                         data,
                         main,
                         clock,
                         own,
-                    }
+                    };
+                    root.put(own, b"report");
+                    root
+                }
+
+                fn put(&self, own: CompartmentId, payload: &[u8]) {
+                    let put = self.stores().blobs.put(own, payload);
+                    put.expect("a payload of the case");
                 }
 
                 fn take(&self, ids: &[&str]) {
@@ -14390,6 +14957,34 @@ mod the_status_judges_a_root_as_a_start_does {
                     Operation::new(id, task, hash, private, own.scope(), own, at)
                 }
 
+                fn naming(&self, draw: u128, own: CompartmentId, payload: &[u8]) -> Operation {
+                    let mut operation = self.made(draw);
+                    operation.payload_hash = ContentHash::of(payload);
+                    operation.compartment = own;
+                    operation
+                }
+
+                fn entry(&self, draw: u128, own: CompartmentId, payload: PayloadRef) {
+                    let at = Timestamp::from_millis(START);
+                    self.commit(Record::TraceEntry(TraceEntry::new(
+                        TraceId::mint(at, draw).expect("an id"),
+                        self.made(draw).task,
+                        RunId::mint(at, draw).expect("an id"),
+                        TraceKind::new("step").expect("a kind"),
+                        payload,
+                        Cost::from_billionths(0),
+                        self.own.scope(),
+                        own,
+                        at,
+                    )));
+                }
+
+                fn undecode(&self, kind: RecordKind) {
+                    let kind = kind.code();
+                    let sql = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+                    change(&self.main, &sql);
+                }
+
                 fn publish(&self, draws: impl IntoIterator<Item = u128>) {
                     let sink = FileDestination::open(&self.sink()).expect("the sink opens");
                     let sent = draws.into_iter().map(|draw| {
@@ -14414,11 +15009,21 @@ mod the_status_judges_a_root_as_a_start_does {
                     let read = walked(&self.main);
                     let (pages, frames, rows) = (read.pages, read.frames, read.rows);
                     let line = format!(
-                        "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {members}\n"
+                        "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {members} \
+                         operations_unheld=0 traces_unheld=0\n"
                     );
                     let whole = (Some(0), line, String::new());
                     assert_eq!(said(&self.case, &self.data), whole);
-                    self.counts(members);
+                    assert_eq!(self.counts(members), [0, 0], "{members}");
+                }
+
+                fn lacks(&self, members: &str, others: [usize; 2], class: &str) {
+                    let [operations, traces] = others;
+                    let line = refusal(&format!(
+                        "{members} operations_unheld={operations} traces_unheld={traces} class={class}"
+                    ));
+                    assert_eq!(said(&self.case, &self.data), line);
+                    assert_eq!(self.counts(members), others, "{members}");
                 }
 
                 fn refused(&self, members: &str, class: &str) {
@@ -14428,7 +15033,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 }
 
                 /// The five members that a pass holds at 0 are the adapters' counts on a copy of the root.
-                fn counts(&self, members: &str) {
+                fn counts(&self, members: &str) -> [usize; 2] {
                     let told =
                         ["unheld", "pending_unheld", "apart", "lineless", "shared"].map(|name| {
                             let member = members
@@ -14439,8 +15044,37 @@ mod the_status_judges_a_root_as_a_start_does {
                     let copy = self.case.root().join("copy");
                     copied(&self.data, &copy);
                     assert_eq!(told, counted(&copy, &self.clock), "{members}");
+                    let [operations_unheld, traces_unheld] = lacking(&copy, &self.clock);
                     fs::remove_dir_all(copy).expect("the copy goes");
+                    [operations_unheld, traces_unheld]
                 }
+            }
+
+            /// `lacking` returns `[operations_unheld, traces_unheld]`, counting the records whose compartment
+            /// lacks the referenced payload in the copied store.
+            fn lacking(copy: &Path, clock: &StoreClock) -> [usize; 2] {
+                let stores = stores::open_on(copy, clock.host()).expect("the copy's stores open");
+                let lacks = |own: CompartmentId, hash: &ContentHash| {
+                    let held = stores.blobs.get(own, hash);
+                    held.expect("a read of the payload").is_none()
+                };
+                let count = |kind| {
+                    let rows = support::rows(&stores.records, kind);
+                    let lacking = rows.iter().filter(|row| match row {
+                        Record::Operation(one) => lacks(one.compartment, &one.payload_hash),
+                        Record::TraceEntry(one) => match &one.payload_ref {
+                            PayloadRef::Stored(hash) => lacks(one.compartment, hash),
+                            PayloadRef::Fetchable { .. } => false,
+                        },
+                        other => panic!("{other:?} under another kind"),
+                    });
+                    lacking.count()
+                };
+                [RecordKind::Operation, RecordKind::TraceEntry].map(count)
+            }
+
+            fn task(draw: u128) -> TaskId {
+                TaskId::mint(Timestamp::from_millis(START), draw).expect("an id")
             }
 
             /// Commits `sql` once and keeps the log that holds the commit.
@@ -14763,19 +15397,22 @@ mod the_status_judges_a_root_as_a_start_does {
                     fs::write(root.sink(), &sink[..length]).expect("the cut sink");
                     let members =
                         format!("{rest} lines=2 part={part} receipt=3 lineless=1 shared=0");
-                    root.refused(&members, "receipt");
+                    root.refused(&members, &format!("receipt task={}", task(3)));
                 }
                 root.publish([4]);
                 let members = format!("{rest} lines=3 part=0 receipt=3 lineless=0 shared=1");
-                root.logged().refused(&members, "shared");
+                let shared = format!("shared task={}", task(4));
+                root.logged().refused(&members, &shared);
                 let third = || Some(Receipt::new("line-3").expect("a receipt"));
                 root.operation(5, OperationState::Confirmed, third());
                 root.operation(6, OperationState::Unknown, third());
                 let members = format!("{rest} lines=3 part=0 receipt=3 lineless=0 shared=2");
-                root.logged().refused(&members, "shared");
+                let shared = format!("{shared} task={}", task(5));
+                root.logged().refused(&members, &shared);
                 fs::write(root.sink(), &sink[..ends[0]]).expect("one line");
                 let members = format!("{rest} lines=1 part=0 receipt=3 lineless=4 shared=2");
-                root.refused(&members, "receipt");
+                let first = format!("receipt task={} task={}", task(3), task(2));
+                root.refused(&members, &first);
                 root.case.finish();
             }
 
@@ -14799,7 +15436,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let ninth = ninth.expect("the ninth line's end") + 1;
                 fs::write(root.sink(), &sink[..ninth]).expect("nine lines");
                 let lines = "lines=9 part=0 receipt=10 lineless=1";
-                root.refused(&members(rest, lines), "receipt");
+                root.refused(&members(rest, lines), &format!("receipt task={}", task(10)));
 
                 root.take(&["d"]);
                 root.lay("spool", &spool);
@@ -15198,6 +15835,454 @@ mod the_status_judges_a_root_as_a_start_does {
                 let counted = ("serve/across.rs".to_owned(), 2);
                 let found = calls("counted(").contains(&counted);
                 assert!(found, "the head and one read of the sink");
+            }
+
+            mod the_payloads_of_the_other_rows {
+                use super::*;
+
+                const ABSENT: &[u8] = b"bytes that no file holds";
+
+                fn members(lines: usize) -> String {
+                    format!(
+                        "events=3 {HELD} cursors=1 apart=0 lines={lines} part=0 receipt={lines} lineless=0 shared=0"
+                    )
+                }
+
+                fn stored(payload: &[u8]) -> PayloadRef {
+                    PayloadRef::Stored(ContentHash::of(payload))
+                }
+
+                fn another_compartment() -> CompartmentId {
+                    let id = ScopeId::mint(Timestamp::from_millis(START), 98);
+                    CompartmentId::of(id.expect("an id"))
+                }
+
+                #[test]
+                fn an_operation_whose_payload_its_compartment_s_file_lacks_is_refused() {
+                    let root = Root::new("others-operation");
+                    root.logged().passes(&members(0));
+                    let earlier = root.kept("blobs");
+                    root.put(root.own, b"sent");
+                    let later = root.logged().kept("blobs");
+                    let mut sent = root.naming(1, root.own, b"sent");
+                    sent.state = OperationState::Dispatched;
+                    root.commit(Record::Operation(sent.clone()));
+                    root.logged().passes(&members(0));
+                    root.lay("blobs", &earlier);
+                    root.lacks(&members(0), [1, 0], "operation");
+
+                    root.lay("blobs", &later);
+                    let sink = FileDestination::open(&root.sink()).expect("the sink opens");
+                    let receipt = sink.deliver(&sent, b"sent").expect("a receipt");
+                    (sent.state, sent.receipt) = (OperationState::Confirmed, Some(receipt));
+                    root.commit(Record::Operation(sent));
+                    root.logged().passes(&members(1));
+                    root.lay("blobs", &earlier);
+                    root.lacks(&members(1), [1, 0], "operation");
+
+                    let main = root.blobs();
+                    root.logged();
+                    let main_file = fs::read(&main).expect("the compartment's main file");
+                    let cut = fs::metadata(log_of(&main)).expect("the log").len();
+                    let [hash, bytes] =
+                        [ContentHash::of(b"sent").as_bytes(), &b"sent"[..]].map(support::hex);
+                    let insert =
+                        format!("INSERT INTO blob (hash, data) VALUES (X'{hash}', X'{bytes}')");
+                    held(&main, &insert);
+                    let main_alone = fs::read(&main).expect("the compartment's main file");
+                    assert_eq!(main_alone, main_file, "the log alone holds the payload");
+                    root.passes(&members(1));
+                    let log = File::options().write(true).open(log_of(&main));
+                    let shortened = log.and_then(|log| log.set_len(cut));
+                    shortened.expect("the last commit goes");
+                    root.lacks(&members(1), [1, 0], "operation");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn an_operation_is_read_in_each_state() {
+                    let root = Root::new("others-states");
+                    let states = [
+                        OperationState::Intended,
+                        OperationState::Dispatched,
+                        OperationState::Confirmed,
+                        OperationState::Unknown,
+                        OperationState::Failed,
+                    ];
+                    let sound = bytes_under(&root.data);
+                    let commit = |draw: u128, state: OperationState| {
+                        let mut operation = root.naming(draw, root.own, ABSENT);
+                        let tracker = DestinationId::new("tracker").expect("a destination");
+                        (operation.state, operation.destination) = (state, tracker);
+                        root.commit(Record::Operation(operation));
+                    };
+                    for state in states {
+                        root.lay("", &sound);
+                        commit(1, state);
+                        root.lacks(&members(0), [1, 0], "operation");
+                    }
+                    root.lay("", &sound);
+                    for (draw, state) in (1..).zip(states) {
+                        commit(draw, state);
+                    }
+                    root.logged().lacks(&members(0), [5, 0], "operation");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn each_row_is_read_against_the_file_of_its_own_compartment() {
+                    let root = Root::new("others-compartments");
+                    let other = another_compartment();
+                    root.put(root.own, b"sent");
+                    root.commit(Record::Operation(root.naming(1, other, b"sent")));
+                    root.logged().lacks(&members(0), [1, 0], "operation");
+                    root.put(other, b"step");
+                    root.logged().lacks(&members(0), [1, 0], "operation");
+                    root.put(other, b"sent");
+                    root.logged().passes(&members(0));
+                    root.entry(2, root.own, stored(b"step"));
+                    root.logged().lacks(&members(0), [0, 1], "trace");
+                    root.put(root.own, b"step");
+                    root.logged().passes(&members(0));
+                    root.put(root.own, b"alone");
+                    root.entry(3, other, stored(b"alone"));
+                    root.logged().lacks(&members(0), [0, 1], "trace");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn each_row_of_a_cancelled_task_is_read_in_its_own_compartment_and_counts() {
+                    let root = Root::new("others-cancelled");
+                    let (at, own) = (Timestamp::from_millis(START), root.own);
+                    let mut ended = Task::new(task(1), Serves::Goal, own.scope(), own, at);
+                    ended.state = TaskState::Cancelled;
+                    root.commit(Record::Task(ended));
+                    root.put(own, b"sent");
+                    root.event(2, own, b"sent");
+                    let members = members(0).replace("events=3", "events=4");
+                    root.logged().passes(&members);
+                    let other = another_compartment();
+                    root.commit(Record::Operation(root.naming(1, other, b"sent")));
+                    root.entry(1, other, stored(b"sent"));
+                    root.logged().lacks(&members, [1, 1], "operation");
+                    root.entry(4, other, stored(b""));
+                    root.logged().lacks(&members, [1, 2], "operation");
+                    root.commit(Record::Operation(root.naming(3, own, ABSENT)));
+                    root.logged().lacks(&members, [2, 2], "operation");
+                    root.put(other, b"sent");
+                    root.put(other, b"");
+                    root.logged().lacks(&members, [1, 0], "operation");
+                    root.put(own, ABSENT);
+                    root.logged().passes(&members);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_commit_that_the_log_holds_in_part_brings_no_payload() {
+                    let root = Root::new("others-part");
+                    let (main, sent) = (root.blobs(), [b's'; 2_000]);
+                    root.commit(Record::Operation(root.naming(1, root.own, &sent)));
+                    root.logged().lacks(&members(0), [1, 0], "operation");
+                    let hash = ContentHash::of(&sent);
+                    let [named, bytes] = [hash.as_bytes(), &sent[..]].map(support::hex);
+                    let insert =
+                        format!("INSERT INTO blob (hash, data) VALUES (X'{named}', X'{bytes}')");
+                    let ahead = fs::metadata(log_of(&main)).expect("the log").len();
+                    held(&main, &insert);
+                    root.passes(&members(0));
+                    let log = fs::read(log_of(&main)).expect("the log");
+                    let size = u32::from_be_bytes(log[8..12].try_into().unwrap());
+                    let frame = usize::try_from(size).expect("a page's size") + 24;
+                    let part = &log[..log.len() - frame];
+                    fs::write(log_of(&main), part).expect("the log without its last frame");
+                    let behind = &part[usize::try_from(ahead).expect("a length")..];
+                    let named = behind.chunks(frame).filter(|frame| {
+                        frame[24] == 10 && frame.windows(32).any(|at| at == hash.as_bytes())
+                    });
+                    assert_eq!(named.count(), 1, "the index's page stands in the log");
+                    root.lacks(&members(0), [1, 0], "operation");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_compartment_s_file_is_known_by_its_id_and_read_by_its_index() {
+                    let root = Root::new("others-index");
+                    let main = root.blobs();
+                    let page = |tree: &str| {
+                        let file = rusqlite::Connection::open(&main).expect("a connection");
+                        let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
+                        let page = file.query_row(sql, [tree], |row| row.get::<_, u32>(0));
+                        page.expect("the tree's root")
+                    };
+                    let folded = || {
+                        change(&main, "PRAGMA wal_checkpoint(TRUNCATE)");
+                        fs::read(&main).expect("the compartment's main file")
+                    };
+                    let earlier = folded();
+                    let size = usize::from(u16::from_be_bytes([earlier[16], earlier[17]]));
+                    root.put(root.own, b"sent");
+                    root.commit(Record::Operation(root.naming(1, root.own, b"sent")));
+                    folded();
+                    root.passes(&members(0));
+                    let sound = bytes_under(&root.data);
+
+                    let other = another_compartment();
+                    root.commit(Record::Operation(root.naming(2, other, b"sent")));
+                    let named = root.data.join(format!("blobs/{}.db", other.scope()));
+                    fs::copy(&main, named).expect("the file of another compartment");
+                    let unjudged = refusal(&format!("not judged: blobs: page {}", page("meta")));
+                    assert_eq!(said(&root.case, &root.data), unjudged);
+
+                    root.lay("", &sound);
+                    let index = usize::try_from(page("sqlite_autoindex_blob_1")).expect("a page");
+                    let at = (index - 1) * size;
+                    lay(&main, at as u64, &earlier[at..at + size]);
+                    root.lacks(&members(0), [1, 0], "operation");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes() {
+                    let root = Root::new("others-traces");
+                    let own = support::rows(&root.stores().records, RecordKind::TraceEntry);
+                    let names_bytes = |row: &Record| match row {
+                        Record::TraceEntry(entry) => {
+                            matches!(entry.payload_ref, PayloadRef::Stored(_))
+                        }
+                        _ => false,
+                    };
+                    let some = own.iter().any(names_bytes);
+                    assert!(some, "an entry of the service that names stored bytes");
+                    let locator = Locator::new("elsewhere/1").expect("a locator");
+                    let hash = ContentHash::of(ABSENT);
+                    root.entry(1, root.own, PayloadRef::Fetchable { locator, hash });
+                    root.logged().passes(&members(0));
+                    root.entry(2, root.own, stored(b"step"));
+                    root.logged().lacks(&members(0), [0, 1], "trace");
+                    root.entry(3, root.own, stored(b"step"));
+                    root.logged().lacks(&members(0), [0, 2], "trace");
+                    root.put(root.own, b"step");
+                    root.logged().passes(&members(0));
+                    root.entry(4, root.own, stored(ABSENT));
+                    root.commit(Record::Operation(root.naming(5, root.own, ABSENT)));
+                    root.logged().lacks(&members(0), [1, 1], "operation");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_landed_end_keeps_its_line_beside_what_the_fourth_read_would_tell() {
+                    let root = Root::new("others-landed");
+                    root.publish([1, 2]);
+                    root.logged().passes(&members(2));
+                    let sound = bytes_under(&root.data);
+                    root.undecode(RecordKind::TraceEntry);
+                    let undecoded = refusal("not judged: a stored body");
+                    assert_eq!(said(&root.case, &root.data), undecoded, "the control");
+                    root.commit(Record::Operation(root.naming(8, root.own, ABSENT)));
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, undecoded, "beside an absent payload");
+                    let other = another_compartment();
+                    let file = root.data.join(format!("blobs/{}.db", other.scope()));
+                    let of_another_layout = || {
+                        root.put(other, b"sent");
+                        root.commit(Record::Operation(root.naming(8, other, b"sent")));
+                        change(&file, "PRAGMA user_version = 2");
+                    };
+                    root.lay("", &sound);
+                    of_another_layout();
+                    let layout = refusal("not judged: blobs: layout 2");
+                    assert_eq!(said(&root.case, &root.data), layout, "the control");
+                    root.commit(Record::Operation(root.naming(7, root.own, ABSENT)));
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, layout, "beside an absent payload");
+                    root.undecode(RecordKind::TraceEntry);
+                    let told = said(&root.case, &root.data);
+                    assert_eq!(told, undecoded, "beside a file of another layout");
+                    let absent = || {
+                        root.commit(Record::Operation(root.naming(8, root.own, ABSENT)));
+                        root.entry(9, root.own, stored(ABSENT));
+                    };
+                    root.lay("", &sound);
+                    absent();
+                    root.lacks(&members(2), [1, 1], "operation");
+
+                    let given = |receipt: Option<&str>| {
+                        let receipt =
+                            receipt.map(|receipt| Receipt::new(receipt).expect("a receipt"));
+                        root.operation(3, OperationState::Confirmed, receipt);
+                    };
+                    let source = support::source();
+                    let last = root.spool().last(&source).expect("the last position").get();
+                    let held = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1";
+                    let lines = "lines=2 part=0 receipt=2 lineless=0";
+                    let ends: [(String, &dyn Fn()); 5] = [
+                        (
+                            format!(
+                                "events=3 unheld=3 pending_unheld=0 serves=1 cursors=1 apart=0 {lines} shared=0 class=payload"
+                            ),
+                            &|| change(&root.blobs(), "DELETE FROM blob"),
+                        ),
+                        (
+                            format!(
+                                "{held} apart=1 {lines} shared=0 class=position cursor={} acked={last} last={last}",
+                                last + 1
+                            ),
+                            &|| root.cursor(&source, last + 1),
+                        ),
+                        (
+                            format!(
+                                "{held} apart=0 lines=0 part=0 receipt=2 lineless=2 shared=0 class=receipt task={} task={}",
+                                task(2),
+                                task(1)
+                            ),
+                            &|| fs::write(root.sink(), "").expect("a sink of no line"),
+                        ),
+                        (
+                            format!(
+                                "{held} apart=0 {lines} shared=1 class=shared task={}",
+                                task(3)
+                            ),
+                            &|| given(Some("line-2")),
+                        ),
+                        ("not judged: a receipt".to_owned(), &|| given(None)),
+                    ];
+                    let beside: [(&str, &dyn Fn()); 3] = [
+                        ("absent payloads", &absent),
+                        ("undecoded entries", &|| {
+                            root.undecode(RecordKind::TraceEntry)
+                        }),
+                        ("a file of another layout", &of_another_layout),
+                    ];
+                    for (line, bring) in ends {
+                        root.lay("", &sound);
+                        bring();
+                        let (landed, brought) = (refusal(&line), bytes_under(&root.data));
+                        assert_eq!(said(&root.case, &root.data), landed, "alone");
+                        for (what, disturb) in beside {
+                            root.lay("", &brought);
+                            disturb();
+                            assert_eq!(said(&root.case, &root.data), landed, "beside {what}");
+                        }
+                    }
+                    root.case.finish();
+                }
+            }
+
+            #[test]
+            fn a_refusal_by_receipt_and_one_by_shared_each_name_the_task_that_they_count() {
+                let rest = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0";
+                let root = Root::new("across-task");
+                root.publish([1, 2]);
+                let sink = fs::read(root.sink()).expect("the sink");
+                let first = sink.iter().position(|byte| *byte == b'\n');
+                let first = first.expect("the first line's end") + 1;
+                fs::write(root.sink(), &sink[..first]).expect("a sink of one line");
+                let members = format!("{rest} lines=1 part=0 receipt=2 lineless=1 shared=0");
+                root.refused(&members, &format!("receipt task={}", task(2)));
+                root.publish([3]);
+                let members = format!("{rest} lines=2 part=0 receipt=2 lineless=0 shared=1");
+                root.refused(&members, &format!("shared task={}", task(3)));
+                let mut again = root.made(3);
+                let effect = EffectKind::new("again").expect("a kind");
+                let (own, to) = (root.own, &again.destination);
+                again.id = OperationId::derive(own, again.task, Serves::Goal, &effect, to);
+                again.state = OperationState::Confirmed;
+                again.receipt = Some(Receipt::new("line-2").expect("a receipt"));
+                root.commit(Record::Operation(again));
+                let members = format!("{rest} lines=2 part=0 receipt=2 lineless=0 shared=2");
+                let twice = format!("shared task={} task={}", task(3), task(3));
+                root.refused(&members, &twice);
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_refusal_that_counts_three_operations_names_the_tasks_of_the_first_two() {
+                let rest = "events=3 unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0";
+                let root = Root::new("across-two-tasks");
+                root.publish([1]);
+                let line = || Some(Receipt::new("line-1").expect("a receipt"));
+                for draw in [2, 3, 4] {
+                    root.operation(draw, OperationState::Confirmed, line());
+                }
+                let members = format!("{rest} lines=1 part=0 receipt=1 lineless=0 shared=3");
+                let first = format!("shared task={} task={}", task(2), task(3));
+                root.refused(&members, &first);
+                root.operation(1, OperationState::Dispatched, None);
+                fs::write(root.sink(), "").expect("a sink of no line");
+                let members = format!("{rest} lines=0 part=0 receipt=1 lineless=3 shared=2");
+                let first = format!("receipt task={} task={}", task(2), task(3));
+                root.refused(&members, &first);
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_refusal_names_no_task_that_another_class_counts() {
+                let root = Root::new("across-other-tasks");
+                root.publish([1, 2, 3]);
+                root.operation(4, OperationState::Confirmed, Receipt::new("line-1").ok());
+                let sink = fs::read(root.sink()).expect("the sink");
+                let third = sink[..sink.len() - 1]
+                    .iter()
+                    .rposition(|byte| *byte == b'\n');
+                let third = third.expect("the second line's end") + 1;
+                fs::write(root.sink(), &sink[..third]).expect("a sink of two lines");
+                let lines = "lines=2 part=0 receipt=3 lineless=1 shared=1";
+                let rest = format!("events=3 {HELD} cursors=1");
+                let members = format!("{rest} apart=0 {lines}");
+                root.refused(&members, &format!("receipt task={}", task(3)));
+                let source = support::source();
+                let last = root.spool().last(&source).expect("the last position").get();
+                root.cursor(&source, last + 1);
+                let at = format!("cursor={} acked={last} last={last}", last + 1);
+                let members = format!("{rest} apart=1 {lines}");
+                root.refused(&members, &format!("position {at}"));
+                change(&root.blobs(), "DELETE FROM blob");
+                let members = members.replace("events=3 unheld=0", "events=3 unheld=3");
+                root.refused(&members, &format!("payload {at}"));
+                root.case.finish();
+            }
+
+            #[test]
+            fn a_file_that_changes_during_a_read_is_told_ahead_of_what_the_read_found() {
+                let root = Root::new("across-moved");
+                root.publish([1]);
+                let own: &'static str = format!("{}.db", root.own.scope()).leak();
+                let (whole, calls) = stepped(&root.case, &root.data, &[]);
+                assert_eq!(whole.0, Some(0), "the control: {whole:?}");
+                let (call, _, fourth) = last(&calls, libc::SYS_openat, own);
+                let changed = refusal("not judged: a file changed under the walk");
+                let blobs = root.data.join("blobs");
+                let [other, aside] = ["other", "aside"].map(|name| root.case.root().join(name));
+                let moves = |from: &Path, to: &Path| fs::rename(from, to).expect("a move");
+                let exchange = || {
+                    moves(&blobs, &aside);
+                    moves(&other, &blobs);
+                };
+                let restore = || {
+                    moves(&blobs, &other);
+                    moves(&aside, &blobs);
+                };
+                let hash = support::hex(ContentHash::of(b"report").as_bytes());
+                let lacking = format!("DELETE FROM blob WHERE hash = X'{hash}'");
+                let layout = "PRAGMA user_version = 2";
+                for (sql, end, open) in [
+                    (layout, "not judged: blobs: layout 2\n", fourth - 1),
+                    (layout, "not judged: blobs: layout 2\n", fourth),
+                    (&lacking, "traces_unheld=0 class=operation\n", fourth),
+                ] {
+                    copied(&blobs, &other);
+                    change(&other.join(own), sql);
+                    exchange();
+                    let (_, _, line) = said(&root.case, &root.data);
+                    assert!(line.ends_with(end), "from the start on: {line}");
+                    restore();
+                    let end = (libc::SYS_exit_group, "", 1);
+                    let acts: [Act<'_>; 2] = [((call, own, open), &exchange), (end, &restore)];
+                    let (said, _) = stepped(&root.case, &root.data, &acts);
+                    assert_eq!(said, changed, "{sql}, at open {open}");
+                    fs::remove_dir_all(&other).expect("the other directory goes");
+                }
+                root.case.finish();
             }
 
             mod a_sender_s_record {
@@ -16147,6 +17232,196 @@ mod the_status_judges_a_root_as_a_start_does {
                         reads, base_reads,
                         "a refused root needs no further spool read"
                     );
+                    root.case.finish();
+                }
+
+                #[test]
+                fn an_account_runs_on_no_root_that_the_fourth_read_refuses() {
+                    let root = Root::new("account-fourth");
+                    let record = [id("nothing"), id("a"), id("unnamed")].join("\n");
+                    root.publish([1]);
+                    root.accounts(&[(id("a"), "done"), (id("b"), "done")]);
+                    root.accounts(&[(id("nothing"), "absent"), (id("a"), "done")]);
+                    let absent = TaskId::mint(Timestamp::from_millis(START), 99);
+                    root.stored(2, &posted("mail", "unnamed", "1"), absent);
+                    let task = refusal("not judged: a stored task");
+                    assert_eq!(root.told(&record), task, "the control");
+                    root.commit(Record::Operation(root.naming(3, root.own, b"absent")));
+                    let members = format!(
+                        "events=4 {HELD} cursors=1 apart=0 lines=1 part=0 receipt=1 lineless=0 shared=0"
+                    );
+                    root.lacks(&members, [1, 0], "operation");
+                    let refused = said(&root.case, &root.data);
+                    assert_eq!(root.told(&record), refused);
+                    let (alone, reads) = spool_reads(&root, || said(&root.case, &root.data));
+                    let beside = spool_reads(&root, || root.told(id("a")));
+                    assert_eq!(beside, (alone, reads), "a line that reads done");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn an_account_runs_on_no_root_that_a_trace_entry_alone_refuses() {
+                    let root = Root::new("account-trace");
+                    root.accounts(&[(id("a"), "done")]);
+                    root.accounts(&[(id("nothing"), "absent"), (id("a"), "done")]);
+                    let sound = bytes_under(&root.data);
+                    let entry = || {
+                        let absent = PayloadRef::Stored(ContentHash::of(b"absent"));
+                        root.entry(3, root.own, absent);
+                        root.lacks(
+                            &format!("events=3 {HELD} cursors=1 apart=0 {UNSENT}"),
+                            [0, 1],
+                            "trace",
+                        );
+                        said(&root.case, &root.data)
+                    };
+                    let refused = entry();
+                    for record in [id("a"), [id("nothing"), id("a")].join("\n")] {
+                        assert_eq!(root.told(&record), refused, "{record}");
+                    }
+                    root.lay("", &sound);
+                    let kind = RecordKind::Task.code();
+                    let undecoded = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+                    change(&root.main, &undecoded);
+                    let body = refusal("not judged: a stored body");
+                    assert_eq!(root.told(id("a")), body, "the control");
+                    assert_eq!(entry(), refused);
+                    assert_eq!(root.told(id("a")), refused, "ahead of the account's reason");
+                    root.case.finish();
+                }
+
+                fn spool_reads(
+                    root: &Root,
+                    word: impl FnOnce() -> Said,
+                ) -> (Said, Vec<support::watch::Event>) {
+                    use support::watch::{CLOSE_NOWRITE, OPEN, during};
+                    let spool = [root.spooled()];
+                    during(root.case.root(), &spool, OPEN | CLOSE_NOWRITE, word)
+                }
+
+                fn gain_a_project(root: &Root) -> SourceId {
+                    use tod::serve::projects::{gain, judged, label};
+                    use tod_core::ports::clock::InMemoryClock;
+                    use tod_core::ports::entropy::InMemoryEntropy;
+                    use tod_core::records::{Authority, Budget, Scope};
+
+                    let (at, cap) = (Timestamp::from_millis(START), Cost::from_billionths(9));
+                    let scope = ScopeId::mint(at, 97).expect("an id");
+                    let own = CompartmentId::of(scope);
+                    let private = DestinationId::new("private").expect("a destination");
+                    let authority = Authority::empty().with_read(own).with_publish(private);
+                    let budget = Budget::capped_at(cap);
+                    root.put(own, b"");
+                    root.commit(Record::Scope(Scope::new(scope, authority, budget, own, at)));
+                    let cursor = SourceCursor::new(Source::Triage.id(), 60_000, scope, own, at);
+                    root.commit(Record::SourceCursor(cursor));
+                    root.accounts(&[(id("a"), "done"), (id("nothing"), "absent")]);
+                    let project = judged(Some("acme/alpha:1".as_ref()), cap).expect("a project");
+                    let ids = (InMemoryClock::new(at), InMemoryEntropy::new(653));
+                    gain(&root.data, (&ids.0, &ids.1), &project).expect("the gain");
+                    SourceId::new(&label("acme/alpha")).expect("a source")
+                }
+
+                #[test]
+                fn a_record_on_a_root_that_holds_a_project_is_not_judged() {
+                    let root = Root::new("account-project");
+                    let source = gain_a_project(&root);
+                    let unjudged = refusal("not judged: a stored project");
+                    assert_eq!(root.told(id("a")), unjudged, "a project with no delivery");
+                    let held = support::arrival("held");
+                    root.spool().append(&source, &held).expect("an append");
+                    for line in [id("held"), id("a"), id("nothing")] {
+                        assert_eq!(root.told(&line), unjudged, "{line}");
+                    }
+                    let (_, alone) = spool_reads(&root, || said(&root.case, &root.data));
+                    let (_, beside) = spool_reads(&root, || root.told(id("held")));
+                    assert_eq!(beside, alone, "the account reads no row of the spool");
+                    let malformed = "tod check: the record: line 1: form\n".to_owned();
+                    assert_eq!(root.told("{}"), (Some(2), String::new(), malformed));
+                    let sound = bytes_under(&root.data);
+                    root.undecode(RecordKind::Task);
+                    assert_eq!(root.told(id("a")), unjudged, "ahead of the other reasons");
+                    root.lay("", &sound);
+                    root.commit(Record::Operation(root.naming(1, root.own, b"absent")));
+                    let refused = said(&root.case, &root.data);
+                    assert!(refused.2.ends_with(" class=operation\n"), "{refused:?}");
+                    assert_eq!(root.told(id("a")), refused, "behind each class");
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_record_beside_a_cursor_of_no_project_is_not_judged() {
+                    let root = Root::new("account-stray-cursor");
+                    root.accounts(&[(id("a"), "done")]);
+                    let stray = SourceId::new("stray").expect("a source");
+                    let base = root.spool().last(&stray).expect("the base's position");
+                    root.cursor(&stray, base.get());
+                    let members = format!("events=3 {HELD} cursors=2 apart=0 {UNSENT}");
+                    root.logged().passes(&members);
+                    let unjudged = refusal("not judged: a stored project");
+                    assert_eq!(root.told(id("a")), unjudged);
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_cursor_of_any_further_source_ends_a_record_behind_each_landed_class() {
+                    let root = Root::new("account-further");
+                    root.publish([1]);
+                    root.accounts(&[(id("a"), "done"), (id("nothing"), "absent")]);
+                    let further = SourceId::new("elsewhere").expect("a source");
+                    let base = root.spool().last(&further).expect("the base").get();
+                    let alone = bytes_under(&root.data);
+                    let unjudge = || {
+                        let absent = TaskId::mint(Timestamp::from_millis(START), 99);
+                        root.stored(2, &posted("mail", "unnamed", "1"), absent);
+                        change(&root.spooled(), "DROP TABLE delivery");
+                    };
+                    unjudge();
+                    let task = refusal("not judged: a stored task");
+                    assert_eq!(root.told(id("unnamed")), task, "the control");
+                    let unjudged = refusal("not judged: a stored project");
+                    root.cursor(&further, base);
+                    assert_eq!(
+                        root.told(id("unnamed")),
+                        unjudged,
+                        "ahead of each other reason"
+                    );
+                    root.lay("", &alone);
+                    root.cursor(&further, base);
+                    assert_eq!(root.told(id("a")), unjudged, "the control");
+                    let sound = bytes_under(&root.data);
+                    let source = support::source();
+                    let ends: [(&str, &dyn Fn()); 4] = [
+                        ("payload", &|| change(&root.blobs(), "DELETE FROM blob")),
+                        ("position", &|| root.cursor(&source, base)),
+                        ("receipt", &|| {
+                            fs::write(root.sink(), "").expect("a sink of no line");
+                        }),
+                        ("shared", &|| {
+                            let first = Receipt::new("line-1").ok();
+                            root.operation(2, OperationState::Confirmed, first);
+                        }),
+                    ];
+                    for (class, bring) in ends {
+                        root.lay("", &sound);
+                        bring();
+                        let landed = said(&root.case, &root.data);
+                        let named = landed.2.contains(&format!(" class={class}"));
+                        assert!(named, "{class}: {landed:?}");
+                        assert_eq!(root.told(id("a")), landed, "{class}");
+                    }
+                    root.case.finish();
+                }
+
+                #[test]
+                fn a_root_that_holds_a_project_reads_as_any_whole_root_with_no_record() {
+                    let root = Root::new("account-project-alone");
+                    let source = gain_a_project(&root);
+                    let members = format!("events=3 {HELD} cursors=3 apart=0 {UNSENT}");
+                    root.logged().passes(&members);
+                    let held = support::arrival("held");
+                    root.spool().append(&source, &held).expect("an append");
+                    root.logged().passes(&members);
                     root.case.finish();
                 }
 

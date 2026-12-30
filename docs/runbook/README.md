@@ -1,7 +1,7 @@
 # Runbook
 
-The procedures that an operator follows by hand on a host that runs the service of the package `tod`. One file holds
-one procedure:
+The procedures that an operator follows by hand on a host that runs the service of the package `tod`, or on a host that
+sends events to one. One file holds one procedure:
 
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
@@ -13,17 +13,25 @@ one procedure:
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
 - `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
   one with none. Or a start ends with a line that holds
   `the root holds intake alone, and a configured service needs a fresh root` or
   `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
   there.
+  A line that holds `TOD_PROJECTS` on a root that served configured is read by `a-configured-root-gains-projects.md`.
+- `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
+  start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
+- No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
+  `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
+  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other
+sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root; the
+steps, each with its command, its good end and what its other
 ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
 

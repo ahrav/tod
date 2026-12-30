@@ -1986,6 +1986,13 @@ fn clean_empty_log(main: &Path, sync: SyncDir<'_>) {
 /// step, and an entry at the name that is no regular file is refused as `NotRegularFile`; `admit` then refuses a
 /// connection whose file another entry at the name replaced.
 fn preflight(main: &Path) -> Result<(), OpenError> {
+    preflight_by(main, fs::symlink_metadata)
+}
+
+fn preflight_by(
+    main: &Path,
+    read_log: impl FnOnce(PathBuf) -> std::io::Result<fs::Metadata>,
+) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
@@ -1998,7 +2005,7 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     }
     one_name_and_owner(&found, user)?;
     let mut unread = Ok(());
-    match fs::symlink_metadata(sidecar(main, "-wal")) {
+    match read_log(sidecar(main, "-wal")) {
         Ok(log) if log.is_file() => bounded(&log)?,
         Err(error) if !absent(&error) => unread = Err(OpenError::io(LOG_LENGTH)(error)),
         _ => {}

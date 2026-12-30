@@ -964,7 +964,8 @@ fn a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go() {
     const LIMITED: &str = "TOD_MODEL_CLI_ONE_COPY";
     const MOST: usize = 144 << 20;
     if std::env::var_os(LIMITED).is_none() {
-        let limited = r#"ulimit -c 0 && ulimit -v 262144 && exec "$0" --exact "$1""#;
+        let limited =
+            r#"ulimit -c 0 && ulimit -v 262144 && exec env MALLOC_ARENA_MAX=1 "$0" --exact "$1""#;
         let case = "a_thread_that_reads_on_keeps_no_copy_of_the_bytes_that_its_attempt_let_go";
         again(LIMITED, Path::new(""), limited, case);
         return;

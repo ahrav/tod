@@ -1,0 +1,24 @@
+tod-sim: case sim::i2::one_action_one_write_across_workers failed at seed 2
+failure: end_work(I6.i): 1 violation(s) at snapshot 40, store time 315002 ms
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(235741015352033236760470348685), parent_task: None, serves: Finding(SubjectId(54403433635592878329743415789)), lease_holder: Some(WorkerId(54402882843760460650608957631)), fencing_token: FencingToken(1), state: Running, lease_expires_at: Some(Timestamp(315002)), exposed: true, read_private: false, woken: false, grants_since_step: 1, scope: ScopeId(54403279068544643642404589867), compartment: CompartmentId(ScopeId(54403279068544643642404589867)), created_at: Timestamp(195000), schema_version: SchemaVersion(1) }), version: 2 }
+words: duplicate,delay
+digest: 7b1a0136ad38ab8fb1da3f70693bacfeb5a1f8021280628106c402e32f0a326f
+the last 16 of 842 decisions, oldest first:
+  #826 kind=1285 slot=0 call=66 value=4
+  #827 kind=1280 slot=0 call=66 value=5
+  #828 kind=1281 slot=0 call=66 value=20
+  #829 kind=512 slot=0 call=66 value=4294967299
+  #830 kind=1285 slot=0 call=69 value=4
+  #831 kind=1280 slot=0 call=69 value=16
+  #832 kind=1281 slot=0 call=69 value=7
+  #833 kind=1285 slot=1 call=137 value=0
+  #834 kind=1280 slot=1 call=137 value=2
+  #835 kind=1281 slot=1 call=137 value=43
+  #836 kind=1285 slot=0 call=69 value=4
+  #837 kind=1280 slot=0 call=69 value=5
+  #838 kind=1281 slot=0 call=69 value=44
+  #839 kind=1285 slot=1 call=137 value=1
+  #840 kind=1280 slot=1 call=137 value=2
+  #841 kind=1281 slot=1 call=137 value=7
+replay: TOD_SEED=2 cargo test -p tod-sim -- sim::i2::one_action_one_write_across_workers --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 2 --case sim::i2::one_action_one_write_across_workers
