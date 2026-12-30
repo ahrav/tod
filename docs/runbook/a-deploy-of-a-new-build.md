@@ -49,8 +49,8 @@ go to point 4.
     <new tod> version
 
 Good end: status 0 twice, each time with one line such as
-`version build=0.1.0 form_level=3 records_layout=4 spool_layout=1`. The change of point 5 has to leave both files in
-place. Write both lines down, and compare the three numbers behind `build=`:
+`version build=0.1.0 form_level=3 records_layout=4 spool_layout=1`. The change of point 5 leaves both files in place.
+Write both lines down, and compare the three numbers behind `build=`:
 
 - **All three are equal:** go on. The earlier build can serve this root again by point 9. The line prints no layout of the
   blob store: stop where the deployment's record of the new build says that it changes.
@@ -72,7 +72,6 @@ three names give for this root (`named`, `crates/tod/src/forward.rs`). Take the 
 Good end: status 0 with `paused=no` on the first line, and with `range=open` and `append_failure_kind=-` on each `spool`
 line. At `range=low` or `ended` take `the-replacement-word.md` first. At another `append_failure_kind` stop.
 
-- **No line opens with `source=triage`:** this service makes no provider call. Say no pause, and go to point 3.
 - **`paused=yes`:** with a `paused_at_ms` that you wrote down the pause is this page's own: go on with the sign. Else
   someone else said it: stop, and leave its end to them.
 - **Status 3 with `no front is named for it`:** one of the three names is absent or out of its form: correct it. Where the
@@ -82,6 +81,7 @@ line. At `range=low` or `ended` take `the-replacement-word.md` first. At another
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
 what is left holds three reservations of a call, each 17,396 billionths in the play ("The size of a share" of the page of a
 gain). With less than two one cut call closes the project for good: say the pause only while that line reserves nothing.
+Leave this read out where no line opens with `spend source=`: a build ahead of those lines can make calls all the same.
 
 **The pause.** Say it while each `spend` line reads `reserved_billionths=0` or has stood unchanged for 60 s, or at the end
 of a wait that you set. Inside a call it cuts that session: the call in flight ends, the next one is refused, and the
@@ -101,7 +101,7 @@ and stop.
   (`HealthFile::line`, `crates/tod/src/serve/health.rs`). Neither is a sign by itself.
 - Where nothing reads the document, run `tod status "${data:?}"` until it prints `paused=yes` and `reserved_billionths=0`
   on each `spend` line: no call is in flight then. A figure that still stands behind the 60 s is of a call that an earlier
-  kill cut (point 7): go on then too, since no call lasts so long.
+  kill cut (point 7): go on then too, since no call lasts so long. Without `spend` lines the document alone is the sign.
 
 **What a stop without the sign costs,** inside a session's call (each played once). At `KillMode=mixed` it waits for the
 call, up to 47 s, and the call is charged what it cost. At `KillMode=control-group`, the manager's default, it ends the
@@ -134,9 +134,8 @@ own. Take points 1 to 3 of the copy page. Good end: its read back at status 0 wi
 `<earlier tod>`, at status 0. The start behind that word is point 5 here. Write beside the copy whether it holds the pause
 of this page, and on a configured root take what point 10 of the first start's page asks of it ahead of point 5.
 
-**Where the deploy is to wait,** at a bad end of this point or of acts 1 and 2 of point 5, the new build has not started
-yet. Take acts 1 and 2 of point 5 with `<earlier tod>`, start the unit by step 7, and take point 6. At a line of the first
-row of the table in point 5 take that row in its place.
+**Where the deploy is to wait,** at a bad end here or at acts 1 and 2 of point 5, the new build has not started. Take
+those acts with `<earlier tod>`, step 7 and point 6. At a line of the first row of the table there take that row first.
 
 ## 5. The program and the start
 
@@ -163,7 +162,7 @@ start" of step 7, and take the first row that fits:
 On the page of a gain take no copy, and read `paused=yes` as this page's own. Behind a healthy start by one of these pages
 come back to point 6. Where a cure is not at hand, or the start ended with no line, take point 9, but not at the first
 row. Where `<earlier tod>` is refused there, stop. At each stop hand over that this page paused the store and that act 2 of
-point 6 lifts it. Meanwhile a sender sends again what no 202 or 400 answered.
+point 6 lifts it.
 
 ## 6. Behind the start
 
@@ -177,8 +176,8 @@ where this shell lacks them. With no front acts 1 to 3 fall away, and started he
    `paused=yes` say the resume once more, and at `paused=yes` again stop, and hand over that the store is paused.
 3. Run `tod status "${data:?}"` twice, 10 minutes apart, the most that one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). Good end: no line `alert kind=pause`, and a `pending` at 0 or lower the second time on
-   each source line but `source=intake`, which keeps the held bodies. A cut session began again 15 to 25 s behind the resume
-   in five plays. Where one stands still with no `alert` of the kind `budget` or `restarts`, go to point 9.
+   each source line but `source=intake`, which keeps the held bodies. A cut session began again inside 25 s behind the
+   resume in six plays. Where one stands still with no `alert` of the kind `budget` or `restarts`, go to point 9.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: the service's own listener, at the
    address of its start line, is the only row on an address other than `127.0.0.1` and `[::1]`. Another row, such as a
    remote shell that the boot started, is not of the deployment: tell whoever owns the host.
@@ -204,13 +203,14 @@ What a start does goes by the time since that call *began*, which no line tells 
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same
 bundle, or of its project once that bundle is done or cancelled. So a kill 40 s into a call is settled from 20 s behind
 the kill on. The charge gives no room back: the sum moves to `settled_billionths`. A call that finds no room is denied, as
-`alert kind=budget subject=<scope>` says with the scope of that `spend` line.
+`alert kind=budget subject=<scope>` says with the scope of that `spend` line. The entry on that alert in `README.md` names
+what gives room.
 
 ## 8. What a reader of the reports does
 
 - **A reader of `GET /v1/reports` goes by `next` alone,** however few lines a page holds. No rule here was played.
-- **`"cost_billionths":null` is no figure,** and no cost of 0. A line newer than the last scan of the costs reads so, about
-  10 s, and longer on a large store. The reader leaves it out of a sum, and asks for the same page again behind that time.
+- **`"cost_billionths":null` is no figure,** and no cost of 0. A line newer than the last scan of the costs reads so. The
+  reader leaves it out of a sum, and asks for the same page again 10 s or more behind, until `costs_at_ms` has changed.
 - **Behind a 502** it asks again: during the deploy that is the host's stop. Where it stays, name a smaller `limit`.
 - **It names a `limit` or a `cursor` only once the new host serves.** A host of a build ahead of the pages answers such a
   query with 403 and no list.
@@ -254,7 +254,7 @@ of 13 posted bundles one report line. So had a unit that was down at point 2, an
 the way back behind it. The sign was read over a pause 3 s into a call of 12 s: for the 9 s that were left the document
 held `"paused":false` and `"leases_held":1`, and the word `paused=yes` and `reserved_billionths=17396`. A stop inside a
 call took 8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. The figures of point
-3 are of another play, at `728c10efe547` on one host, with no session at work, and four of the five in point 6 are too.
+3 are of another play, at `728c10efe547` on one host, with no session at work, and five of the six in point 6 are too.
 
 **Not played:** a word or a read through a front, its rollout and its way back; two builds that differ; a real provider or
 agent; the system's manager; each other row of the table in point 5; `failed` behind a stop.

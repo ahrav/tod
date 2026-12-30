@@ -78,8 +78,8 @@ form and says which are needed. Read the unit's lines in the deployment's record
 build with the feature `agent`. Read there too that it sets `TOD_TLS_KEY` and `TOD_TLS_CERT`, without which a start is
 refused behind the making of the data directory (`bound`, `crates/tod/src/serve/wire.rs`), and `TOD_FRONT_CERT`, without
 which it stops at `gate` (step 7). Stop where the record does not hold them. `TOD_SPEND_CAP` is the cap in billionths of a
-dollar, and "a root keeps the cap of its first configured start" (the entry). Set no `TOD_PROJECTS` by this page: that
-tenth name and its refusals stand in
+dollar, and a root keeps that of its first configured start until `tod spend` moves it (row 3). Set no `TOD_PROJECTS` by
+this page: that tenth name and its refusals stand in
 `docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`.
 
 **What a start will receive.** No line. The deployment's record names what reads the values that a unit's next start
@@ -89,7 +89,7 @@ refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` 
 `TOD_PROJECTS` is absent for this first start. On a root that has served configured, keep the deployment's recorded `TOD_PROJECTS`
 and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
 The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
-cap with the root's stored one alone, and a first configured start stores it for the life of the root. The read says that
+cap with the root's stored one alone, and a first configured start stores it. The read says that
 the values were equal at its time, and no more.
 
 **The host's readings.** Stop unless the deployment's record shows each of the lines DH-2 to DH-7 of issue 533 as passed
@@ -326,8 +326,8 @@ its second `healthy`, and go on to point 9. At status 0 with no such line the st
 there and stop, since a configured start refuses that root (row 1). At any other end, stop.
 
 The line tells the mode alone, and the value of no name. The word's line `spend source=triage` prints the cap that the
-root stored as `cap_billionths=`: compare it with the record here, digit for digit. Where it is another cap, send nothing
-there and stop: a later try takes another root.
+root stored as `cap_billionths=`: compare it with the record here, digit for digit. At another cap take the cap word of
+row 3, or send nothing there and stop: a later try takes another root.
 
 The play at `6df62ae314a5` typed the word's command with `"$data"` and the start line with `date '+%F %T'`: with `data`
 set both forms of the word's command run the same command, and the form with `date -u` reads the same window on a host in
@@ -473,7 +473,7 @@ taken out starts unconfigured and needs none of it.
 |---|---|---|---|
 | 1 | `tod serve: stores: <data>/records: the root holds intake alone, and a configured service needs a fresh root` | a configured start on a standing root, or on a copy of one | step 1; the act below; then this page from "Set the names" and its point 1 |
 | 2 | `tod serve: stores: <root>/var/tod/data-aside-<time>: an entry that no start makes, beside an absent data` | a configured start beside a copy aside and no `data` | step 1; point 6, and the act below |
-| 3 | `tod serve: stores: <data>/records: TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` | a start with no configuration, or under another cap, on a configured root | step 1; the root serves under its first cap alone, `<cap>`, by the act below; the page of the way back, where the list of `README.md` holds it |
+| 3 | `tod serve: stores: <data>/records: TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` | a start with no configuration, or under another cap, on a configured root | step 1; the root serves under its stored cap alone, `<cap>`, by the act below; the page of the way back, where the list of `README.md` holds it |
 | 4 | `tod serve: agent: <NAME>: absent`, the same with `outside its form`, and `tod serve: agent: the feature agent: absent from this build` | a name of the nine, `TOD_PROJECTS` with none of the nine, or the build | step 1; the act below, by the unit that was refused |
 
 - **Row 1** (`capped`, `crates/tod/src/serve/wire.rs`). Where the refused unit is that of a copy, lay its hold first, as
@@ -499,8 +499,16 @@ taken out starts unconfigured and needs none of it.
   - On a root that started healthy as configured before, set `TOD_SPEND_CAP` to `<cap>` with the other names in the
     unit's lines, by point 1, and start it by step 7. Do so only where the deployment's record of today names this unit
     as configured and `<cap>` as its cap.
-  - Where the record names another cap, where the names were taken out on purpose, where it does not say, and where the
-    line holds `unread` for `<cap>`, stop. Another cap needs another fresh root.
+  - Where the names were taken out on purpose, where the record does not say, and where the line holds `unread` for
+    `<cap>`, stop.
+  - Where the record names another cap for this root, move the stored one, with the unit stopped (played once):
+
+        tod spend "${data:?}" cap <billionths>
+
+    Good end: status 0 with the line `spend source=triage`, where `cap_billionths=` is the figure. Then set `TOD_SPEND_CAP`
+    to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
+    the sum of the shares, at status 1. A line `alert kind=budget` of the root leaves behind it, and a bundle that was
+    denied is worked up to 30 s later. The word moves the root's cap and no project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure was not played.
 - **Row 4** (`crates/tod/src/serve/agent.rs`). Two of its lines read as quoted in the play at `6df62ae314a5`, and its
@@ -544,8 +552,8 @@ names for them, and keep the copy where it names none. This page removes nothing
 
 ## What was measured
 
-*Played:* an outside play of 28 December 2026 at `a61af22a016d`, whose `docs/runbook/` equals that of `7d937f78650c`, on
-one host with XFS. The build held the feature `agent`. The play's test program started the library's entry of the
+*Played:* an outside play of 28 December 2026 at `a61af22a016d`, whose `docs/runbook/` equals that of `7d937f78650c`,
+on one host with XFS. The build held the feature `agent`. The play's test program started the library's entry of the
 service in units of the user's manager with `Restart=on-failure` and `RestartSec=500ms`. A stand-in provider called
 nothing, and the repository's test agent ran each session under `TOD_SESSION_TEST_NO_UNIT` with no unit. A test build
 alone reads that name. In a build that ships a session with no unit settings ends with

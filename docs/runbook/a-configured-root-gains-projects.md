@@ -42,7 +42,8 @@ level 2 refuses all six with the line `the record store's form level 3 is newer 
 - `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. All shares sum to at most
   `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. `tod status` prints the three on
   its line `spend source=triage`, as `cap_billionths=`, `settled_billionths=` and `reserved_billionths=`. Leave room at the
-  first gain: a root whose shares take all of `<cap>` is closed to a further project for good.
+  first gain: a root whose shares take all of `<cap>` is closed to a further project, but where `tod spend` raises the cap
+  (row 3 of "The refusal lines" of the first start's page). A spend that was carried onto the root counts here too.
 - `<word>` is 1 to 64 bytes of lowercase letters, digits and `-`, and `/v1/intake/<word>` is that project's path. With
   two entries or more at most one has no word, and its path is `/v1/intake`.
 
@@ -165,9 +166,11 @@ record of the work since the copy: hand its path over, and remove it on a record
   with room for one reservation beside its expected spend denies every later call for good once a cut call has cost that
   one (point 7 of `a-deploy-of-a-new-build.md`).
 - **A spent share** stands as `alert kind=budget subject=<scope>`, with the scope of that project's `spend` line, from
-  the first denied call on. What an operator does then: no line. The project's source line stands at `state=busy` with
-  `pending` above 0, and behind the eighth grant of a task an alert, `alert kind=restarts subject=<task id>`, names it.
-  The other projects' bundles are worked meanwhile (an outside play).
+  the first denied call on. What an operator does then: no line, since `tod spend` moves the root's cap alone. A figure
+  that `tod spend ... carry` wrote for a project stands for good too, but for a copy of the stopped root taken ahead of it.
+  The project's source line stands at `state=busy` with `pending` above 0,
+  and behind the eighth grant of a task an alert, `alert kind=restarts subject=<task id>`, names it. The other projects'
+  bundles are worked meanwhile (an outside play).
 - **A path word that moves.** Change a word only where the drain reads 0, by point 5, and move each sender to its
   project's new path in the same change. Behind a swap with a session dead and its bundle undone, the second post was
   worked and charged under the other project, and no start, word or answer told of it (an outside play).

@@ -40,8 +40,8 @@ where one is not so or the record does not say: nothing is changed yet. No lande
 
 - *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
-  The new unit has its names, with `TOD_SPEND_CAP` as at its first configured start: "a root keeps the cap of its first
-  configured start" (the entry).
+  The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
+  `spend source=triage` of `tod status`.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
 - *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides
@@ -143,7 +143,8 @@ needs it.
   whose service had made the roots, then ended at status 0 with the same `pending` (measured). No start of the earlier
   build was run. A kill had left those roots: on a root at rest such a word changes the spool's index alone. An earlier
   build with an agent configuration serves a root with no project that a later build served. One whose document knows no
-  `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent (the last three not played).
+  `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
+  such a build of form level 3 too, and counts from the carried figure (the last four not played).
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 

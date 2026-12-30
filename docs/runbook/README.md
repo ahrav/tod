@@ -34,7 +34,9 @@ one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
 - No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
   `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
-  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap.
+  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap. For the root's own cap
+  the way on is `tod spend`, by row 3 of "The refusal lines" of `a-first-configured-start-on-a-fresh-root.md`. No word
+  moves a project's share.
 - No page holds this state either: `tod status` at the operator's endpoint ends with `tod status: the status read failed`,
   and the service then ends `unhealthy` with `stores`. The spend row of an idle scope can be damaged.
 
@@ -73,10 +75,10 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
   names a cure for an end, do the cure and run the same command again in place of the stop.
-- `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the
-  answer of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
-  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints
-  the last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
+- `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
+  of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
+  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
   `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
   needs a stopped root: beside a running service that form ends at status 3 with no such line. No bound stands on the
   document's age: it can read `healthy` while it is old, so read its `host_ms` against the clock. No line of these pages

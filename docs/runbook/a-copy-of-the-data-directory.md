@@ -131,8 +131,10 @@ a fed root. "Set the names" of the first procedure says what to do where the she
 
 Write into the deployment's record, for step 6: the two ends of point 1, the status and the path of the copy, the end of
 its flush, and the end of this command with its time. For as long as the copy is kept, write down there each `tod pause`,
-`tod resume` and `tod cancel` said since the copy, one that the running service took too, with its time, its end and the
+`tod resume`, `tod cancel` and `tod spend` said since the copy, one that the running service took too, with its time, its
+end and the
 task id of a cancel. Where none was said, write that down: step 6 needs the cancels and whether the store was paused.
+Write down the `spend` lines of `tod status` too, at each planned stop and with the time of the read: step 6 carries them.
 Write each of these times in UTC, by this host's clock. Beside the end of this command write the error that this host's
 clock had at that time, as far as the deployment knows it, and write that it is not known where it is not: no landed
 line reads it.

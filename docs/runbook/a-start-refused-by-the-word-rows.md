@@ -172,16 +172,16 @@ the start had its trust anchor.
 - **Yes,** a newer file or an older one: step 3, then steps 6 and 7.
 - **Not sure:** the answer is yes.
 
-This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
-a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
-main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two cases alone
-(both played on roots laid by hand). The later life changed a page inside the older length that the kept log does not
-name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the acknowledged
-position (step 5). Else the start works a task that the later life had cancelled. The laid file is the one that looks
-most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
-`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root an unfinished
-task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
-step 6 says where both stand.
+This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and
+leave a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not
+made the main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two
+cases alone (both played on roots laid by hand). The later life changed a page inside the older length that the kept log
+does not name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the
+acknowledged position (step 5). Else the start works a task that the later life had cancelled. The laid file is the one
+that looks most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each
+`tod pause`, `tod resume`, `tod cancel` and `tod spend` said since: a loss that the age of the copy bounds. On a
+configured root an unfinished task can run another session and incur another charge after a resume. The spend record and
+the reports fall back to the copy's: step 6 says where both stand.
 
 ## 3. The copy aside
 
@@ -422,7 +422,8 @@ copy and no moved directory of this recovery for it. Where it shows room, stop.
 
 ## 6. The laying of one whole copy
 
-This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
+This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume`, `tod cancel` and `tod spend`
+said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
 since no read of a copy is sure to tell one that stopped ahead of its logs. Take the copy by
@@ -738,12 +739,29 @@ run check 1 of step 5, to its good end.
 check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the cancels only behind
 its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again by
 the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
-meant to hold across a restore. `tod status` prints the spend of a laid root on its `spend` lines, and that of the root
-moved aside only where that root opens. No operator's word carries it onto a laid root. `tod resume` lifts
-the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record, which lacks what was
-spent since. Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
-data beside `<data>` before the resume. Say so to whoever owns the
-deployment.
+meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status` prints the
+spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens. `tod resume`
+lifts the pause: undone sessions can then run again, so it waits for the carry below. Point 10 of
+`a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside data beside `<data>`
+before the resume. Say so to whoever owns the deployment.
+
+**The spend is carried over ahead of that resume** (each word played once, this order on a laid root not). With the store
+paused take step 7 and then step 1: that start gains each project of `TOD_PROJECTS` that the copy lacks, and makes no
+call. Take a copy of the stopped root by points 1 to 3 of `a-copy-of-the-data-directory.md`, since no word lowers a
+project's spend again. Then run this once for the root, with no name, and once for each project:
+
+    tod spend "${data:?}" carry <billionths> [<owner>/<name>]
+
+`<billionths>` is `settled_billionths` with `reserved_billionths` of that scope's `spend` line on the root moved aside, or
+of the last such line in the deployment's record. Good end: status 0 with the scope's line, `settled_billionths` at the
+figure and `written=yes`, or `written=no` where it stood there. Where no line gives a figure, leave the root paused, and
+ask whoever owns the deployment. Behind the last carry start the unit by step 7, still paused: the resume is the word of
+that owner.
+
+- **No line at all:** the word may have written all the same. `tod status` says which. Behind a kill on a root that a kill
+  had left, it had written with no line in 22 of 25 tries on one host.
+- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.
+- **Any other end:** stop, with the store paused.
 
 Where `tod status` ends at the line that names the pending layout steps, a configured root goes no further: that line
 counts as any other end. `tod status` prints no source there, so the deployment's record alone tells such a root.
