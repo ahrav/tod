@@ -2,6 +2,7 @@
 //!
 //! It presents the front's client certificate and accepts a host whose certificate the run's root signed for the host's name. The caller's
 //! name is the one that the gateway's own context holds, and it reaches the host as the one line `x-tod-principal`.
+//! The front forwards the caller's body and, for `GET /v1/reports`, the optional query parameters `limit` (one number) and `cursor` (one or three dot-separated numbers), and it returns an empty 502 response for an invalid reports query before connecting to the host.
 //! A host that cannot be reached or proven gives the caller 502 with no body, and the log one line with the reason.
 
 #![forbid(unsafe_code)]
