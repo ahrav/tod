@@ -60,7 +60,7 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     });
     let projects = match &spooled {
         Some(_) => status::projects(&*ports.record_store, &endpoints.spool, failure),
-        None => Some(Vec::new()),
+        None => Some(Default::default()),
     };
     let beside = operator::Beside {
         host: Some(Box::new(move || clock.now())),

@@ -75,7 +75,7 @@ pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceC
     read_root_of(store, of).ok().flatten()
 }
 
-fn read_root_of(
+pub(super) fn read_root_of(
     store: &dyn RecordStore,
     of: &SourceId,
 ) -> Result<Option<(SourceCursor, Scope)>, PortError> {
