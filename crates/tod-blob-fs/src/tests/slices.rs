@@ -413,12 +413,16 @@ fn each_pass_but_a_copy_runs_at_the_stores_level() {
     assert_eq!(ran(), [["FULL", "2"]], "the pass that ends the round");
     assert_eq!(case.put(LARGE / 2), Ok(()));
     assert_eq!(ran(), [["FULL", "2"]], "a pass short of a copy");
+    let length = case.stand().log;
     let mut state = case.store().lock();
-    (state.bound, state.threshold) = (1, 1);
+    (state.bound, state.threshold) = (length, 1);
     drop(state);
     assert_eq!(case.put(100), Ok(()));
-    let cut = ["TRUNCATE", "2"];
-    assert_eq!(ran(), [cut, cut], "at the bound and from half of it on");
+    let (cut, whole) = (["TRUNCATE", "2"], ["FULL", "2"]);
+    assert_eq!(ran(), [cut, whole], "at the bound, and behind that cut");
+    case.store().lock().bound = 2 * case.stand().log;
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(ran(), [cut], "from half the bound on, one pass");
     case.reads_all();
 }
 
@@ -2313,12 +2317,25 @@ fn a_held_pass_behind_a_first_use_leaves_the_longer_cut() {
         let stand = case.stand();
         assert_eq!((stand.word, stand.mark), (0, 0), "turn {turn}: {stand:?}");
         assert!(stand.log >= bound, "turn {turn}: past the bound");
+        assert_eq!(case.store().pass_held(), [], "turn {turn}: the commit");
     }
+    let length = case.stand().log;
+    let mut state = case.store().lock();
+    state.bound = length / 7 * 4;
+    let entry = state.open.get_mut(&at()).expect("the compartment is open");
+    entry.wait = Some(Duration::ZERO);
+    drop(state);
+    let refused = case.put(100).map_err(|(kind, _)| kind);
+    assert_eq!(refused, Err(PortErrorKind::Unavailable), "the longer cut");
+    assert_eq!(calls(), [cut()], "one pass ahead of the write");
+    assert_eq!(case.store().pass_held(), [at()], "the held pass");
+    case.store().lock().bound = bound;
     reader.execute_batch("COMMIT").expect("the reader ends");
     assert!(
         copies(&case.ran(100)) && case.stand().unsynced(),
         "the copy"
     );
+    assert_eq!(case.store().pass_held(), [], "the next commit");
     assert!(slices(&case.ran(100)), "no pass past the bound");
     drop(reader);
     case.reads_all();

@@ -142,9 +142,10 @@
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
 //! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
-//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= cut` and, under `Full`, in a pass behind a commit when `length >= bound / 2`,
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= cut` and, under `Full`, in a pass behind a commit when `standing >= bound.div_ceil(2)`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
-//! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
+//! after a restart, until the compartment's last connection closes with a close-time checkpoint; a close that skips
+//! that checkpoint leaves the log in place. A truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
 //! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
 //! An index word marks a log copy awaiting sync. The handle that set the word clears it after syncing the copy.
@@ -327,7 +328,7 @@ struct State {
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write while `catching_up` is `false`.
     /// When `catching_up` is `true`, `cut` equals `bound + 3 * (bound / 4)`, with integer division.
-    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
+    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound.div_ceil(2)`.
     bound: u64,
     /// A put whose `TRUNCATE` pass at `bound` is refused as busy inserts its compartment, and the compartment's next
     /// commit removes it.
@@ -433,8 +434,9 @@ impl FsBlobStore {
     }
 
     /// `arrivals` notes the reading of `clock`. While that note is under 250 ms old, a put or a batch into any
-    /// compartment of this handle can defer the pass its commit finds due. A put at `bound` runs `TRUNCATE` before
-    /// writing, even during the 250 ms.
+    /// compartment of this handle can defer the pass its commit finds due. A put whose log holds at least `cut` bytes
+    /// runs `TRUNCATE` before writing, even during the 250 ms window. `cut` equals `bound` when `catching_up` is `false`
+    /// and `bound + 3 * (bound / 4)` when `true`, with integer division.
     pub fn arrivals(&self) {
         self.notes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.lock();

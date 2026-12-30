@@ -217,7 +217,7 @@ impl FsBlobStore {
         }
         let full = self.durability == Durability::Full;
         let standing = if length < cut { length } else { 0 };
-        let half = full && standing >= bound / 2;
+        let half = full && standing >= bound.div_ceil(2);
         let statement = if half { TRUNCATE } else { FULL };
         if ended || length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let pass_at = if ended { 0 } else { entry.pass_at(threshold) };

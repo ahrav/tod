@@ -120,7 +120,9 @@ before, and under 3 ms on this one. What a stop inside a slice moves to the next
    - It also ends behind each landed pass that leaves every frame copied and synced with no slices standing: the pass at the
      cut, the pass in the place of a copy that could not be prepared, and the pass behind the last slice of a round.
    - A failed copy, range or sync leaves the cut where it stands, and the quarantine is that of entry 677.
-   - Half stays 128 MiB under both cuts. From there on the note puts nothing off and a pass behind a commit truncates.
+   - Half stays 128 MiB under both cuts. From there on the note puts nothing off and a pass behind a commit truncates. *The old
+     form* of the half was `bound / 2` and *the new form* is `bound.div_ceil(2)`. The two differ at an odd bound alone, such as
+     the 1 byte of three landed cases, which keep their landed fixtures (entry 677, "The cases").
 
    Where the log then stands above 256 MiB, the next put meets the pass there. At most 4,095 frames stood uncopied at the settle.
    The put of the settle can have copied them with no sync, and the pass then syncs that copy first.
@@ -396,7 +398,9 @@ too.
   Behind each of the three a later copy meets the pass at the bound.
 - `a_held_pass_behind_a_first_use_...`: a reader holds back three copies, then a pass in the place of one, then a fourth copy, which
   shows that the longer cut outlasts the held pass. Each put past the bound still answers `Ok`, and behind the reader the copy
-  runs in slices. At the first of these puts the count behind the held copy is denied, and the longer cut stays.
+  runs in slices. At the first of these puts the count behind the held copy is denied, and the longer cut stays. None of these
+  held passes behind a commit marks the compartment as held. At the longer cut the reader then holds the pass ahead of a put:
+  that put answers `Unavailable`, `pass_held` names the compartment, and the next commit ends that.
 - `from_half_the_bound_a_note_puts_nothing_off_and_a_pass_cuts_...`: at four fifths of the bound, and past the bound, the
   copy begins under a young note, and the pass behind the last slice truncates. Behind it a later copy meets the pass at the
   bound again.

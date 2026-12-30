@@ -251,16 +251,21 @@ The same files at the word 0 and a log short of the copied count are refused by 
 read. `slices_run_the_host_s_call_...` of `crates/tod/src/stores.rs` runs a round through the host's call.
 `crates/tod/tests/ranges.rs` records that call and its descriptor on each road that opens the stores.
 
-Five landed cases of `crates/tod-blob-fs/src/tests.rs` change in what they lay, and every landed assertion of the five
-stands. In three the fixture's bound moved from 1 byte to 2: half of 1 is 0 in whole numbers, so at a bound of 1 every put
-stood from half on and ran one truncating pass more, which no real bound does. The three are
-`the_pass_at_the_bound_runs_inside_the_window`,
-`the_pass_at_the_bound_inside_the_window_runs_again_behind_a_peers_checkpoint` and
-`a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer`. In
+Two landed cases of `crates/tod-blob-fs/src/tests.rs` change in what they lay, and every landed assertion of the two
+stands. In
 `a_put_inside_the_window_runs_no_pass_and_a_close_copies_its_rows` the two rows of a `Full` store double the bound, since
 the hold of such a store ends at half, and the row of a `NoSync` store keeps the landed one, a byte past the log's length.
 In `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` the file that stands in for an index takes
 136 bytes of it in the place of 100, since the first use now needs a word that reads.
+
+Three more landed cases keep their fixtures, with the bound at 1 byte: `the_pass_at_the_bound_runs_inside_the_window`,
+`the_pass_at_the_bound_inside_the_window_runs_again_behind_a_peers_checkpoint` and
+`a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer`. An earlier build of this entry moved them to 2
+bytes. *The old form* of the half was `bound / 2`, which reads 0 at a bound of 1, so every put stood from half on and ran one
+truncating pass more. *The new form* is `bound.div_ceil(2)`, which reads 1 there, so that reason has ended. At 256 MiB both
+read 128 MiB. `each_pass_but_a_copy_runs_at_the_stores_level`, a case of this entry, read two truncating passes at a bound of
+1 by the old form. It now lays the bound by the log's length: at the bound a truncating pass and a full one behind the commit,
+and from half on one truncating pass.
 
 A mutation run over the changed lines leaves three mutants, all of `sync_range` in `crates/tod-host-os/src/cache.rs`:
 two put `^` for one `|` between its three flags, each a bit of its own, and are equal builds, and the third answers
