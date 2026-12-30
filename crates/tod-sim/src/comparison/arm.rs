@@ -121,8 +121,8 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         if answer.record.decision != Decision::New {
             continue;
         }
-        let extract = part.extract(&part.manifest.events[answer.index]);
-        let extract = extract.expect("a bundle event has an evidence text");
+        let earlier = &part.manifest.events[answer.index];
+        let extract = extract(&earlier.build, &part.evidence[&earlier.case]);
         if reported.contains(&extract) {
             continue;
         }
@@ -132,13 +132,13 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         left = rest;
         reported.push(extract);
     }
-    let own = event.invariant().zip(part.extract(event));
-    let (invariant, extract) = own.ok_or_else(|| refusal("no-file", &event.case))?;
+    let invariant = event.invariant();
+    let invariant = invariant.ok_or_else(|| refusal("no-file", &event.case))?;
     let handed = Handed {
         build: &event.build,
         seed: &event.seed,
         invariant,
-        extract,
+        extract: extract(&event.build, &part.evidence[&event.case]),
         reported,
     };
     Ok(serde_json::to_string(&handed).expect("five texts have a JSON form"))

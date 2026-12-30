@@ -5,6 +5,9 @@ mod comparison_documents;
 #[path = "support/comparison_part.rs"]
 #[allow(dead_code, reason = "the arms read a part of the set's support")]
 mod comparison_part;
+#[path = "support/eval_world.rs"]
+#[allow(dead_code, reason = "one double of the eval world is read")]
+mod eval_world;
 #[path = "../../tod/tests/p7/hosting.rs"]
 mod hosting;
 #[path = "../../tod/tests/p7/jobs.rs"]
@@ -29,6 +32,7 @@ mod comparison {
 
     use serde_json::{Value, json};
     use tod::triage::route::{Source, route};
+    use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::failure_bundles::finding;
     use tod_core::ports::record_store::{
         Expect, InMemoryRecordStore, Record as Row, RecordKind, RecordStore, Transaction, Versioned,
@@ -38,11 +42,11 @@ mod comparison {
         TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
     };
     use tod_kernel::PassKind;
-    use tod_sim::comparison::arm::{Decision, Record, Rule};
+    use tod_sim::comparison::arm::{Decision, Record};
     use tod_sim::comparison::arm::{exact, grouped, handed, lines, stronger};
     use tod_sim::comparison::extract::{extract, key};
     use tod_sim::comparison::reports::{Root, records};
-    use tod_sim::comparison::set::{self, Event, Part, Refusal, read};
+    use tod_sim::comparison::set::{self, Event, Part, read};
     use tod_sim::eval::case::hex;
     use tod_sim::report::Word::{self, Crash, Delay, Skew};
 
@@ -50,6 +54,7 @@ mod comparison {
     use crate::comparison_documents::{CASE, apart, delivery, document, event, failed, longest};
     use crate::comparison_documents::{framed, root, sealed, with_rows};
     use crate::comparison_part::{self, development, hash, put};
+    use crate::eval_world::{RowFault, Rows};
     use crate::hosting::Script;
     use crate::world::World;
 
@@ -87,7 +92,7 @@ mod comparison {
             ("at 40 ms: #12 of 300", "at # ms: ## of #"),
             (&*format!("12{long}\u{e9}tail"), &*format!("#{long}?")),
             (&*most, &most[..160]),
-            ("a \"b\" \\ \t\u{7f}\rc", "a \"b\" \\ ???c"),
+            ("a \"b\" \\ \t\u{7f}\r~", "a \"b\" \\ ???~"),
             ("over\nfaults none", "over"),
             ("over\n   three I1.c: s\n  Upper I1.c: s\n  bare: s", "over"),
             ("Answer quiet.\nAnswer quiet.", "Answer quiet."),
@@ -165,7 +170,7 @@ mod comparison {
 
     #[test]
     fn a_rule_arm_names_the_first_earlier_event_of_its_key() {
-        let mut laid = development();
+        let mut laid = development().with("/manifest/events/8/seed", json!("1"));
         for (seed, made) in [("2", true), ("50", false), ("50", true), ("60", false)] {
             let made = made.then_some("repeat");
             laid.push(200, ["b1", seed, "I2.a"], Some("d1"), made);
@@ -205,13 +210,14 @@ mod comparison {
 
     #[test]
     fn the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports() {
-        assert_eq!(stronger(&made()), Rule::B);
-        assert_eq!(stronger(&apart(&development(), "none")), Rule::A);
+        let letters = ["3", "none"].map(|row| stronger(&apart(&development(), row)));
+        assert_eq!(json!(letters), json!(["B", "A"]));
 
         let Some(part) = fixture() else { return };
         let mut keys: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
         for (event, label) in part.manifest.events.iter().zip(&part.labels.events) {
-            if let (Some(extract), Some(defect)) = (part.extract(event), &label.defect) {
+            if let Some(defect) = &label.defect {
+                let extract = extract(&event.build, &part.evidence[&event.case]);
                 let keys = keys.entry(defect).or_default();
                 keys.insert(key(&extract).to_owned());
             }
@@ -227,13 +233,10 @@ mod comparison {
     #[test]
     fn an_arm_s_records_are_equal_bytes_twice_and_beside_the_other_arms() {
         for part in parts() {
-            let (events, evidence) = (&part.manifest.events, &part.evidence);
+            let events = &part.manifest.events;
             let a = lines(&exact(events));
-            let b = lines(&grouped(events, evidence));
-            assert_eq!(
-                [lines(&exact(events)), lines(&grouped(events, evidence))],
-                [a, b]
-            );
+            let b = lines(&grouped(events, &part.evidence));
+            assert_eq!(arms(&part).map(|records| lines(&records)), [a, b]);
         }
         let text = lines(&arms(&made())[1]);
         let expected = [
@@ -293,12 +296,6 @@ mod comparison {
         }
     }
 
-    type Documents = BTreeMap<&'static str, Vec<u8>>;
-
-    fn file_of(part: &Part, case: &str, pass: &str, held: &Documents) -> Result<String, Refusal> {
-        handed(part, event(part, case), &held[pass])
-    }
-
     #[test]
     fn d_s_file_adds_two_members_to_the_launch_s_three() {
         let part = made();
@@ -315,25 +312,26 @@ mod comparison {
             let reported = json!(reported.iter().map(own).collect::<Vec<_>>());
             format!(r#"{{{launch},"extract":{extract},"reported":{reported}}}"#)
         };
-        let mut documents = Documents::from([
+        let mut held = BTreeMap::from([
             ("C1", text(&[one, two])),
             ("C2", EMPTY.to_vec()),
             ("D1", text(&[one, again, quiet])),
         ]);
-        let of = |documents: &Documents, pass| file_of(&part, "dev-0009", pass, documents);
-        assert_eq!(of(&documents, "D1"), Ok(written(&["dev-0001"])));
-        assert_eq!(of(&documents, "C2"), Ok(written(&[])));
+        let of = |held: &BTreeMap<_, Vec<u8>>, pass| {
+            handed(&part, event(&part, "dev-0009"), &held[pass])
+        };
+        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0001"])));
+        assert_eq!(of(&held, "C2"), Ok(written(&[])));
         for pass in ["C1", "C2", "D2"] {
-            documents.insert(pass, text(&[quiet, one, two]));
+            held.insert(pass, text(&[quiet, one, two]));
         }
-        assert_eq!(of(&documents, "D1"), Ok(written(&["dev-0001"])));
-        documents.insert("D1", text(&[("dev-0001", "new", None, 20, 1), two, again]));
-        let both = written(&["dev-0005", "dev-0001"]);
-        assert_eq!(of(&documents, "D1"), Ok(both));
-        let malformed = file_of(&part, "dev-0007", "D1", &documents);
+        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0001"])));
+        held.insert("D1", text(&[("dev-0001", "new", None, 20, 1), two, again]));
+        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0005", "dev-0001"])));
+        let malformed = handed(&part, event(&part, "dev-0007"), &held["D1"]);
         assert_eq!(malformed.expect_err("no file").word, "no-file");
-        documents.insert("D1", b"{}".to_vec());
-        assert_eq!(of(&documents, "D1").expect_err("no file").word, "document");
+        held.insert("D1", b"{}".to_vec());
+        assert_eq!(of(&held, "D1").expect_err("no file").word, "document");
     }
 
     type Failing = (String, Vec<u8>);
@@ -344,12 +342,12 @@ mod comparison {
             let case: &str = format!("dev-{nth:04}").leak();
             let mut event = part.manifest.events[0].clone();
             (event.case, event.build) = (case.to_owned(), build.clone());
-            part.manifest.events.insert(9, event);
+            part.manifest.events.insert(0, event);
             part.evidence.insert(case.to_owned(), text.clone());
             rows.push((case, "new", None, 20, 1));
         }
-        let documents = Documents::from([("D1", sealed(document(&part, &rows)))]);
-        let file = file_of(&part, "dev-0001", "D1", &documents).expect("a file");
+        let document = sealed(document(&part, &rows));
+        let file = handed(&part, event(&part, "dev-0001"), &document).expect("a file");
         let mut file: Value = serde_json::from_str(&file).expect("one object");
         file["reported"].take()
     }
@@ -383,14 +381,10 @@ mod comparison {
         ];
         let mut document = document(&part, &rows);
         document["facts"].as_array_mut().expect("a list").reverse();
-        for (pointer, to) in [
-            ("/reports/2/payload/home", json!("tod")),
-            ("/reports/2/payload/cited", json!(["tod"])),
-            ("/cutoff", json!({"lines": 4, "bytes": 900})),
-            ("/next", json!(null)),
-        ] {
-            put(&mut document, pointer, to);
-        }
+        let judgment = &mut document["reports"][2]["payload"];
+        (judgment["home"], judgment["cited"]) = (json!("tod"), json!(["tod"]));
+        document["cutoff"] = json!({"lines": 4, "bytes": 900});
+        document["next"] = json!(null);
         let read = records(&part, &sealed(document), &root(&part)).expect("records");
         let words = said(&part, &read);
         assert_eq!(words, "none new =0002 new quiet none refused none none");
@@ -420,7 +414,6 @@ mod comparison {
             ("document", "/facts/0/at_ms", json!(null)),
             ("document", "/facts/0/cost_billionths", json!(null)),
             ("page", "/next", json!("900.1800.6")),
-            ("facts", "/facts", json!([f[0], f[1]])),
             ("facts", "/facts", json!([f[0], f[0], f[1], f[2]])),
             ("facts", "/facts/2/key", json!(hash(b"another"))),
             ("time", "/facts/1/at_ms", json!(19)),
@@ -488,6 +481,12 @@ mod comparison {
         assert_eq!(third, (Decision::None, 0));
         put_row(&store, entry(4, 6, u64::MAX));
         assert_eq!(Root::read(&store).map_err(|no| no.word), Err("cost"));
+        let fault = RowFault::ScanFails(PortError::new(PortErrorKind::OutcomeUnknown, "lost"));
+        let failing = Rows {
+            inner: &store,
+            fault,
+        };
+        assert_eq!(Root::read(&failing).map_err(|no| no.word), Err("root"));
     }
 
     #[test]
@@ -581,18 +580,17 @@ mod comparison {
             let bundle = |event: &Event| event.malformed.is_none();
             let first = events.iter().position(bundle);
             let late_ms = |nth| 1_234 * u64::from(Some(nth) == first);
-            let mut documents = Documents::new();
-            let passes = ["C1", "D1", "C2", "D2"].map(|pass| {
+            let passes = ['C', 'D', 'C', 'D'].map(|arm| {
                 let (mut world, mut files) = (World::new(7), Vec::new());
-                documents.insert(pass, served(&world));
+                let mut document = served(&world);
                 for (nth, event) in events.iter().enumerate() {
-                    if pass.starts_with('D') && bundle(event) {
-                        files.push(file_of(&part, &event.case, pass, &documents).expect("a file"));
+                    if arm == 'D' && bundle(event) {
+                        files.push(handed(&part, event, &document).expect("a file"));
                     }
                     answer(&mut world, event, NEW, late_ms(nth));
-                    documents.insert(pass, served(&world));
+                    document = served(&world);
                 }
-                let read = records(&part, &documents[pass], &stopped(&world));
+                let read = records(&part, &document, &stopped(&world));
                 (read.expect("records"), files)
             });
             let [c, d, c_again, d_again] = passes;

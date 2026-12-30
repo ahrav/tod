@@ -1,7 +1,5 @@
 //! `key` returns the prefix before the final `faults ` line in `extract`'s output.
 
-use super::set::{Event, Part};
-
 const ROWS: usize = 8;
 
 fn printable(bytes: &[u8]) -> String {
@@ -60,12 +58,4 @@ pub fn extract(build: &str, evidence: &[u8]) -> String {
 pub fn key(extract: &str) -> &str {
     let last = extract.rfind("\nfaults ").map_or(0, |end| end + 1);
     &extract[..last]
-}
-
-impl Part {
-    #[must_use]
-    pub fn extract(&self, event: &Event) -> Option<String> {
-        let evidence = self.evidence.get(&event.case)?;
-        Some(extract(&event.build, evidence))
-    }
 }
