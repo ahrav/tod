@@ -6,6 +6,13 @@
 //! `connections` builds when both store features are disabled.
 
 pub mod burst;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "destination-file",
+    feature = "host-os",
+    feature = "listener-https"
+))]
+pub mod carry;
 pub mod cli;
 pub mod connections;
 pub mod descriptors;
