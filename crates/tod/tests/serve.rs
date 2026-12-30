@@ -3141,6 +3141,74 @@ mod an_effect_refused_for_a_missing_payload {
         drop(watch);
         case.finish();
     }
+
+    #[test]
+    fn a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::Key;
+        let case = Case::new("serve-unheld-held-pass");
+        let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
+        let plant = |opened: &Opened| {
+            let made = unheld::plant(opened);
+            let (scope, home) = (made.operation.scope, made.operation.compartment);
+            let at = Timestamp::from_millis(START);
+            let note = made.alert().note(scope, home, at).expect("a note");
+            let noted = Transaction::new().put(Record::Note(note), Expect::Absent);
+            opened.records.commit(noted).expect("the noted operation");
+            made
+        };
+        let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+            watch.ran("pause", None);
+            let cursor = Key::SourceCursor(support::source());
+            let cursor = watch.opened.records.get(&cursor).expect("a read");
+            let Some(Record::SourceCursor(cursor)) = cursor.map(|row| row.into_record()) else {
+                panic!("the source's cursor");
+            };
+            let at = cursor.compartment;
+            let logged = watch.opened.blobs.put(at, b"a first payload");
+            logged.expect("a put into the log");
+            let file = format!("{}.db", at.scope());
+            let file = layout.data().join("blobs").join(file);
+            let reader = rusqlite::Connection::open(&file).expect("a reader");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            support::append(&layout, &["a"]);
+            let read = |watch: &Watch| {
+                let answer = support::exchange(watch.address, &watch.client, &support::admitted());
+                assert_eq!(support::parts(&answer).0, "HTTP/1.1 200 OK");
+                let document = support::document(&answer);
+                let unread = document["sources"][0]["unread"].as_u64();
+                let listed = watch
+                    .ran("status", None)
+                    .contains(&watch.made.line().into());
+                (told(&document), unread, listed)
+            };
+            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            vec![
+                Box::new(move || {
+                    let held = [json!("degraded"), json!("log_pass_held")];
+                    assert_eq!(read(&first), (held, Some(1), true), "both states stand");
+                    reader.execute_batch("COMMIT").expect("the reader's end");
+                }),
+                Box::new(move || {
+                    let unheld = (degraded(), Some(0), true);
+                    assert_eq!(read(&second), unheld, "the delivery is in");
+                    second.ran("cancel", Some(second.made.operation.task));
+                    second.clock.advance(30_000);
+                }),
+                Box::new(move || assert_eq!(read(&last), (healthy(), Some(0), false))),
+            ]
+        };
+        let watch = looped(&case, &clock, plant, stages);
+        assert_eq!(watch.since(), (vec![], vec![]), "each step stood paused");
+        drop(watch);
+        case.finish();
+    }
 }
 
 mod sv_23_the_loop_exits_on_a_stores_fault {
