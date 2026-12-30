@@ -97,6 +97,34 @@ before, and under 3 ms on this one. What a stop inside a slice moves to the next
 
    Where the log then stands above 256 MiB, the next put meets the pass there. All but the newest frames are copied and
    synced by then.
+6. **The start's step over an unsynced copy.** The words here are those of entry 564: *the step* is `stores::drop_logs`, and a
+   *held store* one whose main file and log it has leased. A *block* is 4,096 bytes of a main file at a multiple of 4,096. The
+   step spares the advice on a held store's main file where a read past the cache needs no drop.
+   - *Whom it takes.* The main file has a compartment's name, and the file system of its directory is XFS. The step's first
+     read judged the pair silent and found the word above 0. The pages of the main file that this read compares lie in at most
+     4,096 blocks.
+   - *What the step does.* Behind the read back of the store's two leases it gives the advice on the log alone and takes the
+     log's digest again. Where that equals the first digest, it makes the read again. Each byte of the main file that this read
+     takes comes past the cache: the block of the header, and each block that a compared page stands in, once.
+   - *What it spares.* Where that read ends silent, the store's turn ends with no advice on the main file.
+   - *Else the landed road.* At any word of that read, at a direct read that fails or gives too few bytes, at a refused flag and
+     at another digest, the step goes on with the turn of entry 564 from its first advice on: the main file, the log, and the
+     read through the cache. At more than 4,096 blocks, on another file system, at a word at 0 and at one that does not read, for
+     the record store and for the spool that turn runs with no direct read ahead of it. So does the turn beside an index whose
+     header names other salts than the log.
+   - *The direct read* goes through the leased descriptor, since a second open of the file would break the lease. `F_SETFL` sets
+     `O_DIRECT` for one read of one block into an aligned buffer and takes it away behind it, a failed read among them. The
+     descriptors that share the flag are the lease's own and its clones, and no other read runs between the two calls. The
+     kernel writes that block's dirty bytes and waits for them ahead of the read, and for no other's. The block of the header
+     stands outside the bound, so one read takes at most 4,097 blocks.
+   - *The names.* `HeldRead::Unsynced` is the first read's answer over a pair that the word and the bound admit.
+     `tod_store_sqlite::read_direct` is the read past the cache. A `ReadBlock` is the host's function that gives it one block, by
+     the block's offset, up to the file's end. The host's own is `tod_host_os::cache::read_direct`, a member of `HostFns`. Off
+     Linux it answers `Unsupported`, which leads to the landed road.
+   - *The file system.* A start asks for it by `on_xfs` in `judge_with`, ahead of the step. The words that `leased` of
+     `crates/tod/src/main.rs` runs the step for asked nothing. So `HostFns::drop_logs_advised` asks for the directory of the
+     store's main file. It asks for a store that the other conditions take and for no other, so a start with no such store asks
+     as often as before.
 
 No record's shape, no layout, no stored number and no file's name changes. No port changes.
 
@@ -133,16 +161,33 @@ stop short, and a stop no longer follows the log's length. 448 MiB leave 192 MiB
 came meanwhile. In a preview of a build whose longer cut ended there, the next put met 256 MiB, synced that whole copy of
 11,495 frames at once and took 1.5 s. In the preview of this build that put took 28.3 ms.
 
-**The start's step keeps the drop of the main file's cached pages.** With the word set the copied count reads as 0, so the
-read `index` names no frame of the copy. The read `tail` still judges pages of the main file, those that left-over frames of
-the generation before name. It tells a pass that the volume lost only where the drop hands it the volume's own bytes, since
-a cached page still shows that pass. Entry 564 measured it on a device that loses writes, with a commit behind the lost
+**The start's step spares the drop of the main file's cached pages where no read needs it.** With the word set the copied
+count reads as 0, so the read `index` names no frame of the copy. The read `tail` still judges pages of the main file, those
+that left-over frames of the generation before name. It tells a pass that the volume lost only from the volume's own bytes,
+since a cached page still shows that pass. Entry 564 measured it on a device that loses writes, with a commit behind the lost
 pass. A step that dropped both files' pages refused by `tail` in 10 of 10. The step that dropped the log's pages alone came
 up healthy in 10 of 10, and behind a new mount 339 of 6,377 earlier events were damaged with no line.
 
+The drop asks for far more than that read takes. The copy of 250,000 frames of 512 bytes leaves about 1 GB dirty, since the
+kernel's page is 4,096 bytes, and the advice on the main file first writes all of it. A round from 128 MiB on stands over a
+log that the pass before it truncated, by rule 4 of entry 677, so few left-over frames are there or none. The direct read gives
+`tail` the volume's bytes of the blocks that it compares, and leaves the rest of the copy to the kernel's own time.
+
+**The log has to hold.** Where the volume lost every write from a moment on and a copy ran inside the loss, the volume's log is
+the shorter or the older one. The cached main file then holds pages from frames that this log lacks. No read compares them and
+no first use writes them again. The landed advice gives the engine the volume's own bytes there, so the step takes it.
+
+**No read behind the step needs the drop** where that read ended silent and the log held. This was read ahead of the code:
+
+- `read_pairs` reads the same log and the same pages again, from the cache.
+- `read_named_blocks` walks the log. It reads no block of a compartment's long log, and for a shorter one it brings blocks
+  into the cache and judges none.
+- The engine's first open cuts the index and makes it anew from the log, so no frame counts as copied. A later copy, or the
+  truncating pass over a shorter log, writes the page of each frame again and syncs it.
+
 ## The forms not taken
 
-Each was weighed by reading. None was built.
+Each was weighed by reading, but for the advice by range, which was measured. None was built.
 
 | Form | What ruled it out |
 |---|---|
@@ -151,6 +196,8 @@ Each was weighed by reading. None was built.
 | A first use that copies a long log at once with no sync and writes the word | The copy still waits for each named block that stands in no cache, ahead of the first healthy line |
 | The read back left ahead of the open | Its one use is the copy that follows, and that copy now stands behind the start |
 | The named blocks read by the kernel's read ahead, with no wait | Entry 608 weighed that advice. It answers no count of bytes, so the copy could begin ahead of the reads |
+| An advice by range on the compared blocks, in the place of the direct read | The kernel leaves a large folio that the range covers in part. In a measure on XFS 94 to 97 of 100 such blocks stayed in the cache |
+| The blocks of the direct read compared with the bytes that the first read saw | Those are the cache's copy, so it is another rule than a read of the pair on the volume's bytes |
 
 ## The sentences that read anew
 
@@ -200,8 +247,14 @@ long log until its rounds have caught up, and else 256 MiB.
 | The same entry, the limits: "So the first use behind a kill copies into a cold file, where a write of one 512-byte page first reads its block of 4,096 bytes." | At a long log the copy behind the read pieces does. |
 | The same entry, the limits: "A clean last close took 153.4 ms at 150 MB and 229.4 ms at 250 MB against 21.8 ms, and left no log." | A log of either length is long, so a last close of a `Full` store copies nothing and leaves it. |
 | The same entry, the limits: "On a volume with no such room the pass behind a commit quarantines the handle, and a first use refuses the start." | A first use copies no frame of a long log and needs no such room. The copy behind a later put needs it, and without it quarantines the handle. |
-| `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`, its limit "The switch": "The step keeps a main file's cached pages where the store's log holds no byte, and drops them where the log holds one and the first read gives no word." | It stands. Behind a stop that left a long log the start now drops the compartment's cached pages, where it kept them before. |
-| `608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`: "Behind a kill, the step asks the kernel to drop the cached pages of each store whose log holds bytes, and the reads judge the pair from the volume, but for a page that the advice left in the cache (entry 564, "The advice")." | So it does behind a stop that left a long log. |
+| `564-a-start-keeps-a-whole-store-and-tells-a-lost-pass.md`, the step's point 4: "**Store by store,** in the list's order: the read back of the store's two leases, the advice on the main file, the advice on the log, and the read again through the same descriptors." | For a store that rule 6 takes, the advice on the log, its digest and the read past the cache stand behind the read back of the leases. Where that read ends silent, the store's turn ends there. Else the turn goes on as the sentence has it. |
+| The same entry, its limit "The switch": "The step keeps a main file's cached pages where the store's log holds no byte, and drops them where the log holds one and the first read gives no word." | It also keeps them where rule 6 spares the advice. Behind a stop that left a long log with no copy unsynced the start now drops the compartment's cached pages, where it kept them before. |
+| The same entry, its limit "The advice": "The start can still read such a main page beside a log from the volume." | Behind a spared advice it reads each main page so: `read_pairs` and the engine take the cached main file beside the volume's log. The read that spared the advice took its blocks past the cache. |
+| The same entry, its limit "The time of a start": "Each log that holds bytes is read whole for its digest, and once more where the read behind the advices answers `index`." | The log of a store that rule 6 takes is read whole for a second digest too, at every answer. |
+| The same entry, the same limit: "The step and `read_pairs` walk it three times, less where a word ends the start." | They do where the advice is spared. Where a direct read was tried and the landed road follows, they walk it four times. |
+| The same entry, the same limit: "Of the main file the reads load the header and the pages that they compare, behind the advice from the volume." | Under rule 6 the blocks of the header and of those pages come from the volume with no advice. The first read and `read_pairs` take them from the cache where they stand there. |
+| The same entry, its limit "Shapes that no read tells": "The start can then come up healthy with earlier events lost at once, unless `cover`, `rows` or the open refuses." | Behind a spared advice the cached main file still holds those events. They are lost once its pages leave the cache, with no line, as by the step of entry 386. |
+| `608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`: "Behind a kill, the step asks the kernel to drop the cached pages of each store whose log holds bytes, and the reads judge the pair from the volume, but for a page that the advice left in the cache (entry 564, "The advice")." | So it does behind a stop that left a long log. For a store whose advice rule 6 spares it drops the log's pages alone, and the step's own read takes the main file's blocks past the cache. |
 | The same entry: "A compartment's first use copies its log's frames of 512 bytes into blocks of 4,096 bytes, and the kernel reads each such block ahead of the first write into it: a single read of 0.38 to 0.57 ms, for about 112 blocks in each 1,000 events of 512 bytes." | At a long log the copy behind later puts does. |
 | The same entry, item 1: "`judge_with` of `crates/tod/src/serve/setup.rs` runs it behind a `HostFns::read_pairs` that answers nothing and ahead of the stores' open." | The walk of the log stands there. The reads of a long log's blocks stand behind the open, behind later puts. |
 | The same entry, item 1: "The read back's descriptors would close while the engine holds the record store and the spool, and a close of any descriptor of a file drops the process's record locks on that file." | The walk's descriptors close ahead of the open. The pieces go through the handle's own descriptor of the main file, which closes behind the file's last connection of the crate (entry 677, rule 10). |
@@ -240,6 +293,15 @@ long log until its rounds have caught up, and else 256 MiB.
 | The same entry, "The figures": "**The cut at 256 MiB** is the landed bound." | Behind a first use of a long log the cut is 448 MiB, by rule 5 above. |
 | The same entry, on "The price" of entry 600: "Behind that the slices and the arrivals run beside each other, and the bound cuts the log where the slices do not reach its end." | The cut that stands does. |
 | The same entry, "The ruling": "Ruled by the decision panel on 29 December 2026: slices from 128 MiB with the cut at 256 MiB; a mark that says that a copy stands unsynced, as a word of the engine's index; a first use that finds the word set gives up nothing; and nothing in this change on a reader from outside the service." | The ruling below adds the longer cut. Slices still begin at 128 MiB. |
+
+**The sentences of this entry that rule 6 ends.** They stood in this file ahead of it and landed nowhere.
+
+| Sentence | What holds now |
+|---|---|
+| "The start's step keeps the drop of the main file's cached pages." | It spares that drop for a store that rule 6 takes, where the read past the cache ends silent, and else keeps it. |
+| "It tells a pass that the volume lost only where the drop hands it the volume's own bytes, since a cached page still shows that pass." | The direct read hands it the volume's own bytes too. |
+| "The start's step keeps the drop of the main file's cached pages, and the wait behind a stop in a slice stands as a limit." | The wait stands where the advice is not spared. |
+| "The set-up of 15.6 s stands inside the 30 s that a start may take, and past the aim of 10 s of issue 682." | The start behind such a stop took 1.0 s in the preview of rule 6. |
 
 ## The cases
 
@@ -294,6 +356,29 @@ compartment and the cut at 256 KiB. `a_start_over_a_long_log_leaves_its_blocks_t
 `crates/tod/tests/serve_parts.rs` brings the stores up again behind a stop, once by the road of a start and once by that of a
 word. Neither reads a named block. Later puts read each one once with the word at 0, and the copy begins behind the last.
 
+Six cases S21 of `crates/tod/tests/serve.rs` hold rule 6. A stand-in hands the volume's bytes to the direct read and leaves
+the file's bytes as the cache holds them. Each case reads the list of advices and the list of blocks read directly.
+
+- `s21_a_lost_pass_behind_a_compartment_s_log_that_started_anew_...`: the third state of entry 564 on a compartment's files
+  with the word at 1. The start is refused by `tail`, and so is the next one.
+- `s21_lost_last_writes_of_a_compartment_...`: the first state of entry 564 on such files. The log moved, so no block is read
+  directly and the main file gets its advice. The start comes up with each payload ahead of the loss and none behind it.
+- `s21_a_start_over_the_word_and_a_log_that_held_...`: the files of a copy with no earlier filling. One block is read directly,
+  the main file gets no advice, and the start comes up with every payload.
+- `s21_the_direct_read_takes_4096_named_blocks_...`: two pages in each of 4,096 blocks, and two pages past the file's end. The
+  block of the header and each named one are read once, and the advice is spared. At 4,097 blocks the landed road runs alone.
+- `s21_a_moved_log_a_failed_read_and_a_refused_flag_...`: behind each of these, and behind a block that comes short, the main
+  file and the log get the landed advice in its order.
+- `s21_the_direct_read_judges_the_header_and_the_named_page_...`: one byte that differs on the volume, in the header and at both
+  ends of the named page. The bytes beside the page, in its own block, tell nothing.
+- `s21_no_other_store_word_salt_or_file_system_...`: another file system, the record store's name with a value at the word's
+  place, the word at 0, an index of other salts and one with two unlike headers. Each takes the landed road alone.
+
+`read_direct_gives_a_dirty_page_whole_...` of `crates/tod-host-os/tests/cache.rs` reads a real file on the target's own file
+system. A read past the cache leaves no page there, a dirty page comes whole, and the flags read as before behind a read that
+ended and behind one that failed. The case `a26_the_word_of_an_unsynced_copy_...` of entry 677 now tells the silent read over
+the word from the silent read without it.
+
 Three landed cases change. `with_no_drop_the_long_log_answers_ok` reads the log's bytes kept, where it read an empty log.
 Two cases of entry 677 change at the close: the one of the pass at the bound no longer reads a sync there, and the one of a
 first use over the word reads the word at 1 behind the close. There the leg of the adopted connection has a second handle
@@ -302,8 +387,9 @@ beside that close, whose sync it lets fail.
 ## The limits
 
 - **A start behind such a stop** reads the log five times ahead of the open: the digest, three reads of the pair and the walk
-  of the read back. The engine then recovers its index from the log, and the write-again reads it, writes it and syncs it. A
-  start behind a clean stop found no log before. Each word on the stopped root walks the log too, and one that reads a
+  of the read back. Over a store that rule 6 takes it is six times, by the second digest, and seven where the landed road
+  follows a direct read. The engine then recovers its index from the log, and the write-again reads it, writes it and syncs
+  it. A start behind a clean stop found no log before. Each word on the stopped root walks the log too, and one that reads a
   payload runs the write-again: two calls of `tod status` took 2.1 s each at a log of 134 MB in the preview.
 - **A compartment that takes no put** keeps its long log. Each start pays its steps and the write-again again.
 - **A compartment that takes few puts between two stops** can keep its long log across them. The pieces, the copy and the
@@ -325,12 +411,29 @@ beside that close, whose sync it lets fail.
 - **The record store.** A start behind a kill still reads that store's main file page by page where its log holds bytes,
   13.5 s on that root. It takes a ticket of its own.
 - **Room.** The root holds up to 448 MiB and one transaction more for each compartment until its rounds have caught up.
-- **A start right behind a stop in a slice, or behind a kill in a round.** The unsynced copy leaves its pages of the main file
-  dirty in the cache. The start's step asks the kernel to drop that file's cached pages, and the kernel first begins to write
-  each dirty one, all in one call. In the preview that call took 14.7 s of the 15.6 s of the set-up, on a main file of 2.17 GB
-  with 215 MB of dirty pages, and 1.7 ms behind a `sync`. An outside trace reads 9.65 s for it. The build before has it
-  behind a kill in a slice too: 17.7 s with 1.3 GB of dirty pages. The set-up of 15.6 s stands inside the 30 s that a start
-  may take, and past the aim of 10 s of issue 682. The drop stays, for the reason under "Why the log may stay".
+- **Where rule 6 does not spare the advice** the start waits for the copy's dirty pages as before, in one call: behind a word of
+  the direct read, at a direct read that fails, at a log that moved, at more than 4,096 blocks and off XFS. In the preview below
+  that call took 25 to 27 s on the build before.
+- **A spared advice leaves a cached main file beside the volume's log.** That is sound over a log that held. A start that ends
+  between the log's advice and the second digest leaves it over a log that moved too, and no line says so. The next start
+  judges that pair with its own first read. A page of the log that its advice left in the cache reaches the second digest from
+  there, so that digest can agree while the volume lacks the page (entry 564, "The advice").
+- **The copy's pages reach the volume later** where the advice is spared: by the kernel's own time or by the syncs of the next
+  round. Until then a power cut meets them as it meets any unsynced copy, and the log holds each of their frames.
+- **The preview of rule 6,** by the author and no row of the host rows. Each cell is one run on the same root, on one host with
+  one network block volume under XFS. The program ran the service's own set-up. *The build before* is `59c41b51c71a`. Ahead of
+  each run the log was folded into the main file and synced. The feed then left 209 MB of log and a copy of about 251,000
+  frames with slices left. The main file grew from 2.12 to 2.52 GB over the six runs.
+
+  | Right behind it | The build before | This build | Dirty memory at the begin, before and now | Blocks read directly |
+  |---|---|---|---|---|
+  | A stop in a slice: the start's set-up | 25.9 s, 24.9 s of it in the advice on the main file | 1.0 s | 349 and 370 MB | 1 |
+  | A kill in a slice: the start's set-up | 28.1 s, 27.2 s of it in that advice | 1.0 s | 383 and 329 MB | 1 |
+  | A stop in a slice: `tod status` | 26.9 s | 2.4 s | 341 and 358 MB | 1 |
+
+  The first reading of the start behind a stop in a slice, on a main file of 2.17 GB, was 15.6 s. So the build before stood past
+  the aim of 10 s of issue 682 in each reading, and this build stands inside it. The first use behind the set-up took 1.4 to
+  1.5 s on both. No row was read on a device that loses writes, and none with a left-over filling of thousands of blocks.
 - **A log near the bound.** In the preview of the built cut, 64 puts a second behind a stop at 262 MB ran two rounds. The first
   copy began at 15.6 s and settled at 49.9 s. The second held 12,370 frames and ended 1.8 s later, and the pass behind its
   last slice cut the log in 73.5 ms. The log's greatest length was 259.4 MiB. The longest put took 615 ms, the one that began
@@ -387,7 +490,8 @@ Ruled by the decision panel on 30 December 2026, on the form as built. Admitted 
 - the read back of a long log's blocks behind the start, in pieces ahead of the copy;
 - the two refusals that now come behind a stop, where each needed a kill before.
 
-The start's step keeps the drop of the main file's cached pages, and the wait behind a stop in a slice stands as a limit.
+At first the panel kept the start's drop of the main file's cached pages, with the wait behind a stop in a slice as a limit. On
+30 December 2026 at 02:58 UTC it admitted rule 6 in that limit's place.
 
 The panel ruled on the cut on the same day, in the form of rule 5. It admitted two ends of the longer cut: the first settle,
 and the settle of the first round whose copy held under 4,096 frames where the put behind the first settle passes 250 ms. That
