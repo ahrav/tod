@@ -68,9 +68,17 @@ at `limit=1` is a case of the first limit below or a host that does not answer. 
 
 ## The ruling
 
-The built form goes to the decision panel at the draft with one point: the new member with its name and its `null`, and
-that a page can hold fewer lines than its `limit` with a `next` behind it. No line lands ahead of that ruling, and this
-file takes the ruling with its date.
+The decision panel ruled on 30 December 2026, on the form as built at `16310d0a1439`. It admitted both parts of its one
+point, by two votes of two:
+
+- The answer's new last member is `costs_at_ms`, the store's time of the scan behind the page's costs, with `null` where
+  the page has no line or no table stands.
+- A page also ends at 3 MiB of whole lines, so it can hold fewer lines than its `limit` with a `next` behind it.
+
+The panel set no condition beyond two sentences: the pull request's description takes this file's rule for a reader
+behind a 502, and the list for a host of this build says that such a reader does not go by it. Behind that commit, review
+round 1 changed how the handler reserves the answer's tail, some test cases and some sentences of this file, and it
+changed no byte of an answer, no status code and no rule of a page or of a scan.
 
 ## Limits
 
@@ -119,7 +127,8 @@ On what a page holds:
 - "So each reader outside the repository reads `next` ahead of the first host of this build whose sink passes 256 lines."
   It reads `next` ahead of the first host whose sink passes 256 lines or 3 MiB.
 
-On the front's bound, for a host of this build:
+On the front's bound, for a host of this build; a reader that sees a 502 cannot tell which build answered, so it does not
+go by this list:
 
 - "**502 of the front:** it stands for a query of another form too, beside a host that does not answer and a page over the
   front's bound." It stands for the first two, and for a page over the front's bound only where that page is one line.
