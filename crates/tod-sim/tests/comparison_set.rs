@@ -6,6 +6,7 @@ mod bundle_directory;
 mod comparison_part;
 
 mod comparison {
+    use std::collections::BTreeSet;
     use std::io::{self, Write};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ mod comparison {
     use serde_json::{Value, json};
     use tod_sim::comparison::set::{self, Event, Files, Part, Refusal, complete, read};
     use tod_sim::eval::case::{self, CaseSet, hex};
+    use tod_sim::eval::replay::{Memory, read_directory};
+    use tod_sim::eval::version::DoNothing;
 
     use crate::bundle_directory::create;
     use crate::comparison_part::*;
@@ -525,12 +528,39 @@ mod comparison {
         judged(&holdout().with("/manifest/quiet", to).files(), "no-windows");
     }
 
+    fn each_build_holds_40_hex_digits(root: &Path) {
+        let text = fs::read(root.join(MANIFEST)).expect("a manifest");
+        let manifest: Value = serde_json::from_slice(&text).expect("one object");
+        let digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        for event in manifest["events"].as_array().expect("a list") {
+            let build = event["build"].as_str().expect("a text");
+            assert!(build.len() == 40 && build.bytes().all(digit), "{event}");
+        }
+    }
+
+    #[test]
+    fn the_development_part_reads_whole_with_its_pinned_counts() {
+        const DIGEST: &str = "29b21e0f2501ac367e009a8d6272757275904387e191af473a5f5438b9fdb6c9";
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
+        each_build_holds_40_hex_digits(&root);
+        let part =
+            read(&set::files(&root).expect("the fixture reads"), None).expect("a whole part");
+        let defects = &part.labels.defects;
+        let families: BTreeSet<_> = defects.iter().map(|defect| &defect.family).collect();
+        let counts = [part.manifest.events.len(), defects.len(), families.len()];
+        assert_eq!((&*part.digest, counts), (DIGEST, [44, 22, 18]));
+        let replayed = read_directory(&root.join("cases"), Memory::Reset, &DoNothing);
+        assert_eq!(replayed.expect("the directory replays").cases, counts[0]);
+    }
+
     #[test]
     #[ignore = "writes cases/ and manifest.json into the directory that TOD_COMPARISON_PART names"]
     fn the_derived_files() {
         let root = env::var_os("TOD_COMPARISON_PART").expect("TOD_COMPARISON_PART names a part");
         let root = PathBuf::from(root);
         assert!(root.is_absolute(), "TOD_COMPARISON_PART is relative");
+        each_build_holds_40_hex_digits(&root);
         if let Err(error) = fs::create_dir(root.join("cases")) {
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
         }

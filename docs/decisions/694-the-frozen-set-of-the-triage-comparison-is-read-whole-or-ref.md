@@ -7,13 +7,15 @@ this repository, or the holdout part, which stands outside it. *An event* is one
 `docs/properties/triage-comparison.md` at commit `1237a0799044681028d21ced0600587da7ecea65` of the branch
 `tod/tod-1/shape-127`, which gives the forms in full.
 
-**The ruling.** The decision panel admitted the form below as built on 30 December 2026. Three of its points name what a
-reader of the companion would miss:
+**The ruling.** The decision panel admitted the form below as built on 30 December 2026, with one thing for every real
+part: each build is exactly 40 hexadecimal digits. Three points name what a reader of the companion would miss:
 
 - `alone` is judged behind every rule on the part by itself.
-- Each build of a real part is the 40 hexadecimal digits of a commit, and the hands that lay a part hold that. The reader
-  takes any text of 1 to 256 bytes that a bundle takes, since a made part of ticket 695 needs a build of 256 bytes. The
-  malformed event's build falls under the same point, and the reader sets no length of its own on it.
+- Each build of a real part is 40 bytes, each `0` to `9` or `a` to `f`, on every event, the flake and the malformed one
+  among them. The function `each_build_holds_40_hex_digits` of the target `comparison_set` checks it in two places: in the
+  case that reads the fixture, and in `comparison::the_derived_files`, through which every real part passes, ahead of that
+  case's first write. The reader takes any text of 1 to 256 bytes that a bundle takes, since a made part of ticket 695
+  needs a build of 256 bytes, and it sets no length of its own on the malformed event's build.
 - The join compares the families of the two parts for equality alone. The same ruling leaves the windows' order in time
   unjudged and lets the case ids behind the 9,999th event hold five digits.
 
@@ -163,9 +165,9 @@ and the labels, the sums of `agreement`, and the rules on the text of a made rep
 beside them:
 
 - The windows' order in time is not judged, and no rule of this reader depends on it.
-- A failure's build is any text that a bundle takes, and the malformed event's build is any text. The companion asks for
-  the 40 hexadecimal digits of a commit. A build stands in its case's inputs, so the laying hands answer for a build that
-  names a commit and nothing else.
+- A failure's build is any text that a bundle takes, and the malformed event's build is any text. A build stands in its
+  case's inputs. The check of the ruling above judges the form of a real part's builds, and the laying hands answer for a
+  build that is the commit at which the failure was made.
 - The reader sets no bound of its own on the count of events, and the eval rig's bound on a set holds under the word
   `cases`. So the 10,000th id has five digits where the companion has four.
 - `first: true` on an event with no defect is taken outside a quiet window, since no rule of the labels names it. Such an
@@ -192,7 +194,8 @@ the map as it was handed. It judges no control and no byte of an evidence text, 
     TOD_COMPARISON_PART=<directory> cargo nextest run --locked -p tod-sim --test comparison_set \
       --run-ignored only -E 'test(=comparison::the_derived_files)'
 
-It reads the completed part before it writes a file, so a part that the reader refuses keeps every byte as it was laid; an
+The case judges the manifest's builds first and stops at one that is not 40 hexadecimal digits, ahead of any write. It
+reads the completed part before it writes a file, so a part that the reader refuses keeps every byte as it was laid; an
 empty `cases` can stay behind. For a holdout part, which has no freeze file yet, `alone` is the one word that the case lets
 pass. It says that the part holds every rule on itself, and nothing on the join with the development part, which is first
 judged at the read beside the freeze file. A second run over its own output changes no byte. No hand writes a case text or
@@ -204,8 +207,27 @@ that shares its bytes with one of the part by a hard link keeps them. The swap i
 A name that a stopped run leaves is `stray` at the next run, or an I/O error that names it where it holds more than 65,536
 bytes, and the hands take it away. No directory is synced, so a loss of power is outside this promise.
 
+## The development part
+
+`fixtures/triage-comparison/v1/` holds 44 events, 22 defects in 18 families, 43 evidence texts and 10 quiet windows. Its
+digest is `29b21e0f2501ac367e009a8d6272757275904387e191af473a5f5438b9fdb6c9`. The case
+`the_development_part_reads_whole_with_its_pinned_counts` pins that digest with the counts of events, defects and families.
+The part's `README.md` gives the source of each event, how its text is taken again and which lines of the seed list left.
+
+**How it was labelled.** Two labellers of two model families labelled the 44 events apart. For each field on which they
+differed, a third labeller of each family gave a value, and a fixed rule on the event's case id chose which of the two
+counted. The two first labellers agreed on `defect`, `family` and `first` at each of the 44 events, on `severity` at each of
+the 22 defects and on `repeat_ok` at 40 of the 44 events. A third value decided the other four. Both had read each event's
+fix, so their agreement on defects and families is no second finding of the causes.
+
+**One cause stands on plants alone.** Every kept line of one cause, lines 17 to 24 of the seed list, plants a defect of the
+run's own code again on a later commit. The two lines of that cause that failed as the code stood left the part, since no
+commit holds their draft. The cause keeps the kind `own`, since the kind is read from the fix. So one cause with four
+events is all that the part holds of failures that the run's own code met as it stood.
+
 ## What stands in public
 
-The development part alone, whose build texts name a commit and no plant. A plant's place, the plan of the plants, the
-rules that deal the holdout's arrival times, the names and reasons of the labellers, a judge's record, a cost, the budget
-and every byte of the holdout part stay outside this repository.
+The development part alone. Its build texts name a commit and no plant. Its labels and its `README.md` name the function
+that each of its plants changed, as the fix of the event. The place of a holdout plant, the plan of the plants, the rules
+that deal the holdout's arrival times, the names and reasons of the labellers, a judge's record, a cost, the budget and
+every byte of the holdout part stay outside this repository.
