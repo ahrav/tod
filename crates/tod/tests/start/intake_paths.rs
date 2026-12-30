@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,8 +19,8 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::records::{
-    AlertKind, ContentHash, Cost, DeliveryKey, Event, EventId, EventKind, EventStatus, Key, Scope,
-    SourceId, Spend, TaskState, Timestamp, WaitState,
+    Alert, AlertKind, ContentHash, CorrelationId, Cost, DeliveryKey, Event, EventId, EventKind,
+    EventStatus, Hold, Key, Scope, SourceId, Spend, TaskState, Timestamp, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd};
@@ -1308,6 +1310,296 @@ fn the_operator_s_status_ends_with_one_line_where_the_stored_projects_do_not_rea
     service.finish();
 }
 
+const SHARES: [u64; 2] = [5_000_000_000, 4_000_000_000];
+
+/// `planted` puts a spend row of `settled` with one hold for each of `amounts` at the scope of the source `of`.
+fn planted(records: &dyn RecordStore, of: &str, settled: u64, amounts: &[u64]) {
+    let (_, scope) = configured::registered(records, of);
+    let at = Timestamp::from_millis(START);
+    let hold = |(draw, amount): (u128, &u64)| {
+        let id = CorrelationId::mint(at, draw).expect("an id");
+        Hold::new(id, Cost::from_billionths(*amount), at)
+    };
+    let mut row = Spend::new(scope.id, scope.compartment, at);
+    row.settled = Cost::from_billionths(settled);
+    row.holds = (1..).zip(amounts).map(hold).collect();
+    put(records, Record::Spend(row));
+}
+
+/// Each argument behind `service` holds the settled spend and the reserved sum of one scope.
+fn spend_lines(service: &Service, root: [u64; 2], alpha: [u64; 2], beta: [u64; 2]) -> Vec<String> {
+    let line = |of: &str, [settled, reserved]: [u64; 2], cap: u64| {
+        let scope = service.scope(of).id;
+        format!(
+            "spend source={of} scope={scope} settled_billionths={settled} \
+             reserved_billionths={reserved} cap_billionths={cap}"
+        )
+    };
+    let projects = [(ALPHA, alpha, SHARES[0]), (BETA, beta, SHARES[1])];
+    let mut own = projects.map(|(name, figures, cap)| {
+        let label = label(name);
+        let line = format!("{} project={name}", line(&label, figures, cap));
+        (label, line)
+    });
+    own.sort_unstable();
+    let [first, last] = own.map(|(_, line)| line);
+    vec![line("triage", root, CAP), first, last]
+}
+
+fn behind_store(lines: &[String]) -> &[String] {
+    let store = lines.iter().position(|line| line.starts_with("store "));
+    &lines[store.expect("the store's line") + 1..]
+}
+
+type Kept = Arc<Mutex<Vec<Vec<String>>>>;
+
+fn asked(kept: &Kept) -> Phase<'static> {
+    let kept = Arc::clone(kept);
+    Box::new(move |door| kept.lock().expect("the lines").push(status_lines(door)))
+}
+
+fn taken(kept: &Kept) -> Vec<Vec<String>> {
+    std::mem::take(&mut *kept.lock().expect("the lines"))
+}
+
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn both_roads_of_status_print_the_stored_spend_of_the_root_and_of_each_project() {
+    let service = Service::new("paths-spend");
+    let one = vec![posts(&[(FIRST, bundle("k", 1))])];
+    let counts = service.sessions(Some(BOTH), |_, own| own, one);
+    assert_eq!(counts, [1, 1, 1]);
+    let charged = service.spend(&label(ALPHA)).expect("a spend row");
+    assert_eq!(charged.settled.billionths(), CHARGE);
+    planted(&service.records(), "triage", 20, &[3, 4]);
+    planted(&service.records(), &label(ALPHA), CHARGE, &[5]);
+    assert_eq!(service.spend(&label(BETA)), None);
+    let want = spend_lines(&service, [20, 7], [CHARGE, 5], [0, 0]);
+
+    let (code, lines, err) = word_lines(&service, "status");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (last, own) = behind_store(&lines).split_last().expect("lines");
+    assert_eq!(own, want);
+    assert!(last.starts_with("service status="), "{last}");
+    let named = |opens: &str| {
+        let own = lines.iter().filter(|line| line.starts_with(opens));
+        let named = own.filter_map(|line| line.split(" project=").nth(1));
+        named.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named("spend "),
+        named("spool "),
+        "one order of the projects"
+    );
+
+    let kept = Kept::default();
+    service.served("fixed", BOTH, vec![asked(&kept)]);
+    assert_eq!(behind_store(&taken(&kept)[0]), want, "the operator's road");
+    service.finish();
+}
+
+fn pipe(dir: &Path, name: &str) -> File {
+    let pipe = dir.join(name);
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("the program mkfifo").success());
+    let opened = File::options().read(true).write(true).open(pipe);
+    opened.expect("the pipe")
+}
+
+/// The client writes a line to the first pipe at each call and answers once it has read a line of the second.
+fn waiting(keys: &Keys) -> (Client, [File; 2]) {
+    let client = Client::new(keys);
+    let program = client.program();
+    let dir = program.parent().expect("the client's directory");
+    let pipes = ["called", "gate"].map(|name| pipe(dir, name));
+    let script = std::fs::read_to_string(&program).expect("the client's script");
+    let answer = format!("printf '%s' '{ANSWER}'\n");
+    let (head, _) = script.split_once(&answer).expect("the answer's line");
+    let dir = dir.display();
+    let waits = format!("echo > '{dir}/called'\nread _ < '{dir}/gate'\n");
+    std::fs::write(&program, format!("{head}{waits}{answer}")).expect("the client's script");
+    (client, pipes)
+}
+
+#[test]
+fn the_operator_s_status_shows_the_reservation_of_a_call_in_flight_and_its_charge_behind_it() {
+    let service = Service::new("paths-in-flight");
+    let keys = support::keys();
+    let (client, [mut called, mut gate]) = waiting(&keys);
+    let (door, kept) = (Door::new(&keys), Kept::default());
+    let mut calls = called.try_clone().expect("the pipe");
+    let open = gate
+        .try_clone()
+        .expect("a gate that stays open to a late reader");
+    let asking = std::thread::spawn(move || {
+        let (mut seen, mut word) = (Vec::new(), [0]);
+        while seen.len() < 2 && calls.read_exact(&mut word).is_ok() && word == *b"\n" {
+            seen.push(status_lines(&door));
+            gate.write_all(b"\n").expect("the gate opens");
+        }
+        seen
+    });
+    let phases = vec![posts(&[(FIRST, bundle("k", 1))]), asked(&kept)];
+    let wait = configured::wait(&keys, phases);
+    let mut host = support::host(&service.clock, wait, support::no_stops());
+    host.on_launch = configured::child("calls 2");
+    let mut names = names(BOTH);
+    names[6] = Some("1000000".into());
+    let root = service.case.root();
+    let status = configured::entry(root, host, &client.program(), names);
+    assert_eq!(status, 0);
+    drop(open);
+    called.write_all(b"x").expect("a word that ends the thread");
+    let mut seen = asking.join().expect("the lines of each call");
+    seen.extend(taken(&kept));
+    let own = [[0, HOLD], [CHARGE, HOLD], [2 * CHARGE, 0]];
+    let want = own.map(|own| spend_lines(&service, [0, 0], own, [0, 0]));
+    let seen: Vec<_> = seen.iter().map(|lines| behind_store(lines)).collect();
+    assert_eq!(seen, want);
+    client.finish();
+    service.finish();
+}
+
+fn damaged(layout: &Layout) {
+    let store = layout.data().join(tod::stores::RECORDS).join("store.db");
+    let store = rusqlite::Connection::open(store).expect("the case's connection");
+    let kind = RecordKind::Spend.code();
+    let damaged = store.execute("UPDATE record SET body = x'00' WHERE kind = ?1", [kind]);
+    assert_eq!(damaged, Ok(1), "the one spend row");
+}
+
+#[test]
+fn a_spend_row_that_does_not_read_or_passes_the_range_ends_both_roads_with_the_landed_line() {
+    const FAILED: &str = "tod status: the status read failed";
+    let service = Service::new("paths-spend-unread");
+    service.served("fixed", BOTH, Vec::new());
+    let (layout, clock) = (service.case.layout(), service.clock.clone());
+    let ends = move |door: &Door| {
+        let answer = support::document(&door.post("/v1/operator", STATUS));
+        let ended = serde_json::json!({"v": 1, "exit": 1, "out": [], "err": [FAILED]});
+        assert_eq!(answer, ended);
+    };
+    let phase = Box::new(move |door: &Door| {
+        let records = support::open_records(&layout, &clock);
+        for of in ["triage", &label(BETA)] {
+            planted(&records, of, u64::MAX, &[1]);
+            ends(door);
+            planted(&records, of, u64::MAX, &[]);
+            assert_eq!(
+                behind_store(&status_lines(door)).len(),
+                3,
+                "{of}: the control"
+            );
+        }
+    });
+    service.served("fixed", BOTH, vec![phase]);
+    let ended = (Some(1), Vec::new(), format!("{FAILED}\n"));
+    for of in ["triage", &label(BETA)] {
+        planted(&service.records(), of, u64::MAX, &[1]);
+        assert_eq!(word_lines(&service, "status"), ended, "{of}");
+        planted(&service.records(), of, 0, &[]);
+    }
+    service.finish();
+
+    let service = Service::new("paths-spend-damaged");
+    service.served("fixed", BOTH, Vec::new());
+    planted(&service.records(), &label(ALPHA), 1, &[]);
+    let layout = service.case.layout();
+    let phase = Box::new(move |door: &Door| {
+        assert_eq!(behind_store(&status_lines(door)).len(), 3, "the control");
+        damaged(&layout);
+        ends(door);
+    });
+    let keys = support::keys();
+    let (client, wait) = (Client::new(&keys), configured::wait(&keys, vec![phase]));
+    let mut host = support::host(&service.clock, wait, support::no_stops());
+    host.on_launch = configured::child("fixed");
+    let root = service.case.root();
+    let status = configured::entry(root, host, &client.program(), names(BOTH));
+    assert_eq!(status, 1, "the loop ends at the store's fault");
+    let health = support::status(&service.case.layout());
+    assert_eq!(health, support::unhealthy("stores"));
+    client.finish();
+    assert_eq!(word_lines(&service, "status"), ended, "the damaged row");
+    service.finish();
+}
+
+fn budget_alerts(lines: &[String]) -> Vec<&str> {
+    let own = lines.iter().map(String::as_str);
+    own.filter(|line| line.starts_with("alert kind=budget "))
+        .collect()
+}
+
+fn budget_line(scope: &Scope) -> String {
+    let onset = scope.created_at.as_millis();
+    let subject = scope.id;
+    format!("alert kind=budget subject={subject} onset_ms={onset} recorded=yes")
+}
+
+#[test]
+fn a_call_denied_at_a_project_s_share_lists_its_alert_on_both_roads_until_its_scope_row_moves() {
+    let service = Service::new("paths-budget-alert");
+    let (_, projects) = project_caps(&service, [HOLD, HOLD]);
+    let kept = Kept::default();
+    let one = posts(&[(FIRST, bundle("one", 1))]);
+    let phases = vec![asked(&kept), one, asked(&kept)];
+    let counts = service.sessions(Some(&projects), |_, _| denied(1), phases);
+    assert_eq!(counts, [1, 0, 1], "one call answered and the next denied");
+    let own = service.scope(&label(ALPHA));
+    let line = budget_line(&own);
+    let seen = taken(&kept);
+    let seen: Vec<_> = seen.iter().map(|lines| budget_alerts(lines)).collect();
+    assert_eq!(seen, [vec![], vec![line.as_str()]], "the operator's road");
+    for word in ["a first word", "a second word"] {
+        let (code, lines, err) = word_lines(&service, "status");
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{word}");
+        assert_eq!(budget_alerts(&lines), [line.as_str()], "{word}");
+    }
+    put(&service.records(), Record::Scope(own));
+    let (code, lines, err) = word_lines(&service, "status");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(behind_store(&lines).len(), 4, "the word printed its lines");
+    assert_eq!(budget_alerts(&lines), [""; 0], "a new version of the row");
+    service.finish();
+}
+
+#[test]
+fn a_root_with_no_triage_pair_prints_no_spend_line_and_lists_its_stored_budget_alert() {
+    let service = Service::new("paths-no-triage");
+    let kept = Kept::default();
+    let served = |phases| {
+        let (case, clock) = (&service.case, &service.clock);
+        configured::served(case, clock, "fixed", Names::default(), phases).finish();
+    };
+    served(vec![asked(&kept)]);
+    let scope = service.scope("intake");
+    planted(&service.records(), "intake", 1, &[2]);
+    let row = service.records().get(&Key::Scope(scope.id));
+    let version = row.expect("a read").expect("the scope's row").version();
+    let alert = Alert::Budget {
+        scope: scope.id,
+        onset: scope.created_at,
+        version,
+    };
+    let note = alert.note(scope.scope, scope.compartment, scope.created_at);
+    put(&service.records(), Record::Note(note.expect("a note")));
+    served(vec![asked(&kept)]);
+    let mut seen = taken(&kept);
+    let (code, mut lines, err) = word_lines(&service, "status");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let last = lines.pop().expect("the service's line");
+    assert!(last.starts_with("service status="), "{last}");
+    seen.push(lines);
+    let line = budget_line(&scope);
+    let want = [vec![], vec![line.as_str()], vec![line.as_str()]];
+    for (lines, want) in seen.iter().zip(want) {
+        assert_eq!(behind_store(lines), [""; 0], "{lines:?}");
+        assert_eq!(budget_alerts(lines), want);
+    }
+    assert_eq!(seen.len(), 3);
+    service.finish();
+}
+
 #[test]
 fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_a_project_alone_used()
  {
@@ -1322,7 +1614,7 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
     };
     let mut projects = [ALPHA, BETA].map(|name| (label(name), name));
     projects.sort_unstable();
-    let refused = |found: &str| {
+    let refused = |text: &str, found: &str| {
         let read = || {
             let sources = [&label(ALPHA), &label(BETA), "triage", "intake"];
             (service.rows(), lasts(&service.spool(), &sources), spools())
@@ -1330,23 +1622,24 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
         let before = read();
         let (code, lines, err) = word_lines(&service, "replace-spool");
         assert_eq!((code, lines), (Some(1), vec![]));
-        let opens = format!("tod replace-spool: {found} found=");
-        assert!(err.starts_with(&opens), "{err}");
+        assert_eq!(err, format!("tod replace-spool: {text} found={found}\n"));
         assert_eq!(read(), before, "nothing is exchanged");
     };
     let whole = "the spool's whole range is left (left=1048576); nothing is to replace";
+    let mut found = "-".to_owned();
     for (at, name) in [ALPHA, BETA].into_iter().enumerate() {
-        refused(whole);
+        refused(whole, &found);
         let id = format!("left-{at}");
         fill(&service.case.layout(), name, [id].into_iter());
         let own = label(name);
         let last = lasts(&service.spool(), &[&own])[0];
-        refused(&format!(
+        let unread = format!(
             "deliveries of the spool's source {own} are not acknowledged (acknowledged={} \
              last={last} project={name}); run the configured service to acknowledge the deliveries, stop it, and retry \
              replace-spool",
             last - 1
-        ));
+        );
+        refused(&unread, &found);
         service.served("fixed", BOTH, none());
         let read = |of: &str| lasts(&service.spool(), &[of])[0];
         let ahead = [read("intake"), read(&projects[0].0), read(&projects[1].0)];
@@ -1360,8 +1653,14 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
                 read(of)
             )
         };
-        let opens = format!("{} retired=spool-retired-", line("intake", ahead[0], false));
-        assert!(lines[0].starts_with(&opens), "{lines:?}");
+        let new = |name: &String| name.starts_with("spool-retired-") && *name != found;
+        let retired = spools().into_iter().find(new).expect("the retired spool");
+        let intake = line("intake", ahead[0], false);
+        assert_eq!(
+            lines[0],
+            format!("{intake} retired={retired} found={found}")
+        );
+        found = retired;
         for ((own, project), (line_read, ahead)) in
             projects.iter().zip(lines[1..].iter().zip(&ahead[1..]))
         {

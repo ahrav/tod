@@ -13,7 +13,8 @@ use tod::serve::health::Status;
 use tod::serve::layout::Layout;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
-use tod_core::ports::record_store::RecordKind;
+use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::records::PayloadRef;
 use tod_kernel::{EndCause, PassKind};
 
 use kill::Tally;
@@ -324,6 +325,53 @@ fn a_kill_behind_the_append_and_behind_the_finishing_pass_recovers() {
         }
         assert_eq!(successor(&case, &clock, false), 0, "{point}");
         recovered(&case, &clock);
+        case.finish();
+    }
+}
+
+#[test]
+fn the_word_check_passes_a_root_killed_at_a_claim_and_at_a_finished_pass() {
+    for point in ["claimed", "finished"] {
+        let case = Case::new("serve-kill-check");
+        killed_at(&case, point);
+        let data = case.layout().data().to_path_buf();
+        let files = || {
+            let mut files = Vec::new();
+            support::files_under(&data, &mut files);
+            files.sort();
+            let read = |file: std::path::PathBuf| {
+                let bytes = std::fs::read(&file).expect("a file of the killed root");
+                (file, bytes)
+            };
+            files.into_iter().map(read).collect::<Vec<_>>()
+        };
+        let left = files();
+        for part in ["records", "blobs"] {
+            let logged = left.iter().any(|(file, bytes)| {
+                let log = file.to_string_lossy().ends_with(".db-wal");
+                log && file.starts_with(data.join(part)) && bytes.len() > 32
+            });
+            assert!(logged, "{point}: frames in a log of {part}");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("check").arg(&data).stdin(Stdio::null());
+        let ran = support::ran(command, "check");
+        let line = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(ran.status.code(), Some(0), "{point}: {ran:?}");
+        assert!(line.starts_with("check records=whole "), "{point}: {line}");
+        let held = " lineless=0 shared=0 operations_unheld=0 traces_unheld=0\n";
+        assert!(line.ends_with(held), "{point}: {line}");
+        assert!(files() == left, "{point}: the word moved a byte");
+        let clock = StoreClock::at(START);
+        let records = support::open_records(&case.layout(), &clock);
+        let entries = support::rows(&records, RecordKind::TraceEntry);
+        let names_bytes = |row: &Record| match row {
+            Record::TraceEntry(entry) => matches!(entry.payload_ref, PayloadRef::Stored(_)),
+            _ => false,
+        };
+        let some = entries.iter().any(names_bytes);
+        assert!(some, "{point}: an entry of the run that names stored bytes");
+        drop(records);
         case.finish();
     }
 }
