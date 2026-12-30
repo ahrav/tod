@@ -5784,10 +5784,13 @@ mod the_set_ups_syncs {
             counts.iter().filter(|count| **count == 0).count()
         };
         assert_eq!(reads(), named.len(), "the start reads none of its blocks");
-        let mut left = named.len();
+        let (mut left, mut answered) = (named.len(), 0);
         for n in 0..named.len() as u64 {
             put(&opened, &n.to_be_bytes());
+            answered = n + 1;
+            let ahead = left;
             left = reads();
+            assert!(left < ahead, "the put reads a piece");
             assert_eq!(
                 word() == 1,
                 left == 0,
@@ -5797,10 +5800,20 @@ mod the_set_ups_syncs {
                 break;
             }
         }
-        assert_eq!(left, 0, "each put reads a piece");
-        let stored = opened.blobs.get(at, &ContentHash::of(&large));
-        assert!(stored == Ok(Some(large)), "the payload");
+        assert_eq!(left, 0, "every block is read");
+        let reads_back = |opened: &Opened, bytes: &[u8]| {
+            let stored = opened.blobs.get(at, &ContentHash::of(bytes));
+            assert!(stored == Ok(Some(bytes.to_vec())), "{} bytes", bytes.len());
+        };
+        reads_back(&opened, &large);
         drop(opened);
+        let opened = again(&case);
+        reads_back(&opened, &large);
+        for n in 0..answered {
+            reads_back(&opened, &n.to_be_bytes());
+        }
+        drop(opened);
+        drop(CALLS.take());
         case.finish(&[], &[]);
     }
 

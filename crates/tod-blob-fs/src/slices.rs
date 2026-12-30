@@ -47,7 +47,12 @@ impl FsBlobStore {
         self.lock().named.insert(main, (pieces.into_iter(), read));
     }
 
-    pub(crate) fn read_pieces(&self, entry: &mut Compartment) -> Option<()> {
+    pub(crate) fn pieces_left(&self, entry: &mut Compartment) -> bool {
+        entry.named = self.read_pieces(entry);
+        entry.named.is_some()
+    }
+
+    fn read_pieces(&self, entry: &mut Compartment) -> Option<Named> {
         let (mut pieces, read) = entry.named.take()?;
         entry.share.as_mut()?.main(&entry.path)?;
         let main = entry.share.as_ref()?.2.as_ref()?;
@@ -58,8 +63,7 @@ impl FsBlobStore {
                 break;
             }
         }
-        entry.named = (pieces.len() > 0).then_some((pieces, read));
-        entry.named.as_ref().map(drop)
+        (pieces.len() > 0).then_some((pieces, read))
     }
 
     pub(crate) fn copy_unsynced(&self, entry: &mut Compartment) -> Result<bool, Failure> {
@@ -106,9 +110,7 @@ impl FsBlobStore {
         let left =
             run().map_err(|error| entry.unsynced(Fault::io(COPY, &error), OutcomeUnknown))?;
         if !left {
-            let long = entry.slices.as_ref().is_some_and(|slices| slices.long);
             entry.settled(OutcomeUnknown)?;
-            entry.catching_up &= long;
         }
         Ok(left)
     }
@@ -173,7 +175,10 @@ impl Compartment {
             return Ok(());
         };
         sync(main).map_err(|error| self.unsynced(Fault::io(COPY, &error), kind))?;
-        self.cleared(kind)
+        let long = self.slices.as_ref().is_some_and(|slices| slices.long);
+        self.cleared(kind)?;
+        self.catching_up = self.catching_up && (long || is_long(&self.connection));
+        Ok(())
     }
 
     fn cleared(&mut self, kind: PortErrorKind) -> Result<(), Failure> {

@@ -46,8 +46,9 @@ hides a pass that the volume lost, and the root needs the whole copy.
 
 - A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
-  `crates/tod-blob-fs/src/write.rs`). Behind two power cuts inside two puts over a long log, this line can stand on a root
-  that lost no answered put (laid from files, not played;
+  `crates/tod-blob-fs/src/write.rs`). Behind two power cuts inside two puts over a long log of a compartment (4,096 frames or
+  more that its index does not count as copied, about 2 MB), this line can stand on a root that lost no answered put (laid from
+  files, not played;
   `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits"). The copy aside
   keeps the root whole. Lay no older copy over it on this line alone.
 - A service that came up ends with
@@ -892,8 +893,12 @@ id together, in this order:
 
   So where `starting` stands long behind a laying, read both again, and say no stop word for that reason alone.
 
-  A start right behind a stop or a kill inside a round can stand in `starting` for about 20 to 28 s: the wait is the write of the
-  copy's pages and no fault (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits").
+  A start right behind a stop or a kill can stand in `starting` where the service was still writing a copied log into a
+  compartment's main file. The kernel then writes that copy's pages first. The wait was about 20 s behind a stop and about 28 s
+  behind a kill, with about 1.3 GB of such pages on one host (outside previews, not played). It grows with those pages and with a
+  slower volume. No line and no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
+  for it: read both again, as above (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`,
+  "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second

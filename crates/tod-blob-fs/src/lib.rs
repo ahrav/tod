@@ -151,6 +151,7 @@
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
 //! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `index(entry)` returns `Ok(Some(_))`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
 //! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `clear()` returns `false`, or `is_long` returns `true`.
+//! Skipping the checkpoint leaves the compartment's WAL in place.
 //! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
@@ -228,7 +229,8 @@
 //! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty
 //! log or index of one link at another mode without a group or other bit, which a process killed between
 //! those two steps leaves, 0000 included. The adapter opens the log, and `Share::header` opens the index into
-//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor. A `Compartment`
+//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor and each main-file descriptor in
+//! `retired`; closing a descriptor releases every POSIX lock that this process holds on that file. A `Compartment`
 //! drops its `connection` ahead of its `share`. The repair
 //! compares a second metadata read with the first and changes the mode by path, since closing any
 //! descriptor of the index would release the locks this process's connections hold on it. Two effects
@@ -323,7 +325,8 @@ struct State {
     /// `threshold` counts frames of 1,024-byte pages. [`Compartment::pass_at`] converts that byte count to frames at the
     /// file's page size.
     threshold: u64,
-    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write while `catching_up` is `false`.
+    /// When `catching_up` is `true`, `cut` equals `bound + 3 * (bound / 4)`, with integer division.
     /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
     bound: u64,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
@@ -341,6 +344,9 @@ struct Compartment {
     /// since it opened the compartment.
     synced: bool,
     used: bool,
+    /// `catching_up` raises the log-length cutoff from `bound` to `bound + (bound / 4) * 3`.
+    /// `first_use` sets `catching_up` when it leaves a log in place. `settled` keeps `catching_up` set while `long` or
+    /// `is_long` holds.
     catching_up: bool,
     /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
     /// of 512 bytes.

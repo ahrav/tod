@@ -418,7 +418,7 @@ mod readback {
     }
 
     /// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
-    /// whose salts differ from the header's. A log of another page size than `PAGE` yields an empty list. See item 3 of
+    /// whose salts differ from the header's. A log of another page size than `PAGE` yields `(0, Vec::new())`. See item 3 of
     /// "The read back" in
     /// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
     fn named_blocks(log: &File, main_length: u64) -> io::Result<(i64, Vec<u64>)> {

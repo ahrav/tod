@@ -205,7 +205,7 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         let ended = entry.slices.is_some();
-        if (ended && self.slice(entry)?) || self.read_pieces(entry).is_some() {
+        if (ended && self.slice(entry)?) || self.pieces_left(entry) {
             return Ok(());
         }
         let full = self.durability == Durability::Full;
@@ -252,43 +252,47 @@ impl FsBlobStore {
             Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
             index => Ok(index.and_then(|index| index.first_chunk().copied())),
         };
-        let mut uncopied = 0;
         let step = if held {
             let ahead = index(entry);
             if !matches!(ahead, Ok(Some(_))) {
                 entry.hold();
             }
-            let mut again = |ahead: Option<[u8; 100]>| {
+            let again = |ahead: Option<[u8; 100]>| {
                 let header = ahead.and_then(|_| entry.header())?;
-                let count = |at: usize| i64::from(u32::from_ne_bytes(header.as_chunks().0[at / 4]));
-                uncopied = count(16) - count(96);
                 header.first_chunk().copied()
             };
             ahead
                 .and_then(|ahead| rewrite(&entry.connection, &log, || again(ahead), sync, failed))
-                .and_then(|()| match index(entry)? {
+                .and_then(|uncopied| match index(entry)? {
                     None => Err(busy(EMPTY).usable()),
-                    Some(_) if uncopied >= LONG => Ok(()),
-                    Some(_) => empty(&mut entry.connection, entry.wait),
+                    Some(_) if uncopied < LONG => {
+                        empty(&mut entry.connection, entry.wait).map(|()| false)
+                    }
+                    Some(_) if entry.connection.is_autocommit() => Ok(true),
+                    Some(_) => {
+                        let mut locked = busy(EMPTY);
+                        locked.code = ffi::SQLITE_LOCKED;
+                        Err(locked.usable())
+                    }
                 })
         } else {
-            Ok(())
+            Ok(false)
         };
-        let step = step.and_then(|()| sync(&log).map_err(failed));
+        let step = step.and_then(|long| sync(&log).map(|()| long).map_err(failed));
         if held && step.is_err() && !matches!(index(entry), Ok(Some(_))) {
             entry.hold();
         }
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
-        step?;
+        let long = step?;
         if let Some(close) = entry.close {
             let restored = entry
                 .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
             restored.map_err(|error| write_failure(EMPTY, &error, false))?;
         }
-        entry.catching_up = uncopied >= LONG;
+        entry.catching_up = long;
         entry.used = true;
         Ok(())
     }
@@ -493,7 +497,7 @@ fn rewrite(
     index: impl FnOnce() -> Option<[u8; 100]>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
     failed: impl Fn(std::io::Error) -> Failure,
-) -> Result<(), Failure> {
+) -> Result<i64, Failure> {
     let engine = |error: rusqlite::Error| {
         if busy_class(&error) {
             drop(connection.release_memory());
@@ -509,9 +513,14 @@ fn rewrite(
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
-    let written = compare(log, index(), page, sync, &failed);
+    let index = index();
+    let uncopied = index.map_or(0, |index| {
+        let count = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks().0[at / 4]));
+        count(16) - count(96)
+    });
+    let written = compare(log, index, page, sync, &failed);
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
-    written.and(rolled)
+    written.and(rolled).map(|()| uncopied)
 }
 
 /// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
