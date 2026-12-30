@@ -1469,11 +1469,15 @@ fn the_operator_s_status_shows_the_reservation_of_a_call_in_flight_and_its_charg
 }
 
 fn damaged(layout: &Layout) {
+    damaged_of(layout, RecordKind::Spend);
+}
+
+fn damaged_of(layout: &Layout, kind: RecordKind) {
     let store = layout.data().join(tod::stores::RECORDS).join("store.db");
     let store = rusqlite::Connection::open(store).expect("the case's connection");
-    let kind = RecordKind::Spend.code();
+    let kind = kind.code();
     let damaged = store.execute("UPDATE record SET body = x'00' WHERE kind = ?1", [kind]);
-    assert_eq!(damaged, Ok(1), "the one spend row");
+    assert_eq!(damaged, Ok(1), "the one row of its kind");
 }
 
 #[test]

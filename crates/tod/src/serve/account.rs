@@ -27,7 +27,6 @@ use super::layout::SPOOL;
 use super::projects::{self, Project};
 use crate::stores;
 use crate::triage::envelope::object;
-use crate::triage::projects::named;
 use crate::triage::route::Source;
 
 const LINE_BYTES: usize = 4_096;
@@ -198,6 +197,7 @@ fn agrees(values: &[Value<'_>], record: &Record) -> bool {
             due(CLAIMABLE_FROM_COLUMN, DueIndex::ClaimableFrom)
                 && due(AT_RESTART_BOUND_COLUMN, DueIndex::AtRestartBound)
         }
+        Record::SourceCursor(_) => true,
         _ => false,
     };
     indexed && stated(KEY_COLUMN) == Some(&record.key().to_bytes())
@@ -243,13 +243,17 @@ impl Account {
         if self.lines.len() == LINES {
             return Err("many");
         }
-        let posted = object::<Posted>(text).ok_or("form")?;
-        let Posted { id, feed, hash, .. } = posted;
+        let Posted {
+            id,
+            feed,
+            hash,
+            project,
+        } = object::<Posted>(text).ok_or("form")?;
         let id = DeliveryKey::try_from(id).map_err(|_| "id")?;
-        self.project_unstated |= posted.project.is_none();
-        let (source, held_key) = match posted.project {
+        self.project_unstated |= project.is_none();
+        let (source, held_key) = match project {
             None | Some(None) => (Source::Triage.id(), id.clone()),
-            Some(Some(name)) if named(&name) => {
+            Some(Some(name)) if crate::triage::projects::named(&name) => {
                 let source = projects::source(&name);
                 self.projects.insert(source.clone());
                 (source, Project::held_key_of(&name, &id))
@@ -288,7 +292,7 @@ impl Account {
                 self.undecoded |= Key::from_bytes(kind, key).is_err();
                 return;
             }
-            Kind::Event | Kind::Task | Kind::Operation | Kind::Scope => {}
+            Kind::Event | Kind::Task | Kind::Operation | Kind::Scope | Kind::SourceCursor => {}
             _ => return,
         }
         let record = record_of(kind, values).ok();
@@ -306,6 +310,7 @@ impl Account {
                 work.unconfirmed |= !confirmed;
             }
             (Some(Record::Scope(scope)), _) => self.paused = scope.paused_at.is_some(),
+            (Some(Record::SourceCursor(_)), _) => {}
             _ => self.undecoded = true,
         }
     }
@@ -329,11 +334,11 @@ impl Account {
         if self.project_unstated && !found.projects.is_empty() {
             return Err("a stored project".to_owned());
         }
-        if !self.projects.is_subset(&found.projects) {
-            return Err("a project of the record".to_owned());
-        }
         if self.undecoded {
             return Err("a stored body".to_owned());
+        }
+        if !self.projects.is_subset(&found.projects) {
+            return Err("a project of the record".to_owned());
         }
         let apart = |work: &Work| work.state == Some(TaskState::Done) && work.unconfirmed;
         let unjudged = |work: &Work| work.named && (work.state.is_none() || apart(work));
@@ -430,7 +435,7 @@ mod tests {
     use super::Class::{Spooled, Unbound};
     use super::{Blob, DeliveryId, DeliveryKey, KEY_COLUMN, Record, ScopeId, SourceId, TaskId};
     use super::{TaskState, Value, agrees, is_delivery, least_far};
-    use tod_core::records::{CompartmentId, Serves, SourceCursor, Task, Timestamp};
+    use tod_core::records::{CompartmentId, Serves, Spend, Task, Timestamp};
 
     #[test]
     fn a_delivery_column_reads_at_each_length_of_its_source() {
@@ -454,9 +459,8 @@ mod tests {
         let id = TaskId::mint(now, 1).expect("an id");
         let mut task = Task::new(id, Serves::Goal, own, CompartmentId::of(own), now);
         task.state = TaskState::Done;
-        let source = SourceId::new("s").expect("a source");
-        let cursor = SourceCursor::new(source, 1, own, CompartmentId::of(own), now);
-        let records = [Record::Task(task), Record::SourceCursor(cursor)];
+        let spend = Spend::new(own, CompartmentId::of(own), now);
+        let records = [Record::Task(task), Record::Spend(spend)];
         let agreed = records.map(|record| {
             let key = record.key().to_bytes();
             let mut values = vec![Value::Null; 19];

@@ -36,19 +36,28 @@ the least far find, the nine classes and the two lines of counts stand as entry 
 ## What is not judged
 
 The account ends as not judged, at status 1 with nothing on standard output, for the first of these, and then for the landed
-reasons from `a stored body` on:
+reasons from `a stored task` on:
 
 1. `tod check: not judged: a stored project`, where the root holds a stored source cursor of a source other than `intake` and
    `triage` and a line of the record lacks the member. On such a root the plain id finds no project's delivery, so a class for
    that line would be a guess. Null is the sender's own statement that no project's path took the delivery.
-2. `tod check: not judged: a project of the record`, where a line names a project whose source no stored source cursor has. The
+2. `tod check: not judged: a stored body`, the landed reason. It now also ends a record where a source cursor's body does not
+   decode, or is not that of its row by the column `key` (`agrees`).
+3. `tod check: not judged: a project of the record`, where a line names a project whose source no stored source cursor has. The
    gain writes that cursor with the project's scope in one commit, ahead of the project's first delivery, so a record store
    without it holds no event of that project. Without this end each line of a mistyped name would read `absent`, and be sent
    again.
 
-Both are read from the cursors that the walk of the record store collects (`Found::projects`), so they hold on a root with no
-spool and no sink as on one that serves. A record in which no line holds `project` keeps its answers, its refusals and its
-lines to the byte, on a root with projects and on one without.
+The first and the third are read from the cursors that the walk of the record store collects (`Found::projects`), so they hold
+on a root with no spool and no sink as on one that serves. On a sound root a record in which no line holds `project` keeps its
+answers, its refusals and its lines to the byte, with projects and without.
+
+Issue 707 set `a project of the record` ahead of `a stored body`. The lead turned the two on 30 December 2026, at round 1 of the
+review: a root in which a row did not read cannot say which projects it holds. A project's cursor under a kind that is none, or
+with the body of another cursor, would else read as a root from ahead of the gain, whose lines the runbook has sent again. So a
+record with no `project` also ends as `a stored body` on a root with such a cursor. The root's one project can have lost its
+name that way, and its held deliveries would read `absent`. `tod check <root>` with no record keeps each answer, since
+`Stored::row` makes no such comparison.
 
 ## The memory
 
@@ -58,15 +67,16 @@ source of each distinct name of the record, 26 bytes of text.
 
 ## The cases
 
-The first three stand in `crates/tod/tests/start/account.rs`, over the built binary and roots that a configured service left,
-with two projects or with none, in the build with the feature `agent`.
+The first four stand in `crates/tod/tests/start/account.rs`, over the built binary and roots that a configured service left,
+with two projects or with none, in the build with the feature `agent`. Each reads the whole line of the counts.
 
 | Case | What it holds |
 |---|---|
 | `one_id_on_two_paths_and_ahead_of_the_gain_is_three_deliveries_with_a_class_each` | one id on two paths, done and open, and `absent` by null; one id that is done on both paths beside an open task of it under `triage` from ahead of the gain; an id from ahead of the gain alone, a bundle and a body of another feed; a cancelled task of a project; a record whose lines with names are all `done` |
-| `a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_of_its_id` | a body of another feed on a path, taken in and in the spool alone, by its own name, by the other and by null; an empty delivery in the spool alone; a body of another feed beside a bundle of its id, parted by `feed` and by `hash` |
-| `a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged` | both reasons, their order and their place ahead of `a stored body`; a name in another case; a name that the root lacks ahead of one that it holds; each with and with no spool and sink, on a root with projects and on one without |
-| `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root`, in `crates/tod/tests/serve.rs` | the reason `project` with its place between `id` and `hash`; the longest part of a name and one byte more; the member twice; null on a root with no project; `a project of the record` behind the class `payload` |
+| `a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_of_its_id` | a body of another feed on a path, taken in and in the spool alone, by its own name, by the other and by null; the held key as the id of a line with null; an empty delivery in the spool alone; a body of another feed beside a bundle of its id, parted by `feed` and by `hash` |
+| `a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged` | `a stored project` and `a project of the record`, their order, and `a stored body` between them; a name in another case; a name that the root lacks ahead of one that it holds; each with and with no spool and sink, on a root with projects and on one without, whose spool holds a row of a project |
+| `a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body` | the cursors of both projects under the kind 99, with each other's body, and with that of `triage`, each beside `tod check` with no record at status 0 |
+| `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root`, in `crates/tod/tests/serve.rs` | the reason `project` with its place between `id` and `hash`; the longest part of a name and one byte more; the member twice; null on a root with no project; beside a cursor of no project the classes by null, and `a stored project` for a line that lacks the member; `a project of the record` ahead of `a stored task`, and behind `a stored body` and the class `payload` |
 
 Two landed rows of the last case change: the text `tod` is refused by `project` in the place of `form`, and null is judged.
 
@@ -78,11 +88,40 @@ Two landed rows of the last case change: the text `tod` is refused by `project` 
 - A stored cursor beside `intake` and `triage` that is no project's ends a record with a line that lacks the member, as
   before. Where every line states it, the account passes that cursor over.
 - The line of `a project of the record` does not say which name the root lacks, since no line of the word holds a text of the
-  record.
+  record. So the runbook has the word prove it on the lines of one name alone.
+- A project's cursor under the code of a kind that neither reader decodes, such as a wait or a note, is passed over, as entry 626
+  has it of such rows. A line with that name ends as `a project of the record`, and a record with no `project` can take classes
+  there.
 - A row of the spool with a project's source, the longest id and the longest kind needs fewer than 380 bytes by count, below
   the 489 that a cell keeps on its page. So the account reads it as it reads a row of `triage`.
 - A build of issue 605 without issue 606 gains a project and still stores each delivery by the plain id. A line for such a
   delivery takes null. By file 605 no deployed root names a project under that build.
+
+## The runbook pages
+
+`a-copy-of-the-data-directory.md` and `a-start-refused-by-the-word-rows.md` order a record with the member on each line. These
+choices go past the words of issue 707:
+
+- *Two cases stay in the list in which the comparison is passed over:* a `tod` that refuses the member, and a root whose
+  projects' names cannot be found. No record can be written for such a root, and null on each line would send held deliveries
+  again. Each other root that holds projects is compared.
+- *The two ends of a project stand apart from "Any other end",* since that end stops the unit. They ask for a corrected record
+  and a new run on a sound root.
+- *The word proves the project that the root lacks.* The lines of one name go into a file of their own, and the word on that file
+  alone ends as `a project of the record` or gives classes. Without that run the lines of a held project could be sent with no
+  class read. The counts of both files show that no line was lost by a mistyped name. A 202 in that file is a stop, since the
+  copy lacks what its root had answered.
+- *A delivery with several lines is sent only where each reads `absent`, and then one time.* Its 202 is a stop in that case
+  alone, since the root can hold it by one line while the others read `absent`. The sender says which lines are of one delivery,
+  since two deliveries on two paths can share an id.
+- *The bodies of each path are judged apart,* since one id on two paths is two deliveries and the root keeps both. So `absent`
+  is said by the line's `project` where it states one.
+- *A record with a malformed name tells the build.* A build from ahead of entry 653 gives classes to a record with no `project` on
+  a root with projects. This build refuses the name `tod` as `project`, and an older one refuses the member as `form`.
+- *The sender accounts for each null,* since a program that writes null for a name it lacks passes the word.
+- *Each `absent` line has a second look at every other place.* A wrong name that the root holds reads `absent`. The pages had such
+  a line sent on the wrong path, or had its 202 stop a sound root, as an outside play of 30 December 2026 found. The names come
+  from the `spend` lines of `tod status`.
 
 ## The sentences of landed entries that this change ends
 
@@ -101,7 +140,10 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   that lacks the member. A name gives the source, and the key under `intake`.
 - "Not judged, on standard error at status 1, is `tod check: not judged: ` and the first of:". `a stored project`, which entry
   653 set ahead of the three reasons of that list, ends a record with a line that lacks the member on a root that holds a
-  project. `a project of the record` stands behind it and ahead of the three.
+  project. `a project of the record` stands behind the first of the three, `a stored body`, and ahead of `a stored task`.
+- "It decodes the body of each event that a line names, of each task, of each operation and of the store's own scope." It also
+  decodes that of each source cursor, and compares its key with the column `key`. A cursor that fails either ends the record as
+  `a stored body`, beside the causes that the list behind "Not judged" gives that reason.
 - "The account reads no project's source. A delivery that was posted on a project's path reads `absent`, until a ticket behind
   this one and issue 606 brings the account by project." It reads the source of each project that a line names. Such a
   delivery reads its class by a line with that name.
@@ -132,7 +174,7 @@ Each stands whole in its own file, which keeps its bytes. What holds now stands 
   row of the spool." On a root with one it reads them where neither of the two reasons above ends the record.
 - Of the account's open of the spool: "It does so where the four reads find none and the root holds no project." It does so
   on a root with projects too, where neither of the two reasons ends the record.
-- "`a stored project` stands ahead of the three." `a project of the record` stands between it and the three.
+- "`a stored project` stands ahead of the three." It does. `a project of the record` stands behind the first of the three.
 - "No such line reads `absent` on a root with a stored project from this change on: the word does not judge the record. The
   account by project, a later ticket, lifts this refusal." A line with the right name reads its class, and one with a wrong
   name can read `absent`.

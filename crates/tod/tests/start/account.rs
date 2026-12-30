@@ -21,16 +21,27 @@ fn told(service: &Service, lines: &[&str]) -> Ended {
     word_with_record(service, "check", Some(&record))
 }
 
+fn counts(lines: &[(String, &str)]) -> String {
+    let hashed = lines.iter().filter(|(line, _)| line.contains(r#""hash":"#));
+    let mut counts = format!("ids={} hashed={}", lines.len(), hashed.count());
+    for name in "absent spooled unbound open halted published cancelled other done".split(' ') {
+        let count = lines.iter().filter(|(_, class)| *class == name).count();
+        counts += &format!(" {name}={count}");
+    }
+    counts
+}
+
 /// `lines` pairs each record line with its expected `tod check` class. At least one class must differ from `done`,
 /// so that `tod check` exits with status 1.
 fn accounts(service: &Service, lines: &[(String, &str)]) {
     let record: Vec<_> = lines.iter().map(|(line, _)| &line[..]).collect();
-    let (status, rows, counts) = told(service, &record);
+    let ended = told(service, &record);
     let row = |(at, (_, class)): (i32, &(String, &str))| {
         (*class != "done").then(|| format!("line={at} class={class}"))
     };
     let expected = (1..).zip(lines).filter_map(row).collect();
-    assert_eq!((status, rows), (Some(1), expected), "{record:#?} {counts}");
+    let line = format!("tod check: {}\n", counts(lines));
+    assert_eq!(ended, (Some(1), expected, line), "{record:#?}");
 }
 
 fn unjudged(service: &Service, lines: &[&str], reason: &str) {
@@ -84,9 +95,10 @@ fn one_id_on_two_paths_and_ahead_of_the_gain_is_three_deliveries_with_a_class_ea
     }
     lines.push((with(&line("alone", None), "feed", "dst"), "done"));
     accounts(&service, &lines);
-    let ended = told(&service, &[&lines[3].0, &lines[4].0]);
-    let whole = ended.0 == Some(0) && ended.1[0].ends_with(" other=0 done=2");
-    assert!(whole, "{ended:?}");
+    let (status, out, err) = told(&service, &[&lines[3].0, &lines[4].0]);
+    assert_eq!((status, out.len(), &err[..]), (Some(0), 1, ""), "{out:?}");
+    let done = format!(" {}", counts(&lines[3..5]));
+    assert!(out[0].ends_with(&done), "{out:?}");
     service.finish();
 }
 
@@ -97,9 +109,8 @@ fn a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_
     let bodies = [sent.clone(), mail.clone(), envelope("mail", "held", "1")];
     let phases = vec![posts(&bodies.map(|body| (FIRST, body)))];
     service.served("fixed", BOTH, phases);
-    let key = DeliveryKey::new(&held_key(ALPHA, "waits")).expect("a key");
-    let kind = EventKind::new("feed.mail").expect("a kind");
-    let waits = Arrival::new(key, kind, Vec::new(), b"1".to_vec());
+    let key = held_key(ALPHA, "waits");
+    let waits = support::arrival(&key);
     let appended = service.spool().append(&source("intake"), &waits);
     appended.expect("a delivery");
     let unread = std::iter::once("unread".to_owned());
@@ -115,6 +126,7 @@ fn a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_
             (with(&waits, "feed", "dst"), "other"),
             (line("waits", Some(BETA)), "absent"),
             (line("waits", None), "absent"),
+            (line(&key, None), "spooled"),
             (line("unread", Some(ALPHA)), "spooled"),
             (one.clone(), "unbound"),
             (with(&one, "feed", "mail"), "unbound"),
@@ -130,14 +142,14 @@ fn a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_
 
 #[test]
 fn a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged() {
-    let service = Service::new("account-unjudged");
+    let service = Service::new("account-project-unjudged");
     service.served("fixed", BOTH, vec![posts(&[(FIRST, bundle("k", 1))])]);
     let [own, other, null] = [Some(ALPHA), Some(BETA), None].map(|of| line("k", of));
-    let judged = [own.clone(), other, null.clone()].into_iter();
+    let judged = [own.clone(), other.clone(), null.clone()].into_iter();
     let judged: Vec<_> = judged.zip(["done", "absent", "absent"]).collect();
     let silent = r#"{"id":"k"}"#;
     let [stored, lacking] = ["a stored project", "a project of the record"];
-    let ends = || {
+    let ends = |lacking: &str| {
         unjudged(&service, &[&own, silent, &null], stored);
         for name in ["acme/gamma", "acme/Alpha"] {
             let further = line("k", Some(name));
@@ -146,26 +158,57 @@ fn a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_
         }
     };
     accounts(&service, &judged);
-    ends();
+    ends(lacking);
     without_spool_and_sink(&service);
     accounts(&service, &judged);
-    ends();
-    let store = service.case.layout().data().join("records/store.db");
-    let store = rusqlite::Connection::open(store).expect("a connection");
-    let tasks = "UPDATE record SET body = x'00' WHERE kind = ?1";
-    let undecoded = store.execute(tasks, [RecordKind::Task.code()]);
-    assert_eq!(undecoded, Ok(1), "the one task");
-    drop(store);
+    ends(lacking);
+    damaged_of(&service.case.layout(), RecordKind::Task);
     unjudged(&service, &[&own], "a stored body");
-    ends();
+    ends("a stored body");
     service.finish();
 
     let bare = Service::new("account-no-project");
     ahead_of_the_gain(&bare, &[bundle("k", 1)]);
+    let unread = std::iter::once("none".to_owned());
+    fill(&bare.case.layout(), ALPHA, unread);
     let absent = line("none", None);
+    let judged = [(silent.to_owned(), "done"), (absent.clone(), "absent")];
+    accounts(&bare, &judged);
     unjudged(&bare, &[silent, &own], lacking);
     without_spool_and_sink(&bare);
     unjudged(&bare, &[silent, &own, &absent], lacking);
-    accounts(&bare, &[(silent.to_owned(), "done"), (absent, "absent")]);
+    accounts(&bare, &judged);
     bare.finish();
+}
+
+#[test]
+fn a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body() {
+    let service = Service::new("account-cursors");
+    service.served("fixed", BOTH, vec![posts(&[(FIRST, bundle("k", 1))])]);
+    let own = line("k", Some(ALPHA));
+    let judged = [(own.clone(), "done"), (line("k", Some(BETA)), "absent")];
+    let main = service.case.layout().data().join("records/store.db");
+    let rows = "WHERE key BETWEEN CAST('p-' AS BLOB) AND CAST('p.' AS BLOB)";
+    let bodies = format!("FROM (SELECT key AS at, body FROM record {rows}) AS other");
+    let triage = "(SELECT body FROM record WHERE key = CAST('triage' AS BLOB))";
+    for (change, unjudged_line) in [
+        (format!("kind = 99 {rows}"), Some(&own[..])),
+        (format!("kind = 10 {rows}"), None),
+        (
+            format!("body = other.body {bodies} {rows} AND at <> key"),
+            Some(&own),
+        ),
+        (format!("body = {triage} {rows}"), Some(r#"{"id":"k"}"#)),
+    ] {
+        let store = rusqlite::Connection::open(&main).expect("a connection");
+        let changed = store.execute(&format!("UPDATE record SET {change}"), []);
+        assert_eq!(changed, Ok(2), "the cursors of both projects: {change}");
+        drop(store);
+        match unjudged_line {
+            None => accounts(&service, &judged),
+            Some(line) => unjudged(&service, &[line], "a stored body"),
+        }
+        assert_eq!(word_lines(&service, "check").0, Some(0), "{change}");
+    }
+    service.finish();
 }
