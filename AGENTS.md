@@ -20,9 +20,11 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   hard limit of core files is above 1 byte, `/proc` is mounted without `hidepid`, `/proc/sys/fs/leases-enable` reads 1
   and the process holds no capability: the cases of `tod load concurrent` run the service's set-up on the host's own
   reads, under `CARGO_TARGET_TMPDIR` and the test binary's directory, the cases of the target `measures` of `tod` that
-  gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, so
-  `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where that directory stands on XFS, one
-  case runs the set-up under `/dev/shm` to read the
+  gain a project run the gain on the host's own reads under `CARGO_TARGET_TMPDIR`, while
+  `cargo test -p tod -- measure::<name> --nocapture --exact` prints its line only where `TOD_MEASURE_ROOT` names a stopped
+  root, and each command of this list runs with that variable unset, since each of the seven cases takes the named root's
+  lock alone and fails on a held lock or on a path that is no stopped root, one case runs the set-up under
+  `/dev/shm` to read the
   refusal of a directory off XFS, two cases read the core limit that a start lowers, one case reads the state of a child
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with
@@ -33,7 +35,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   peer under `PTRACE_TRACEME`, and in `crates/tod/tests/serve.rs` two cases copy a store's files by `/bin/cp`. In
   `crates/tod/tests/serve.rs` three cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
   `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
-  opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`. The
+  opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`; in
+  `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the
+  test harness starts for it. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
