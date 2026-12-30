@@ -21,9 +21,12 @@ mod comparison {
     use serde_json::{Value, json};
     use tod::serve::{host::HostFns, setup::every_main_file};
     use tod::stores::{create as create_stores, lock, open_as_found};
+    use tod_core::port_error::PortError;
     use tod_core::ports::record_store::{Expect, Record as Stored, RecordStore, Transaction};
+    use tod_core::ports::record_store::{InMemoryRecordStore, RecordKind};
+    use tod_core::records::TaskState::{self, Cancelled, Done};
     use tod_core::records::{self as kept, AlertKind, CompartmentId, ContentHash, ScopeId};
-    use tod_sim::comparison::arm::{Decision, Record, Rule, exact, grouped, stronger};
+    use tod_sim::comparison::arm::{Decision, Record, Rule, exact, grouped, lines, stronger};
     use tod_sim::comparison::labels::Defect;
     use tod_sim::comparison::labels::Severity::{S1, S2};
     use tod_sim::comparison::marks::{Export, Marks, export};
@@ -979,6 +982,26 @@ mod comparison {
         is_file.then(|| fs::read(path)).ok_or_else(other)?
     }
 
+    fn named<E: Debug>(name: &str) -> impl Fn(E) -> String {
+        move |fault| format!("{name}: {fault:?}")
+    }
+
+    type Saved<T> = Result<(Vec<u8>, Root, T), String>;
+
+    fn saved<T>(name: &str, folder: &Path, look: impl Fn(&dyn RecordStore) -> T) -> Saved<T> {
+        let document = regular(&folder.join("reports.json")).map_err(named(name))?;
+        let data = folder.join("data");
+        let _lease = lock(&data).map_err(named(name))?;
+        let mains = every_main_file(&data).map_err(named(name))?;
+        let host = HostFns::system();
+        host.drop_logs(&mains).map_err(named(name))?;
+        let torn = host.read_pairs(&mains).map(|(_, word)| word);
+        torn.map_or(Ok(()), Err).map_err(named(name))?;
+        let stores = open_as_found(&data).map_err(named(name))?;
+        let root = Root::read(&stores.records).map_err(named(name))?;
+        Ok((document, root, look(&stores.records)))
+    }
+
     fn entry(held: &dyn Fn(&str) -> Option<OsString>, dev: &Part) -> Result<String, String> {
         if NAMES.iter().all(|name| held(name).is_none()) {
             let rule = stronger(dev).map_err(|no| no.place)?;
@@ -1008,16 +1031,8 @@ mod comparison {
         for (own, name) in iter::zip(&mut passes, &NAMES[5..]) {
             let folder = path(name);
             if folder != not_run {
-                let document = regular(&folder.join("reports.json")).map_err(said(name))?;
-                let data = folder.join("data");
-                let _lease = lock(&data).map_err(said(name))?;
-                let mains = every_main_file(&data).map_err(said(name))?;
-                let host = HostFns::system();
-                host.drop_logs(&mains).map_err(said(name))?;
-                let torn = host.read_pairs(&mains).map(|(_, word)| word);
-                torn.map_or(Ok(()), Err).map_err(said(name))?;
-                let stores = open_as_found(&data).map_err(said(name))?;
-                let root = Root::read(&stores.records).map_err(said(name))?;
+                let whole = format!("TOD_COMPARISON_{name}");
+                let (document, root, ()) = saved(&whole, &folder, |_| ())?;
                 let mut ids = root.arrivals.keys().cloned();
                 if !ids.all(|id| arrivals.insert(id)) {
                     return Err(said(name)("an event row of an earlier pass"));
@@ -1056,19 +1071,23 @@ mod comparison {
         Ok(lines.public)
     }
 
-    fn lay(store: &dyn RecordStore, part: &Part) {
-        let first = &part.manifest.events[0];
-        let at = kept::Timestamp::from_millis(first.at_ms);
+    fn arrived(part: &Part, event: &Event) -> kept::Event {
+        let at = kept::Timestamp::from_millis(event.at_ms);
         let scope = ScopeId::mint(at, 1).expect("an id");
-        let (own, sent) = (CompartmentId::of(scope), enveloped(first));
-        let arrival = delivery(part, &first.case)["event"].take();
+        let (own, sent) = (CompartmentId::of(scope), enveloped(event));
+        let arrival = delivery(part, &event.case)["event"].take();
         let id = arrival.as_str().expect("a text").parse().expect("an id");
         let source = kept::SourceId::new("made").expect("a name");
-        let key = kept::DeliveryKey::new(&first.case).expect("a key");
+        let key = kept::DeliveryKey::new(&event.case).expect("a key");
         let key = kept::DeliveryId::new(source, key);
         let kind = kept::EventKind::new("made").expect("a kind");
         let sent = ContentHash::of(sent.as_bytes());
-        let event = kept::Event::new(id, key, kind, sent, scope, own, at);
+        kept::Event::new(id, key, kind, sent, scope, own, at)
+    }
+
+    fn lay(store: &dyn RecordStore, part: &Part) {
+        let event = arrived(part, &part.manifest.events[0]);
+        let (at, scope, own) = (event.created_at, event.scope, event.compartment);
         let id = kept::NoteId::mint(at, 5).expect("an id");
         let alert = ContentHash::of(AlertKind::Budget.text().as_bytes());
         let note = kept::Note::new(id, alert, scope, own, at);
@@ -1231,5 +1250,167 @@ mod comparison {
         let refusal = entry(&whole).expect_err("marks at the output's name");
         assert!(refusal.starts_with("TOD_COMPARISON_EXPORT"), "{refusal}");
         fs::remove_dir_all(root).expect("the directory is removed");
+    }
+
+    const PASS: [&str; 3] = ["TOD_PASS", "TOD_PASS_PART", "TOD_PASS_FREEZE"];
+
+    fn completed(part: &Part, store: &dyn RecordStore) -> Result<bool, PortError> {
+        let events = part.manifest.events.iter();
+        let sound = events.filter(|event| event.malformed.is_none());
+        let mut owed: BTreeSet<_> = sound.map(|event| &*event.case).collect();
+        let [tasks, events] = [RecordKind::Task, RecordKind::Event].map(|kind| store.scan(kind));
+        for row in tasks?.iter().chain(&events?) {
+            match row.record() {
+                Stored::Event(event) => _ = owed.remove(event.delivery_id.key().as_str()),
+                Stored::Task(task) if [Done, Cancelled].contains(&task.state) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(owed.is_empty())
+    }
+
+    fn printed(part: &Part, document: &[u8], root: &Root, whole: bool) -> Result<String, Refusal> {
+        let lines = lines(&records(part, document, root)?);
+        let lines = lines.lines().map(|line| format!("\ntod-record {line}"));
+        let ids = root.arrivals.keys().map(|id| format!("{id}\n"));
+        let arrivals = hash(ids.collect::<String>().as_bytes());
+        let (digest, events) = (&part.digest, part.manifest.events.len());
+        let (capped, cost) = (root.capped, root.cost_billionths);
+        let pass = format!(
+            r#"tod-pass {{"part":"{digest}","events":{events},"completed":{whole},"capped":{capped},"cost_billionths":{cost},"arrivals":"{arrivals}"}}"#
+        );
+        Ok(pass + &lines.collect::<String>())
+    }
+
+    fn passed(held: &BTreeMap<String, OsString>, dev: &Part) -> Result<String, String> {
+        let [pass, laid, freeze] = PASS;
+        let names = held.keys().map(|name| &**name);
+        for name in names.chain([pass, laid]) {
+            let own = held.get(name).map_or(Path::new(""), Path::new);
+            if !(PASS.contains(&name) && own.is_absolute() && own.exists()) {
+                return Err(named(name)("not one of three absolute paths that stand"));
+            }
+        }
+        let beside = held.get(freeze).map(|own| regular(own.as_ref()));
+        let beside = beside.transpose().map_err(named(freeze))?;
+        let files = files(held[laid].as_ref()).map_err(named(laid))?;
+        let part = read(&files, beside.as_deref().map(|freeze| (dev, freeze)));
+        let part = &part.map_err(named(laid))?;
+        let folder = held[pass].as_ref();
+        let (document, root, whole) = saved(pass, folder, |store| completed(part, store))?;
+        let whole = whole.map_err(named(pass))?;
+        printed(part, &document, &root, whole).map_err(named(pass))
+    }
+
+    fn stored(store: &dyn RecordStore, part: &Part, lost: &str, state: TaskState) {
+        let first = arrived(part, &part.manifest.events[0]);
+        let (at, scope, own) = (first.created_at, first.scope, first.compartment);
+        let id = kept::TaskId::mint(at, 2).expect("an id");
+        let task = kept::Task::new(id, kept::Serves::Goal, scope, own, at);
+        let task = Stored::Task(kept::Task { state, ..task });
+        let events = part.manifest.events.iter();
+        let events = events.filter(|event| event.case != lost);
+        let rows = events.map(|event| Stored::Event(arrived(part, event)));
+        let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
+        let rows = rows.chain([task]).fold(Transaction::new(), put);
+        store.commit(rows).expect("the rows stand");
+    }
+
+    #[test]
+    fn the_records_of_a_pass() {
+        let own = env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value));
+        let own: BTreeMap<_, _> = own.filter(|(name, _)| name.starts_with(PASS[0])).collect();
+        let dev = fixture();
+        if !own.is_empty() {
+            return println!("{}", passed(&own, &dev).expect("the records of a pass"));
+        }
+        let document = told(&dev, "new+5=lease repeat+7=dev-0001 quiet new+9=a\nb", 3);
+        let mut root = root(&dev);
+        root.cost_billionths = 11;
+        let text = printed(&dev, &document, &root, true).expect("the records");
+        println!("{text}");
+        let mut expected = r#"tod-pass {"part":"29b21e0f2501ac367e009a8d6272757275904387e191af473a5f5438b9fdb6c9","events":44,"completed":true,"capped":false,"cost_billionths":11,"arrivals":"4007269c2fde31f54dcb565860b164b480f149da79cbeb7f34a9601ffe35173c"}
+tod-record {"event":"dev-0001","decision":"new","with":null,"cause":"lease","elapsed_ms":5,"cost_billionths":3}
+tod-record {"event":"dev-0002","decision":"repeat","with":"dev-0001","cause":null,"elapsed_ms":7,"cost_billionths":3}
+tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elapsed_ms":0,"cost_billionths":3}
+tod-record {"event":"dev-0004","decision":"new","with":null,"cause":"a\nb","elapsed_ms":9,"cost_billionths":3}"#.to_owned();
+        for Event { case, .. } in &dev.manifest.events[4..] {
+            let word = ["none", "refused"][usize::from(case == "dev-0041")];
+            expected += &format!(
+                "\ntod-record {{\"event\":\"{case}\",\"decision\":\"{word}\",\"with\":null,\"cause\":null,\"elapsed_ms\":0,\"cost_billionths\":0}}"
+            );
+        }
+        assert_eq!(text, expected);
+        root.capped = true;
+        let capped = text.replace(r#""capped":false"#, r#""capped":true"#);
+        assert_eq!(printed(&dev, &document, &root, true), Ok(capped));
+        for (lost, state, whole) in [
+            ("dev-0041", Done, true),
+            ("dev-0041", Cancelled, true),
+            ("dev-0044", Done, false),
+            ("dev-0041", TaskState::Waiting, false),
+        ] {
+            let store = InMemoryRecordStore::new();
+            stored(&store, &dev, lost, state);
+            let read = completed(&dev, &store).expect("the rows");
+            assert_eq!(read, whole, "{lost} {state:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_pass_is_read_by_its_three_variables() {
+        let scratch = create(Path::new(env!("CARGO_TARGET_TMPDIR")), "comparison-pass");
+        let write = |path: &str, text: &[u8]| fs::write(scratch.join(path), text).expect("a file");
+        for folder in ["part/cases", "part/evidence", "pass", "bare", "copy"] {
+            fs::create_dir_all(scratch.join(folder)).expect("a directory");
+        }
+        for (path, text) in twelve() {
+            write(&format!("part/{path}"), &text);
+        }
+        write("freeze", &sealing(RULED));
+        let part = frozen(&dev(), RULED);
+        let [told, none] = ["new+5=lease", "none"].map(|words| told(&part, words, 3));
+        let [pass, _] = [("pass", &told), ("bare", &none)].map(|(name, document)| {
+            write(&format!("{name}/reports.json"), document);
+            create_stores(&scratch.join(name).join("data")).expect("both stores are made")
+        });
+        stored(&pass.records, &part, "", Done);
+        drop(pass);
+        let copy = [scratch.join("pass/."), scratch.join("copy")];
+        let copy = Command::new("/bin/cp").arg("-a").args(copy).status();
+        assert!(copy.expect("cp runs").success());
+
+        let names = [PASS[0], PASS[1], PASS[2], "TOD_PASSES"];
+        let read = |values: &str| {
+            let own = iter::zip(names, values.split(' ')).filter(|(_, value)| *value != "-");
+            let held = own.map(|(name, value)| match value {
+                "" | "src" => (name.to_owned(), value.into()),
+                _ => (name.to_owned(), scratch.join(value).into_os_string()),
+            });
+            passed(&held.collect(), &dev())
+        };
+        let pass = printed(&part, &told, &root(&part), true).expect("the records");
+        let bare = printed(&part, &none, &Root::default(), false).expect("the records");
+        let read_as = |name| read(&format!("{name} part freeze")).expect("the records");
+        let texts = ["pass", "pass", "copy", "bare"].map(read_as);
+        assert_eq!(texts, [&*pass, &pass, &pass, &bare]);
+        let [own, other] = [&pass, &bare].map(|text| text.split('"').nth(15));
+        assert_ne!(own, other, "the arrivals");
+        write("copy/reports.json", b"{");
+        for (values, name, word) in [
+            ("pass - -", PASS[1], "stand"),
+            ("- part -", PASS[0], "stand"),
+            ("- - freeze", PASS[0], "stand"),
+            (" part -", PASS[0], "stand"),
+            ("pass src -", PASS[1], "stand"),
+            ("- - - pass", "TOD_PASSES", "stand"),
+            ("pass part -", PASS[1], "alone"),
+            ("copy part freeze", PASS[0], "document"),
+        ] {
+            let refusal = read(values).expect_err(values);
+            let is_named = refusal.starts_with(&format!("{name}: "));
+            assert!(is_named && refusal.contains(word), "{values}: {refusal}");
+        }
+        fs::remove_dir_all(scratch).expect("the directory is removed");
     }
 }

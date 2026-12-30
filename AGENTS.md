@@ -59,7 +59,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The run needs every variable whose name opens with `TOD_COMPARISON_` unset: with one set, the case
   `comparison::the_host_s_inputs` of `tod-sim` fails or writes the host's inputs into the directory that
-  `TOD_COMPARISON_INPUTS` names.
+  `TOD_COMPARISON_INPUTS` names. It needs every variable whose name opens with `TOD_PASS` unset too: with one set, the case
+  `comparison::the_records_of_a_pass` of `tod-sim` fails or reads the saved pass that `TOD_PASS` names, and compares no text.
 - `cargo nextest run -p tod --features agent --test start`, the 221 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
