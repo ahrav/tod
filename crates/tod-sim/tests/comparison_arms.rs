@@ -415,7 +415,7 @@ mod comparison {
             ("document", "/facts/0/cost_billionths", json!(null)),
             ("page", "/next", json!("900.1800.6")),
             ("facts", "/facts", json!([f[0], f[0], f[1], f[2]])),
-            ("facts", "/facts/2/key", json!(hash(b"another"))),
+            ("facts", "/reports/2/key", f[0]["key"].clone()),
             ("time", "/facts/1/at_ms", json!(19)),
             ("judgment", "/reports/0/payload", json!(loud)),
             ("judgment", "/reports/0/payload/verdict", json!("none")),

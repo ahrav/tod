@@ -132,13 +132,13 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         left = rest;
         reported.push(extract);
     }
-    let invariant = event.invariant();
-    let invariant = invariant.ok_or_else(|| refusal("no-file", &event.case))?;
+    let own = event.invariant().zip(part.evidence.get(&event.case));
+    let (invariant, text) = own.ok_or_else(|| refusal("no-file", &event.case))?;
     let handed = Handed {
         build: &event.build,
         seed: &event.seed,
         invariant,
-        extract: extract(&event.build, &part.evidence[&event.case]),
+        extract: extract(&event.build, text),
         reported,
     };
     Ok(serde_json::to_string(&handed).expect("five texts have a JSON form"))

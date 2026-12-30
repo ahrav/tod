@@ -14,10 +14,11 @@ with its date. No line lands ahead of it.
 
 **The rule.** The four arms give one `Record` for each event, in the manifest's order. A and B compute theirs from the part.
 Those of C and of D are read, for each pass, from the saved reports document and from the rows of a copy of the pass's
-stopped root. The program starts no real session. The cases play C and D over the development part through the landed test
-support of the triage course with scripted sessions: that course's in-memory store stands in the stopped root's place, and
-test code builds the document from the course's writes. The commit that lands this entry freezes the extract, B's key, D's
-file and the stronger rule: no failure of the holdout part is made ahead of it.
+stopped root. The program starts no real session. The cases play C and D through the landed test support of the triage
+course with scripted sessions, over a part made in code, and over the development part once it stands. That course's
+in-memory store stands in the stopped root's place, and test code builds the document from the course's writes. The commit
+that lands this entry freezes the extract, B's key, D's file and the stronger rule: no failure of the holdout part is made
+ahead of it.
 
 **What a session is handed stays as it is.** `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` says: "A
 later commit returns to the panel where it changes what a session is handed, the seed's text form included, the publish
@@ -32,7 +33,7 @@ for a host that runs D on a scratch root.
 | Member | Value |
 |---|---|
 | `event` | the event's case id |
-| `decision` | `new`, `repeat`, `quiet`, `none` or `refused` |
+| `decision` | the text of a `Decision`: `new`, `repeat`, `quiet`, `none` or `refused` |
 | `with` | for a `repeat`, the case id of the event it was grouped with; else `null` |
 | `cause` | for a `new` whose judgment holds a cause, its text; else `null` |
 | `elapsed_ms` | the fact's `at_ms` less `created_at` of the event's row; 0 for A and B, and for `none` and `refused` |
@@ -45,12 +46,13 @@ alone and no code reads a written line back. A change of its members is a new en
 ## The rule arms
 
 Each arm starts a part with an empty history of its own. A malformed event reads `refused` and enters no history. The two
-functions take what their arm may read and nothing more, so no label reaches an arm.
+functions take what their arm may read and nothing more, so no label reaches A or B.
 
 - **A** (`arm::exact`) takes the events. It answers `repeat` with the first earlier event of the same build, seed and
   invariant, else `new`.
 - **B** (`arm::grouped`) takes the events and the evidence texts. It answers `repeat` with that same event where one stands.
-  Else it answers `repeat` with the earlier event that B answered `new` under the same key of the extract, else `new`.
+  Else it answers `repeat` with the earlier event that B answered `new` under the same key of the extract, else `new`. Each
+  bundle event needs its text, as an admitted part gives it, and the function panics where one is missing.
 
 **The extract** (`extract::extract`) is a function of the event's build and its evidence text. First, each byte that is
 neither printable ASCII nor a line end is written `?`. The lines are then, in this order:
@@ -74,8 +76,9 @@ in it: across two builds, equal symptoms can be a regression, which needs a repo
 
 ## The stronger rule
 
-`arm::stronger` takes the development part and gives the rule that the agent must beat. It is A where some defect has a `new`
-record of A on one of its events and none of B's. Else it is B. No deadline and no mark enters it.
+`arm::stronger` takes the development part and gives the rule that the agent must beat, as a `Rule` whose JSON text is `"A"` or
+`"B"`. It is A where some defect has a `new` record of A on one of its events and none of B's. Else it is B. No deadline and
+no mark enters it. The function does not judge which part it is handed, so its caller hands it the development part.
 
 **The letter, and what B's key does to the development part's defects.** Open: the development part does not stand in the
 repository yet. When it does, this paragraph takes one line of the form `The stronger rule is <A or B>: B's key holds <n>
@@ -96,7 +99,7 @@ reads `v`, `reports`, `facts` and `next` of the document; `key` and `payload` of
 | `document` | the bytes read as the document's shape, `facts` and each figure of a fact among it; the place is the JSON library's line and column |
 | `version` | `v` of the document and of each judgment is 1 |
 | `page` | `next` is absent or `null`; another value says that more lines follow |
-| `facts` | the two lists have one length, and each line has a fact of its key |
+| `facts` | the two lists have one length, each line has a fact of its key, and no two lines share a key |
 | `judgment` | a line's `payload` is the lowercase hexadecimal text of one judgment |
 | `unknown` | the delivery's key is an event of the part |
 | `malformed` | no line stands for an event that the manifest marks malformed |
@@ -107,14 +110,18 @@ reads `v`, `reports`, `facts` and `next` of the document; `key` and `payload` of
 | `time` | the fact's time is not below that row's |
 
 An event with no line reads `none`, or `refused` where the manifest marks it malformed. An absent `next` also refuses
-nothing. Every other member that the reader names is required. As the part reader does, a derived reader also takes a JSON
-array in the place of an object, with the members in their order; the service writes objects.
+nothing. Every other member that the reader names is required. The derived readers take two spellings that the service never
+writes. A JSON array of the members that the reader names, all of them and in their order, `next` included, passes for the
+document, a line, a fact, a delivery and `repeats`; a judgment is read from an object alone. A verdict's number passes for its
+word: 0 for `new`, 1 for `repeat` and 2 for `quiet`.
 
 **What the host saves.** The document must hold every line of the pass, since a missing line would read `none`. The rule on
 `next` sees a document that ends ahead of the last line. It does not see one that starts behind the first line: in the paged
 form of #667 the last page of a walk also has `next` at `null`. So the host saves the answer to a request with no cursor, and
-in that form it compares `cutoff.lines` with the count of the lines it saved. A cost that a scan has not reached yet is
-`null` there and reads as `document`; the host saves again at a later time.
+in that form it compares `cutoff.lines` with the count of the lines it saved. There such an answer holds at most 256 lines, or
+up to 1,024 where the request names a `limit`; the host of a longer pass joins the pages of one walk into one document whose
+`next` is `null`. A cost that no scan has reached yet is `null` in that form and reads as `document`, and the host saves again
+later.
 
 **A root's rows.** `Root::read` takes the record port of a store, so the module names no type of the package `tod`. Its
 `cost_billionths` is the sum of `cost` over every trace entry, each once. `capped` says that a note's body is the hash of the
@@ -135,8 +142,10 @@ first and each text once, at its newest place. It takes them while their own byt
 32,768, and leaves out the first one that would pass and every older one.
 
 The document is read as above but for `no-row` and `time`, since the service still runs. A refused document gives no file. A
-malformed event is refused with `no-file`. No text that a session wrote enters the file. The function does not judge that the
-document stops ahead of the event, so the host hands it the document of that pass as it stands ahead of the event's post.
+malformed event is refused with `no-file`, and so is an event whose evidence text the part does not hold. `Event::invariant`
+gives `<sim_case> <failure>`, and nothing for a malformed event. No text that a session wrote enters the file. The function
+does not judge that the document stops ahead of the event, so the host hands it the document of that pass as it stands ahead
+of the event's post.
 
 ## The host's inputs
 
