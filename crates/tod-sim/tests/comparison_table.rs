@@ -531,6 +531,20 @@ mod comparison {
     }
 
     #[test]
+    fn a_refused_inputs_file_is_named_and_its_budget_is_not_told() {
+        for (word, pointer, to) in [
+            ("missed", "/minutes/redundant", json!(9_363)),
+            ("inputs", "/minutes/note", json!(1)),
+            ("inputs", "/bar/note", json!(1)),
+            ("ratio", "/bar/ratio_per_mille", json!(0)),
+        ] {
+            let refusal = inputs(&ruled(pointer, to)).expect_err(word);
+            assert_eq!(refusal.word, word, "{pointer}");
+            assert!(!refusal.place.contains("1000"), "{refusal:?}");
+        }
+    }
+
+    #[test]
     fn review_minutes_are_a_fixed_sum_by_unit() {
         let mut laid = development();
         for seed in ["11", "12", "13", "14", "15", "16", "17"] {
@@ -613,6 +627,12 @@ mod comparison {
         assert_eq!(Paired::new(&[1; 41]).map_err(|no| no.word), Err("units"));
     }
 
+    #[test]
+    fn a_side_and_the_ratio_clause_are_exact_products() {
+        assert_eq!([6, 7].map(|count| is_rare(count, 8)), [true, false]);
+        assert!(!ratio_holds(800, [5_000_000, 4_000_000]));
+    }
+
     const OPEN: &str = "not conclusive";
     const MORE: [i32; 7] = [50, 50, 50, 50, 50, 50, -50];
 
@@ -682,6 +702,13 @@ mod comparison {
             let run = Run::new(dev, part, text.as_bytes(), [const { None }; 4]);
             assert_eq!(run.err().map(|no| no.word), Some(word));
         }
+    }
+
+    #[test]
+    fn a_pass_of_c_reads_by_the_first_four_rules_too() {
+        let reasons = ["c cap", "c miss", "c recall"].map(|words| read_as(words, &[4; 6]).1);
+        assert_eq!(reasons, ["cap", "critical-miss", "recall"]);
+        assert_eq!(read_as("c", &[4; 5]).1, "few-units");
     }
 
     #[test]
@@ -844,6 +871,50 @@ mod comparison {
             let holds = expected.iter().all(|text| public.contains(text));
             assert!(holds, "{public}");
         }
+    }
+
+    const SWAPPED: &str = "new+50=lease quiet new new=no new+101 quiet none quiet none new new new";
+    const LATER: &str = "new=lease quiet new new=no new quiet none quiet new+102 new quiet new";
+
+    #[test]
+    fn each_value_of_the_inputs_file_reaches_the_lines() {
+        let mut own = serde_json::from_str(RULED).expect("one object");
+        let minutes = json!({"useful": 20, "supported": 1, "unsupported": 30, "redundant": 5, "false": 7, "missed": 100});
+        put(&mut own, "/critical", json!(["s2", "s1"]));
+        put(&mut own, "/deadline_ms", json!(101));
+        put(&mut own, "/budget_billionths", json!(1_001));
+        put(&mut own, "/minutes", minutes);
+        put(&mut own, "/bar/ratio_per_mille", json!(952));
+        let pass = Some((SWAPPED, 1_001, false));
+        let lines = tabled(&dev(), &own.to_string(), [None, None, pass, pass], true).0;
+        let text = lines.public + &lines.private;
+        let figures = "7 6 0 1 5 1 6 1 0 1 1 216 6 101 1 2 0 0 1";
+        let reading = r#"["B wins","critical-miss"]"#;
+        for held in [
+            &*row(r#""D","pass":2"#, KEYS, figures),
+            r#""ratio_holds":true"#,
+            &format!(r#""passes":[{reading},{reading}],"run":["B wins","both"]"#),
+            r#""budget_billionths":1001,"accepted":5,"quotient_billionths":201}}"#,
+        ] {
+            assert!(text.contains(held), "{held}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_pass_of_d_is_read_by_its_own_defects_and_beside_no_pass_of_c() {
+        let of_d = |text: &str, passes, favors| tabled(&dev(), text, passes, favors).0.public;
+        let [swapped, later] = [SWAPPED, LATER].map(|words| Some((words, 0, false)));
+        let text = ruled("/deadline_ms", json!(101));
+        let public = of_d(&text, [None, None, swapped, later], true);
+        let places = r#""passes":[["not conclusive","few-units"],["B wins","recall"]]"#;
+        assert!(public.contains(places), "{public}");
+
+        let text = ruled("/rule", json!("A"));
+        let public = of_d(&text, [later, None, None, swapped], false);
+        let pair = r#""pass":2,"rule":"B","n":6,"k":5,"sum":-53,"#;
+        let counts = [r#""low":"#, pair, r#""accepted":0"#];
+        let counts = counts.map(|text| public.matches(text).count());
+        assert_eq!(counts, [1, 1, 4], "{public}");
     }
 
     #[test]
