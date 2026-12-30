@@ -56,7 +56,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features agent --test start`, the 214 cases behind the feature `agent` that run without the
+- `cargo nextest run -p tod --features agent --test start`, the 221 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
   unit and those of the launch of a triage session. This run is a part of the check of `start` and no evidence for the
@@ -123,6 +123,9 @@ states the figures in its description.
 
 `fixtures/retrieval/v1/` holds the fixture set of the first retrieval contract with the contract's document, and
 `cargo nextest run --locked -p tod-core conformance::retrieval::` plays it against the scripted provider.
+
+`fixtures/triage-comparison/v1/` holds the development part of the triage comparison's labeled set, and
+`cargo nextest run --locked -p tod-sim --test comparison_set` reads it whole.
 
 ## Public text
 

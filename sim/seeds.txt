@@ -109,6 +109,7 @@
 6856905 # failed: sim::i4::a_size_refusal_rests_on_one_state_of_the_chain, fail:liveness-bound, at 54dc0a39, with the unchanged kernel at the run's cap of 1,200 port calls, under the words crash,reorder; the whole run makes 1,204, and it passes where a verb's first read of each rung raises the cap by one call (ticket 664)
 7234441 # failed: sim::i4::a_size_refusal_rests_on_one_state_of_the_chain, fail:liveness-bound, at 54dc0a39, with the unchanged kernel at the run's cap of 1,200 port calls, under the words crash,reorder; the whole run makes 1,200, and it passes where a verb's first read of each rung raises the cap by one call (ticket 664)
 9110790 # failed: sim::i4::a_size_refusal_rests_on_one_state_of_the_chain, fail:liveness-bound, at 54dc0a39, with the unchanged kernel at the run's cap of 1,200 port calls, under the words reorder,skew; the whole run makes 1,205, and it passes where a verb's first read of each rung raises the cap by one call (ticket 664)
+451 # failed: sim::i6::a_worker_runs_a_task_at_the_restart_bound_behind_its_rest, lease.long, with each grant of a task that stood at more than ten grants running two terms in a scratch copy of the kernel of ed6fec15 with the rig of cb9d99bd, under the words reorder,delay,skew; passes at cb9d99bd (ticket 691)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2

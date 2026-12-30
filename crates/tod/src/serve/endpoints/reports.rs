@@ -18,6 +18,8 @@ const CHUNK: usize = 64 * 1024;
 
 const LINES: u64 = 256;
 const MOST: u64 = 1_024;
+/// `BYTES + MOST * ENTRY` and the rest of the body stay under `ANSWER_BYTES` of `tod-front`, 4 MiB.
+const BYTES: usize = 3 * 1024 * 1024;
 
 /// After a scan ends, the next scan starts at least `max(REST, SHARE * previous_scan_duration)` later.
 const REST: Duration = Duration::from_secs(10);
@@ -83,12 +85,15 @@ fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     }
     let bytes = read_lines(&file, offset, end, limit)?;
     let next = offset + u64::try_from(bytes.len()).ok()?;
-    let next = or_null((next < end).then(|| format!("{next}.{end}.{lines}")));
-    let tail = format!(r#","cutoff":{{"lines":{lines},"bytes":{end}}},"next":{next}}}"#);
-    let facts = facts(&bytes, sink, store)?;
+    let next = (next < end).then(|| format!("{next}.{end}.{lines}"));
+    let mut tail = Vec::new();
+    // Reserving `TAIL` bytes here gives `close` its room before `facts` can scan the store.
+    tail.try_reserve_exact(TAIL).ok()?;
+    let (facts, costs_at) = facts(&bytes, sink, store)?;
+    close(&mut tail, [lines, end], next.as_deref(), costs_at).ok()?;
     Some(Answer {
         code: Code::Ok,
-        body: listed(&bytes, &facts, tail.as_bytes())?,
+        body: listed(&bytes, &facts, &tail)?,
     })
 }
 
@@ -128,15 +133,20 @@ fn counted(sink: &Sink, file: &File) -> Option<Cutoff> {
     Some(*counted)
 }
 
+/// `read_lines` scans `from..end` up to the `most`th newline or the end of the range. The scan also stops once it has
+/// covered at least `BYTES` bytes with at least one newline among them, and the result then ends at the last newline
+/// scanned.
 fn read_lines(file: &File, from: u64, end: u64, most: u64) -> Option<Vec<u8>> {
-    let (mut bytes, mut left) = (Vec::new(), most);
+    let (mut bytes, mut left, mut whole) = (Vec::new(), most, 0);
     for at in (from..end).step_by(CHUNK) {
         let held = bytes.len();
         read_chunk(file, at, end, &mut bytes)?;
         for place in held..bytes.len() {
-            left -= u64::from(bytes[place] == b'\n');
-            if left == 0 {
-                bytes.truncate(place + 1);
+            if bytes[place] == b'\n' {
+                (whole, left) = (place + 1, left - 1);
+            }
+            if left == 0 || (whole > 0 && place + 1 >= BYTES) {
+                bytes.truncate(whole);
                 return Some(bytes);
             }
         }
@@ -149,6 +159,10 @@ fn read_lines(file: &File, from: u64, end: u64, most: u64) -> Option<Vec<u8>> {
 const ENTRY: usize = r#"{"key":"","at_ms":,"cost_billionths":},"#.len() + 64 + 20 + 20;
 
 const FRAME: [&[u8]; 2] = [br#"{"v":1,"reports":["#, br#"],"facts":"#];
+
+/// `TAIL` bounds the byte length of the text that `close` writes for a `next` of three `u64` values joined by dots.
+/// The three values in `next`, `lines`, `bytes` and `costs_at` contribute up to 20 decimal digits each.
+const TAIL: usize = r#","cutoff":{"lines":,"bytes":},"next":"..","costs_at_ms":}"#.len() + 6 * 20;
 
 fn complete(sink: &[u8]) -> impl Iterator<Item = &[u8]> {
     let lines = sink.split_inclusive(|byte| *byte == b'\n');
@@ -190,16 +204,17 @@ fn summed(store: &dyn RecordStore) -> Option<Arc<Costs>> {
     Some(costs)
 }
 
-fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<Vec<u8>> {
+fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<(Vec<u8>, Option<u64>)> {
     let count = complete(lines).count();
     let mut list = Vec::new();
     let most = count.checked_mul(ENTRY)?.checked_add(b"[]".len())?;
     list.try_reserve_exact(most).ok()?;
     list.push(b'[');
+    let mut costs = None;
     if count > 0 {
         scan_if_due(sink, store)?;
+        costs = lock(&sink.costs).clone();
     }
-    let costs = lock(&sink.costs).clone();
     for (at, line) in complete(lines).enumerate() {
         if at > 0 {
             list.push(b',');
@@ -217,7 +232,7 @@ fn facts(lines: &[u8], sink: &Sink, store: &dyn RecordStore) -> Option<Vec<u8>> 
         render(&mut list, found.map(|(key, _)| key), figures).ok()?;
     }
     list.push(b']');
-    Some(list)
+    Some((list, costs.map(|costs| costs.at.as_millis())))
 }
 
 fn render(list: &mut Vec<u8>, key: Option<&str>, figures: [Option<u64>; 2]) -> io::Result<()> {
@@ -225,6 +240,19 @@ fn render(list: &mut Vec<u8>, key: Option<&str>, figures: [Option<u64>; 2]) -> i
     write!(
         list,
         r#"{{"key":{key},"at_ms":{at_ms},"cost_billionths":{cost}}}"#
+    )
+}
+
+fn close(
+    tail: &mut Vec<u8>,
+    [lines, bytes]: [u64; 2],
+    next: Option<&str>,
+    costs_at: Option<u64>,
+) -> io::Result<()> {
+    let (next, costs_at) = (or_null(next), or_null(costs_at));
+    write!(
+        tail,
+        r#","cutoff":{{"lines":{lines},"bytes":{bytes}}},"next":{next},"costs_at_ms":{costs_at}}}"#
     )
 }
 
@@ -299,7 +327,7 @@ pub(crate) fn listed(sink: &[u8], facts: &[u8], tail: &[u8]) -> Option<Vec<u8>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY, listed, render};
+    use super::{BYTES, ENTRY, FRAME, MOST, TAIL, close, listed, render};
 
     #[test]
     fn the_list_holds_the_complete_lines_alone() {
@@ -339,5 +367,26 @@ mod tests {
         let mut text = Vec::new();
         render(&mut text, Some(&digits), [Some(u64::MAX); 2]).expect("the text");
         assert_eq!(text.len() + b",".len(), ENTRY);
+    }
+
+    #[test]
+    fn the_longest_tail_fills_its_reservation() {
+        let (most, mut text) = (u64::MAX, Vec::new());
+        let next = format!("{most}.{most}.{most}");
+        close(&mut text, [most; 2], Some(&next), Some(most)).expect("the text");
+        assert_eq!(text.len(), TAIL);
+    }
+
+    #[test]
+    fn a_page_of_more_than_one_line_stands_within_the_front_s_bound() {
+        let front = include_str!("../../../../tod-front/src/main.rs");
+        let bound = front.lines().find_map(|line| {
+            let bound = line.strip_prefix("const ANSWER_BYTES: u64 = ")?;
+            bound.strip_suffix(" << 20;")?.parse::<usize>().ok()
+        });
+        let bound = bound.expect("the front's bound, in MiB") << 20;
+        let facts = usize::try_from(MOST).expect("a count") * ENTRY + b"[]".len();
+        let most = BYTES + facts + FRAME.concat().len() + TAIL;
+        assert!(most <= bound, "a body of {most} bytes against {bound}");
     }
 }
