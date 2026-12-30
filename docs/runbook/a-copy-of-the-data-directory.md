@@ -491,13 +491,15 @@ Take it for `<absent>` and for each `<lacking>`:
 `<lacking>` times one more. At another status of `tod status` go by its step below. `<elsewhere>` holds each line once for each
 other place where the root can hold it. Run the word on it as on a record, with a `<told>` of its own:
 
-- **Each line reads `absent`:** the root holds the delivery nowhere. Go on with this page.
 - **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record, send
   nothing for it, take its 202 for no stop, and run the word on the first record again. Where the sender's records show a post
-  of that id on both paths, or where the other place is another line of a delivery with several, the first line stands.
+  of that id on both paths, or where the other place is another line of a delivery with several, the first line stands, and the
+  command below leaves it out. With this look left out and a wrong name sent, the root takes a second delivery: with equal bytes
+  its destination gets one line more at no charge (played once), and with other bytes under that id nothing was played.
+- **Each line of a delivery reads `absent`:** the root holds it nowhere, which no single line shows. With the `<told>` of this
+  run, this prints the lines of `<absent>` to send, by the marks below and the rule of several lines:
 
-Where this look is left out and such a line is sent, the root takes it as a second delivery: with equal bytes its destination
-gets one line more at no charge (played once, on a made root), and with other bytes under that id nothing was played.
+      sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | jq -nc --slurpfile first "<absent>" --slurpfile second "<elsewhere>" 'def key: del(.project) | tojson; (reduce inputs as $n ([]; .[$n - 1] = true)) as $read | (reduce range($second | length) as $at ({}; .[$second[$at] | key] |= (. != false and $read[$at]))) as $send | $first[] | select($send[key])'; echo "$?"
 
 Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout
 steps:

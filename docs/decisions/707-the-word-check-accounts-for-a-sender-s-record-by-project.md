@@ -62,13 +62,14 @@ name that way, and its held deliveries would read `absent`. `tod check <root>` w
 ## The memory
 
 By `DeliveryId::to_bytes` a line with a name and an id of 14 bytes holds keys of 42 and 99 bytes, where a plain line holds 22
-and 22. That is about 100 MB more at 1,048,576 lines: a count of the keys' bytes and no reading. The account also holds the
-source of each distinct name of the record, 26 bytes of text.
+and 22. That is about 100 MB more at 1,048,576 lines: a count of the keys' bytes and no reading. A name on each of 1,048,576
+lines cost about 114,700 KB more on one host, where the pages say about 100 MB. The account also holds the source of each distinct
+name of the record, 26 bytes of text.
 
 ## The cases
 
-The first four stand in `crates/tod/tests/start/account.rs`, over the built binary and roots that a configured service left,
-with two projects or with none, in the build with the feature `agent`. Each reads the whole line of the counts.
+The first five stand in `crates/tod/tests/start/account.rs`, over the built binary and roots that a configured service left,
+with one project, with two or with none, in the build with the feature `agent`. Each reads the whole line of the counts.
 
 | Case | What it holds |
 |---|---|
@@ -76,6 +77,7 @@ with two projects or with none, in the build with the feature `agent`. Each read
 | `a_held_body_of_a_path_is_told_by_its_project_s_line_and_parted_from_a_bundle_of_its_id` | a body of another feed on a path, taken in and in the spool alone, by its own name, by the other and by null; the held key as the id of a line with null; an empty delivery in the spool alone; a body of another feed beside a bundle of its id, parted by `feed` and by `hash` |
 | `a_record_with_a_line_of_no_project_or_with_a_name_that_the_root_lacks_is_not_judged` | `a stored project` and `a project of the record`, their order, and `a stored body` between them; a name in another case; a name that the root lacks ahead of one that it holds; each with and with no spool and sink, on a root with projects and on one without, whose spool holds a row of a project |
 | `a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body` | the cursors of both projects under the kind 99, with each other's body, and with that of `triage`, each beside `tod check` with no record at status 0 |
+| `a_project_s_name_and_an_id_count_to_each_letter_and_space_and_its_lines_are_counted_by_class` | a name of 101 bytes in letters of both cases and an id with a space at each end, `done`, `unbound` and `absent` in one count; a name with one letter more as `a project of the record`; a name with a space at one end refused as `project` |
 | `a_record_is_judged_ahead_of_the_mark_the_lock_and_the_root`, in `crates/tod/tests/serve.rs` | the reason `project` with its place between `id` and `hash`; the longest part of a name and one byte more; the member twice; null on a root with no project; beside a cursor of no project the classes by null, and `a stored project` for a line that lacks the member; `a project of the record` ahead of `a stored task`, and behind `a stored body` and the class `payload` |
 
 Two landed rows of the last case change: the text `tod` is refused by `project` in the place of `form`, and null is judged.
