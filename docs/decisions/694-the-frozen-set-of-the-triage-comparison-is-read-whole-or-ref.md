@@ -14,9 +14,9 @@ ruling with its date. No line lands ahead of it.
 for the rule that fails, and the place. It takes the bytes of the part's files by path. Its second argument, `beside`,
 holds the development part and the bytes of the freeze file, and a holdout part reads with it alone. Two orders are fixed:
 a listed file's hash is judged ahead of that file's parse, and `alone` is judged behind every rule on the part by itself.
-The rules of the join and of the freeze file (`freeze`, `frozen`, `part`, `time` and `family`) need `beside`, so `alone`
-says nothing on them. Where several rules fail, any one of their words can come; the cases assert the word of the present
-order.
+The rules of the join and of the freeze file (`freeze`, `frozen`, `part`, `time`, `family`, and that file's `version` and
+`form`) need `beside`, so `alone` says nothing on them. Where several rules fail, any one of their words can come; the
+cases assert the word of the present order.
 
 **What a part gives.** `Part` holds the digest, the manifest with its events in order, the labels, the evidence text of
 each event but the malformed one by its case id, and the freeze file's hashes. A `Part` stands for an admitted part only as
@@ -62,7 +62,7 @@ bytes of `manifest.json`.
 | `cases` | the digest of the part's cases as the eval rig's `CaseSet` gives it |
 | `files` | `{path, hash}` for `labels.json` and each file that the events require, once, in the byte order of the paths, and no other |
 
-A `case` is `dev-` or `hold-` and four digits that count the events from 0001. An event's invariant is
+A `case` is `dev-` or `hold-` and at least four digits that count the events from 0001. An event's invariant is
 `<sim_case> <failure>`.
 
 **`labels.json`** holds `v`, `defects`, `events` and `agreement`.
@@ -86,7 +86,8 @@ occurrence of a defect and `duplicate` for every other event. Input 0 is the eve
 envelope of an earlier event of the same build, seed and invariant, in arrival order. An envelope is
 `{"v":1,"feed":"dst","id":"<case>","body":<bundle>}`, where `<bundle>` is the text that `Bundle::new` gives. The malformed
 event's body is `{"build":<text>,"seed":<n>,"artifacts":[]}`, which lacks the member `invariant`. So a case input holds no
-label, no fix and no evidence. A case stays within 65,536 bytes of text, 16 inputs and 32,768 bytes of inputs.
+member for a label, a fix or an evidence text. A case stays within 65,536 bytes of text, 16 inputs and 32,768 bytes of
+inputs.
 
 **An evidence text** is at most 65,536 bytes. Its first line is `tod-sim: case <sim_case> failed at seed <seed>`, and its
 second opens with `failure: <failure>: `. The failure stands on one line and holds no `: `, so no later byte of the text
@@ -102,7 +103,7 @@ rubric and the content hash of the inputs file. The reader takes its bytes and c
 |---|---|
 | `manifest`, `labels`, `freeze` | the file reads as its form; the place is the JSON library's line and column |
 | `version` | `v` is 1 |
-| `form` | a value has its form: the case ids count from 0001, a seed is a `u64` with no leading zero, the four values make a bundle, `malformed` is `true` and stands without `sim_case` and `failure`, `shift_ms` fits the part, a defect's id is `d` and its family `f` with a number that has no leading zero, a fix is 1 to 512 bytes, `rubric` and `inputs` are content hashes |
+| `form` | a value has its form: the case ids count from 0001, a seed is a `u64` with no leading zero, the four values make a bundle, `malformed` is `true` and stands without `sim_case` and `failure`, `shift_ms` fits the part, a defect's id is `d` and its family `f` with a number, a `u64` that has no leading zero, a fix is 1 to 512 bytes, `rubric` and `inputs` are content hashes |
 | `order` | `at_ms` never falls along the list |
 | `files` | the list `files` holds `labels.json` and each file that the events require, once, in the byte order of the paths, and no other |
 | `moved` | a listed file stands as a regular file and has its listed hash; a link in its place is `moved` |
@@ -143,14 +144,17 @@ beside them:
 
 - The windows' order in time is not judged, and no rule of this reader depends on it.
 - A failure's build is any text that a bundle takes, and the malformed event's build is any text. The companion asks for
-  the 40 hexadecimal digits of a commit.
+  the 40 hexadecimal digits of a commit. A build stands in its case's inputs, so the laying hands answer for a build that
+  names a commit and nothing else.
+- The count of events is not bounded, so the 10,000th id has five digits where the companion has four.
 - `first: true` on an event with no defect is taken outside a quiet window, since no rule of the labels names it. Such an
   event's label is `quiet` all the same.
 - The join compares the families of two parts for equality. It does not judge that the holdout's numbers continue the
   development part's, and it compares no case id, since an id's prefix follows its part's word.
 
-In two places this reader is narrower than the companion. The number of an id has no leading zero, so one family has one
-spelling in both parts. A failure's text holds no `: ` and no line end, so a manifest can carry no evidence into a case.
+In two places this reader is narrower than the companion. The number of an id is a `u64` with no leading zero, so one
+family has one spelling in both parts. A failure's text holds no `: ` and no line end, so the member `failure` can carry no
+later byte of the evidence text into a case.
 
 ## How a part is completed
 
