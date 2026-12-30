@@ -27,10 +27,11 @@ one procedure:
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
-  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`. Behind a cap word on this root the
-  lines `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
-  `the shares sum to more than TOD_SPEND_CAP` lead there too, ahead of the two entries above. The page reads the stored
-  caps ahead of any setting.
+  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`, where that share is to change or a cap
+  word was said on this root. Behind a cap word the lines
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
+  `the shares sum to more than TOD_SPEND_CAP` lead there too. Each of the three goes ahead of the entries above. The page
+  reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

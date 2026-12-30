@@ -84,7 +84,8 @@ source is the key of the project's scope row, and its other members are as file 
 
 **Two acts of one text at one time of the store share an id,** by the rule of file 666. A cap of the root and a cap of a
 project with the same two figures meet too, and so do the caps of two projects. The second is refused whole with
-`the store refused the commit, and nothing was written`, and passes one millisecond of the store's clock later.
+`the store refused the commit, and nothing was written`, and passes one millisecond of the store's clock later. The page's
+act at that line is to say the word again.
 
 ## What follows the act
 
@@ -109,8 +110,9 @@ project with the same two figures meet too, and so do the caps of two projects. 
 
 `docs/runbook/a-scope-at-its-cap.md` holds the procedure for a scope at its cap, the root's or a project's, and
 `docs/runbook/README.md` lists it in the place of the entry that opened with "No page holds this state". The page gives no
-leave to spend: whoever owns the deployment names the figure. The other pages that file 666 lists for a later ticket keep
-their words.
+leave to spend: whoever owns the deployment names the figure. Point 1 of `docs/runbook/a-configured-root-gains-projects.md`
+said that no word and no page changes a share, and now sends the reader to this page for it. The other pages that file 666
+lists for a later ticket keep their words.
 
 ## The sentences of file 666 that end
 
@@ -193,7 +195,19 @@ In "The sentences this file ends or narrows" and in the part on the runbook:
 | `a_share_at_the_spend_with_its_reserved_sum_is_written_and_denies_the_next_call` | the second refusal at its bound, where 27 is written, and one below it, where 26 is refused, and the next call denied at that share |
 | `a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken` | each figure from 2 to the cap, over four spends of the root, against a gain of that share, its line among them |
 | `a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its_commit` | the failed reads, a commit that fails ahead of its write and one that fails behind it, the two checked rows, and a root's row in another compartment, which an equal and a lower figure do not read |
+| `each_of_eight_shares_is_raised_to_what_the_others_leave_at_the_version_first_read` | each of eight stored shares in turn, two of the names apart in one letter's case, over a root's cap of 2^64 - 1: the unknown name ahead of the sum, the sum over the seven other shares and no project's spend, the version first read, and the share with its note in one commit |
 | `the_word_spend_takes_a_root_an_act_and_a_figure_as_it_prints` | the forms of the line, which gains rows |
 
 The first three and the last stand beside the cases of file 666 in `crates/tod/tests/start/intake_paths.rs` and
-`crates/tod/src/cli.rs`, the two others in `crates/tod/src/serve/projects/tests.rs`.
+`crates/tod/src/cli.rs`, the three others in `crates/tod/src/serve/projects/tests.rs`.
+
+## The ruling
+
+The decision panel ruled on 30 December 2026 at 09:30 UTC that the form is admitted as built: the word that moves a share,
+with the sum of a gain as the bound of a raise. It asked for one row more on the page. At the line
+`the store refused the commit, and nothing was written` the operator says the word again, since two words inside one
+millisecond meet it.
+
+The question on the lease has its answer. The word, a start and a gain each take the one exclusive lock on the data
+directory, by `leased` in `crates/tod/src/main.rs`, by `set_up` in `crates/tod/src/serve/setup.rs` and by `gain` in
+`crates/tod/src/serve/projects.rs`. So nothing moves the root's rows between the read and the commit.

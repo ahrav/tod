@@ -33,7 +33,8 @@ the unit by step 1 of the first procedure, and write down each `spend` line of t
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0 with the `spend` lines. Any other end: stop. Hold each named cap against these figures too:
+Good end: status 0 with the `spend` lines. Any other end: stop. Where you said the pause, `paused=yes` on the first line
+is that pause. Hold each named cap against these figures too:
 
 - *The new cap* is the scope's settled and reserved figures, what the calls that you want cost, and two reservations, so
   that one cut call does not deny the scope again. Read a call's reservation as `reserved_billionths` while it is in
@@ -61,7 +62,7 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 | 1 | `the cap <figure> is below the stored spend with its reserved sum, <both> (...)` | Ask the owner for a cap as step 1 has it, above `<both>`. |
 | 1 | `the cap <figure> is below the sum of the stored projects' shares, <sum>` | This is the root's cap. Where you meant a share, the name is missing: say the second line. Otherwise ask the owner for `<sum>` or more. |
 | 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
-| 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. A word with the same two figures for another scope, said just ahead of it, can cause this. Read the line `status` of the command of step 1. Where it holds `store_ahead_ms=0`, say the same word once more. At another figure, which is how far the host's clock stands behind the store, or at this line again, stop. |
+| 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. Say the same word again: two words with the same two figures for two scopes inside one millisecond of the store's clock meet this line. At this line again, stop, and hand over `store_ahead_ms` of the line `status` too: above 0 it is how far the host's clock stands behind the store. |
 | 1 | `the commit's outcome is unknown; tod status shows what stands`, or `standard output failed` | The cap can stand: read it by the command of step 1. Where it does not, say the word again. |
 | any | any other end | Read the figures by the command of step 1, and stop. Hand them over with the line of each word that wrote, and say whether the pause of step 1 stands. Where a cap moved, the unit starts no more with its former values: the way on is step 3 with the caps that stand, and the way back is the act of the first row. |
 
@@ -80,15 +81,19 @@ Then the journal holds, behind `tod serve: stores: `, `in TOD_PROJECTS differs f
 `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`, or, behind `tod serve: agent: `,
 `the shares sum to more than TOD_SPEND_CAP`: take this step again.
 
-Good end: the unit has started healthy. Where step 1 said the pause, say `tod resume`, to `paused=no`. Then the scope's
-next report is written, or its `settled_billionths` stands above its settled and reserved figures of step 1 together.
-The word ended the former alert; at a new one take step 1. A denied task is claimed again by itself. One claimed 8 times
-or more behind its last step rests first, at most 160 minutes behind its last lease's end, and `tod status` lists it as
-`alert kind=restarts subject=<task id>`: wait for it.
+At a healthy start say `tod resume` where step 1 said the pause, good at `paused=no`: a start does not end a pause.
+Good end: the scope's next report is written, or its `settled_billionths` stands above its settled and reserved figures
+of step 1 together. The word ended the former alert; at a new one take step 1. A denied task is claimed again by itself.
+One claimed 8 times or more behind its last step rests first, at most 160 minutes behind its last lease's end, and
+`tod status` lists it as `alert kind=restarts subject=<task id>`: wait for it. Where `tod status` reads `paused=yes`,
+the wait is the pause and not that rest.
 
 ## What the word does not do, and what was measured
 
 It moves no cap of a running service, lowers no spend and takes no project out. A copy of `<data>` taken ahead of it
-holds the former cap. This page alone was played twice at `59bb48cef745` on one host, with sessions in units, a made
-provider and a made client for the front: a project denied behind two cut calls came back, once behind a new root's cap,
-and the other's records stood. Not played: the pause (played for a deploy), resume, reload, way back, refused commit.
+holds the former cap. Each play was on one host at `59bb48cef745`, with sessions in units, a made provider and a made
+client for the front. By this page alone, twice: a project denied behind two cut calls came back, once behind a new
+root's cap, and the other's records stood. Then twice with a call of the other project in flight. The stop with no pause
+charged it a whole reservation. The stop behind the pause and its sign charged none, the word was written on the paused
+root, and no session ran behind the healthy start until `tod resume`; then both tasks were done. Not played: the words
+of this page since that head, the reload, the way back from a wrong cap, the refused commit.

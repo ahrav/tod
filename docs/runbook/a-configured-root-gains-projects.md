@@ -24,10 +24,11 @@ what to do at any other end, in a new shell and where the host restarted.
 
 ## 1. What no word undoes
 
-A project's name and its share stand for the life of the root: no word and no page takes a project off it, renames it or
-changes its share. A mistyped name that passes the form is a project for good, and so is a share of 3 where
-3,000,000,000 was meant. Such a project keeps one of the root's 8 places and its share of `<cap>`, which no later entry
-can use. The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
+A project's name stands for the life of the root: no word and no page takes a project off it or renames it. A mistyped
+name that passes the form is a project for good, and keeps one of the root's 8 places. A project's share moves by
+`a-scope-at-its-cap.md` alone, so a share of 3 where 3,000,000,000 was meant is raised there. A share can be lowered to
+the project's spend with its reserved sum, and to no less than 1: what it gives up of `<cap>` is free for a later entry.
+The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
 other project all work since, and each later gain. The root of two then stands moved beside `data`. An earlier build is
 no way back: one of form level 3 with no projects refuses such a root at its start, `status` and `replace-spool` with
 `the store holds another count of source cursors than one`, and opens it at `pause`, `resume` and `cancel`. One of form
