@@ -40,13 +40,14 @@ use crate::ports::{
     PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
+use crate::roles::operator::moved;
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify, passed_unknowns};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, lease_floor, opens, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, watched, woke,
 };
 use crate::world::World;
 
@@ -93,8 +94,11 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
-    /// `rungs` records each ladder `ScopeId` that this flight reads as the sole row key of a `Reading`.
-    rungs: BTreeSet<ScopeId>,
+    /// `first_reads` holds each `Key` that `credits` in `Run::reading` accepted as the sole row key of a `Reading`.
+    first_reads: BTreeSet<Key>,
+    /// `refused` counts the port calls of a `Bind` or a `Dispatch` that started in the liveness phase while
+    /// `stands_moved` returned `true`. An applied commit of the verb sets `refused` to `None`.
+    refused: Option<u32>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -284,9 +288,14 @@ struct Core {
     /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
-    /// `rung_credit` counts the inserts into each flight's `rungs`, up to `PASS_CREDIT`. `Run::fail_at_bound` adds
+    /// `rung_credit` counts the inserts into each flight's `first_reads`, up to `PASS_CREDIT`: a ladder rung's key and,
+    /// when `over_bound` holds for the flight's verb, the `Key::Operation` of the sole row in an `Asked::Row` reading.
+    /// `Run::fail_at_bound` adds
     /// `rung_credit` to the run's cap; the liveness phase retains its own bound.
     rung_credit: u32,
+    /// `refused_calls` accumulates `Flight::refused` from flights that `end` removes, treating `None` as zero and
+    /// saturating at `u32::MAX`.
+    refused_calls: u32,
     passed_claims: [BTreeMap<TaskId, u32>; 2],
     /// `late_first[phase]` holds each task whose first claim in `passed_claims[phase]` was counted with `claiming_pass` false.
     late_first: [BTreeSet<TaskId>; 2],
@@ -400,6 +409,11 @@ impl Core {
     fn sum_credit(&mut self, phase: usize) {
         let landed = self.landed_credit[phase].min(PASS_CREDIT);
         self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
+    }
+
+    fn refused(&self) -> u32 {
+        let flights = self.flights.values().filter_map(|flight| flight.refused);
+        flights.fold(self.refused_calls, u32::saturating_add)
     }
 
     fn most_admitted(&self, phase: usize, task: TaskId) -> u32 {
@@ -669,6 +683,7 @@ fn launch(
         landed_credit: [0; 2],
         passed_credit: [0; 2],
         rung_credit: 0,
+        refused_calls: 0,
         passed_claims: Default::default(),
         late_first: Default::default(),
         guarded: [None; 2],
@@ -776,7 +791,13 @@ impl Run {
     fn phase_bound(&self, core: &Core) -> u32 {
         let tasked = !self.expected.tasks.is_empty();
         let bound = core.intake_cost.bound(self.planned_bound, tasked);
-        bound.saturating_add(core.credit[1])
+        bound.saturating_add(core.credit[1].saturating_add(core.refused()))
+    }
+
+    fn stands_moved(&self) -> bool {
+        let to = &self.world.fixture().destinations;
+        let stands = |row: &Record| matches!(row, Record::Scope(scope) if moved(scope, to));
+        self.scan(RecordKind::Scope).iter().any(stands)
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -825,6 +846,7 @@ impl Run {
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
+            let refused = core.refused();
             let planned = self.planned_bound;
             let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
             clipped[0] = false;
@@ -838,7 +860,7 @@ impl Run {
                     " {planned} planned, {intake} for the intake of its arrivals and {liveness} for the passes of its workers,"
                 ),
                 (false, _) => {
-                    let rest = bound.saturating_sub(liveness);
+                    let rest = bound.saturating_sub(liveness).saturating_sub(refused);
                     let term = if rest == planned {
                         "planned"
                     } else {
@@ -847,8 +869,14 @@ impl Run {
                     format!(" {rest} {term} and {liveness} for the passes of its workers,")
                 }
             };
+            let clause = match refused {
+                0 => String::new(),
+                calls => format!(
+                    "; the bound holds {calls} port calls of binds and dispatches that applied no commit while a scope row stood paused or narrowed"
+                ),
+            };
             format!(
-                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
+                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one{clause}"
             )
         } else {
             return false;
@@ -1770,14 +1798,20 @@ impl Engine for Run {
         let mut held = core.windows.get_mut(&slot).into_iter().flatten();
         let held = held.find(|held| held.ground.stage() == Stage::Size);
         let sought = core.sought.get_mut(&slot);
-        if held.is_none() && sought.is_none() && ladders.is_empty() {
+        let over = over_bound(&flight.mark.verb);
+        if held.is_none() && sought.is_none() && ladders.is_empty() && !over {
             return;
         }
         let reading = read();
         // A `Reading` with a single `Key::Scope` row identifies a `get` on that scope.
-        if let [(Key::Scope(scope), _)] = reading.rows.as_slice()
-            && ladders.iter().any(|rungs| rungs.contains(scope))
-            && flight.rungs.insert(*scope)
+        let credits = |key: &Key| match key {
+            Key::Scope(scope) => ladders.iter().any(|rungs| rungs.contains(scope)),
+            Key::Operation(_) => over && reading.asked == crate::ports::Asked::Row,
+            _ => false,
+        };
+        if let [(key, _)] = reading.rows.as_slice()
+            && credits(key)
+            && flight.first_reads.insert(key.clone())
         {
             core.rung_credit = PASS_CREDIT.min(core.rung_credit + 1);
         }
@@ -1895,6 +1929,9 @@ impl Engine for Run {
             core.calls[at] = core.calls[at].saturating_add(1);
             let phase = core.phase_index();
             core.spent[phase] = core.spent[phase].saturating_add(1);
+            if let Some(flight) = core.flights.get_mut(&slot) {
+                flight.refused = flight.refused.map(|calls| calls.saturating_add(1));
+            }
             if bounded {
                 // Once the fault phase's spent and silent counts total at least FAULT_BOUND, each fault-phase
                 // call still counts against the budget and receives Answer::PLAIN.
@@ -2222,6 +2259,9 @@ impl Engine for Run {
                 return;
             };
             flight.has_applied |= applied;
+            if applied {
+                flight.refused = None;
+            }
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
             let mut sent = false;
             if applied
@@ -2350,6 +2390,9 @@ impl Engine for Run {
             }
             _ => false,
         };
+        let refused = matches!(verb, Verb::Bind(_) | Verb::Dispatch(_))
+            && self.in_liveness()
+            && self.stands_moved();
         let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
             let state = self.world.snapshot();
             let judged = self.world.judged().is_some();
@@ -2389,7 +2432,8 @@ impl Engine for Run {
             backlog: 0,
             marked: None,
             completion_pending,
-            rungs: BTreeSet::new(),
+            first_reads: BTreeSet::new(),
+            refused: refused.then_some(0),
         };
         core.flights.insert(slot, flight);
     }
@@ -2423,6 +2467,8 @@ impl Engine for Run {
                 core.probed_failures = core.probed_failures.wrapping_add(1);
             }
             let flight = core.flights.remove(&slot);
+            let refused = flight.as_ref().and_then(|flight| flight.refused);
+            core.refused_calls = core.refused_calls.saturating_add(refused.unwrap_or(0));
             core.acks.ended(slot);
             if core
                 .stale
