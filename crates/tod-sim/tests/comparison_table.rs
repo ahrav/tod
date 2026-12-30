@@ -1263,12 +1263,16 @@ mod comparison {
         let events = part.manifest.events.iter();
         let sound = events.filter(|event| event.malformed.is_none());
         let sent = |event: &Event| ContentHash::of(enveloped(event).as_bytes());
-        let mut owed: BTreeSet<_> = sound.map(|event| (&*event.case, sent(event))).collect();
+        let owed = sound.map(|event| ("triage", &*event.case, sent(event)));
+        let mut owed: BTreeSet<_> = owed.collect();
+        let is_of = |id, row: &Stored| matches!(row, Stored::Task(task) if task.id == id);
+        let stands = |id| tasks.iter().any(|row| is_of(id, row.record()));
         for row in &rows {
             if let Stored::Event(event) = row.record()
-                && event.task.is_some()
+                && event.task.is_some_and(stands)
             {
-                owed.remove(&(event.delivery_id.key().as_str(), event.payload_hash));
+                let (source, key) = (event.delivery_id.source(), event.delivery_id.key());
+                owed.remove(&(source.as_str(), key.as_str(), event.payload_hash));
             }
         }
         Ok(ended && owed.is_empty())
@@ -1375,6 +1379,23 @@ tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elap
                 "{absent} {loose} {state:?}"
             );
         }
+        let [first, last] = [0, 43].map(|index| arrived(&dev, &dev.manifest.events[index]));
+        for (absent, source, task, whole) in [
+            ("dev-0044", "triage", 2, true),
+            ("dev-0044", "triage", 9, false),
+            ("", "other", 2, false),
+        ] {
+            let store = InMemoryRecordStore::new();
+            lay_pass(&store, &dev, absent, "dev-0044", Done);
+            let mut row = last.clone();
+            row.id = kept::EventId::mint(first.created_at, 6).expect("an id");
+            let source = kept::SourceId::new(source).expect("a name");
+            row.delivery_id = kept::DeliveryId::new(source, row.delivery_id.key().clone());
+            row.task = kept::TaskId::mint(first.created_at, task);
+            let row = Transaction::new().put(Stored::Event(row), Expect::Absent);
+            store.commit(row).expect("the row stands");
+            assert_eq!(completed(&dev, &store), Ok(whole), "{absent} {task}");
+        }
         let store = InMemoryRecordStore::new();
         lay_pass(&store, &self::dev(), "", "", Done);
         let read = [self::dev(), part(&development())].map(|part| completed(&part, &store));
@@ -1439,12 +1460,13 @@ tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elap
         assert_ne!(own, other, "the 16th piece is the value of arrivals");
         let values = ["pass", "part", "freeze"].map(|name| scratch.join(name));
         let mut own = Command::new(env::current_exe().expect("the test binary"));
-        own.args("--exact comparison::the_records_of_a_pass --show-output".split(' '));
+        let name = "comparison::the_records_of_a_pass";
+        own.args(["--exact", name, "--show-output"]);
         own.env_clear().envs(iter::zip(PASS, values));
         let own = own.output().expect("the test binary runs");
         let shown = String::from_utf8(own.stdout).expect("a text");
-        let lines = shown.lines().filter(|line| line.starts_with("tod-"));
-        assert!(own.status.success() && lines.eq(pass.lines()), "{shown}");
+        let whole = format!("\n---- {name} stdout ----\n{pass}\n\n\nsuccesses:\n");
+        assert!(own.status.success() && shown.contains(&whole), "{shown}");
         write("copy/reports.json", b"{");
         let by = "TOD_PASS_PART by TOD_PASS_FREEZE";
         for (values, name, word) in [
