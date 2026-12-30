@@ -304,9 +304,22 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
     count. The pages that the volume lacks are then lost, and a whole copy is the way back. In the run the next status word
     was refused by `cover`.
 
-  Both were read at 100 and at 132 bytes on files laid by hand, with the status word of this build and with that of its base.
-  The engine itself gives the index 3 bytes or a multiple of 4,096 (`sqlite3.c` 45556, 45836). Whether a volume leaves
-  another length was not read.
+  So on a root with an index of 100 to 132 bytes no word and no start is safe until that index file is taken away with no
+  process on it.
+
+  The lengths were laid by hand, beside the lock, over a main file that lacks every page of the copy. The status word of this
+  build ended so, one run each:
+
+  | Bytes of the index | With frames behind the copy | With none |
+  |---|---|---|
+  | 0 and 3 | status 0, every payload read | not run |
+  | 96 | the refusal at the level; once the process had ended, status 0 and every payload | the same |
+  | 100 and 132, and 131 with frames | the refusal at the level, then the one by `index`; with the index away, status 0 and every payload | status 0, payloads lost |
+  | 135 | the refusal at the level; once the process had ended, status 0 and every payload | the refusal of a first use over the word; once the process had ended, status 0 and every payload |
+
+  The status word of the base ended the same at 96, 100 and 132 bytes. At 135, where the word's low byte stands, it ended as
+  at 132, since it knows no word. The engine itself gives the index 3 bytes or a multiple of 4,096 (`sqlite3.c` 45556,
+  45836), and nothing else that writes this file gives it a length between. Whether a volume leaves one was not read.
 - **The stop.** Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the
   earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once. Where frames were committed
   behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file.

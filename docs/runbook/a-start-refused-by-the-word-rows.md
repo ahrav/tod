@@ -31,11 +31,13 @@ until the copy is laid.
 `<data>/blobs/<compartment>.db`, and the start or the word ahead of it ended with
 `stores: <data>/blobs: the blob of no bytes does not read back: unavailable: the compartment's file: set the synchronous level failed: other error, code 1`.
 Such a root is no root for the whole copy of step 6: its log holds every frame, and the copy would throw away what the
-root holds. A process held that compartment's index, `<data>/blobs/<compartment>.db-shm`, which had lost its end at a loss
-of power (`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). The way
-out, read on files laid by hand and not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights
-`fuser -v "<the path of that index>"` names the process: end it. Then take that one index file away, and no other file, and
-run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
+root holds. A process held the engine's shared lock on that compartment's index, `<data>/blobs/<compartment>.db-shm`, which
+had lost its end at a loss of power
+(`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
+start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
+not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
+names each process that has the index open, the one with the lock among them: end each. Then take that one index file away,
+and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
 
 **Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
 hides a pass that the volume lost, and the root needs the whole copy.
