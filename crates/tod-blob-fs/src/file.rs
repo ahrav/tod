@@ -110,6 +110,8 @@ impl FsBlobStore {
     /// checks, so from there on the close's
     /// checkpoint writes whole pages alone, and from the synchronous level on `synchronous` and
     /// `read_uncommitted` are set too.
+    /// Under `Durability::Full`, `Compartment::drop` requests `NO_CHECKPOINT_ON_CLOSE = true` regardless of the caller's
+    /// setting if `slices.is_some()`, `word() != Some(0)`, or `is_long(&self.connection)`.
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes
     /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes,
     /// the file's length, the engine files and their link counts before the engine opens the file. A
@@ -873,6 +875,11 @@ impl Share {
     pub(crate) fn log_length(&self) -> u64 {
         let end = self.1.as_ref().map(|mut log| log.seek(SeekFrom::End(0)));
         end.and_then(Result::ok).unwrap_or(0)
+    }
+
+    pub(crate) fn beside_another(&self) -> bool {
+        let another = |index: &Index| index.file == self.0 && index.shares > 1;
+        indexes().iter().any(another)
     }
 
     /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached

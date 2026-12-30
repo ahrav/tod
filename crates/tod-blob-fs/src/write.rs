@@ -248,7 +248,8 @@ impl FsBlobStore {
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
         let named = sidecar(&path, "-shm");
         let word = || entry.share.as_ref()?.word(&named, None);
-        if held && word().is_some_and(|word| word > 0) {
+        let found = held.then(&word).flatten();
+        if found > Some(0) {
             if entry.close.is_none() {
                 let setting = entry.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
                 entry.close = Some(setting.map_err(|error| write_failure(EMPTY, &error, false))?);
@@ -267,6 +268,7 @@ impl FsBlobStore {
             };
             let written = rewrite(&entry.connection, &log, index, sync, failed);
             written.and_then(|()| match uncopied >= LONG {
+                _ if word() != found => Err(busy(EMPTY).usable()),
                 true => Ok(()),
                 false => empty(&mut entry.connection, entry.wait),
             })

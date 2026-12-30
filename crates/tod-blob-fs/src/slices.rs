@@ -11,16 +11,17 @@ use rusqlite::Connection;
 use tod_core::port_error::PortErrorKind;
 
 use crate::error::{Failure, Fault};
-use crate::file::{open_file, sidecar};
+use crate::file::{Share, open_file, sidecar};
 use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, is_long, pass};
 use crate::{Compartment, Durability, FsBlobStore, ReadRange, SyncRange};
 
 /// At 512 bytes per page, `LONG` pages total 2 MiB.
+/// `is_long` returns `true` when `answer(connection, NOOP)` returns `Ok((0, frames, mark))` with `frames - mark >= LONG`.
 pub const LONG: i64 = 4_096;
 /// With `Durability::Full`, `write` uses `AGAIN` as `long` when `entry.slices` is `Some` and `self.slice(entry)?` returns
 /// `false`.
 pub(crate) const AGAIN: i64 = 1_024;
-pub(crate) const RANGE: u64 = 1 << 18;
+pub const RANGE: u64 = 1 << 18;
 pub(crate) const SLICE: Duration = Duration::from_millis(10);
 
 pub(crate) struct Slices {
@@ -161,9 +162,12 @@ impl Compartment {
 
 impl Drop for Compartment {
     fn drop(&mut self) {
+        if self.share.as_ref().is_some_and(Share::beside_another) {
+            drop(self.settled(PortErrorKind::Unavailable));
+        }
         let index = sidecar(&self.path, "-shm");
         let word = || self.share.as_ref()?.word(&index, None);
-        let owed = || self.slices.is_some() || word() > Some(0) || is_long(&self.connection);
+        let owed = || self.slices.is_some() || word() != Some(0) || is_long(&self.connection);
         if self.durability == Durability::Full && owed() {
             drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }

@@ -373,7 +373,7 @@ mod readback {
     use std::collections::BTreeSet;
     use std::ops::Range;
 
-    use tod_blob_fs::{LONG_LOG, ReadRange, is_compartment_file};
+    use tod_blob_fs::{LONG_LOG, LONGEST_PIECE, ReadRange, is_compartment_file};
 
     const LOG_HEADER: usize = 32;
     /// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
@@ -382,7 +382,7 @@ mod readback {
     const BLOCK: u64 = 4_096;
     /// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
     const GAP: u64 = 16;
-    const CUT_BLOCKS: u64 = (256 << 10) / BLOCK;
+    const CUT_BLOCKS: u64 = LONGEST_PIECE / BLOCK;
 
     pub(crate) fn read_named_blocks(
         mains: &[PathBuf],

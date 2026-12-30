@@ -149,8 +149,8 @@
 //! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
 //! A long pass copies the log frames at `synchronous=OFF`. An index word records whether a log copy is awaiting sync.
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
-//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
-//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, the index word exceeds zero, or `is_long` reports at least `LONG` uncopied WAL frames.
+//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `word()` still equals `found`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `word()` differs from `Some(0)`, or `is_long` reports at least `LONG` uncopied WAL frames.
 //! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
@@ -268,7 +268,7 @@ use rusqlite::Connection;
 use tod_core::records::CompartmentId;
 
 pub use error::{ErrorClass, Fault, OpenError};
-pub use slices::LONG as LONG_LOG;
+pub use slices::{LONG as LONG_LOG, RANGE as LONGEST_PIECE};
 
 /// How a store syncs a put, fixed at `create` in the marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +291,8 @@ impl Durability {
 /// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
 
+/// The arguments of a `ReadRange` function are the file, the range's byte offset and its byte length. `read_pieces`
+/// ignores the returned count, so a short read at the file's end consumes the piece.
 pub type ReadRange = fn(&File, u64, u64) -> std::io::Result<u64>;
 
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment

@@ -31,7 +31,10 @@ until the copy is laid.
 
 - A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
-  `crates/tod-blob-fs/src/write.rs`).
+  `crates/tod-blob-fs/src/write.rs`). Behind two power cuts inside two puts over a long log, this line can stand on a root
+  that lost no answered put (laid from files, not played;
+  `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`, "The limits"). The copy aside
+  keeps the root whole. Lay no older copy over it on this line alone.
 - A service that came up ends with
   `tod serve: stores: <data>/blobs: find no whole commit behind a frame that fails failed: other error, code 0`
   (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
