@@ -536,7 +536,7 @@ fn a_first_use_that_finds_the_word_gives_up_nothing_and_writes_nothing() {
         assert_eq!(answer, if fails.is_empty() { Ok(()) } else { failed });
         FAILS.set("");
         if fails.is_empty() {
-            case.closes_unsynced();
+            case.closes_unsynced(adopts);
         } else {
             let beside = case.opened_beside(at());
             drop(case.store.take());
@@ -1435,11 +1435,17 @@ impl Case {
         (turns, ran)
     }
 
-    fn closes_unsynced(&mut self) {
-        FAILS.set("sync");
+    fn closes_unsynced(&mut self, shares: bool) {
+        let laid = bytes(&self.main);
+        calls();
+        FAILS.set(if shares { "sync" } else { "" });
         drop(self.store.take());
         FAILS.set("");
+        let failed = [main_synced(false)];
+        let ran = &failed[..usize::from(shares)];
+        assert_eq!(calls(), ran, "a close beside another handle: {shares}");
         assert_eq!(self.stand().word, 1, "the close");
+        assert!(bytes(&self.main) == laid, "the log and every other byte");
     }
 
     fn get(&self) -> Result<(), PortError> {
@@ -1562,7 +1568,7 @@ fn a_close_beside_another_handle_syncs_its_copy_ahead_of_that_handles_next_commi
 #[test]
 fn a_close_that_cannot_read_the_word_leaves_the_log() {
     let (mut case, beside) = Case::beside("close_unread_word");
-    case.closes_unsynced();
+    case.closes_unsynced(true);
     let laid = bytes(&case.main);
     let link = sidecar(&case.main, "-link");
     fs::hard_link(sidecar(&case.main, "-shm"), &link).expect("a second name of the index");
@@ -1575,7 +1581,7 @@ fn a_close_that_cannot_read_the_word_leaves_the_log() {
 #[test]
 fn a_handle_that_closes_last_behind_the_unsynced_copy_of_another_leaves_the_log() {
     let (mut case, beside) = Case::beside("close_beside");
-    case.closes_unsynced();
+    case.closes_unsynced(true);
     let laid = bytes(&case.main);
     drop(beside);
     assert!(bytes(&case.main) == laid, "behind the last close");
@@ -1621,7 +1627,7 @@ fn each_other_road_that_closes_a_handle_leaves_the_log() {
         assert!(i64::from(stand.frames) >= LONG, "{name}: {stand:?}");
         let laid = bytes(&case.main);
         if adopted.is_some() {
-            case.closes_unsynced();
+            case.closes_unsynced(true);
             case.store = adopted;
             let refused = Err((PortErrorKind::Unavailable, HELD.to_owned()));
             assert_eq!(case.put(100), refused, "{name}: the word stands");
@@ -2179,6 +2185,45 @@ fn a_round_whose_count_fails_keeps_the_longer_cut() {
             "round {round}: {next} frames"
         );
     }
+    let copied = case.stand();
+    assert!(copied.unsynced(), "{copied:?}");
+    assert!((bound..bound / 4 * 7).contains(&copied.log), "{copied:?}");
+    let ran = case.ran(100);
+    assert!(slices(&ran), "no pass at the bound: {ran:?}");
+    case.reads_all();
+}
+
+#[test]
+fn a_short_round_whose_count_fails_at_its_settle_keeps_the_longer_cut() {
+    let (mut case, bound) = Case::used("cut_unsettled", 3_000_000, &[]);
+    assert!(copies(&case.ran(100)), "the first copy");
+    let round = |case: &mut Case| {
+        let mark = case.stand().mark;
+        let first = case.ran(600_000);
+        let (_, ran) = case.sliced(first, |stand| stand.mark == mark);
+        let next = i64::from(case.stand().mark - mark);
+        assert!((AGAIN..LONG).contains(&next), "{next} frames");
+        ran
+    };
+    round(&mut case);
+    let mut passes = full(&case.main);
+    case.hook(move |context: AuthContext<'_>| {
+        let counts = AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("NOOP"),
+        };
+        let settles = CALLS.with_borrow(|calls| calls.last() == Some(&main_synced(false)));
+        if context.action == counts && settles {
+            asked(context);
+            return Authorization::Deny;
+        }
+        passes(context)
+    });
+    let ran = round(&mut case);
+    let (_, ended) = ran.split_at(ran.len() - 3);
+    let denied = [main_synced(false), Call::Asked];
+    assert_eq!(ended[..2], denied, "the count at the settle");
+    assert!(copies(&ended[2..]), "the next copy: {ran:?}");
     let copied = case.stand();
     assert!(copied.unsynced(), "{copied:?}");
     assert!((bound..bound / 4 * 7).contains(&copied.log), "{copied:?}");

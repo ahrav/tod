@@ -123,7 +123,7 @@
 //! point is the engine's one sync of the log at that commit, for a transaction that writes a row; if another
 //! connection commits every payload the probe missed before the batch acquires the write lock, that connection's
 //! commit sync makes those rows durable. Beside the commit's sync stand the header's sync of a log that restarts, the
-//! syncs of a `pass` in `copy` or when `length >= bound` and, at a connection's first sync of its log, the engine's sync of the
+//! syncs of a `pass` in `copy` or when `length >= cut` and, at a connection's first sync of its log, the engine's sync of the
 //! root; frames that the connection spills into the log ahead of the commit, where the batch outgrows its page
 //! cache and its cache spill is on, carry no commit mark, and that one sync covers them. Each failure takes the
 //! class, the quarantine and the fault of a put's step, and a failed step rolls back a transaction that is still

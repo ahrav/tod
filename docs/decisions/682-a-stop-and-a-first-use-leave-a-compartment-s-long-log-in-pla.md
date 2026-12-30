@@ -417,6 +417,8 @@ too.
   one, which opens ahead of it, reads neither, and a put into the second reads both.
 - `a_round_whose_count_fails_keeps_the_longer_cut`: behind a first use the engine's count is denied as two short rounds begin.
   Behind the settle of the first one a put past the lowered bound runs a slice and no pass.
+- `a_short_round_whose_count_fails_at_its_settle_...`: the count is denied behind the sync that settles a round of under 4,096
+  frames. A put past the lowered bound then runs a slice and no pass.
 - `the_longer_cut_ends_with_the_handle_...`: a peer empties the log behind a first use of a long one, and the next handle runs
   its pass at the lowered bound.
 - `the_longer_cut_of_one_compartment_...`: beside a compartment under the longer cut, a second one of the same handle runs its
@@ -453,7 +455,9 @@ Five cases of entry 677 say that a close syncs nothing behind a failure. A close
 held that no more. Each now closes the failed handle beside a second one, where a sync that the failure left armed would run and
 clear the word. The first three also close it alone, as before. They are `a_failure_quarantines_and_no_later_sync_...`,
 `a_whole_copy_that_answers_held_or_busy_...`, `a_page_that_writeback_lost_...`, `a_failed_compartment_leaves_the_sync_...` and
-`a_first_use_that_finds_the_word_...`. Each assertion of theirs stands.
+`a_first_use_that_finds_the_word_...`. One assertion of theirs turned, in the last of the five: the word behind the close of a
+handle that is alone read 0 and now reads 1. Its leg of the adopted connection reads 1 too, behind the sync that the case lets
+fail. Each other assertion of theirs stands.
 
 ## The limits
 
@@ -533,7 +537,7 @@ clear the word. The first three also close it alone, as before. They are `a_fail
   or removes it with no sync of the main file, as entry 677 says behind a kill in a slice. It can also make a whole copy and
   end in one of three gaps of a handle here: between a close's test and the close, between a first use's second reading of the
   word and its pass, and between the reading and the pass of a put from half the bound on. The log then leaves with no sync of
-  the sync of the main file. A handle of this crate in another process counts as such a process: the look of a close sees the handles of
+  the main file. A handle of this crate in another process counts as such a process: the look of a close sees the handles of
   its own process alone. A handle of the same process that copies there holds its read, and its close sees the first handle.
 - **A connection of this process that no handle holds** counts for a close as a process from outside. It is one that a caller
   opened for itself, or for `adopt` until that call. Behind a close that is alone among the crate's handles, with slices left, its
@@ -553,6 +557,8 @@ clear the word. The first three also close it alone, as before. They are `a_fail
   log that its first use left, until a count, a pass or a settle of its own ends it, or the handle closes. A new log can then grow to
   448 MiB in the place of 256. The pieces of the old log are then read for no gain, and the count of a first use can be of a log
   that was copied right behind its `ROLLBACK`. No answered put is lost. It takes a second handle or a process from outside.
+- **A commit between a whole pass and the look behind it.** Where a second handle commits a few frames there, again and again,
+  the longer cut outlives that pass, and 448 MiB stays its end.
 - **Two handles of the process on one file.** Where the sync of a close fails, or a range or a sync failed ahead of it, the
   word stays at 1. The next commit of the other handle can then start the log anew, and the pass of its first use can cut the
   log in the gap behind the second reading, as on the build before. A handle that opens
