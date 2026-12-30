@@ -2,7 +2,7 @@
 //! `labels.json`.
 
 macro_rules! words {
-    ($name:ident { $($value:ident),+ }) => {
+    ($name:ident: $($value:ident),+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum $name {

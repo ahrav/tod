@@ -51,7 +51,6 @@ pub struct Manifest {
     pub part: PartWord,
     pub events: Vec<Event>,
     pub quiet: Vec<Window>,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub shift_ms: Option<u64>,
     #[serde(default)]
     cases: String,
@@ -59,7 +58,7 @@ pub struct Manifest {
     files: Vec<Listed>,
 }
 
-words!(PartWord { Dev, Holdout });
+words!(PartWord: Dev, Holdout);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,8 +72,6 @@ pub struct Event {
     pub malformed: Option<bool>,
     #[serde(skip)]
     pub(super) body: String,
-    #[serde(skip)]
-    pub evidence: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -101,10 +98,12 @@ pub struct Freeze {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Part {
     pub digest: String,
     pub manifest: Manifest,
     pub labels: Labels,
+    pub evidence: Files,
     pub freeze: Option<Freeze>,
 }
 
@@ -154,7 +153,7 @@ impl Manifest {
         let prefix = if holdout { "hold" } else { "dev" };
         for (event, number) in manifest.events.iter_mut().zip(1..) {
             let id = format!("{prefix}-{number:04}");
-            rule(event.case == id, "form", &id)?;
+            rule(event.case == id && number < 10_000, "form", &id)?;
             event.body = event.framed().ok_or_else(|| refusal("form", &id))?;
         }
         let ordered = manifest.events.is_sorted_by_key(|event| event.at_ms);
@@ -163,46 +162,48 @@ impl Manifest {
     }
 
     fn listing(&self, files: &Files) -> BTreeMap<String, String> {
-        let mut paths = vec![LABELS.to_owned()];
+        let mut hashes = BTreeMap::new();
+        let mut list = |path: String| hashes.insert(path.clone(), digest(text(files, &path)));
+        list(LABELS.to_owned());
         for event in &self.events {
-            paths.push(format!("cases/{}.json", event.case));
+            list(format!("cases/{}.json", event.case));
             if event.malformed.is_none() {
-                paths.push(format!("evidence/{}.txt", event.case));
+                list(format!("evidence/{}.txt", event.case));
             }
         }
-        let hashes = paths.iter().map(|path| digest(text(files, path)));
-        let hashes: Vec<_> = hashes.collect();
-        iter::zip(paths, hashes).collect()
+        hashes
     }
 
     fn covers(&self, files: &Files) -> Result<(), Refusal> {
-        let held = self.listing(files);
-        rule(self.files.len() == held.len(), "files", MANIFEST)?;
-        for (listed, (path, hash)) in iter::zip(&self.files, &held) {
-            rule(listed.path == *path, "files", &listed.path)?;
+        let hashes = self.listing(files);
+        let listed = self.files.iter().map(|file| &file.path);
+        rule(listed.eq(hashes.keys()), "files", MANIFEST)?;
+        for (listed, (path, hash)) in iter::zip(&self.files, &hashes) {
             rule(listed.hash == *hash, "moved", path)?;
         }
         for path in files.keys() {
             let own = [MANIFEST, "README.md"].contains(&path.as_str());
-            rule(own || held.contains_key(path), "stray", path)?;
+            rule(own || hashes.contains_key(path), "stray", path)?;
         }
         Ok(())
     }
 }
 
 pub fn read(files: &Files, beside: Option<(&Part, &[u8])>) -> Result<Part, Refusal> {
-    let mut manifest = Manifest::read(files)?;
+    let manifest = Manifest::read(files)?;
     manifest.covers(files)?;
     let labels = Labels::read(text(files, LABELS), &manifest.events)?;
     controls(&manifest, &labels)?;
-    for event in &mut manifest.events {
+    let mut evidence = Files::new();
+    for event in &manifest.events {
         if let (Some(sim_case), Some(failure)) = (&event.sim_case, &event.failure) {
             let first = format!("tod-sim: case {sim_case} failed at seed {}", event.seed);
             let opening = format!("{first}\nfailure: {failure}: ");
-            let text = text(files, &format!("evidence/{}.txt", event.case));
-            let holds = text.starts_with(opening.as_bytes()) && text.len() <= LIMITS.text;
-            rule(holds, "evidence", &event.case)?;
-            event.evidence = text.to_vec();
+            let named = opening.lines().count() == 2 && !failure.contains(": ");
+            let held = text(files, &format!("evidence/{}.txt", event.case));
+            let opens = held.starts_with(opening.as_bytes()) && held.len() <= LIMITS.text;
+            rule(named && opens, "evidence", &event.case)?;
+            evidence.insert(event.case.clone(), held.to_vec());
         }
     }
     let cases = derived(&manifest, &labels)?;
@@ -217,6 +218,7 @@ pub fn read(files: &Files, beside: Option<(&Part, &[u8])>) -> Result<Part, Refus
         digest: digest(text(files, MANIFEST)),
         manifest,
         labels,
+        evidence,
         freeze: None,
     };
     match beside {
@@ -230,18 +232,18 @@ fn derived(manifest: &Manifest, labels: &Labels) -> Result<CaseSet, Refusal> {
     let dev = manifest.part == PartWord::Dev;
     let split = if dev { Split::Dev } else { Split::Holdout };
     let mut cases = Vec::new();
-    for (place, (event, label)) in iter::zip(&manifest.events, &labels.events).enumerate() {
-        let word = match (&label.defect, label.first) {
+    for (index, (event, labelled)) in iter::zip(&manifest.events, &labels.events).enumerate() {
+        let label = match (&labelled.defect, labelled.first) {
             (None, _) => Label::Quiet,
-            (_, true) => Label::Distinct,
-            (_, false) => Label::Duplicate,
+            (Some(_), true) => Label::Distinct,
+            (Some(_), false) => Label::Duplicate,
         };
-        let earlier = manifest.events[..place].iter();
+        let earlier = manifest.events[..index].iter();
         let alike = earlier.filter(|earlier| earlier.body == event.body);
         let envelopes = iter::once(event).chain(alike).map(Event::envelope);
         let inputs = envelopes.map(|text| (digest(text.as_bytes()), Some(text.into_bytes())));
         let case = CaseId::new(&event.case)
-            .and_then(|id| Case::new(id, split, word, "tod", inputs.collect(), None));
+            .and_then(|id| Case::new(id, split, label, "tod", inputs.collect(), None));
         let bounded = case.ok().and_then(|case| LIMITS.read(&render(&case)).ok());
         cases.push(bounded.ok_or_else(|| refusal("case", &event.case))?);
     }
@@ -255,45 +257,53 @@ type Row<'a> = (&'a Event, &'a Labelled);
 fn controls(manifest: &Manifest, labels: &Labels) -> Result<(), Refusal> {
     let rows: Vec<Row<'_>> = iter::zip(&manifest.events, &labels.events).collect();
     let count = |holds: &dyn Fn(Row<'_>) -> bool| rows.iter().filter(|row| holds(**row)).count();
-    let pair = |holds: &dyn Fn(Row<'_>, Row<'_>) -> bool| {
-        count(&|one| count(&|other| holds(one, other)) > 0) > 0
+    let pairs = |holds: &dyn Fn(Row<'_>, Row<'_>) -> bool| -> usize {
+        rows.iter().map(|a| count(&|b| holds(*a, b))).sum()
     };
     let (quiet, defects) = (&manifest.quiet, &labels.defects);
-    let within = |event: &Event| quiet.iter().any(|window| window.holds(event.at_ms));
 
-    let seeds = pair(&|(a, one), (b, other)| {
-        let one_defect = one.defect.is_some() && one.defect == other.defect;
-        one_defect && a.build == b.build && a.seed != b.seed
+    let seeds = pairs(&|(a, of_a), (b, of_b)| {
+        let same_defect = of_a.defect.is_some() && of_a.defect == of_b.defect;
+        same_defect && a.build == b.build && a.seed != b.seed
     });
-    let causes = pair(&|(a, one), (b, other)| {
-        let families = labels.family(one).zip(labels.family(other));
-        let one_text = a.sim_case == b.sim_case && a.failure == b.failure;
-        one_text && families.is_some_and(|(one, other)| one != other)
+    rule(seeds > 0, "no-seeds", MANIFEST)?;
+
+    let causes = pairs(&|(a, of_a), (b, of_b)| {
+        let families = labels.family(of_a).zip(labels.family(of_b));
+        let same_text = a.sim_case == b.sim_case && a.failure == b.failure;
+        same_text && families.is_some_and(|(family_a, family_b)| family_a != family_b)
     });
-    let one_build = |one: &Defect, other: &Defect| {
-        pair(&|(a, of), (b, to)| a.build == b.build && of.names(one) && to.names(other))
+    rule(causes > 0, "no-causes", MANIFEST)?;
+
+    let on_one_build = |one: &Defect, other: &Defect| {
+        pairs(&|(a, of_a), (b, of_b)| a.build == b.build && of_a.names(one) && of_b.names(other))
     };
-    let regression = defects.iter().any(|one| {
-        let mut family = defects.iter().filter(|other| other.family == one.family);
-        family.any(|other| !one_build(one, other))
+    let regression = defects.iter().enumerate().any(|(index, defect)| {
+        let mut ahead = defects[..index].iter();
+        ahead.any(|other| other.family == defect.family && on_one_build(other, defect) == 0)
     });
-    let flakes = count(&|(_, label)| label.made == Some(Made::Flake));
+    rule(regression, "no-regression", MANIFEST)?;
+
+    let flakes = pairs(&|(a, of_a), (b, _)| {
+        of_a.made == Some(Made::Flake) && (a.build == b.build || a.seed == b.seed)
+    });
+    rule(flakes == 1, "no-flake", MANIFEST)?;
     let malformed = count(&|(event, _)| event.malformed.is_some());
+    rule(malformed == 1, "no-malformed", MANIFEST)?;
+
+    let within = |event: &Event| quiet.iter().any(|window| window.holds(event.at_ms));
     let repeats = count(&|(event, label)| within(event) && label.made == Some(Made::Repeat));
     let firsts = count(&|(event, label)| within(event) && label.first);
     let is_empty = |window: &Window| count(&|(event, _)| window.holds(event.at_ms)) == 0;
     let windows = repeats > 0 && firsts == 0 && quiet.iter().any(is_empty);
-    let capped = defects.iter().all(|defect| {
-        let family = Some(defect.family.as_str());
-        count(&|(_, label)| label.made.is_none() && labels.family(label) == family) <= 8
-    });
-    rule(seeds, "no-seeds", MANIFEST)?;
-    rule(causes, "no-causes", MANIFEST)?;
-    rule(regression, "no-regression", MANIFEST)?;
-    rule(flakes == 1, "no-flake", MANIFEST)?;
-    rule(malformed == 1, "no-malformed", MANIFEST)?;
     rule(windows, "no-windows", MANIFEST)?;
-    rule(capped, "no-cap", MANIFEST)
+
+    for Defect { family, .. } in defects {
+        let of_family = |label: &Labelled| labels.family(label) == Some(family.as_str());
+        let unmade = count(&|(_, label)| label.made.is_none() && of_family(label));
+        rule(unmade <= 8, "no-cap", family)?;
+    }
+    Ok(())
 }
 
 fn joined(part: &Part, development: &Part, freeze: &[u8]) -> Result<Freeze, Refusal> {
@@ -305,8 +315,8 @@ fn joined(part: &Part, development: &Part, freeze: &[u8]) -> Result<Freeze, Refu
     rule(hashes, "form", "freeze")?;
     rule(freeze.part == part.digest, "frozen", MANIFEST)?;
     let (ahead, own) = (&development.manifest, &part.manifest);
-    let words = (ahead.part, own.part) == (PartWord::Dev, PartWord::Holdout);
-    rule(words, "part", MANIFEST)?;
+    let parts = (ahead.part, own.part) == (PartWord::Dev, PartWord::Holdout);
+    rule(parts, "part", MANIFEST)?;
     let last = ahead.events.iter().map(|event| event.at_ms).max();
     let first = own.events.iter().map(|event| event.at_ms).min();
     rule(last < first, "time", MANIFEST)?;
@@ -345,7 +355,7 @@ pub fn files(root: &Path) -> io::Result<Files> {
             if kind.is_file() {
                 files.insert(path, fs::read(entry.path())?);
             } else if !(kind.is_dir() && ["cases", "evidence"].contains(&path.as_str())) {
-                files.insert(path, Vec::new());
+                files.insert(path + "/", Vec::new());
             }
         }
     }

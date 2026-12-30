@@ -3,22 +3,31 @@ Area: Eval rig
 
 Ticket 694, the first of the paired comparison of four triage arms (#684). *The set* is the frozen, labeled failures of
 the deterministic simulation that the arms answer. *A part* is one directory of it: the development part, which stands in
-this repository, or the holdout part, which stands outside it. *An event* is one arrival of a part.
-`crates/tod-sim/src/comparison/set.rs` reads a part, and `labels.rs` beside it reads the part's labels.
+this repository, or the holdout part, which stands outside it. *An event* is one arrival of a part. *The companion* is
+`docs/properties/triage-comparison.md` at commit `1237a0799044681028d21ced0600587da7ecea65` of the branch
+`tod/tod-1/shape-127`, which gives the forms in full.
 
 **The ruling.** Open. The decision panel rules on the form below at the ticket's draft, and this paragraph takes the
 ruling with its date. No line lands ahead of it.
 
-**The rule.** `set::read` admits a part whole or returns one `Refusal`: a word for the rule that fails, and the place.
-It fixes one order: a listed file's hash is judged ahead of that file's parse. Where several rules fail, any one of their
-words can come.
+**The rule.** `set::read` of `crates/tod-sim/src/comparison/set.rs` admits a part whole or returns one `Refusal`: a word
+for the rule that fails, and the place. It takes the bytes of the part's files by path. Its second argument, `beside`,
+holds the development part and the bytes of the freeze file, and a holdout part reads with it alone. Two orders are fixed:
+a listed file's hash is judged ahead of that file's parse, and `alone` is judged behind every other rule. Where several
+rules fail, any one of their words can come; the cases assert the word of the present order.
+
+**What a part gives.** `Part` holds the digest, the manifest with its events in order, the labels, each event's evidence
+text by its case id, and the freeze file's hashes. `Event::envelope` gives the bytes of an event's envelope. An event read
+by itself, outside `set::read`, has no envelope yet. `Part` is `#[non_exhaustive]`, so `set::read` makes every part that
+code outside `tod-sim` holds. `set::files` reads a directory into the map that `set::read` takes. It gives an I/O error
+where the directory, its `cases` or its `evidence` does not stand.
 
 ## The dependency
 
 `serde`, with default features off and the features `derive` and `alloc`, becomes a normal dependency of `tod-sim`.
 
-- Reason: four closed JSON forms read through derived types, where a walk by hand takes more lines than the rest of the
-  reader.
+- Reason: three closed JSON forms are read through derived types, and by the ticket's count a walk by hand of each puts
+  the change above its bound of 500 lines.
 - Count: no package is added, by `cargo tree -p tod-sim -e normal`, which lists 22 packages before and behind the change.
   The core and the package `tod` hold `serde` with the same features. The lock file gains one line.
 - Check: `cargo deny check` with the campaign's configuration reads `advisories ok, bans ok, licenses ok, sources ok`.
@@ -47,16 +56,26 @@ bytes of `manifest.json`.
 | `part` | `dev` or `holdout` |
 | `events` | the events in arrival order: `case`, `at_ms`, `build`, `seed` as decimal text, and either `sim_case` and `failure` or `malformed: true` |
 | `quiet` | windows `{from_ms, to_ms}`; a window holds `from_ms <= at_ms < to_ms` |
-| `shift_ms` | a number for the holdout part, `null` for the development part |
+| `shift_ms` | the time of the one change of the families' mix in the holdout part, `null` in the development part |
 | `cases` | the digest of the part's cases as the eval rig's `CaseSet` gives it |
-| `files` | `{path, hash}` for each file but the manifest and the README, in the byte order of the paths |
+| `files` | the list `files` holds `labels.json` and each file that the events require, once, in the byte order of the paths, and no other |
 
-A `case` is `dev-` or `hold-` and four digits that count the events from 0001.
+A `case` is `dev-` or `hold-` and four digits that count the events from 0001. An event's invariant is
+`<sim_case> <failure>`.
 
-**`labels.json`** holds `v`, `defects` (`id`, `family`, `kind` of `own` or `planted`, `severity` of `s1`, `s2` or `s3`, and
-`fix`), `events` (`case`, `defect` or `null`, `first`, `repeat_ok`, and `made` of `repeat`, `flake`, `malformed` or `null`)
-and `agreement` (`agreed`, `third` and `again` for each of `defect`, `family`, `first`, `repeat_ok` and `severity`, with
-`left`).
+**`labels.json`** holds `v`, `defects`, `events` and `agreement`.
+
+- A *family* is one cause, and a *defect* one span of a cause that needs one report. An entry of `defects` holds `id`,
+  `family`, `kind` (`own` or `planted`), `severity` and `fix`, a summary of what the fix changed. `s1` is a broken safety
+  invariant of stored state or of an effect, `s2` a broken liveness property or bound, and `s3` a wrong diagnostic alone.
+- An entry of `events` holds `case`, `defect` or `null`, `first` (the first actionable occurrence of its defect),
+  `repeat_ok` (a second report of the defect at this event is acceptable) and `made`: `repeat`, `flake`, `malformed` or
+  `null`.
+- `agreement` counts how each of `defect`, `family`, `first`, `repeat_ok` and `severity` was decided: by the two first
+  labellers (`agreed`), by a third (`third`) or by three fresh ones (`again`). `left` counts the events that left the part.
+
+A member left out reads as `null` where the form takes `null`: `defect`, `shift_ms`, `sim_case`, `failure` and `malformed`.
+`made` is the exception and is always written, since a made repeat without it would read as an event that is not made.
 
 **A case file** is `eval::case::render` of the case that the manifest and the labels give, byte for byte. Its project is
 `tod` and its `did` is empty. Its label is `quiet` for an event with no defect, `distinct` for the first actionable
@@ -67,7 +86,8 @@ event's body is `{"build":<text>,"seed":<n>,"artifacts":[]}`, which lacks the me
 label, no fix and no evidence. A case stays within 65,536 bytes of text, 16 inputs and 32,768 bytes of inputs.
 
 **An evidence text** is at most 65,536 bytes. Its first line is `tod-sim: case <sim_case> failed at seed <seed>`, and its
-second opens with `failure: <failure>: `.
+second opens with `failure: <failure>: `. The failure stands on one line and holds no `: `, so no later byte of the text
+passes for a part of it.
 
 **The freeze file** holds `v`, `part`, `rubric` and `inputs`: the holdout part's digest, the content hash of the judges'
 rubric and the content hash of the inputs file. The reader takes its bytes and carries `rubric` and `inputs` in
@@ -79,13 +99,13 @@ rubric and the content hash of the inputs file. The reader takes its bytes and c
 |---|---|
 | `manifest`, `labels`, `freeze` | the file reads as its form; the place is the JSON library's line and column |
 | `version` | `v` is 1 |
-| `form` | a value has its form: the case ids count from 0001, a seed is a `u64` with no leading zero, the four values make a bundle, `malformed` is `true` and stands alone, `shift_ms` fits the part, a defect's id is `d` and digits and its family `f` and digits, a fix is 1 to 512 bytes, `rubric` and `inputs` are content hashes |
+| `form` | a value has its form: the case ids count from 0001 to 9999, a seed is a `u64` with no leading zero, the four values make a bundle, `malformed` is `true` and stands without `sim_case` and `failure`, `shift_ms` fits the part, a defect's id is `d` and its family `f` with a number that has no leading zero, a fix is 1 to 512 bytes, `rubric` and `inputs` are content hashes |
 | `order` | `at_ms` never falls along the list |
-| `files` | the list `files` holds each file that the events require, once, and no other |
-| `moved` | a listed file stands and has its listed hash |
-| `stray` | the directory holds no entry that the list does not name; a link and a directory other than `cases` and `evidence` are strays |
-| `evidence` | an evidence text opens with its event's case, seed and failure, within its bound |
-| `case` | a case file equals its derivation, within the eval rig's bounds |
+| `files` | the list `files` holds `labels.json` and each file that the events require, once, in the byte order of the paths, and no other |
+| `moved` | a listed file stands as a regular file and has its listed hash; a link in its place is `moved` |
+| `stray` | the directory holds no entry beside the listed files, `manifest.json` and a `README.md`; a link and a directory other than `cases` and `evidence` are strays, and their place ends in `/` |
+| `evidence` | an evidence text opens with its event's case, seed and failure, the failure stands on one line and holds no `: `, and the text keeps its bound |
+| `case` | a case file equals its derivation, and the derivation keeps the three bounds above |
 | `cases` | the member `cases` is the digest of the part's cases |
 | `events` | the labels hold one entry for each event, in the manifest's order |
 | `unknown-defect` | an event's defect stands in `defects` |
@@ -96,12 +116,13 @@ rubric and the content hash of the inputs file. The reader takes its bytes and c
 | `repeat-ok` | `repeat_ok` is true only on an event that has a defect and is not `first` |
 | `null-defect` | `defect` is `null` on an event made `flake` or `malformed`, and on no other |
 | `made-malformed` | `made` is `malformed` where the manifest says so, and nowhere else |
-| `made-repeat` | an event made `repeat` has an earlier event of the same build, seed, invariant and defect |
+| `made-repeat` | an event made `repeat` has an earlier event of the same build, seed and invariant; `two-defects` gives the two one defect |
 | `two-defects` | the events of one build, seed and invariant have one defect |
 | `no-seeds` | a defect has events at two seeds of one build |
 | `no-causes` | two defects of different families have an event each under one invariant text |
 | `no-regression` | a family has two defects whose events share no build |
-| `no-flake`, `no-malformed` | the part holds exactly one such event |
+| `no-flake` | the part holds exactly one flake, and its build and its seed stand on no other event |
+| `no-malformed` | the part holds exactly one malformed event |
 | `no-windows` | a window holds an event made `repeat`, a window holds no event, and no event in a window is `first` |
 | `no-cap` | a family has at most 8 events that are not made |
 | `alone` | a holdout part is read beside a development part and a freeze file |
@@ -110,27 +131,33 @@ rubric and the content hash of the inputs file. The reader takes its bytes and c
 | `time` | every holdout time is later than every development time |
 | `family` | no family stands in both parts |
 
-A place is a path, a case id, a defect's id, a family or a member's name.
+A place is a path, a case id, a defect's id, a family, the member `shift_ms`, the word `freeze`, or a line and a column.
 
-**What the reader leaves to the hands that lay a part.** Four rules of the companion's forms are not built, by the ruling
-of the specification's owner of 30 December 2026: a window's length and overlap, the bounds of 1,048,576 bytes on the
-manifest and the labels, the sums of `agreement`, and the rules on the text of a made repeat and of the flake. Two smaller
-points stand beside them. The reader accepts `first: true` on an event with no defect, since no rule of the labels names
-it; such an event's label is `quiet` all the same. And it compares no case id of two parts, since an id's prefix follows
-its part's word.
+**What the reader leaves to the hands that lay a part.** Four rules of the companion are not built, by the ruling of the
+specification's owner of 30 December 2026: a window's length and overlap, the bounds of 1,048,576 bytes on the manifest
+and the labels, the sums of `agreement`, and the rules on the text of a made repeat and of the flake. These points stand
+beside them:
+
+- The windows' order in time is not judged, and no rule of this reader depends on it.
+- A build is any text that a bundle takes. The companion asks for the 40 hexadecimal digits of a commit.
+- `first: true` on an event with no defect is taken outside a quiet window, since no rule of the labels names it. Such an
+  event's label is `quiet` all the same.
+- The join compares the families of two parts for equality. It does not judge that the holdout's numbers continue the
+  development part's, and it compares no case id, since an id's prefix follows its part's word.
 
 ## How a part is completed
 
 The hands that lay a part write `labels.json`, the evidence texts and the manifest's members `v`, `part`, `events`,
-`quiet` and `shift_ms`. One case writes the rest, each case file and the members `cases` and `files`, into the directory
-that `TOD_COMPARISON_PART` names by an absolute path:
+`quiet` and `shift_ms`. `set::complete` derives the rest: each case file and the members `cases` and `files`. One case
+runs it over the directory that `TOD_COMPARISON_PART` names by an absolute path:
 
     TOD_COMPARISON_PART=<directory> cargo nextest run --locked -p tod-sim --test comparison_set \
       --run-ignored only -E 'test(=comparison::the_derived_files)'
 
-It reads the completed part before it writes a byte, so a part that the reader refuses stays as it was laid. For a holdout
-part, which has no freeze file yet, `alone` is the one word that the case lets pass. A second run over its own output
-changes no byte. No hand writes a case text or a hash.
+It reads the completed part before it writes a file, so a part that the reader refuses keeps every byte as it was laid; an
+empty `cases` can stay behind. For a holdout part, which has no freeze file yet, `alone` is the one word that the case lets
+pass, and it comes behind every other rule. A second run over its own output changes no byte. No hand writes a case text
+or a hash.
 
 ## What stands in public
 
