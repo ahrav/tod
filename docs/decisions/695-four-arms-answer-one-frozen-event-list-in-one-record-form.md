@@ -211,3 +211,11 @@ write. So does an event that is no bundle event of the part, a refused document,
 paragraph above refuses. Any other variable of the prefix, such as `TOD_COMPARISON_PART` of ticket 694, also turns the case
 to the named sets: alone, it fails the case by `TOD_COMPARISON_INPUTS`. With no variable the case also writes and reads back
 the inputs of a part made in code. So the ordinary run of the workspace's cases needs every variable of the prefix unset.
+
+## One rule more in the set's reader
+
+`694-the-frozen-set-of-the-triage-comparison-is-read-whole-or-ref.md` says in the row of the word `form`: "`shift_ms` fits the
+part". From this entry on `set::read` also asks that the `shift_ms` of a holdout part is no earlier than its first event and
+no later than its last one, both ends included, by the word `form` with the place `shift_ms`. A change of the mix ahead of the
+first event or behind the last one is no change within the part. The rule stands behind the controls, so a part with no event
+stays `no-seeds`, and `set::complete` does not judge it. The rest of that entry stands.

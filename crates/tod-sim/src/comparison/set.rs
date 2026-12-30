@@ -243,6 +243,9 @@ pub fn read(files: &Files, beside: Option<(&Part, &[u8])>) -> Result<Part, Refus
     manifest.covers(files)?;
     let labels = Labels::read(text(files, LABELS)?, &manifest.events)?;
     controls(&manifest, &labels)?;
+    let ends = manifest.events.first().zip(manifest.events.last());
+    let within = |at| ends.is_some_and(|(first, last)| first.at_ms <= at && at <= last.at_ms);
+    rule(manifest.shift_ms.is_none_or(within), "form", "shift_ms")?;
     let mut evidence = BTreeMap::new();
     for event in &manifest.events {
         if let Some((sim_case, failure)) = event.failed() {
