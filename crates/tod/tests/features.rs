@@ -1,6 +1,8 @@
 //! `tod` requires the feature closure seeded by `default` and the kept targets' `required-features` to be
 //! disjoint from the child-process runner's feature and crate names, and the test `start` to be the one target
 //! whose `required-features` reach them.
+//!
+//! The `test-no-unit` feature is an independent opt-in switch.
 
 use std::collections::BTreeSet;
 
@@ -187,6 +189,63 @@ fn no_default_build_and_no_kept_table_reaches_the_child_process_runner() {
 }
 
 #[test]
+fn the_test_switch_is_a_feature_of_its_own() {
+    const SWITCH: &str = "test-no-unit";
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version=1", "--no-deps", "--frozen"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("metadata JSON");
+    let packages = metadata["packages"].as_array().expect("packages");
+    let tod = packages.iter().find(|p| p["name"] == "tod").expect("tod");
+    let features = tod["features"].as_object().expect("features");
+    assert_eq!(features[SWITCH], serde_json::json!([]));
+    for (name, items) in features {
+        assert!(
+            !items
+                .as_array()
+                .expect("feature list")
+                .iter()
+                .any(|item| item == SWITCH),
+            "{name}: {items}"
+        );
+    }
+    for dep in tod["dependencies"].as_array().expect("dependencies") {
+        if dep["name"] == "tod" {
+            assert!(
+                !dep["features"]
+                    .as_array()
+                    .expect("dependency features")
+                    .iter()
+                    .any(|item| item == SWITCH),
+                "{dep}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_test_target_requires_the_test_switch() {
+    let mut targets = targets(include_str!("../Cargo.toml")).expect("the manifest reads");
+    targets.retain(|(_, items)| items.iter().any(|item| item == "test-no-unit"));
+    let requiring: Vec<_> = targets.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(requiring, Vec::<&str>::new());
+}
+
+#[test]
+fn the_librarys_source_holds_the_refusal_of_the_test_switch_without_debug_assertions() {
+    let refusal = "\n#[cfg(all(feature = \"test-no-unit\", not(debug_assertions)))]\ncompile_error!(\"the feature test-no-unit builds with debug assertions alone\");\n";
+    assert!(include_str!("../src/lib.rs").contains(refusal));
+}
+
+#[test]
 fn the_dependency_entry_stays_one_optional_line() {
     let base = "[dependencies]\ntod-core = { path = \"../tod-core\" }\ntod-runner-child = { path = \"../tod-runner-child\", optional = true }\n\n[features]\nrunner-child = [\"dep:tod-runner-child\"]\n";
     assert!(optional_alone(base));
@@ -347,4 +406,59 @@ fn the_reader_names_each_target_that_requires_the_runner() {
         let planted = base.replace("[features]", &format!("{unread}[features]"));
         assert!(gated(&planted).is_err(), "{unread}");
     }
+}
+
+fn sources(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("a directory of the package") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|end| end == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            found.push((path.display().to_string(), text));
+        }
+    }
+}
+
+#[test]
+fn one_default_build_target_holds_the_case_of_each_measure_of_the_projects() {
+    let manifest = include_str!("../Cargo.toml");
+    let features = features(manifest).expect("the features read");
+    let targets = targets(manifest).expect("the targets read");
+    let own = targets.iter().find(|(name, _)| name == "measures");
+    let (_, required) = own.expect("the target's table");
+    let default = closure(&features, vec!["default".to_owned()]).expect("the default features");
+    let held = required.iter().all(|item| default.contains(item));
+    assert!(held, "a default build holds it: {required:?}");
+    assert!(!manifest.contains("measures.rs"), "no table names the file");
+    let (package, mut files) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")), Vec::new());
+    for dir in ["src", "tests", "benches", "examples"] {
+        sources(&package.join(dir), &mut files);
+    }
+    let holding = |text: &str| -> Vec<&String> {
+        let holds = files.iter().filter(|(_, own)| own.contains(text));
+        holds.map(|(path, _)| path).collect()
+    };
+    let target = package.join("tests/measures.rs").display().to_string();
+    let text = include_str!("measures.rs");
+    let (_, inside) = text.split_once("\nmod measure {\n").expect("the module");
+    let (inside, _) = inside.split_once("\n}\n").expect("the module's end");
+    for name in [
+        "projects_onboarded",
+        "projects_spanned",
+        "cross_project_changes",
+        "relationship_rediscoveries",
+        "contention_delay_s",
+        "hot_bytes_over_limit",
+        "runs_over_host",
+    ] {
+        assert_eq!(holding(&format!("fn {name}(")), [&target], "{name}");
+        assert!(
+            inside.contains(&format!("    #[test]\n    fn {name}()")),
+            "{name}"
+        );
+    }
+    let cases = inside.matches("    #[test]\n    fn ").count();
+    let hidden = ["[cfg", "#[ignore"].map(|word| text.matches(word).count());
+    assert_eq!((cases, hidden), (7, [0, 0]));
 }

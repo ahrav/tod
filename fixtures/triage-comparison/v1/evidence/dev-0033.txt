@@ -1,0 +1,32 @@
+tod-sim: case sim::i4::a_size_refusal_rests_on_one_state_of_the_chain failed at seed 121
+failure: liveness-bound: the run reached its cap of 1200 port calls across both phases
+end conditions: end_operations(I2.m): 8 violation(s) at snapshot 34, store time 45001 ms
+  end_operations I2.m: Versioned { record: Operation(Operation { id: OperationId([4, 158, 106, 244, 232, 200, 4, 177, 8, 183, 113, 158, 136, 241, 182, 152, 66, 203, 171, 156, 105, 14, 184, 135, 172, 139, 237, 113, 24, 232, 208, 8]), task: TaskId(54403111500663436193985566883), payload_hash: ContentHash([118, 142, 104, 212, 152, 52, 121, 122, 187, 71, 76, 222, 70, 174, 32, 13, 230, 57, 68, 226, 171, 121, 95, 179, 135, 189, 6, 118, 121, 8, 219, 180]), receipt: None, state: Intended, destination: DestinationId("tracker"), scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 1 }
+  end_operations I2.m: Versioned { record: Operation(Operation { id: OperationId([85, 176, 226, 95, 95, 137, 204, 64, 56, 249, 180, 157, 88, 175, 59, 22, 202, 125, 206, 176, 163, 32, 12, 73, 236, 174, 24, 24, 15, 147, 134, 135]), task: TaskId(54403425842967233322676594273), payload_hash: ContentHash([207, 171, 147, 21, 113, 151, 117, 207, 119, 190, 12, 182, 115, 126, 33, 136, 25, 110, 162, 2, 96, 134, 109, 240, 188, 192, 18, 54, 140, 247, 190, 94]), receipt: None, state: Intended, destination: DestinationId("mail"), scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 1 }
+  end_operations I2.m: Versioned { record: Operation(Operation { id: OperationId([232, 47, 137, 13, 19, 51, 140, 230, 134, 24, 18, 217, 115, 43, 145, 220, 219, 49, 106, 231, 161, 30, 249, 239, 186, 33, 176, 225, 96, 125, 231, 116]), task: TaskId(54403275926237113036108754948), payload_hash: ContentHash([188, 120, 50, 18, 6, 145, 194, 95, 91, 50, 216, 42, 116, 155, 201, 62, 127, 142, 124, 164, 4, 188, 16, 43, 6, 95, 126, 200, 119, 129, 250, 159]), receipt: None, state: Intended, destination: DestinationId("mail"), scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 2 }
+  end_operations I2.m: Versioned { record: Operation(Operation { id: OperationId([237, 227, 140, 70, 238, 130, 168, 176, 137, 240, 217, 227, 63, 119, 140, 247, 140, 121, 162, 100, 153, 132, 8, 243, 10, 30, 201, 51, 191, 89, 127, 37]), task: TaskId(54402916107892343143871191284), payload_hash: ContentHash([246, 166, 12, 152, 139, 207, 241, 243, 70, 114, 154, 201, 0, 229, 159, 74, 207, 95, 231, 123, 20, 187, 121, 76, 52, 233, 33, 61, 14, 149, 227, 162]), receipt: None, state: Intended, destination: DestinationId("mail"), scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 2 }
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(54403275926237113036108754948), parent_task: None, serves: Goal, lease_holder: Some(WorkerId(54403109256000505491022343543)), fencing_token: FencingToken(1), state: Running, lease_expires_at: Some(Timestamp(75001)), exposed: true, read_private: false, woken: false, grants_since_step: 0, scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 4 }
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(54402916107892343143871191284), parent_task: None, serves: Goal, lease_holder: Some(WorkerId(54403569112119982019695976412)), fencing_token: FencingToken(1), state: Running, lease_expires_at: Some(Timestamp(75001)), exposed: true, read_private: false, woken: false, grants_since_step: 0, scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 4 }
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(54403111500663436193985566883), parent_task: None, serves: Finding(SubjectId(54403029261148766297851226303)), lease_holder: Some(WorkerId(54403140566427729289816370498)), fencing_token: FencingToken(1), state: Running, lease_expires_at: Some(Timestamp(75001)), exposed: true, read_private: false, woken: false, grants_since_step: 1, scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 3 }
+  end_work I6.i: Versioned { record: Task(Task { id: TaskId(54403425842967233322676594273), parent_task: None, serves: Finding(SubjectId(54403694227607368037186714159)), lease_holder: Some(WorkerId(54402902778502434531805690144)), fencing_token: FencingToken(1), state: Running, lease_expires_at: Some(Timestamp(75001)), exposed: true, read_private: false, woken: false, grants_since_step: 0, scope: ScopeId(54403610793332234015985174271), compartment: CompartmentId(ScopeId(54403610793332234015985174271)), created_at: Timestamp(45001), schema_version: SchemaVersion(1) }), version: 3 }
+words: crash,reorder
+digest: 8bba59b80ab071cd6184d8cd1e2ddbd5c2002d48103de64e67fca270c5ec1ca1
+the last 16 of 1988 decisions, oldest first:
+  #1972 kind=274 slot=2 call=299 value=22
+  #1973 kind=272 slot=2 call=300 value=2
+  #1974 kind=273 slot=2 call=300 value=24
+  #1975 kind=274 slot=2 call=300 value=47
+  #1976 kind=272 slot=2 call=301 value=47
+  #1977 kind=273 slot=2 call=301 value=63
+  #1978 kind=274 slot=2 call=301 value=5
+  #1979 kind=272 slot=2 call=302 value=33
+  #1980 kind=273 slot=2 call=302 value=6
+  #1981 kind=274 slot=2 call=302 value=6
+  #1982 kind=272 slot=2 call=303 value=5
+  #1983 kind=273 slot=2 call=303 value=42
+  #1984 kind=274 slot=2 call=303 value=30
+  #1985 kind=272 slot=2 call=304 value=13
+  #1986 kind=273 slot=2 call=304 value=41
+  #1987 kind=274 slot=2 call=304 value=12
+replay: TOD_SEED=121 cargo test -p tod-sim -- sim::i4::a_size_refusal_rests_on_one_state_of_the_chain --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 121 --case sim::i4::a_size_refusal_rests_on_one_state_of_the_chain

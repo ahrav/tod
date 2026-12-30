@@ -15,6 +15,7 @@
 //! - `scenarios` and `cases`: the scenarios a case runs and the list of the rig's cases.
 //! - `plan`: the workload plan of the `burst` scenario.
 //! - `cli`: the command line of the `tod-sim` binary and the seed list's parser.
+//! - `bundle`: `Bundle::new` constructs the filename and JSON text for a failed run.
 //! - `limbo` holds the LIMBO benchmark harness and `pm_week` the PM-Bench baseline's harness; both read `score`,
 //!   which holds the score line and the kernel fixture, and the `score` case of each harness prints its line.
 
@@ -28,8 +29,10 @@ extern crate self as tod_sim;
 #[path = "../tests/support/search.rs"]
 mod search;
 
+pub mod bundle;
 pub mod cases;
 pub mod cli;
+pub mod comparison;
 pub mod engine;
 pub mod eval;
 pub mod facts;

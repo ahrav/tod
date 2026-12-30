@@ -21,6 +21,9 @@ pub enum Action {
     Health,
     Reports,
     Operator,
+    /// The first index in the `words` of [`Gate::for_projects`] whose path matches the request's path, which is the target
+    /// up to its first `?`.
+    ProjectIntake(usize),
 }
 
 impl Action {
@@ -39,7 +42,7 @@ impl Action {
     #[must_use]
     pub const fn bound(self) -> u64 {
         match self {
-            Self::Intake => 1_048_576,
+            Self::Intake | Self::ProjectIntake(_) => 1_048_576,
             Self::Operator => 4_096,
             Self::Health | Self::Reports => 0,
         }
@@ -148,6 +151,45 @@ fn digits(value: &[u8]) -> Option<u64> {
         .flatten()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Query {
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+    pub cutoff: Option<Cutoff>,
+}
+
+/// In `cursor=offset.bytes.lines`, the caller supplies both [`Cutoff`] fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cutoff {
+    pub bytes: u64,
+    pub lines: u64,
+}
+
+impl Query {
+    fn read(text: &str) -> Option<Self> {
+        let mut query = Self::default();
+        for pair in text.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            let numbers = value.split('.').map(number).collect::<Option<Vec<_>>>()?;
+            match (name, &numbers[..]) {
+                ("limit", &[limit]) if query.limit.is_none() => query.limit = Some(limit),
+                ("cursor", &[offset]) if query.offset.is_none() => query.offset = Some(offset),
+                ("cursor", &[offset, bytes, lines]) if query.offset.is_none() => {
+                    query.offset = Some(offset);
+                    query.cutoff = Some(Cutoff { bytes, lines });
+                }
+                _ => return None,
+            }
+        }
+        Some(query)
+    }
+}
+
+fn number(text: &str) -> Option<u64> {
+    let number = text.parse().ok();
+    number.filter(|number: &u64| number.to_string() == text)
+}
+
 /// Handlers obtain an `Admission` only through `Gate::admit`.
 ///
 /// ```compile_fail
@@ -167,6 +209,7 @@ fn digits(value: &[u8]) -> Option<u64> {
 /// ```
 pub struct Admission {
     action: Action,
+    query: Query,
     length: u64,
     principal: String,
 }
@@ -175,6 +218,13 @@ impl Admission {
     #[must_use]
     pub fn action(&self) -> Action {
         self.action
+    }
+
+    /// `query` returns the parsed `limit` and `cursor` parameters for `GET /v1/reports`. It returns `Query::default()` for
+    /// a target with no query.
+    #[must_use]
+    pub fn query(&self) -> Query {
+        self.query
     }
 
     /// The body's length that the head declares.
@@ -222,6 +272,7 @@ pub struct Gate {
     anchor: Vec<CertificateDer<'static>>,
     roots: Arc<RootCertStore>,
     refusals: Refusals,
+    intakes: Vec<String>,
 }
 
 impl Gate {
@@ -231,6 +282,7 @@ impl Gate {
             anchor: Vec::new(),
             roots: Arc::new(RootCertStore::empty()),
             refusals: Refusals(Arc::default()),
+            intakes: Vec::new(),
         }
     }
 
@@ -260,7 +312,40 @@ impl Gate {
             anchor,
             roots: Arc::new(roots),
             refusals: Refusals(Arc::default()),
+            intakes: Vec::new(),
         })
+    }
+
+    /// `for_projects` anchors the gate as [`Gate::anchored`] does and builds one intake path for each entry of `words`.
+    /// `Some(word)` maps to `/v1/intake/<word>` with `word` inserted verbatim, and `None` maps to `/v1/intake`.
+    ///
+    /// For a `POST` whose target, up to its first `?`, matches an intake path byte for byte, the gate selects
+    /// [`Action::ProjectIntake`] with the first matching index in `words`, and it refuses the request where the target holds
+    /// a `?`. A `?` in `word` makes the corresponding intake path unreachable. When `words` is empty, the gate selects by
+    /// [`Action::select`]. When `words` contains one or more entries, the gate suppresses [`Action::Intake`] results from
+    /// [`Action::select`].
+    ///
+    /// # Errors
+    ///
+    /// `for_projects` propagates errors from [`Gate::anchored`].
+    pub fn for_projects(bundle: &str, words: &[Option<&str>]) -> Result<Self, ListenerError> {
+        let path = |word: &Option<&str>| match word {
+            Some(word) => format!("/v1/intake/{word}"),
+            None => "/v1/intake".to_owned(),
+        };
+        let intakes = words.iter().map(path).collect();
+        Ok(Self {
+            intakes,
+            ..Self::anchored(bundle)?
+        })
+    }
+
+    fn select(&self, method: &str, target: &str) -> Option<Action> {
+        if let Some(place) = self.intakes.iter().position(|path| path == target) {
+            return (method == "POST").then_some(Action::ProjectIntake(place));
+        }
+        let action = Action::select(method, target)?;
+        (action != Action::Intake || self.intakes.is_empty()).then_some(action)
     }
 
     #[must_use]
@@ -330,7 +415,16 @@ impl Gate {
             return Err(Cause::Direct);
         }
         let length = framing(head).map_err(Cause::Framing)?;
-        let action = Action::select(head.method(), head.target()).ok_or(Cause::Pair)?;
+        let (path, query) = match head.target().split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (head.target(), None),
+        };
+        let action = self.select(head.method(), path).ok_or(Cause::Pair)?;
+        let query = match query {
+            None => Query::default(),
+            Some(text) if action == Action::Reports => Query::read(text).ok_or(Cause::Pair)?,
+            Some(_) => return Err(Cause::Pair),
+        };
         let principal = principal(head).ok_or(Cause::Principal)?;
         let declared = head.values("content-length").next().is_some();
         if length > action.bound() || (!declared && action.bound() > 0) {
@@ -338,6 +432,7 @@ impl Gate {
         }
         Ok(Admission {
             action,
+            query,
             length,
             principal,
         })

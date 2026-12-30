@@ -1,23 +1,22 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction, Versioned,
+    CommitError, Expect, IndexEntry, Record, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    Alias, AliasSet, Budget, ContentHash, Cost, Key, Scope, ScopeId, ScopeName, SourceCursor,
-    SourceId, Timestamp,
+    Alias, AliasSet, Budget, ContentHash, Cost, DeliveryKey, Key, Scope, ScopeId, ScopeName,
+    SourceCursor, SourceId, Timestamp,
 };
 
-use super::setup::{STALE_AFTER_MS, root_of};
-use crate::triage::route::Source;
+use super::setup::{STALE_AFTER_MS, read_root_of};
+pub use crate::triage::projects::label;
+use crate::triage::projects::{CURSORS, alias, named, push_hex};
+pub(super) use crate::triage::projects::{MOST, landed};
 
-pub(super) const MOST: usize = 8;
-pub(super) const CURSORS: PageLimit =
-    PageLimit::new(MOST + 3).expect("11 lies inside the page bound");
-const PART: usize = 100;
-const _: () = assert!(2 * PART < Alias::MAX_LEN);
+const WORD: usize = 64;
 
 const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
@@ -48,6 +47,7 @@ pub(super) const CROWDED: &str =
 pub struct Project {
     name: String,
     share: Cost,
+    word: Option<String>,
 }
 
 impl Project {
@@ -60,11 +60,34 @@ impl Project {
     pub const fn share(&self) -> Cost {
         self.share
     }
+
+    #[must_use]
+    pub fn word(&self) -> Option<&str> {
+        self.word.as_deref()
+    }
+
+    #[must_use]
+    pub fn source(&self) -> SourceId {
+        source(&self.name)
+    }
+
+    #[must_use]
+    pub fn held_key(&self, id: &DeliveryKey) -> DeliveryKey {
+        let hash = ContentHash::of(id.as_str().as_bytes());
+        let mut key = label(&self.name);
+        key.push('/');
+        push_hex(&mut key, hash.as_bytes());
+        DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
+    }
 }
+
+pub(super) type Roster = Vec<(String, SourceId)>;
 
 #[derive(Default)]
 pub(super) struct Listed {
-    root: Option<Scope>,
+    pub root: Option<Scope>,
+    /// `true` where the read of the root failed. `root` is then `None`.
+    pub root_unread: bool,
     pub sound: bool,
     pub stored: Vec<(SourceCursor, Scope)>,
     pub others: Vec<SourceId>,
@@ -82,6 +105,14 @@ pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> 
     check_names(&projects).map_err(|found| format!("agent: {found}"))?;
     if summed(&projects, Cost::from_billionths(0)).is_none_or(|sum| sum > cap) {
         return refused("the shares sum to more than TOD_SPEND_CAP");
+    }
+    let words = projects.iter().filter_map(Project::word);
+    let words: Vec<_> = words.collect();
+    if projects.len() - words.len() > 1 {
+        return refused("two entries with no path word");
+    }
+    if words.iter().collect::<BTreeSet<_>>().len() < words.len() {
+        return refused("one path word twice");
     }
     Ok(projects)
 }
@@ -102,20 +133,23 @@ fn check_names(projects: &[Project]) -> Result<(), &'static str> {
 }
 
 fn project(entry: &str) -> Option<Project> {
-    let (name, digits) = entry.split_once(':')?;
+    let (name, rest) = entry.split_once(':')?;
+    let (digits, word) = match rest.split_once(':') {
+        Some((digits, word)) => (digits, Some(word)),
+        None => (rest, None),
+    };
     let share: u64 = digits.parse().ok()?;
     let formed = named(name) && share > 0 && share.to_string() == digits;
-    formed.then(|| Project {
+    (formed && word.is_none_or(worded)).then(|| Project {
         name: name.to_owned(),
         share: Cost::from_billionths(share),
+        word: word.map(str::to_owned),
     })
 }
 
-fn named(text: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-    let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
-    text.split_once('/')
-        .is_some_and(|(owner, name)| part(owner) && part(name))
+fn worded(text: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
 }
 
 fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
@@ -123,25 +157,16 @@ fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
     shares.try_fold(first, Cost::checked_add)
 }
 
-#[must_use]
-pub fn label(name: &str) -> String {
-    let hash = ContentHash::of(name.as_bytes());
-    let digits = hash.as_bytes()[..12].iter().map(|b| format!("{b:02x}"));
-    format!("p-{}", digits.collect::<String>())
-}
-
 fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
-}
-
-pub(super) fn landed() -> [SourceId; 2] {
-    [Source::Held, Source::Triage].map(Source::id)
 }
 
 pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     let page = records.records_with(&IndexEntry::Source, None, CURSORS);
     let landed = landed();
-    let triage = root_of(records, &landed[1]).map(|(_, root)| root);
+    let triage = read_root_of(records, &landed[1]);
+    let root_unread = triage.is_err();
+    let triage = triage.ok().flatten().map(|(_, root)| root);
     let child = |scope: &Scope| {
         triage
             .as_ref()
@@ -166,15 +191,10 @@ pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     Some(Listed {
         sound: stored.iter().all(holds),
         root: triage,
+        root_unread,
         stored,
         others,
     })
-}
-
-fn alias(scope: &Scope) -> Option<&str> {
-    let mut aliases = scope.aliases.iter().map(Alias::as_str);
-    let first = aliases.next().filter(|name| named(name))?;
-    aliases.next().is_none().then_some(first)
 }
 
 fn sound(root: &Scope, (cursor, scope): &(SourceCursor, Scope)) -> bool {
@@ -201,14 +221,47 @@ fn pair(root: &Scope, project: &Project, id: ScopeId, now: Timestamp) -> (Source
     (cursor, scope)
 }
 
+pub(super) fn admitted(records: &dyn RecordStore) -> Option<Listed> {
+    let (listed, landed) = (listed(records)?, landed());
+    let known = listed.others.iter().all(|other| landed.contains(other));
+    known.then_some(listed)
+}
+
+impl Listed {
+    pub(super) fn named(&self) -> Option<Vec<(String, SourceId)>> {
+        let mut scopes = BTreeMap::new();
+        let named = |(cursor, scope): &(SourceCursor, Scope)| {
+            let name = alias(scope)?.to_owned();
+            let own = *scopes.entry(name.clone()).or_insert(scope.id) == scope.id;
+            own.then(|| (name, cursor.source.clone()))
+        };
+        self.stored.iter().map(named).collect()
+    }
+}
+
+pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
+    admitted(records)?.named()
+}
+
+pub(super) fn roster(records: &dyn RecordStore) -> Result<Vec<(String, SourceId)>, &'static str> {
+    let listed = admitted(records).ok_or(UNREAD)?;
+    if listed.stored.len() > MOST {
+        return Err(CROWDED);
+    }
+    if !listed.sound {
+        return Err(UNSOUND);
+    }
+    let mut stored = listed.named().ok_or(UNSOUND)?;
+    stored.sort_unstable();
+    Ok(stored)
+}
+
 pub(super) fn compared<'a>(
     records: &dyn RecordStore,
     projects: &'a [Project],
-) -> Result<(Scope, Vec<&'a Project>), String> {
-    let landed = landed();
-    let known = |listed: &Listed| listed.others.iter().all(|other| landed.contains(other));
-    let mut passed_over = Vec::new();
-    let listed = listed(records).filter(known).ok_or(UNREAD)?;
+) -> Result<(Scope, Vec<&'a Project>, Roster), String> {
+    let (mut passed_over, mut stored) = (Vec::new(), Roster::new());
+    let listed = admitted(records).ok_or(UNREAD)?;
     let root = listed.root.ok_or(UNREAD)?;
     if !listed.sound {
         return Err(UNSOUND.to_owned());
@@ -233,9 +286,10 @@ pub(super) fn compared<'a>(
             ));
         }
         lacking.retain(|project| project.name != name);
+        stored.push((name.to_owned(), cursor.source));
     }
     if passed_over.is_empty() {
-        return Ok((root, lacking));
+        return Ok((root, lacking, stored));
     }
     let entries = passed_over.join(" ");
     Err(format!(
@@ -284,14 +338,25 @@ pub fn gain(
 
 pub(super) fn gain_locked(
     records: &dyn RecordStore,
-    (clock, entropy): (&dyn Clock, &dyn Entropy),
+    ids: (&dyn Clock, &dyn Entropy),
     projects: &[Project],
 ) -> Result<(), String> {
+    gain_roster_locked(records, ids, projects).map(drop)
+}
+
+pub(super) fn gain_roster_locked(
+    records: &dyn RecordStore,
+    (clock, entropy): (&dyn Clock, &dyn Entropy),
+    projects: &[Project],
+) -> Result<Roster, String> {
     let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
     check_names(projects)?;
-    let (root, lacking) = compared(records, projects)?;
+    let (root, lacking, mut roster) = compared(records, projects)?;
+    let gained = lacking.iter().map(|own| (own.name.clone(), own.source()));
+    roster.extend(gained);
+    roster.sort_unstable();
     if lacking.is_empty() {
-        return Ok(());
+        return Ok(roster);
     }
     let (root_key, spend_key) = (Key::Scope(root.id), Key::Spend(root.id));
     let judged = |row: &Versioned| *row.record() == Record::Scope(root.clone());
@@ -336,7 +401,8 @@ pub(super) fn gain_locked(
             "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them"
         }
     });
-    Ok(answer?)
+    answer?;
+    Ok(roster)
 }
 
 #[cfg(test)]

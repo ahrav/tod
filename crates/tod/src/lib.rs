@@ -6,6 +6,13 @@
 //! `connections` builds when both store features are disabled.
 
 pub mod burst;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "destination-file",
+    feature = "host-os",
+    feature = "listener-https"
+))]
+pub mod carry;
 pub mod cli;
 pub mod connections;
 pub mod descriptors;
@@ -32,6 +39,9 @@ pub mod session;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod stores;
 pub mod triage;
+
+#[cfg(all(feature = "test-no-unit", not(debug_assertions)))]
+compile_error!("the feature test-no-unit builds with debug assertions alone");
 
 use tod_core::records::Cost;
 

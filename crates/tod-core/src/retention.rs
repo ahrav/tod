@@ -277,6 +277,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Content, Registered, Retention, Use, Withheld};
+    use crate::ports::connector::Window;
     use crate::ports::connector::{Cover, Fault, Freshness, InMemoryConnector, Read};
     use crate::records::{ConnectorName, Locator, Timestamp};
 
@@ -371,6 +372,57 @@ mod tests {
                         "{declaration:?} for {asked:?} under {fault:?}: no bytes, no Withheld and no length"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_answer_hands_on_the_window_and_the_revision_of_its_answer() {
+        let connector = Arc::new(InMemoryConnector::new(
+            ConnectorName::new("scripted").unwrap(),
+        ));
+        connector.fail(Fault::InPart);
+        let span = |to| Window::new(Timestamp::from_millis(4), Timestamp::from_millis(to));
+        let read = Read {
+            resource: Locator::new("res/one").unwrap(),
+            window: Some(span(8).unwrap()),
+        };
+        let held = Registered::new(connector, Retention::Transient).read(&read);
+        assert_eq!(held.window(), Some(span(6).unwrap()));
+        let revision = held.revision().map(|revision| revision.as_str());
+        assert_eq!(revision, Some("scripted@0"));
+    }
+
+    #[test]
+    fn a_registration_and_a_held_answer_print_their_declaration_and_no_content() {
+        let resource = Locator::new("res/one").unwrap();
+        let connector = Arc::new(InMemoryConnector::new(
+            ConnectorName::new("scripted").unwrap(),
+        ));
+        let at = Timestamp::from_millis(5);
+        connector.hold(resource.clone(), at, b"canary-41".to_vec());
+        let read = Read {
+            resource,
+            window: None,
+        };
+        for (declaration, name) in [
+            (Retention::Durable, "Durable"),
+            (Retention::Transient, "Transient"),
+        ] {
+            let registered = Registered::new(connector.clone(), declaration);
+            assert_eq!(
+                format!("{registered:?}"),
+                format!("Registered {{ connector: dyn Connector, retention: {name} }}")
+            );
+            let held = registered.read(&read);
+            let (text, answer) = (format!("{held:?}"), &held.answer);
+            assert_eq!(
+                text,
+                format!("HeldAnswer {{ answer: {answer:?}, retention: {name} }}")
+            );
+            assert!(text.contains("Content(9 bytes)"), "{text}");
+            for form in ["canary", "63616e617279", "99, 97, 110"] {
+                assert!(!text.contains(form), "{form}: {text}");
             }
         }
     }

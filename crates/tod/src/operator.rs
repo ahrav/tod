@@ -75,7 +75,8 @@ pub struct Beside {
     pub host: Option<Box<dyn Fn() -> Timestamp>>,
     pub service: Option<LastWord>,
     /// A caller sets `spooled` for a judged service root alone. Where it is set and the fleet lists the source
-    /// `triage`, `status` raises and prints the stale-intake and old-work alerts of that source alone.
+    /// `triage`, `status` raises and prints the stale-intake and old-work alerts of that source and of the sources in
+    /// the `projects` argument of [`run_over`] alone.
     pub spooled: Option<Spooled>,
 }
 
@@ -93,6 +94,14 @@ pub struct Spooled {
     pub form_level: u64,
     pub records_layout: i64,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub named: Vec<(String, Spooled)>,
+    pub spend_lines: Vec<String>,
+}
+
+pub type Projects = Option<Listing>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LastWord {
@@ -144,6 +153,8 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
 
 /// For `status`, `run_with` prints the fleet lines first, followed by the `spool` line and the `store` line where
 /// `beside.spooled` is set, then the `service` line where `beside.service` is set.
+///
+/// When `beside.spooled` is set and the fleet lists `triage`, `status` calls `raise_alerts` for `triage` only.
 pub fn run_with(
     command: &Command,
     ports: &Ports,
@@ -151,9 +162,21 @@ pub fn run_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
+    run_over(command, ports, beside, &Some(Default::default()), out, err)
+}
+
+/// When `projects` is `None`, `status` fails with `the status read failed` before calling `kernel.status()`.
+pub fn run_over(
+    command: &Command,
+    ports: &Ports,
+    beside: &Beside,
+    projects: &Projects,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
-        Command::Status { .. } => status(&kernel(ports), beside, out),
+        Command::Status { .. } => status(&kernel(ports), beside, projects, out),
         Command::Pause { .. } => pause(ports).and_then(print_header),
         Command::Resume { .. } => resume(ports).and_then(print_header),
         Command::Cancel { task, .. } => cancel(ports, *task).and_then(|line| print(out, line)),
@@ -201,34 +224,49 @@ fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
 
 /// If `raise_alerts` fails, `status` processes the remaining sources and attempts to print a second status read
 /// before returning an error.
-fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), Failure> {
-    let read = || {
-        kernel
-            .status()
-            .map_err(|_| failure("the status read failed"))
-    };
+fn status(
+    kernel: &Kernel,
+    beside: &Beside,
+    projects: &Projects,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let unread = || failure("the status read failed");
+    let read = || kernel.status().map_err(|_| unread());
+    let listing = projects.as_ref().ok_or_else(unread)?;
     let mut raised = true;
     let (sources, triage) = (read()?.sources, Source::Triage.id());
     let configured = beside.spooled.is_some() && sources.iter().any(|one| one.source == triage);
-    let watched = |source: &SourceId| !configured || *source == triage;
+    let of_project = |source: &SourceId| {
+        let mut named = listing.named.iter();
+        named.any(|(_, spooled)| spooled.source == source.as_str())
+    };
+    let watched = |source: &SourceId| !configured || *source == triage || of_project(source);
     for source in sources.iter().filter(|one| watched(&one.source)) {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
     let mut fleet = read()?;
     fleet.alerts.retain(|standing| match &standing.alert {
         Alert::StaleIntake { source, .. } | Alert::OldWork { source, .. } => watched(source),
-        Alert::Pause { .. } | Alert::Budget { .. } | Alert::RestartBound { .. } => true,
+        Alert::Pause { .. }
+        | Alert::Budget { .. }
+        | Alert::RestartBound { .. }
+        | Alert::OperationUnheld { .. } => true,
     });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
     if let Some(spooled) = &beside.spooled {
-        let cursor = fleet
-            .sources
-            .iter()
-            .find(|one| one.source.as_str() == spooled.source);
-        let position = cursor.map(|one| one.health.position.get());
-        lines.push(render::spool(spooled, position, fleet.at));
+        let line = |spooled: &Spooled| {
+            let mut sources = fleet.sources.iter();
+            let cursor = sources.find(|one| one.source.as_str() == spooled.source);
+            let position = cursor.map(|one| one.health.position.get());
+            render::spool(spooled, position, fleet.at)
+        };
+        lines.push(line(spooled));
+        for (name, spooled) in &listing.named {
+            lines.push(format!("{} project={name}", line(spooled)));
+        }
         lines.push(render::store(spooled.form_level, spooled.records_layout));
+        lines.extend(listing.spend_lines.iter().cloned());
     }
     if let Some(word) = &beside.service {
         lines.push(render::service(word, host));

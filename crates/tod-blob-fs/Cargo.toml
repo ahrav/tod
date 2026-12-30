@@ -10,6 +10,7 @@ layer = "adapter"
 
 [dependencies]
 rusqlite.workspace = true
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 tod-core = { path = "../tod-core" }
 
 [dev-dependencies]

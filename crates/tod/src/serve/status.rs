@@ -1,10 +1,14 @@
 use tod_core::port_error::PortErrorKind;
-use tod_core::records::{FORM_LEVEL, Position};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::records::{FORM_LEVEL, Key, Position, Scope, SourceId};
 use tod_intake_spool::IntakeSpool;
 
+use super::health::Failure;
 use super::run::POSITIONS;
-use super::setup::{SOURCE, source};
-use crate::operator::Spooled;
+use super::setup::source;
+use crate::operator::{Listing, Projects, Spooled};
+use crate::triage::projects::alias;
+use crate::triage::route::Source;
 
 pub const LOW: u64 = POSITIONS / 2;
 
@@ -15,11 +19,14 @@ pub const LOW: u64 = POSITIONS / 2;
 /// sets the field from `SqliteStore::form_level`.
 #[must_use]
 pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u64>) -> Spooled {
-    let source = source();
-    let (left, last) = extent(|| spool.left(&source).ok(), || spool.last(&source).ok());
-    let acked = spool.acked(&source).ok().map(Position::get);
+    read_of(spool, &source(), (failed, since))
+}
+
+pub(super) fn read_of(spool: &IntakeSpool, source: &SourceId, (failed, since): Failure) -> Spooled {
+    let (left, last) = extent(|| spool.left(source).ok(), || spool.last(source).ok());
+    let acked = spool.acked(source).ok().map(Position::get);
     Spooled {
-        source: SOURCE.to_owned(),
+        source: source.as_str().to_owned(),
         layout: tod_intake_spool::LAYOUT,
         left,
         range: ranged(last, acked, left),
@@ -30,6 +37,42 @@ pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u6
         form_level: FORM_LEVEL.get(),
         records_layout: tod_store_sqlite::LAYOUT,
     }
+}
+
+pub fn projects(
+    records: &dyn RecordStore,
+    spool: &IntakeSpool,
+    failure: impl Fn(&SourceId) -> Failure,
+) -> Projects {
+    let listed = super::projects::admitted(records).filter(|listed| !listed.root_unread)?;
+    let (named, triage) = (listed.named()?, Source::Triage.id());
+    let root = listed.root.as_ref();
+    let root = root.map(|root| spend(records, &triage, root));
+    let own = listed.stored.iter().map(|(cursor, scope)| {
+        let line = spend(records, &cursor.source, scope)?;
+        Some(format!("{line} project={}", alias(scope)?))
+    });
+    let spend_lines = root.into_iter().chain(own).collect::<Option<_>>()?;
+    let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
+    let named = named.into_iter().map(read).collect();
+    Some(Listing { named, spend_lines })
+}
+
+/// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.
+pub(super) fn spend(records: &dyn RecordStore, source: &SourceId, scope: &Scope) -> Option<String> {
+    let row = records.get(&Key::Spend(scope.id)).ok()?;
+    let (settled, sum) = match row.map(Versioned::into_record) {
+        None => (0, 0),
+        Some(Record::Spend(row)) => (row.settled.billionths(), row.sum()?.billionths()),
+        Some(_) => return None,
+    };
+    Some(format!(
+        "spend source={} scope={} settled_billionths={settled} reserved_billionths={} cap_billionths={}",
+        crate::render::escape(source.as_str()),
+        scope.id,
+        sum - settled,
+        scope.budget.cap().billionths()
+    ))
 }
 
 /// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.

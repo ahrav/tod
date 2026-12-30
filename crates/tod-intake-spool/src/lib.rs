@@ -1186,7 +1186,13 @@ impl IntakeSpool {
         })
     }
 
-    /// `last` returns the source's last position, B for a source with no append.
+    /// Returns the position before the first delivery of every source in this spool.
+    #[must_use]
+    pub const fn base_position(&self) -> Position {
+        Position::new(self.base.unsigned_abs()).expect("the spool base is positive")
+    }
+
+    /// `last` returns the source's last position, or [`Self::base_position`] if the source has never appended.
     ///
     /// # Errors
     ///
@@ -1756,6 +1762,9 @@ struct Source<'a> {
     read: &'a dyn Fn() -> Result<Option<Positions>, OpenError>,
 }
 
+const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
+
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
 fn compare<'a>(
@@ -1790,11 +1799,14 @@ fn compare<'a>(
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if !whole_header(&header) {
+    if !whole_header(&header) || (frames > 0 && header[16..24] != index[32..40]) {
         return Err(MISMATCH);
     }
+    if not_as_written(log, end..length, frame, &header).map_err(&io)? {
+        return Err(OpenError::FirstBlockNotAsWritten);
+    }
     if header[16..24] != index[32..40] {
-        return if frames == 0 { Ok(()) } else { Err(MISMATCH) };
+        return Ok(());
     }
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
@@ -1943,6 +1955,81 @@ fn varint(bytes: &mut &[u8]) -> Option<usize> {
 
 fn continued(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
     checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
+fn not_as_written(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame <= behind.end {
+        log.read_exact_at(&mut first, at)?;
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+        at += frame;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let end = behind.end - (behind.end - at) % frame;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end)?;
+            at = byte - (byte - behind.start) % frame;
+            zeros = 0;
+        }
+    }
+    Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+/// When `seek` finds data at or beyond the range end, `past_zeros` stops. `walk` rounds the data offset down to a piece
+/// boundary and can read one more zero piece if that boundary falls inside the range.
+fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::{FileExt, unnoted::seek};
+    let mut piece = vec![0; PIECE];
+    let (blank, each, mut at) = (piece.clone(), PIECE as u64, within.start);
+    while at < within.end {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+        at += each;
+        at = match seek(log, rustix::fs::SeekFrom::Data(at)) {
+            Ok(data) if data < within.end => at + data.saturating_sub(at) / each * each,
+            Ok(_) | Err(rustix::io::Errno::NXIO) => within.end,
+            Err(_) => at,
+        };
+    }
+    Ok(within.end)
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device

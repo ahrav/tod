@@ -28,8 +28,10 @@ const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const LOG_SYNC: &str = "sync the compartment's log";
 const COMPARE: &str = "compare the log with the engine's index";
+const FIRST_BLOCK: &str = "find the log's first block as it was written";
 const BEHIND: &str = "find no whole commit behind a frame that fails";
-pub(crate) const FIRST_USE: [&str; 4] = [EMPTY, LOG_SYNC, COMPARE, BEHIND];
+pub(crate) const FIRST_USE: [&str; 5] = [EMPTY, LOG_SYNC, COMPARE, FIRST_BLOCK, BEHIND];
+const NOT_AS_WRITTEN: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
 const LATER_COMMIT: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
@@ -37,6 +39,8 @@ const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 /// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
+/// `copy` defers a due pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
+const PUT_OFF: Duration = Duration::from_millis(250);
 /// The page size in whose frames a handle counts its threshold.
 const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
@@ -63,6 +67,7 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -116,7 +121,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         rows: &[(ContentHash, &[u8])],
     ) -> Result<(), Failure> {
-        let (threshold, bound) = (state.threshold, state.bound);
+        let (threshold, bound, noted) = (state.threshold, state.bound, state.noted);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
         }
@@ -197,7 +202,9 @@ impl FsBlobStore {
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
             let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
-            let copied = copy(connection, pass_at, entry.wait);
+            let put_off =
+                || noted.is_some_and(|at| (self.clock)().saturating_duration_since(at) < PUT_OFF);
+            let copied = copy(connection, pass_at, entry.wait, put_off);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
@@ -245,6 +252,7 @@ impl Compartment {
     /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
     /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
     /// row is not busy and the log holds at least this many frames and more frames than the mark.
+    /// `copy` defers that pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
     }
@@ -295,14 +303,15 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
     )
 }
 
-/// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
+/// `pass_at` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
 fn copy(
     connection: &mut Connection,
-    threshold: u64,
+    pass_at: u64,
     own: Option<Duration>,
+    put_off: impl FnOnce() -> bool,
 ) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
+        Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off() => {
             pass(connection, FULL, false, own).map(drop)
         }
         reading => reading.map(drop),
@@ -456,7 +465,8 @@ fn rewrite(
 /// Where `later_commit` returns true, `compare` returns the detail `LATER_COMMIT` and a fault at `BEHIND` ahead of
 /// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
 /// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
-pub(crate) fn compare<L: FileExt + Borrow<File>>(
+/// For any `admitted` value, `compare` checks `not_as_written` after validating `head` and before `later_commit`.
+pub(crate) fn compare<L: Log + Borrow<File>>(
     log: &L,
     index: Option<[u8; 100]>,
     page: u32,
@@ -487,15 +497,24 @@ pub(crate) fn compare<L: FileExt + Borrow<File>>(
         }
         Ok(())
     };
+    if admitted == 0 && length < 32 {
+        return Ok(());
+    }
+    if admitted > 0 && (copied > admitted || length < end) {
+        return Err(refused());
+    }
+    let mut head = [0; 32];
+    log.read_exact_at(&mut head, 0).map_err(&failed)?;
+    if !whole_header(&head) || (admitted > 0 && head[16..24] != *salts) {
+        return Err(refused());
+    }
+    if not_as_written(log, end..length, frame, &head).map_err(&failed)? {
+        return Err(Failure {
+            error: PortError::new(PortErrorKind::Unavailable, NOT_AS_WRITTEN),
+            fault: Some(Fault::other(FIRST_BLOCK)),
+        });
+    }
     if admitted == 0 {
-        if length < 32 {
-            return Ok(());
-        }
-        let mut head = [0; 32];
-        log.read_exact_at(&mut head, 0).map_err(&failed)?;
-        if !whole_header(&head) {
-            return Err(refused());
-        }
         // Recovery ignores an unrecognized WAL magic and leaves the index salts at zero. An all-zero header therefore
         // satisfies `same_salts`; checking `magic` avoids scanning a potentially large sparse log.
         let same_salts = head[16..24] == *salts;
@@ -504,14 +523,6 @@ pub(crate) fn compare<L: FileExt + Borrow<File>>(
             return Ok(());
         }
         return walked(&head, checksum(head[3] & 1 == 1, (0, 0), &head[..24]));
-    }
-    if copied > admitted || length < end {
-        return Err(refused());
-    }
-    let mut head = [0; 32];
-    log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != *salts || !whole_header(&head) {
-        return Err(refused());
     }
     walked(&head, frame_cksum)?;
     log.write_all_at(&head, 0).map_err(&failed)?;
@@ -540,7 +551,7 @@ enum OnMark {
     LaterCommit,
 }
 
-/// `later_commit` reads the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
+/// `later_commit` judges the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
 /// in bytes 4 through 7 after the most recent failing frame's own commit has ended. That commit ends at the failing
 /// frame where it holds a mark, and otherwise at the first chained mark behind it.
 ///
@@ -551,9 +562,13 @@ enum OnMark {
 /// of three seeds continued over it. The third seed chains a frame behind two adjacent frames with damaged stored
 /// checksums.
 ///
-/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
+/// After a zero piece, `later_commit` resumes at the offset returned by `next_piece` and can skip whole pieces within a
+/// file-system-reported hole.
+///
+/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md` and
+/// `docs/decisions/657-an-open-of-each-store-passes-a-hole-of-its-log-by-the-file-s.md`.
 pub(crate) fn later_commit(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: usize,
     head: &[u8; 32],
@@ -565,7 +580,8 @@ pub(crate) fn later_commit(
     let mut buffer = vec![0; piece];
     let mut held = [sum; 3];
     let mut on_mark = OnMark::Ignore;
-    for at in behind.clone().step_by(piece) {
+    let (blank, mut at) = (vec![0; piece], behind.start);
+    while at + frame as u64 <= behind.end {
         let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
         let read = &mut buffer[..left / frame * frame];
         log.read_exact_at(read, at)?;
@@ -593,12 +609,112 @@ pub(crate) fn later_commit(
                 _ => {}
             }
         }
+        at += piece as u64;
+        if piece / frame >= 3 && *read == blank[..read.len()] {
+            at = next_piece(log, at, behind.end, piece as u64);
+        }
     }
     Ok(false)
 }
 
 fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
     checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+}
+
+/// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
+/// EOF. When the default `next_data` returns `Errno::NOSYS`, `next_piece` returns the offset `next`.
+/// When `next_data` returns an offset, `read_at` must return zeros from the requested offset up to the returned offset.
+/// When `next_data` returns `Errno::NXIO`, `read_at` must return zeros from the requested offset to EOF.
+/// For `File`, `next_data` relies on the file system's report of holes, and its `seek` moves the file position that
+/// `try_clone` handles share. `past_zeros` and `later_commit` read at explicit offsets.
+pub(crate) trait Log: FileExt {
+    fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
+        Err(rustix::io::Errno::NOSYS)
+    }
+}
+
+impl Log for File {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
+    fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+        rustix::fs::seek(self, rustix::fs::SeekFrom::Data(from))
+    }
+}
+
+/// When `next_data(next)` finds data before `end`, `next_piece` returns the start of the piece containing that data.
+/// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
+/// returns `Errno::NXIO`, `next_piece` returns `end`. After any other error, it returns `next`.
+fn next_piece(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
+    match log.next_data(next) {
+        Ok(data) if data < end => next + data.saturating_sub(next) / each * each,
+        Ok(_) | Err(rustix::io::Errno::NXIO) => end,
+        Err(_) => next,
+    }
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
+pub(crate) fn not_as_written(
+    log: &impl Log,
+    behind: Range<u64>,
+    frame: usize,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame as u64 <= behind.end {
+        log.read_exact_at(&mut first, at)?;
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+        at += frame as u64;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let end = behind.end - (behind.end - at) % frame as u64;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end)?;
+            at = byte - (byte - behind.start) % frame as u64;
+            zeros = 0;
+        }
+    }
+    Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+pub(crate) fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<u64> {
+    let mut piece = vec![0; PIECE];
+    let (blank, mut at) = (piece.clone(), within.start);
+    while at < within.end {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+        at = next_piece(log, at + PIECE as u64, within.end, PIECE as u64);
+    }
+    Ok(within.end)
 }
 
 /// `whole_header` returns true where bytes 24 to 31 of the log header hold, as two big-endian words, the checksum

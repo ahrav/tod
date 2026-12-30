@@ -15,7 +15,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -469,7 +469,8 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     file.set_len(CUT)
 }
 
-fn beside(main: &Path, suffix: &str) -> PathBuf {
+/// `beside` appends `suffix` to the full path `main`: `store.db` with `-wal` yields `store.db-wal`.
+pub fn beside(main: &Path, suffix: &str) -> PathBuf {
     let mut path = main.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)
@@ -579,7 +580,7 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     }
 }
 
-pub(crate) fn stands(path: &Path) -> io::Result<bool> {
+pub fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         found => found.map(|_| true),
@@ -620,6 +621,56 @@ impl Lock {
     pub fn stands(&self, dir: &Path) -> bool {
         self.holds(dir).unwrap_or(false)
     }
+
+    /// `path` names the locked directory through this process's descriptor in `/proc/self/fd`. It resolves to the
+    /// locked directory across renames while `self` lives. The lookup needs a mounted procfs. Dropping `self` closes the
+    /// descriptor, and a later open can reuse its number for another file.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        path_of(&self.dir)
+    }
+}
+
+/// While `file` stays open and procfs is mounted, the returned path resolves to `file` in this process. Other processes
+/// resolve the same descriptor number in their own descriptor tables. After `file` closes, a later open can reuse the
+/// number for another file.
+#[must_use]
+pub fn path_of(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// `stands_at` returns `true` when the entry at `path` has the device and the inode of `dir`. When the final component
+/// of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A failed metadata read yields
+/// `false`.
+#[must_use]
+pub fn stands_at(dir: &File, path: &Path) -> bool {
+    let named = fs::symlink_metadata(path).map(|named| (named.dev(), named.ino()));
+    let held = dir.metadata();
+    held.is_ok_and(|held| named.is_ok_and(|named| Lock::matches_identity(&held, named)))
+}
+
+/// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
+pub type Stamp = (u64, u64, i64, i64);
+
+/// When `at` comes from an open file, `stamp(at)` describes that file even if another file replaces it at its path.
+#[must_use]
+pub fn stamp(at: &Metadata) -> Stamp {
+    (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
+}
+
+pub(crate) fn stamp_of(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(|at| Some(stamp(&at))),
+    }
+}
+
+/// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
+/// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
+/// When a metadata read fails with a kind other than `NotFound`, `stamps` returns that error.
+pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
+    let read = |suffix| stamp_of(&beside(main, suffix));
+    Ok([read("")?, read("-wal")?, read("-shm")?, read("-journal")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -875,6 +926,7 @@ mod tests {
 
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+        stamp, stamps, stands_at,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -1599,6 +1651,27 @@ mod tests {
         assert_eq!(answers, [true, false, false]);
         drop(lease);
         case.remove(&[], &[dir, other, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locks_path_names_the_locked_directory_behind_a_rename() {
+        let case = scratch("lock-path");
+        let (dir, moved) = (case.path().join("data"), case.path().join("moved"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(dir.join("file"), "locked").expect("its file");
+        let lease = super::lock(&dir).expect("the lock");
+        let path = lease.path();
+        fs::rename(&dir, &moved).expect("the locked directory moves");
+        fs::create_dir(&dir).expect("another directory at its name");
+        fs::write(dir.join("file"), "other").expect("its file");
+        let read = |at: PathBuf| fs::read_to_string(at.join("file")).expect("a file");
+        assert_eq!(read(path), "locked");
+        assert_eq!(read(dir.clone()), "other", "the control");
+        drop(lease);
+        let files = [&dir, &moved].map(|dir| dir.join("file"));
+        case.remove(&files, &[dir, moved, case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
@@ -2808,5 +2881,93 @@ mod tests {
             assert!(!error.is_newer(), "{error:?}");
             assert!(error.source().is_some(), "{error:?}: the adapter's error");
         }
+    }
+
+    #[test]
+    fn a_look_reads_the_inode_length_and_time_of_change_of_each_of_the_four_names() {
+        let case = scratch("stamps");
+        let main = case.path().join("store.db");
+        let names = [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+        ];
+        let names = names.map(|name| case.path().join(name));
+        assert_eq!(stamps(&main).expect("four absent names"), [None; 4]);
+        for (at, name) in names.iter().enumerate() {
+            let file = File::create(name).expect("a file of the store");
+            file.set_len(at as u64 + 1).expect("the file's length");
+            file.set_modified(std::time::UNIX_EPOCH)
+                .expect("an old time of write");
+        }
+        let made = names.each_ref().map(|name| {
+            let found = fs::symlink_metadata(name).expect("the file's metadata");
+            let [seconds, nanos] = [found.ctime(), found.ctime_nsec()];
+            assert_ne!(found.mtime(), seconds, "the two times differ");
+            Some((found.ino(), found.size(), seconds, nanos))
+        });
+        assert_eq!(stamps(&main).expect("four files"), made);
+        let other = case.path().join("other");
+        for (at, name) in names.iter().enumerate() {
+            let read = || stamps(&main).expect("four files")[at].expect("a stamp");
+            let first = read();
+            let file = File::options().append(true).open(name);
+            let longer = file.and_then(|mut file| file.write_all(b"x"));
+            longer.expect("a byte more");
+            let longer = read();
+            assert_eq!((longer.0, longer.1), (first.0, first.1 + 1), "{name:?}");
+            fs::copy(name, &other).expect("another file of the same length");
+            fs::rename(&other, name).expect("the file is replaced");
+            let replaced = read();
+            assert_ne!(replaced.0, longer.0, "{name:?}");
+            assert_eq!(replaced.1, longer.1, "{name:?}");
+        }
+        fs::remove_file(&names[1]).expect("the log goes");
+        symlink("absent", &names[1]).expect("a link at the log's name");
+        let linked = stamps(&main).expect("a link is no absent name");
+        let link = fs::symlink_metadata(&names[1]).expect("the link's metadata");
+        let own = (link.ino(), link.size(), link.ctime(), link.ctime_nsec());
+        assert_eq!(linked[1], Some(own), "the link's own stamp");
+        let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
+        assert_eq!(beneath, Err(ErrorKind::NotADirectory));
+        case.remove(&names, &[case.path().to_path_buf()])
+            .expect("the case's files and its directory go");
+    }
+
+    #[test]
+    fn a_handle_opened_in_another_directory_reads_another_stamp_behind_equal_names() {
+        let case = scratch("stamps-handle");
+        let [records, other, aside] = ["records", "other", "aside"].map(|at| case.path().join(at));
+        for dir in [&records, &other] {
+            fs::create_dir(dir).expect("a directory of a store");
+            fs::write(dir.join("store.db"), "one page").expect("a main file");
+        }
+        let main = records.join("store.db");
+        let opened = || {
+            let file = File::open(&main).and_then(|file| file.metadata());
+            Some(stamp(&file.expect("the opened file's metadata")))
+        };
+        let held = File::open(&records).expect("the directory");
+        let ahead = stamps(&main).expect("a main file alone");
+        assert_eq!(opened(), ahead[0], "the file that the name gives");
+        assert!(stands_at(&held, &records));
+
+        fs::rename(&records, &aside).expect("the directory moves");
+        assert!(!stands_at(&held, &records), "an absent name");
+        symlink(&aside, &records).expect("a link to the directory");
+        assert!(!stands_at(&held, &records), "a link to the same directory");
+        fs::remove_file(&records).expect("the link goes");
+        fs::rename(&other, &records).expect("another directory takes the name");
+        assert!(!stands_at(&held, &records), "another directory");
+        let elsewhere = opened();
+        fs::rename(&records, &other).expect("the other directory goes back");
+        fs::rename(&aside, &records).expect("the first directory goes back");
+        assert!(stands_at(&held, &records));
+        assert_eq!(stamps(&main).expect("a main file alone"), ahead);
+        assert_ne!(elsewhere, ahead[0], "the file of the other directory");
+        let files = [main.clone(), other.join("store.db")];
+        case.remove(&files, &[records, other, case.path().to_path_buf()])
+            .expect("the case's files and its directories go");
     }
 }

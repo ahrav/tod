@@ -26,6 +26,10 @@ name = "drill"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
+name = "measures"
+required-features = ["intake-spool", "host-os", "destination-file"]
+
+[[test]]
 name = "link"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
@@ -111,6 +115,7 @@ host-os = ["dep:tod-host-os"]
 destination-file = ["dep:tod-destination-file"]
 listener-https = ["dep:tod-listener-https", "reference-reader"]
 reference-reader = ["dep:tod-reference-reader"]
+test-no-unit = []
 
 [dependencies]
 tod-core = { path = "../tod-core" }

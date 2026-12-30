@@ -61,6 +61,7 @@ pub struct Hooked {
     read_faults: Mutex<Vec<PortErrorKind>>,
     entry_faults: Mutex<Vec<(IndexEntry, PortErrorKind)>>,
     faulted_at: Mutex<Vec<(IndexEntry, PortErrorKind)>>,
+    pages: Mutex<Vec<(IndexEntry, Vec<Versioned>)>>,
     repeating: Mutex<bool>,
     misorder: Mutex<Option<Misorder>>,
     wait_limits: Mutex<Vec<usize>>,
@@ -103,6 +104,7 @@ impl Hooked {
             read_faults: Mutex::new(vec![]),
             entry_faults: Mutex::new(vec![]),
             faulted_at: Mutex::new(vec![]),
+            pages: Mutex::new(vec![]),
             repeating: Mutex::new(false),
             misorder: Mutex::new(None),
             wait_limits: Mutex::new(vec![]),
@@ -150,6 +152,10 @@ impl Hooked {
     /// Each entry whose `records_with` read failed by `fail_read_of`, beside the kind it failed with, in order.
     pub fn faults_at(&self) -> Vec<(IndexEntry, PortErrorKind)> {
         locked(&self.faulted_at).clone()
+    }
+
+    pub fn answer_read_of(&self, entry: IndexEntry, page: Vec<Versioned>) {
+        locked(&self.pages).push((entry, page));
     }
 
     pub fn repeat_pages(&self) {
@@ -410,6 +416,14 @@ impl RecordStore for Hooked {
             locked(&self.ran).read_faults += 1;
             locked(&self.faulted_at).push((entry, kind));
             return Err(PortError::new(kind, "a read failure queued for its entry"));
+        }
+        let page = {
+            let mut pages = locked(&self.pages);
+            let at = pages.iter().position(|(named, _)| named == entry);
+            at.map(|at| pages.remove(at).1)
+        };
+        if let Some(page) = page {
+            return self.read_done(Ok(page));
         }
         let after = self.cursor(after);
         self.read_done(self.inner.records_with(entry, after, limit))
