@@ -8,7 +8,8 @@ package `tod`.
 **The rule.** `crates/tod-sim/Cargo.toml` holds `tod = { path = "../tod" }` under `[dev-dependencies]` and names no
 feature. Its first user is the test target `comparison_arms`, which calls `tod::triage::route::route`,
 `tod::stores::create` and `tod::stores::open_as_found`, and mounts four support files of `crates/tod/tests/p7/` by path.
-No file under `crates/tod-sim/src/` names the package `tod`: the reads of a root take a `&dyn RecordStore` of the core.
+Through `world.rs`, one of the four, it also takes `crates/tod-kernel/tests/support/script.rs`. No file under
+`crates/tod-sim/src/` names the package `tod`: the reads of a root take a `&dyn RecordStore` of the core.
 
 **The landed sentence on the crate's dependencies.** `694-the-frozen-set-of-the-triage-comparison-is-read-whole-or-ref.md`
 says: "From this entry on `tod-sim` depends on `tod-core`, `tod-kernel`, `serde_json` and `serde`, and on nothing else." It
@@ -17,16 +18,16 @@ widened the sentence of `228-the-eval-rig-s-home-and-its-serde-json-dependency.m
 and `serde_json`." Both speak of normal dependencies, and those four stay the whole list. This entry adds the one
 dev-dependency beside them.
 
-**The two packages name each other.** The package `tod` holds `tod-sim` as a dev-dependency since ticket 228, and now
+**The two packages name each other.** The package `tod` holds `tod-sim` as a dev-dependency since ticket 229, and now
 `tod-sim` holds `tod` as one. Cargo admits a cycle that passes through dev-dependencies: each library is built from its
 normal dependencies alone.
 
-**The cost.** A test build of `tod-sim` also compiles `tod` with its default features. By
-`cargo tree -p tod-sim -e normal,dev` it reads 52 packages where it read 22, and by `-e normal` it reads 22 before and
-behind the change. A test build of `tod` compiled `tod-sim` already, and every other build compiles what it did. No package
-enters the workspace, and the lock file gains one line.
+**The cost.** A test build of `tod-sim` also compiles `tod` with its default features, the bundled SQLite source among it. By
+`cargo tree -p tod-sim -e normal,dev`, on Linux on aarch64 and with build dependencies left out, it reads 52 packages where it
+read 22, and by `-e normal` it reads 22 before and behind the change. A test build of `tod` compiled `tod-sim` already, and
+every other build compiles what it did. No package enters the workspace, and the lock file gains one line.
 
 **The gate's reading.** With the edge and its first user in place, the layer check reads 16 crates with 0 faults, since it
 passes over dev-dependencies. `cargo deny check` with the campaign's configuration reads
-`advisories ok, bans ok, licenses ok, sources ok`. `cargo machete` finds no unused dependency. So the ticket's fallback, one
-test target of the package `tod`, is not built.
+`advisories ok, bans ok, licenses ok, sources ok`. `cargo machete` finds no unused dependency. So the cases stand in a target of
+`tod-sim`, as the ticket asks where the three checks pass.

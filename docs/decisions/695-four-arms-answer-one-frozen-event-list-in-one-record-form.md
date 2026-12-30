@@ -2,19 +2,22 @@
 Area: Eval rig
 
 Ticket 695, the second of the paired comparison of four triage arms (#684). *A part* and *an event* are those of
-`694-the-frozen-set-of-the-triage-comparison-is-read-whole-or-ref.md`. *Arm A* reports each new exact key once. *Arm B* also
-groups events by a key of the failure's extract. *Arm C* is the shipped triage agent, and *arm D* the same agent handed one
-more file. *A pass* is one run of C or of D over a part on a root of its own. *The reports document* is a service's answer to
-`GET /v1/reports`. *The companion* is `docs/properties/triage-comparison.md` at commit
-`1237a0799044681028d21ced0600587da7ecea65` of the branch `tod/tod-1/shape-127`.
+`694-the-frozen-set-of-the-triage-comparison-is-read-whole-or-ref.md`, and *a bundle event* is an event that the manifest does
+not mark malformed. *Arm A* reports each new exact key once. *Arm B* also groups events by a key of the failure's extract.
+*Arm C* is the shipped triage agent, and *arm D* the same agent handed one more file. *A pass* is one run of C or of D over a
+part on a root of its own. *The reports document* is a service's answer to `GET /v1/reports`. *The companion* is
+`docs/properties/triage-comparison.md` at commit `1237a0799044681028d21ced0600587da7ecea65` of the branch
+`tod/tod-1/shape-127`.
 
 **The ruling.** Open. The decision panel rules on the forms below at the ticket's draft, and this paragraph takes the ruling
 with its date. No line lands ahead of it.
 
 **The rule.** The four arms give one `Record` for each event, in the manifest's order. A and B compute theirs from the part.
 Those of C and of D are read, for each pass, from the saved reports document and from the rows of a copy of the pass's
-stopped root. The program starts no session. The commit that lands this entry freezes the extract, B's key, D's file and
-the stronger rule: no failure of the holdout part is made ahead of it.
+stopped root. The program starts no real session. The cases play C and D over the development part through the landed test
+support of the triage course with scripted sessions: that course's in-memory store stands in the stopped root's place, and
+test code builds the document from the course's writes. The commit that lands this entry freezes the extract, B's key, D's
+file and the stronger rule: no failure of the holdout part is made ahead of it.
 
 **What a session is handed stays as it is.** `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md` says: "A
 later commit returns to the panel where it changes what a session is handed, the seed's text form included, the publish
@@ -32,52 +35,53 @@ for a host that runs D on a scratch root.
 | `decision` | `new`, `repeat`, `quiet`, `none` or `refused` |
 | `with` | for a `repeat`, the case id of the event it was grouped with; else `null` |
 | `cause` | for a `new` whose judgment holds a cause, its text; else `null` |
-| `elapsed_ms` | the time from the event's row to the answer's row; 0 for A and B |
-| `cost_billionths` | the cost of the answer's task; 0 for A and B |
+| `elapsed_ms` | the fact's `at_ms` less `created_at` of the event's row; 0 for A and B, and for `none` and `refused` |
+| `cost_billionths` | the fact's `cost_billionths`, the cost of the answer's task; 0 for A and B, and for `none` and `refused` |
 
 `none` says that the reports document holds no line of the event. `refused` says that the manifest marks the event
-malformed: the door holds its body, and no task binds it. The form has no `v` of its own, since one program writes it and
-reads it. A change of its members is a new entry that names this one.
+malformed: the door holds its body, and no task binds it. The form has no `v` of its own, since `Record` derives a writer
+alone and no code reads a written line back. A change of its members is a new entry that names this one.
 
 ## The rule arms
 
-Each arm starts a part with an empty history of its own. A malformed event reads `refused` and enters no history.
+Each arm starts a part with an empty history of its own. A malformed event reads `refused` and enters no history. The two
+functions take what their arm may read and nothing more, so no label reaches an arm.
 
-- **A** (`arm::exact`) takes the events alone. It answers `repeat` with the first earlier event of the same build, seed and
+- **A** (`arm::exact`) takes the events. It answers `repeat` with the first earlier event of the same build, seed and
   invariant, else `new`.
-- **B** (`arm::grouped`) answers `repeat` with that same event where one stands. Else it answers `repeat` with the earlier
-  event that B answered `new` under the same key of the extract, else `new`.
+- **B** (`arm::grouped`) takes the events and the evidence texts. It answers `repeat` with that same event where one stands.
+  Else it answers `repeat` with the earlier event that B answered `new` under the same key of the extract, else `new`.
 
-**The extract** (`extract::extract`) is a function of the event's build and its evidence text. Each byte outside printable
-ASCII is written `?` first. The lines are, in this order:
+**The extract** (`extract::extract`) is a function of the event's build and its evidence text. First, each byte that is
+neither printable ASCII nor a line end is written `?`. The lines are then, in this order:
 
 1. `build <build>`, where a space or a line end of the build is also `?`.
 2. `case <name>`, from the text's first line.
-3. `failure <id>`, from the second line up to its first `: ` behind the id.
-4. `at <function> <clause>` for each distinct violation row, cut to 48 bytes behind `at `, in the order of their first place,
-   at most 8. A violation row is two spaces, a name of `a` to `z`, `0` to `9` and `_`, a space, and a clause that ends at the
-   first `: `. Every line of the text is read for this form. The lines behind the detail that open with two spaces go on
-   with `#`, so none of them has it.
-5. With no such row, `detail <text>`: the rest of the second line, each run of digits as one `#`, cut to 160 bytes.
+3. `failure <id>`, from the second line, up to the first `: ` behind `failure: `.
+4. `at <function> <clause>` for each violation row, cut to 48 bytes behind `at `, each cut text once, in the order of its
+   first place, at most 8. A violation row is two spaces, a name of `a` to `z`, `0` to `9` and `_`, a space, and a clause
+   that ends at the row's first `: `. Every line of the text is read for this form. The lines behind the detail that open
+   with two spaces go on with `#`, so none of them has it.
+5. With no such row, `detail <text>`: the rest of the second line, each run of digits as one `#` and then cut to 160 bytes.
 6. `faults <words>`: the last line that opens with `words: ` right ahead of a line that opens with `digest: `, cut to 34
    bytes, or `none`.
 
-An event that the part reader admits gives at most 991 bytes. The companion's cut at 1,024 bytes is not built, since no
-admitted text reaches it.
+An event that the part reader admits gives at most 991 bytes, so the companion's cut at 1,024 bytes has no input to act on
+and is left out.
 
 **B's key** (`extract::key`) is the extract without its line `faults`, since the fault words follow the seed. The build stays
 in it: across two builds, equal symptoms can be a regression, which needs a report of its own.
 
 ## The stronger rule
 
-`arm::stronger` gives the rule that the agent must beat. It is A where some defect of the development part has a `new` record
-of A on one of its events and none of B's. Else it is B. It reads the labels' defects and the two arms' records, and no
-deadline and no mark.
+`arm::stronger` takes the development part and gives the rule that the agent must beat. It is A where some defect has a `new`
+record of A on one of its events and none of B's. Else it is B. No deadline and no mark enters it.
 
 **The letter, and what B's key does to the development part's defects.** Open: the development part does not stand in the
 repository yet. When it does, this paragraph takes one line of the form `The stronger rule is <A or B>: B's key holds <n>
-defects whole and splits <m>.` The case `the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports` computes the line
-and fails until it stands here, alone on its line. A defect is held whole where all its events have one key.
+defects whole and splits <m>.` From that part's arrival on, the case
+`the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports` computes the line and fails until it stands here, alone on
+its line. A defect is held whole where all its events have one key.
 
 ## The reports document
 
@@ -91,57 +95,72 @@ reads `v`, `reports`, `facts` and `next` of the document; `key` and `payload` of
 |---|---|
 | `document` | the bytes read as the document's shape, `facts` and each figure of a fact among it; the place is the JSON library's line and column |
 | `version` | `v` of the document and of each judgment is 1 |
-| `page` | `next` is absent or `null`; another value says that the document is one page of a longer list |
-| `facts` | each line has one fact of its key, and no other fact stands |
+| `page` | `next` is absent or `null`; another value says that more lines follow |
+| `facts` | the two lists have one length, and each line has a fact of its key |
 | `judgment` | a line's `payload` is the lowercase hexadecimal text of one judgment |
 | `unknown` | the delivery's key is an event of the part |
 | `malformed` | no line stands for an event that the manifest marks malformed |
 | `envelope` | the delivery's payload hash is that of the event's frozen envelope |
 | `twice` | an event has at most one line |
-| `repeats` | the operation of a `repeat` is the key of a `new` line of the document |
+| `repeats` | the operation of a `repeat` is the key of a `new` line of the document, ahead of it or behind it |
 | `no-row` | the root holds the event row that the delivery names |
 | `time` | the fact's time is not below that row's |
 
-An event with no line reads `none`. That is the one case in which something absent refuses nothing. The reader joins no pages:
-the host saves a document that holds every line.
+An event with no line reads `none`, or `refused` where the manifest marks it malformed. An absent `next` also refuses
+nothing. Every other member that the reader names is required. As the part reader does, a derived reader also takes a JSON
+array in the place of an object, with the members in their order; the service writes objects.
 
-**A root's rows.** `Root::read` takes the record port of a store, so the module names no type of the package `tod`. It gives
-the sum of `cost` over every trace entry, each once; whether a note's body is the hash of the budget alert's text, which the
-kernel writes where a call's hold would pass the scope's cap; and each event row's `created_at` by its id. A failed read is
-refused with `root`, and a sum past a `u64` with `cost`. The sum also holds the charge of a task that ended with no line,
-which no fact shows. The cases open the copy through `tod::stores::open_as_found`, which keeps the store's form level.
+**What the host saves.** The document must hold every line of the pass, since a missing line would read `none`. The rule on
+`next` sees a document that ends ahead of the last line. It does not see one that starts behind the first line: in the paged
+form of #667 the last page of a walk also has `next` at `null`. So the host saves the answer to a request with no cursor, and
+in that form it compares `cutoff.lines` with the count of the lines it saved. A cost that a scan has not reached yet is
+`null` there and reads as `document`; the host saves again at a later time.
+
+**A root's rows.** `Root::read` takes the record port of a store, so the module names no type of the package `tod`. Its
+`cost_billionths` is the sum of `cost` over every trace entry, each once. `capped` says that a note's body is the hash of the
+budget alert's text, which the kernel writes where a call's hold would pass the scope's cap. `arrivals` holds each event row's
+`created_at` by the text of its id. A failed read is refused with `root`, and a sum past a `u64` with `cost`. The sum also
+holds the charge of a task that ended with no line, which no fact shows.
+
+The cases open the copy through `tod::stores::open_as_found`, which keeps the store's form level. The copy keeps the root's
+modes: the opener refuses a root that a group or another user can write, and a record store with any group or other mode bit.
+It also refuses a root with a pending layout step.
 
 ## D's file
 
-`arm::handed` gives one JSON object with no white space for a bundle event: `build`, `seed` as the text of its digits, and
-`invariant`, which are the bytes that the service's launch writes, then `extract` and `reported`. `extract` is the event's
-own extract. `reported` lists the extracts of the events that the pass's document answers `new`, the last line first and each
-text once, at its newest place. It takes them while their own bytes, ahead of JSON's escapes, sum to at most 32,768, and
-leaves out the first one that would pass and every older one.
+`arm::handed` gives one JSON object, with no white space between its tokens, for a bundle event: `build`, `seed` as the text
+of its digits, and `invariant`, which are the bytes that the service's launch writes, then `extract` and `reported`. `extract`
+is the event's own extract. `reported` lists the extracts of the events that the pass's document answers `new`, the last line
+first and each text once, at its newest place. It takes them while their own bytes, ahead of JSON's escapes, sum to at most
+32,768, and leaves out the first one that would pass and every older one.
 
 The document is read as above but for `no-row` and `time`, since the service still runs. A refused document gives no file. A
-malformed event is refused with `no-file`. No text that a session wrote enters the file.
+malformed event is refused with `no-file`. No text that a session wrote enters the file. The function does not judge that the
+document stops ahead of the event, so the host hands it the document of that pass as it stands ahead of the event's post.
 
 ## The host's inputs
 
 The case `comparison::the_host_s_inputs` of the target `comparison_arms` writes them. Into one directory go
-`<case>.envelope.json` for each event, whose names sort in the manifest's order, and `<case>.bundle.json`, D's file for one
-event. A set of variables is whole in three forms:
+`<case>.envelope.json` for each event, whose names sort in the manifest's order up to 9,999 events, and
+`<case>.bundle.json`, D's file for one bundle event. A set of variables is whole in three forms:
 
 | Set | What the case writes |
 |---|---|
-| none | the development part's inputs under Cargo's temporary directory for the target, with D's file of the first event and an empty document; it reads them back and removes them |
+| no variable whose name opens with `TOD_COMPARISON_` | the development part's inputs under Cargo's temporary directory for the target, with D's file of the first bundle event over a document that holds no line; it reads them back and removes them |
 | `TOD_COMPARISON_INPUTS`, `TOD_COMPARISON_EVENT`, `TOD_COMPARISON_DOCUMENT` | the development part's inputs, for the rehearsal |
 | those three, `TOD_COMPARISON_HOLDOUT` and `TOD_COMPARISON_FREEZE` | the holdout part's inputs |
 
 `TOD_COMPARISON_INPUTS` is the directory to write into, `TOD_COMPARISON_EVENT` the case id of the bundle event that gets D's
 file, and `TOD_COMPARISON_DOCUMENT` the reports document so far of that pass of D. `TOD_COMPARISON_HOLDOUT` is the root of the
 holdout part and `TOD_COMPARISON_FREEZE` its freeze file. Each path is absolute and stands. For a pass of C and for the first
-event of a pass of D, the document is the service's answer ahead of the first post, which holds no line.
+event of a pass of D, the document is the service's answer ahead of the first post, which holds no line. The directory of a
+pass of C then also holds one file of D, which its host hands to no session.
 
     TOD_COMPARISON_INPUTS=<directory> TOD_COMPARISON_EVENT=<case id> TOD_COMPARISON_DOCUMENT=<file> \
       cargo nextest run --locked -p tod-sim --test comparison_arms -E 'test(=comparison::the_host_s_inputs)'
 
 A variable that is absent from its set, empty, or no absolute path that stands fails the case with its name ahead of the first
-write. So does an event that is no bundle event of the part, a refused document, and a refused part. While the development
-part does not stand in the repository, the case with no variable uses a part made in code, and every other set fails.
+write. So does an event that is no bundle event of the part, a refused document, and a refused part. Any other variable of the
+prefix, such as `TOD_COMPARISON_PART` of ticket 694, also turns the case to the named sets: alone, it fails the case by
+`TOD_COMPARISON_INPUTS`. While the development part does not stand in the repository, the case with no variable uses a part
+made in code, and every other set fails.

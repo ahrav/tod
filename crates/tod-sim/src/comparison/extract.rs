@@ -12,25 +12,18 @@ fn printable(bytes: &[u8]) -> String {
     bytes.iter().map(printed).collect()
 }
 
-fn cut(text: &str, most: usize) -> &str {
-    &text[..text.len().min(most)]
-}
-
 fn row(line: &str) -> Option<&str> {
     let (pair, _) = line.strip_prefix("  ")?.split_once(": ")?;
     let (function, _) = pair.split_once(' ')?;
     let named = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_');
-    (!function.is_empty() && function.bytes().all(named)).then(|| cut(pair, 48))
+    (!function.is_empty() && function.bytes().all(named)).then(|| pair.get(..48).unwrap_or(pair))
 }
 
 fn masked(detail: &str) -> String {
-    let bytes = detail.as_bytes();
-    let runs = bytes.chunk_by(|one, next| one.is_ascii_digit() && next.is_ascii_digit());
-    let masked = runs.map(|run| match run[0] {
-        b'0'..=b'9' => '#',
-        byte => char::from(byte),
-    });
-    masked.collect()
+    let mut held: Vec<char> = detail.chars().collect();
+    held.dedup_by(|next, one| next.is_ascii_digit() && one.is_ascii_digit());
+    let mask = |one: char| if one.is_ascii_digit() { '#' } else { one };
+    held.into_iter().map(mask).collect()
 }
 
 #[must_use]
@@ -51,7 +44,7 @@ pub fn extract(build: &str, evidence: &[u8]) -> String {
     }
     let mut shown: String = rows.iter().map(|row| format!("at {row}\n")).collect();
     if rows.is_empty() {
-        shown = format!("detail {}\n", cut(&masked(detail), 160));
+        shown = format!("detail {:.160}\n", masked(detail));
     }
 
     let mut pairs = lines.windows(2).rev();
@@ -59,8 +52,8 @@ pub fn extract(build: &str, evidence: &[u8]) -> String {
         let words = pair[0].strip_prefix("words: ");
         words.filter(|_| pair[1].starts_with("digest: "))
     });
-    let faults = cut(words.unwrap_or("none"), 34);
-    format!("build {build}\ncase {case}\nfailure {failure}\n{shown}faults {faults}\n")
+    let faults = words.unwrap_or("none");
+    format!("build {build}\ncase {case}\nfailure {failure}\n{shown}faults {faults:.34}\n")
 }
 
 #[must_use]

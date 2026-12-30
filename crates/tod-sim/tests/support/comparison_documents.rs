@@ -31,7 +31,7 @@ pub fn longest() -> Vec<u8> {
     failed(&"c".repeat(55), 7, &"f".repeat(200), &rows, &EVERY)
 }
 
-pub fn told(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
+pub fn with_rows(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
     let mut files = laid.files();
     for event in read(&files, None).expect("a sound part").manifest.events {
         if let (Some(case), Some(failure)) = (&event.sim_case, &event.failure) {
@@ -50,7 +50,7 @@ pub fn told(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
 }
 
 pub fn apart(laid: &Laid, seed: &str) -> Part {
-    told(laid, |event| {
+    with_rows(laid, |event| {
         PAIR[usize::from(event.seed == seed)].to_owned()
     })
 }

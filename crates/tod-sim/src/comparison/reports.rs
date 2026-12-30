@@ -79,28 +79,33 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     bytes.filter(|bytes| hex(bytes) == text)
 }
 
+fn judgments(document: &Document) -> Result<Vec<(Judgment, &Fact)>, Refusal> {
+    let facts = document.facts.iter().map(|fact| (&fact.key, fact));
+    let mut facts: BTreeMap<_, _> = facts.collect();
+    let paired = document.facts.len() == document.reports.len();
+    rule(paired, "facts", "facts")?;
+    let mut judged = Vec::new();
+    for Line { key, payload } in &document.reports {
+        let judgment = unhex(payload).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let judgment: Judgment = judgment.ok_or_else(|| refusal("judgment", key))?;
+        rule(judgment.v == 1, "version", key)?;
+        let fact = facts.remove(key).ok_or_else(|| refusal("facts", key))?;
+        judged.push((judgment, fact));
+    }
+    Ok(judged)
+}
+
 pub(super) fn answers(part: &Part, text: &[u8]) -> Result<Vec<Answer>, Refusal> {
     let document: Document = shape("document", text)?;
     rule(document.v == 1, "version", "document")?;
     rule(document.next.is_none(), "page", "next")?;
-    let mut facts = BTreeMap::new();
-    for fact in &document.facts {
-        let first = facts.insert(&fact.key, fact).is_none();
-        rule(first, "facts", &fact.key)?;
-    }
-    let (mut judged, mut reported) = (Vec::new(), BTreeMap::new());
-    for Line { key, payload } in &document.reports {
-        let payload = unhex(payload).unwrap_or_default();
-        let judgment: Judgment =
-            serde_json::from_slice(&payload).map_err(|_| refusal("judgment", key))?;
-        rule(judgment.v == 1, "version", key)?;
-        let fact = facts.remove(key).ok_or_else(|| refusal("facts", key))?;
+    let judged = judgments(&document)?;
+    let mut new = BTreeMap::new();
+    for (judgment, fact) in &judged {
         if let Verdict::New { .. } = judgment.verdict {
-            reported.insert(key, judgment.delivery.key.clone());
+            new.insert(&fact.key, judgment.delivery.key.clone());
         }
-        judged.push((judgment, fact));
     }
-    rule(facts.is_empty(), "facts", "facts")?;
     let mut answers: Vec<Answer> = Vec::new();
     for (judgment, fact) in judged {
         let Judgment {
@@ -124,7 +129,7 @@ pub(super) fn answers(part: &Part, text: &[u8]) -> Result<Vec<Answer>, Refusal> 
                 Decision::New
             }
             Verdict::Repeat { repeats } => {
-                record.with = reported.get(&repeats.operation).cloned();
+                record.with = new.get(&repeats.operation).cloned();
                 rule(record.with.is_some(), "repeats", case)?;
                 Decision::Repeat
             }
