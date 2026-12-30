@@ -102,7 +102,7 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
 | `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain. Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
-| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | Take no copy, since the root may have gained. With the unit stopped, run the word of point 6. A project whose two lines stand is held for good, and the same value started again gains the rest (not played). 30 kills around a gain left the project's two rows both or neither, 30 of 30 (an outside play). |
+| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. Where the two lines of a new project stand, that project is held for good: take no copy, and the same value started again gains the rest (not played). Where no line of a new project stands and this gain has no copy, take point 4 ahead of the next start (not played). 30 kills around a gain left the project's two rows both or neither, 30 of 30 (an outside play). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at
 `the store refused the commit of the projects of TOD_PROJECTS`, and at every other line that names `TOD_PROJECTS` or a
@@ -114,7 +114,8 @@ recorded value at status 0. Behind each line but the last the root serves on by 
 
 Where point 3 read 0, stop the unit by step 1, run the word below, and start it by step 7. Else a session can be at
 work, and that stop can charge one more reservation: say `tod status "${data:?}"` beside the running service, by act 3
-of point 2 of the way back's page. With no front named, wait the longest wait again, and take the stop at that price.
+of point 2 of the way back's page. With no front named, wait the longest wait again, take the stop at that price, run
+the word below, and start the unit by step 7.
 
     env -u TOD_FRONT_FOR tod status "${data:?}"
 
