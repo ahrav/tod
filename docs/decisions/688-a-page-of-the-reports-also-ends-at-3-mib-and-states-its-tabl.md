@@ -43,8 +43,8 @@ of its reads. It belongs to the one table that this page's costs come from.
 - **`null`** stands on a page with no line, which reads no table, and while no table stands.
 - **What the number covers.** A trace entry whose commit ended ahead of that reading is in the sum. An entry that was
   committed between the reading and the end of the scan can be in it too.
-- **A number above an earlier answer's says a newer table.** A reader that wants a later figure of a line asks for the
-  page again until the number has risen.
+- **A number above an earlier answer's says a newer table.** A reader that wants a later figure of a line sends the same
+  request again behind this answer, until the number has changed.
 - **A line's cost is `null` where its `at_ms` is not under this number,** by the table's rule on a line that it does not
   cover.
 
@@ -56,8 +56,8 @@ and leaves the table's age unknown. The front relays the body's bytes and needs 
 the file of #667 gives stands, and this change adds no order of its own.
 
 **Beside a host of #667's build,** ahead of the rollout or behind a way back, a page can still pass the front's bound, and
-a 502 does not tell the build. So a reader keeps the step of a smaller `limit` until an answer of that host holds
-`costs_at_ms`.
+a 502 does not tell the build. So a reader whose query is well formed and still reads 502 names a smaller `limit`,
+whatever it read before. At a host of this build that step does no harm.
 
 ## The ruling
 
@@ -76,7 +76,8 @@ file takes the ruling with its date.
 - **While the host's clock stands behind the store's time, two tables state one number.** The store's time then stands
   still, and a reader waits until it rises.
 - **Behind a start a newer table can state a lower number,** where the host's clock went back and no commit followed the
-  earlier reading. A reader takes a lower number in a later answer as a newer table.
+  earlier reading. A lower number says a newer table where its request was sent behind the earlier answer. Of two requests
+  in flight at once, the later answer can come from the older table.
 - **A page of long lines still costs its row reads one at a time,** and a walk over long lines makes more requests than one
   over short lines: 300 lines of 17 KB are two pages.
 

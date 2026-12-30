@@ -330,9 +330,14 @@ type Row<'a> = (&'a str, &'a [usize], &'a [&'a [u64]]);
 fn a_page_holds_the_line_that_ends_at_the_byte_count_and_a_longer_first_line_alone() {
     let case = Case::new("ep-pages-count");
     let served = Served::new(&case, &StoreClock::at(START), quiet());
-    let (mut from, mut places) = (0, Vec::new());
+    let mut from = 0;
     let third = BYTES - 2_000_000;
     let rows: [Row; 4] = [
+        (
+            "a first line of one byte more",
+            &[BYTES + 1, 40, 40],
+            &[&[0], &[1, 2]],
+        ),
         (
             "three lines of the count",
             &[1_000_000, 1_000_000, third, 40],
@@ -342,11 +347,6 @@ fn a_page_holds_the_line_that_ends_at_the_byte_count_and_a_longer_first_line_alo
             "one byte more",
             &[1_000_000, 1_000_000, third + 1, 40],
             &[&[0, 1], &[2, 3]],
-        ),
-        (
-            "a first line of one byte more",
-            &[BYTES + 1, 40, 40],
-            &[&[0], &[1, 2]],
         ),
         (
             "a line of more than the count inside a walk",
@@ -359,14 +359,13 @@ fn a_page_holds_the_line_that_ends_at_the_byte_count_and_a_longer_first_line_alo
         let sink: String = lines.collect();
         append(&served, sink.as_bytes());
         assert_eq!(walk(&served, format!("?cursor={from}")), pages, "{row}");
-        places.push(from);
         from += sink.len();
     }
-    let long = format!("?cursor={}", places[2]);
     let ahead = bytes_read();
-    assert_eq!(read(&served, &long).0, [0], "with more lines behind it");
+    assert_eq!(read(&served, "").0, [0], "with each row behind it");
     let bytes = bytes_read() - ahead;
-    assert!(bytes < BYTES as u64 + 2 * CHUNK, "{bytes} bytes");
+    let count = BYTES as u64;
+    assert!(count < bytes && bytes < count + 2 * CHUNK, "{bytes} bytes");
     served.close();
     case.finish();
 }
@@ -585,22 +584,23 @@ fn a_page_states_the_time_of_the_table_it_took_while_a_newer_one_comes_to_stand(
     table.reads("a table", true, [fact(old, 0), uncovered(new)]);
     table.charge(10, old.task, 7);
     let took = table.expected([fact(old, 0), uncovered(new)]);
-    let end = std::fs::read(table.served.layout.data().join(SINK)).expect("the sink");
+    let sink = std::fs::read(table.served.layout.data().join(SINK)).expect("the sink");
 
-    let rows = calls.key.lock().expect("the row reads wait");
+    let gate = calls.key.lock().expect("the row reads wait");
     let made = calls.count();
     let (address, client) = (table.served.address, table.served.client.clone());
     let early = std::thread::spawn(move || support::exchange(address, &client, &asked("")));
     while calls.count() == made {
+        assert!(!early.is_finished(), "an answer with no row read");
         std::thread::yield_now();
     }
     append(&table.served, b"{}\n");
     table.served.turned.advance(10_000);
     let newer = table.steps();
-    let behind = asked(&format!("?cursor={}", end.len()));
+    let behind = asked(&format!("?cursor={}", sink.len()));
     let behind = support::document(&table.served.exchange(&behind));
     assert_eq!(behind["costs_at_ms"], newer, "a line with no row to read");
-    drop(rows);
+    drop(gate);
     let early = early.join().expect("the earlier read");
     assert_eq!(support::parts(&early).2, took);
     table.served.close();

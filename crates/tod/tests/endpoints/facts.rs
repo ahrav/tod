@@ -239,10 +239,14 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     let arms: CommitStop = Box::new(|| REFUSES.set(Some(Refuses::Next)));
     *scanned.lock().expect("the hook") = Some(arms);
     served.turned.advance(10_000);
-    assert_eq!(served.exchange(&long), support::UNAVAILABLE, "long totals");
+    assert_eq!(
+        served.exchange(&long),
+        support::UNAVAILABLE,
+        "a tail with no room to spare"
+    );
     let block = REFUSED.swap(0, Ordering::SeqCst);
     let body_of_long = support::parts(&served.exchange(&long)).2;
-    assert_eq!(block, body_of_long.len(), "nor does a number behind them");
+    assert_eq!(block, body_of_long.len(), "its number allocates nothing");
     let records = &served.opened.as_ref().expect("the stores").records;
     put(&**records, [entry(10, task(2), 20, "output", 9)]);
     let sums = refused("the sums by task", scanned, Refuses::Next);
