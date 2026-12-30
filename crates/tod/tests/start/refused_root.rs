@@ -39,9 +39,10 @@ const OTHER_BETA: &str = "acme/beta:3999999999";
 const SHARE: &str =
     "the share of acme/beta in TOD_PROJECTS differs from the stored cap, 4000000000";
 
+/// `w1` is the second project's path word.
 fn with_projects(projects: &str) -> Names {
     let mut names = configured::names();
-    names[9] = Some(projects.into());
+    names[9] = Some(format!("{projects}:w1").into());
     names
 }
 
@@ -649,8 +650,9 @@ fn a_start_that_a_project_refuses_never_serves_where_the_stored_share_moves_to_i
 fn replace_spool_refused_by_an_unacknowledged_delivery_of_a_project_keeps_each_file() {
     let source = label("acme/beta");
     let line = format!(
-        "deliveries of the spool's source {source} are not acknowledged (acknowledged={BASE} last={}); \
-         keep this spool until the project's deliveries are acknowledged found=-",
+        "deliveries of the spool's source {source} are not acknowledged (acknowledged={BASE} last={} \
+         project=acme/beta); run the configured service to acknowledge the deliveries, stop it, and retry \
+         replace-spool found=-",
         BASE + 1
     );
     let case = undrained(killed_with_projects("refused-project-delivery"), &source);
@@ -696,9 +698,8 @@ fn a_word_whose_source_cursors_stop_reading_keeps_each_file() {
     };
     let opened = wire::judged_where(&root, lease, judge).expect("a root that opens");
     let answer = replace(&root, opened, now, |_, _| panic!("an exchange"));
-    let answer = answer.expect_err("a refusal");
-    let text = "the source cursors did not read: ";
-    assert!(answer.starts_with(text), "{answer}");
+    let text = "the stored projects did not read found=-";
+    assert_eq!(answer, Err(text.to_owned()));
     let stood = stood.get().expect("the judgment ran");
     stood.stands_unwritten("a word whose cursors do not read");
     case.finish();
@@ -776,7 +777,7 @@ fn a_project_acknowledged_past_its_stored_cursor_refuses_words_and_starts() {
     close_keeping(&dir, spool);
     assert_eq!(last.get(), BASE + 1);
     let found = format!(
-        "the acknowledged position {} stands above the stored cursor 0",
+        "the acknowledged position {} stands above the stored cursor {BASE}",
         BASE + 1
     );
     refuses_project_position(&case, &found);

@@ -1,9 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rusqlite::Connection;
 use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::records::{CompartmentId, ContentHash};
@@ -533,4 +537,112 @@ fn a_held_read_beside_a_writer_is_refused_busy_and_keeps_its_bytes() {
     assert!(file_and_log(&file) == before);
     drop(writer);
     dir.finish();
+}
+
+const MARKED: &str = "empty the compartment's log failed: busy error, code 5";
+
+fn mark(file: &Path, word: u32) {
+    let index = OpenOptions::new().write(true).open(sidecar(file, "-shm"));
+    let marked = index.and_then(|index| index.write_all_at(&word.to_ne_bytes(), 132));
+    marked.expect("the word of the index");
+}
+
+/// `peer` keeps the index attached so a later open reuses it.
+fn beside_an_index(name: &str) -> (Scratch, FsBlobStore, PathBuf, Connection) {
+    let (dir, root, file) = killed(name);
+    let peer = super::open_file(&file).expect("a further connection");
+    let kept = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    peer.set_db_config(kept, true)
+        .expect("the close copies nothing");
+    let counted = peer.execute_batch("SELECT count(*) FROM blob");
+    counted.expect("the index counts the log's frames");
+    let store = open(&root);
+    store.hold();
+    (dir, store, file, peer)
+}
+
+fn behind_the_comparison(
+    store: &FsBlobStore,
+    change: impl Fn() + Send + 'static,
+) -> Arc<AtomicUsize> {
+    let begun = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&begun);
+    let mut state = store.lock();
+    let entry = store.opened(&mut state, at()).expect("the file opens");
+    let hook = move |context: AuthContext<'_>| {
+        match context.action {
+            AuthAction::Transaction {
+                operation: TransactionOperation::Begin,
+            } => drop(counted.fetch_add(1, Ordering::SeqCst)),
+            AuthAction::Transaction {
+                operation: TransactionOperation::Rollback,
+            } => change(),
+            _ => {}
+        }
+        Authorization::Allow
+    };
+    let connection = &mut entry.expect("the compartment").connection;
+    connection.authorizer(Some(hook)).expect("the hook");
+    begun
+}
+
+#[test]
+fn a_held_read_over_the_word_is_refused_as_a_first_use_is_and_keeps_its_bytes() {
+    for behind in [false, true] {
+        let (dir, store, file, peer) = beside_an_index("held_word");
+        let before = file_and_log(&file);
+        let marking = file.clone();
+        let word = u32::from(behind);
+        let begun = behind_the_comparison(&store, move || mark(&marking, word));
+        mark(&file, u32::from(!behind));
+        let read = || store.get(at(), &ContentHash::of(FIRST)).map(drop);
+        assert_eq!(read(), Err(unavailable(MARKED)), "behind: {behind}");
+        let transactions = begun.load(Ordering::SeqCst);
+        assert_eq!(transactions, usize::from(behind), "none over the word");
+        let first = open(file.parent().expect("the root"));
+        let used = first.get(at(), &ContentHash::of(FIRST)).map(drop);
+        assert_eq!(used, Err(unavailable(MARKED)), "a first use");
+        assert_eq!((store.fault(), first.fault()), (None, None));
+        drop(first);
+        assert!(file_and_log(&file) == before, "beside the peer");
+        if behind {
+            let release = store.release();
+            assert_eq!(release, Err(unavailable(MARKED)), "the read stays owed");
+        }
+        drop(peer);
+        drop(store);
+        assert!(file_and_log(&file) == before, "behind the last close");
+        dir.finish();
+    }
+}
+
+#[test]
+fn a_held_read_whose_index_does_not_read_is_refused_as_a_first_use_is_and_keeps_its_bytes() {
+    let compared = "compare the log with the engine's index failed: other error, code 0";
+    for (behind, found) in [(false, compared), (true, MARKED)] {
+        let (dir, store, file, peer) = beside_an_index("held_unread_index");
+        let before = file_and_log(&file);
+        let (index, second) = (sidecar(&file, "-shm"), dir.join("second"));
+        dir.made_file(&second);
+        let name = {
+            let second = second.clone();
+            move || drop(fs::hard_link(&index, &second))
+        };
+        match behind {
+            true => drop(behind_the_comparison(&store, name)),
+            false => {
+                let opened = store.opened(&mut store.lock(), at()).map(|_| ());
+                opened.expect("the file opens ahead of the second name");
+                name();
+            }
+        }
+        let read = store.get(at(), &ContentHash::of(FIRST)).map(drop);
+        assert_eq!(read, Err(unavailable(found)), "behind: {behind}");
+        assert!(second.exists(), "the index has a second name");
+        assert_eq!(store.fault().is_some(), !behind);
+        drop(peer);
+        drop(store);
+        assert!(file_and_log(&file) == before, "behind the last close");
+        dir.finish();
+    }
 }

@@ -8,8 +8,12 @@ use tod::serve::layout::{SINK, SPOOL};
 use tod::serve::stop::Stop;
 use tod::serve::{References, Stops};
 use tod::stores::{BLOBS, RECORDS};
+use tod_blob_fs::FsBlobStore;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-use tod_core::records::{CompartmentId, Key, Position, ScopeId, SourceCursor, SourceId, Timestamp};
+use tod_core::records::{
+    CompartmentId, ContentHash, Key, Position, ScopeId, SourceCursor, SourceId, Timestamp,
+};
 use tod_intake_spool::{IntakeSpool, LOCK_FILE};
 use tod_store_sqlite::SqliteStore;
 
@@ -621,5 +625,137 @@ fn a_start_whose_first_second_step_a_reader_holds_back_leaves_the_later_stores()
     assert_eq!((ran.status.code(), crate::stderr(&ran)), (Some(1), line));
     let health = support::status(&case.layout());
     assert_eq!(health, support::unhealthy("stores"));
+    case.finish();
+}
+
+fn large() -> Vec<u8> {
+    vec![7; 2_200_000]
+}
+
+fn sidecar(main: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", main.to_str().expect("a UTF-8 name")))
+}
+
+fn index_word(case: &Case) -> u32 {
+    let index = fs::read(sidecar(&compartment(case), "-shm")).expect("the index");
+    u32::from_ne_bytes(index[132..136].try_into().expect("a word"))
+}
+
+fn long(name: &str) -> (Case, CompartmentId) {
+    let case = Case::new(name);
+    assert_eq!(crate::start(&case), 0);
+    let stores = tod::stores::open(&data(&case)).expect("the two stores open");
+    let at = CompartmentId::of(support::registered(&stores.records));
+    let stored = stores.blobs.put(at, &large());
+    assert_eq!(stored, Ok(ContentHash::of(&large())));
+    drop(stores);
+    let records = data(&case).join(RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let spool = data(&case).join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    for (main, table) in [(records, "meta"), (spool, "base")] {
+        let framed = run_keeping(&main, &format!("UPDATE {table} SET id = id"));
+        assert_eq!(framed, 1, "{table}");
+    }
+    let log = fs::metadata(sidecar(&compartment(&case), "-wal")).expect("the log");
+    assert!(log.len() >= 32 + 4_096 * 536, "{} bytes", log.len());
+    assert_eq!(index_word(&case), 1, "an unsynced copy");
+    (case, at)
+}
+
+/// An `F_OFD_SETLK` lock belongs to the open file description, so closing another descriptor of the index leaves it.
+#[cfg(target_os = "linux")]
+fn attached(case: &Case) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let mut options = fs::File::options();
+    let index = options.read(true).write(true);
+    let index = index.open(sidecar(&compartment(case), "-shm"));
+    let index = index.expect("the index");
+    let lock = libc::flock {
+        l_type: libc::F_RDLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 128,
+        l_len: 1,
+        l_pid: 0,
+    };
+    // SAFETY: `lock` is an initialized `flock` record that outlives the call, and `index` is an open descriptor.
+    let set = unsafe { libc::fcntl(index.as_raw_fd(), libc::F_OFD_SETLK, &raw const lock) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    index
+}
+
+fn marked(case: &Case, at: CompartmentId) -> String {
+    let blobs = FsBlobStore::open(&data(case).join(BLOBS)).expect("the blob store opens");
+    let used = blobs.get(at, &ContentHash::of(&[]));
+    let used = used.expect_err("a first use over the word").to_string();
+    let text = "unavailable: empty the compartment's log failed: busy error, code 5";
+    assert_eq!(used, text);
+    let found = format!("the blob of no bytes does not read back: {used}");
+    self::at(case, "stores", BLOBS, &found)
+}
+
+fn serves(case: &Case, at: CompartmentId, ids: &[&str]) {
+    assert_eq!(crate::start(case), 0);
+    assert_eq!(support::status(&case.layout()), support::healthy());
+    support::delivered(&case.layout(), &StoreClock::at(START), ids);
+    let stores = tod::stores::open(&data(case)).expect("the two stores open");
+    let read = stores.blobs.get(at, &ContentHash::of(&large()));
+    assert!(read == Ok(Some(large())), "the payload of the long log");
+}
+
+#[test]
+fn a_held_judgment_over_a_long_log_passes_and_keeps_each_byte_and_the_start_behind_it_serves() {
+    let (case, at) = long("passed-long-log");
+    let sink = data(&case).join(SINK);
+    let mut masked = laid(&case);
+    masked.masked = Some((sink, 0o400));
+    let found = "the destination file could not be opened: Permission denied (os error 13)";
+    refused(&case, &masked, &self::at(&case, "sink", SINK, found));
+    support::append(&case.layout(), &["a"]);
+    serves(&case, at, &["a"]);
+    case.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_status_and_a_start_over_the_word_are_refused_as_a_first_use_is_and_keep_each_file() {
+    let (case, at) = long("refused-word");
+    let holder = attached(&case);
+    let laid = laid(&case);
+    let line = marked(&case, at);
+    laid.refuses_the_word("status", &format!("the stores did not open: {line}"));
+    laid.refuses_in_process(&case, &line, || crate::start(&case));
+    let spawn = || support::spawn("child", crate::CHILD, case.root(), &LINE);
+    laid.refuses_two_starts(&case, &line, spawn);
+    assert_eq!(index_word(&case), 1, "behind the last refusal");
+    drop(holder);
+    support::append(&case.layout(), &["a"]);
+    serves(&case, at, &["a"]);
+    case.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replacement_over_a_long_log_and_over_the_word_is_refused_and_keeps_each_file() {
+    let (case, at) = long("refused-word-replacement");
+    let dir = data(&case).join(SPOOL);
+    let spool = IntakeSpool::open(&dir).expect("the case's handle");
+    let last = spool.append(&support::source(), &support::arrival("a"));
+    last.expect("a delivery");
+    close_keeping(&dir, spool);
+    let laid = laid(&case);
+    let line = format!(
+        "1 deliveries of the spool are not acknowledged (acknowledged={BASE} last={}); start the service, stop \
+         it once it has taken the spool in and tod status reads unread=0, and say the word again found=-",
+        BASE + 1
+    );
+    laid.refuses_the_word("replace-spool", &line);
+    laid.lay();
+    let holder = attached(&case);
+    let line = marked(&case, at);
+    laid.refuses_the_word("replace-spool", &format!("the stores did not open: {line}"));
+    assert_eq!(index_word(&case), 1, "behind the refusal");
+    drop(holder);
+    serves(&case, at, &["a"]);
+    let ran = word("replace-spool", &data(&case));
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     case.finish();
 }

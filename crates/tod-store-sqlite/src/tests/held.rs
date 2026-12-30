@@ -7,7 +7,9 @@ use rusqlite::config::DbConfig;
 use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
 use super::{clock, connect, fresh, remove, subject};
-use crate::{ErrorClass, FILE_NAME, Older, OpenError, Phase, Share, SqliteStore, layout, sidecar};
+use crate::{
+    ErrorClass, FILE_NAME, Older, OpenError, Phase, Share, SqliteStore, Unwritten, layout, sidecar,
+};
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
@@ -83,6 +85,9 @@ fn k6_a_first_step_whose_directory_sync_fails_leaves_the_main_file_and_the_log_a
 #[test]
 fn a_held_handle_reads_the_log_s_rows_and_its_drop_leaves_the_main_file_and_the_log() {
     let dir = killed("held-reads");
+    let log = File::open(file(&dir, "-wal")).expect("the log");
+    assert_eq!(Unwritten(&log).write_at(&[0; 7], 3).ok(), Some(7));
+    drop(log);
     let before = main_and_log(&dir);
     for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
         let store = held(&dir, clock()).expect("a held handle");

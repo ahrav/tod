@@ -16,7 +16,9 @@ use tod_core::records::Timestamp;
 use super::recorded::{CHANGE, Change};
 use super::scratch::Scratch;
 use super::{BASE, PROBED, READ_LOCKED, arrival, at, case, other, positioned, source, spool};
-use crate::{FILE_NAME, IntakeSpool, Lock, OpenError, Share, connect, sidecar, sleep_to_retry};
+use crate::{
+    FILE_NAME, Gate, IntakeSpool, Lock, OpenError, Share, connect, sidecar, sleep_to_retry,
+};
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
@@ -376,6 +378,30 @@ fn a_held_spool_makes_no_replacement_and_makes_one_behind_the_fold() {
     assert_eq!(held.fold(), Ok(()));
     let made = joiner.replacement(&next, now).expect("a successor");
     drop((made, held, joiner));
+    case.remove();
+}
+
+#[test]
+fn a_replacement_of_an_open_spool_waits_for_no_other_thread_s_gate() {
+    let mut case = case("held-open-gate");
+    let dir = killed(&mut case);
+    let spool = IntakeSpool::open_sole(&dir).expect("a sole handle");
+    let next = case.spool("next");
+    let now = Timestamp::from_millis(super::NOW + 2);
+    let share = Share::take(&dir.join(FILE_NAME)).expect("a share of the file");
+    let me = thread::current().id();
+    let taken = share.with(|entry| entry.gate.replace(me));
+    assert_eq!(taken, None, "a free gate");
+    let gate = Gate(Some(share.0));
+    let waits = share.with(|entry| entry.waits);
+    let made = thread::scope(|scope| {
+        let made = scope.spawn(|| spool.replacement(&next, now).map(drop));
+        made.join().expect("the second thread")
+    });
+    assert_eq!(made, Ok(()));
+    let stands = share.with(|entry| (entry.gate, entry.waits));
+    assert_eq!(stands, (Some(me), waits), "the held gate and no wait");
+    drop((gate, share, spool));
     case.remove();
 }
 

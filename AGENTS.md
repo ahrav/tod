@@ -63,7 +63,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `comparison::the_records_of_a_pass` fails, or reads the saved pass that `TOD_PASS` names and compares no text. With one of the first,
   `comparison::the_host_s_inputs` of `tod-sim` fails or writes the host's inputs into the directory that
   `TOD_COMPARISON_INPUTS` names.
-- `cargo nextest run -p tod --features agent --test start`, the 228 cases behind the feature `agent` that run without the
+- `cargo nextest run -p tod --features agent --test start`, the 262 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
   unit and those of the launch of a triage session. This run is a part of the check of `start` and no evidence for the

@@ -16,9 +16,18 @@ use rusqlite::config::DbConfig;
 
 use crate::support::{self, Case, Ran};
 
-/// SQLite's `WALINDEX_PGSZ`, the size of one index region. A log of at most `HASHTABLE_NPAGE_ONE`, 4,062, frames has an
-/// index of one region.
+/// SQLite's `WALINDEX_PGSZ`, the size of one index region. The first region names `HASHTABLE_NPAGE_ONE`, 4,062, frames
+/// and each later one `HASHTABLE_NPAGE`, 4,096.
 const INDEX: usize = 32_768;
+
+/// `log` starts at the 32-byte WAL header.
+fn index_length(log: &[u8]) -> usize {
+    let page = log.get(8..12).map_or(0, |size| {
+        u32::from_be_bytes([size[0], size[1], size[2], size[3]])
+    });
+    let frames = log.len().saturating_sub(32) / (page as usize + 24);
+    (((frames + 33) / 4_096 + 1) * INDEX).next_multiple_of(page_size())
+}
 
 fn past() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
@@ -168,22 +177,24 @@ impl Laid {
             assert_eq!(now.len(), bytes.len(), "{what}: the length of {at}");
             assert!(now == bytes, "{what}: the bytes of {at}");
         }
-        let length = INDEX.max(page_size());
         for (at, bytes) in &found {
             if !self.changing(at) && self.sidecar(at, "-shm") {
+                let main = at.to_str().and_then(|name| name.strip_suffix("-shm"));
+                let log = format!("{}-wal", main.expect("a UTF-8 name"));
+                let log = found.get(Path::new(&log)).map_or(&[][..], Vec::as_slice);
                 assert!(
-                    bytes.is_empty() || bytes.len() == length,
+                    bytes.is_empty() || bytes.len() == index_length(log),
                     "{what}: {}: {} bytes",
                     at.display(),
                     bytes.len()
                 );
             }
         }
-        for log in laid.keys().filter(|at| self.sidecar(at, "-wal")) {
+        for (log, bytes) in laid.iter().filter(|(at, _)| self.sidecar(at, "-wal")) {
             let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
             let name = format!("{}-shm", main.expect("a UTF-8 name"));
             let index = found.get(Path::new(&name)).map(Vec::len);
-            assert_eq!(index, Some(length), "{what}: {name}");
+            assert_eq!(index, Some(index_length(bytes)), "{what}: {name}");
         }
     }
 
@@ -233,12 +244,16 @@ impl Laid {
     /// Asserts that `tod status` and `tod replace-spool` each end at status 1 with `line` and keep the root.
     pub fn refuses_the_words(&self, line: &str) {
         for name in ["status", "replace-spool"] {
-            let ran = self.around(name, || word(name, &self.data));
-            assert_eq!(ran.status.code(), Some(1), "{name}: {ran:?}");
-            assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
-            let line = format!("tod {name}: the stores did not open: {line}\n");
-            assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+            self.refuses_the_word(name, &format!("the stores did not open: {line}"));
         }
+    }
+
+    pub fn refuses_the_word(&self, name: &str, line: &str) {
+        let ran = self.around(name, || word(name, &self.data));
+        assert_eq!(ran.status.code(), Some(1), "{name}: {ran:?}");
+        assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
+        let line = format!("tod {name}: {line}\n");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
     }
 
     pub fn refuses_two_starts(&self, case: &Case, line: &str, start: impl Fn() -> Ran) {

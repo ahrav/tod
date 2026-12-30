@@ -31,19 +31,23 @@ the root as found.
    `TOD_PROJECTS` with the stored projects; see "The configured projects".
 5. The writes, by two calls. `Held::sink` makes a start's repair of the sink and the open of the destination. Behind it
    `tod replace-spool` makes its own judgments (`replaceable` of `crates/tod/src/serve/replace.rs`), in this order: the
-   acknowledged position of `intake` against its last, the same pair of `triage` and of each stored project, a whole range
-   that is left at every one of these sources, and the retired name that its time gives. Where one refuses, or a position
+   acknowledged position of `intake` against its last, whether the stored projects read and are at most 8, the same pair of
+   `triage` and of each stored project, a whole range that is left at every one of these sources, and the retired name that
+   its time gives. Where one refuses, or a position
    does not read, the word ends at status 1 with its own line and `Held::write` does not run. `Held::write` makes the
    record store's `fold`, with the raise of the form level at a start; the blob store's `release`; the spool's `fold`. A
    failure is refused with the landed text of its step. That of `release` has the line of the blob of no bytes.
 6. At a start, the connections writer, the client's directory, the listener and its gate, the agent's set-up with the
    second comparison of the projects, the gain of a project and the first `healthy`, as landed.
 
-`set_up`, `set_up_named` and `judge` run points 2 and 5 for their other callers. `judge_as_found` left with its last
-caller. `tod pause`, `resume` and `cancel`, and `tod status` and `tod replace-spool` on a root that is no service's,
-open the record store by its two steps with the handle's fault read between them. An entry that names `judge_with` or
-`judge_as_found` as the road of a start or of `tod status` now means `first_steps` and then the two calls of point 5,
-and one that names `set_up_named` as the road of a start means `set_up_held`.
+`set_up`, `set_up_named` and `judge` run points 2 and 5 for their other callers. `judge_as_found` runs them for a case of
+issue 682 alone. `tod pause`, `resume` and `cancel`, and `tod status` and `tod replace-spool` on a root that is no
+service's, open the record store by its two steps with the handle's fault read between them. An entry that names
+`judge_with` or `judge_as_found` as the road of a start or of `tod status` now means `first_steps` and then the two calls
+of point 5, and one that names `set_up_named` as the road of a start means `set_up_held`.
+
+`tod spend` takes the road of `tod status`: points 2, 3 and 5, with no judgment of its own ahead of `Held::write`. Each
+refusal of `spend::write` stands behind the writes, as landed.
 
 **A check that a later change adds to a first-use step stands in the first step.**
 
@@ -85,6 +89,37 @@ refusals behind that open stands behind the writes too.
 **The word and a project's source.** `tod replace-spool` refuses a project's unacknowledged delivery since entry 605.
 `replaceable` judges the source of each stored project beside `intake` and `triage`, so that refusal stands ahead of
 `Held::write` too. Where the stored projects do not list, `Held::write` does not run either.
+
+## A compartment's long log and the word of an unsynced copy
+
+By `677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md` a first use answers busy over the word at byte
+132 of the index, which marks a copy with no sync. By
+`682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md` it leaves a log of 4,096 uncopied frames or more in
+place. A held read (`compare_held` of `crates/tod-blob-fs/src/write.rs`) makes the judgments of that first use up to the
+pass:
+
+- It reads the index ahead of its transaction, by the function that the first use calls. A word above 0 ends it with
+  `empty the compartment's log failed: busy error, code 5`, and the handle stays usable. An index that does not read ends
+  it at the comparison, with the quarantine.
+- It compares the frames and writes none.
+- Behind its `ROLLBACK` it reads the index again. A word above 0, or an index that does not read, ends it with the busy
+  line.
+- It counts no frames and asks for no pass. So a long log passes the held read, and `release` leaves it in place.
+
+The drop of a held store interrupts each connection. The close then asks for the word and not for the log's counts, since a
+statement would clear the interrupt. So a log that another handle filled keeps its frames, and a log beside the word
+stays.
+
+The cases stand in `crates/tod/tests/service/refused_root.rs`, over a root whose stores closed behind a payload of
+2,200,000 bytes, and in `crates/tod-blob-fs/src/tests/held.rs`:
+
+- `a_held_judgment_over_a_long_log_passes_...`: both words and three starts end at the sink, behind the held read. Each
+  main file and each log keeps its bytes, and the start behind them serves.
+- `a_status_and_a_start_over_the_word_...` and `a_replacement_over_a_long_log_and_over_the_word_...`: the case holds the
+  engine's lock on byte 128 of the index, so the word stands. Each line is the one that a first use outside a hold gives,
+  and the word reads 1 behind the last refusal.
+- `a_held_read_over_the_word_...` and `a_held_read_whose_index_does_not_read_...`: both reads of the index, each at a word
+  and at an index with a second name.
 
 ## The writes that move
 
@@ -235,6 +270,14 @@ Each landed file keeps its bytes. Each sentence stands whole, with what holds no
   The order of the lines holds, and each is said at that place. The start also makes the comparison ahead of its writes.
 - `588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`: "Now: it also reads the whole frames behind
   those N, once, and writes none of them." A start reads them twice, in the held read and in `release`.
+- `682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`: "Each word on the stopped root walks the log too,
+  and one that reads a payload runs the write-again: two calls of `tod status` took 2.1 s each at a log of 134 MB in the
+  preview." A `tod status` or a `tod replace-spool` that a judgment ahead of the writes refuses runs none. One that passes
+  reads the admitted frames once more, in the held read.
+- The same file: "Now each start, and each word that reads a payload, writes the header and the admitted frames again,
+  until a later copy of them is synced." It holds for a start and a word that no judgment ahead of the writes refuses.
+- The same file: "Each close of a handle's connection then asks whether the main file still lacks a sync that the log makes
+  up for." The close of a held store's connection asks so by the word alone. The interrupt keeps the frames of a long log.
 
 ### Ended
 
@@ -304,7 +347,7 @@ Where one root holds both faults of a pair, another line prints first than befor
 ## The limits
 
 - A start or a word that passes writes what it wrote before. `tod status` at status 0 still copies each log into its main
-  file. So do `tod cancel` of an unknown id, `tod pause` and `tod resume`, for the record store alone. The words that open
+  file, but a compartment's long one, which entry 682 leaves in place. So do `tod cancel` of an unknown id, `tod pause` and `tod resume`, for the record store alone. The words that open
   the record store alone copy its log also where they end at status 1 behind that open, as a `tod pause` does at a line of
   a compartment's log. `tod status` on a root that serves copies each log too where it ends at status 1 behind its opens:
   its own read, an alert's record or standard output failed.
