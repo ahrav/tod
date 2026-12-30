@@ -17,7 +17,7 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{across, replace, status, wire};
+use tod::serve::{across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -54,7 +54,12 @@ fn hosted(
 
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    let exit = match cli::line(std::env::args_os().skip(1)) {
+    let line = cli::line(std::env::args_os().skip(1));
+    let act = match &line {
+        Ok(Line::Spend(_, act)) => Some(act.clone()),
+        _ => None,
+    };
+    let exit = match line {
         Err(usage) => {
             let _ = writeln!(err, "{usage}");
             Exit::Usage
@@ -153,14 +158,19 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::ReplaceSpool(root)) => {
+        Ok(Line::ReplaceSpool(root) | Line::Spend(root, _)) => {
+            let word = act.as_ref().map_or("replace-spool", |_| "spend");
             let command = Command::Status { root };
             let failed = |text: String| (Exit::Failed, text);
             let answer = match leased(&command) {
                 Ok(Leased::Served(opened)) => {
                     let now = tod_store_sqlite::system_clock();
                     let exchange = tod_host_os::exchange::names;
-                    replace::replace(command.root(), opened, now, exchange).map_err(failed)
+                    let done = match &act {
+                        Some(act) => spend::write(&*opened.records, &*opened.blobs, act),
+                        None => replace::replace(command.root(), opened, now, exchange),
+                    };
+                    done.map_err(failed)
                 }
                 Ok(Leased::Stores(..)) => {
                     let text = "the root is no data directory of a service";
@@ -187,7 +197,7 @@ fn main() -> ExitCode {
                 Ok(()) => Exit::Ran,
                 Err((exit, text)) => {
                     let text = text.replace('\r', "\\r").replace('\n', "\\n");
-                    let _ = err.write_all(format!("tod replace-spool: {text}\n").as_bytes());
+                    let _ = err.write_all(format!("tod {word}: {text}\n").as_bytes());
                     exit
                 }
             }
