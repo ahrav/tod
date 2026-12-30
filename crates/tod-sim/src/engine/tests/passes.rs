@@ -1425,13 +1425,14 @@ fn a_grant_under_its_floor_or_a_lease_past_one_term_fails_the_run() {
 
 #[test]
 fn a_written_lease_under_one_term_from_its_start_mark_fails_the_run() {
-    use Road::{Cancel, Claim, PassGrant, PassRenewal};
+    use Road::{BehindAPass, Cancel, Claim, PassGrant, PassRenewal};
     #[derive(Debug, Clone, Copy)]
     enum Road {
         Claim,
         Cancel,
         PassGrant,
         PassRenewal,
+        BehindAPass,
     }
     const SEED: u64 = 5;
     const FLOOR: Option<&str> = Some("lease.floor");
@@ -1444,6 +1445,7 @@ fn a_written_lease_under_one_term_from_its_start_mark_fails_the_run() {
         (PassRenewal, 0, None),
         (PassRenewal, 1, FLOOR),
         (Cancel, 1, None),
+        (BehindAPass, 1, None),
     ];
     for row @ (road, less, rule) in rows {
         let report = judged_at(SEED, move |stage| {
@@ -1471,6 +1473,10 @@ fn a_written_lease_under_one_term_from_its_start_mark_fails_the_run() {
                 Cancel => Verb::CancelTask(lease.task),
                 PassGrant => return stage.pass(None, &[], write),
                 PassRenewal => return stage.pass(Some(&lease), &[], write),
+                BehindAPass => {
+                    stage.pass(None, &[], |_| {});
+                    return write(&stage.kernel);
+                }
             };
             let made = stage.ctx.call(verb, None, |kernel| {
                 write(kernel);
@@ -1480,6 +1486,17 @@ fn a_written_lease_under_one_term_from_its_start_mark_fails_the_run() {
         });
         ends(&report, &row, rule, &[]);
     }
+    let report = judged_at(SEED, |stage| {
+        let lease = stage.claimed();
+        stage.tick(10_000);
+        let mut task = stage.run.world.task(lease.task).expect("the held task");
+        task.lease_expires_at = Some(after(stage.run.world.store_time(), 29_999));
+        stage.bare(Record::Task(task));
+    });
+    let row = "a renewal 1 ms short in a pass with no guard";
+    ends(&report, &row, FLOOR, &[]);
+    let detail = report.failure.expect("the failure").detail;
+    assert!(detail.contains("fence.owed"), "{row}: {detail}");
 }
 
 #[test]

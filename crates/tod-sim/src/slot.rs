@@ -988,13 +988,16 @@ fn short(row: &Task, later: &Task) -> bool {
 
 /// Clause `lease.floor` reads each `Running` task with `lease_expires_at` set in `after` and a row in `before`, where
 /// `fencing_token` is higher in `after`, or where `before`'s `lease_expires_at` is set and differs from `after`'s.
-/// It fails at such a task when `after`'s `lease_expires_at` is below `start` plus `REST_LEASE_MS`, or when that sum
-/// exceeds `u64::MAX`.
+/// `lease.floor` records a violation for a task it reads when `after`'s `lease_expires_at` is below `opened` plus
+/// `REST_LEASE_MS`, or when that sum exceeds `u64::MAX`.
+/// `opened` is `World::store_time` at the start mark of the `Claim` verb or the pass that applied the change. The kernel
+/// reads the same clock at or after that mark, so `opened` is a lower bound of the kernel's reading. `lease.floor` accepts
+/// an expiry that is short by at most the clock's advance between the mark and that reading.
 /// The returned `Tally` records `lease.floor` violations alone.
-pub fn lease_floor(before: &Snapshot, after: &Snapshot, start: Timestamp) -> Tally {
+pub fn lease_floor(before: &Snapshot, after: &Snapshot, opened: Timestamp) -> Tally {
     const NAME: &str = "lease_floor";
     let mut tally = Tally::default();
-    let floor = start.as_millis().checked_add(REST_LEASE_MS);
+    let floor = opened.as_millis().checked_add(REST_LEASE_MS);
     for later in after.tasks() {
         let Some((row, expiry)) = before.task(later.id).zip(leased(later)) else {
             continue;
@@ -3274,17 +3277,18 @@ mod tests {
         const NOBODY: u128 = 0;
         type TermRow = (tod_core::records::TaskState, u128, u32, u64, Option<u64>);
 
-        fn term_view(at: u64, held: Option<TermRow>) -> Snapshot {
+        fn term_view(at: u64, rows: impl IntoIterator<Item = (TaskId, TermRow)>) -> Snapshot {
             use tod_core::records::{Timestamp, WorkerId};
-            let row = held.map(|(state, holder, count, token, expiry)| {
-                let mut row = Task::new(task(), Serves::Goal, scope(), home(), START);
+            let row = |(id, (state, holder, count, token, expiry)): (_, TermRow)| {
+                let mut row = Task::new(id, Serves::Goal, scope(), home(), START);
                 (row.state, row.grants_since_step) = (state, count);
                 row.lease_holder = WorkerId::mint(START, holder).filter(|_| holder != NOBODY);
                 row.fencing_token = FencingToken::new(token).expect("a token");
                 row.lease_expires_at = expiry.map(Timestamp::from_millis);
                 Versioned::new(Record::Task(row), token)
-            });
-            Snapshot::new(Timestamp::from_millis(at), row, Vec::new(), Vec::new())
+            };
+            let rows = rows.into_iter().map(row);
+            Snapshot::new(Timestamp::from_millis(at), rows, Vec::new(), Vec::new())
         }
 
         fn terms(
@@ -3292,14 +3296,18 @@ mod tests {
             from: Option<TermRow>,
             to: TermRow,
         ) -> Vec<&'static str> {
-            let before = term_view(earlier, from);
-            let tally = super::super::rests(&before, &term_view(later, Some(to)));
+            let before = term_view(earlier, from.map(|row| (task(), row)));
+            let after = term_view(later, [(task(), to)]);
+            term_clauses(&super::super::rests(&before, &after))
+        }
+
+        fn term_clauses(tally: &Tally) -> Vec<&'static str> {
             let key = Concern::Key(Key::Task(task()));
             let named = |(clause, concern)| {
                 assert_eq!(concern, key, "{clause}");
                 clause
             };
-            concerns(&tally).into_iter().map(named).collect()
+            concerns(tally).into_iter().map(named).collect()
         }
 
         #[test]
@@ -3416,17 +3424,13 @@ mod tests {
             use tod_core::records::TaskState::{Cancelled, Pending, Running};
             const NONE: &[&str] = &[];
             const FLOOR: &[&str] = &["lease.floor"];
-            let judge = |start, from, to| -> Vec<&'static str> {
-                let start = tod_core::records::Timestamp::from_millis(start);
-                let (before, after) = (term_view(0, from), term_view(0, Some(to)));
-                let tally = super::super::lease_floor(&before, &after, start);
+            let judge = |opened, from: Option<TermRow>, to| {
+                let opened = tod_core::records::Timestamp::from_millis(opened);
+                let before = term_view(0, from.map(|row| (task(), row)));
+                let after = term_view(0, [(task(), to)]);
+                let tally = super::super::lease_floor(&before, &after, opened);
                 assert!(tally.premises.is_empty(), "{:?}", tally.premises);
-                let key = Concern::Key(Key::Task(task()));
-                let named = |(clause, concern)| {
-                    assert_eq!(concern, key, "{clause}");
-                    clause
-                };
-                concerns(&tally).into_iter().map(named).collect()
+                term_clauses(&tally)
             };
             let held = |count, expiry| (Running, 1, count, 4, expiry);
             let first = (Pending, NOBODY, 0, 4, None);
@@ -3437,11 +3441,7 @@ mod tests {
                 ("at the bound", held(8, Some(500)), (1, 9, 5)),
                 ("a holder and no expiry", held(1, None), (1, 2, 5)),
                 ("a renewal", held(1, Some(500)), (1, 1, 4)),
-                (
-                    "a renewal that ends sooner",
-                    held(1, Some(40_000)),
-                    (1, 1, 4),
-                ),
+                ("a shortening renewal", held(1, Some(40_000)), (1, 1, 4)),
             ];
             for (leg, from, (holder, count, token)) in written {
                 let ends = |expiry| (Running, holder, count, token, Some(expiry));
@@ -3466,9 +3466,24 @@ mod tests {
             for (leg, from, to) in unread {
                 assert_eq!(judge(1_000, from, to), NONE, "{leg}");
             }
-            let last = |start| judge(start, Some(first), (Running, 1, 1, 5, Some(u64::MAX)));
+            let last = |opened| judge(opened, Some(first), (Running, 1, 1, 5, Some(u64::MAX)));
             assert_eq!(last(u64::MAX - 30_000), NONE, "a floor at the largest time");
             assert_eq!(last(u64::MAX - 29_999), FLOOR, "a floor 1 ms past it");
+        }
+
+        #[test]
+        fn lease_floor_judges_each_task_behind_one_that_it_leaves_alone() {
+            use tod_core::records::{TaskState::Running, Timestamp};
+            let ids = [1, 2, 3].map(|nth| TaskId::mint(START, nth).expect("an id"));
+            assert!(ids.is_sorted());
+            let [new, renewed, granted] = ids;
+            let row = |id, token, expiry| (id, (Running, 1, 1, token, Some(expiry)));
+            let before = term_view(0, [renewed, granted].map(|id| row(id, 4, 500)));
+            let after = [(new, 5, 1), (renewed, 4, 30_999), (granted, 5, 30_999)];
+            let after = term_view(0, after.map(|(id, token, expiry)| row(id, token, expiry)));
+            let tally = super::super::lease_floor(&before, &after, Timestamp::from_millis(1_000));
+            let short = |id| ("lease.floor", Concern::Key(Key::Task(id)));
+            assert_eq!(concerns(&tally), [renewed, granted].map(short));
         }
 
         #[test]

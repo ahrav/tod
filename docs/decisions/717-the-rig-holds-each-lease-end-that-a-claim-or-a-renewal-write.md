@@ -5,9 +5,10 @@ A claim and a renewal each read the record store's clock inside their call and s
 of the lease. The rig held a grant's end to a floor from the task's earlier row alone, by `grant.short` of
 `691-the-rule-on-rests-reads-the-term-of-a-lease-from-the-two-sna.md`. A task's first grant has no earlier end, and a grant
 to the same holder was held to the earlier end alone. A renewal's end met a floor by `renewal.late` alone, in a pass that
-owed one. An outside search changed one line of the kernel at a time at `f6ced90d992c`. A kernel whose first grant is half a
-term short passed every line, and so did one whose first grant is 1 ms short. A lease that is too short lets a second worker
-take a task from one that still works.
+owed one. An outside search changed one line of the kernel at a time. Issue #717 places it on `f6ced90d992c` with the rule
+of that file over it; the commit alone holds neither that rule nor seed 451 of `sim/seeds.txt`. The table below repeats its
+kernels at `4e863733b`, which holds both. A kernel whose first grant is half a term short passed every line, and so did one
+whose first grant is 1 ms short. A lease that is too short lets a second worker take a task from one that still works.
 
 One clause, `lease.floor`, now holds each end that a claim or a renewal writes to the store's time at the start mark plus
 one term, within the limits below. No line of the kernel, of a port or of an adapter changes, and no listed case, stored
@@ -43,10 +44,13 @@ its own field `at` the time that `at_start` read already. `Rules.opened` hands t
 stays as it is: its sum saturates, and this clause must fail there. The failure text of a rule that `discharge` judges prints
 the pass whole, so it now shows that field too.
 
-`Run::judge` joins the clause behind `rests` and ahead of `pass_fence` and `finished`. So `rest.early`, `rest.count`,
-`grant.short` and `lease.long` keep the names of their failures. A change that fails `lease.floor` and a clause of
-`pass_fence` is named `lease.floor`, and the other stands in the same failure's detail. The clause counts no premise, so
-`premises=` of each line keeps its text.
+`Run::judge` joins the clause behind `rests` and ahead of `pass_fence` and `finished`. So a change that fails `rest.early`,
+`rest.count`, `grant.short` or `lease.long` keeps that name. A change that fails `lease.floor` and a clause of `pass_fence`
+is named `lease.floor`, and the other stands in the same failure's detail. A run keeps its first failure alone, so a line of
+a wrong kernel that failed under another name takes the name `lease.floor` where an earlier change now fails that clause.
+
+The clause counts no premise, so `premises=` of each line of the unchanged kernel keeps its text. A passing line therefore
+does not show whether the clause read a written end; the wrong kernels and the cases below show it.
 
 **The wrong kernels.** Each is one changed line of `Kernel::claim` or `Kernel::renew`, planted in a scratch copy of
 `4e863733b`, and run with the clause and without it over the 109 seeds of `sim/seeds.txt`, 1,635 lines, and over the 15
@@ -79,12 +83,13 @@ spare:
 **The cases.** `lease_floor_fails_each_written_end_ahead_of_one_term_from_the_start_mark` in `slot.rs` reads the function:
 each kind of grant and a renewal at the floor and 1 ms below it, a renewal that ends sooner than the lease it renews, a grant
 that leaves the expiry as it stood, the five changes that the clause leaves alone, and a floor at the largest time and past
-it.
+it. `lease_floor_judges_each_task_behind_one_that_it_leaves_alone` holds two short ends behind a task with no earlier row.
 `a_written_lease_under_one_term_from_its_start_mark_fails_the_run` in `engine/tests/passes.rs` reads the engine's half at
 seed 5, where the slot's clock stands 45,000 ms behind the store's. The store's clock moves between the claim, the start
 mark and the put. A claim's grant, a grant in a pass that starts under no lease and a renewal in a pass each pass at the
-floor and fail 1 ms below it, and the same short grant passes inside a `CancelTask` verb. A claim's grant that also ends
-ahead of the earlier expiry is named `grant.short`.
+floor and fail 1 ms below it. The same short grant passes inside a `CancelTask` verb, and behind the end of a pass. A
+claim's grant that also ends ahead of the earlier expiry is named `grant.short`, and a short renewal with no guard is named
+`lease.floor` with `fence.owed` in its detail.
 
 **The sentences that this entry changes.** All six stand in
 `691-the-rule-on-rests-reads-the-term-of-a-lease-from-the-two-sna.md`, which keeps its bytes. The first stands there under
@@ -142,7 +147,11 @@ stood.
 - A lease that is short by no more than the store's clock moved between the start mark and the reading passes. By the
   outside search the reading stands at the mark's time on 91 of 100 grants and on 83 of 100 renewals, and each of the 994
   listed lines on which a renewal half a term short passes is such a line.
-- A commit that a kernel makes outside a slot's verb and outside a pass is not read.
+- A commit that a slot makes outside a verb's mark and outside a pass is not read.
+- A commit through the host's own ports is judged by no rule when it lands, and only tests commit there during a run. The
+  clause compares the run's last judged snapshot with the later one, so the next applied commit of a `Claim` verb or of a
+  pass reads such a row against its own start mark, unless another judged change stands between the two. That mark can stand
+  behind the row's own reading of the clock, and then a whole term fails.
 - An expiry set under an unchanged token on a row that held none is not read. The kernel writes none: a claim raises the
   token, and `renew` refuses a row that holds no whole lease with `NotLeased`.
 - A renewal that leaves the expiry as it stood is not told as one. `renewal.late` judges one that was due.
