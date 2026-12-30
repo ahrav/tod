@@ -142,12 +142,13 @@
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
 //! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
-//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= bound` and, under `Full`, in a pass behind a commit when `length >= bound / 2`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
-//! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old, and the open log can then
-//! grow to `LOG_BOUND` (256 MiB), the threshold for requesting a `TRUNCATE` checkpoint.
+//! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
+//! An index word marks a log copy awaiting sync. The handle that set the word clears it after syncing the copy.
+//! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
 //! Under [`Durability::Full`], `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
@@ -196,7 +197,7 @@
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error. Where the fault's step is one of `FIRST_USE`, a `get`
+//! answers and [`FsBlobStore::fault`] names the first error. A `get` of a compartment whose log copy or its sync failed returns `Unavailable`. Where the fault's step is one of `FIRST_USE`, a `get`
 //! of a compartment whose entry is not `used` returns that quarantine ahead of any open. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
@@ -248,6 +249,7 @@ mod file;
 mod port;
 mod read;
 mod root;
+mod slices;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -283,6 +285,11 @@ impl Durability {
     }
 }
 
+/// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
+/// `SyncRange` writes dirty pages in the range and waits for writeback to finish. It returns the error of an earlier failed
+/// write of the file for a range past the file's end too.
+pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
+
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
 /// opens its file. One mutex guards the handle's compartments, so calls on one handle run one at a time across its
 /// compartments; a worker that needs compartments to progress apart takes a handle of its own.
@@ -291,6 +298,7 @@ pub struct FsBlobStore {
     durability: Durability,
     bound: file::Bound,
     sync: fn(&File) -> std::io::Result<()>,
+    range: Option<SyncRange>,
     remove: fn(&Path) -> std::io::Result<()>,
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
@@ -305,12 +313,11 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
-    /// The count in frames of 1,024-byte pages from which the handle's pass is due; a file of other pages counts
-    /// the same bytes in its own pages, as [`Compartment::pass_at`] gives. The reading behind a commit that opens
-    /// the byte gate runs a `FULL` pass where its row is not busy and the log holds more frames than the mark.
-    /// A `noted` instant younger than `PUT_OFF` defers that pass.
+    /// `threshold` counts frames of 1,024-byte pages. [`Compartment::pass_at`] converts that byte count to frames at the
+    /// file's page size.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
     bound: u64,
     /// A put whose `TRUNCATE` pass at `bound` is refused as busy inserts its compartment, and the compartment's next
     /// commit removes it.
@@ -320,6 +327,8 @@ struct State {
 }
 
 struct Compartment {
+    slices: Option<slices::Slices>,
+    path: PathBuf,
     connection: Connection,
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
@@ -354,6 +363,7 @@ impl FsBlobStore {
             durability,
             bound: file::BOUND,
             sync: File::sync_all,
+            range: None,
             remove: |path| fs::remove_file(path),
             root_handle,
             puts: AtomicU64::new(0),
@@ -368,6 +378,14 @@ impl FsBlobStore {
                 noted: None,
             }),
         }
+    }
+
+    /// If `range` is `None`, `slice` calls `entry.settled(PortErrorKind::OutcomeUnknown)` directly.
+    /// See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
+    #[must_use]
+    pub fn ranged(mut self, range: Option<SyncRange>) -> Self {
+        self.range = range;
+        self
     }
 
     /// The durability mode that the store's marker names.
@@ -397,8 +415,8 @@ impl FsBlobStore {
     }
 
     /// `arrivals` notes the reading of `clock`. While that note is under 250 ms old, a put or a batch into any
-    /// compartment of this handle defers the `FULL` pass that its commit finds due. The first due reading at
-    /// 250 ms or more runs it. A put at `bound` runs `TRUNCATE` before writing, even during the 250 ms.
+    /// compartment of this handle can defer the pass its commit finds due. A put at `bound` runs `TRUNCATE` before
+    /// writing, even during the 250 ms.
     pub fn arrivals(&self) {
         self.notes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.lock();

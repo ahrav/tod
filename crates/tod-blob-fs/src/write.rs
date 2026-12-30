@@ -13,6 +13,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::{log_entry, sidecar};
+use crate::slices::{AGAIN, LONG};
 use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
@@ -33,13 +34,13 @@ const BEHIND: &str = "find no whole commit behind a frame that fails";
 pub(crate) const FIRST_USE: [&str; 5] = [EMPTY, LOG_SYNC, COMPARE, FIRST_BLOCK, BEHIND];
 const NOT_AS_WRITTEN: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
 const LATER_COMMIT: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
-const COPY: &str = "copy the compartment's log";
-const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+pub(crate) const COPY: &str = "copy the compartment's log";
+pub(crate) const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 /// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
-/// `copy` defers a due pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
+/// `PUT_OFF` limits how long `copy` can defer a due pass after the handle's `noted` instant.
 const PUT_OFF: Duration = Duration::from_millis(250);
 /// The page size in whose frames a handle counts its threshold.
 const THRESHOLD_PAGE: u64 = 1_024;
@@ -65,7 +66,7 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 }
 
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
-const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+pub(crate) const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
 const ZERO_RUN: usize = PIECE / 4_096;
 
@@ -152,6 +153,7 @@ impl FsBlobStore {
         }
         let length = entry.share.as_ref().map_or(0, |share| share.log_length());
         if length >= bound {
+            entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
                 Ok(Pass::Whole(..)) => {}
                 Ok(Pass::Held) => {
@@ -195,6 +197,7 @@ impl FsBlobStore {
                 }
             }
         }
+        self.intact(entry)?;
         connection.execute_batch("COMMIT").map_err(|error| {
             Fault::engine(COMMIT, &error).quarantine(PortErrorKind::OutcomeUnknown)
         })?;
@@ -206,13 +209,27 @@ impl FsBlobStore {
         let payload = unstored.iter().fold(0_u64, |sum, (_, bytes)| {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
-        if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
-            let pass_at = entry.pass_at(threshold);
-            let connection = &mut entry.connection;
-            let put_off =
-                || noted.is_some_and(|at| (self.clock)().saturating_duration_since(at) < PUT_OFF);
-            let copied = copy(connection, pass_at, entry.wait, put_off);
-            copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
+        let ended = entry.slices.is_some();
+        if ended && self.slice(entry)? {
+            return Ok(());
+        }
+        let full = self.durability == Durability::Full;
+        let standing = if length < bound { length } else { 0 };
+        let half = full && standing >= bound / 2;
+        let statement = if half { TRUNCATE } else { FULL };
+        if ended || length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let pass_at = if ended { 0 } else { entry.pass_at(threshold) };
+            let long = full.then_some(if ended { AGAIN } else { LONG });
+            let age = |at| (self.clock)().saturating_duration_since(at);
+            let put_off = || !ended && !half && noted.is_some_and(|at| age(at) < PUT_OFF);
+            let long_due = |entry: &mut Compartment, long| {
+                let (connection, own) = (&mut entry.connection, entry.wait);
+                copy(connection, pass_at, long, statement, own, put_off)
+                    .map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))
+            };
+            if long_due(entry, long)? && !self.copy_unsynced(entry)? {
+                long_due(entry, None)?;
+            }
         }
         Ok(())
     }
@@ -232,14 +249,26 @@ impl FsBlobStore {
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+        let index = |entry: &Compartment| match entry.header() {
+            Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
+            index => Ok(index.and_then(|index| index.first_chunk().copied())),
+        };
         let step = if held {
-            let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
-            rewrite(&entry.connection, &log, index, sync, failed)
+            let ahead = index(entry);
+            if !matches!(ahead, Ok(Some(_))) {
+                entry.hold();
+            }
+            let again = |ahead: Option<_>| ahead.map_or(Ok(None), |_| index(entry));
+            ahead
+                .and_then(|ahead| rewrite(&entry.connection, &log, || again(ahead), sync, failed))
                 .and_then(|()| empty(&mut entry.connection, entry.wait))
         } else {
             Ok(())
         };
         let step = step.and_then(|()| sync(&log).map_err(failed));
+        if held && step.is_err() && !matches!(index(entry), Ok(Some(_))) {
+            entry.hold();
+        }
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
@@ -257,11 +286,15 @@ impl FsBlobStore {
 
 impl Compartment {
     /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
-    /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
-    /// row is not busy and the log holds at least this many frames and more frames than the mark.
-    /// `copy` defers that pass while the age of the handle's `noted` instant is less than `PUT_OFF`.
+    /// the file's page size.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
+    }
+
+    fn hold(&mut self) {
+        let setting = self.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
+        self.close = self.close.or(setting.ok());
+        drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
     }
 }
 
@@ -314,35 +347,40 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
 fn copy(
     connection: &mut Connection,
     pass_at: u64,
+    long: Option<i64>,
+    statement: &str,
     own: Option<Duration>,
     put_off: impl FnOnce() -> bool,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let copied = match answer(connection, NOOP) {
         Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off() => {
-            pass(connection, FULL, false, own).map(drop)
+            if long.is_some_and(|long| frames - mark >= long) {
+                return Ok(true);
+            }
+            pass(connection, statement, false, own).map(drop)
         }
         reading => reading.map(drop),
     };
-    copied.or_else(|error| {
+    copied.map(|()| false).or_else(|error| {
         if busy_class(&error) {
-            Ok(())
+            Ok(false)
         } else {
             Err(error)
         }
     })
 }
 
-fn busy_class(error: &rusqlite::Error) -> bool {
+pub(crate) fn busy_class(error: &rusqlite::Error) -> bool {
     ErrorClass::of_code(extended_code(error)) == ErrorClass::Busy
 }
 
-enum Pass {
+pub(crate) enum Pass {
     Whole(i64, i64),
     Held,
 }
 
 /// A non-busy `statement` error takes precedence over an error restoring or reading back the busy timeout.
-fn pass(
+pub(crate) fn pass(
     connection: &mut Connection,
     statement: &str,
     patient: bool,
@@ -438,7 +476,7 @@ const fn busy(step: &'static str) -> Fault {
 fn rewrite(
     connection: &Connection,
     log: &File,
-    index: impl FnOnce() -> Option<[u8; 100]>,
+    index: impl FnOnce() -> Result<Option<[u8; 100]>, Failure>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
@@ -457,7 +495,7 @@ fn rewrite(
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
-    let written = compare(log, index(), page, sync, &failed);
+    let written = index().and_then(|index| compare(log, index, page, sync, &failed));
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
     written.and(rolled)
 }

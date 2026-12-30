@@ -27,6 +27,21 @@ line on the log, and a later start can print `index` in its place. `tod version`
 Where you cannot say which build refused, or which build a command runs, run no `tod` and start no service on that root
 until the copy is laid.
 
+**One line by `index` takes no whole copy.** This entry holds only where the line names a file of the blob store,
+`<data>/blobs/<compartment>.db`, and the start or the word ahead of it ended with
+`stores: <data>/blobs: the blob of no bytes does not read back: unavailable: the compartment's file: set the synchronous level failed: other error, code 1`.
+Such a root is no root for the whole copy of step 6: its log holds every frame, and the copy would throw away what the
+root holds. A process held the engine's shared lock on that compartment's index, `<data>/blobs/<compartment>.db-shm`, which
+had lost its end at a loss of power
+(`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
+start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
+not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
+names each process that has the index open, the one with the lock among them: end each. Then take that one index file away,
+and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
+
+**Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
+hides a pass that the volume lost, and the root needs the whole copy.
+
 **Three lines end at the copy aside.** Each names a log that the refusal kept:
 
 - A start, `tod status`, `tod replace-spool` or `tod pause` ends with a line that holds
@@ -226,6 +241,8 @@ beside a live holder (measured).
 
 Run no `tod status` on this copy. Even on a sound copy the word can rewrite files. Status 1 does not prove that the bytes
 are unchanged: `status` can commit an alert before its output fails (`crates/tod/src/operator.rs`).
+Read the files of a compartment on a copy made for that read alone, since the engine's own program changes them at its
+close: it copies the log into the main file and removes the log and the index.
 
 ## 4. The statement
 

@@ -12692,6 +12692,7 @@ mod the_status_judges_a_root_as_a_start_does {
         use std::path::PathBuf;
         use tod::serve::host::HostFns;
         use tod::serve::setup;
+        use tod_core::ports::blob_store::BlobStore;
         use tod_core::ports::intake::Intake;
         use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind};
         use tod_intake_spool::IntakeSpool;
@@ -12700,6 +12701,7 @@ mod the_status_judges_a_root_as_a_start_does {
         thread_local! {
             static VOLUME: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
             static ADVICES: Cell<usize> = const { Cell::new(0) };
+            static CUT: RefCell<Option<Image>> = const { RefCell::new(None) };
         }
 
         /// The three files' bytes: the main file, the log and the index.
@@ -13363,6 +13365,160 @@ mod the_status_judges_a_root_as_a_start_does {
             let found = tod_store_sqlite::read_pair(&main);
             assert_eq!(found, Some("index"), "the pair behind the advices");
             case.finish();
+        }
+
+        fn long() -> Vec<u8> {
+            vec![7; 2_200_000]
+        }
+
+        const LATE: &[u8] = b"a payload behind the copy";
+
+        fn at_the_first_range(file: &File, _: u64, length: u64) -> io::Result<()> {
+            if length > 1 && CUT.with_borrow(Option::is_none) {
+                CUT.set(Some(Image::of(&advised(file)?)));
+            }
+            Ok(())
+        }
+
+        fn copied(name: &str) -> (Case, PathBuf, [Image; 3]) {
+            let case = Case::new(name);
+            assert_eq!(start(&case), 0);
+            let data = case.layout().data().to_path_buf();
+            let stores = tod::stores::open(&data).expect("the stores open");
+            let blobs = stores.blobs.ranged(Some(at_the_first_range));
+            let scope = support::registered(&stores.records);
+            let compartment = CompartmentId::of(scope);
+            let put = |rows: &[&[u8]]| {
+                let stored = blobs.put_batch(compartment, rows);
+                assert_eq!(stored.map(|hashes| hashes.len()), Ok(rows.len()));
+            };
+            let payloads: Vec<_> = (0..20_u64).map(u64::to_be_bytes).collect();
+            let rows: Vec<&[u8]> = payloads.iter().map(<[u8; 8]>::as_slice).collect();
+            put(&rows[..12]);
+            let main = data.join("blobs").join(format!("{scope}.db"));
+            let before = Image::of(&main);
+            put(&[&rows[12..], &[&long()]].concat());
+            let cached = Image::of(&main);
+            put(&[LATE]);
+            let cut = CUT.take().expect("the files at a range");
+            for n in 0..20 {
+                let row = Transaction::new().put(Record::Event(event(n, scope)), Expect::Absent);
+                stores.records.commit(row).expect("one event a commit");
+            }
+            drop((blobs, stores.records));
+            let count = |image: &Image, at: usize| {
+                let bytes = image.0[2][at..at + 4].try_into();
+                u32::from_ne_bytes(bytes.expect("a word of the index"))
+            };
+            let [word, mark, frames] = [132, 96, 16].map(|at| count(&cached, at));
+            assert_eq!((word, mark), (1, frames), "a copy");
+            assert_eq!((count(&cut, 132), count(&cut, 96)), (1, mark), "a slice");
+            assert!(count(&cut, 16) > mark, "frames behind the copy");
+            assert!(before.0[0] != cached.0[0], "the copy wrote the main file");
+            (case, main, [before, cached, cut])
+        }
+
+        fn reads_every_payload(case: Case, main: &Path, further: &[&[u8]]) {
+            let opened = judged(&case).expect("the start comes up");
+            assert_eq!(present(&opened, 0..20), (0..20).collect::<Vec<_>>());
+            let compartment = CompartmentId::of(support::registered(&*opened.records));
+            let payloads: Vec<_> = (0..20_u64).map(u64::to_be_bytes).collect();
+            let rows = payloads.iter().map(<[u8; 8]>::as_slice);
+            for bytes in rows.chain(further.iter().copied()) {
+                let read = opened.blobs.get(compartment, &ContentHash::of(bytes));
+                assert!(read == Ok(Some(bytes.to_vec())), "{} bytes", bytes.len());
+            }
+            let index = fs::read(beside(main, "-shm")).expect("the index");
+            assert_eq!(index[132..136], [0; 4], "the word behind the start");
+            drop(opened);
+            sound(main);
+            case.finish();
+        }
+
+        #[test]
+        fn s20_a_start_over_a_power_cut_in_a_slice_reads_every_event_by_the_word_of_the_index() {
+            for (name, ranges) in [
+                ("unsynced-copy", 0),
+                ("unsynced-copy-one", 1),
+                ("unsynced-copy-four", 4),
+            ] {
+                let (case, main, [before, _, cut]) = copied(name);
+                let [whole, log, index] = cut.0;
+                let [mut stands, ..] = before.0;
+                let synced = ranges << 18;
+                stands.resize(stands.len().max(synced), 0);
+                stands[..synced].copy_from_slice(&whole[..synced]);
+                assert!(stands != whole, "{name}: pages of the copy are away");
+                holds(&main, &stands, &log);
+                Image([stands, log, index]).lay(&main);
+                reads_every_payload(case, &main, &[&long(), LATE]);
+            }
+        }
+
+        #[test]
+        fn s20_a_start_over_a_later_range_without_an_earlier_one_reads_every_event() {
+            for (name, last) in [("unsynced-copy-odd", false), ("unsynced-copy-last", true)] {
+                let (case, main, [before, _, cut]) = copied(name);
+                let [whole, log, index] = cut.0;
+                let [mut old, ..] = before.0;
+                old.resize(whole.len(), 0);
+                let ranges = whole.len().div_ceil(1 << 18);
+                let kept = |n: usize| if last { n + 1 == ranges } else { n % 2 == 1 };
+                let mut stands = old.clone();
+                let mut away = 0;
+                for n in 0..ranges {
+                    let range = n << 18..((n + 1) << 18).min(whole.len());
+                    let differs = old[range.clone()] != whole[range.clone()];
+                    if kept(n) {
+                        assert!(differs && away > 0, "{name}: range {n} behind one away");
+                        stands[range.clone()].copy_from_slice(&whole[range]);
+                    } else {
+                        away += usize::from(differs);
+                    }
+                }
+                holds(&main, &stands, &log);
+                Image([stands, log, index]).lay(&main);
+                reads_every_payload(case, &main, &[&long(), LATE]);
+            }
+        }
+
+        #[test]
+        fn s20_a_start_over_the_whole_copy_beside_the_word_reads_every_event() {
+            let (case, main, [_, _, cut]) = copied("unsynced-copy-whole");
+            assert_eq!(cut.0[2][132..136], 1_u32.to_ne_bytes(), "the word");
+            holds(&main, &cut.0[0], &cut.0[1]);
+            cut.lay(&main);
+            reads_every_payload(case, &main, &[&long(), LATE]);
+        }
+
+        #[test]
+        fn s20_the_same_files_without_the_word_are_refused_by_index() {
+            let (case, main, [before, _, cut]) = copied("unsynced-copy-unnamed");
+            let [_, log, mut index] = cut.0;
+            holds(&main, &before.0[0], &log);
+            index[132..136].fill(0);
+            let [stands, ..] = before.0;
+            Image([stands, log, index.clone()]).lay(&main);
+            refused_with(case, &main, &index, INDEX, INDEX);
+        }
+
+        #[test]
+        fn s20_the_word_beside_a_log_short_of_the_copied_count_is_refused_by_index() {
+            let (case, main, [_, _, cut]) = copied("unsynced-copy-short");
+            let [stands, mut log, index] = cut.0;
+            let half = log.len() / 2;
+            log[half..].fill(0);
+            holds(&main, &stands, &log);
+            Image([stands, log, index.clone()]).lay(&main);
+            refused_with(case, &main, &index, INDEX, INDEX);
+        }
+
+        #[test]
+        fn s20_the_word_beside_no_log_is_not_read() {
+            let (case, main, [_, cached, _]) = copied("unsynced-copy-no-log");
+            cached.lay(&main);
+            fs::remove_file(log_of(&main)).expect("the log goes");
+            reads_every_payload(case, &main, &[&long()]);
         }
 
         const ATTACHED: &str = "@attached";

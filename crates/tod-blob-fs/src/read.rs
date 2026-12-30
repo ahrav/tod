@@ -93,6 +93,7 @@ impl FsBlobStore {
                     };
                     read.optional()
                         .map_err(|error| read_failure("read the payload", &error))
+                        .and_then(|found| self.intact(entry).map(|()| found))
                 })
             }
             Ok(None) => Ok(None),

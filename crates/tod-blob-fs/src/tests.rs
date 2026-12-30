@@ -13,6 +13,8 @@ mod held_log;
 #[path = "../tests/support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
+#[cfg(target_os = "linux")]
+mod slices;
 
 use scratch::Scratch;
 
@@ -8461,7 +8463,7 @@ mod first_use {
                 );
                 let alias = dir.made_file(dir.join("alias"));
                 let reader = File::open(&index).expect("open the index");
-                let mut header = [0; 100];
+                let mut header = [0; 136];
                 reader
                     .read_exact_at(&mut header, 0)
                     .expect("read the index header");
@@ -11075,6 +11077,8 @@ mod first_use {
             ] {
                 assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
                 let entry = crate::Compartment {
+                    slices: None,
+                    path: std::path::PathBuf::new(),
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,
                     used: false,
@@ -13735,7 +13739,7 @@ mod batch {
             "the pass behind the batch's commit copies every frame: {frames} frames, the mark at {mark}"
         );
 
-        store.lock().bound = 1;
+        store.lock().bound = 2;
         let held = fs::symlink_metadata(&log).map_or(0, |found| found.len());
         assert!(
             held > 0,
@@ -15625,6 +15629,7 @@ mod put_off {
         ] {
             let mut burst = Burst::noted(name, durability, note, now);
             let bound = burst.length().expect("the log stands") + 1;
+            let bound = bound * if durability == Durability::Full { 2 } else { 1 };
             burst.store.lock().bound = bound;
             let batch: Vec<_> = (2..202).map(|n| numbered(n, 100)).collect();
             let rows: Vec<_> = batch.iter().map(Vec::as_slice).collect();
@@ -15796,7 +15801,7 @@ mod put_off {
         let (ahead, _) = burst.log();
         let length = burst.length().expect("the log stands");
         let mut state = burst.store.lock();
-        (state.bound, state.threshold) = (1, 1);
+        (state.bound, state.threshold) = (2, 1);
         drop(state);
         burst.put();
         let (behind, mark) = burst.log();
@@ -15874,7 +15879,7 @@ mod put_off {
             Authorization::Allow
         };
         let mut state = burst.store.lock();
-        state.bound = 1;
+        state.bound = 2;
         let entry = state.open.get_mut(&at()).expect("the compartment is open");
         set_wait(entry, Duration::from_millis(i32::MAX.unsigned_abs().into()));
         entry.connection.authorizer(Some(hook)).expect("the hook");

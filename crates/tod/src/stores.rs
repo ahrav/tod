@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tod_blob_fs::{Durability, FsBlobStore};
+use tod_blob_fs::{Durability, FsBlobStore, SyncRange};
 use tod_core::records::CompartmentId;
 use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_clock};
 
@@ -31,6 +31,10 @@ pub const BLOBS: &str = "blobs";
 pub(crate) const PIECE: usize = 1 << 20;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
+#[cfg(all(feature = "host-os", target_os = "linux"))]
+const SYNC_RANGE: Option<SyncRange> = Some(tod_host_os::cache::sync_range);
+#[cfg(not(all(feature = "host-os", target_os = "linux")))]
+const SYNC_RANGE: Option<SyncRange> = None;
 
 #[derive(Debug)]
 pub struct Stores {
@@ -187,6 +191,7 @@ fn create_with(
     let records = SqliteStore::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -243,6 +248,7 @@ fn open_by(
     }
     let records = open_records(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -1842,6 +1848,54 @@ mod tests {
         let stands = |path: &Path| fs::symlink_metadata(path).is_ok_and(|one| entry(one) == held);
         let found = named.iter().find(|(_, path)| stands(path));
         found.expect("a file of the two stores").0
+    }
+
+    #[cfg(all(feature = "host-os", target_os = "linux"))]
+    #[test]
+    fn slices_run_the_host_s_call_on_the_store_s_descriptor_until_the_word_is_cleared() {
+        use std::os::unix::fs::FileExt as _;
+        use tod_core::ports::blob_store::BlobStore as _;
+        use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+        let case = scratch("sliced");
+        let data = case.path().join("data");
+        let stores = super::create(&data).expect("the stores");
+        let scope = ScopeId::mint(Timestamp::from_millis(7), 677).expect("a scope");
+        let compartment = CompartmentId::of(scope);
+        let long = vec![7; 2_200_000];
+        stores.blobs.put(compartment, &long).expect("a long put");
+        let index = data.join(BLOBS).join(format!("{scope}.db-shm"));
+        let index = File::open(index).expect("the live index");
+        let word = || {
+            let mut word = [0; 4];
+            index.read_exact_at(&mut word, 132).expect("the word");
+            u32::from_ne_bytes(word)
+        };
+        assert_eq!(word(), 1, "a copy stands unsynced");
+        let mut rows = vec![long];
+        while word() == 1 {
+            let n = rows.len();
+            assert!(n < 64, "the round ends");
+            let row = n.to_be_bytes().to_vec();
+            let stored = stores.blobs.put(compartment, &row);
+            assert!(stored.is_ok(), "slice {n}: {stored:?}");
+            rows.push(row);
+        }
+        assert_eq!(stores.blobs.fault(), None);
+        let read = stores.blobs.get(compartment, &ContentHash::of(&rows[0]));
+        assert!(read.is_ok_and(|read| read.as_ref() == rows.first()));
+        drop(stores);
+        drop(index);
+        let stores = super::open(&data).expect("the stores open again");
+        for row in rows {
+            let read = stores.blobs.get(compartment, &ContentHash::of(&row));
+            assert!(read == Ok(Some(row)), "a payload behind the close");
+        }
+        drop(stores);
+        case.remove_stores(&data, &[compartment])
+            .expect("the stores are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
     }
 
     #[test]
