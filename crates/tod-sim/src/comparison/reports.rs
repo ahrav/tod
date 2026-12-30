@@ -1,4 +1,4 @@
-//! `records` returns one `Record` for each event of `part.manifest.events`, in that order.
+//! `records` returns one `Record` per event in `part.manifest.events`, in manifest order, or the first `Refusal`.
 
 use std::collections::BTreeMap;
 

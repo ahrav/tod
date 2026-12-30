@@ -45,7 +45,7 @@ pub fn lines(records: &[Record]) -> String {
 
 #[must_use]
 pub fn exact(events: &[Event]) -> Vec<Record> {
-    answered(events, |event| event.body.clone())
+    answered(events, bundle)
 }
 
 #[must_use]
@@ -54,17 +54,21 @@ pub fn grouped(events: &[Event], evidence: &BTreeMap<String, Vec<u8>>) -> Vec<Re
     answered(events, group)
 }
 
-fn answered(events: &[Event], group: impl Fn(&Event) -> String) -> Vec<Record> {
-    let (mut by_body, mut by_group) = (BTreeMap::new(), BTreeMap::new());
+fn bundle(event: &Event) -> (&str, &str, Option<String>) {
+    (&event.build, &event.seed, event.invariant())
+}
+
+fn answered<'a, K: Ord>(events: &'a [Event], group: impl Fn(&'a Event) -> K) -> Vec<Record> {
+    let (mut by_bundle, mut by_group) = (BTreeMap::new(), BTreeMap::new());
     let mut records = Vec::new();
     for event in events {
         let mut record = Record::unanswered(event);
         if event.malformed.is_none() {
-            let group = group(event);
-            let earlier = by_body.get(&event.body).or_else(|| by_group.get(&group));
+            let (own, group) = (bundle(event), group(event));
+            let earlier = by_bundle.get(&own).or_else(|| by_group.get(&group));
             record.with = earlier.cloned();
             record.decision = Decision::Repeat;
-            by_body.entry(&event.body).or_insert(event.case.clone());
+            by_bundle.entry(own).or_insert(event.case.clone());
             if record.with.is_none() {
                 record.decision = Decision::New;
                 by_group.insert(group, event.case.clone());
@@ -115,14 +119,19 @@ struct Handed<'a> {
 }
 
 pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Refusal> {
+    let no_file = |event: &Event| refusal("no-file", &event.case);
+    let extracted = |event: &Event| {
+        let text = part.evidence.get(&event.case);
+        let text = text.ok_or_else(|| no_file(event))?;
+        Ok(extract(&event.build, text))
+    };
     let mut left = REPORTED_BYTES;
     let mut reported = Vec::new();
     for answer in answers(part, document)?.iter().rev() {
         if answer.record.decision != Decision::New {
             continue;
         }
-        let earlier = &part.manifest.events[answer.index];
-        let extract = extract(&earlier.build, &part.evidence[&earlier.case]);
+        let extract = extracted(&part.manifest.events[answer.index])?;
         if reported.contains(&extract) {
             continue;
         }
@@ -132,13 +141,11 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         left = rest;
         reported.push(extract);
     }
-    let own = event.invariant().zip(part.evidence.get(&event.case));
-    let (invariant, text) = own.ok_or_else(|| refusal("no-file", &event.case))?;
     let handed = Handed {
         build: &event.build,
         seed: &event.seed,
-        invariant,
-        extract: extract(&event.build, text),
+        invariant: event.invariant().ok_or_else(|| no_file(event))?,
+        extract: extracted(event)?,
         reported,
     };
     Ok(serde_json::to_string(&handed).expect("five texts have a JSON form"))

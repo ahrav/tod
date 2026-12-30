@@ -3,7 +3,6 @@ mod bundle_directory;
 #[path = "support/comparison_documents.rs"]
 mod comparison_documents;
 #[path = "support/comparison_part.rs"]
-#[allow(dead_code, reason = "the arms read a part of the set's support")]
 mod comparison_part;
 #[path = "support/eval_world.rs"]
 #[allow(dead_code, reason = "one double of the eval world is read")]
@@ -42,8 +41,7 @@ mod comparison {
         TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
     };
     use tod_kernel::PassKind;
-    use tod_sim::comparison::arm::{Decision, Record};
-    use tod_sim::comparison::arm::{exact, grouped, handed, lines, stronger};
+    use tod_sim::comparison::arm::{Decision, Record, exact, grouped, handed, lines, stronger};
     use tod_sim::comparison::extract::{extract, key};
     use tod_sim::comparison::reports::{Root, records};
     use tod_sim::comparison::set::{self, Event, Part, read};
@@ -131,6 +129,7 @@ mod comparison {
         let one = told("b1", 8, &[Crash]);
         let expected = "build b1\ncase sim::i2::a\nfailure I2.a\nat i1_c1 I1.c\n";
         assert_eq!(key(&one), expected);
+        assert_eq!(key(expected), expected);
         let two = told("b1", 9, &[Crash, Delay]);
         assert_ne!(one, two);
         assert_eq!(key(&two), expected);
@@ -182,15 +181,23 @@ mod comparison {
         let ends = "new new refused =0001 new =0002";
         assert_eq!(a, format!("new new =0001 new {ends} new =0011 new"));
         assert_eq!(b, format!("new =0001 =0001 =0001 {ends} =0001 =0011 new"));
+
+        let part = made();
+        let mut events = part.manifest.events.clone();
+        events[2].build = "b9".to_owned();
+        events[3].seed = "1".to_owned();
+        events[7].failure = Some("I9.a".to_owned());
+        let moved = [exact(&events), grouped(&events, &part.evidence)];
+        let [a, b] = moved.map(|records| said(&part, &records));
+        assert_eq!(a, "new new new =0001 new new refused new new");
+        assert_eq!(b, "new =0001 new =0001 new new refused =0001 new");
     }
 
     fn fixture() -> Option<Part> {
-        let root = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/triage-comparison/v1"
-        );
-        let stands = fs::exists(root).expect("the directory's state");
-        let files = stands.then(|| set::files(Path::new(root)).expect("the fixture reads"));
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
+        let stands = fs::exists(&root).expect("the directory's state");
+        let files = stands.then(|| set::files(&root).expect("the fixture reads"));
         files.map(|files| read(&files, None).expect("a whole part"))
     }
 
@@ -238,12 +245,12 @@ mod comparison {
             let b = lines(&grouped(events, &part.evidence));
             assert_eq!(arms(&part).map(|records| lines(&records)), [a, b]);
         }
-        let text = lines(&arms(&made())[1]);
+        let [_, text] = arms(&made()).map(|one| lines(&[one[0].clone(), one[2].clone()]));
         let expected = [
             r#"{"event":"dev-0001","decision":"new","with":null,"cause":null,"elapsed_ms":0,"cost_billionths":0}"#,
             r#"{"event":"dev-0003","decision":"repeat","with":"dev-0001","cause":null,"elapsed_ms":0,"cost_billionths":0}"#,
         ];
-        assert!(text.lines().step_by(2).take(2).eq(expected), "{text}");
+        assert_eq!(text, expected.join("\n") + "\n");
     }
 
     fn envelopes(part: &Part) -> Vec<String> {
@@ -300,10 +307,12 @@ mod comparison {
     fn d_s_file_adds_two_members_to_the_launch_s_three() {
         let part = made();
         let text = |rows: &[_]| sealed(document(&part, rows));
-        let one = ("dev-0001", "new", Some("a cause"), 20, 1);
+        let new = |case, cause, at_ms| (case, "new", cause, at_ms, 1);
+        let told = Some("a cause");
+        let one = new("dev-0001", told, 20);
         let again = ("dev-0003", "repeat", Some("dev-0001"), 40, 0);
         let quiet = ("dev-0004", "quiet", None, 50, 1);
-        let two = ("dev-0005", "new", None, 60, 1);
+        let two = new("dev-0005", None, 60);
         let written = |reported: &[&str]| {
             let launch =
                 r#""build":"b1","seed":"18446744073709551615","invariant":"sim::i2::a I6.c, I6.d""#;
@@ -312,26 +321,27 @@ mod comparison {
             let reported = json!(reported.iter().map(own).collect::<Vec<_>>());
             format!(r#"{{{launch},"extract":{extract},"reported":{reported}}}"#)
         };
-        let mut held = BTreeMap::from([
-            ("C1", text(&[one, two])),
-            ("C2", EMPTY.to_vec()),
-            ("D1", text(&[one, again, quiet])),
-        ]);
-        let of = |held: &BTreeMap<_, Vec<u8>>, pass| {
-            handed(&part, event(&part, "dev-0009"), &held[pass])
-        };
-        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0001"])));
-        assert_eq!(of(&held, "C2"), Ok(written(&[])));
-        for pass in ["C1", "C2", "D2"] {
-            held.insert(pass, text(&[quiet, one, two]));
+        let mut held = BTreeMap::from([("C2", EMPTY.to_vec()), ("D1", text(&[one, again, quiet]))]);
+        let of = |document: &[u8]| handed(&part, event(&part, "dev-0009"), document);
+        assert_eq!(of(&held["D1"]), Ok(written(&["dev-0001"])));
+        assert_eq!(of(&held["C2"]), Ok(written(&[])));
+        for (pass, older, newer) in [("C1", told, None), ("C2", None, told), ("D2", told, told)] {
+            let rows = [new("dev-0001", older, 20), new("dev-0005", newer, 60)];
+            held.insert(pass, text(&rows));
+            assert_eq!(of(&held[pass]), Ok(written(&["dev-0005", "dev-0001"])));
         }
-        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0001"])));
-        held.insert("D1", text(&[("dev-0001", "new", None, 20, 1), two, again]));
-        assert_eq!(of(&held, "D1"), Ok(written(&["dev-0005", "dev-0001"])));
+        assert_eq!(of(&held["D1"]), Ok(written(&["dev-0001"])));
+        held.insert("D1", text(&[new("dev-0001", None, 20), two, again]));
+        assert_eq!(of(&held["D1"]), Ok(written(&["dev-0005", "dev-0001"])));
+        let mut lacking = part.clone();
+        lacking.evidence.remove("dev-0001");
+        for (case, document) in [("dev-0001", EMPTY), ("dev-0009", &*held["D1"])] {
+            let refusal = handed(&lacking, event(&part, case), document).expect_err("no text");
+            assert_eq!((refusal.word, &*refusal.place), ("no-file", "dev-0001"));
+        }
         let malformed = handed(&part, event(&part, "dev-0007"), &held["D1"]);
         assert_eq!(malformed.expect_err("no file").word, "no-file");
-        held.insert("D1", b"{}".to_vec());
-        assert_eq!(of(&held, "D1").expect_err("no file").word, "document");
+        assert_eq!(of(b"{}").expect_err("no file").word, "document");
     }
 
     type Failing = (String, Vec<u8>);
@@ -344,7 +354,7 @@ mod comparison {
             (event.case, event.build) = (case.to_owned(), build.clone());
             part.manifest.events.insert(0, event);
             part.evidence.insert(case.to_owned(), text.clone());
-            rows.push((case, "new", None, 20, 1));
+            rows.push((case, "new", (nth % 2 == 0).then_some("a"), 100 - nth, nth));
         }
         let document = sealed(document(&part, &rows));
         let file = handed(&part, event(&part, "dev-0001"), &document).expect("a file");
@@ -375,7 +385,7 @@ mod comparison {
         let part = made();
         let rows = [
             ("dev-0004", "new", None, 45, 7),
-            ("dev-0003", "repeat", Some("dev-0002"), 30, 0),
+            ("dev-0003", "repeat", Some("dev-0002"), 37, 2),
             ("dev-0002", "new", Some("a cause"), 90, 5),
             ("dev-0005", "quiet", None, 51, 3),
         ];
@@ -389,7 +399,7 @@ mod comparison {
         let words = said(&part, &read);
         assert_eq!(words, "none new =0002 new quiet none refused none none");
         let figures = |one: &Record| (one.elapsed_ms, one.cost_billionths);
-        let expected = [(0, 0), (70, 5), (0, 0), (5, 7), (1, 3)].into_iter();
+        let expected = [(0, 0), (70, 5), (7, 2), (5, 7), (1, 3)].into_iter();
         assert!(read.iter().map(figures).eq(expected.chain([(0, 0); 4])));
         let causes = read.iter().map(|one| one.cause.as_deref().unwrap_or("-"));
         assert_eq!(causes.collect::<String>(), "-a cause-------");
@@ -409,7 +419,9 @@ mod comparison {
         let spaced = event(&part, "dev-0002").envelope() + " ";
         let [spaced, not_new] = [&*spaced, "dev-0002"].map(|text| json!(hash(text.as_bytes())));
         let [malformed, first] = ["dev-0007", "dev-0001"].map(|case| delivery(&part, case));
-        for (word, pointer, to) in [
+        let places = "document - - next facts @1 @2 @1 @1 @2 @3 @1 x @2 @7 @1 @3 @2";
+        let places = places.replace('@', "dev-000");
+        let faults = [
             ("version", "/v", json!(2)),
             ("document", "/facts/0/at_ms", json!(null)),
             ("document", "/facts/0/cost_billionths", json!(null)),
@@ -425,14 +437,16 @@ mod comparison {
             ("unknown", "/reports/1/payload/delivery/key", json!("x")),
             ("envelope", "/reports/1/payload/delivery/payload", spaced),
             ("malformed", "/reports/1/payload/delivery", malformed),
-            ("twice", "/reports/1/payload/delivery", first),
+            ("twice", "/reports/2/payload/delivery", first),
             ("repeats", "/reports/2/payload/repeats/operation", not_new),
             ("no-row", "/reports/1/payload/delivery/event", json!("0")),
-        ] {
+        ];
+        for ((word, pointer, to), at) in faults.into_iter().zip(places.split(' ')) {
             let mut document = sound.clone();
             put(&mut document, pointer, to);
-            let read = records(&part, &sealed(document), &root(&part));
-            assert_eq!(read.expect_err(word).word, word, "{pointer}");
+            let refusal = records(&part, &sealed(document), &root(&part)).expect_err(pointer);
+            let at = [at.to_owned(), hash(at.as_bytes())].contains(&refusal.place);
+            assert_eq!((refusal.word, at), (word, word != "document"), "{pointer}");
         }
         let mut lacking = sound;
         lacking.as_object_mut().expect("one object").remove("facts");
@@ -493,23 +507,25 @@ mod comparison {
     fn a_copy_of_a_stopped_root_gives_its_cost_and_its_cap_s_note() {
         let (part, mut world) = (made(), World::new(7));
         answer(&mut world, event(&part, "dev-0001"), NEW, 0);
-        let (played, expected) = (world.ports().record_store, stopped(&world));
+        let expected = Root::read(&*world.ports().record_store).expect("a root");
         assert!(expected.cost_billionths > 0 && expected.arrivals.len() == 1);
-        let stored = world.stored("dev-0001").expect("an event row");
-        let (scope, compartment, at) = (stored.scope, stored.compartment, stored.created_at);
+        let row = world.stored("dev-0001").expect("an event row");
         let scratch = scratch("root");
         for kind in [AlertKind::Pause, AlertKind::Budget] {
             let kept = scratch.join(format!("{kind:?}"));
             let copied = kept.with_extension("copy");
             let made = tod::stores::create(&kept).expect("both stores are made");
             for kind in [RecordKind::Scope, RecordKind::Event, RecordKind::TraceEntry] {
-                for row in played.scan(kind).expect("the rows") {
+                for row in world.ports().record_store.scan(kind).expect("the rows") {
                     put_row(&made.records, row.into_record());
                 }
             }
-            let (id, body) = (NoteId::mint(at, 1), ContentHash::of(kind.text().as_bytes()));
-            let note = Note::new(id.expect("an id"), body, scope, compartment, at);
-            put_row(&made.records, Row::Note(note));
+            for (nth, kind) in (1..).zip([AlertKind::Pause, kind, AlertKind::Pause]) {
+                let id = NoteId::mint(row.created_at, nth).expect("an id");
+                let body = ContentHash::of(kind.text().as_bytes());
+                let note = Note::new(id, body, row.scope, row.compartment, row.created_at);
+                put_row(&made.records, Row::Note(note));
+            }
             drop(made);
             let mut copy = process::Command::new("/bin/cp");
             let copy = copy.arg("-a").args([&kept, &copied]).status();
@@ -549,10 +565,6 @@ mod comparison {
         world.step_to_idle();
     }
 
-    fn stopped(world: &World) -> Root {
-        Root::read(&*world.ports().record_store).expect("a root")
-    }
-
     #[test]
     fn the_hosted_course_writes_the_members_that_the_reader_names() {
         let (part, mut world) = (made(), World::new(7));
@@ -563,7 +575,7 @@ mod comparison {
         ] {
             answer(&mut world, event(&part, case), act, 0);
         }
-        let root = stopped(&world);
+        let root = Root::read(&*world.ports().record_store).expect("a root");
         let read = records(&part, &served(&world), &root).expect("records");
         let words = said(&part, &read);
         assert_eq!(words, "new quiet =0001 none none none refused none none");
@@ -578,8 +590,7 @@ mod comparison {
         for part in parts() {
             let events = &part.manifest.events;
             let bundle = |event: &Event| event.malformed.is_none();
-            let first = events.iter().position(bundle);
-            let late_ms = |nth| 1_234 * u64::from(Some(nth) == first);
+            let late_ms = |nth| u64::from(bundle(&events[nth])) * (1_234 + nth as u64);
             let passes = ['C', 'D', 'C', 'D'].map(|arm| {
                 let (mut world, mut files) = (World::new(7), Vec::new());
                 let mut document = served(&world);
@@ -590,7 +601,8 @@ mod comparison {
                     answer(&mut world, event, NEW, late_ms(nth));
                     document = served(&world);
                 }
-                let read = records(&part, &document, &stopped(&world));
+                let root = Root::read(&*world.ports().record_store).expect("a root");
+                let read = records(&part, &document, &root);
                 (read.expect("records"), files)
             });
             let [c, d, c_again, d_again] = passes;
@@ -633,9 +645,9 @@ mod comparison {
     fn write_inputs(held: &dyn Fn(&str) -> Option<OsString>, dev: &Part) -> Result<(), String> {
         let value = |name| PathBuf::from(held(name).unwrap_or_default());
         let of_holdout = held(HOLDOUT).or(held(FREEZE)).is_some();
-        for name in &NAMES[..if of_holdout { 5 } else { 3 }] {
-            let path = value(name);
-            if *name != EVENT && !(path.is_absolute() && path.exists()) {
+        let joined: &[&str] = if of_holdout { &[HOLDOUT, FREEZE] } else { &[] };
+        for name in [INPUTS, DOCUMENT].iter().chain(joined) {
+            if !(value(name).is_absolute() && value(name).exists()) {
                 return Err(format!("{name}: no absolute path that stands"));
             }
         }
@@ -723,29 +735,32 @@ mod comparison {
         let mut whole = BTreeMap::from(NAMES.map(|name| (name, at(name))));
         whole.insert(EVENT, Some("hold-0002".into()));
         let mut faults = vec![
-            (EVENT, Some("hold-0007".into())),
-            (EVENT, Some("hold-0002/".into())),
-            (DOCUMENT, at(FREEZE)),
-            (FREEZE, at(DOCUMENT)),
-            (HOLDOUT, at(INPUTS)),
+            (EVENT, Some("hold-0007".into()), "no bundle event"),
+            (EVENT, Some("hold-0002/".into()), "no bundle event"),
+            (DOCUMENT, at(FREEZE), "document"),
+            (FREEZE, at(DOCUMENT), "freeze"),
+            (HOLDOUT, at(INPUTS), "os error"),
         ];
         for name in NAMES {
-            let values = [None, Some("".into()), Some("relative".into()), at("absent")];
-            faults.extend(values.map(|value| (name, value)));
+            let text = ["no absolute path", "no bundle event"][usize::from(name == EVENT)];
+            let [blank, file] = ["", "Cargo.toml"].map(|text| Some(OsString::from(text)));
+            let values = [None, blank, file, at("absent")];
+            faults.extend(values.map(|value| (name, value, text)));
         }
         let write = |held: &BTreeMap<&str, Option<OsString>>| {
             write_inputs(&|name| held[name].clone(), &made())
         };
-        for (name, value) in faults {
+        for (name, value, text) in faults {
             let mut held = whole.clone();
             held.insert(name, value);
             let refusal = write(&held).expect_err(name);
-            assert!(refusal.contains(name), "{name}: {refusal}");
+            assert!(refusal.contains(name) && refusal.contains(text));
             assert!(texts(&inputs).is_empty(), "{refusal}");
         }
         write(&whole).expect("a whole set");
-        let own = |name: &String| name.starts_with("hold-");
-        assert_eq!(texts(&inputs).into_keys().filter(own).count(), 10);
+        let texts = texts(&inputs);
+        assert!(texts.len() == 10 && texts.keys().all(|name| name.starts_with("hold-")));
+        assert!(texts["hold-0002.bundle.json"].contains(r#""seed":"2""#));
         fs::remove_dir_all(root).expect("the directory is removed");
     }
 }
