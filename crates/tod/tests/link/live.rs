@@ -1,11 +1,14 @@
 use std::ffi::OsString;
 use std::net::TcpListener;
+use std::panic::{self, AssertUnwindSafe};
 
 use tod::link::read_names;
 
 use super::*;
 
 const UNADMITTED: &str = "tod link: the peer admitted no session";
+const UNBOUND: &str = "tod link: the listener did not bind";
+const PORTS: usize = 5;
 
 struct Live {
     case: Case,
@@ -70,6 +73,11 @@ impl Live {
         let program = runs_in(&place(&self.case));
         assert!(!program, "no program runs ahead of the answer");
     }
+
+    fn admitted(&mut self) -> Result<LinkFrame, FrameFault> {
+        write_answer(&mut self.answers, b"").expect("the peer's answer");
+        read_link(&mut self.frames)
+    }
 }
 
 pub fn unadmitted(case: Case, link: Command) {
@@ -82,7 +90,7 @@ fn refusal_probe() -> Vec<OsString> {
     vec!["/usr/bin/touch".into(), agent::REPORT.into()]
 }
 
-fn held_port() -> TcpListener {
+fn held_port(past: &[u16]) -> TcpListener {
     let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range");
     let range = range.expect("the range of ports that a bind at port 0 draws from");
     let ends: Vec<u16> = range
@@ -92,33 +100,57 @@ fn held_port() -> TcpListener {
     let [low, high] = ends[..] else {
         panic!("the range's two ends: {range}");
     };
-    reserve_port(low..=high)
+    reserve_port(low..=high, past)
 }
 
-fn reserve_port(range: std::ops::RangeInclusive<u16>) -> TcpListener {
+fn reserve_port(range: std::ops::RangeInclusive<u16>, past: &[u16]) -> TcpListener {
     let first = 1024 + (std::process::id() % (65536 - 1024)) as u16;
     (first..=u16::MAX)
         .chain(1024..first)
-        .filter(|port| !range.contains(port))
+        .filter(|port| !range.contains(port) && !past.contains(port))
         .chain([0])
         .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
         .expect("a free loopback port")
 }
 
+/// Between `drop(held)` and the link's own bind another process can take the port. The link's `UNBOUND` line stands
+/// for every error of its bind, so the case binds the port itself: `AddrInUse` alone earns another of the `PORTS` starts.
+fn on_a_named_port(
+    start: impl Fn(u16) -> Live,
+    mut freed: impl FnMut(&Live, u16),
+) -> (Live, u16, Result<LinkFrame, FrameFault>) {
+    let mut past = Vec::new();
+    while past.len() < PORTS {
+        let held = held_port(&past);
+        let port = held.local_addr().expect("the held port").port();
+        past.push(port);
+        let mut live = start(port);
+        live.reported();
+        drop(held);
+        freed(&live, port);
+        let first = live.admitted();
+        if first != Err(FrameFault::Cut) {
+            return (live, port, first);
+        }
+        live.refused(UNBOUND);
+        let bound = TcpListener::bind(("127.0.0.1", port)).map(drop);
+        let bound = bound.map_err(|error| error.kind());
+        let taken = Err(io::ErrorKind::AddrInUse);
+        assert_eq!(bound, taken, "{UNBOUND}, and port {port} is not in use");
+    }
+    panic!("{UNBOUND}: each of the ports {past:?} was in use");
+}
+
 #[test]
 fn the_named_port_remains_available_with_a_full_ephemeral_range() {
-    let held = reserve_port(1024..=u16::MAX);
+    let held = reserve_port(1024..=u16::MAX, &[]);
     assert_ne!(held.local_addr().expect("the held address").port(), 0);
 }
 
 #[test]
 fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() {
     within(|| {
-        for held in [Some(held_port()), None] {
-            let port = held.as_ref().map(|held| {
-                let bound = held.local_addr().expect("the held port");
-                bound.port()
-            });
+        for named in [true, false] {
             let post = Act::Post {
                 body: "one".into(),
                 answer: "1".into(),
@@ -126,11 +158,17 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
             let end = Act::End("end_turn".into());
             let acts = [post, Act::Result(DOCUMENT.into()), end];
             let program = agent::words("agent", Path::new("/dev/null"), &acts);
-            let mut live = Live::new("live-session", port, program);
-            live.reported();
-            drop(held);
-            write_answer(&mut live.answers, b"").expect("the peer's answer");
-            let call = read_link(&mut live.frames);
+            let start = |port| Live::new("live-session", port, program.clone());
+            let (mut live, port, call) = if named {
+                let start = |port| start(Some(port));
+                let (live, port, call) = on_a_named_port(start, |_, _| ());
+                (live, Some(port), call)
+            } else {
+                let mut live = start(None);
+                live.reported();
+                let call = live.admitted();
+                (live, None, call)
+            };
             assert_eq!(call, Ok(LinkFrame::Call(b"one".to_vec())));
             let report = agent::read_report(&place(&live.case));
             let bound = report.env[agent::ADDRESS].strip_prefix("127.0.0.1:");
@@ -147,43 +185,85 @@ fn a_live_link_reports_its_names_and_runs_its_session_behind_one_empty_answer() 
     });
 }
 
+fn limited(port: u16) -> Live {
+    let post = Act::Post {
+        body: "{}".into(),
+        answer: "1".into(),
+    };
+    let end = Act::End("end_turn".into());
+    let acts = [post, Act::Result(DOCUMENT.into()), end];
+    let case = Case::new("live-limit");
+    let mut link = placed(&case);
+    link.args(["--port", &port.to_string(), "--output-limit", "2000"]);
+    let program = agent::words("agent", Path::new("/dev/null"), &acts);
+    link.args(agent::pairs()).arg("--").args(program);
+    link.env_remove(VARIABLE);
+    Live::of(case, link)
+}
+
+fn shaped_on_its_named_port(freed: impl FnMut(&Live, u16)) {
+    let (mut live, port, call) = on_a_named_port(limited, freed);
+    let shaped = br#"{"max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
+    assert_eq!(call, Ok(LinkFrame::Call(shaped.to_vec())));
+    let report = agent::read_report(&place(&live.case));
+    let address = format!("127.0.0.1:{port}");
+    assert_eq!(
+        report.env[agent::ADDRESS],
+        address,
+        "the port of the link's words"
+    );
+    write_answer(&mut live.answers, b"1").expect("the call's answer");
+    let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
+    assert_eq!(read_link(&mut live.frames), Ok(end));
+    assert_eq!(live.frames.read(&mut [0]).expect("the output's end"), 0);
+    assert_eq!(live.child.ended().status.code(), Some(0));
+    live.case.finish();
+}
+
 #[test]
 fn a_live_link_on_its_named_port_shapes_a_call_by_its_limit_word() {
+    within(|| shaped_on_its_named_port(|_, _| ()));
+}
+
+fn red(case: impl FnOnce()) -> String {
+    let ended = panic::catch_unwind(AssertUnwindSafe(case)).expect_err("the case is red");
+    *ended.downcast().expect("the words of a red case")
+}
+
+fn shaped_behind_takes(takes: usize, starts: &mut usize) {
+    let mut taken = Vec::new();
+    shaped_on_its_named_port(|_, port| {
+        *starts += 1;
+        if *starts <= takes {
+            taken.extend(TcpListener::bind(("127.0.0.1", port)));
+        }
+    });
+}
+
+#[test]
+fn a_taken_port_costs_one_start_of_five_and_every_other_end_is_red_at_once() {
     within(|| {
-        let held = held_port();
-        let port = held.local_addr().expect("the held port").port();
-        let post = Act::Post {
-            body: "{}".into(),
-            answer: "1".into(),
-        };
-        let end = Act::End("end_turn".into());
-        let acts = [post, Act::Result(DOCUMENT.into()), end];
-        let case = Case::new("live-limit");
-        let mut link = placed(&case);
-        link.args(["--port", &port.to_string(), "--output-limit", "2000"]);
-        let program = agent::words("agent", Path::new("/dev/null"), &acts);
-        link.args(agent::pairs()).arg("--").args(program);
-        link.env_remove(VARIABLE);
-        let mut live = Live::of(case, link);
-        live.reported();
-        drop(held);
-        write_answer(&mut live.answers, b"").expect("the peer's answer");
-        let shaped = br#"{"max_tokens":2000,"anthropic_version":"bedrock-2023-05-31"}"#;
-        let call = read_link(&mut live.frames);
-        assert_eq!(call, Ok(LinkFrame::Call(shaped.to_vec())));
-        let report = agent::read_report(&place(&live.case));
-        let address = format!("127.0.0.1:{port}");
-        assert_eq!(
-            report.env[agent::ADDRESS],
-            address,
-            "the port of the link's words"
-        );
-        write_answer(&mut live.answers, b"1").expect("the call's answer");
-        let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
-        assert_eq!(read_link(&mut live.frames), Ok(end));
-        assert_eq!(live.frames.read(&mut [0]).expect("the output's end"), 0);
-        assert_eq!(live.child.ended().status.code(), Some(0));
-        live.case.finish();
+        let mut starts = 0;
+        shaped_behind_takes(1, &mut starts);
+        assert!(starts > 1, "a start behind the taken port");
+        starts = 0;
+        let words = red(|| shaped_behind_takes(PORTS, &mut starts));
+        assert!(words.starts_with(&format!("{UNBOUND}: each")), "{words}");
+        assert_eq!(starts, PORTS, "the starts of the red case");
+        let mut roots = Vec::new();
+        let words = red(|| {
+            shaped_on_its_named_port(|live, _| {
+                roots.push(live.case.root().to_path_buf());
+                fs::remove_file(prompt(&live.case)).expect("the prompt is removed");
+            });
+        });
+        assert!(words.contains("the prompt did not read"), "{words}");
+        assert_eq!(roots.len(), 1, "the starts of the red case");
+        fs::remove_dir_all(&roots[0]).expect("the red case's directory is removed");
+        let held = held_port(&[]);
+        let other = held.local_addr().expect("the held port").port();
+        let words = red(|| drop(on_a_named_port(|_| limited(other), |_, _| ())));
+        assert!(words.contains("is not in use"), "{words}");
     });
 }
 
@@ -225,7 +305,7 @@ fn a_live_link_binds_behind_an_empty_answer_alone_and_starts_nothing_on_a_taken_
         let mut live = Live::new("live-taken", Some(port), refusal_probe());
         live.reported();
         write_answer(&mut live.answers, b"").expect("the peer's answer");
-        live.refused("tod link: the listener did not bind");
+        live.refused(UNBOUND);
     });
 }
 
