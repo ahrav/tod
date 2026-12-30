@@ -14,6 +14,9 @@ tod-kernel = { path = "../tod-kernel" }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
+[dev-dependencies]
+tod = { path = "../tod" }
+
 [[bin]]
 name = "tod-sim"
 path = "src/main.rs"

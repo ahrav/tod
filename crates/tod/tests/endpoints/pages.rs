@@ -662,3 +662,143 @@ fn a_read_beside_a_held_scan_waits_at_no_lock_of_the_table() {
     table.served.close();
     case.finish();
 }
+
+#[test]
+fn beside_seven_held_reads_a_further_read_is_503_with_no_store_call_and_a_post_is_served() {
+    const READS: usize = tod_listener_https::WORKERS - 1;
+    let case = Case::new("ep-pages-permits");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    let whole = served.exchange(&asked(""));
+    assert_eq!(status_line(&whole), "HTTP/1.1 200 OK");
+    let calls = served.calls.count();
+    let row_reads = served.calls.key.lock().expect("the row reads' lock");
+    let read = || {
+        let (address, client) = (served.address, served.client.clone());
+        std::thread::spawn(move || support::exchange(address, &client, &asked("")))
+    };
+    let held: Vec<_> = (0..READS).map(|_| read()).collect();
+    while served.calls.count() < calls + READS {
+        let ended = held.iter().any(std::thread::JoinHandle::is_finished);
+        assert!(!ended, "each of the seven reads is at work");
+        std::thread::yield_now();
+    }
+    served.turned.advance(10_000);
+    for query in ["?limit=0"; READS].into_iter().chain(["", ""]) {
+        let answer = served.exchange(&asked(query));
+        assert_eq!(answer, support::UNAVAILABLE, "{query:?} past the seventh");
+    }
+    assert_eq!(served.calls.count(), calls + READS, "no store call");
+    let sent = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
+    assert_eq!(sent, ACCEPTED, "a post beside the seven");
+    let health = served.exchange(&get("/v1/health"));
+    assert_eq!(status_line(&health), "HTTP/1.1 200 OK");
+    drop(row_reads);
+    for read in held {
+        assert_eq!(read.join().expect("a held read"), whole);
+    }
+    let last = served.exchange(&asked(""));
+    assert_eq!(last, whole, "behind the seven and READS refusals or more");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
+    let case = Case::new("ep-pages-permits-back");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    let whole = served.exchange(&asked(""));
+    assert_eq!(status_line(&whole), "HTTP/1.1 200 OK");
+    let panics = |calls: &Calls| {
+        let panics: CommitStop = Box::new(|| panic!("a planted panic"));
+        *calls.scanned.lock().expect("the hook") = Some(panics);
+    };
+    let unread = |calls: &Calls| {
+        let mut id = [0; 32];
+        id[24..].copy_from_slice(&of(0..1)[0].to_be_bytes());
+        calls.fail_get(Key::from_bytes(RecordKind::Operation, &id).expect("the line's key"));
+    };
+    let ends = [
+        (
+            "a failed scan",
+            Calls::fail_scan as fn(&Calls),
+            "",
+            support::UNAVAILABLE,
+        ),
+        ("a scan that panics", panics, "", b""),
+        ("a failed row read", unread, "", support::UNAVAILABLE),
+        ("a limit out of its range", |_| {}, "?limit=0", REFUSED),
+        ("a cursor at no boundary", |_| {}, "?cursor=1", REFUSED),
+    ];
+    for (row, arm, query, answer) in ends {
+        for turn in 1..=tod_listener_https::WORKERS {
+            arm(&served.calls);
+            served.turned.advance(10_000);
+            assert_eq!(served.exchange(&asked(query)), answer, "{row}, read {turn}");
+        }
+        *served.calls.key.lock().expect("the row reads' lock") = None;
+        let last = served.exchange(&asked(""));
+        assert_eq!(last, whole, "behind {row} in WORKERS - 1 turns or more");
+    }
+    let (sink, aside) = (served.layout.data().join(SINK), case.root().join("aside"));
+    std::fs::rename(&sink, &aside).expect("the sink moves aside");
+    for turn in 1..=tod_listener_https::WORKERS {
+        let answer = served.exchange(&asked(""));
+        assert_eq!(answer, support::UNAVAILABLE, "no sink, read {turn}");
+    }
+    std::fs::rename(&aside, &sink).expect("the sink returns");
+    assert_eq!(served.exchange(&asked("")), whole, "behind no sink");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn six_held_reads_keep_their_permits_beside_five_early_ends() {
+    let case = Case::new("ep-pages-permits-beside");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    served.exchange(&asked(""));
+    let hold = |_| {
+        let (address, client) = (served.address, served.client.clone());
+        let read = move || support::exchange(address, &client, &asked("?cursor=0"));
+        let (calls, held) = (served.calls.count(), std::thread::spawn(read));
+        while served.calls.count() == calls {
+            assert!(!held.is_finished(), "a permit is free");
+            std::thread::yield_now();
+        }
+        held
+    };
+    let row_reads = served.calls.key.lock().expect("the row reads' lock");
+    let mut held: Vec<_> = (2..tod_listener_https::WORKERS).map(hold).collect();
+    let panics: CommitStop = Box::new(|| panic!("a planted panic"));
+    *served.calls.scanned.lock().expect("the hook") = Some(panics);
+    served.turned.advance(10_000);
+    served.exchange(&asked(""));
+    served.calls.fail_now();
+    served.turned.advance(10_000);
+    for query in ["", "?limit=0", "?cursor=1", "?cursor=0.0.0"] {
+        served.exchange(&asked(query));
+    }
+    held.push(hold(0));
+    let eighth = served.exchange(&asked("?limit=0"));
+    assert_eq!(eighth, support::UNAVAILABLE, "past the seventh");
+    drop(row_reads);
+    held.into_iter().for_each(|read| drop(read.join()));
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_read_behind_eight_pages_in_turn_that_end_at_the_byte_count_is_served() {
+    let case = Case::new("ep-pages-permits-bytes");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, [sized(0, BYTES), sized(1, 40)].concat().as_bytes());
+    for turn in 0..=tod_listener_https::WORKERS {
+        let (numbers, _, next) = read(&served, "");
+        assert_eq!(numbers, [0], "read {turn}");
+        assert!(next.is_some(), "line 1 stands on the next page");
+    }
+    served.close();
+    case.finish();
+}

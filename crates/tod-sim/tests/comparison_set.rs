@@ -75,6 +75,7 @@ mod comparison {
             ("form", e1, MANIFEST, "/events/0/case", json!("dev-0002")),
             ("form", e9, MANIFEST, "/events/8/case", json!("dev-0010")),
             ("form", e1, MANIFEST, "/events/0/seed", json!("01")),
+            ("form", e1, MANIFEST, "/events/0/seed", json!("+1")),
             ("form", e1, MANIFEST, "/events/0/build", json!("")),
             ("form", e1, MANIFEST, "/events/0/malformed", json!(true)),
             ("form", e7, MANIFEST, "/events/6/malformed", json!(false)),
@@ -175,7 +176,13 @@ mod comparison {
             let place = refused(beside(&sound, &ahead, &frozen), word);
             assert!(at.is_empty() || place == at, "{word} at {place}");
         }
+        for shift in [1_010, 1_100] {
+            let files = holdout().with("/manifest/shift_ms", json!(shift)).files();
+            beside(&files, &ahead, &freeze(&files)).expect("a shift at an end of the list");
+        }
         for (word, at, pointer, to) in [
+            ("form", "shift_ms", "/manifest/shift_ms", json!(1_009)),
+            ("form", "shift_ms", "/manifest/shift_ms", json!(1_101)),
             ("family", "f3", "/labels/defects/1/family", json!("f3")),
             ("time", MANIFEST, "/manifest/events/0/at_ms", json!(99)),
         ] {

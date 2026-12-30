@@ -37,7 +37,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
   opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`; in
   `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the
-  test harness starts for it. The
+  test harness starts for it; in
+  `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs such a filter on
+  threads of its own. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
@@ -56,6 +58,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
+
+  The run needs every variable whose name opens with `TOD_COMPARISON_` unset: with one set, the case
+  `comparison::the_host_s_inputs` of `tod-sim` fails or writes the host's inputs into the directory that
+  `TOD_COMPARISON_INPUTS` names.
 - `cargo nextest run -p tod --features agent --test start`, the 223 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's

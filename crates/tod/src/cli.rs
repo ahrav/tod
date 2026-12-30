@@ -18,6 +18,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
+    Carry(PathBuf),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -123,6 +124,8 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | tod spend <root> cap <billionths as decimal digits> [<owner>/<name>]";
 
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
+
+pub const CARRY_USAGE: &str = "usage: tod carry <directory>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -296,6 +299,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             [root] => Ok(Line::Check(root.into(), None)),
             [root, record] => Ok(Line::Check(root.into(), Some(record.into()))),
             _ => Err(CHECK_USAGE),
+        };
+    }
+    if args.first().is_some_and(|word| word == "carry") {
+        return match &args[1..] {
+            [directory] => Ok(Line::Carry(directory.into())),
+            _ => Err(CARRY_USAGE),
         };
     }
     if args.first().is_some_and(|word| word == "link") {
@@ -515,6 +524,19 @@ mod tests {
             assert_eq!(line(words), Err(SPEND_USAGE), "word {at} outside UTF-8");
         }
         assert_eq!(parse(args(&["spend", "r", "carry", "5"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_carry_takes_one_directory() {
+        use super::{CARRY_USAGE, Line, line};
+
+        let directory = PathBuf::from("d");
+        assert_eq!(line(args(&["carry", "d"])), Ok(Line::Carry(directory)));
+        for words in [args(&["carry"]), args(&["carry", "d", "x"])] {
+            assert_eq!(line(words.clone()), Err(CARRY_USAGE), "{words:?}");
+        }
+        assert_eq!(CARRY_USAGE, "usage: tod carry <directory>");
+        assert_eq!(parse(args(&["carry", "d"])), Err(Usage));
     }
 
     #[test]
