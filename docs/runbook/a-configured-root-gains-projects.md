@@ -42,7 +42,10 @@ level 2 refuses all six with the line `the record store's form level 3 is newer 
 
 - `<owner>` and `<name>` are 1 to 100 bytes each of ASCII letters, digits, `-`, `_` and `.`.
 - `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. All shares sum to at most
-  `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. What prints it now: no line.
+  `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. `tod status` prints the three on
+  its line `spend source=triage`, as `cap_billionths=`, `settled_billionths=` and `reserved_billionths=`. Leave room at the
+  first gain: a root whose shares take all of `<cap>` is closed to a further project, until `tod spend cap` lowers a stored
+  share or raises the root's cap (`a-scope-at-its-cap.md`). A spend that was carried onto the root counts here too.
 - `<word>` is 1 to 64 bytes of lowercase letters, digits and `-`, and `/v1/intake/<word>` is that project's path. With
   two entries or more at most one has no word, and its path is `/v1/intake`.
 
@@ -64,8 +67,9 @@ another project, and another sender then meets a 403 (the play in `the-carry-wor
 What stops each sender and keeps it off until point 7: no line. Set a longest wait, and read the drain by act 3 of point
 2 of the way back's page. Read `paused` in the same document or print: a paused service claims no task, so at a pause
 stop, and leave its end to whoever set it. Go on with point 4 once the drain reads 0, or at the end of the wait,
-whatever it reads. A root with an undone bundle under a spent share never reads 0. A stop inside a provider call charges
-the call's whole reservation on the share of that call's project, or on the triage root for a bundle under `triage`, and
+whatever it reads. A root with an undone bundle under a spent share never reads 0. A stop inside a provider call has its
+price by the unit's `KillMode` ("What a stop without the sign costs" of `a-deploy-of-a-new-build.md`),
+on the share of that call's project, or on the triage root for a bundle under `triage`, and
 the start works the bundle again in a second session: in one outside play 17,551 billionths on that project's share,
 where the other project's bundle cost 82. What is left under `triage` at a first gain spends on under the root's own
 cap, so the root and its projects can together pass `<cap>`, by the sum of the shares at most (SL6 of file 605).
@@ -77,7 +81,8 @@ Take points 1 to 3 of the copy page as they stand, the stop of step 1 in them, t
 on. Take this copy ahead of **each** start that gains a project, and write the earlier value beside it in the record.
 Gain from a clean stop with no call in flight where the wait gives one. The price of a call that a kill met ahead of the
 gain stays on the triage root's row and counts against each later gain either way: as a reservation where the backlog
-ran inside the minute of the kill, and as settled spend where it ran later. No word gives it back (outside plays).
+ran inside the minute behind that call's begin, and as settled spend where it ran later. No word gives it back (outside
+plays).
 
 ## 5. The one start with the name set
 
@@ -102,13 +107,13 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `outside its form` | The line names no entry. Compare each one with point 2, with no space at either end of the value. |
 | `more than 8 entries` | Take out entries that the root lacks. |
 | `one name twice` | Take out one of the two. A stored project keeps its stored share. |
-| `the shares sum to more than TOD_SPEND_CAP` | Lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain. |
+| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` and each stored project's entry take the stored caps, `cap_billionths=` on the `spend` lines of `tod status`. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). |
 | `two entries with no path word` | Give a word to each project that the root lacks. |
 | `one path word twice` | Give another word to a project that the root lacks. |
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
-| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain. Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
-| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. Where the two lines of a new project stand, that project is held for good: take no copy, and the same value started again gains the rest (not played). Where no line of a new project stands and this gain has no copy, take point 4 ahead of the next start (not played). 30 kills around a gain left the project's two rows both or neither, 30 of 30 (an outside play). |
+| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
+| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (not played). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at
 `the store refused the commit of the projects of TOD_PROJECTS`, and at every other line that names `TOD_PROJECTS` or a
@@ -125,11 +130,12 @@ the word below, and start the unit by step 7.
 
     env -u TOD_FRONT_FOR tod status "${data:?}"
 
-Good end: status 0 with two lines for each project of the value. One opens with `source=<label>`, where the label is
-`p-` and 24 hexadecimal digits. The other opens with `spool source=<label>` and ends with `project=<owner>/<name>`. More
-than 60 s behind the last check, `state=stale` and an alert of the kind `stale` are no fault on a stopped root. Compare
-each name once more: at a wrong one take "The copy laid back" ahead of point 7, while no sender has posted. At any other
-end read the line by "The line of a refusal" of step 5. A project's share and its spend: no line.
+Good end: status 0 with three lines for each project of the value. One opens with `source=<label>`, where the label is
+`p-` and 24 hexadecimal digits. One opens with `spool source=<label>` and one with `spend source=<label>`, and both end
+with `project=<owner>/<name>`. More than 60 s behind the last check, `state=stale` and an alert of the kind `stale` are
+no fault on a stopped root. Compare each name once more, and each share with `cap_billionths=` on the `spend` line. At a
+wrong name take "The copy laid back" ahead of point 7, while no sender has posted, and at a wrong share
+`a-scope-at-its-cap.md`. At any other end read the line by "The line of a refusal" of step 5.
 
 ## 7. The senders' turn
 
@@ -142,6 +148,10 @@ that event, and the record retires it rightly. What binds and starts a sender: n
 first gain, sent again, can be a second event (SL7 of ticket 606's entry, with the one held body that is dropped as a
 repeat), and so can one that another project's path took, sent to this one. Each such file leaves the directory ahead of
 that move.
+
+While the service starts, a post is answered 503 or, by the front, 502. `accepted` of a project's entry in the document
+counts answered posts and no events, and a held body counts under `intake` and under no project. The member `home` of a
+report's line names the project under which the delivery was worked (not played).
 
 ## The copy laid back, and the cleanup
 
@@ -172,15 +182,29 @@ record of the work since the copy: hand its path over, and remove it on a record
   project's share, once, so it can spend a share under two reservations. Take a share of 50 reservations of a call or
   more: at 50, five deaths in three orders cost five of the fifty, and no reservation was charged twice (outside plays).
   A reservation is `TOD_PRICE_IN` for each byte of the request's body and 1,024 more, and `TOD_PRICE_OUT` for each of
-  2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code).
+  2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code). A share
+  with room for one reservation beside its expected spend denies each later call once a cut call has cost that one (point 7
+  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it.
 - **A spent share.** A call denied at a share prints `alert kind=budget subject=<the project's scope id>` in
   `tod status`: go to `a-scope-at-its-cap.md`. The project's source line stands at `state=busy` with `pending` above 0,
   and behind the eighth grant of a task a second alert, `alert kind=restarts subject=<task id>`, names the task. The
-  other projects' bundles are worked meanwhile (an outside play).
+  other projects' bundles are worked meanwhile (an outside play). A figure that `tod spend ... carry` wrote for a project
+  stands for good, but for a copy of the stopped root taken ahead of it.
 - **A path word that moves.** Change a word only where the drain reads 0, by point 5, and move each sender to its
   project's new path in the same change, a `tod carry` by its new word and with its record moved away (points 3 and 7).
   Behind a swap with a session dead and its bundle undone, the second post was worked and charged under the other
   project, and no start, word or answer told of it (an outside play).
+- **One failure that several projects post.** One project pays the session, and each other reads a repeat that cites the
+  paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
+  source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
+  of a minute sooner. A pause, a cancel or a kill that falls into one project's session costs that project alone (not
+  played).
+- **A long backlog.** Post it in parts. The projects are served in runs of up to 64 bundles, in the order of their source
+  labels. On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
+  and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
+  names no project.
+- **A cancelled task** (`tod cancel`) keeps what it spent on its project's share. Its bundle stands in no report, and the
+  project's `accepted` counts it all the same: name the bundle to the project by the deployment's own means (not played).
 - **A pause** is of the store and of no project: under it each project's bundle is answered 202, is taken in and stands
   pending under its own project, and no word pauses one project (an outside play).
 

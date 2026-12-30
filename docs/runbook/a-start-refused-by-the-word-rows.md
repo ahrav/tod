@@ -18,7 +18,11 @@ while each line of the plain form opens with the date, the host and the program'
 With `cover`, `index` or `tail` in the brackets, or where the line names any file but `<data>/records/store.db`, take
 steps 1, 3, 6 and 7. Such a line can name a file of the blob store, or of the spool with `spool: ` for `stores: `.
 The line with `(tail)`, which holds `the volume lost writes`, was also read behind one changed byte of the record store's
-main file, which the measurement laid, with no fault of a volume.
+main file, which the measurement laid, with no fault of a volume. `cover` prints the line above with its own word. The
+texts behind `(index)` and `(tail)` are longer (`act`, `crates/tod/src/stores.rs`), here for a start on the record store:
+
+    tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (index): a page that the index counts as copied does not stand in the main file as its frame in the log holds it; the volume lost writes, or the files were put back from copies of two ages; lay the whole directory of one copy
+    tod serve: stores: <data>/records/store.db: the main file and its log are not of one life (tail): the main file does not hold the pages that the last whole pass of this log wrote, and events handled ahead of that pass may be absent from this volume; the volume lost writes, or the files were put back from copies of two ages; lay the whole directory of one copy
 
 Behind a refusal by `index` or `tail`, or one that says that a store's log does not stand on the volume, run no word and
 no start of a build older than the one that refused on that root until a whole copy is laid
@@ -72,8 +76,8 @@ hides a pass that the volume lost, and the root needs the whole copy.
   `tod cancel` end with the same line without `stores: <data>: `. The log is `records/store.db-wal`.
 
 **Four more lines end there.** The forms of the record store and of a compartment were each played once on a copy, by an
-operator session that built none of these lines, and the form of the spool and the last entry were read in the code
-alone. Each names a log that the refusal kept
+operator session that built none of these lines, and the form of the spool was read in the code alone. The last entry
+says what was read of it. Each names a log that the refusal kept
 (`docs/decisions/598-an-open-refuses-a-log-whose-first-block-does-not-stand-as-it.md`):
 
 - A start, `tod status` or `tod replace-spool` ends with
@@ -93,8 +97,10 @@ alone. Each names a log that the refusal kept
   which the line does not name. Over such a log of the store's own compartment, a `tod pause` of a store that is not
   paused ends with
   `tod pause: a store is unavailable: unavailable: the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root`
-  (`NOT_AS_WRITTEN`, the same file; `unavailable`, `crates/tod/src/operator.rs`). This entry was read in the code alone
-  and played on no host.
+  (`NOT_AS_WRITTEN`, the same file; `unavailable`, `crates/tod/src/operator.rs`). Until then such a root starts healthy, and
+  `tod status` passes it with no alert. On a stopped root the pause ended so and changed no file, read once on a made root.
+  Said through a running service it ends the service `unhealthy` with the reason `stores`, with every answered delivery in
+  place (not played through a front, nor with a block that a device lost).
 
 At each of the nine set the names, take step 1, and take the copy aside by step 3 where no copy of this recovery stands.
 Then stop, and hand over the path of the copy with the line. Take no step 6 and no step 7. That copy holds the bytes as
@@ -187,9 +193,12 @@ the start had its trust anchor.
 
 This question is the only guard. After a laying by hand, the statement of step 4 can pass every check of step 5 and leave
 a root of two lives that nothing tells (measured). In the measured runs nothing told a later life that had not made the
-main file longer, as one does that only repeats old keys or changes rows in place. The laid file is the one that looks
+main file longer, as one does that only repeats old keys or changes rows in place. The checks tell one in two cases
+alone (both played on roots laid by hand). The later life changed a page inside the older length that the kept log does not
+name. Or it took a delivery: `tod status`, read in this page's order, then refuses by the line on the acknowledged position
+(step 5). Else the start works a task that the later life had cancelled. The laid file is the one that looks
 most like the right one. Laying a whole copy loses the arrivals since that copy, and takes back each `tod pause`,
-`tod resume` and `tod cancel` said since: a loss that the age of the copy bounds. On a configured root an unfinished
+`tod resume`, `tod cancel` and `tod spend` said since: a loss that the age of the copy bounds. On a configured root an unfinished
 task can run another session and incur another charge after a resume. The spend record and the reports fall back to the copy's:
 step 6 says where both stand.
 
@@ -318,13 +327,14 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
    (`beside`, `crates/tod/src/serve/health.rs`) a health file that stands and does not read prints
    `service status=- reason=- pid=- process=- at_age_ms=-`, and an absent one prints no `service` line. The good end stays
    status 0 at both. The next start that successfully writes `starting` replaces or creates the file. A refusal at the
-   root lock returns before that write and leaves the file as it was (`wire`, `crates/tod/src/serve/wire.rs`).
+   root lock returns before that write and leaves the file as it was (`wire`, `crates/tod/src/serve/wire.rs`). The word
+   writes on a stopped root too: point 3 of the copy page (`a-copy-of-the-data-directory.md`) says what.
 
 **The line of a refusal,** at this word and at the start of step 7, is read so:
 
 - It holds `are not of one life`: a failed check.
-- Status 3, or a line that ends with one of these: a program holds the root or one of its files, but for the second cause
-  below.
+- Status 3, or a line that ends with one of these: a program holds the root or one of its files, but for the second and
+  the third cause below.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of each command below,
   `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
@@ -366,6 +376,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     health file reads `healthy` twice by step 7 (played). At the same line again, stop. The remedy was decided on one root
     (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`), and the root of the play at
     `92a9c3140e05` is a second.
+  - **No row names one, a start ended with that line, `spool.lock` stands, and the root took no delivery:** run the start
+    again once, since the holder can have ended. At the same line again the third cause of the line can stand: a spool's
+    file that a hand put into the journal mode `delete`. `tod replace-spool` answers there that nothing is to replace. Take a
+    fresh root, since a copy of this one holds the same file (not played).
   - **No row names one, in every other case,** a `spool.lock` that stands among them, as a file or as a link: the holder can
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
@@ -388,7 +402,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   at `c3beb43abe59`): stop, and name first the files that stand behind it here.
   - `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
     `crates/tod/src/serve/wire.rs`): the health file's reason is `spool`, and the fault can stand in the record store's
-    log, `records/store.db-wal`, which was gone, empty or cut to 20 bytes in three rows.
+    log, `records/store.db-wal`, which was gone, empty or cut to 20 bytes in three rows. Or the root holds two lives
+    (step 2).
   - `the record store's adapter refused the store: compare the log with the engine's index failed: other error, code 0`
     (`COMPARE`, `crates/tod-store-sqlite/src/lib.rs`): the header of `records/store.db-wal`.
   - `compare the log with the engine's index failed: other error, code 0` on a blob compartment, with no
@@ -410,7 +425,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   its result. At the same line again, stop. The store loses nothing at this refusal. This row rests on the landed case
   `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was
   not played on a host.
-- Any other line: stop.
+- Any other line: where the stores refuse a start while this word ends at status 0, run `tod check "${data:?}"` first. It
+  tells a zeroed page of the index of a compartment's hashes, which the status word passes, by a line such as
+  `tod check: not judged: blobs: page <n>`, and no zeroed page of the payloads (not played). Then stop.
 
 **Where steps 4 and 5 say stop,** the root stays stopped, with the copy aside. Where the end names a thing of the host, such
 as an absent or older `sqlite3`, a full disk, a file that does not open, or the process's mask or file size limit, cure it
@@ -426,7 +443,8 @@ copy and no moved directory of this recovery for it. Where it shows room, stop.
 
 ## 6. The laying of one whole copy
 
-This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel` said since.
+This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume`, `tod cancel` and `tod spend`
+said since.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
 since no read of a copy is sure to tell one that stopped ahead of its logs. Take the copy by
@@ -532,8 +550,8 @@ keep it. Where the mark stands, it refused the start and no such start came: go 
 **Behind act 5, and ahead of step 7, read the laid root,** by three reads in this order: `tod check`, `tod status` and
 check 1 of step 5. A run of `tod status` at status 0 uses the logs, and a compartment's log of 4,096 frames or more that is not
 yet in its main file stays beside it. So the `-wal` files of the directory `blobs` travel with their main files, and none of
-them is removed by hand. The root is no longer as laid from that run on, so `tod check` comes first (the lines on `tod check`
-are not played):
+them is removed by hand. The root is no longer as laid from that run on, so `tod check` comes first (its good end and its
+status 3 are played, on a root that no copy was laid on):
 
     tod check "${data:?}"
 
@@ -562,7 +580,7 @@ stands already.
 - **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with
   the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
-  `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
+  `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the
   reads below were not made. Go on with `tod status`.
 - **Status 3:** another process held the lease, so a start may have come first, and the root may no longer be as laid. End
   that start and lay the copy again: act as the paragraph above says for a start that came inside a laying, which keeps the
@@ -576,14 +594,20 @@ stands already.
   directory as one that a start may have run on, with that reading and the time of this end: arrivals that such a start
   answered stand in this directory alone.
 
+  Point 4 of `a-copy-of-the-data-directory.md` says what a line with `class=operation` or `class=trace` means. On a laid
+  root this stop stands at it: "`<root>` serves on" there is of a root that stands beside `<new>`. A line with
+  `class=receipt` or `class=shared` names at most two tasks, which can be of two projects. No word pairs a task with a
+  project (not played).
+
 The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
-compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`; not played). With
-`serves=1` on its line, the good end also says three things:
+compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`). With
+`serves=1` on its line, the good end also says four things:
 
 - The blob store holds the hash of each stored event's payload, in the file of the event's own compartment.
 - Each stored cursor stands against the spool's positions as a start takes it. The word does not read the deliveries between
   the acknowledged position and the cursor, and `tod status` does.
 - No receipt of an operation confirmed to `private` stands above the whole lines of the sink or on two operations.
+- The file of its own compartment holds the hash of each stored operation's payload and of each trace entry's stored bytes.
 
 With `serves=0` the root holds neither a spool nor a sink. Take that as any other end. `pending_unheld` on the line counts
 the pending events whose payload is not held, so it is 0 at every good end.
@@ -592,10 +616,12 @@ With `serves=1` too the good end leaves two things open (not played). A sink of 
 `lines` above `receipt` on the line is a sign of it, and so is `part` above 0, where the sink ends inside a further line. An
 operation that was sent and not yet confirmed shows either as well, so neither is a stop. A `part` above 0 at the good end is
 no line: the next start removes those bytes and publishes the operation whose line they began, where its row stands
-`Dispatched`, and until then `tod status` leaves them in place. And the word compares no payload of a record other than an
-event: a hash that stands is no proof that a read answers its bytes.
+`Dispatched`, and until then `tod status` leaves them in place. Point 4 of `a-copy-of-the-data-directory.md` says when that
+publish follows. And the word tells a payload that is absent and none whose bytes differ: a hash that stands is no proof
+that a read answers its bytes.
 
-**The senders' records** (not played). With no record of a sender the word passes a root that lacks a whole acknowledged
+**The senders' records** (played once for the classes `done`, `unbound`, `absent` and `other` and for status 2, on a root
+with no project). With no record of a sender the word passes a root that lacks a whole acknowledged
 delivery in every store alike, and so does a whole copy of an earlier moment. Behind the good end above, and ahead of
 `tod status` and of every start on this root but the one start of the pending layout steps below, hand the word the record of
 each sender, one record a run.
@@ -637,8 +663,8 @@ Make the record file as below, from "Start a fresh record in a private directory
 two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
 `--arg project "<owner>/<name>"`:
 
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record"
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record"
 
 A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
 delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
@@ -700,23 +726,24 @@ pass this comparison over as the end of this part says. So do where the names of
 
 The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
 those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
-copy. Keep the path printed by `mktemp` as `<record>`:
+copy. Keep the path that this prints as `<record>`:
 
-    record=$(mktemp "<private directory>/sender.XXXXXXXX") || exit 1
-    printf '%s\n' "$record"
+    record=$(mktemp "<private directory>/sender.XXXXXXXX") && printf '%s\n' "$record"
 
 For each posted body, in send order, run exactly one extraction. Where the sender read the answer 202 ahead of the copy:
 
-    jq -cse 'if length == 1 then .[0] | {id,feed,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse 'if length == 1 then .[0] | {id,feed,status:202} else error("expected one posted body") end' "<posted body>" >> "$record"
 
 Every other delivery takes the plain line, whether its answer was another one, came later or was never read:
 
-    jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record"
 
-The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text. Where a
-sender marked none, write into the deployment's record that its answers were not compared. If any extraction fails, leave the
-partial record unused. Correct the cause and start with a fresh record from the first delivery. After all extractions succeed, count the lines with
-`wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
+Good end of each of the three: status 0. At any other end the line prints its fault: leave the partial record unused,
+correct the cause, and start with a fresh record from the first delivery.
+
+The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text.
+Where a sender marked none, write into the deployment's record that its answers were not compared. Behind the last line
+count them with `wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
 
 The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
 a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 bytes, 394 MB where each line holds a short
@@ -739,6 +766,8 @@ record's lines. The word reads the record ahead of the root, takes the lease as 
 
 - **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line matched a
   done task. Apply the identity check below before withholding any delivery. Then go on with the next record and `tod status`.
+  `hashed=<n>` on that line counts the lines that hold a `hash`, which the word compares with the event's own: no line above
+  writes one.
 - **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
   each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
 - **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
@@ -767,7 +796,8 @@ count does not show that the two files are of one run, so go by the two paths th
 
 **A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
 project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
-of any sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
+of any sending and ahead of the stop that a mark of 202 names. `tod status` uses the logs, so the root is then no longer as
+laid, and a compartment's log of 4,096 frames or more stays beside its main file.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
@@ -850,7 +880,8 @@ What each class says of sending the delivery again:
   holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
   an id of its own there. A delivery with several lines goes by their rule.
 - `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
-  and the write of an `open` one can stand at its destination already. There are two exceptions:
+  and the write of an `open` one can stand at its destination already. There are three exceptions, the first of them the
+  bundle and the envelope of one id that point 4 of `a-copy-of-the-data-directory.md` gives:
   - While the store is paused, an `unbound` event waits for the pause to lift.
   - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
@@ -884,9 +915,10 @@ run check 1 of step 5, to its good end.
 check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the cancels only behind
 its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again by
 the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
-meant to hold across a restore. No operator's word prints a root's spend or carries it onto a laid root. `tod resume` lifts
-the pause: undone sessions can then run again, and the stored cap counts from the copy's spend record, which lacks what was
-spent since. Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
+meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status` prints the
+spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens. `tod resume` lifts
+the pause: undone sessions can then run again, so it waits for the carry below.
+Point 10 of `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside
 data beside `<data>` before the resume. Say so to whoever owns the
 deployment.
 
@@ -967,13 +999,54 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
 - **Any other end:** lay the mark again and stop, with "The hand-over of a stop" below. This cancel is still to be said: it
   can have failed or stand in part.
 
-**Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7.
+**Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7,
+on a configured root behind the carry below.
 Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
 and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
 could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of check 1, the
 pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; `tod check` is not; for a
 configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The read of the arrival's
 time was not played.
+
+**The carry of the spend,** on a configured root behind the last cancel, only where the list of the cancels is complete, and
+with the store paused throughout, from the laying on. Where the root was laid with no pause, say it on the stopped root ahead
+of its first start: `env -u TOD_FRONT_FOR tod pause "${data:?}"`. (Outside plays, once each and each at its good end: pause,
+start, stop, carry and resume in this order in units, on a root laid by hand and without the copy of act 2; and that copy
+apart, on a paused root.)
+
+1. Where the record holds a `tod spend ... cap` said since the copy, say the last one of each scope again by step 2 of
+   `a-scope-at-its-cap.md`, which gives their order, with no start behind it.
+2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record, and with the
+   unit's `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry:
+   write its line into the record for act 4. Where another one is absent here, take step 7 and then step 1: that start gains
+   each project of `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped
+   root by points 1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start
+   named there is act 4 here: the unit stays stopped until then. Where none is absent, the copy that was laid serves in its
+   place.
+3. Ahead of the first carry read the figure of each scope once, and write it down: `settled_billionths` with
+   `reserved_billionths` of its `spend` line on the root that the laying moved aside, or of the last such line in the record.
+   Then run this once with no name, for the root, and once for each other project of `TOD_PROJECTS`:
+
+       tod spend "${data:?}" carry <billionths> [<owner>/<name>]
+
+   `<billionths>` is the figure as written down. A line of the record is as old as its read, and what was charged since is
+   missing: write the time of the read beside the carry, and take no line that is no newer than the laid copy. Good end:
+   status 0 with the scope's line, `settled_billionths` at the figure and `written=yes`, or `written=no` where it stood
+   there. A `reserved_billionths` on that line counts on top. Do not take it off the figure: that sum can be released at
+   nothing, and the line can then end above what was spent, by the printed sum at most.
+4. Start the unit by step 7, still paused. Hand over each carry with its figure and the time of its line, and the line of
+   each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
+   carry holds.
+
+- **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
+- **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`,
+  and carry the figures that act 3 wrote down. The directory that this laying moves aside gives none: it holds the mistyped
+  one.
+- **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
+  word that was killed had written with no line in 22 of 25 tries on one host.
+- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry, but only where
+  no word of this step wrote for it. Else the figure was typed too high, and `was_billionths` of the word that wrote tells it.
+- **Any other end:** stop, with the store paused, and hand over the carries as act 4 has it.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID
@@ -994,6 +1067,7 @@ played). Hand over:
   be said too.
 - Each missing task id with the key and source you handed over, and whether redelivery is blocked. Keep any such block
   in place until reconciliation.
+- Each carry of the spend with its figure and the time of the line that gave it, and each scope that has none.
 - At the line of the pending layout steps: that its one start is barred while a cancel is unsaid, the store was paused at
   the refusal or you cannot tell. This build refuses each word on that store until a start runs the steps, and no line
   gives another way to say the cancels there.
@@ -1070,8 +1144,10 @@ that its restart policy launched. If you cannot attribute a line that would chan
 the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
 nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
 `crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
-`crates/tod/src/serve/wire.rs`): behind it, read the next older one. Behind step 5, read the refusal as step 5 says;
-a failed check then takes steps 1 and 6.
+`crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
+it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
+process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
+step 5 says; a failed check then takes steps 1 and 6.
 
 `from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
 a start), and on a host whose zone is UTC the play at `92a9c3140e05` read the same three lines of one start by it and by
@@ -1081,10 +1157,22 @@ lines are no ground for step 6 and none for `systemctl reset-failed`.
 Where the lines of this start hold no refusal and a line of the manager ends with
 `Start request repeated too quickly.`, look in the same lines for one that holds `process exited` or
 `Scheduled restart job`, the manager's texts for a process of the unit that ended with a failure and for a start by the
-restart policy (`systemd` 252; this look was not played).
+restart policy (`systemd` 252).
 
-- **One stands:** a process of the unit ended, or the manager set a restart. The two texts do not show that the program ran.
-  It can have run and ended with no refusal of its own, for example by a signal, or the manager can have failed to run it,
+- **One stands:** a process of the unit ended, or the manager set a restart. Read there what ended the last one: a signal 9
+  reads `process exited, code=killed, status=9/KILL`, and a kill for memory `Failed with result 'oom-kill'.` (not played).
+  At either, something outside the program ended it. Name that first. The kernel's lines, where your user may read them,
+  name the control group whose ceiling was met, or the host's memory, which no ceiling of the unit cures:
+
+      journalctl -k --since "<an earlier time>" -g 'oom-kill:|Killed process'
+
+  Where you cannot name the cause, where it is a process of someone else, or where the kills began with a new build, stop,
+  and hand these lines over. Else end the cause, run `systemctl reset-failed <unit>`, and take this step again once
+  (played for 9). At the same end again stop. No reset is needed once the limit's interval has passed. On `systemd` 252 a
+  `systemctl daemon-reload` cleared the count too, and a stop of the failed unit did not (played).
+
+  At every other reading, such as a signal 6 or 11 of the program's own, the two texts do not show that the program ran.
+  It can have run and ended with no refusal of its own, or the manager can have failed to run it,
   which a line that holds `Failed at step` says. Or the line is of a loop that ended in the second that `from` names. Stop,
   run no `systemctl reset-failed`, and hand these lines over.
 - **None stands:** the unit was at its start limit, and none of these lines tells of a process that failed. The starts that
@@ -1175,7 +1263,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
   answered 202 through a hold of 600 s and handled behind its end. From the build that holds
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
-  of these rows, a hold of the log of a compartment of the blob store at its bound of 256 MiB shows in the document, whose
+  of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
+  left a long log and its rounds have not caught up yet, shows in the document, whose
   `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread, and
   in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
   come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
@@ -1380,7 +1469,13 @@ was the play's test program over the service's entry, with no root's rights.
   the start limit, and the one behind `reset-failed` read `healthy` twice. The command of step 5 made `spool/spool.lock`,
   and the start entered. `tod status: the stores did not open` was read under the mark and with the data directory absent.
 
-**Not measured:** the word `tod check` and its ends, but for its time and memory in step 6; the command that makes a mark
+*Played on 30 December 2026* on one host, once each, on a made root of the build that these lines came with: `tod spend`
+with a carry that wrote, the same figure again and a lower one; and the look at the start limit behind six kills by signal 9
+in a unit of the user's manager (`systemd` 252), to its `reset-failed` and the start behind it. The counts and the cases
+that the text above gives as an outside play, or as played on roots laid by hand, are of plays of others.
+
+**Not measured:** each end of the word `tod check` that this page does not mark as played, but for its time and memory in
+step 6; the command that makes a mark
 durable; the longer text of `index`, the longer text of `tail` behind a real fault of a volume, a refusal that
 says that a store's log does not stand on the
 volume, a refusal for a failed cut of an index, the rule on an older build in "The state", and a refusal behind the cut
