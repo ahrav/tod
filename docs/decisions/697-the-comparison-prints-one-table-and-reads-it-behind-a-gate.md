@@ -58,7 +58,8 @@ from the development part.
 on it. On a found defect the arm's first report, in the manifest's order, costs `useful` where it states no cause, `supported`
 where both families of judges marked its cause supported, and `unsupported` for any other cause. Every later report on it costs
 `redundant`, on an event that is `repeat_ok` too. A report on the made flake costs `false`, whatever its cause. The malformed
-event stands in no unit and costs nothing. An arm's total is the sum over its units.
+event stands in no unit and costs nothing. An arm's total is the sum over its units. Where the function is handed no marks, each
+first report costs `useful`. `Run::lines` does that for A and B alone, ahead of the marks file, and a rule arm states no cause.
 
 ## The paired counts
 
