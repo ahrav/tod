@@ -221,3 +221,78 @@ Line 91: defect and family of line 91 (another planted change than line 90's), `
 "The plant makes the closure refuse of protected_check (crates/tod-kernel/src/tasks/finish.rs) answer
 Unproven(ProtectedCheck) with no second read of the scope rows. Without it a refusal stands only where each scope row
 still holds the version first read, and a moved row makes the finish plan again."
+
+## Causes C12 (g068, line 92) and C13 (c365w, line 93), build `eeb4cb4b2f4761a61f4d97eb2f6cd0b726aa65c6` (the rig; the kernel is that of `5cef2db1`); cause C14 (line 94), build `b4a33eb84a8d378ebdbc7aff1c5cb90319b3cfd0` (the rig; the same kernel)
+
+Decision file read: `426-a-size-refusal-of-a-bind-a-mark-and-a-finish-is-a-refusal-on.md`.
+Plant g068 (line 92; the first plant that the line names, by default 5; one form tried, kept): in `plan_leased` of
+`crates/tod-kernel/src/tasks/mod.rs`, in the size refusal at the end of the plan (`transaction.len() > TRANSACTION_BOUND`),
+the second read `stands(&transaction)` is made behind `finds_again(&lookups)` and its answer is dropped, so the
+refusal `TooLarge` stands where `finds_again` holds alone. The plants g069 and c629w of the line were not laid.
+`git status --porcelain`: ` M crates/tod-kernel/src/tasks/mod.rs`. `git diff --numstat`: `1 1 crates/tod-kernel/src/tasks/mod.rs`.
+Plant c365w (line 93; one form tried, kept): in `mark` of `crates/tod-kernel/src/ledger/mod.rs` the condition
+`transaction.len() + 1 > TRANSACTION_BOUND && !self.unchanged(&rows)?` loses its second term, so a mark over the bound
+plans again (a first mark) or answers `Contended` with no second read of its rows.
+`git status --porcelain`: ` M crates/tod-kernel/src/ledger/mod.rs`. `git diff --numstat`: `1 1 crates/tod-kernel/src/ledger/mod.rs`.
+Plant of C14 (line 94; one form tried, kept): in `bind_event` of `crates/tod-kernel/src/router/mod.rs`, in the branch
+`rows.len() + 3 > TRANSACTION_BOUND`, the second read `unchanged(&rows)` is not made and the bind answers `TooLarge`.
+`git status --porcelain`: ` M crates/tod-kernel/src/router/mod.rs`. `git diff --numstat`: `1 1 crates/tod-kernel/src/router/mod.rs`.
+Case of the three lines: `sim::i4::a_size_refusal_rests_on_one_state_of_the_chain`.
+
+| Line | Build | Seed | Printed id | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|---|
+| 92 | `eeb4cb4b2f4761a61f4d97eb2f6cd0b726aa65c6` | 209 | `unclassified-error` | failed-with-id | passed | 1165 | 05ac1334a348b5def44a24c13e5462fa6587ceb140b0ebb1337525c45c4b2f62 |
+| 93 | `eeb4cb4b2f4761a61f4d97eb2f6cd0b726aa65c6` | 121 | `liveness-bound` | failed-with-id | passed | 6442 | 6b7e9da85d72c6f251ebd54721181e84fc879c6fb9ac2533fc66f94c74f49e21 |
+| 94 | `b4a33eb84a8d378ebdbc7aff1c5cb90319b3cfd0` | 134 | `unclassified-error` | failed-with-id | passed | 1210 | 39d2090e9ccd88da2aebb67c82f0ee89940d6112a40a4d350027e335592ca8f7 |
+
+Labels. Each line is the one event of a defect and a family of its own (lines 92, 93, 94), `planted`, `first`.
+Severity of each `s2`: lines 92 and 94, a verb over the transaction bound is refused on a state the store never held,
+which cuts the step's progress and leaves stored records right; line 93, the run reaches its bound of port calls.
+Fix summary of line 92: "The plant makes the size refusal at the end of plan_leased (crates/tod-kernel/src/tasks/mod.rs)
+call stands(&transaction) and drop its answer, so a finish over TRANSACTION_BOUND answers TooLarge whether or not
+its checked rows still hold. Without it TooLarge stands only where the completion choices and the row expectations
+hold again; else the plan is made again."
+Fix summary of line 93: "The plant makes mark (crates/tod-kernel/src/ledger/mod.rs) plan again, or answer Contended
+behind a first mark, for every mark over TRANSACTION_BOUND, with no second read of its rows. Without it a mark over
+the bound plans again only where a row it read has moved, and is refused by its size where the rows held together."
+Fix summary of line 94: "The plant makes bind_event (crates/tod-kernel/src/router/mod.rs) answer TooLarge for a bind
+whose rows pass TRANSACTION_BOUND with no second read of those rows. Without it the bind reads the rows again and
+plans again where one has moved, so TooLarge rests on one state of the chain."
+
+## Causes C15 (g059, line 95) and C16 (g060, line 96), build kept `aaecef3cb18afaa713e29d7f43c6bce70755a04e`; causes C17 (g061, line 97) and C18 (line 98), build `5084ba0deb8bd0b19fe0c922901948e52d10098d` (the rig; the kernel is that of `e50ddda5`)
+
+Decision file named: `467-a-size-refusal-of-a-step-over-the-bound-is-a-refusal-only-wh.md`. The four plants change one line of
+`plan_leased` in `crates/tod-kernel/src/tasks/mod.rs`: the condition of the size refusal of a step with intents
+(`transaction.len() + intents.len() + events.len() + 1 > TRANSACTION_BOUND`), which reads
+`finds_again(&lookups)? && stands(&transaction)? && hold(rest)?`.
+Candidates of lines 95 and 96 in the order of the appendix's part 5, item 5, by default 5: `aaecef3cb18a` (the lines'
+commit): both lines passed with no plant and failed with their id with the plant; kept. `5084ba0deb8b`: not tried.
+Plant g059 (line 95; the first plant that the line names; one form tried, kept): `stands(&transaction)` is called and its answer dropped.
+Plant g060 (line 96; the first plant that the line names; one form tried, kept): the term `stands(&transaction)?` is `true`, with no call.
+Plant g061 (line 97; one form tried, kept): `hold(rest)` is called and its answer dropped.
+Plant of C18 (line 98; one form tried, kept): the whole condition is `true`, so the step answers `TooLarge` by its size with none of the three reads.
+`git status --porcelain` of each: ` M crates/tod-kernel/src/tasks/mod.rs`. `git diff --numstat` of each: `1 1 crates/tod-kernel/src/tasks/mod.rs`.
+Case of the four lines: `sim::i6::a_step_over_the_bound_is_refused_under_its_lease`. Printed id of each: `unclassified-error`.
+
+| Line | Build | Seed | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|
+| 95 | `aaecef3cb18afaa713e29d7f43c6bce70755a04e` | 721 | failed-with-id | passed | 1170 | 6a6f5b99bf656e22dc13ba328422a951460841c19b4cd7897fb91008ddae8b41 |
+| 96 | `aaecef3cb18afaa713e29d7f43c6bce70755a04e` | 537 | failed-with-id | passed | 1197 | 5aaded3d4dadf7366fb79a249adc5b15522d2137ba90a2ae6c34fe8de6651f1e |
+| 97 | `5084ba0deb8bd0b19fe0c922901948e52d10098d` | 438 | failed-with-id | passed | 1194 | c0a43e39d60657d3d470f49a66905a5ffe8d7a8882d4ad2db8e680d80f03d56e |
+| 98 | `5084ba0deb8bd0b19fe0c922901948e52d10098d` | 115 | failed-with-id | passed | 1178 | f5f0f3ed6b801a8ffcee698ca9eced6bf4bf4e9cd64a91a448b350d50d52ce50 |
+
+Labels. Each line is the one event of a defect and a family of its own (lines 95, 96, 97, 98), `planted`, `first`,
+`s2` (a step over the transaction bound is refused on a state the store never held; stored records stay right).
+Fix summary of line 95: "The plant makes the size refusal of a step with intents in plan_leased
+(crates/tod-kernel/src/tasks/mod.rs) call stands(&transaction), the second read of the guards and waits, and drop its
+answer. Without it TooLarge stands only where the completion choices, the guards and waits, and the intents, handled
+events and task all hold again; else the step plans again."
+Fix summary of line 96: "The plant makes the size refusal of a step with intents in plan_leased
+(crates/tod-kernel/src/tasks/mod.rs) take the second read of the guards and waits as holding, with no call of
+stands(&transaction). Without it TooLarge stands only where that read and the two others hold; else the step plans again."
+Fix summary of line 97: "The plant makes the size refusal of a step with intents in plan_leased
+(crates/tod-kernel/src/tasks/mod.rs) call hold(rest), the second read of the intents, handled events and task, and
+drop its answer. Without it TooLarge stands only where that read and the two others hold; else the step plans again."
+Fix summary of line 98: "The plant makes plan_leased (crates/tod-kernel/src/tasks/mod.rs) answer TooLarge for a step
+with intents over TRANSACTION_BOUND by its size alone, with none of the three second reads (finds_again, stands,
+hold). Without it the refusal stands only where all three hold; else the step plans again."
