@@ -321,8 +321,8 @@ says what follows. By the code, a second post takes a second position of the spo
 Of the files that the word posts, the record holds the accepted ones alone. A file that the door refuses gets no line
 and stays in the directory: each later pass posts it again, and says so by its text and its status, until an operator
 takes the file out. The play takes no such pass. For one such file, with the client and cleanup otherwise successful,
-the carry draft at `9c0eec250014` prints `tod carry: the front or the service answered with a refusal or an error`
-on standard error and exits at status 1. Check that quote against the landed build before the play.
+the word prints `tod carry: the front or the service answered with a refusal or an error` on standard error and exits
+at status 1 (`carry`, `crates/tod/src/carry.rs`).
 
 Then bring each region's `202` line to the sender's record as the deployment does it, and read condition 3 there.
 
