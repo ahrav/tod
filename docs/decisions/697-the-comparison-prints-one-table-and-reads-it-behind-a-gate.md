@@ -75,9 +75,10 @@ event stands in no unit and costs nothing. An arm's total is the sum over its un
 The interval lies wholly on X's side where `40 * low <= 2^n`, and wholly on R's where `40 * high <= 2^n`. `lo` can stand above
 `hi`, and both are printed as computed. They describe, and the two tests decide. The counts go by a table from each subset sum
 to its number of subsets. A walk over every subset of forty units does not end in the default run, and the table over forty
-differences of one size does. The table grows with the count of distinct sums, and each end takes about ten tables. Minutes of the
-ruled size keep the sums few. The ratio clause, `ratio_holds`, is true where R's total is above 0 and 1,000 times X's total is at
-most `ratio_per_mille` times R's.
+differences of one size does. The table grows with the count of distinct sums, and an end takes one table for each step of a
+binary search over the differences' spread. Minutes of the ruled size keep both small. The function takes the differences of
+minutes that 16-bit constants give: numbers near the bounds of 64 bits overflow in it. The ratio clause, `ratio_holds`, is true
+where R's total is above 0 and 1,000 times X's total is at most `ratio_per_mille` times R's.
 
 ## The gate and the readings
 
@@ -114,7 +115,9 @@ D is missing. In a pass's place it stands bare and says that this pass is missin
 ## The table
 
 `table::Run::new` takes the development part, the part, its inputs file and the passes C1, C2, D1 and D2, each a record list with
-its root, or nothing for a pass that did not run. It computes R and the records of A and B itself. `Run::export` gives the judges'
+its root, or nothing for a pass that did not run. It computes R and the records of A and B itself. Its caller answers for three
+things: that the first part is the development part, that the inputs file was read beside this part and is unchanged since, and
+that the passes stand in that order. `Run::export` gives the judges'
 export over all of them, and `Run::lines` reads a marks file against that same export, where one stands, and gives two texts. It
 refuses with a word of the marks file, with `records`, `overflow` or `one-id` as ticket 696 states them, or with `units`, and
 then gives no text.
@@ -176,15 +179,17 @@ text:
 | `TOD_COMPARISON_EXPORT` | a directory to write into |
 | `TOD_COMPARISON_MARKS` | the marks file; absent ahead of the marks |
 
-Each path is absolute, stands, and is the path of one variable alone, so no pass is read for another. With no marks file the case
-writes `export.json` into the export's directory. With one it writes the private text there, as `costs.jsonl`, and the printed text
-holds no cost. With none of the nine variables it prints the development part's line and `none dev-part`. A name of the prefix
-`TOD_COMPARISON_` that is none of the nine fails the case. While the development part does not stand in the repository, the run
-with no variable uses a part made in code, and a run with a variable fails.
+Each path is absolute and stands, and a path that two variables share is refused by the later one, in the order `HOLDOUT`,
+`FREEZE`, `RULED`, `MARKS`, `EXPORT`, `C1`, `C2`, `D1`, `D2`. Links are followed for that comparison. The case does not judge
+whose pass a directory holds, so the host answers for that. With no marks file the case writes `export.json` into the export's
+directory. With one it writes the private text there, as `costs.jsonl`, and the printed text holds no cost. With none of the nine
+variables it prints the development part's line and `none dev-part`. A name of the prefix `TOD_COMPARISON_` that is none of the
+nine fails the case. While the development part does not stand in the repository, the run with no variable uses a part made in
+code, and a run with a variable fails.
 
 A refusal names its variable. These fail the case ahead of the first read of a reports document: a variable of the set, but for
 `TOD_COMPARISON_MARKS`, that is absent; one that is empty or no absolute path that stands; a path given twice; a refused inputs
 file, one of another hash among them; and a part that is refused beside the freeze file, one of another digest among them, whose
 refusal names `TOD_COMPARISON_HOLDOUT by TOD_COMPARISON_FREEZE`. The marks file is judged last, since its items are those of the
-export, and a refusal of `Run::lines` names `TOD_COMPARISON_HOLDOUT by TOD_COMPARISON_MARKS`. The pairs come behind the marks, so a
+export, and a refusal of `Run::lines` names `TOD_COMPARISON_MARKS by TOD_COMPARISON_HOLDOUT`. The pairs come behind the marks, so a
 part of more than 40 units is refused there: the host reads `units` of the part's line ahead of the run.

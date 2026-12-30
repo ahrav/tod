@@ -377,8 +377,8 @@ impl<'a> Run<'a> {
         let mut lines = Lines::default();
         lines.public += &part_line(self.part);
         let mut tallies = Vec::new();
-        for ((arm, nth), pass) in arms().take(if marks.is_some() { 6 } else { 2 }) {
-            let own = pass.as_ref().map(|pass| self.tally(read.as_ref(), pass));
+        for ((arm, nth), slot) in arms().take(if marks.is_some() { 6 } else { 2 }) {
+            let own = slot.as_ref().map(|pass| self.tally(read.as_ref(), pass));
             let (own, pass) = (own.transpose()?, (nth > 0).then_some(nth));
             let figures = Cell::or(own.as_ref().map(|own| &own.figures), NOT_RUN);
             lines.public += &line(&RowLine { arm, pass, figures });

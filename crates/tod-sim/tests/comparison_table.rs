@@ -352,6 +352,8 @@ mod comparison {
 
     #[test]
     fn an_inputs_file_under_which_silence_could_cost_less_is_refused() {
+        let bare = Inputs::read(&dev(), RULED.as_bytes());
+        assert_eq!(bare.map_err(|no| no.word), Err("frozen"));
         let left_out = RULED.replace(r#""ruling":"a made question","#, "");
         assert_eq!(inputs(&left_out).map_err(|no| no.word), Err("inputs"));
         for (word, pointer, to) in [
@@ -388,11 +390,7 @@ mod comparison {
         }
         let part = part(&laid);
         let made = inputs(&ruled("/minutes/false", json!(11))).expect("a sound file");
-        let eight = [
-            "none none none none none none none none",
-            &" new=no".repeat(8),
-        ]
-        .concat();
+        let eight = "none ".repeat(8) + &["new=no"; 8].join(" ");
         for (words, expected) in [
             (
                 "quiet new none new new quiet none none new",
@@ -497,6 +495,7 @@ mod comparison {
             ("over", &ahead, OPEN, "bar-missed"),
             ("c over", &ahead, OPEN, "bar-missed"),
             ("over", &apart, OPEN, "no-side"),
+            ("", &apart, OPEN, "no-side"),
         ] {
             assert_eq!(read_as(words, differences), (reading, reason), "{words}");
         }
@@ -505,13 +504,19 @@ mod comparison {
         assert_eq!(holds, [true, false, false]);
 
         let null = ruled("/ruling", json!(null));
-        for (text, word) in [
-            (&*null.replace("\"B\"", "\"A\""), "no-ruling"),
-            (&*ruled("/rule", json!("A")), "rule"),
-            (RULED, "no-arm"),
+        for (text, own, word) in [
+            (
+                &*null.replace("\"B\"", "\"A\""),
+                Some((D1, 0, false)),
+                "no-ruling",
+            ),
+            (&*ruled("/rule", json!("A")), None, "rule"),
+            (RULED, None, "no-arm"),
         ] {
-            let public = tabled(&dev(), text, [None; 4], true).0.public;
+            let public = tabled(&dev(), text, [None, None, own, None], true).0.public;
             assert!(public.ends_with(&format!("}}\nnone {word}\n")), "{public}");
+            let pairs = public.matches(r#""low":"#).count();
+            assert_eq!(pairs, usize::from(own.is_some()), "{public}");
             let made = inputs(text).expect("a sound file");
             assert_eq!(gate(&dev(), Some(&made), Rule::B, true), Some("dev-part"));
         }
@@ -537,12 +542,9 @@ mod comparison {
             assert_eq!(run_reading([Some(one), None]), (OPEN, "not-run"));
             assert_eq!(run_reading([None, Some(two)]), (OPEN, "not-run"));
         }
-        let (of_c, _) = tabled(
-            &dev(),
-            RULED,
-            [None, Some((D1, 0, false)), None, None],
-            true,
-        );
+        let passes = [None, Some((D1, 0, false)), None, None];
+        let (of_c, _) = tabled(&dev(), RULED, passes, true);
+        assert_eq!(of_c.private.matches("not-run").count(), 3);
         let places = r#""passes":["not-run",["not conclusive","not-run"]],"run":["not conclusive","not-run"]"#;
         let pair = r#"{"arm":"C","pass":2,"rule":"B","n":"#;
         let counts = [places, pair, r#""figures":"not-run""#, "\n"];
@@ -658,16 +660,22 @@ mod comparison {
 
         let less = "new quiet quiet new new quiet none quiet quiet new quiet new";
         let open = ruled("/bar/on_miss", json!("not-conclusive"));
-        let recall = r#""passes":[["not conclusive","recall"],"not-run"]"#;
+        let recall = r#"{"rule":"B","passes":[["not conclusive","recall"],"not-run"]"#;
         let by_a = r#""rule":"A","n":6,"k":6,"sum":41,"low":1,"high":64,"lo":4,"hi":11,"ratio_holds":true"#;
+        let read_by_a = r#"{"rule":"A","passes":[["D wins","bar"],"not-run"]"#;
         for (dev, text, words, expected) in [
-            (dev(), open, less, recall),
-            (part(&development()), ruled("/rule", json!("A")), D1, by_a),
+            (dev(), open, less, [recall, ""]),
+            (
+                part(&development()),
+                ruled("/rule", json!("A")),
+                D1,
+                [by_a, read_by_a],
+            ),
         ] {
             let passes = [None, None, Some((words, 0, false)), None];
             let public = tabled(&dev, &text, passes, true).0.public;
-            assert!(public.contains(expected), "{public}");
-            assert!(public.ends_with("alone\"}\n"), "{public}");
+            let holds = expected.iter().all(|text| public.contains(text));
+            assert!(holds, "{public}");
         }
     }
 
@@ -721,8 +729,8 @@ mod comparison {
         for name in NAMES.into_iter().filter(|name| marked || *name != "MARKS") {
             let own = path(name);
             let left_out = NAMES[5..].contains(&name) && own == not_run;
-            let stands = own.is_absolute() && own.exists();
-            if !(left_out || stands && taken.insert(own)) {
+            let mut is_first = |own: PathBuf| own.canonicalize().is_ok_and(|own| taken.insert(own));
+            if !(left_out || own.is_absolute() && is_first(own)) {
                 return Err(said(name)("no absolute path of its own that stands"));
             }
         }
@@ -747,7 +755,7 @@ mod comparison {
         let run = Run::new(dev, part, &inputs, passes);
         let marks = marked.then(|| fs::read(path("MARKS"))).transpose();
         let lines = run.lines(marks.map_err(said("MARKS"))?.as_deref());
-        let lines = lines.map_err(said("HOLDOUT by TOD_COMPARISON_MARKS"))?;
+        let lines = lines.map_err(said("MARKS by TOD_COMPARISON_HOLDOUT"))?;
         let (name, text) = match marked {
             true => ("costs.jsonl", lines.private),
             false => ("export.json", run.export().map_err(said("HOLDOUT"))?.text()),
@@ -833,23 +841,16 @@ mod comparison {
         assert!(ahead.ends_with("}\nnone no-arm\n"), "{ahead}");
         let written = |name| fs::read(root.join("EXPORT").join(name)).expect("a file");
         let items = serde_json::from_slice::<Value>(&written("export.json")).expect("one object");
-        assert_eq!(
-            items["reports"].as_array().map(Vec::len),
-            Some(9),
-            "{items}"
-        );
+        let reports = items["reports"].as_array().map(Vec::len);
+        assert_eq!(reports, Some(9), "{items}");
 
         write("D1/reports.json", br#"{"v":1,"reports":[],"facts":[]}"#);
         drop(tod::stores::create(&root.join("D1/data")).expect("both stores are made"));
         whole.insert("D1", at("D1"));
         let ran = entry(&whole).expect("the lines ahead of the marks");
         assert_eq!(ran + "none no-arm\n", ahead);
-        let (lines, marks) = tabled(
-            &dev(),
-            RULED,
-            [None, None, Some(("none", 0, false)), None],
-            true,
-        );
+        let passes = [None, None, Some(("none", 0, false)), None];
+        let (lines, marks) = tabled(&dev(), RULED, passes, true);
         write("MARKS", &marks);
         whole.insert("MARKS", at("MARKS"));
         let places =
