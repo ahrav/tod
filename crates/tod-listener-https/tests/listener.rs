@@ -15,9 +15,9 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Gate, HEAD, Handler,
-    HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
-    Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
+    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Cutoff, Gate, HEAD,
+    Handler, HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
+    Query, Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1572,13 +1572,13 @@ mod gt_5_no_bypass {
             ],
             "the lines that open or build an `Admission`"
         );
-        let built = "Ok(Admission {\n            action,\n            length,\n            principal,\n        })";
+        let built = "Ok(Admission {\n            action,\n            query,\n            length,\n            principal,\n        })";
         let gate = texts.iter().find(|text| text.contains("impl Admission {"));
         let gate = gate.expect("the gate's module");
         assert_eq!(
             gate.matches(built).count(),
             1,
-            "one literal names each of the three fields and no rest"
+            "one literal names each of the four fields and no rest"
         );
         assert_eq!(
             lines(&|line| line.contains("-> Admission") || line.contains("<Admission")),
@@ -1598,7 +1598,17 @@ mod gt_5_no_bypass {
             .and_then(|text| text.split_once("impl Admission {"))
             .expect("the gate's module");
         let (methods, _) = rest.split_once("\n}\n").expect("the block's end");
-        assert_eq!(methods.matches("fn ").count(), 3, "{methods}");
+        let signatures = methods.lines().filter(|line| line.contains("fn "));
+        assert_eq!(
+            signatures.map(str::trim).collect::<Vec<_>>(),
+            [
+                "pub fn action(&self) -> Action {",
+                "pub fn query(&self) -> Query {",
+                "pub fn length(&self) -> u64 {",
+                "pub fn principal(&self) -> &str {",
+            ],
+            "the methods of an `Admission`, in order"
+        );
         assert!(!methods.contains("Self"), "{methods}");
         let by_default = (
             <Probe<tod_listener_https::Admission>>::BY_DEFAULT,
@@ -2814,6 +2824,7 @@ fn wired(keys: &Keys, bundle: &str) -> (Listener, Refusals) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     action: Action,
+    query: Query,
     principal: String,
     length: u64,
     body: Vec<u8>,
@@ -2843,6 +2854,7 @@ fn recording() -> (Handler, Log) {
         let ended = body.read_to_end(&mut read).map(|_| ());
         kept.lock().expect("the handler's log").push(Seen {
             action: admission.action(),
+            query: admission.query(),
             principal: admission.principal().to_owned(),
             length: admission.length(),
             body: read,
@@ -3055,6 +3067,7 @@ mod gt_6_verified_connection_only {
             assert_eq!(answer, (answered(), Ok(())), "{version:?}");
         }
         let admitted = Seen {
+            query: Query::default(),
             action: Action::Health,
             principal: "arn:case:role/front".to_owned(),
             length: 0,
@@ -3852,6 +3865,7 @@ mod ls_3_declared_length_on_a_verified_connection {
                 assert_eq!(answer, (answered(), Ok(())), "{version:?} {target}");
                 let last = seen(&served.log).pop().expect("an admission");
                 let expected = Seen {
+                    query: Query::default(),
                     action,
                     principal: "arn:case:role/front".to_owned(),
                     length: action.bound(),
@@ -4801,6 +4815,7 @@ mod gt_5_admission_through_the_anchor {
         let answer = talk(address, &presenting(&keys, &TLS13, &anchor), &probe);
         assert_eq!(answer, (answered(), Ok(())));
         let admitted = Seen {
+            query: Query::default(),
             action: Action::Intake,
             principal: "arn:case:role/front".to_owned(),
             length: 15,
@@ -5152,6 +5167,7 @@ mod body_bytes_beside_the_head {
                     "{version:?} {shown}: one read behind the handshake"
                 );
                 let expected = Seen {
+                    query: Query::default(),
                     action: Action::Intake,
                     principal: "arn:case:role/front".to_owned(),
                     length: 256,
@@ -5492,6 +5508,32 @@ mod project_intakes {
     }
 
     #[test]
+    fn a_query_on_another_pair_reads_the_refusal_and_no_handler_runs() {
+        let targets = [
+            ("POST", "/v1/intake?limit=1"),
+            ("POST", "/v1/intake/a?limit=1"),
+            ("POST", "/v1/intake/a?cursor=0"),
+            ("POST", "/v1/operator?limit=1"),
+            ("GET", "/v1/health?limit=1"),
+            ("POST", "/v1/reports?limit=1"),
+            ("GET", "/v1/reports/?limit=1"),
+            ("GET", "/v1/other?limit=1"),
+            ("GET", "/?limit=1"),
+        ];
+        for words in [&[][..], &WORDS] {
+            assert_eq!(admitted(words, &targets), []);
+        }
+    }
+
+    #[test]
+    fn a_word_with_a_question_mark_admits_no_target_and_the_word_ahead_of_it_admits_its_own() {
+        let targets = [("POST", "/v1/intake/a?limit=1"), ("POST", "/v1/intake/a")];
+        let (marked, own) = (Some("a?limit=1"), Action::ProjectIntake(1));
+        assert_eq!(admitted(&[marked], &targets), []);
+        assert_eq!(admitted(&[marked, Some("a")], &targets), [(1, own)]);
+    }
+
+    #[test]
     fn a_bundle_that_anchors_no_gate_anchors_none_for_projects() {
         let refused = Gate::for_projects("no certificate", &WORDS).err();
         assert_eq!(refused, Some(ListenerError::Anchor));
@@ -5505,5 +5547,65 @@ mod project_intakes {
         assert_eq!(admitted(&words, &targets), own);
         let last = [("POST", "/v1/intake/b")];
         assert_eq!(admitted(&words, &last), [(0, Action::ProjectIntake(4))]);
+    }
+}
+
+mod queries_of_the_reports {
+    use super::*;
+
+    const TABLE: &str = include_str!("../../../fixtures/listener/queries.txt");
+    const PRINCIPAL: &str = "arn:case:role/front";
+
+    fn spelled(query: Query) -> Vec<String> {
+        let cursor = query.offset.map(|offset| match query.cutoff {
+            Some(Cutoff { bytes, lines }) => format!("cursor={offset}.{bytes}.{lines}"),
+            None => format!("cursor={offset}"),
+        });
+        let limit = query.limit.map(|limit| format!("limit={limit}"));
+        cursor.into_iter().chain(limit).collect()
+    }
+
+    #[test]
+    fn each_text_of_the_table_reads_its_verdict_and_an_admitted_one_stands_as_its_numbers() {
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_wired(&keys, &front.pem);
+        let config = presenting(&keys, &TLS13, &front);
+        let direct = Arc::new(versioned(&keys, &TLS13).with_no_client_auth());
+        let ask = |config: &Arc<ClientConfig>, target: &str| {
+            let sent = principal("GET", target, PRINCIPAL, b"");
+            let (answer, read) = talk(served.address, config, &sent);
+            assert_eq!(read, Ok(()), "{target}");
+            let seen = std::mem::take(&mut *served.log.lock().expect("the log"));
+            let queries: Vec<_> = seen.into_iter().map(|seen| seen.query).collect();
+            (answer, queries)
+        };
+        let refusal = || (REFUSAL.to_vec(), vec![]);
+        let plain = (answered(), vec![Query::default()]);
+        assert_eq!(ask(&config, "/v1/reports"), plain);
+        let mut counts = Refused {
+            direct: 0,
+            verified: 0,
+        };
+        for row in TABLE.lines() {
+            let (verdict, text) = row.split_once(' ').unwrap_or((row, ""));
+            let target = format!("/v1/reports?{text}");
+            let read = ask(&config, &target);
+            if verdict == "admitted" {
+                let (answer, queries) = read;
+                assert_eq!(answer, answered(), "{row}");
+                let mut pairs: Vec<_> = text.split('&').collect();
+                pairs.sort_unstable();
+                let queries: Vec<_> = queries.into_iter().map(spelled).collect();
+                assert_eq!(queries, [pairs], "{row}");
+                assert_eq!(ask(&direct, &target), refusal(), "{row}");
+                counts.direct += 1;
+            } else {
+                assert_eq!(verdict, "refused", "{row}");
+                assert_eq!(read, refusal(), "{row}");
+                counts.verified += 1;
+            }
+            assert_eq!(served.refusals.read(), counts, "{row}");
+        }
+        assert!(counts.direct > 0 && counts.verified > 0, "{counts:?}");
     }
 }
