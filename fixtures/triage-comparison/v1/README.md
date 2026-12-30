@@ -7,6 +7,8 @@ agent with a deterministic rule. Its events are taken from the seed list `sim/se
 simulation case of the binary `tod-sim` at a seed that failed it is one event.
 
 - Laid by the first labelling seat of cycle 127 (bet 1) on 30 December 2026, from 03:46 UTC, on a worker of its own.
+- Every kept line was reached by 04:10 UTC, so the assembly was made from 04:13 to 04:25 UTC, ahead of minute 180 of
+  the step's clock. The lead seats' answer to the seat's finding 9, of 04:20 UTC, orders the assembly at that point.
 - The branch `outside/labelling-127/bet-1` starts on commit `2fc070facde4f47ba1cb2fafc3c4616a8847864b`.
 - Line numbers in this file are those of the seed list at `ed6fec159206c02bb3912fdefd2d7e9744fb7c2c` (119 lines). The
   cause numbers C01 to C19 are the reading seat's numbering of the seed list's plants and defects in the list's order.
@@ -45,9 +47,11 @@ named is laid. Where two texts differ on the build commit, the candidates are ta
 seat's plan lists them, and the first is kept at which the seed passes with no plant and fails with it under the
 line's id.
 
-**A decision of this seat that waits for the planning lead's word** (finding 3, 04:02 UTC; the lead seats' answer of
-04:06 UTC keeps it until that word): the build of line 25 is `096e516679c49471c2b9f411877bcd3e0a6a256e`, the child of
-the commit that the line names (section 3).
+**A ruling of the planning lead of 04:07 UTC on 30 December 2026** (on the seat's finding 3): the event of line 25
+stands with the build `096e516679c49471c2b9f411877bcd3e0a6a256e`, the commit that wrote the line and the child of the
+commit that the line names, which does not compile (section 3). The same rule goes for every other line whose named
+commit does not compile: the first commit behind it that compiles, has the same kernel and core, and at which the
+seed passes. No other line of the part met it.
 
 **Choices of the step's text**, where the comparison's forms leave a value open:
 
@@ -128,9 +132,9 @@ eight lines, 17 to 24, and the cap drops none of them.
 - Line 25: at `5fcbe0a5e` the crate `tod-sim` does not compile (`error[E0433]`, `crates/tod-sim/src/engine.rs` names
   `EventStatus`, which it does not import), so cargo ended with status 101 and no run. The child `096e516679c4` names
   the import again, changes one line of a test file and adds line 25 to the seed list; no file of `crates/tod-kernel`
-  or `crates/tod-core` differs between the two commits. The step's text gives no rule for a build commit that does not
-  compile, so the kept build is this seat's decision, in the order of default 5, and it waits for the planning lead's
-  word. If that word is that the line leaves, the event of line 25 and its text go.
+  or `crates/tod-core` differs between the two commits (`git diff --name-only` between them names no file there). The
+  step's text gives no rule for a build commit that does not compile. The seat took the child as a second candidate,
+  in the order of default 5, and the planning lead ruled at 04:07 UTC that the event stands with it.
 - The printed id of lines 25 and 88 is `I6.c, I6.d`; the seed list writes `I6.c and I6.d`. The manifest holds the id
   as the code prints it.
 - Lines 89, 92, 93, 94, 97 and 98 name the kernel of one commit and the rig of another. The build is the rig's
@@ -331,6 +335,9 @@ as it stood: each was made by this seat's plant on a commit at which the seed pa
 
 - Each run was made on one worker, with the toolchain that `rustc -vV` prints there: rustc 1.100.1 (20ddd0171
   2026-11-25), host aarch64-unknown-linux-gnu, LLVM 23.1.5. Each text was captured once, from one run.
+- A second run of each of the 37 failures, on its build with its plant laid again, was made from 04:26 to 04:29 UTC
+  as a check and no capture: each ended with status 1, and its text and its report line equal those of the first run
+  byte for byte (finding 10). The run of the flake's seed was made once.
 - No reader of the part exists yet, so no program has read these files. The forms were checked by reading and with
   `jq`: the order and form of the manifest's events and windows, the first two lines, the size and the bytes of each
   evidence text, and the rules of `labels.json` but for its `agreement`, whose numbers are 0.
@@ -338,6 +345,15 @@ as it stood: each was made by this seat's plant on a commit at which the seed pa
 - A plant is this seat's making from the words of a line and of a decision file. It may differ from the plant of the
   session that wrote the line. What a run shows is that the plant as made here fails the line's seed with the line's
   id and that the seed passes with no plant.
+- What the lines say beyond their own seed was run once for each plant as made here, with the built binary, one run
+  at a time, from 04:30 to 04:34 UTC (finding 11), and each holds: for each of lines 89 to 98 the line's seed is the
+  first seed from 0 up that fails (3,167 runs in all, each earlier seed with status 0); the plant of line 30 fails 47
+  of the seeds 0 to 63 with `I11.W7`; the plant of line 31 fails seed 49 alone of 0 to 63; the plant of lines 32 and
+  115 fails seeds 3 and 27 alone of 0 to 63, with `I1.f`; the plant of lines 39 to 46 fails every seed 0 to 63 with
+  `I11.W5`; on the tree of `70fb51bb` the plant of cause C01 fails seed 2 with `end_work(I6.i)` and seeds 93 and 253
+  with `end_operations(I2.m)` and passes seeds 0, 1, 75 and 602; on `0586c68` the plant of line 87 passes seeds 34 and
+  42, and the plant of line 88 passes seed 1351. This agrees with the lines' words and is no proof that a plant
+  equals the first session's.
 - Where a line names several plants, only the first was laid. That the others fail the same seed has no run of this
   seat behind it.
 - The search for a commit of lines 15 and 16 read the refs of one checkout.
