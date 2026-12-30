@@ -1322,7 +1322,7 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
     };
     let mut projects = [ALPHA, BETA].map(|name| (label(name), name));
     projects.sort_unstable();
-    let refused = |found: &str| {
+    let refused = |text: &str, found: &str| {
         let read = || {
             let sources = [&label(ALPHA), &label(BETA), "triage", "intake"];
             (service.rows(), lasts(&service.spool(), &sources), spools())
@@ -1330,23 +1330,24 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
         let before = read();
         let (code, lines, err) = word_lines(&service, "replace-spool");
         assert_eq!((code, lines), (Some(1), vec![]));
-        let opens = format!("tod replace-spool: {found} found=");
-        assert!(err.starts_with(&opens), "{err}");
+        assert_eq!(err, format!("tod replace-spool: {text} found={found}\n"));
         assert_eq!(read(), before, "nothing is exchanged");
     };
     let whole = "the spool's whole range is left (left=1048576); nothing is to replace";
+    let mut found = "-".to_owned();
     for (at, name) in [ALPHA, BETA].into_iter().enumerate() {
-        refused(whole);
+        refused(whole, &found);
         let id = format!("left-{at}");
         fill(&service.case.layout(), name, [id].into_iter());
         let own = label(name);
         let last = lasts(&service.spool(), &[&own])[0];
-        refused(&format!(
+        let unread = format!(
             "deliveries of the spool's source {own} are not acknowledged (acknowledged={} \
              last={last} project={name}); run the configured service to acknowledge the deliveries, stop it, and retry \
              replace-spool",
             last - 1
-        ));
+        );
+        refused(&unread, &found);
         service.served("fixed", BOTH, none());
         let read = |of: &str| lasts(&service.spool(), &[of])[0];
         let ahead = [read("intake"), read(&projects[0].0), read(&projects[1].0)];
@@ -1360,8 +1361,14 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
                 read(of)
             )
         };
-        let opens = format!("{} retired=spool-retired-", line("intake", ahead[0], false));
-        assert!(lines[0].starts_with(&opens), "{lines:?}");
+        let new = |name: &String| name.starts_with("spool-retired-") && *name != found;
+        let retired = spools().into_iter().find(new).expect("the retired spool");
+        let intake = line("intake", ahead[0], false);
+        assert_eq!(
+            lines[0],
+            format!("{intake} retired={retired} found={found}")
+        );
+        found = retired;
         for ((own, project), (line_read, ahead)) in
             projects.iter().zip(lines[1..].iter().zip(&ahead[1..]))
         {
