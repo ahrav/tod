@@ -25,8 +25,10 @@ or under another user. Ticket 553 asks for a copy "private to the service's user
 rule of this file on 29 December 2026.
 `docs/runbook/a-copy-of-the-data-directory.md` leaves the place to this file: "A deployment can name another place, whose
 home is the decision entry of the ticket that deploys." The entries inside the root kept aside and inside the copy keep
-their owner and modes, since a start refuses a store of another owner. So root moves them there and lays them back, and
-the runbook's commands that name the copy run with root's rights.
+their owner and modes, since a start refuses a store of another owner. The root kept aside stays in its place: the
+directory above its stores goes to root at mode 0700, and a way back gives it to the user again. The runbook's commands
+that name the copy run with root's rights. Ahead of the first configured start a search as the service's user names each
+other store below that root that it can open, and each one found is closed in the same way.
 
 **A scratch root on which the placed program runs has a service user of its own,** with that user's own manager. With one
 user for both roots, a session on the scratch root could read the stores of the deployment's root. The program that makes
@@ -88,23 +90,107 @@ the scratch unit alone:
 - the rows of DH-4 on the service and the stand-in under `/proc`;
 - the rows of DH-7 on an environment.
 
-Three reads on the deployment's own unit take them again, and each has to pass. The unit of its first session holds the
-wrapper's words and the configured pairs. The service's user is refused the environment, the root, the open files and, for
-a write, `oom_score_adj` of the service's main process. A start without `TOD_UNIT_WRAP` ends at status 1 with its line.
-DH-3, DH-5 and the other rows of DH-2 and DH-4 rest on the properties of the session's unit, which the laid `tod` wrote,
-and on code behind that entry.
+Three reads on the deployment's own unit, which runs the program itself, took them again on 30 December 2026, and each
+passed. By 13:09 a start without `TOD_UNIT_WRAP` had ended at status 1 with its line. At 13:25 the service's user was
+refused the environment, the root, the open files and, for a write, `oom_score_adj` of the service's main process. At
+13:59 the unit of the first session held the wrapper's words, all 12 configured pairs and each of the 18 properties that
+the run compares. DH-6's first fact was read there too: at 13:25 the service and the user's manager stood in the same four
+namespaces. The start with another wrapper was read on the scratch unit alone. DH-3, DH-5 and the other rows of DH-2 and
+DH-4 rest on the properties of the session's unit, which the laid `tod` wrote, and on code behind that entry.
 
-**What the readings leave open.** The second region is unread. Part 2 replaces no working figure of the companion's
-section 2.17, so no constant moves.
+**What these readings leave open.** The second region is unread. They replace no working figure of the companion's
+section 2.17.
 
-- Nothing listened at the host's private address, so the attempt on it has no control.
+- Nothing listened at the port that was tried on the host's private address, so that attempt has no control.
 - The control's connection to the manager's private socket failed with error 111: a socket file stood there with nothing
   behind it. The table of the run asked for a connection, and the ticket's lead ruled the error a reading. A session's row
   on it shows that the file is hidden. That no session reaches the manager rests on the row of the bus socket, where the
   control connected.
 - The further reading of DH-4 is told by seven forms of a secret. It covers 818 files below four places, 12 of them
-  packed, and by a scan the text files elsewhere. One of the 818 was not read: its name ends as a packed file's and it did
-  not unpack. A secret of another form, or one laid behind the read, is not told.
+  packed, and by a scan each readable text file of the host. One of the 818 has a packed file's name and did not unpack.
+  The scan read it if it holds no zero byte, and no pass read it if it holds one. A secret of another form, or one laid
+  behind the read, is not told.
+
+**What part 3 of the host run read in the first region.** On 30 December 2026 two scratch roots came first, from 11:35 to
+12:23 UTC. The fresh root and its unit were laid at 12:31, while the standing service ran. That service was stopped at
+12:51:01, and its stores were copied and closed. The deployment's own unit started on the fresh root at 13:11:05, read
+healthy at 13:11:07 and serves there. From 13:59:38 to 13:59:58 two events of other feeds and the bundle of a real failing
+run came in through the front. The program is the build of part 2.
+
+- The copy: no process held the root. Eight sums and twelve owners and modes of the copy equalled those of the stores, and
+  SQLite's integrity check of the record store read `ok`. The root was drained and held no event. No event had come
+  through the front since 26 December, so no sender was stopped, and the compare of the senders' ids ran on two empty
+  lists.
+- The closing stopped at 12:51 at the run's own check. Below the standing root a directory that a compare of 28 December
+  had left held two older copies of the stores, open to the service's user. They were printed, and at 13:08 that directory
+  was closed by its owner and mode. Nothing was removed. No service ran from 12:51:01 to 13:11:05.
+- DH-1: two readings a minute apart named one process, healthy and in shadow mode. It ran the build, with the words of the
+  standing unit. Behind a stop at 13:12 the status word listed `intake` and `triage`. At 13:24 an anonymous and a forged
+  request to each of the four endpoints read 403.
+- DH-9: four sessions ended while each held a child process and a file in its working place. Two ended behind a refused
+  body, one behind a stop of the service and one behind a stop with a provider call under way. Behind each the host held
+  no unit, control group, process or file of it. Each of the 19 requests in the trace has its end.
+- DH-10: the session's unit was gone 29 ms behind signal 9 to the service. The task's next session began 25.3 s behind it,
+  and no line `unit` stands between the two.
+- DH-11: eight directories of the root have mode 0700 and the service's user as their owner. The host's listeners were
+  those ahead of the stop, also while the first session ran.
+- DH-12: no name that starts `TOD_SESSION_TEST` stood in the live environment, the unit's file or the environment file,
+  and no file of the root held a credential's form. On a scratch root the same scan found a planted name and a planted
+  form.
+- DH-13: the placed program's file and its configuration have the sums of the files that the worker's plays ran. The
+  service's user can write neither of them, nor a directory above them.
+- DH-14: with nine planted files in the working place, the second listener got no connection and no planted process ran.
+  The system text was equal in the requests of this session and of one with an empty place, with the task's id and the
+  date taken out. As the control, the same files gave 9 connections and ran their process outside a session's unit.
+- DH-15: the replay's job read `not started: no command`, no other unit started, and the report states no reproduction.
+- DH-16: the first real request was answered and its cost settled. The service took each member of its body: `system`,
+  `messages`, `tools`, `max_tokens` and the version that the link sets. On a scratch root a body that asks for a tool of
+  the service and one that fetches an address each ended as a fault `invalid` at cost 0, and the client was not called.
+- DH-19: the two events of other feeds were accepted in the same life of the process as the bundle. One session started,
+  and it was the bundle's.
+- DH-21: the unit's stop timeout is one minute, and a second start on a held root ended at status 1 with
+  `another process holds the root`.
+- DH-22: the placed program read its working place and asked its client nothing, and its session ended with a report. A
+  question that was asked and rejected was played on a worker alone, and it ends the turn as `cancelled`. So a change of
+  that configuration reads DH-22 again.
+
+DH-9, DH-10, DH-14, DH-15, DH-22 and the refused bodies of DH-16 were read on the scratch roots, where the launcher and a
+made client stood again.
+
+**The first report on a real event.** Seed 130758 fails the simulation at `4923b25fee94` on
+`sim::i4::a_size_refusal_rests_on_one_state_of_the_chain` by its liveness bound. A search found it, and nobody planted it.
+Its bundle was accepted at 13:59:58. One session of the placed program ran in its unit, started from inside the service's
+own unit. Its request bodies hold the invariant's text twice, so the session read its bundle. The report is the one line of
+the private sink, with the verdict `new`, that seed and that invariant. Its operation has the time 14:00:10 and stands
+confirmed. The session made 3 requests and cost 132,195,000 billionths.
+
+**The figures of that session (DH-20).** They come from one session, and no constant moves on them.
+
+| Working figure | Constant | Read |
+|---|---|---|
+| a session's memory, 4 GiB | `MEMORY_MAX` | peak 207,921,152 bytes |
+| a session's tasks, 256 | `TASKS_MAX` | 40, the most that a look every 0.2 s saw |
+| a session's capped place, 1 GiB | `PLACE_MAX` | 15,175,680 bytes, by the same looks |
+| the deadline of one provider call, 45,000 ms | `DEADLINE_MS` | 2,518, 4,482 and 3,657 ms |
+| the policy's output limit, 2,000 tokens | `MAX_OUTPUT` | 90, 249 and 198 tokens |
+| the calls of a session, 32 | `SESSION_CALLS_MAX` | 3 |
+
+The session took 11,454 ms, and its link held one connection at a time. Its request bodies had 4,801, 5,402 and 7,124
+bytes. The second shares its first 3,186 bytes with the first, and the third its first 3,787 with the second.
+
+**What part 3 leaves open in the first region.**
+
+- The front has two routes, both posts, and none for the health document or the reports. So what a line asks of either is
+  unread on the deployment: the document's list of sources and its count of refused requests (DH-1), the reports read
+  (DH-17), the two facts beside the report line with the shadow measure (DH-18), and the two events' standing under
+  `intake` (DH-19). The status word, the sink and the trace, read on the host, stand beside them. In the trace the report's
+  operation has its time and that cost, and no task without an operation had one. Whether the line is marked accepted is
+  unread.
+- The exposure check of the template and of the live stacks, the recorded stale alerts and the growth of the agent's
+  directory over the stress stage have no reading.
+- DH-21 asks for the health document of a service whose record store turns read-only under a session. The host gives no
+  such means, since a file with the attribute `immutable` still took a write by its open handle. That clause is owed to a
+  case of the repository.
 
 **Three facts of the placed program.** Ticket 553 played it on a worker on 30 December 2026, in units that the same build
 made and with made answers. These are no host-run lines.
