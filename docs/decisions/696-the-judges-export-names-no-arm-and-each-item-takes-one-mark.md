@@ -13,18 +13,19 @@ family*, where a mark is meant, is one of the two model families of those seats,
 with its date. No line lands ahead of it.
 
 **The rule.** The program computes what the labels and an arm's records decide: `scores::scores` gives each record's score and
-each defect's outcome. What they do not decide, two families of judging seats mark in one export over every arm and pass,
-which `marks::export` gives. `marks::Marks::read` takes exactly one mark of each family for each item, or refuses the file. No
-line of the two modules reads a mark of the run or sets a bar: the deadline and the critical severities are arguments.
+each defect's outcome. Two families of judging seats mark the rest. `marks::export` gives the items that they mark, in one
+export over every arm and pass, and `marks::Marks::read` takes exactly one mark of each family for each item, or refuses the
+file. The two modules hold no mark of the run and no bar: the marks, the deadline and the critical severities are arguments.
+The scores stand in a module of their own, where the companion names the module `table`.
 
 Both modules take an arm as the part and its records, one for each event in the manifest's order, and refuse any other list
-with `records`. Neither takes an arm's name.
+with the word and the place `records`. Neither takes an arm's name.
 
 ## The scores
 
-A record's score is the first of these lines that holds, read in the manifest's order. *Reported* says that an earlier event
-of the same defect holds a report of the same arm. A defect's first report is always `useful`, so this equals the companion's
-"earlier useful report".
+The records are read in the manifest's order, and a record's score is the first of these lines that holds. *Reported* says
+that an earlier event of the same defect holds a report of the same arm. A defect's first report is always `useful`, so this
+equals the companion's "earlier useful report".
 
 | Decision | The event | Score |
 |---|---|---|
@@ -41,18 +42,19 @@ suppressed event arrived.
 **A defect.** Its time is the least, over the arm's reports on its events, of the event's `at_ms` plus the record's
 `elapsed_ms`, less the `at_ms` of the defect's first event. It is `found` where that time is at or below the deadline, `late`
 where it is above, and `missed` where no report stands. A sum past a `u64` is refused with `overflow`, whose place is the
-report's event. `Judged` also gives the row of the defect's first report. The recall is the count of defects found.
+report's event. `Judged::first_report` gives the row of the defect's first report in the manifest's order, which need not be
+the report that gives the time. The recall is the count of defects found.
 
 **A critical miss** is a defect of a listed severity that is late or missed. It is new against a rule arm that found the same
 defect.
 
-**An accepted defect** is a found defect whose first report's item both families marked `actionable`. A later report's item
-does not accept it, whatever its marks.
+**An accepted defect** is a found defect whose first report, in the manifest's order, has an item that both families marked
+`actionable`. A later report's item does not accept it, whatever its marks. `Marks::accepted` counts these defects.
 
 ## The export
 
 `Export::text` writes one JSON object with no white space between its tokens and no line end: `v`, which is 1, `reports` and
-`causes`.
+`causes`. The form is closed at that `v`, as the marks file is, and a change of its members takes another one.
 
 | Item | Members, in this order | Stands for |
 |---|---|---|
@@ -60,26 +62,31 @@ does not accept it, whatever its marks.
 | a cause item | `item`, `bundle`, `cause`, `fix` | each distinct content of bundle, cause text and fix among the reports that state a cause on an event with a defect |
 
 `bundle` holds `build`, `seed` as the text of its digits, and `invariant`. `defect` holds the label's `kind`, `severity` and
-`fix`, or is `null` for an event with no defect. A cause on such an event gets no item.
+`fix`, or is `null` for an event with no defect. A cause on such an event gets no item. `invariant` would be `null` for the
+malformed event, but no arm answers `new` there.
 
 **An item's id** is the first 16 hexadecimal digits of the content hash of the item as written with the member `item` left
-out, a text that opens with `{"bundle":`. Each list stands in the order of its ids alone. No id stands in both lists, so a mark
-names an item by its id alone: two contents under one id, in one list or across the two, are refused with `one-id`. No case
-reaches that refusal, since none can build two contents whose hashes share their first 16 digits.
+out, a text that opens with `{"bundle":`. Each list stands in the order of its ids alone. The companion orders by a hash over
+the part's digest and the id; the specification's owner ruled for the id alone on 30 December 2026, since an id is a content
+hash already. No id stands in both lists, so a mark names an item by its id alone: two contents under one id, in one list or
+across the two, are refused with `one-id`. No case reaches that refusal, by the ticket's word.
 
 **An item's records are found by its id,** which the program computes again from an event, its label and a record. It writes no
 file that maps an item to an arm or an event.
 
-**What an item tells a judge about the arm.** A report item tells nothing. Its members come from the manifest and the labels.
-Arm A reports each distinct bundle once, so the report items are A's reports whatever the other arms did. A cause item tells
-four things, and the first two are the companion's limit L9:
-
-- It stands at all, so C or D wrote it: a rule arm states no cause.
-- Its text can quote what D alone is handed, the extract or an earlier report's.
-- Its text can quote the path of the session's file. The name of D's file, `<case>.bundle.json`, holds the event's case id.
-- Its length can follow from what the session was handed.
-
-No function here reads or changes a cause's text.
+**What an item tells a judge about the arm.** A report item tells nothing while the list `causes` is out of sight, for two
+reasons: its members come from the manifest and the labels alone, and A reports each distinct bundle once, so in an export that
+holds A's records the report items are A's reports whatever the other arms did. An id and the order tell nothing either, since
+an id is a hash of the item's own members and the order follows the ids. A cause item tells by its form that C or D wrote it,
+since a rule arm states no cause, and a report item of the same bundle then tells it too. So the host hands the seats the list
+`reports` first, and the list `causes` once those marks are in. The companion's limit L9 says "The mark `actionable` is made
+with no cause in sight": that holds by the host's step and by no line of this code. L9 also leans on two bracket readings,
+"the reading is printed beside its two brackets", which ticket 697 does not print. A cause's text can quote what D alone is
+handed, the event's extract, which L9 names, or that of an earlier report. Its length, and the count of cause items on one bundle
+or one fix, can lean to an arm. These stay as limits. A path in a cause would tell the arm, and the name `<case>.bundle.json` of
+D's file the event. It is kept out by the name under which the host hands the file, the path of the session's own `bundle.json`
+as for C, and by no line of this code. That path still holds the root of the pass and the task's id. The export carries a
+cause's text unchanged, and no function here judges or refuses it.
 
 ## The marks file
 
@@ -96,11 +103,12 @@ The marks stand in any order. Where a family has several seats, the host merges 
 | `twice` | a family marks an item once, whether or not two marks agree |
 | `missing` | each item has a mark of both families |
 
-But for `marks` and `version`, the place is the item's id. Where several rules fail, any one of their words can come. The
-derived reader takes the two spellings that the entry of ticket 694 names for its files, an array in an object's place and a
-word written as an object, and neither changes a mark.
+The place of `version` is `marks`, and that of the last four words is the item's id. Where several rules fail, any one of their
+words can come. The derived reader takes the two spellings that the entry of ticket 694 names for its files, an array in an
+object's place and a word written as an object, and neither changes a mark.
 
-**A mark counts where both families give it.** `Marks::actionable` and `Marks::supported` take a row of any arm or pass and
-read the item that its content gives, so one mark counts for every record that gives the item. A report that states no cause,
-or states one on an event with no defect, is not supported. A row whose item is not in the export that the marks were read
-against ends the run with a panic, so every arm and pass that is scored stands in the one export.
+**A mark counts where both families give it.** `Marks::actionable` and `Marks::supported` take a report's row, of any arm or
+pass, and read the item that its content gives, so one mark counts for every report that gives the item. A report that states
+no cause, or states one on an event with no defect, is not supported. A row whose item is not in the export that the marks were
+read against ends the run with a panic. So the arms that a caller scores by these functions stand in that export, and the caller
+hands over rows of reports alone: for a suppression `actionable` panics, or gives the mark that another arm's report earned.

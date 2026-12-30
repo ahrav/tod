@@ -1,6 +1,7 @@
 //! `export` gives the items that the judging seats mark, and `Marks::read` takes one mark of each family for each item.
 
 use std::collections::BTreeMap;
+use std::iter;
 
 use serde::{Deserialize, Serialize};
 
@@ -62,14 +63,11 @@ impl<'a> Content<'a> {
     }
 
     fn counts(&self, mark: Mark) -> Option<bool> {
-        match (self, mark) {
-            (Self::Report { .. }, Mark::Actionable) | (Self::Cause { .. }, Mark::Supported) => {
-                Some(true)
-            }
-            (Self::Report { .. }, Mark::NotActionable)
-            | (Self::Cause { .. }, Mark::Unsupported) => Some(false),
-            _ => None,
-        }
+        let (yes, no) = match self {
+            Self::Report { .. } => (Mark::Actionable, Mark::NotActionable),
+            Self::Cause { .. } => (Mark::Supported, Mark::Unsupported),
+        };
+        (mark == yes || mark == no).then_some(mark == yes)
     }
 }
 
@@ -88,8 +86,7 @@ pub fn export<'a>(part: &'a Part, arms: &[&'a [Record]]) -> Result<Export<'a>, R
     let mut items = BTreeMap::new();
     for records in arms {
         for row in rows(part, records)?.iter().filter(|row| row.is_report()) {
-            for content in [Some(Content::report(row)), Content::cause(row)] {
-                let Some(content) = content else { continue };
+            for content in iter::once(Content::report(row)).chain(Content::cause(row)) {
                 let id = content.id();
                 let one_content = items.get(&id).is_none_or(|held| *held == content);
                 rule(one_content, "one-id", &id)?;
@@ -146,7 +143,7 @@ struct Given {
 
 words!(Family: A, B);
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Mark {
     Actionable,
@@ -172,14 +169,11 @@ impl Marks {
             let earlier = families[family as usize].replace(counts);
             rule(earlier.is_none(), "twice", &item)?;
         }
-        let mut both = BTreeMap::new();
-        for item in export.0.keys() {
-            let Some([Some(a), Some(b)]) = given.get(item) else {
-                return Err(refusal("missing", item));
-            };
-            both.insert(item.clone(), *a && *b);
-        }
-        Ok(Self(both))
+        let both = export.0.keys().map(|item| match given.get(item) {
+            Some([Some(a), Some(b)]) => Ok((item.clone(), *a && *b)),
+            _ => Err(refusal("missing", item)),
+        });
+        both.collect::<Result<_, _>>().map(Self)
     }
 
     #[must_use]
@@ -194,7 +188,7 @@ impl Marks {
 
     #[must_use]
     pub fn accepted(&self, scores: &Scores<'_>) -> usize {
-        let first = scores.found().filter_map(|one| one.first);
+        let first = scores.found().filter_map(|one| one.first_report);
         first.filter(|report| self.actionable(report)).count()
     }
 }

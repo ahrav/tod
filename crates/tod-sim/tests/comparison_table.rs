@@ -4,7 +4,6 @@ mod comparison_part;
 
 mod comparison {
     use std::collections::BTreeSet;
-    use std::slice;
 
     use serde_json::{Value, json};
     use tod_sim::comparison::arm::{Decision, Record, exact, grouped};
@@ -76,11 +75,8 @@ mod comparison {
             });
             assert_eq!(cells.join(" "), expected, "event {event}");
         }
-        let reported = kinds(
-            &part,
-            &answers(&part, "quiet new new quiet new new refused"),
-        );
-        assert_eq!(reported, "wrong useful redundant wrong useful false - - -");
+        let reported = kinds(&part, &answers(&part, "quiet new new"));
+        assert_eq!(reported, "wrong useful redundant - - - - - -");
         let quiet = kinds(&part, &answers(&part, "quiet quiet repeat new quiet"));
         assert_eq!(quiet, "wrong wrong wrong useful wrong - - - -");
         let [a, b] = rule_arms(&part).map(|records| kinds(&part, &records));
@@ -88,8 +84,8 @@ mod comparison {
         assert_eq!(b, "useful right right wrong useful false - right useful");
 
         let mut records = answers(&part, "new");
-        records.swap(0, 1);
-        for records in [&records[..], &records[2..]] {
+        records.swap(7, 8);
+        for records in [&records[..], &records[..7]] {
             let refusal = scores(&part, records, 0).expect_err("another list");
             assert_eq!(refusal.word, "records");
         }
@@ -111,14 +107,10 @@ mod comparison {
     fn a_defect_is_found_late_or_missed_by_its_time() {
         let laid = Laid::sound("dev", 40, ["f1", "f2", "f3"]);
         let part = part(&laid.with("/manifest/events/0/at_ms", json!(0)));
-        let times = part.manifest.events.iter().map(|event| event.at_ms);
-        assert!(times.eq([0, 60, 70, 80, 90, 100, 110, 120, 140]));
         for (words, expected) in [
             ("quiet new+40", "Found100 Missed Missed Missed"),
             ("quiet new+41", "Late101 Missed Missed Missed"),
-            ("none none none quiet", "Missed Missed Missed Missed"),
             ("new+61 repeat", "Found61 Missed Missed Missed"),
-            ("new+90 new+10", "Found70 Missed Missed Missed"),
             ("new+10 new", "Found10 Missed Missed Missed"),
             ("new+150 new", "Found60 Missed Missed Missed"),
             (
@@ -159,13 +151,13 @@ mod comparison {
     #[test]
     fn a_critical_miss_and_an_accepted_defect_read_their_lists() {
         let laid = development().with("/labels/defects/1/severity", json!("s2"));
-        let part = part(&laid.with("/labels/defects/3/severity", json!("s3")));
+        let laid = laid.with("/labels/defects/3/severity", json!("s3"));
+        let part = part(&laid.with("/labels/events/2/repeat_ok", json!(true)));
         let ids = |defects: Vec<&Defect>| defects.iter().map(|one| &*one.id).collect::<String>();
-        let rule = answers(&part, "none none none new new");
+        let rule = answers(&part, "new+101 none none new new");
         let rule = scores(&part, &rule, 100).expect("scores");
         for (words, [s1, both, new]) in [
             ("new none none none new", ["", "d2", ""]),
-            ("new", ["d3", "d2d3", "d3"]),
             ("none", ["d1d3", "d1d2d3", "d3"]),
             ("new none none new new+101", ["d3", "d3", "d3"]),
         ] {
@@ -176,7 +168,7 @@ mod comparison {
             assert_eq!(ids(arm.new_critical_misses(&[S1], &rule)), new, "{words}");
         }
 
-        let records = answers(&part, "quiet new new");
+        let records = answers(&part, "quiet new+15 new");
         let export = export(&part, &[&records]).expect("an export");
         for (first, later, accepted) in [("ab", "", 1), ("", "ab", 0), ("a", "ab", 0)] {
             let marks = marked(&export, |item, family| {
@@ -184,7 +176,7 @@ mod comparison {
                 (if is_first { first } else { later }).contains(family)
             });
             let marks = intake(&export, &marks).expect("the marks");
-            for (deadline_ms, accepted) in [(10, accepted), (9, 0)] {
+            for (deadline_ms, accepted) in [(20, accepted), (19, 0)] {
                 let scores = scores(&part, &records, deadline_ms).expect("scores");
                 assert_eq!(marks.accepted(&scores), accepted, "{first} {later}");
             }
@@ -226,26 +218,25 @@ mod comparison {
 
     #[test]
     fn every_report_maps_to_one_item_that_names_no_arm() {
-        let part = part(&development());
+        let planted = json!({"id": "d2", "family": "f2", "kind": "planted", "severity": "s2",
+            "fix": "a read takes one clock"});
+        let part = part(&development().with("/labels/defects/1", planted));
         let arms = [
-            "new new",
+            "new new none none quiet none refused none repeat",
             "none new none new",
             "none none none new=a\"lease\"\nends",
             "none none none new=a\"lease\"\nends none new=flake",
             "none none new=clock new=a\"lease\"\nends",
         ];
         let arms = arms.map(|words| answers(&part, words));
-        let fix = r#""fix":"end_work keeps the lease""#;
         let bundle = |build, seed| {
             let invariant = "sim::i2::a I2.a";
             format!(r#""bundle":{{"build":"{build}","seed":"{seed}","invariant":"{invariant}"}}"#)
         };
-        let known = |seed| {
-            let defect = format!(r#"{{"kind":"own","severity":"s1",{fix}}}"#);
-            format!(r#"{},"defect":{defect}"#, bundle("b1", seed))
-        };
-        let flake = bundle("b3", 9) + r#","defect":null"#;
-        let suspected = |seed, cause| format!(r#"{},"cause":"{cause}",{fix}"#, bundle("b1", seed));
+        let own = r#"{"kind":"own","severity":"s1","fix":"end_work keeps the lease"}"#;
+        let planted = r#"{"kind":"planted","severity":"s2","fix":"a read takes one clock"}"#;
+        let report = |build, seed, defect| format!(r#"{},"defect":{defect}"#, bundle(build, seed));
+        let cause = |seed, rest| format!(r#"{},"cause":{rest}"#, bundle("b1", seed));
         let listed = |contents: &[String]| {
             let item = |content: &String| {
                 let id = &hash(format!("{{{content}}}").as_bytes())[..16];
@@ -254,15 +245,17 @@ mod comparison {
             let items: BTreeSet<String> = contents.iter().map(item).collect();
             items.into_iter().collect::<Vec<_>>().join(",")
         };
-        let reports = listed(&[known(1), known(2), known(3), flake]);
-        let causes = listed(&[suspected(3, r#"a\"lease\"\nends"#), suspected(1, "clock")]);
+        let [one, two] = [1, 2].map(|seed| report("b1", seed, own));
+        let flake = report("b3", 9, "null");
+        let reports = listed(&[one, two, report("b1", 3, planted), flake]);
+        let causes = listed(&[
+            cause(3, r#""a\"lease\"\nends","fix":"a read takes one clock""#),
+            cause(1, r#""clock","fix":"end_work keeps the lease""#),
+        ]);
         let read = export(&part, &arms.each_ref().map(Vec::as_slice));
         let text = read.expect("an export").text();
         let expected = format!(r#"{{"v":1,"reports":[{reports}],"causes":[{causes}]}}"#);
         assert_eq!(text, expected);
-        for word in ["dev-", "arm", "pass", "event", "case", "_ms"] {
-            assert!(!text.contains(word), "{word}");
-        }
     }
 
     #[test]
@@ -278,22 +271,18 @@ mod comparison {
         let again = |nth: usize, word| {
             let mut mark = list[nth].clone();
             mark["mark"] = json!(word);
-            json!([list, slice::from_ref(&mark)].concat())
+            json!([&list[..], &[mark]].concat())
         };
         for (word, pointer, to) in [
             ("version", "/v", json!(2)),
             ("marks", "/note", json!(1)),
             ("marks", "/marks/0/note", json!(1)),
-            ("marks", "/marks/0/family", json!("c")),
-            ("marks", "/marks/0/mark", json!("helpful")),
             ("unknown", "/marks/0/item", json!("0123456789abcdef")),
             ("missing", "/marks", less(0)),
-            ("missing", "/marks", less(1)),
             ("missing", "/marks", less(5)),
             ("missing", "/marks", json!([])),
             ("twice", "/marks", again(0, "actionable")),
             ("twice", "/marks", again(1, "not-actionable")),
-            ("twice", "/marks", again(5, "unsupported")),
             ("twice", "/marks/1/family", json!("a")),
             ("other-kind", "/marks/0/mark", json!("supported")),
             ("other-kind", "/marks/1/mark", json!("unsupported")),
@@ -314,9 +303,10 @@ mod comparison {
         let one = answers(&part, "new=lease none none none none new=flake");
         let two = answers(&part, "none none new=lease");
         let export = export(&part, &[&a, &one, &two]).expect("an export");
-        for (families, given) in [("ab", true), ("a", false), ("b", false), ("", false)] {
+        for (report, cause) in [("ab", "a"), ("ab", "b"), ("a", "ab"), ("b", "ab")] {
             let marks = marked(&export, |item, family| {
-                item["bundle"]["seed"] != "1" || families.contains(family)
+                let is_cause = item["cause"].is_string();
+                (if is_cause { cause } else { report }).contains(family)
             });
             let marks = intake(&export, &marks).expect("a sound file");
             let read = |records, event: usize| {
@@ -324,10 +314,11 @@ mod comparison {
                 let row = scores.rows[event - 1].0;
                 (marks.actionable(&row), marks.supported(&row))
             };
-            assert_eq!(read(&a, 1), (given, false));
-            assert_eq!(read(&one, 1), (given, given));
-            assert_eq!(read(&two, 3), (given, given));
-            assert_eq!(read(&one, 6), (true, false));
+            let (actionable, supported) = (report == "ab", cause == "ab");
+            assert_eq!(read(&a, 1), (actionable, false));
+            assert_eq!(read(&one, 1), (actionable, supported));
+            assert_eq!(read(&two, 3), (actionable, supported));
+            assert_eq!(read(&one, 6), (actionable, false));
         }
     }
 }

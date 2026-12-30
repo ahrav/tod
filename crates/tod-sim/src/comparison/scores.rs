@@ -1,6 +1,7 @@
 //! `scores` judges each record of one arm by the part's labels, and each defect by the arm's reports on its events.
+//! For `Decision::New`, an earlier report of the same defect makes the score `Score::Redundant` unless the event's label
+//! has `repeat_ok`.
 
-use std::collections::BTreeSet;
 use std::iter;
 
 use super::arm::{Decision, Record};
@@ -42,14 +43,14 @@ pub(super) fn rows<'a>(part: &'a Part, records: &'a [Record]) -> Result<Vec<Row<
     let answered = records.iter().map(|record| &record.event);
     let whole = answered.eq(events.iter().map(|event| &event.case));
     rule(whole, "records", "records")?;
-    let row = |((event, label), record): ((_, &'a Labelled), _)| Row {
+    let labelled = iter::zip(events, &labels.events);
+    let rows = iter::zip(labelled, records).map(|((event, label), record)| Row {
         event,
         label,
         defect: labels.defects.iter().find(|defect| label.names(defect)),
         record,
-    };
-    let labelled = iter::zip(events, &labels.events);
-    Ok(iter::zip(labelled, records).map(row).collect())
+    });
+    Ok(rows.collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +58,7 @@ pub struct Judged<'a> {
     pub defect: &'a Defect,
     pub outcome: Outcome,
     pub time_ms: Option<u64>,
-    pub first: Option<Row<'a>>,
+    pub first_report: Option<Row<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,14 +76,14 @@ pub fn scores<'a>(
     let mut defects = Vec::new();
     for defect in &part.labels.defects {
         let own: Vec<_> = rows.iter().filter(|row| row.label.names(defect)).collect();
-        let mut reports = own.iter().filter(|row| row.is_report());
-        let time = |row: &&Row<'_>| {
+        let reports: Vec<_> = own.iter().filter(|row| row.is_report()).collect();
+        let mut times = Vec::new();
+        for row in &reports {
             let settled = row.event.at_ms.checked_add(row.record.elapsed_ms);
-            let time = settled.and_then(|at_ms| at_ms.checked_sub(own[0].event.at_ms));
-            time.ok_or_else(|| refusal("overflow", &row.event.case))
-        };
-        let times: Result<Vec<u64>, Refusal> = reports.clone().map(time).collect();
-        let time_ms = times?.into_iter().min();
+            let time_ms = settled.and_then(|at_ms| at_ms.checked_sub(own[0].event.at_ms));
+            times.push(time_ms.ok_or_else(|| refusal("overflow", &row.event.case))?);
+        }
+        let time_ms = times.into_iter().min();
         let outcome = match time_ms {
             Some(time_ms) if time_ms <= deadline_ms => Outcome::Found,
             Some(_) => Outcome::Late,
@@ -92,17 +93,13 @@ pub fn scores<'a>(
             defect,
             outcome,
             time_ms,
-            first: reports.next().map(|row| **row),
+            first_report: reports.first().map(|row| ***row),
         });
     }
-    let mut reported = BTreeSet::new();
-    let scored = rows.into_iter().map(|row| {
-        let defect = &row.label.defect;
-        let score = row.score(reported.contains(defect));
-        if row.is_report() {
-            reported.insert(defect);
-        }
-        (row, score)
+    let scored = rows.iter().enumerate().map(|(index, row)| {
+        let mut earlier = rows[..index].iter().filter(|one| one.is_report());
+        let reported = earlier.any(|one| one.defect == row.defect);
+        (*row, row.score(reported))
     });
     let rows = scored.collect();
     Ok(Scores { rows, defects })
