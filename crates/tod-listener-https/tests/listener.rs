@@ -1598,7 +1598,17 @@ mod gt_5_no_bypass {
             .and_then(|text| text.split_once("impl Admission {"))
             .expect("the gate's module");
         let (methods, _) = rest.split_once("\n}\n").expect("the block's end");
-        assert_eq!(methods.matches("fn ").count(), 4, "{methods}");
+        let signatures = methods.lines().filter(|line| line.contains("fn "));
+        assert_eq!(
+            signatures.map(str::trim).collect::<Vec<_>>(),
+            [
+                "pub fn action(&self) -> Action {",
+                "pub fn query(&self) -> Query {",
+                "pub fn length(&self) -> u64 {",
+                "pub fn principal(&self) -> &str {",
+            ],
+            "the methods of an `Admission`, in order"
+        );
         assert!(!methods.contains("Self"), "{methods}");
         let by_default = (
             <Probe<tod_listener_https::Admission>>::BY_DEFAULT,
