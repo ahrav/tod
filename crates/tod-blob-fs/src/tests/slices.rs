@@ -753,6 +753,101 @@ fn a_handle_that_closes_last_behind_the_unsynced_copy_of_another_leaves_the_log(
     case.reads_all();
 }
 
+fn no_end(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Transaction {
+            operation: rusqlite::hooks::TransactionOperation::Begin,
+        } => Authorization::Allow,
+        AuthAction::Transaction { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }
+}
+
+#[test]
+fn each_other_road_that_closes_a_handle_leaves_the_log() {
+    for name in [
+        "close_adopted",
+        "close_refused",
+        "close_unnamed",
+        "close_retired",
+    ] {
+        let mut case = Case::new(name, Durability::Full);
+        let mut adopted = None;
+        if matches!(name, "close_adopted" | "close_refused") {
+            assert!(!held(&case.peer()), "{name}: an empty log");
+            let store = case.handle();
+            let connection = open_file(&case.main).expect("a connection");
+            let quiet = connection.execute_batch("PRAGMA wal_autocheckpoint = 0");
+            quiet.expect("turn the engine's own pass off");
+            store.adopt(at(), connection).expect("adopt it");
+            store.lock().threshold = u64::from(u32::MAX);
+            adopted = Some(store);
+        }
+        if name == "close_adopted" {
+            case.store = adopted.take();
+        }
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        let stand = case.stand();
+        assert_eq!(stand.unsynced(), name != "close_adopted", "{name}");
+        assert!(i64::from(stand.frames) >= LONG, "{name}: {stand:?}");
+        let laid = bytes(&case.main);
+        let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+        if adopted.is_some() {
+            case.store = adopted;
+            let refused = Err((PortErrorKind::Unavailable, HELD.to_owned()));
+            assert_eq!(case.put(100), refused, "{name}: the word stands");
+        }
+        match name {
+            "close_unnamed" | "close_refused" => {
+                fs::rename(&index, &aside).expect("the index leaves its name");
+                drop(case.store.take());
+                fs::rename(&aside, &index).expect("the index is back");
+            }
+            "close_retired" => {
+                case.hook(no_end);
+                let refused = case.put(100).expect_err("the commit is denied");
+                assert_eq!(refused.0, PortErrorKind::OutcomeUnknown);
+                case.rows.pop();
+                assert!(case.store().lock().open.is_empty(), "the connection leaves");
+            }
+            _ => drop(case.store.take()),
+        }
+        assert!(sidecar(&case.main, "-wal").exists(), "{name}: the log");
+        assert!(bytes(&case.main)[..2] == laid[..2], "{name}: every byte");
+        assert_eq!(case.stand().word, stand.word, "{name}: the word");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_close_empties_a_settled_log_and_one_restarted_behind_a_first_use() {
+    let mut case = Case::new("close_settled", Durability::Full);
+    case.store.as_mut().expect("the handle").range = None;
+    for len in [LARGE, 100] {
+        assert_eq!(case.put(len), Ok(()));
+    }
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (0, stand.frames), "{stand:?}");
+    assert!(i64::from(stand.frames) >= LONG, "{stand:?}");
+    drop(case.store.take());
+    assert!(!sidecar(&case.main, "-wal").exists(), "its pass");
+    case.reads_all();
+
+    let mut case = Case::long("close_restarted");
+    case.reopened(&[]);
+    let slices = (0..20).take_while(|_| {
+        assert_eq!(case.put(100), Ok(()));
+        case.stand().word == 1
+    });
+    assert!(slices.count() > 2, "the slices");
+    assert_eq!(case.put(100), Ok(()));
+    let stand = case.stand();
+    assert!(i64::from(stand.frames) < LONG, "the log anew: {stand:?}");
+    drop(case.store.take());
+    assert!(!sidecar(&case.main, "-wal").exists(), "its pass");
+    case.reads_all();
+}
+
 #[test]
 fn a_first_use_of_a_long_log_syncs_it_again_and_leaves_it_to_the_slices() {
     for (name, killed, puts) in [
@@ -809,6 +904,30 @@ fn a_first_use_of_a_long_log_syncs_it_again_and_leaves_it_to_the_slices() {
         assert!(case.stand().salts != stood.salts, "{name}: the log anew");
         case.reads_all();
     }
+}
+
+#[test]
+fn a_first_use_of_a_long_log_writes_each_of_its_bytes_again() {
+    thread_local! {
+        static WRITTEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut case = Case::long("used_whole");
+    let log = case.stand().log;
+    case.reopened(&[]);
+    case.hook(|context: AuthContext<'_>| {
+        if matches!(context.action, AuthAction::Transaction { .. }) {
+            let io = fs::read_to_string("/proc/thread-self/io").expect("the thread's I/O");
+            let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+            let count = count.and_then(|count| count.parse().ok());
+            WRITTEN.with_borrow_mut(|written| written.push(count.expect("a count")));
+        }
+        Authorization::Allow
+    });
+    assert_eq!(case.get(), Ok(()));
+    let written = WRITTEN.take();
+    assert_eq!(written.len(), 2, "one transaction");
+    assert_eq!(written[1] - written[0], log, "the write-again");
+    case.reads_all();
 }
 
 #[test]
@@ -965,4 +1084,48 @@ fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last
         assert!(case.stand().unsynced(), "the copy behind the last piece");
         case.reads_all();
     }
+}
+
+#[test]
+fn one_piece_left_holds_the_copy_back_at_half_the_bound_and_the_engines_lock_stands() {
+    let mut case = Case::long("pieces_half");
+    case.reopened(&[0..4_096, 4_096..8_192, 8_192..12_288]);
+    assert_eq!(case.get(), Ok(()));
+    case.store().lock().bound = 2 * case.stand().log;
+    let locks = posix_locks(&case.main);
+    assert_eq!(locks, ["READ 1073741826 1073742335"]);
+    calls();
+    let read = |at| Call::Piece { at, length: 4_096 };
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(calls(), [read(0), read(4_096)], "no pass");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (0, 0), "no copy");
+    assert_eq!(posix_locks(&case.main), locks, "behind the reads");
+    assert_eq!(case.put(100), Ok(()));
+    let ran = calls();
+    assert_eq!(ran[0], read(8_192), "{ran:?}");
+    assert!(matches!(ran[1..], [Call::Full { word: 1, .. }]), "{ran:?}");
+    case.reads_all();
+}
+
+#[test]
+fn a_put_reads_the_pieces_of_its_own_compartment_alone() {
+    let mut case = Case::new("pieces_own", Durability::Full);
+    let other = compartment(678);
+    let beside = case.store().path(other);
+    case.dir.made_database(beside.clone());
+    assert!(case.store().put(other, b"one").is_ok());
+    drop(case.store.take());
+    MAIN.set(beside.clone());
+    let store = case.handle();
+    store.read_behind_puts(beside, vec![0..4_096, 4_096..8_192], piece);
+    case.store = Some(store);
+    calls();
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(calls(), [], "no piece of the other compartment");
+    assert!(case.store().put(other, b"two").is_ok());
+    let read = |at| Call::Piece { at, length: 4_096 };
+    assert_eq!(calls(), [read(0), read(4_096)]);
+    MAIN.set(case.main.clone());
+    case.reads_all();
 }
