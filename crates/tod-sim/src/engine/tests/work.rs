@@ -1934,6 +1934,32 @@ fn stored_task(ctx: &SlotContext) -> Option<(Task, u64)> {
     }
 }
 
+/// With `Oracle::On`, the first snapshot containing a task with `lease_expires_at == Some(far)` must report
+/// `lease.long` as its sole violation.
+fn fails_by_lease_long_alone(scenario: Scenario, seed: u64, far: Timestamp) {
+    let shown = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&shown);
+    let check: crate::engine::TestCheck = Box::new(move |_, after, ordinal| {
+        let mut tasks = after.tasks();
+        if let Some(task) = tasks.find(|task| task.lease_expires_at == Some(far)) {
+            let row = &after.records()[&Key::Task(task.id)];
+            let ms = after.at().as_millis();
+            hold(&sink, "shown").get_or_insert(format!(
+                "1 violation(s) at snapshot {ordinal}, store time {ms} ms\n  rests lease.long: {row:?}"
+            ));
+        }
+        Tally::default()
+    });
+    let hooks = Hooks {
+        check: Some(check),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, seed, Oracle::On, hooks);
+    let detail = hold(&shown, "shown").take().expect("a stored far expiry");
+    let id = FailureId::Clause("lease.long".to_owned());
+    assert_eq!(report.failure, Some(Failure { id, detail }), "seed {seed}");
+}
+
 #[test]
 fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
     let far = Timestamp::from_millis(1 << 50);
@@ -1974,6 +2000,7 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
         "an expiry of 2^50 ms: {}",
         judged.line()
     );
+    fails_by_lease_long_alone(scenario(true), seed, far);
     let stored = run(scenario(false), CASE, seed, Oracle::On);
     passed(&stored);
     assert_eq!(
@@ -2068,6 +2095,7 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
         "seed {seed}: in the fault phase, a register_wait commit creates its wait while the task stores the \
          far expiry"
     );
+    fails_by_lease_long_alone(scenario(true), seed, far);
 }
 
 #[test]

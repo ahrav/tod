@@ -969,6 +969,8 @@ fn leased(row: &Task) -> Option<Timestamp> {
         .filter(|_| row.state == TaskState::Running)
 }
 
+/// Returns `true`, which fails `grant.short`, when the granted expiry in `later` falls below the floor that `rests`
+/// defines for `row`.
 fn short(row: &Task, later: &Task) -> bool {
     let Some((earlier, granted)) = row.lease_expires_at.zip(leased(later)) else {
         return false;

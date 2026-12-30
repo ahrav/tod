@@ -195,6 +195,3 @@ It still passes `rest.early`. Where its lease runs one term from a kernel's read
 - A short term whose end still clears the floor passes: by the outside search about 22,488 of 110,592 forced lines under half
   a term.
 - Both sides were read over the in-memory store alone.
-
-**Doc comments.** The worker's comment check refused three wordings of a doc for `slot::short`, so it stands without one. The
-doc of `rests` states the three floors, and the table of the lower side the reason of each.
