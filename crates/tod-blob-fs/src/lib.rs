@@ -286,6 +286,7 @@ impl Durability {
 }
 
 /// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
+/// If the function returns an error, `slice` calls `entry.unsynced` with `PortErrorKind::OutcomeUnknown`.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
 
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
@@ -315,6 +316,7 @@ struct State {
     /// file's page size.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
     bound: u64,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
@@ -374,6 +376,7 @@ impl FsBlobStore {
         }
     }
 
+    /// If `range` is `None`, `slice` calls `entry.settled(PortErrorKind::OutcomeUnknown)` directly.
     /// See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
     #[must_use]
     pub fn ranged(mut self, range: Option<SyncRange>) -> Self {

@@ -21,13 +21,17 @@ read* is the transaction of a second connection that holds the log's end, and *a
    syncs. A store of `Durability::NoSync` keeps every rule of entries 292 and 600: under it no commit syncs the log, so a
    power loss behind an unsynced copy could keep pages of commits that the log lacks.
 2. **The copy.** The handle opens a descriptor of the main file where it holds none. A second connection, whose close
-   runs no checkpoint, begins the read. The word is written as 1 and read back. The handle's connection then goes to
-   `synchronous=OFF`, runs the pass function of entry 292 with the full statement, not patient, and goes back to its
-   level, which is read back. The pass copies every frame or none.
-   - Held back, it copied nothing and the mark stands where it stood. The word is cleared, the read ends and the put
-     answers `Ok`.
-   - Where the descriptor, the second connection, the read or the word fails, nothing has been copied, and the landed pass
-     runs in the place of the copy.
+   runs no checkpoint, begins the read. Ahead of that connection's open and again behind its read, the file at the main
+   file's name is compared with the handle's own by device and inode, at every round. The word is written as 1 and read back.
+   The handle's connection then goes to `synchronous=OFF`, runs the pass function of entry 292 with the full statement, not
+   patient, and goes back to its level, which is read back. The pass copies every frame or none.
+   - Held back, with the mark in the index as it read ahead of the copy: no frame came to count as copied. The word is
+     cleared, the read ends and the put answers `Ok`.
+   - The answer alone does not say so. An interrupt from a caller's progress handler behind the statement's row, or a busy
+     error at the read back of the busy timeout, gives a held or busy answer behind a whole copy. Where the mark moved or
+     does not read, the copy ends as a failed one, by rule 7.
+   - Where the descriptor, the second connection, the read, the comparison or the word fails, nothing has been copied, and
+     the landed pass runs in the place of the copy.
    - A word above 0 that another handle set is such a failure: the handle makes no copy and leaves that word.
 3. **The slices.** While a copy stands unsynced, each put or batch that writes into the compartment runs one slice behind
    its commit, in the place of the due reading. A slice syncs ranges of 256 KiB of the main file from the last place on,
@@ -37,7 +41,8 @@ read* is the transaction of a second connection that holds the log's end, and *a
 4. **From half on a pass truncates.** The pass behind a commit takes the truncating statement where the log's file
    held half the bound or more ahead of the write, and the full statement below. The handle reads the file's length and no
    count of live frames. A full pass keeps that length, so behind one long log the note would put nothing off in any
-   later burst. The pass is not patient, and it runs with no copy left unsynced.
+   later burst. The length stands as it was ahead of the write, and as 0 behind a put's own pass at the bound. The pass is
+   not patient, and it runs with no copy left unsynced.
 5. **No frame is given up ahead of the sync that covers it.** While the read stands, no commit starts the log anew. The
    truncating pass at the bound and each close of the handle's connection first sync the main file, clear the word and
    end the read. Every close runs that step, since a handle cannot tell that its connection is the file's last.
@@ -47,9 +52,10 @@ read* is the transaction of a second connection that holds the log's end, and *a
    counts every frame of the copy. A sync there would prove nothing, since the system reports a failed write once, to a
    descriptor that is gone. A commit there would start the log anew. Once the other process has ended with the log in
    place, the next first open makes the index anew and the first use copies every frame again.
-7. **Failures.** A copy, a range or a sync of the file that fails, a level that does not read back and a word that does
-   not clear each quarantine the handle at the step `copy the compartment's log`. The put answers `OutcomeUnknown` behind a
-   commit and `Unavailable` at the bound. The close of that connection runs no checkpoint. From then on the handle keeps
+7. **Failures.** A copy, a range or a sync of the file that fails, a held or busy answer of a copy over a mark that moved, a
+   level that does not read back and a word that does not clear each quarantine the handle at the step
+   `copy the compartment's log`. The put answers `OutcomeUnknown` behind a commit and `Unavailable` at the bound. The close
+   of that connection runs no checkpoint. From then on the handle keeps
    the read to its end, clears no word of that compartment and runs no further sync of its main file. The handle's other
    compartments close as entry 292 has it, each by its own descriptor.
 8. **The start's reads.** `read_pair` and `read_held` read the word beside the index's counts, under the counts' own
@@ -89,7 +95,9 @@ No record's shape, no layout of a main file or a log, no stored number and no fi
 ## The figures
 
 No setting sets one of them. A *deep root* is the root of the first paragraph. Each reading comes from one worker and
-one volume, outside the repository, on the measured form, which had no word.
+one volume, outside the repository, on the form that was measured ahead of this build. That form had no word, no rule of
+`Durability::Full` alone and no step at a first use over the word. This build has no reading of a post, of the health
+document or of a stop at these lengths yet, so no figure of this section is one of this build.
 
 - **4,096 frames** hold 2 MiB of 512-byte pages. A pass over less is short beside its own sync.
 - **1,024 frames for a further round.** With 4,096 here too, one feed left 4,084 frames to the last pass, whose sync then
@@ -100,8 +108,8 @@ one volume, outside the repository, on the measured form, which had no word.
   frame was copied by then. From 128 MiB a stop at 179 MB took 2.5 and 2.6 s.
 - **The cut at 256 MiB** is the landed bound.
 
-On the deep root, under a feed of 64 posts a second to the bound, the longest post took 18 to 26 ms and the longest read
-of the health document 6 ms, where the build before took 1,718 and 1,887 ms, and 1,604 and 1,761 ms.
+On the deep root, under a feed of 64 posts a second to the bound, the longest post of the measured form took 18 to 26 ms
+and the longest read of the health document 6 ms, where the build before took 1,718 and 1,887 ms, and 1,604 and 1,761 ms.
 
 ## The forms not taken
 
@@ -125,12 +133,17 @@ The landed entries keep their bytes. Each sentence is quoted whole.
 | The same entry: "A failed sync of the compartment's file inside the pass is such an error: the engine returns it ahead of the mark's store, so the mark stands where it stood and the log keeps every frame; a caller's progress handler that turns it into an interrupt hides it, as "The answers" above states." | It holds for a pass with its own sync. Behind a failed range or sync of a slice the mark stands past the frames of the copy, and the log keeps every frame by the read, by the held close and by the word. |
 | `38-two-durability-modes.md`: "`Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one log sync for each new payload, beside the header syncs of a log restart and the syncs of each checkpoint." | The handle's connection stands at `synchronous=OFF` for the statement of a copy alone, with no transaction open, and each commit runs at `FULL`. A checkpoint of a copy runs no sync, and the handle syncs the main file itself. The second connection holds the read and writes nothing. |
 | The same entry: "Each connection's setting is set and read back when its compartment's file opens." | It is set and read back behind each copy too. |
-| `600-a-blob-compartment-puts-off-the-copy-of-its-log-while-arriva.md`, rule 3: "At a due reading inside the window `copy` runs no pass and answers as it answers a reading that is not due." | It holds below half. From half on, on a store of `Durability::Full`, the due pass runs whatever the note says. |
-| The same entry, rule 4: "A due reading 250 ms or more behind the note, or on a handle with no note, runs the pass with the full statement, not patient, as landed. The window alone ends the hold: no length of the log, no count of frames and no count of passes put off ends it sooner." | Such a reading runs a copy over 4,096 uncopied frames or more, and else the pass with its own syncs, with the truncating statement from half on. A log's file of half the bound ends the hold. |
+| The same entry: "The promise also needs every connection that writes or checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds, lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that only read, since the engine checkpoints and removes the log at that close; a write or a checkpoint at a lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers (the third delta round's C20)." | It holds for every connection but the handle's own at its copy, whose frames the read, the word and the later sync of the main file cover. Beside a copy that a kill left unsynced a peer at the store's level is not enough: the first limit below. |
+| `600-a-blob-compartment-puts-off-the-copy-of-its-log-while-arriva.md`, rule 3: "At a due reading inside the window `copy` runs no pass and answers as it answers a reading that is not due." | It holds below half. From half on, on a store of `Durability::Full`, the due pass runs whatever the note says. The pass or the copy behind the last slice of a round also runs inside the window. |
+| The same entry, rule 4: "A due reading 250 ms or more behind the note, or on a handle with no note, runs the pass with the full statement, not patient, as landed. The window alone ends the hold: no length of the log, no count of frames and no count of passes put off ends it sooner." | Such a reading runs a copy over 4,096 uncopied frames or more, and else the pass with its own syncs, with the truncating statement from half on. A log's file of half the bound ends the hold, and so does the end of a round of slices. |
 | The same entry, rule 5: "The truncating pass ahead of a write at `bound`, patient, whatever the note says." and "The last close, which copies the log and removes it." | Both stand behind the step of rule 5 above. |
+| The same entry, rule 5: "A store of `Durability::NoSync` takes the hold as one of `Full` does; the limits below state what that puts off there." | It holds below half. From half on the hold of a `Full` store has ended, and that of a `NoSync` store stands to the bound. |
+| The same entry, on the sentence of `38-a-handle-s-lock-and-its-open-compartments.md` on steady small puts: "Under notes that never leave 250 ms between two of them, a pass runs at the bound alone." | It holds for a `NoSync` store. On a `Full` store a due pass or a copy runs from half on. |
+| The same entry, "The limits": "A compartment that gets no write behind the window keeps its log uncopied until its next write outside a window, the bound, the last close or a first use." | On a `Full` store a write inside the window ends that too, from half on. |
+| The same entry, "The limits": "The log's file keeps its greatest length until the pass at the bound, a first use or the last close." | On a `Full` store a pass behind a commit from half on cuts it too. |
 | The same entry, "The price": "It grows by about 2.3 KB for an event of 512 bytes, up to the landed bound of 256 MiB and the one transaction that crosses it: 205.5 MB for 90,000 rows on the rig." | Under the note it grows to half. Behind that the slices and the arrivals run beside each other, and the bound cuts the log where the slices do not reach its end. |
 | The same entry, "The price": "One long pass copies it behind the first write outside the window (97.7 to 2,385.2 ms over 123 to 206 MB in 7 readings) or ahead of a write at the bound (235.2 to 2,642.9 ms in 5 readings)." | A copy and its slices stand in the place of the pass behind a write. The pass at the bound stands. |
-| The same entry, "The limits": "The pass runs on the thread of the loop and under the handle's lock, as landed. So the one long pass holds the loop and every other call of the handle for its whole length, also where new posts arrive beside it." | The copy, each slice and the last pass run there. A put pays one of them, and the posts and the other calls run between. |
+| The same entry, "The limits": "The pass runs on the thread of the loop and under the handle's lock, as landed. So the one long pass holds the loop and every other call of the handle for its whole length, also where new posts arrive beside it." | The copy, each slice and the last pass run there. A put pays a copy, a slice, or the step that ends a round with what follows it. A put at the bound pays the step of rule 5 and the truncating pass. The posts and the other calls run between. |
 | The same entry, "The limits": "At the bound the truncating pass holds every post beside it." | It holds where a log reaches the bound ahead of the slices' end. |
 | The same entry, "The limits": "A clean stop of the service that meets an uncopied log copies it in its last close." | It does. Where a round is unfinished the close first syncs the main file, clears the word and ends the read. |
 | Entry 600 on the sentence of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` that names two points of a truncating checkpoint: "The two points of a truncating checkpoint stay the only two." | A third is the pass behind a commit from half on, by rule 4. |
@@ -155,14 +168,26 @@ stands there.
 - A first use over the word answers `Unavailable` and changes no byte of the three files. It does so beside a peer that
   outlived the setter, behind a failed range, and on a connection adopted beside an empty log.
 - A held copy writes no page, behind a reader and beside a sibling of a shared cache, and a `NoSync` store makes none.
-- A failure of a range, of the sync at a slice and at the bound, of the copy, of the level and of the clearing each
-  quarantine, and no later sync clears the word or gives up the log.
-- The end of a handle leaves the record locks of a second handle in the process.
+- A failure of a range, of the sync at a slice, of the sync and of the clearing at the bound, of the copy, of the level's
+  restore and of its read back, and of the clearing behind a slice each quarantine, and no later sync clears the word or
+  gives up the log.
+- A whole copy that answers held, behind an interrupt, or busy, beside a sibling that locks the schema, ends as a failed one.
+  No hook of the engine stands between the read back of the busy timeout and that of the level, so in the second row both
+  fail.
+- A sync or a clearing that first fails at a close leaves the log and the word, and a second compartment of that handle
+  still syncs its own copy.
+- A copy that cannot be prepared gives way to the landed pass at the store's level. Among the causes is another file at the
+  main file's name, at the first round and at a later one. The handle copies again behind it.
+- A round that ends inside the window runs its last pass, with the truncating statement from half on. A put at the bound
+  cuts the log once.
+- The end of a handle leaves the record locks of a second handle in the process, behind a failed range too.
 
 `a26_the_word_of_an_unsynced_copy_...` of `crates/tod-store-sqlite/src/tests.rs` reads both of the start's reads over laid
 files at the word 0, 1 and 4,294,967,295. Four cases S20 of `crates/tod/tests/serve.rs` start the service's stores over a
-copy that the store made: the state of a power cut in a slice comes up with every event and payload, the same files at the
-word 0 and a log short of the copied count are refused by `index`, and the word beside no log is not read.
+copy that the store made, with the log and the index as they stood at the first range of a later put's slice. The main file
+from ahead of the copy, with none, one and four of the copy's ranges laid over it, comes up with every event and payload.
+The same files at the word 0 and a log short of the copied count are refused by `index`, and the word beside no log is not
+read. `slices_run_the_host_s_call_...` of `crates/tod/src/stores.rs` runs a round through the host's call.
 
 Four landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one truncating pass more behind the commit, since
 the case lowers the bound to 1 byte. One reads that pass in the place of the full one. One sets its bound past twice the
@@ -183,14 +208,27 @@ log's length.
   a power cut can leave the word at 1 beside a synced file. That start comes up, and its `index` tells no lost pass.
 - An earlier build does not know the word, so behind a power cut in a slice it refuses the root by `index`.
 - **The stop.** Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the
-  earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once, at most that build's sync. The
-  stop inside 5 s is claimed for the lengths at which it was read.
+  earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once. Where frames were committed
+  behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file.
+  Their sum was not read. The stop inside 5 s is claimed for the lengths at which the measured form was read.
 - A round past about 30 s meets the system's own flush of old pages, which was not read.
-- The put that begins slices pays the first copy whole. The put that ends a round pays its slice, the file's sync and the
-  next copy or the last pass.
-- **A long burst.** Two bursts of 100 s in three held no second with a post over 100 ms, and the third held one, seven posts,
-  124 ms the longest. Where the slices never reach the log's end, the log grows to the bound, and the pass there
-  first syncs at once what is left.
+- The put that begins slices pays the first copy whole. How long a memory limit of the unit makes it was not read. The put
+  that ends a round pays its slice, the file's sync and the next copy or the last pass.
+- A first pass over fewer than 4,096 uncopied frames keeps its own sync on the loop, as before. So does the landed pass in
+  the place of a copy that could not be prepared, over every uncopied frame.
+- From half on a put beside a reader that holds the log tries the copy again, with its second connection and its two changes
+  of the level. What that costs was not read.
+- A process outside the service whose own pass moves the mark while a copy is held back ends the handle by rule 7, since the
+  mark does not say who moved it. No row is at stake there.
+- **The cut from half on.** Behind it the next burst appends to a file that grows from nothing. Entry 600 read such a
+  burst's write at 2.13 ms at the median, against 1.07 ms over the kept file, by one pair of runs on its rig.
+- **A long burst.** On the measured form two bursts of 100 s in three held no second with a post over 100 ms, and the third
+  held one, seven posts, 124 ms the longest. Where the slices never reach the log's end, the log grows to the bound. The put
+  there first syncs at once what is left, and the truncating pass then copies the later frames with a second sync.
+- A word that was written and does not read back stays at 1 with no handle to clear it, until every connection has closed
+  the file. Until then each long pass there runs with its own sync, and a first use beside a log is refused.
+- A sync that fails at a close keeps the log and the word, and the handle's fault does not name it, as no failure of the
+  engine's own last pass is named.
 - No put comes to an idle compartment, so its copy stays unsynced until the next put or the close. The log keeps every
   frame until then.
 - A store of `Durability::Full` whose handle has no range function, off Linux among them, runs the whole sync in one slice.
@@ -202,3 +240,6 @@ Ruled by the decision panel on 29 December 2026: slices from 128 MiB with the cu
 stands unsynced, as a word of the engine's index; a first use that finds the word set gives up nothing; and nothing in
 this change on a reader from outside the service. That ruling asked for the sentence on the engine's version under "Why the
 word stands in the index", and for the second handle in the first limit.
+
+The truncating statement of rule 4 and the quarantine behind a word that does not clear, in rule 7, are this entry's own:
+issue 677 states neither.

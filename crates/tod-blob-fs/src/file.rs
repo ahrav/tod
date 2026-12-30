@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -849,7 +849,7 @@ pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
 
 /// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
 /// Each `Share` owns its optional log descriptor and closes it on drop.
-pub(crate) struct Share((u64, u64), pub(crate) Option<File>, Option<Arc<File>>);
+pub(crate) struct Share((u64, u64), pub(crate) Option<File>, pub(crate) Option<File>);
 
 impl Share {
     pub(crate) fn take(file: &Metadata) -> Self {
@@ -888,7 +888,8 @@ impl Share {
             .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
             let mut options = File::options();
-            let opened = options.read(true).write(true).open(index).ok()?;
+            let options = options.read(true).write(true).custom_flags(READ_FLAGS);
+            let opened = options.open(index).ok()?;
             let found = opened.metadata().ok();
             if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
                 strays(&mut list).push(opened);
@@ -921,12 +922,12 @@ impl Share {
         read()
     }
 
-    pub(crate) fn main(&mut self, path: &Path) -> Option<Arc<File>> {
+    pub(crate) fn main(&mut self, path: &Path) -> Option<()> {
+        let same = |found: Metadata| (found.dev(), found.ino()) == self.0;
+        if !fs::symlink_metadata(path).is_ok_and(same) {
+            return None;
+        }
         if self.2.is_none() {
-            let same = |found: Metadata| (found.dev(), found.ino()) == self.0;
-            if !fs::symlink_metadata(path).is_ok_and(same) {
-                return None;
-            }
             let mut options = File::options();
             let options = options.read(true).custom_flags(READ_FLAGS);
             let opened = options.open(path).ok()?;
@@ -934,9 +935,9 @@ impl Share {
                 strays(&mut indexes()).push(opened);
                 return None;
             }
-            self.2 = Some(Arc::new(opened));
+            self.2 = Some(opened);
         }
-        self.2.clone()
+        Some(())
     }
 }
 
@@ -945,8 +946,7 @@ impl Drop for Share {
         let mut list = indexes();
         if let Some(at) = list.iter().position(|index| index.file == self.0) {
             // Closing the main file's descriptor here could release the process's POSIX locks on that file.
-            let main = self.2.take().and_then(Arc::into_inner);
-            list[at].retired.extend(main);
+            list[at].retired.extend(self.2.take());
             list[at].shares -= 1;
             if list[at].shares == 0 {
                 drop(list.swap_remove(at));

@@ -11810,6 +11810,7 @@ mod the_status_judges_a_root_as_a_start_does {
         thread_local! {
             static VOLUME: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
             static ADVICES: Cell<usize> = const { Cell::new(0) };
+            static CUT: RefCell<Option<Image>> = const { RefCell::new(None) };
         }
 
         /// The three files' bytes: the main file, the log and the index.
@@ -12475,51 +12476,66 @@ mod the_status_judges_a_root_as_a_start_does {
             case.finish();
         }
 
-        fn copied(name: &str) -> (Case, PathBuf, Image, Image) {
+        fn long() -> Vec<u8> {
+            vec![7; 2_200_000]
+        }
+
+        const LATE: &[u8] = b"a payload behind the copy";
+
+        fn at_the_first_range(file: &File, _: u64, _: u64) -> io::Result<()> {
+            if CUT.with_borrow(Option::is_none) {
+                CUT.set(Some(Image::of(&advised(file)?)));
+            }
+            Ok(())
+        }
+
+        fn copied(name: &str) -> (Case, PathBuf, [Image; 3]) {
             let case = Case::new(name);
             assert_eq!(start(&case), 0);
             let data = case.layout().data().to_path_buf();
             let stores = tod::stores::open(&data).expect("the stores open");
+            let blobs = stores.blobs.ranged(Some(at_the_first_range));
             let scope = support::registered(&stores.records);
             let compartment = CompartmentId::of(scope);
             let put = |rows: &[&[u8]]| {
-                let stored = stores.blobs.put_batch(compartment, rows);
+                let stored = blobs.put_batch(compartment, rows);
                 assert_eq!(stored.map(|hashes| hashes.len()), Ok(rows.len()));
             };
             let payloads: Vec<_> = (0..20_u64).map(u64::to_be_bytes).collect();
             let rows: Vec<&[u8]> = payloads.iter().map(<[u8; 8]>::as_slice).collect();
             put(&rows[..12]);
-            let hex = compartment
-                .scope()
-                .to_bytes()
-                .map(|byte| format!("{byte:02x}"));
-            let main = data.join("blobs").join(hex.concat() + ".db");
+            let main = data.join("blobs").join(format!("{scope}.db"));
             let before = Image::of(&main);
-            put(&[&rows[12..], &[&vec![7; 2_200_000]]].concat());
+            put(&[&rows[12..], &[&long()]].concat());
             let cached = Image::of(&main);
+            put(&[LATE]);
+            let cut = CUT.take().expect("the files at a range");
             for n in 0..20 {
                 let row = Transaction::new().put(Record::Event(event(n, scope)), Expect::Absent);
                 stores.records.commit(row).expect("one event a commit");
             }
-            drop(stores);
-            let count = |at: usize| {
-                cached.0[2][at..]
-                    .first_chunk()
-                    .map(|n| u32::from_ne_bytes(*n))
+            drop((blobs, stores.records));
+            let count = |image: &Image, at: usize| {
+                let bytes = image.0[2][at..at + 4].try_into();
+                u32::from_ne_bytes(bytes.expect("a word of the index"))
             };
-            assert_eq!([count(132), count(96)], [Some(1), count(16)], "a copy");
+            let [word, mark, frames] = [132, 96, 16].map(|at| count(&cached, at));
+            assert_eq!((word, mark), (1, frames), "a copy");
+            assert_eq!((count(&cut, 132), count(&cut, 96)), (1, mark), "a slice");
+            assert!(count(&cut, 16) > mark, "frames behind the copy");
             assert!(before.0[0] != cached.0[0], "the copy wrote the main file");
-            (case, main, before, cached)
+            (case, main, [before, cached, cut])
         }
 
-        fn reads_every_payload(case: Case, main: &Path) {
+        fn reads_every_payload(case: Case, main: &Path, further: &[&[u8]]) {
             let opened = judged(&case).expect("the start comes up");
             assert_eq!(present(&opened, 0..20), (0..20).collect::<Vec<_>>());
             let compartment = CompartmentId::of(support::registered(&*opened.records));
-            for n in 0..20_u64 {
-                let bytes = n.to_be_bytes();
-                let read = opened.blobs.get(compartment, &ContentHash::of(&bytes));
-                assert_eq!(read, Ok(Some(bytes.to_vec())), "the payload of event {n}");
+            let payloads: Vec<_> = (0..20_u64).map(u64::to_be_bytes).collect();
+            let rows = payloads.iter().map(<[u8; 8]>::as_slice);
+            for bytes in rows.chain(further.iter().copied()) {
+                let read = opened.blobs.get(compartment, &ContentHash::of(bytes));
+                assert!(read == Ok(Some(bytes.to_vec())), "{} bytes", bytes.len());
             }
             let index = fs::read(beside(main, "-shm")).expect("the index");
             assert_eq!(index[132..136], [0; 4], "the word behind the start");
@@ -12530,18 +12546,28 @@ mod the_status_judges_a_root_as_a_start_does {
 
         #[test]
         fn s20_a_start_over_a_power_cut_in_a_slice_reads_every_event_by_the_word_of_the_index() {
-            let (case, main, before, cached) = copied("unsynced-copy");
-            let [_, log, index] = cached.0;
-            holds(&main, &before.0[0], &log);
-            let [stands, ..] = before.0;
-            Image([stands, log, index]).lay(&main);
-            reads_every_payload(case, &main);
+            for (name, ranges) in [
+                ("unsynced-copy", 0),
+                ("unsynced-copy-one", 1),
+                ("unsynced-copy-four", 4),
+            ] {
+                let (case, main, [before, _, cut]) = copied(name);
+                let [whole, log, index] = cut.0;
+                let [mut stands, ..] = before.0;
+                let synced = ranges << 18;
+                stands.resize(stands.len().max(synced), 0);
+                stands[..synced].copy_from_slice(&whole[..synced]);
+                assert!(stands != whole, "{name}: pages of the copy are away");
+                holds(&main, &stands, &log);
+                Image([stands, log, index]).lay(&main);
+                reads_every_payload(case, &main, &[&long(), LATE]);
+            }
         }
 
         #[test]
         fn s20_the_same_files_without_the_word_are_refused_by_index() {
-            let (case, main, before, cached) = copied("unsynced-copy-unnamed");
-            let [_, log, mut index] = cached.0;
+            let (case, main, [before, _, cut]) = copied("unsynced-copy-unnamed");
+            let [_, log, mut index] = cut.0;
             holds(&main, &before.0[0], &log);
             index[132..136].fill(0);
             let [stands, ..] = before.0;
@@ -12551,8 +12577,8 @@ mod the_status_judges_a_root_as_a_start_does {
 
         #[test]
         fn s20_the_word_beside_a_log_short_of_the_copied_count_is_refused_by_index() {
-            let (case, main, _, cached) = copied("unsynced-copy-short");
-            let [stands, mut log, index] = cached.0;
+            let (case, main, [_, _, cut]) = copied("unsynced-copy-short");
+            let [stands, mut log, index] = cut.0;
             let half = log.len() / 2;
             log[half..].fill(0);
             holds(&main, &stands, &log);
@@ -12562,10 +12588,10 @@ mod the_status_judges_a_root_as_a_start_does {
 
         #[test]
         fn s20_the_word_beside_no_log_is_not_read() {
-            let (case, main, _, cached) = copied("unsynced-copy-no-log");
+            let (case, main, [_, cached, _]) = copied("unsynced-copy-no-log");
             cached.lay(&main);
             fs::remove_file(log_of(&main)).expect("the log goes");
-            reads_every_payload(case, &main);
+            reads_every_payload(case, &main, &[&long()]);
         }
 
         const ATTACHED: &str = "@attached";
