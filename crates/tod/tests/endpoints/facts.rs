@@ -212,6 +212,7 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_one_proces
 fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     const LINES: usize = 101;
     const LONGEST: usize = 143;
+    const TAIL: usize = 177;
     let case = Case::new("ep-13-facts-refused");
     let served = Served::new(&case, &StoreClock::at(START), quiet());
     let read = || served.exchange(&get("/v1/reports"));
@@ -233,16 +234,18 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     let facts = LINES * LONGEST + 2;
     let list = refused("the facts", entered, Refuses::Bytes(facts));
     assert_eq!(list, facts);
+    let tail = refused("the tail", entered, Refuses::Bytes(TAIL));
+    assert_eq!(tail, TAIL);
     let body = refused("the body", scanned, Refuses::Next);
     assert_eq!(body, expected.len(), "no fact allocates ahead of the body");
-    let long = get("/v1/reports?cursor=0.303.1000000000000000&limit=100");
+    let long = get("/v1/reports?cursor=0.303.18446744073709551615&limit=100");
     let arms: CommitStop = Box::new(|| REFUSES.set(Some(Refuses::Next)));
     *scanned.lock().expect("the hook") = Some(arms);
     served.turned.advance(10_000);
     assert_eq!(
         served.exchange(&long),
         support::UNAVAILABLE,
-        "a tail with no room to spare"
+        "a tail with two counts of 20 digits"
     );
     let block = REFUSED.swap(0, Ordering::SeqCst);
     let body_of_long = support::parts(&served.exchange(&long)).2;

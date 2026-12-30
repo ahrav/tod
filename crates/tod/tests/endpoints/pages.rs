@@ -8,10 +8,19 @@ fn asked(query: &str) -> Vec<u8> {
     get(&format!("/v1/reports{query}"))
 }
 
+fn front_s_bound() -> usize {
+    let front = include_str!("../../../tod-front/src/main.rs");
+    let bound = front.lines().find_map(|line| {
+        let bound = line.strip_prefix("const ANSWER_BYTES: u64 = ")?;
+        bound.strip_suffix(" << 20;")?.parse::<usize>().ok()
+    });
+    bound.expect("the front's bound, in MiB") << 20
+}
+
 fn read(served: &Served, query: &str) -> (Vec<u64>, (u64, u64), Option<String>) {
     let answer = served.exchange(&asked(query));
     let length = answer.len();
-    assert!(length < 4 * 1024 * 1024, "{query}: {length} bytes");
+    assert!(length < front_s_bound(), "{query}: {length} bytes");
     let document = support::document(&answer);
     let listed = document["reports"].as_array().expect("a list");
     let facts = document["facts"].as_array().expect("a list");
@@ -461,7 +470,6 @@ fn a_line_shows_its_cost_behind_the_scan_that_covers_it_and_a_charge_at_the_next
         [fact(old, 0), uncovered(new)],
     );
     table.charge(11, old.task, 7);
-    table.clock.advance(1);
     turned.advance(9_999);
     table.reads("ahead of 10 s", false, [fact(old, 0), uncovered(new)]);
     turned.advance(1);

@@ -85,15 +85,12 @@ fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     }
     let bytes = read_lines(&file, offset, end, limit)?;
     let next = offset + u64::try_from(bytes.len()).ok()?;
-    let next = or_null((next < end).then(|| format!("{next}.{end}.{lines}")));
-    let tail =
-        format!(r#","cutoff":{{"lines":{lines},"bytes":{end}}},"next":{next},"costs_at_ms":"#);
-    let mut tail = tail.into_bytes();
-    // Reserving space for up to 20 digits and the closing brace puts any capacity increase `tail` needs for the final
-    // write before `facts` can scan the store.
-    tail.try_reserve(20 + b"}".len()).ok()?;
+    let next = (next < end).then(|| format!("{next}.{end}.{lines}"));
+    let mut tail = Vec::new();
+    // Reserving `TAIL` bytes here gives `close` its room before `facts` can scan the store.
+    tail.try_reserve_exact(TAIL).ok()?;
     let (facts, costs_at) = facts(&bytes, sink, store)?;
-    write!(tail, "{}}}", or_null(costs_at)).ok()?;
+    close(&mut tail, [lines, end], next.as_deref(), costs_at).ok()?;
     Some(Answer {
         code: Code::Ok,
         body: listed(&bytes, &facts, &tail)?,
@@ -162,6 +159,10 @@ fn read_lines(file: &File, from: u64, end: u64, most: u64) -> Option<Vec<u8>> {
 const ENTRY: usize = r#"{"key":"","at_ms":,"cost_billionths":},"#.len() + 64 + 20 + 20;
 
 const FRAME: [&[u8]; 2] = [br#"{"v":1,"reports":["#, br#"],"facts":"#];
+
+/// `TAIL` bounds the byte length of the text that `close` writes for a `next` of three `u64` values joined by dots.
+/// The three values in `next`, `lines`, `bytes` and `costs_at` contribute up to 20 decimal digits each.
+const TAIL: usize = r#","cutoff":{"lines":,"bytes":},"next":"..","costs_at_ms":}"#.len() + 6 * 20;
 
 fn complete(sink: &[u8]) -> impl Iterator<Item = &[u8]> {
     let lines = sink.split_inclusive(|byte| *byte == b'\n');
@@ -242,6 +243,19 @@ fn render(list: &mut Vec<u8>, key: Option<&str>, figures: [Option<u64>; 2]) -> i
     )
 }
 
+fn close(
+    tail: &mut Vec<u8>,
+    [lines, bytes]: [u64; 2],
+    next: Option<&str>,
+    costs_at: Option<u64>,
+) -> io::Result<()> {
+    let (next, costs_at) = (or_null(next), or_null(costs_at));
+    write!(
+        tail,
+        r#","cutoff":{{"lines":{lines},"bytes":{bytes}}},"next":{next},"costs_at_ms":{costs_at}}}"#
+    )
+}
+
 /// For `Some(value)`, `value`'s `Debug` output matches JSON for a `u64` or a string containing only `0` to `9`, `.`, and
 /// `a` to `f`.
 fn or_null(held: Option<impl Debug>) -> impl Display {
@@ -313,7 +327,7 @@ pub(crate) fn listed(sink: &[u8], facts: &[u8], tail: &[u8]) -> Option<Vec<u8>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY, listed, render};
+    use super::{BYTES, ENTRY, FRAME, MOST, TAIL, close, listed, render};
 
     #[test]
     fn the_list_holds_the_complete_lines_alone() {
@@ -353,5 +367,26 @@ mod tests {
         let mut text = Vec::new();
         render(&mut text, Some(&digits), [Some(u64::MAX); 2]).expect("the text");
         assert_eq!(text.len() + b",".len(), ENTRY);
+    }
+
+    #[test]
+    fn the_longest_tail_fills_its_reservation() {
+        let (most, mut text) = (u64::MAX, Vec::new());
+        let next = format!("{most}.{most}.{most}");
+        close(&mut text, [most; 2], Some(&next), Some(most)).expect("the text");
+        assert_eq!(text.len(), TAIL);
+    }
+
+    #[test]
+    fn a_page_of_more_than_one_line_stands_within_the_front_s_bound() {
+        let front = include_str!("../../../../tod-front/src/main.rs");
+        let bound = front.lines().find_map(|line| {
+            let bound = line.strip_prefix("const ANSWER_BYTES: u64 = ")?;
+            bound.strip_suffix(" << 20;")?.parse::<usize>().ok()
+        });
+        let bound = bound.expect("the front's bound, in MiB") << 20;
+        let facts = usize::try_from(MOST).expect("a count") * ENTRY + b"[]".len();
+        let most = BYTES + facts + FRAME.concat().len() + TAIL;
+        assert!(most <= bound, "a body of {most} bytes against {bound}");
     }
 }
