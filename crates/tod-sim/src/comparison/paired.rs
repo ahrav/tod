@@ -1,4 +1,4 @@
-//! `Paired::new` counts the subsets of the units' differences whose sum is at or below 0, and at or above 0.
+//! `Paired::new` counts subsets of `differences` by sum: `low` counts nonpositive sums, and `high` counts nonnegative sums.
 
 use std::collections::BTreeMap;
 
@@ -43,15 +43,13 @@ fn low(differences: &[i64], shift: i64) -> u64 {
     sums.range(..=0).map(|(_, count)| count).sum()
 }
 
-#[must_use]
 pub fn is_rare(count: u64, units: usize) -> bool {
     40 * u128::from(count) <= 1 << units
 }
 
-fn least_common_shift(differences: &[i64]) -> Option<i64> {
+fn low_end(differences: &[i64]) -> Option<i64> {
     let n = differences.len();
-    let shifts = *differences.iter().min()?..=*differences.iter().max()?;
-    let shifts: Vec<i64> = shifts.collect();
+    let shifts = Vec::from_iter(*differences.iter().min()?..=*differences.iter().max()?);
     let rare = shifts.partition_point(|shift| is_rare(low(differences, *shift), n));
     (n >= LEAST_UNITS).then(|| shifts[rare])
 }
@@ -61,20 +59,19 @@ impl Paired {
         let n = differences.len();
         rule(n <= MOST_UNITS, "units", n)?;
         let negated: Vec<i64> = differences.iter().map(|one| -one).collect();
-        let hi = least_common_shift(&negated).map(|shift| -shift);
+        let hi = low_end(&negated).map(|shift| -shift);
         Ok(Self {
             n,
             k: differences.iter().filter(|one| **one != 0).count(),
             sum: differences.iter().sum(),
             low: low(differences, 0),
             high: low(&negated, 0),
-            lo: Cell::or(least_common_shift(differences), "none"),
+            lo: Cell::or(low_end(differences), "none"),
             hi: Cell::or(hi, "none"),
         })
     }
 }
 
-#[must_use]
 pub fn ratio_holds(ratio_per_mille: u16, [agent, rule]: [i64; 2]) -> bool {
     rule > 0 && 1_000 * i128::from(agent) <= i128::from(ratio_per_mille) * i128::from(rule)
 }

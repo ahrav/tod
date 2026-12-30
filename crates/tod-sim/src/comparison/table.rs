@@ -6,13 +6,13 @@ use std::ops::Not;
 
 use serde::{Deserialize, Serialize};
 
-use super::arm::{Decision, Record, Rule};
+use super::arm::{Decision, Record, Rule, exact, grouped, stronger};
 use super::labels::{Made, Severity};
-use super::marks::Marks;
+use super::marks::{Export, Marks, export};
 use super::paired::{Cell, LEAST_UNITS, Paired, is_rare, ratio_holds};
 use super::reports::Root;
 use super::scores::{Outcome, Row, Score, Scores, scores};
-use super::set::{Part, PartWord, Refusal, digest, rule, shape};
+use super::set::{Freeze, Part, PartWord, Refusal, digest, rule, shape};
 
 const INPUTS: &str = "inputs";
 const NOT_CONCLUSIVE: &str = "not conclusive";
@@ -20,7 +20,7 @@ const NOT_RUN: &str = "not-run";
 const WORDS: &str = "two passes of the agent arm, on planted defects of one simulation, through a host wrapper, \
     under the release prompt, which names neither added member, with labels and marks by model seats and review \
     minutes as a stand-in for a person's time; the reading admits a later ticket alone";
-const ARMS: [&str; 6] = ["A", "B", "C", "C", "D", "D"];
+const ARMS: [(&str, usize); 6] = [("A", 0), ("B", 0), ("C", 1), ("C", 2), ("D", 1), ("D", 2)];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,38 +63,33 @@ pub enum OnMiss {
 
 impl Inputs {
     pub fn read(part: &Part, text: &[u8]) -> Result<Self, Refusal> {
-        let freeze = part.freeze.as_ref();
-        let frozen = freeze.is_none_or(|freeze| freeze.inputs == digest(text));
-        rule(frozen, "frozen", INPUTS)?;
+        let frozen = |freeze: &Freeze| freeze.inputs == digest(text);
+        rule(part.freeze.as_ref().is_some_and(frozen), "frozen", INPUTS)?;
         let inputs: Self = shape(INPUTS, text)?;
-        let bytes = inputs.ruling.as_ref().map_or(1, String::len);
-        let each = &inputs.minutes;
+        let sized = |text: &String| (1..=512).contains(&text.len());
+        let (each, bar) = (&inputs.minutes, &inputs.bar);
         let most = u32::from(each.unsupported) + 7 * u32::from(each.redundant);
-        for (holds, word) in [
-            (inputs.v == 1, "version"),
-            ((1..=512).contains(&bytes), "ruling"),
-            (inputs.critical.contains(&Severity::S1), "critical"),
-            ((1..=1_000).contains(&inputs.bar.ratio_per_mille), "ratio"),
-            (u32::from(each.missed) >= most, "missed"),
-            (each.supported <= each.useful, "supported"),
-            (each.useful <= each.unsupported, "useful"),
-        ] {
-            rule(holds, word, INPUTS)?;
-        }
+        rule(inputs.v == 1, "version", INPUTS)?;
+        rule(inputs.ruling.as_ref().is_none_or(sized), "ruling", INPUTS)?;
+        rule(inputs.critical.contains(&Severity::S1), "critical", INPUTS)?;
+        rule((1..=1_000).contains(&bar.ratio_per_mille), "ratio", INPUTS)?;
+        rule(u32::from(each.missed) >= most, "missed", INPUTS)?;
+        rule(each.supported <= each.useful, "supported", INPUTS)?;
+        rule(each.useful <= each.unsupported, "useful", INPUTS)?;
         Ok(inputs)
     }
 }
 
 pub type Units<'a> = BTreeMap<&'a str, i64>;
 
-#[must_use]
+/// For each found defect, the second and subsequent reports naming that defect add `each.redundant` apiece to its
+/// family total, regardless of `cause`.
 pub fn review_minutes<'a>(scores: &Scores<'a>, marks: Option<&Marks>, each: &Minutes) -> Units<'a> {
     let rows = scores.rows.iter().map(|(row, _)| row);
     let reports = rows.filter(|row| row.is_report());
     let of_flake = |row: &&Row<'_>| row.label.made == Some(Made::Flake);
-    let flakes = reports.clone().filter(of_flake);
-    let flakes = flakes.map(|_| i64::from(each.r#false)).sum();
-    let mut units = BTreeMap::from([("flake", flakes)]);
+    let flakes = reports.clone().filter(of_flake).count() as i64;
+    let mut units = BTreeMap::from([("flake", flakes * i64::from(each.r#false))]);
     let minutes = |(earlier, row): (usize, &Row<'_>)| match row.record.cause {
         _ if earlier > 0 => each.redundant,
         None => each.useful,
@@ -126,26 +121,23 @@ pub struct Facts {
 /// The reading's words and its reason's word.
 pub type Reading = (&'static str, &'static str);
 
-#[must_use]
 pub fn pass_reading(facts: &Facts) -> Reading {
     let rule_wins = facts.on_miss == OnMiss::RuleWins;
     let missed = if rule_wins { "B wins" } else { NOT_CONCLUSIVE };
     let paired = &facts.paired;
-    let is_rare = |count| is_rare(count, paired.n);
     match paired.k {
         _ if facts.capped => (NOT_CONCLUSIVE, "cap"),
         _ if facts.critical_miss => (missed, "critical-miss"),
         _ if facts.lower_recall => (missed, "recall"),
         ..LEAST_UNITS => (NOT_CONCLUSIVE, "few-units"),
-        _ if is_rare(paired.high) => ("B wins", "interval"),
-        _ if !is_rare(paired.low) => (NOT_CONCLUSIVE, "no-side"),
+        _ if is_rare(paired.high, paired.n) => ("B wins", "interval"),
+        _ if !is_rare(paired.low, paired.n) => (NOT_CONCLUSIVE, "no-side"),
         _ if !facts.ratio_holds => (NOT_CONCLUSIVE, "bar-missed"),
         _ if facts.is_d => ("D wins", "bar"),
         _ => (NOT_CONCLUSIVE, NOT_RUN),
     }
 }
 
-#[must_use]
 pub fn run_reading(passes: [Option<Reading>; 2]) -> Reading {
     match passes {
         [Some(one), Some(two)] if one == two && one.0 == NOT_CONCLUSIVE => one,
@@ -155,14 +147,12 @@ pub fn run_reading(passes: [Option<Reading>; 2]) -> Reading {
     }
 }
 
-#[must_use]
 pub fn nearest_rank(mut times: Vec<u64>) -> Cell<u64> {
     times.sort_unstable();
     let ahead = (95 * times.len()).div_ceil(100).checked_sub(1);
     Cell::or(ahead.map(|ahead| times[ahead]), "none")
 }
 
-#[must_use]
 pub fn gate(part: &Part, inputs: Option<&Inputs>, rule: Rule, ran: bool) -> Option<&'static str> {
     match inputs.filter(|inputs| inputs.ruling.is_some()) {
         _ if part.manifest.part == PartWord::Dev => Some("dev-part"),
@@ -249,7 +239,6 @@ fn line(held: &impl Serialize) -> String {
     serde_json::to_string(held).expect("a line has a JSON form") + "\n"
 }
 
-#[must_use]
 pub fn part_line(part: &Part) -> String {
     let defects = &part.labels.defects;
     let families: BTreeSet<_> = defects.iter().map(|defect| &defect.family).collect();
@@ -269,7 +258,7 @@ pub struct Pass {
     pub root: Root,
 }
 
-struct Judged<'a> {
+struct Tally<'a> {
     root: &'a Root,
     scores: Scores<'a>,
     units: Units<'a>,
@@ -278,11 +267,10 @@ struct Judged<'a> {
 }
 
 pub struct Run<'a> {
-    pub part: &'a Part,
-    pub rule: Rule,
-    pub inputs: &'a Inputs,
-    pub arms: &'a [Option<Pass>; 6],
-    pub marks: Option<(&'a Marks, &'a [u8])>,
+    part: &'a Part,
+    inputs: &'a Inputs,
+    rule: Rule,
+    arms: Vec<Option<Pass>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -291,10 +279,28 @@ pub struct Lines {
     pub private: String,
 }
 
-impl Run<'_> {
-    fn judged<'a>(&'a self, Pass { records, root }: &'a Pass) -> Result<Judged<'a>, Refusal> {
-        let Self { part, inputs, .. } = self;
-        let marks = self.marks.map(|(marks, _)| marks);
+impl<'a> Run<'a> {
+    /// `passes` contains C1, C2, D1, and D2 in order. `new` computes the A and B records from `part`.
+    pub fn new(dev: &Part, part: &'a Part, inputs: &'a Inputs, passes: [Option<Pass>; 4]) -> Self {
+        let events = &part.manifest.events;
+        let rules = [exact(events), grouped(events, &part.evidence)];
+        let rules = rules.map(|records| (records, Root::default()));
+        let rules = rules.map(|(records, root)| Some(Pass { records, root }));
+        Self {
+            part,
+            inputs,
+            rule: stronger(dev),
+            arms: rules.into_iter().chain(passes).collect(),
+        }
+    }
+
+    pub fn export(&self) -> Result<Export<'_>, Refusal> {
+        let arms = self.arms.iter().flatten().map(|pass| &*pass.records);
+        export(self.part, &arms.collect::<Vec<_>>())
+    }
+
+    fn tally<'b>(&'b self, marks: Option<&Marks>, pass: &'b Pass) -> Result<Tally<'b>, Refusal> {
+        let (Self { part, inputs, .. }, Pass { records, root }) = (self, pass);
         let scores = scores(part, records, inputs.deadline_ms)?;
         let units = review_minutes(&scores, marks, &inputs.minutes);
         let Scores { rows, defects } = &scores;
@@ -310,7 +316,7 @@ impl Run<'_> {
         let accepted = marks.map(|marks| marks.accepted(&scores));
         let (spend, counted) = (root.cost_billionths, accepted.unwrap_or_default());
         let quotient = (counted > 0).then(|| spend.div_ceil(counted as u64));
-        Ok(Judged {
+        Ok(Tally {
             root,
             figures: Figures {
                 defects: defects.len(),
@@ -345,60 +351,61 @@ impl Run<'_> {
         })
     }
 
-    fn facts(&self, rule: &Judged<'_>, own: &Judged<'_>, is_d: bool) -> Result<Facts, Refusal> {
+    fn facts(&self, of_rule: &Tally<'_>, own: &Tally<'_>, is_d: bool) -> Result<Facts, Refusal> {
         let (critical, bar) = (&self.inputs.critical, &self.inputs.bar);
-        let units = iter::zip(rule.units.values(), own.units.values());
-        let differences: Vec<i64> = units.map(|(rule, own)| rule - own).collect();
-        let critical_misses = own.scores.new_critical_misses(critical, &rule.scores);
-        let minutes = [own, rule].map(|judged| judged.figures.minutes);
+        let units = of_rule.units.iter();
+        let differences: Vec<i64> = units.map(|(unit, rule)| rule - own.units[unit]).collect();
+        let critical_misses = own.scores.new_critical_misses(critical, &of_rule.scores);
+        let minutes = [own, of_rule].map(|tally| tally.figures.minutes);
         Ok(Facts {
             is_d,
             capped: own.root.capped,
             critical_miss: !critical_misses.is_empty(),
-            lower_recall: own.figures.found < rule.figures.found,
+            lower_recall: own.figures.found < of_rule.figures.found,
             on_miss: bar.on_miss,
             paired: Paired::new(&differences)?,
             ratio_holds: ratio_holds(bar.ratio_per_mille, minutes),
         })
     }
 
-    pub fn lines(&self) -> Result<Lines, Refusal> {
-        let ran = |from: usize| self.arms[from..].iter().any(Option::is_some);
-        let word = gate(self.part, Some(self.inputs), self.rule, ran(2));
+    pub fn lines(&self, marks: Option<&[u8]>) -> Result<Lines, Refusal> {
+        let export = self.export()?;
+        let read = marks.map(|text| Marks::read(&export, text)).transpose()?;
+        let arms = || iter::zip(ARMS, &self.arms);
+        let ran = |x| arms().any(|((arm, _), pass)| arm == x && pass.is_some());
+        let x = if ran("D") { "D" } else { "C" };
         let mut lines = Lines::default();
         lines.public += &part_line(self.part);
-        let shown = if self.marks.is_some() { 6 } else { 2 };
-        let mut judged = Vec::new();
-        for (nth, (arm, own)) in iter::zip(ARMS, self.arms).enumerate().take(shown) {
-            let pass = (nth >= 2).then_some(nth % 2 + 1);
-            let own = own.as_ref().map(|own| self.judged(own)).transpose()?;
+        let mut tallies = Vec::new();
+        for ((arm, nth), pass) in arms().take(if marks.is_some() { 6 } else { 2 }) {
+            let own = pass.as_ref().map(|pass| self.tally(read.as_ref(), pass));
+            let (own, pass) = (own.transpose()?, (nth > 0).then_some(nth));
             let figures = Cell::or(own.as_ref().map(|own| &own.figures), NOT_RUN);
             lines.public += &line(&RowLine { arm, pass, figures });
             if pass.is_some() {
                 let figures = Cell::or(own.as_ref().map(|own| &own.cost), NOT_RUN);
                 lines.private += &line(&RowLine { arm, pass, figures });
             }
-            judged.push(own);
+            tallies.push(own);
         }
 
         let mut readings = [None; 2];
-        let first = if ran(4) { 4 } else { 2 };
-        for (nth, own) in judged.iter().enumerate().skip(first).take(2) {
-            if let (Some(rule), Some(own)) = (&judged[self.rule as usize], own) {
-                let facts = self.facts(rule, own, first == 4)?;
+        for ((arm, pass), own) in iter::zip(ARMS, &tallies).filter(|((arm, _), _)| *arm == x) {
+            if let (Some(of_rule), Some(own)) = (&tallies[self.rule as usize], own) {
+                let facts = self.facts(of_rule, own, x == "D")?;
                 lines.public += &line(&PairLine {
-                    arm: ARMS[nth],
-                    pass: nth % 2 + 1,
+                    arm,
+                    pass,
                     rule: self.rule,
                     paired: facts.paired,
                     ratio_holds: facts.ratio_holds,
                 });
-                readings[nth % 2] = Some(pass_reading(&facts));
+                readings[pass - 1] = Some(pass_reading(&facts));
             }
         }
-        if let Some(word) = word {
+        if let Some(word) = gate(self.part, Some(self.inputs), self.rule, ran(x)) {
             lines.public += &format!("none {word}\n");
-        } else if let (Some(freeze), Some((_, marks))) = (&self.part.freeze, self.marks) {
+        } else if let (Some(freeze), Some(marks)) = (&self.part.freeze, marks) {
             lines.public += &line(&ReadingLine {
                 rule: self.rule,
                 passes: readings.map(|reading| Cell::or(reading, NOT_RUN)),

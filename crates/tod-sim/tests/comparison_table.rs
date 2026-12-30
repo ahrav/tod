@@ -8,7 +8,6 @@ mod comparison_documents;
 mod comparison_part;
 
 mod comparison {
-    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::fmt::Debug;
@@ -347,25 +346,35 @@ mod comparison {
         value.to_string()
     }
 
+    fn inputs(text: &str) -> Result<Inputs, Refusal> {
+        Inputs::read(&frozen(&dev(), text), text.as_bytes())
+    }
+
     #[test]
     fn an_inputs_file_under_which_silence_could_cost_less_is_refused() {
-        let part = part(&development());
+        let left_out = RULED.replace(r#""ruling":"a made question","#, "");
+        assert_eq!(inputs(&left_out).map_err(|no| no.word), Err("inputs"));
         for (word, pointer, to) in [
             ("missed", "/minutes/missed", json!(30)),
             ("missed", "/minutes/missed", json!(35)),
             ("sound", "/minutes/missed", json!(36)),
             ("supported", "/minutes/supported", json!(11)),
+            ("sound", "/minutes/supported", json!(10)),
             ("useful", "/minutes/useful", json!(16)),
+            ("sound", "/minutes/useful", json!(15)),
             ("critical", "/critical", json!(["s2", "s3"])),
             ("sound", "/critical", json!(["s2", "s1"])),
             ("ratio", "/bar/ratio_per_mille", json!(0)),
-            ("ratio", "/bar/ratio_per_mille", json!(1_001)),
+            ("sound", "/bar/ratio_per_mille", json!(1)),
             ("sound", "/bar/ratio_per_mille", json!(1_000)),
+            ("ratio", "/bar/ratio_per_mille", json!(1_001)),
             ("ruling", "/ruling", json!("")),
+            ("sound", "/ruling", json!("q".repeat(512))),
+            ("ruling", "/ruling", json!("q".repeat(513))),
             ("version", "/v", json!(2)),
             ("inputs", "/note", json!(1)),
         ] {
-            let read = Inputs::read(&part, ruled(pointer, to).as_bytes());
+            let read = inputs(&ruled(pointer, to));
             let read = read.map_or_else(|refusal| refusal.word, |_| "sound");
             assert_eq!(read, word, "{pointer}");
         }
@@ -378,14 +387,21 @@ mod comparison {
             laid.push(110, ["b1", seed, "I6.c, I6.d"], Some("d4"), None);
         }
         let part = part(&laid);
-        let made = Inputs::read(&part, RULED.as_bytes()).expect("a sound file");
-        let eight = "none none none none none none none none new=no new new new new new new new";
+        let made = inputs(&ruled("/minutes/false", json!(11))).expect("a sound file");
+        let eight = [
+            "none none none none none none none none",
+            &" new=no".repeat(8),
+        ]
+        .concat();
         for (words, expected) in [
-            ("new none none new new quiet none none new", [0, 20, 10, 10]),
+            (
+                "quiet new none new new quiet none none new",
+                [0, 20, 10, 10],
+            ),
             ("new=yes none none new=no new=one", [0, 21, 15, 60]),
-            ("new=yes new new none none new=yes new", [10, 72, 60, 60]),
+            ("new=yes new new none none new=yes new", [11, 72, 60, 60]),
             ("new+101=yes new+101 new+81 new+101=yes", [0, 120, 60, 60]),
-            (eight, [0, 120, 60, 36]),
+            (&*eight, [0, 120, 60, 36]),
             (&["quiet"; 16].join(" "), [0, 120, 60, 60]),
         ] {
             let records = answers(&part, words);
@@ -461,7 +477,7 @@ mod comparison {
 
     #[test]
     fn a_pass_reads_by_the_first_rule_that_matches() {
-        let [ahead, behind] = [4, -4].map(|one| repeated(6, one, &[]));
+        let [ahead, behind] = [4, -4].map(|one| repeated(6, one, &[0]));
         let [five, apart] = [repeated(5, 4, &[0]), repeated(3, 4, &[-4; 3])];
         let falsifier = repeated(6, 4, &MORE);
         for (words, differences, reading, reason) in [
@@ -476,10 +492,11 @@ mod comparison {
             ("", &five, OPEN, "few-units"),
             ("c over open", &behind, "B wins", "interval"),
             ("", &falsifier, "D wins", "bar"),
+            ("", &ahead, "D wins", "bar"),
             ("c", &ahead, OPEN, "not-run"),
             ("over", &ahead, OPEN, "bar-missed"),
             ("c over", &ahead, OPEN, "bar-missed"),
-            ("", &apart, OPEN, "no-side"),
+            ("over", &apart, OPEN, "no-side"),
         ] {
             assert_eq!(read_as(words, differences), (reading, reason), "{words}");
         }
@@ -488,14 +505,14 @@ mod comparison {
         assert_eq!(holds, [true, false, false]);
 
         let null = ruled("/ruling", json!(null));
-        for (value, word) in [
+        for (text, word) in [
             (&*null.replace("\"B\"", "\"A\""), "no-ruling"),
             (&*ruled("/rule", json!("A")), "rule"),
             (RULED, "no-arm"),
         ] {
-            let public = tabled(value, [None; 4], true).0.public;
+            let public = tabled(&dev(), text, [None; 4], true).0.public;
             assert!(public.ends_with(&format!("}}\nnone {word}\n")), "{public}");
-            let made = Inputs::read(&dev(), value.as_bytes()).expect("a sound file");
+            let made = inputs(text).expect("a sound file");
             assert_eq!(gate(&dev(), Some(&made), Rule::B, true), Some("dev-part"));
         }
     }
@@ -520,12 +537,17 @@ mod comparison {
             assert_eq!(run_reading([Some(one), None]), (OPEN, "not-run"));
             assert_eq!(run_reading([None, Some(two)]), (OPEN, "not-run"));
         }
-        let of_c = tabled(RULED, [None, Some((D1, 0, false)), None, None], true)
-            .0
-            .public;
+        let (of_c, _) = tabled(
+            &dev(),
+            RULED,
+            [None, Some((D1, 0, false)), None, None],
+            true,
+        );
         let places = r#""passes":["not-run",["not conclusive","not-run"]],"run":["not conclusive","not-run"]"#;
-        assert!(of_c.contains(places), "{of_c}");
-        assert_eq!(of_c.matches(r#""low":"#).count(), 1, "{of_c}");
+        let pair = r#"{"arm":"C","pass":2,"rule":"B","n":"#;
+        let counts = [places, pair, r#""figures":"not-run""#, "\n"];
+        let counts = counts.map(|text| of_c.public.matches(text).count());
+        assert_eq!(counts, [1, 1, 3, 9], "{}", of_c.public);
     }
 
     fn dev() -> Part {
@@ -534,13 +556,16 @@ mod comparison {
 
     fn twelve() -> Files {
         let mut laid = comparison_part::holdout();
-        for (id, family, build) in [("d5", "f7", "b6"), ("d6", "f8", "b7"), ("d7", "f9", "b8")] {
+        for (id, family, build, seed) in [
+            ("d5", "f7", "b6", "1"),
+            ("d6", "f8", "b6", "2"),
+            ("d7", "f7", "b8", "1"),
+        ] {
+            let mut own = laid.0["labels"]["defects"][0].clone();
+            (own["id"], own["family"]) = (json!(id), json!(family));
             let defects = laid.0["labels"]["defects"].as_array_mut();
-            let defects = defects.expect("a list");
-            defects.push(
-                json!({"id": id, "family": family, "kind": "own", "severity": "s1", "fix": id}),
-            );
-            laid.push(1_110, [build, "1", "I2.a"], Some(id), None);
+            defects.expect("a list").push(own);
+            laid.push(1_110, [build, seed, "I2.a"], Some(id), None);
         }
         let laid = laid.with("/manifest/events/3/at_ms", json!(1_049));
         let laid = laid.with("/manifest/events/3/build", json!("b4"));
@@ -554,16 +579,17 @@ mod comparison {
         freeze.to_string().into_bytes()
     }
 
+    fn frozen(dev: &Part, inputs: &str) -> Part {
+        read(&twelve(), Some((dev, &sealing(inputs)))).expect("a sound part")
+    }
+
     type Made<'a> = Option<(&'a str, u64, bool)>;
 
     const D1: &str = "new+1=lease quiet repeat=hold-0001 new+1=lease new+1=lease quiet none repeat=hold-0001 new+1=lease new+1=lease new+1=lease new+1=lease";
+    const C1: &str = "new+5=lease new repeat=hold-0001 quiet quiet new=noise none none quiet";
     const FOUR: [Made<'_>; 4] = [
-        Some((
-            "new+5=lease new repeat=hold-0001 quiet quiet new=noise",
-            1_000,
-            false,
-        )),
-        Some(("new none new new+101", 1_001, false)),
+        Some((C1, 1_000, false)),
+        Some(("new none new new+101 none none none new", 1_001, false)),
         Some((D1, 1_000, false)),
         Some(("new=lease new none quiet new new none none new", 11, true)),
     ];
@@ -579,20 +605,8 @@ mod comparison {
         sealed(document(part, &rows.collect::<Vec<_>>()))
     }
 
-    fn arms(part: &Part, [c1, c2, d1, d2]: [Option<Pass>; 4]) -> [Option<Pass>; 6] {
-        let rules = rule_arms(part).map(|records| (records, Root::default()));
-        let [a, b] = rules.map(|(records, root)| Some(Pass { records, root }));
-        [a, b, c1, c2, d1, d2]
-    }
-
-    fn exported<'a>(part: &'a Part, arms: &'a [Option<Pass>]) -> Export<'a> {
-        let arms = arms.iter().flatten().map(|pass| &*pass.records);
-        export(part, &arms.collect::<Vec<_>>()).expect("an export")
-    }
-
-    fn tabled(inputs: &str, made: [Made<'_>; 4], favors: bool) -> (Lines, Vec<u8>) {
-        let part = read(&twelve(), Some((&dev(), &sealing(inputs))));
-        let part = &part.expect("a sound part");
+    fn tabled(dev: &Part, text: &str, made: [Made<'_>; 4], favors: bool) -> (Lines, Vec<u8>) {
+        let part = &frozen(dev, text);
         let passes = made.map(|made| {
             let (words, spend, capped) = made?;
             let mut root = root(part);
@@ -601,25 +615,15 @@ mod comparison {
             let records = records.expect("a sound document");
             Some(Pass { records, root })
         });
-        let arms = &arms(part, passes);
-        let export = exported(part, arms);
+        let inputs = Inputs::read(part, text.as_bytes()).expect("a sound file");
+        let run = Run::new(dev, part, &inputs, passes);
+        let export = run.export().expect("an export");
         let marks = marked(&export, |item, _| match item["cause"].as_str() {
             Some(cause) => favors && cause == "lease",
             None => favors && item["bundle"]["build"] != "b8",
         });
-        let text = marks.to_string().into_bytes();
-        let marks = Marks::read(&export, &text).expect("the marks");
-        let inputs = &Inputs::read(part, inputs.as_bytes()).expect("a sound file");
-        let (rule, marks) = (stronger(&dev()), Some((&marks, &*text)));
-        let lines = Run {
-            part,
-            rule,
-            inputs,
-            arms,
-            marks,
-        }
-        .lines();
-        (lines.expect("the lines"), text)
+        let marks = marks.to_string().into_bytes();
+        (run.lines(Some(&marks)).expect("the lines"), marks)
     }
 
     const KEYS: &str = "defects found late missed accepted critical_misses useful redundant false supported unsupported minutes times p95_ms right_ahead right_behind wrong_ahead wrong_behind none";
@@ -634,30 +638,44 @@ mod comparison {
 
     #[test]
     fn the_table_prints_each_column_for_each_arm_and_pass() {
-        let (lines, marks) = tabled(RULED, FOUR, true);
+        let (lines, marks) = tabled(&dev(), RULED, FOUR, true);
         let own = hash(&twelve()["manifest.json"]);
-        let [rubric, ruled, marks_hash] = [b"rubric", RULED.as_bytes(), &marks].map(hash);
+        let [rubric, ruled_hash, marks_hash] = [b"rubric", RULED.as_bytes(), &marks].map(hash);
         let expected = [
-            format!(r#"{{"part":"holdout","digest":"{own}","events":12,"defects":7,"families":6,"units":7}}"#),
+            format!(r#"{{"part":"holdout","digest":"{own}","events":12,"defects":7,"families":5,"units":6}}"#),
             row(r#""A","pass":null"#, KEYS, "7 7 0 0 6 0 8 0 1 0 0 83 7 0 1 1 0 0 0"),
-            row(r#""B","pass":null"#, KEYS, "7 7 0 0 6 0 7 0 1 0 0 80 7 0 2 1 0 0 0"),
-            row(r#""C","pass":1"#, KEYS, "7 1 0 6 1 5 2 0 1 1 1 379 1 5 1 0 1 1 5"),
-            row(r#""C","pass":2"#, KEYS, "7 1 1 5 1 5 2 1 0 0 0 373 2 101 0 0 0 0 8"),
+            row(r#""B","pass":null"#, KEYS, "7 6 0 1 5 1 6 0 1 0 0 130 6 0 2 1 0 1 0"),
+            row(r#""C","pass":1"#, KEYS, "7 1 0 6 1 5 2 0 1 1 1 379 1 5 1 0 1 2 4"),
+            row(r#""C","pass":2"#, KEYS, "7 1 1 5 1 5 2 2 0 0 0 376 2 101 0 0 0 0 7"),
             row(r#""D","pass":1"#, KEYS, "7 7 0 0 6 0 7 0 0 7 0 42 7 1 2 2 0 0 0"),
             row(r#""D","pass":2"#, KEYS, "7 3 0 4 3 4 4 0 1 1 0 279 3 0 0 0 1 0 5"),
-            r#"{"arm":"D","pass":1,"rule":"B","n":7,"k":7,"sum":38,"low":1,"high":128,"lo":4,"hi":8,"ratio_holds":true}"#.to_owned(),
-            r#"{"arm":"D","pass":2,"rule":"B","n":7,"k":5,"sum":-199,"low":124,"high":8,"lo":-50,"hi":0,"ratio_holds":false}"#.to_owned(),
-            format!(r#"{{"rule":"B","passes":[["D wins","bar"],["{OPEN}","cap"]],"run":["{OPEN}","passes-differ"],"part":"{own}","rubric":"{rubric}","inputs":"{ruled}","marks":"{marks_hash}","words":"{WORDS}"}}"#),
+            r#"{"arm":"D","pass":1,"rule":"B","n":6,"k":6,"sum":88,"low":1,"high":64,"lo":4,"hi":54,"ratio_holds":true}"#.to_owned(),
+            r#"{"arm":"D","pass":2,"rule":"B","n":6,"k":3,"sum":-149,"low":56,"high":16,"lo":-100,"hi":1,"ratio_holds":false}"#.to_owned(),
+            format!(r#"{{"rule":"B","passes":[["D wins","bar"],["{OPEN}","cap"]],"run":["{OPEN}","passes-differ"],"part":"{own}","rubric":"{rubric}","inputs":"{ruled_hash}","marks":"{marks_hash}","words":"{WORDS}"}}"#),
         ];
         assert_eq!(lines.public.lines().collect::<Vec<_>>(), expected);
-        assert_eq!(tabled(RULED, FOUR, true), (lines, marks));
+        assert_eq!(tabled(&dev(), RULED, FOUR, true), (lines, marks));
+
+        let less = "new quiet quiet new new quiet none quiet quiet new quiet new";
+        let open = ruled("/bar/on_miss", json!("not-conclusive"));
+        let recall = r#""passes":[["not conclusive","recall"],"not-run"]"#;
+        let by_a = r#""rule":"A","n":6,"k":6,"sum":41,"low":1,"high":64,"lo":4,"hi":11,"ratio_holds":true"#;
+        for (dev, text, words, expected) in [
+            (dev(), open, less, recall),
+            (part(&development()), ruled("/rule", json!("A")), D1, by_a),
+        ] {
+            let passes = [None, None, Some((words, 0, false)), None];
+            let public = tabled(&dev, &text, passes, true).0.public;
+            assert!(public.contains(expected), "{public}");
+            assert!(public.ends_with("alone\"}\n"), "{public}");
+        }
     }
 
     #[test]
     fn the_public_output_holds_no_cost() {
         let keys = "spend_billionths budget_billionths accepted quotient_billionths";
         let over = "spend_billionths budget_billionths over accepted quotient_billionths";
-        let [marked, unmarked] = [true, false].map(|favors| tabled(RULED, FOUR, favors).0);
+        let [marked, unmarked] = [true, false].map(|favors| tabled(&dev(), RULED, FOUR, favors).0);
         let expected = [
             row(r#""C","pass":1"#, keys, "1000 1000 1 1000"),
             row(r#""C","pass":2"#, over, "1001 1000 true 1 1001"),
@@ -669,11 +687,11 @@ mod comparison {
         assert_eq!(unmarked.private.lines().last(), Some(&*undefined));
 
         let dearer = FOUR.map(|made| made.map(|(words, spend, capped)| (words, spend + 7, capped)));
-        let dearer = tabled(RULED, dearer, true).0;
+        let dearer = tabled(&dev(), RULED, dearer, true).0;
         assert_eq!(dearer.public, marked.public);
         assert_ne!(dearer.private, marked.private);
         let less = ruled("/budget_billionths", json!(999));
-        let public = tabled(&less, FOUR, true).0.public;
+        let public = tabled(&dev(), &less, FOUR, true).0.public;
         let [less, more] = [&*less, RULED].map(|text| hash(text.as_bytes()));
         assert_eq!(public.replace(&less, &more), marked.public);
     }
@@ -688,153 +706,157 @@ mod comparison {
         "HOLDOUT", "FREEZE", "RULED", "MARKS", "EXPORT", "C1", "C2", "D1", "D2",
     ];
 
-    type Held<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+    fn said<E: Debug>(name: &str) -> impl Fn(E) -> String {
+        move |fault| format!("TOD_COMPARISON_{name}: {fault:?}")
+    }
 
-    fn entry(held: Held<'_>, dev: &Part) -> Result<String, String> {
+    fn entry(held: &dyn Fn(&str) -> Option<OsString>, dev: &Part) -> Result<String, String> {
         if NAMES.iter().all(|name| held(name).is_none()) {
             let word = gate(dev, None, stronger(dev), false).expect("a word of the gate");
             return Ok(format!("{}none {word}\n", part_line(dev)));
         }
-        let last = Cell::new("");
-        let path = |name| {
-            last.set(name);
-            PathBuf::from(held(name).unwrap_or_default())
-        };
-        let read = lines_of(&path, held("MARKS").is_some(), dev);
-        read.map_err(|fault| format!("TOD_COMPARISON_{}: {fault}", last.get()))
-    }
-
-    fn said(fault: impl Debug) -> String {
-        format!("{fault:?}")
-    }
-
-    fn lines_of(
-        path: &dyn Fn(&'static str) -> PathBuf,
-        marked: bool,
-        dev: &Part,
-    ) -> Result<String, String> {
-        let not_run = Path::new("not-run");
+        let path = |name| PathBuf::from(held(name).unwrap_or_default());
+        let (marked, not_run) = (held("MARKS").is_some(), Path::new("not-run"));
+        let mut taken = BTreeSet::new();
         for name in NAMES.into_iter().filter(|name| marked || *name != "MARKS") {
             let own = path(name);
-            let left_out = name.len() == 2 && own == not_run;
-            if !(left_out || own.is_absolute() && own.exists()) {
-                return Err("no absolute path that stands".to_owned());
+            let left_out = NAMES[5..].contains(&name) && own == not_run;
+            let stands = own.is_absolute() && own.exists();
+            if !(left_out || stands && taken.insert(own)) {
+                return Err(said(name)("no absolute path of its own that stands"));
             }
         }
-        let freeze = fs::read(path("FREEZE")).map_err(said)?;
-        let files = set::files(&path("HOLDOUT")).map_err(said)?;
-        let part = &read(&files, Some((dev, &freeze))).map_err(said)?;
-        let ruled = fs::read(path("RULED")).map_err(said)?;
-        let inputs = &Inputs::read(part, &ruled).map_err(said)?;
+        let freeze = fs::read(path("FREEZE")).map_err(said("FREEZE"))?;
+        let files = set::files(&path("HOLDOUT")).map_err(said("HOLDOUT"))?;
+        let part = read(&files, Some((dev, &freeze)));
+        let part = &part.map_err(said("HOLDOUT by TOD_COMPARISON_FREEZE"))?;
+        let ruled = fs::read(path("RULED")).map_err(said("RULED"))?;
+        let inputs = Inputs::read(part, &ruled).map_err(said("RULED"))?;
         let mut passes = [const { None }; 4];
         for (own, name) in iter::zip(&mut passes, &NAMES[5..]) {
             let folder = path(name);
             if folder != not_run {
-                let document = fs::read(folder.join("reports.json")).map_err(said)?;
-                let stores = tod::stores::open_as_found(&folder.join("data")).map_err(said)?;
-                let root = Root::read(&stores.records).map_err(said)?;
-                let records = records(part, &document, &root).map_err(said)?;
+                let document = fs::read(folder.join("reports.json")).map_err(said(name))?;
+                let stores =
+                    tod::stores::open_as_found(&folder.join("data")).map_err(said(name))?;
+                let root = Root::read(&stores.records).map_err(said(name))?;
+                let records = records(part, &document, &root).map_err(said(name))?;
                 *own = Some(Pass { records, root });
             }
         }
-        let arms = &arms(part, passes);
-        let export = exported(part, arms);
-        let text = marked.then(|| fs::read(path("MARKS"))).transpose();
-        let text = text.map_err(said)?;
-        let marks = text.as_ref().map(|text| Marks::read(&export, text));
-        let marks = marks.transpose().map_err(said)?;
-        let run = Run {
-            part,
-            rule: stronger(dev),
-            inputs,
-            arms,
-            marks: marks.as_ref().zip(text.as_deref()),
-        };
-        let lines = run.lines().map_err(said)?;
+        let run = Run::new(dev, part, &inputs, passes);
+        let marks = marked.then(|| fs::read(path("MARKS"))).transpose();
+        let lines = run.lines(marks.map_err(said("MARKS"))?.as_deref());
+        let lines = lines.map_err(said("HOLDOUT by TOD_COMPARISON_MARKS"))?;
         let (name, text) = match marked {
             true => ("costs.jsonl", lines.private),
-            false => ("export.json", export.text()),
+            false => ("export.json", run.export().map_err(said("HOLDOUT"))?.text()),
         };
-        fs::write(path("EXPORT").join(name), text).map_err(said)?;
+        fs::write(path("EXPORT").join(name), text).map_err(said("EXPORT"))?;
         Ok(lines.public)
     }
 
     #[test]
     fn the_entry() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let files = set::files(&root.join("../../fixtures/triage-comparison/v1"));
+        let root = root.join("../../fixtures/triage-comparison/v1");
+        let files = root.exists().then(|| set::files(&root));
+        let files = files.map(|files| files.expect("the fixture reads"));
         let fixture = files.map(|files| read(&files, None).expect("a whole part"));
         let prefix = "TOD_COMPARISON_";
-        let is_set = env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with(prefix));
-        assert!(fixture.is_ok() || !is_set, "no development part");
-        let dev = fixture.unwrap_or_else(|_| dev());
+        let names = env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+        let names = names.filter_map(|name| name.strip_prefix(prefix).map(str::to_owned));
+        let names: Vec<String> = names.collect();
+        let known = |name: &String| NAMES.contains(&&**name);
+        assert!(names.iter().all(known), "{names:?}");
+        assert!(fixture.is_some() || names.is_empty(), "no development part");
+        let dev = fixture.unwrap_or_else(dev);
         let lines = entry(&|name| env::var_os(format!("{prefix}{name}")), &dev).expect("the lines");
         print!("{lines}");
         let expected = part_line(&dev) + "none dev-part\n";
-        assert!(is_set || lines == expected, "{lines}");
+        assert!(!names.is_empty() || lines == expected, "{lines}");
     }
 
     #[test]
     fn the_entry_names_the_variable_that_fails() {
         let root = create(Path::new(env!("CARGO_TARGET_TMPDIR")), "comparison-entry");
-        for folder in ["HOLDOUT/cases", "HOLDOUT/evidence"]
-            .iter()
-            .chain(&NAMES[4..])
-        {
-            fs::create_dir_all(root.join(folder)).expect("a directory");
-        }
         let write = |path: &str, text: &[u8]| fs::write(root.join(path), text).expect("a file");
-        for (path, text) in twelve() {
-            write(&format!("HOLDOUT/{path}"), &text);
+        for holdout in ["HOLDOUT", "other"] {
+            for folder in ["cases", "evidence"] {
+                fs::create_dir_all(root.join(holdout).join(folder)).expect("a directory");
+            }
+            for (path, text) in twelve() {
+                write(&format!("{holdout}/{path}"), &text);
+            }
         }
+        for name in &NAMES[4..] {
+            fs::create_dir(root.join(name)).expect("a directory");
+        }
+        write(
+            "other/manifest.json",
+            &[&*twelve()["manifest.json"], b"\n"].concat(),
+        );
         write("FREEZE", &sealing(RULED));
         write("RULED", RULED.as_bytes());
+        write("MARKS", b"");
         write("moved", RULED.replace("1000", "1001").as_bytes());
         let at = |name: &str| Some(root.join(name).into_os_string());
         let mut whole = BTreeMap::from(NAMES.map(|name| (name, at(name))));
-        let read = |held: &BTreeMap<_, _>| entry(&|name| Option::clone(&held[name]), &dev());
+        let entry = |held: &BTreeMap<_, _>| entry(&|name| Option::clone(&held[name]), &dev());
 
-        let [export, moved, bare] = ["EXPORT", "moved", "C1"].map(at);
-        let mut faults = vec![("HOLDOUT", export), ("RULED", moved), ("C1", bare)];
+        let mut faults = vec![
+            ("HOLDOUT", at("other"), "frozen"),
+            ("FREEZE", at("moved"), "freeze"),
+            ("RULED", at("moved"), "frozen"),
+            ("D2", at("D1"), "of its own"),
+            ("C1", at("C1"), "NotFound"),
+        ];
         for name in NAMES {
-            let values = [Some("".into()), Some("relative".into()), at("absent"), None];
-            faults.extend(values.map(|value| (name, value)));
+            let values = [Some("".into()), Some("src".into()), at("absent"), None];
+            faults.extend(values.map(|value| (name, value, "that stands")));
         }
-        faults.retain(|fault| *fault != ("MARKS", None));
-        write("MARKS", b"");
-        for (name, value) in faults {
+        faults.retain(|(name, value, _)| (*name, value) != ("MARKS", &None));
+        for (name, value, word) in faults {
             let mut held = whole.clone();
             held.insert(name, value);
-            let refusal = read(&held).expect_err(name);
-            let named = format!("TOD_COMPARISON_{name}: ");
-            assert!(refusal.starts_with(&named), "{refusal}");
+            let refusal = entry(&held).expect_err(name);
+            let named = refusal.contains(&format!("TOD_COMPARISON_{name}"));
+            assert!(named && refusal.contains(word), "{name}: {refusal}");
         }
 
         whole.insert("MARKS", None);
         for name in &NAMES[5..] {
             whole.insert(name, Some("not-run".into()));
         }
-        let ahead = read(&whole).expect("the lines ahead of the run");
+        let ahead = entry(&whole).expect("the lines ahead of the run");
         assert_eq!(ahead.matches(r#""accepted":"none""#).count(), 2, "{ahead}");
         assert!(ahead.ends_with("}\nnone no-arm\n"), "{ahead}");
+        let written = |name| fs::read(root.join("EXPORT").join(name)).expect("a file");
+        let items = serde_json::from_slice::<Value>(&written("export.json")).expect("one object");
+        assert_eq!(
+            items["reports"].as_array().map(Vec::len),
+            Some(9),
+            "{items}"
+        );
 
         write("D1/reports.json", br#"{"v":1,"reports":[],"facts":[]}"#);
         drop(tod::stores::create(&root.join("D1/data")).expect("both stores are made"));
         whole.insert("D1", at("D1"));
-        let ran = read(&whole).expect("the lines ahead of the marks");
+        let ran = entry(&whole).expect("the lines ahead of the marks");
         assert_eq!(ran + "none no-arm\n", ahead);
-        let (lines, marks) = tabled(RULED, [None, None, Some(("none", 0, false)), None], true);
+        let (lines, marks) = tabled(
+            &dev(),
+            RULED,
+            [None, None, Some(("none", 0, false)), None],
+            true,
+        );
         write("MARKS", &marks);
         whole.insert("MARKS", at("MARKS"));
         let places =
             r#""passes":[["B wins","critical-miss"],"not-run"],"run":["not conclusive","not-run"]"#;
         assert!(lines.public.contains(places), "{}", lines.public);
-        assert_eq!(read(&whole), Ok(lines.public));
-        let written = |name| fs::read(root.join("EXPORT").join(name)).expect("a file");
+        assert_eq!(entry(&whole), Ok(lines.public));
         assert_eq!(written("costs.jsonl"), lines.private.into_bytes());
-        let items = serde_json::from_slice::<Value>(&written("export.json")).expect("one object");
-        let reports = items["reports"].as_array().map(Vec::len);
-        assert_eq!(reports, Some(9), "{items}");
         fs::remove_dir_all(root).expect("the directory is removed");
     }
 }

@@ -21,7 +21,8 @@ holdout stand outside this repository.
 
 ## The inputs file
 
-`table::Inputs::read` takes the part and the file's bytes: one JSON object, closed at `v` 1.
+`table::Inputs::read` takes the part and the file's bytes: one JSON object, closed at `v` 1. It reads the file beside a part that
+has a freeze file, so beside a holdout part alone.
 
 | Member | Value |
 |---|---|
@@ -36,16 +37,20 @@ holdout stand outside this repository.
 
 | Word | The rule that fails |
 |---|---|
-| `frozen` | for a holdout part, the content hash of the file's bytes is the freeze file's `inputs`; judged ahead of every other rule |
-| `inputs` | the bytes read as the form, with no other member, no constant below 0 and no unknown word; the place is the JSON library's line and column |
+| `frozen` | the part has a freeze file, and its `inputs` is the content hash of the file's bytes; judged ahead of every other rule |
+| `inputs` | the bytes read as the form, with no other member, no constant below 0 and no unknown word |
 | `version`, `ruling`, `critical`, `ratio` | the member's rule above |
 | `missed` | `missed` is at least `unsupported` plus seven times `redundant` |
 | `supported` | `supported` is at most `useful` |
 | `useful` | `useful` is at most `unsupported` |
 
+The place of `inputs` is the JSON library's line and column, and that of every other word is the text `inputs`. The derived reader
+takes the two spellings that the entry of ticket 694 names for its files, an array in an object's place and a word written as an
+object, and neither changes a value.
+
 The last three rules keep silence on a defect at least as dear as any answers to it, for an arm that reports an exact key once
-at most and a family of at most 8 events that are not made. `rule` decides no reading: the program computes R itself from the
-development part.
+at most and a family of at most 8 events that are not made. The member `rule` decides no reading: `table::Run::new` computes R
+from the development part.
 
 ## The review minutes
 
@@ -58,7 +63,7 @@ event stands in no unit and costs nothing. An arm's total is the sum over its un
 ## The paired counts
 
 `paired::Paired::new` takes one whole number a unit: R's minutes less X's, so a number above 0 favours X. It refuses more than
-40 units with the word `units`.
+40 units with the word `units` and their count as the place.
 
 | Figure | Value |
 |---|---|
@@ -69,14 +74,18 @@ event stands in no unit and costs nothing. An arm's total is the sum over its un
 
 The interval lies wholly on X's side where `40 * low <= 2^n`, and wholly on R's where `40 * high <= 2^n`. `lo` can stand above
 `hi`, and both are printed as computed. They describe, and the two tests decide. The counts go by a table from each subset sum
-to its number of subsets, so forty units end in the default run. That table grows with the count of distinct sums. The ratio
-clause, `ratio_holds`, is true where R's total is above 0 and 1,000 times X's total is at most `ratio_per_mille` times R's.
+to its number of subsets. A walk over every subset of forty units does not end in the default run, and the table over forty
+differences of one size does. The table grows with the count of distinct sums, and each end takes about ten tables. Minutes of the
+ruled size keep the sums few. The ratio clause, `ratio_holds`, is true where R's total is above 0 and 1,000 times X's total is at
+most `ratio_per_mille` times R's.
 
 ## The gate and the readings
 
 **The gate.** `table::gate` gives the first word whose condition fails, in this order: `dev-part` where the part is not the
-holdout part, `no-ruling` where no inputs file stands or its `ruling` is `null`, `rule` where its `rule` is not R, and `no-arm`
-where no pass of C or of D ran. The output then ends with the bare line `none <word>`, which is no JSON, in the reading's place.
+holdout part, `no-ruling` where the inputs file's `ruling` is `null` or no inputs file is handed over, `rule` where its `rule` is
+not R, and `no-arm` where no pass of C or of D ran. The output then ends with the bare line `none <word>`, which is no JSON, in the
+reading's place. A word keeps back the reading alone: the rows and the pairs, `ratio_holds` among them, stand in the output all
+the same.
 
 **A pass** reads by the first line that holds. "B wins" says that R wins, whichever letter R has; the reading's line names it.
 
@@ -92,18 +101,27 @@ where no pass of C or of D ran. The output then ends with the bare line `none <w
 | X is D | D wins | `bar` |
 | X is C | not conclusive | `not-run` |
 
-The companion lists the last four in another order. Each of the four conditions leaves out the other three, so no pass reads
-otherwise.
+The companion lists the last four in another order. In both lists a line rests on the lines above it, and both give every pass
+the same reading.
 
 **The run** reads "D wins" or "B wins" with the reason `both` where both passes of X read it, by whatever reasons. Two passes that
 read "not conclusive" with one reason give the run that reading and that reason. Any other two give "not conclusive" with
 `passes-differ`. Where one pass of X did not run, the run reads "not conclusive" with `not-run`.
 
+`not-run` always says that a planned run is missing. As a pass's reason, or the run's with two passes of one reason, it says that
+D is missing. In a pass's place it stands bare and says that this pass is missing.
+
 ## The table
 
-`table::Run::lines` gives two texts. Each line of both is one JSON object with no white space between its tokens, but for the
-gate's line. So no line opens with `tod-measure`, the word by which a cost line states a measure. The `public` text holds, in
-this order:
+`table::Run::new` takes the development part, the part, its inputs file and the passes C1, C2, D1 and D2, each a record list with
+its root, or nothing for a pass that did not run. It computes R and the records of A and B itself. `Run::export` gives the judges'
+export over all of them, and `Run::lines` reads a marks file against that same export, where one stands, and gives two texts. It
+refuses with a word of the marks file, with `records`, `overflow` or `one-id` as ticket 696 states them, or with `units`, and
+then gives no text.
+
+Each line of both texts is one JSON object with no white space between its tokens, but for the gate's line. So no line opens with
+`tod-measure`, the word by which a cost line states a measure. No line holds a `v`, since no code reads one back: a change of a
+line's members is a new entry that names this one. The `public` text holds, in this order:
 
 1. **The part:** `part`, `digest`, `events`, `defects`, `families` and `units`.
 2. **A row** for A, for B, and for passes 1 and 2 of C and then of D: `arm`, `pass` (`null` for A and B) and `figures`, which is
@@ -112,8 +130,10 @@ this order:
    and `ratio_holds`. No other two arms are paired.
 4. **The reading,** or the gate's line: `rule`, `passes` with two places, `run`, the freeze file's `part`, `rubric` and `inputs`,
    `marks`, which is the content hash of the marks file, and `words`. A place holds a pass's reading and its reason as a list of
-   two texts, or the word `not-run`. `run` is such a list. `words` is the same text on every such line. It says what the run was
-   and that the reading admits a later ticket alone.
+   two texts, or the word `not-run`. `run` is such a list. `words` is this text on every such line, also where a place holds
+   `not-run`: "two passes of the agent arm, on planted defects of one simulation, through a host wrapper, under the release
+   prompt, which names neither added member, with labels and marks by model seats and review minutes as a stand-in for a
+   person's time; the reading admits a later ticket alone".
 
 | Member of a row's `figures` | Value |
 |---|---|
@@ -124,7 +144,7 @@ this order:
 | `supported`, `unsupported` | the stated causes that both families marked supported, and every other one, that of a report on the flake among them |
 | `minutes` | the arm's total |
 | `times`, `p95_ms` | how many defects have a time, and the 95th percentile of those times by the nearest rank, `(95 * times + 99) / 100`; the word `none` with no time |
-| `right_ahead`, `right_behind`, `wrong_ahead`, `wrong_behind` | the suppressions by score, ahead of `shift_ms` and behind it; an event at exactly `shift_ms` is behind |
+| `right_ahead`, `right_behind`, `wrong_ahead`, `wrong_behind` | the suppressions by score, ahead of `shift_ms` and behind it; an event at exactly `shift_ms` is behind, and in a part with no `shift_ms` every event is ahead |
 | `none` | the bundle events with no line in the pass's document |
 
 **The `private` text** holds one line for each pass of C and of D: `arm`, `pass` and `figures`, which is `not-run` or holds
@@ -156,12 +176,15 @@ text:
 | `TOD_COMPARISON_EXPORT` | a directory to write into |
 | `TOD_COMPARISON_MARKS` | the marks file; absent ahead of the marks |
 
-Each path is absolute and stands. With no marks file the case writes `export.json` into the export's directory. With one it
-writes the private text there, as `costs.jsonl`, and the printed text holds no cost. With none of the nine variables it prints
-the development part's line and `none dev-part`. While the development part does not stand in the repository, that run uses a
-part made in code, and a run with any variable of the prefix `TOD_COMPARISON_` fails.
+Each path is absolute, stands, and is the path of one variable alone, so no pass is read for another. With no marks file the case
+writes `export.json` into the export's directory. With one it writes the private text there, as `costs.jsonl`, and the printed text
+holds no cost. With none of the nine variables it prints the development part's line and `none dev-part`. A name of the prefix
+`TOD_COMPARISON_` that is none of the nine fails the case. While the development part does not stand in the repository, the run
+with no variable uses a part made in code, and a run with a variable fails.
 
-A refusal names the last variable that the case read. A variable of the set that is absent, empty, or no absolute path that
-stands, a part that is refused beside the freeze file, and an inputs file of another hash each fail the case ahead of the first
-read of a reports document. A part whose digest is not the freeze file's is named by `TOD_COMPARISON_HOLDOUT`. A marks file is read
-last, since its items are those of the export.
+A refusal names its variable. These fail the case ahead of the first read of a reports document: a variable of the set, but for
+`TOD_COMPARISON_MARKS`, that is absent; one that is empty or no absolute path that stands; a path given twice; a refused inputs
+file, one of another hash among them; and a part that is refused beside the freeze file, one of another digest among them, whose
+refusal names `TOD_COMPARISON_HOLDOUT by TOD_COMPARISON_FREEZE`. The marks file is judged last, since its items are those of the
+export, and a refusal of `Run::lines` names `TOD_COMPARISON_HOLDOUT by TOD_COMPARISON_MARKS`. The pairs come behind the marks, so a
+part of more than 40 units is refused there: the host reads `units` of the part's line ahead of the run.
