@@ -250,6 +250,37 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
 }
 
 #[test]
+fn a_read_behind_eight_refused_reservations_in_turn_is_served_whole() {
+    const LINES: usize = 101;
+    const LONGEST: usize = 143;
+    let case = Case::new("ep-13-facts-refused-in-turn");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let read = || served.exchange(&get("/v1/reports"));
+    let sink = served.layout.data().join(SINK);
+    std::fs::write(sink, "{}\n".repeat(LINES)).expect("the sink, in place");
+    let expected = listed(&[&b"{}"[..]; LINES], &[NULLS; LINES]);
+    let (entered, scanned) = (&served.calls.entered, &served.calls.scanned);
+    let (chunk, facts) = (3 * LINES, LINES * LONGEST + 2);
+    for (row, hook, refuses, size) in [
+        ("the count's chunk", entered, Refuses::Bytes(chunk), chunk),
+        ("the page's chunk", entered, Refuses::Bytes(chunk), chunk),
+        ("the facts", entered, Refuses::Bytes(facts), facts),
+        ("the body", scanned, Refuses::Next, expected.len()),
+    ] {
+        for turn in 1..=tod_listener_https::WORKERS {
+            let arms: CommitStop = Box::new(move || REFUSES.set(Some(refuses)));
+            *hook.lock().expect("the hook") = Some(arms);
+            served.turned.advance(10_000);
+            assert_eq!(read(), support::UNAVAILABLE, "{row}, read {turn}");
+            assert_eq!(REFUSED.swap(0, Ordering::SeqCst), size, "{row}");
+        }
+        assert_eq!(support::parts(&read()).2, expected, "the read behind {row}");
+    }
+    served.close();
+    case.finish();
+}
+
+#[test]
 fn the_first_count_reads_a_sink_of_many_chunks_with_no_block_above_one_chunk() {
     const CHUNK: usize = 64 * 1024;
     let case = Case::new("ep-13-facts-counted");

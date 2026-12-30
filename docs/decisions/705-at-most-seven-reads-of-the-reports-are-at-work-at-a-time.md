@@ -8,12 +8,17 @@ document. "Limits" names what else can hold that worker. *A page*, *the table* a
 `667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`.
 
 The reason. A worker serves one connection at a time, and a read holds its worker while it reads the sink and the store.
-The store's handle is one lock. At most once in 10 s one read scans for the table, which takes about 0.47 s on a root of
-45,565 reports, and the row reads of the others wait for that lock. Where eight reads are at work in that moment, a post
-waits until a worker comes free. A counted row of 30 December 2026 put one sender beside eight readers that walk all
-pages, on the draft of #667. Of 4,800 posts 59 waited over 100 ms, the longest 470 ms, against a bar of none. Each of
-the 59 was sent while eight reads were at work. Issue #705 also counts 13,156 posts that were sent with seven requests or
-fewer at work, and none of them waited so long.
+The store's handle is one lock. At most once in 10 s one read scans for the table, and the row reads of the others wait
+for that lock. Where eight reads are at work in that moment, a post waits until a worker comes free. A counted row of 30
+December 2026 put one sender beside eight readers that walk all pages, on the draft of #667 and a made root of 45,565
+reports. Of 4,800 posts 59 waited over 100 ms, the longest 470 ms, against a bar of none. Each of the 59 was sent with
+eight requests in flight, each of the eight a read of a page. That is the client's count: such a request can stand ahead
+of the handler or behind it. Issue #705 also counts 13,156 posts that were sent with seven requests or fewer at work, and
+none of them waited so long.
+
+The issue puts one scan on that root at about 0.47 s. It names no method, and the longest late post has the same length.
+The description of #667's change gives about 137 ms for one scan, from a run of its builder on a root of as many reports
+with two trace entries each.
 
 ## The permit
 
@@ -34,10 +39,14 @@ The front relays this 503 as it relays each other one.
 ## What a reader does at a 503
 
 **A reader that reads 503, or whose connection closes with no answer, waits one second and sends the same request
-again.** This stands in the place of the sentence of #667's file on a 503. The 503 has one form and names no cause:
-seven reads at work, an unreadable sink, a failed store read and a refused reservation read alike. A walk loses no line
-by the wait: a page inside it names its place and its cutoff, and its first page takes the cutoff of the read that is
-served.
+again,** with the same cursor and the same `limit`. How long it goes on is the reader's own to set: a deadline longer than
+a scan and the pages that wait behind it. There it stops, keeps its cursor and reports that the page was unavailable, and
+no cause. Beside many readers one of them can meet seven reads at work at each of its tries, so no count of tries tells
+load from a fault.
+
+This stands in the place of the sentence of #667's file on a 503. The 503 has one form and names no cause: seven reads at
+work, an unreadable sink, a failed store read and a refused reservation read alike. A walk loses no line by the wait: a
+page inside it names its place and its cutoff, and its first page takes the cutoff of the read that is served.
 
 ## The ruling
 
@@ -45,10 +54,20 @@ The decision panel ruled on this form on 30 December 2026 at 03:14 UTC, two vote
 goes back to the panel ahead of its landing. A worker kept for posts, an index of trace entries, a scan in parts, a
 bound on the operator's calls or on one reader, and a retry header stay out. Two readings of a counted row bring a part of
 that back, beside the two of #667's file that stand for the index, a worse wait of an ending session and a worse
-resident memory:
+resident memory, for which no bar is stated yet:
 
 - a post that waits over 100 ms in a counted row on this change brings the worker kept for posts back to the panel;
 - a counted row in which one scan takes over a second brings an index of trace entries, or a scan in parts, to it.
+
+How a row reads the two. These lines are this file's own and move neither bar:
+
+- **Beside each late post** the row gives the client's count of page requests in flight, as #667's file asked of its row.
+  That count is not the count of permits, since a worker is held from its accept to the answer's last byte. It helps the
+  panel tell the limits below apart and proves none of them.
+- **The length of a scan** stands in no answer and in no figure of the service. The longest try of a page bounds it from
+  above, timed from that try's own send and whatever it answers, since the read that makes a failed scan answers 503. At
+  most a second says that no scan of the timed tries took longer. Over a second says nothing of a scan yet: the interval
+  around `summed` is then timed itself, with the root's count of trace entries beside it.
 
 ## Limits
 
@@ -64,7 +83,11 @@ resident memory:
   in that time waits for each try ahead of it: one beside eight readers, and up to N - 7 beside N. The wait of one second
   above keeps the tries of one reader apart.
 - **No late post tells any longer how long a scan has grown,** since the reads that wait for a scan hold seven workers at
-  most, however long it is. In a counted row the longest read of a page bounds the length of a scan from above.
+  most, however long it is. "The ruling" names what tells it.
+- **No figure of the service counts the reads that found no permit,** and none shows the reads at work. `refused_direct`
+  and `refused_verified` of the health document count the gate's refusals alone. A client's count of 503 answers of this
+  read holds every cause of one. A count of the service's own is a member of the health document, and so a change of its
+  own.
 
 ## The sentences this changes
 
@@ -88,7 +111,7 @@ Of `667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`:
   a sink whose bytes fail to read." It judges `limit` behind the permit too, so such a `limit` past the seventh read
   reads 503.
 - "**503, or a connection that closes with no answer:** send the same request again." Wait one second, then send the same
-  request again.
+  request again, up to the reader's own deadline, by "What a reader does at a 503".
 - "A worker kept for posts returns to the panel where one of these holds:", with its two rows, "a post waits over 100 ms
   beside eight readers that walk pages;" and "a counted row of the capacity run shows a post behind occupied workers." It
   returned on 30 December 2026, and the panel chose the seven permits. It returns again where a post waits over 100 ms in
@@ -102,6 +125,21 @@ Of `667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`:
 - "A post over 100 ms brings the worker kept for posts back to the panel, with the index beside it." It brings the kept
   worker back alone.
 - "They still do, by their row reads.", on the sentence of file 539 on up to eight reads at a time. At most seven do.
+- The eight sentences below hold for a read that holds a permit, as far as it gets. A read past the seventh answers 503
+  ahead of each step that they name: it scans nothing, takes no table, waits for no count and for no handle, and judges
+  no cursor.
+  - ""Limits" names what grows with the service: a walk's first page counts what came since the last count, one read in
+    each interval scans the costs, the rows of a read beside it wait for that scan, and one row can take longer to read on
+    a larger store."
+  - "A read of a page with a line scans where no scan is in flight and the last scan's end, if any, lies at least 10 s
+    back and at least twenty times that scan's length back, by a monotonic clock."
+  - "Each other read takes the standing table."
+  - "A cursor made for another sink reads 400 where its numbers name no boundary, and else that slice."
+  - "Behind a failed scan the next read takes the standing table."
+  - "The store behind them has one handle, so their row reads, and a call of the loop, still wait for that handle while a
+    scan holds it." A call of the loop waits as before.
+  - "Behind a start that is the whole sink, and each first page beside it waits too."
+  - "The reports read answers with one page of them.", on the time ahead of the settled write of the health file.
 
 Of `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
 
@@ -110,6 +148,8 @@ Of `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
   no order, as before.
 - "While eight reads run, no other request is served." At most seven run. While they do, one worker is left for the
   other requests, within the limits above.
+- "Over a sink with a line it reads the store while the health document still says `starting`." It does so where it holds
+  a permit.
 
 Of `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`:
 

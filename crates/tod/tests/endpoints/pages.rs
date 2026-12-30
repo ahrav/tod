@@ -537,7 +537,8 @@ fn beside_seven_held_reads_a_further_read_is_503_with_no_store_call_and_a_post_i
     for read in held {
         assert_eq!(read.join().expect("a held read"), whole);
     }
-    assert_eq!(served.exchange(&asked("")), whole, "behind the seven");
+    let last = served.exchange(&asked(""));
+    assert_eq!(last, whole, "behind the seven and READS refusals or more");
     served.close();
     case.finish();
 }
@@ -553,6 +554,11 @@ fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
         let panics: CommitStop = Box::new(|| panic!("a planted panic"));
         *calls.scanned.lock().expect("the hook") = Some(panics);
     };
+    let unread = |calls: &Calls| {
+        let mut id = [0; 32];
+        id[24..].copy_from_slice(&of(0..1)[0].to_be_bytes());
+        calls.fail_get(Key::from_bytes(RecordKind::Operation, &id).expect("the line's key"));
+    };
     let ends = [
         (
             "a failed scan",
@@ -561,7 +567,9 @@ fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
             support::UNAVAILABLE,
         ),
         ("a scan that panics", panics, "", b""),
+        ("a failed row read", unread, "", support::UNAVAILABLE),
         ("a limit out of its range", |_| {}, "?limit=0", REFUSED),
+        ("a cursor at no boundary", |_| {}, "?cursor=1", REFUSED),
     ];
     for (row, arm, query, answer) in ends {
         for turn in 1..=tod_listener_https::WORKERS {
@@ -569,8 +577,18 @@ fn a_read_behind_eight_reads_in_turn_that_end_early_is_served_whole() {
             served.turned.advance(10_000);
             assert_eq!(served.exchange(&asked(query)), answer, "{row}, read {turn}");
         }
-        assert_eq!(served.exchange(&asked("")), whole, "behind {row}");
+        *served.calls.key.lock().expect("the row reads' lock") = None;
+        let last = served.exchange(&asked(""));
+        assert_eq!(last, whole, "behind {row} in WORKERS - 1 turns or more");
     }
+    let (sink, aside) = (served.layout.data().join(SINK), case.root().join("aside"));
+    std::fs::rename(&sink, &aside).expect("the sink moves aside");
+    for turn in 1..=tod_listener_https::WORKERS {
+        let answer = served.exchange(&asked(""));
+        assert_eq!(answer, support::UNAVAILABLE, "no sink, read {turn}");
+    }
+    std::fs::rename(&aside, &sink).expect("the sink returns");
+    assert_eq!(served.exchange(&asked("")), whole, "behind no sink");
     served.close();
     case.finish();
 }
