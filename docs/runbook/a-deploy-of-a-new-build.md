@@ -79,9 +79,9 @@ line. At `range=low` or `ended` take `the-replacement-word.md` first. At another
 - **Any other end:** stop.
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
-what is left holds three reservations of a call, each 17,396 billionths in the play ("The size of a share" of the page of a
-gain). With less than two one cut call closes the project for good: say the pause only while that line reserves nothing.
-Leave this read out where no line opens with `spend source=`: a build ahead of those lines can make calls all the same.
+what is left holds three reservations of a call. One is what a line reserves while one call is in flight, and was 17,396
+billionths in the play. With less than two one cut call closes the project for good: say the pause only while that line
+reserves nothing. Leave this read out where no line opens with `spend source=`: a build ahead of them can make calls too.
 
 **The pause.** Say it while each `spend` line reads `reserved_billionths=0` or has stood unchanged for 60 s, or at the end
 of a wait that you set. Inside a call it cuts that session: the call in flight ends, the next one is refused, and the
@@ -94,20 +94,20 @@ Good end: status 0 with `paused=yes`. Write its `paused_at_ms` down. At any othe
 
 **The sign.** Read the document until one answer holds both `"paused":true` and `"leases_held":0`. Then no session is at
 work. A call in flight ends within 47 s (`DEADLINE_MS`, `crates/tod/src/serve/agent.rs`; `REAP_MS`,
-`crates/tod-model-cli/src/attempts.rs`), so allow 60 s. Where the document gives no sign by then, take act 2 of point 6,
-and stop.
+`crates/tod-model-cli/src/attempts.rs`), so allow 60 s. With no sign by then take act 2 of point 6, and stop.
 
 - `tod status` prints `paused=yes` at once, ahead of the call's end, and `health.json` holds neither member
   (`HealthFile::line`, `crates/tod/src/serve/health.rs`). Neither is a sign by itself.
 - Where nothing reads the document, run `tod status "${data:?}"` until it prints `paused=yes` and `reserved_billionths=0`
   on each `spend` line: no call is in flight then. A figure that still stands behind the 60 s is of a call that an earlier
-  kill cut (point 7): go on then too, since no call lasts so long. Without `spend` lines the document alone is the sign.
+  kill cut (point 7): go on then too, since no call lasts so long. Without `spend` lines the document alone is the sign,
+  but where no line opens with `source=triage`: no call is made there, and `paused=yes` is enough.
 
 **What a stop without the sign costs,** inside a session's call (each played once). At `KillMode=mixed` it waits for the
-call, up to 47 s, and the call is charged what it cost. At `KillMode=control-group`, the manager's default, it ends the
-call too, and the whole reservation is charged, also where the provider has answered already. A kill costs the same
-(point 7). In each case, and behind a pause that cut a session, that session runs anew, and its project pays its calls
-twice. A call that reaches its own bound is charged whole in any case.
+call, up to 47 s, and the call is charged what it cost; the journal's line then ends with `ended with no result: host`. At
+`KillMode=control-group`, the manager's default, it ends the call too, and the whole reservation is charged, also where
+the provider has answered already. A kill costs the same (point 7). In each case, and behind a pause that cut a session,
+that session runs anew, and its project pays its calls twice. A call that reaches its own bound is charged whole.
 
 ## 3. When to stop, and the stop
 
@@ -121,11 +121,11 @@ command took about 24 s for 1.2 GB on one host, and posts were answered meanwhil
 stop waits for those pages with the service down, about 20 s behind a stop and 28 s behind a kill there. That is no fault.
 
 **The stop.** Take step 1. Good end: status 0, then `MainPID=0` with `ActiveState=inactive`. The stop took under 0.1 s
-behind the `sync`. A quiet service with some tens of MB in its log took about 13 s, whatever was synced ahead. The
-manager kills the service at `TimeoutStopUSec`: 60 s in the plays, 90 s where the unit sets none. At
-`ActiveState=failed` read its lines by the second command of step 2, with the `pid` of `health.json`. Take a line that
-holds `tod serve: ` to the table of point 5, but for a start line and one with `no session is launched`. With none, go
-on: point 7 says what a kill leaves.
+behind the `sync`. A quiet service with some tens of MB in its log took about 13 s, whatever was synced ahead, and a stop
+inside a call at `KillMode=mixed` waits for that call. The manager kills the service at `TimeoutStopUSec`: 60 s in the
+plays, 90 s where the unit sets none. At `ActiveState=failed` read its lines by the second command of step 2, with the
+`pid` of `health.json`. Take a line that holds `tod serve: ` to the table of point 5, but for a start line and one with
+`no session is launched`. With none, go on: point 7 says what a kill leaves.
 
 ## 4. The copy
 
@@ -161,8 +161,7 @@ start" of step 7, and take the first row that fits:
 
 On the page of a gain take no copy, and read `paused=yes` as this page's own. Behind a healthy start by one of these pages
 come back to point 6. Where a cure is not at hand, or the start ended with no line, take point 9, but not at the first
-row. Where `<earlier tod>` is refused there, stop. At each stop hand over that this page paused the store and that act 2 of
-point 6 lifts it.
+row. Where `<earlier tod>` is refused there, stop. At each stop say that act 2 of point 6 lifts the pause of this page.
 
 ## 6. Behind the start
 
@@ -171,13 +170,14 @@ where this shell lacks them. With no front acts 1 to 3 fall away, and started he
 
 1. Run `tod status "${data:?}"`. Good end: status 0 with `paused=yes` and the `paused_at_ms` of point 2, the line
    `alert kind=pause subject=store`, and the line `store form_level=<n> layout=<n>` with the new build's `form_level` and
-   `records_layout`. The `spool` lines read as at point 2. At a pause of someone else stop. At any other end go to point 9.
+   `records_layout`. The `spool` lines read as at point 2, and an `alert kind=pending` is of the pause. At a pause of
+   someone else stop. At any other end go to point 9.
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
    `paused=yes` say the resume once more, and at `paused=yes` again stop, and hand over that the store is paused.
-3. Run `tod status "${data:?}"` twice, 10 minutes apart, the most that one session takes (`LIMITS`,
+3. A minute on run `tod status "${data:?}"`, and once more 10 minutes behind it, the most that one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). Good end: no line `alert kind=pause`, and a `pending` at 0 or lower the second time on
-   each source line but `source=intake`, which keeps the held bodies. A cut session began again inside 25 s behind the
-   resume in six plays. Where one stands still with no `alert` of the kind `budget` or `restarts`, go to point 9.
+   one source line or more, `source=intake` left out beside a `source=triage`. A cut session began again inside 25 s in six
+   plays. Where none falls and no `alert` of the kind `budget` or `restarts` stands, go to point 9.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: the service's own listener, at the
    address of its start line, is the only row on an address other than `127.0.0.1` and `[::1]`. Another row, such as a
    remote shell that the boot started, is not of the deployment: tell whoever owns the host.
@@ -203,14 +203,13 @@ What a start does goes by the time since that call *began*, which no line tells 
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same
 bundle, or of its project once that bundle is done or cancelled. So a kill 40 s into a call is settled from 20 s behind
 the kill on. The charge gives no room back: the sum moves to `settled_billionths`. A call that finds no room is denied, as
-`alert kind=budget subject=<scope>` says with the scope of that `spend` line. The entry on that alert in `README.md` names
-what gives room.
+`alert kind=budget subject=<scope>` says with the scope of that `spend` line. `README.md` has the way on at that alert.
 
 ## 8. What a reader of the reports does
 
 - **A reader of `GET /v1/reports` goes by `next` alone,** however few lines a page holds. No rule here was played.
 - **`"cost_billionths":null` is no figure,** and no cost of 0. A line newer than the last scan of the costs reads so. The
-  reader leaves it out of a sum, and asks for the same page again 10 s or more behind, until `costs_at_ms` has changed.
+  reader leaves it out of a sum, and asks for the same page again 10 s on, until `costs_at_ms` changed or its own time is up.
 - **Behind a 502** it asks again: during the deploy that is the host's stop. Where it stays, name a smaller `limit`.
 - **It names a `limit` or a `cursor` only once the new host serves.** A host of a build ahead of the pages answers such a
   query with 403 and no list.
@@ -219,9 +218,9 @@ what gives room.
 
 **Where the three numbers of point 2 are equal and the root gained no project since the earlier build served it,** that
 build serves the root on, and nothing is lost. Behind a gain point 1 of the page of a gain says which builds refuse the
-root. In a new shell take "The two builds" of point 2 first, and "The front's names" where the new build answers.
+root. In a new shell take "The two builds" of point 2 first.
 
-1. Where the new build runs and answers, take the pause and the sign of point 2, and then point 3. Where its start was
+1. Where the new build runs and answers, take point 2 from "The front's names" on, and then point 3. Where its start was
    refused, where it ends again and again, or where no answer or no sign comes inside 60 s, take step 1 at once, at the
    price of "What a stop without the sign costs".
 2. Run one status word of the new build on the stopped root:
@@ -254,7 +253,8 @@ of 13 posted bundles one report line. So had a unit that was down at point 2, an
 the way back behind it. The sign was read over a pause 3 s into a call of 12 s: for the 9 s that were left the document
 held `"paused":false` and `"leases_held":1`, and the word `paused=yes` and `reserved_billionths=17396`. A stop inside a
 call took 8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. The figures of point
-3 are of another play, at `728c10efe547` on one host, with no session at work, and five of the six in point 6 are too.
+3 are of another play, at `728c10efe547` on one host, with no session at work, and five of the six in point 6 are too. Two
+outside plays with such a client and program went from that build to `3c2d01023`: a stop 3 s into a call of 20 s took 17 s.
 
-**Not played:** a word or a read through a front, its rollout and its way back; two builds that differ; a real provider or
-agent; the system's manager; each other row of the table in point 5; `failed` behind a stop.
+**Not played:** a word or a read through a front, its rollout and its way back; a real provider or agent; the system's
+manager; each other row of the table in point 5; `failed` behind a stop.

@@ -737,31 +737,13 @@ run check 1 of step 5, to its good end.
 **A configured root is paused ahead of step 7.** Where `tod status` prints a line that opens with `source=triage`
 (`fleet`, `crates/tod/src/render.rs`; no landed case asserts it on a service's root), run the `tod pause` below behind
 check 1, whatever the store was at the refusal, leave the `tod resume` below out, and go on with the cancels only behind
-its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again by
-the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money and is
-meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status` prints the
-spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens. `tod resume`
-lifts the pause: undone sessions can then run again, so it waits for the carry below. Point 10 of
+its good end. At any other end of that pause, or one that you did not read, stop the unit by step 1, lay the mark again
+by the command of act 1, and stop, with every directory kept and no step 7. The cap is the deployment's bound on money
+and is meant to hold across a restore, while the laid root's record lacks what was spent since the copy. `tod status`
+prints the spend of the laid root on its `spend` lines, and that of the root moved aside only where that root opens.
+`tod resume` lifts the pause: undone sessions can then run again, so it waits for the carry below. Point 10 of
 `a-first-configured-start-on-a-fresh-root.md` says how to protect retained copies and moved-aside data beside `<data>`
 before the resume. Say so to whoever owns the deployment.
-
-**The spend is carried over ahead of that resume** (each word played once, this order on a laid root not). With the store
-paused take step 7 and then step 1: that start gains each project of `TOD_PROJECTS` that the copy lacks, and makes no
-call. Take a copy of the stopped root by points 1 to 3 of `a-copy-of-the-data-directory.md`, since no word lowers a
-project's spend again. Then run this once for the root, with no name, and once for each project:
-
-    tod spend "${data:?}" carry <billionths> [<owner>/<name>]
-
-`<billionths>` is `settled_billionths` with `reserved_billionths` of that scope's `spend` line on the root moved aside, or
-of the last such line in the deployment's record. Good end: status 0 with the scope's line, `settled_billionths` at the
-figure and `written=yes`, or `written=no` where it stood there. Where no line gives a figure, leave the root paused, and
-ask whoever owns the deployment. Behind the last carry start the unit by step 7, still paused: the resume is the word of
-that owner.
-
-- **No line at all:** the word may have written all the same. `tod status` says which. Behind a kill on a root that a kill
-  had left, it had written with no line in 22 of 25 tries on one host.
-- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.
-- **Any other end:** stop, with the store paused.
 
 Where `tod status` ends at the line that names the pending layout steps, a configured root goes no further: that line
 counts as any other end. `tod status` prints no source there, so the deployment's record alone tells such a root.
@@ -840,13 +822,38 @@ Then replay each recorded cancel since the copy, those of an incomplete list too
 - **Any other end:** lay the mark again and stop, with "The hand-over of a stop" below. This cancel is still to be said: it
   can have failed or stand in part.
 
-**Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7.
-Where it is incomplete, take "The stop of a cancel". A paused service reads healthy
-and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it because you
-could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of check 1, the
-pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured; `tod check` is not; for a
-configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`. The read of the arrival's
-time was not played.
+**Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7,
+on a configured root behind the carry below. Where it is incomplete, take "The stop of a cancel". A paused service reads
+healthy and claims no task until `tod resume` (`claim`, `crates/tod-kernel/src/leases/mod.rs`): where you paused it
+because you could not tell, say so to whoever owns the deployment. Behind a laying, the good ends of `tod status` and of
+check 1, the pause, `tod resume`, the cancel that finds no task and the one that finds its task are measured;
+`tod check` is not; for a configured root see also "What was measured" of `a-first-configured-start-on-a-fresh-root.md`.
+The read of the arrival's time was not played.
+
+**The carry of the spend,** on a configured root behind the last cancel, only where the list of the cancels is complete, and
+with the store paused throughout (each word played once, this order not):
+
+1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again by row 3 of "The refusal lines"
+   of `a-first-configured-start-on-a-fresh-root.md`, with no start behind it.
+2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record. Where one is
+   absent here, take step 7 and then step 1: that start gains each project of `TOD_PROJECTS` that the copy lacks, and makes
+   no call. Then take a copy of the stopped root by points 1 to 3 of `a-copy-of-the-data-directory.md`. Where none is
+   absent, the copy that was laid serves in its place.
+3. Run this once with no name, for the root, and once for each project that has such a line:
+
+       tod spend "${data:?}" carry <billionths> [<owner>/<name>]
+
+   `<billionths>` is `settled_billionths` with `reserved_billionths` of that scope's `spend` line on the root moved aside,
+   or of the last such line in the record. Good end: status 0 with the scope's line, `settled_billionths` at the figure and
+   `written=yes`, or `written=no` where it stood there. A `reserved_billionths` on that line counts on top.
+4. Start the unit by step 7, still paused. The resume is the word of whoever owns the deployment.
+
+- **No line gives a figure:** leave the root paused, and ask whoever owns the deployment.
+- **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`.
+- **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
+  word that was killed had written with no line in 22 of 25 tries on one host.
+- **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry.
+- **Any other end:** stop, with the store paused.
 
 **The stop of a cancel,** only where a line above names it. Keep the unit stopped:
 the copy can hold the original arrival without its task. On restart `bind_event` can give it a new task ID

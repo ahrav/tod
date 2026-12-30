@@ -507,8 +507,10 @@ taken out starts unconfigured and needs none of it.
 
     Good end: status 0 with the line `spend source=triage`, where `cap_billionths=` is the figure. Then set `TOD_SPEND_CAP`
     to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
-    the sum of the shares, at status 1. A line `alert kind=budget` of the root leaves behind it, and a bundle that was
-    denied is worked up to 30 s later. The word moves the root's cap and no project's share.
+    the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
+    the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied is worked at its
+    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). The word moves
+    the root's cap and no project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure was not played.
 - **Row 4** (`crates/tod/src/serve/agent.rs`). Two of its lines read as quoted in the play at `6df62ae314a5`, and its
