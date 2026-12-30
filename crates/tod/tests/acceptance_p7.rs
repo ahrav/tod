@@ -1087,6 +1087,16 @@ mod versioned {
     }
 
     #[test]
+    fn the_run_log_holds_a_run_from_its_submit_on() {
+        let mut world = World::new(0);
+        let (bodies, document) = (vec![BODY.to_vec()], r#"{"act":"new"}"#.into());
+        world.host_replays(&crate::hosting::Script { bodies, document }, None);
+        world.deliver(B);
+        world.step_to_idle();
+        assert_eq!(world.run_tasks(), [world.tasks()[0].id]);
+    }
+
+    #[test]
     #[should_panic(expected = "input 0: a run ended with no step and no wait")]
     fn an_admitted_build_whose_run_leaves_no_wait_stops_the_version() {
         let mut world = World::new(0);

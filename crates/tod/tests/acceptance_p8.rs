@@ -712,6 +712,16 @@ fn fleet(
     (at, cursors)
 }
 
+#[test]
+fn the_counting_intake_counts_each_call_of_last() {
+    let memory = Memory::new(Timestamp::from_millis(HOUR));
+    let intake = memory.ports(memory.records.worker()).intake;
+    for calls in 1..=2 {
+        intake.last(&SourceId::new("counted").unwrap()).unwrap();
+        assert_eq!(memory.unused(), [0, 0, calls, 0]);
+    }
+}
+
 mod acceptance {
     mod p8 {
         use super::super::*;

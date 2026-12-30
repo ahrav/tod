@@ -658,6 +658,21 @@ fn other_verbs(world: &World, script: &Script, pause: Option<ScopeId>) -> Told {
     }
 }
 
+#[test]
+fn the_end_of_an_old_work_episode_leaves_the_stored_notes_and_their_versions() {
+    let world = World::new();
+    world.set_cursor(|cursor| cursor.stale_after_ms = u64::MAX);
+    let event = world.take_in("old");
+    world.advance(PENDING_AFTER_MS + 1);
+    assert_eq!(world.raise().len(), 1);
+    let stored = world.observer().scan(RecordKind::Note);
+    world.handle(event);
+    world.take_in("young");
+    assert_eq!(world.raise(), vec![]);
+    assert_eq!(world.cursor(&world.rig.source).pending_alert_at, None);
+    assert_eq!(world.observer().scan(RecordKind::Note), stored);
+}
+
 mod acceptance {
     mod p8 {
         use super::super::*;

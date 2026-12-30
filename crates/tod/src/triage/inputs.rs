@@ -1029,6 +1029,33 @@ mod tests {
     }
 
     #[test]
+    fn no_further_label_is_passed_over_with_a_parentless_scope_or_with_none() {
+        for (label, stored) in [("intake-2", true), ("triage-2", true), ("held", false)] {
+            let stores = Stores::new(found());
+            let (home, no) = (stores.task.compartment, Authority::empty());
+            let budget = Budget::capped_at(Cost::from_billionths(1));
+            let own = Scope::new(scope(2), no, budget, home, AT);
+            stored_project(&stores, label, own.id, stored.then_some(own));
+            let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+            assert_eq!(read.expect_err(label).kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn a_task_s_row_in_the_source_index_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let row = stores.records.get(&Key::Task(stores.task.id)).unwrap();
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            sources: row.into_iter().collect(),
+            pending: Ok(Vec::new()),
+        };
+        let read = snapshot(&records, &stores.blobs, stores.task.id);
+        assert_eq!(read.unwrap_err().kind(), PortErrorKind::Unavailable);
+    }
+
+    #[test]
     fn a_task_of_a_stored_project_is_judged_with_its_members_in_every_build() {
         let stores = Stores::new(Serves::Goal);
         let event = stores.event(1, EMPTY.as_bytes());
