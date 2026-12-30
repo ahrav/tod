@@ -19,6 +19,7 @@ use tod_core::records::{
 
 use super::{clock, connect, fresh, remove, subject};
 use crate::trees::seam::{READS, Read};
+use crate::{BODY_COLUMN, KIND_COLUMN, Value};
 use crate::{FILE_NAME, NotJudged, SqliteStore, TreeFault, Trees, checksum, frame_sum, read_trees};
 
 const PAGE: usize = 4_096;
@@ -419,7 +420,7 @@ impl Root {
             let log = log.map(|log| log.expect("the log"));
             let [one, two] = [(); 2].map(|()| {
                 READS.take();
-                let answer = read_trees(&main, log.as_ref());
+                let answer = read_trees(&main, log.as_ref(), &mut |_| {});
                 (answer, READS.take())
             });
             assert_eq!(one, two, "two runs give one answer by the same reads");
@@ -1255,6 +1256,38 @@ fn edit_main(main: &Path, edit: &str) {
     closed.expect("a clean close");
 }
 
+#[test]
+fn read_cells_matches_the_signed_application_id_exactly() {
+    let dir = fresh("trees-application-id");
+    fs::create_dir(&dir).expect("make the root");
+    let path = dir.join(FILE_NAME);
+    edit_main(
+        &path,
+        "PRAGMA journal_mode=WAL; CREATE TABLE sample(value); PRAGMA application_id=-1;",
+    );
+    let main = File::open(path).expect("the main file");
+    let read = |id| {
+        crate::read_cells(
+            &main,
+            None,
+            (id, 0),
+            &[("sample", crate::TreeKind::Rowid)],
+            &mut |_, _| true,
+        )
+    };
+    assert_eq!(read(-1), Ok(()));
+    for alias in [-1 + (1_i64 << 32), -1 - (1_i64 << 32)] {
+        assert_eq!(
+            read(alias),
+            Err(NotJudged::Header {
+                at: 68,
+                found: u32::MAX
+            })
+        );
+    }
+    remove(&dir);
+}
+
 fn raised(from: &Path) -> std::path::PathBuf {
     let dir = fresh("trees-raised");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
@@ -1936,7 +1969,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
         File::open(&dir).expect("the directory"),
     );
     let store = File::open(store).expect("the main file");
-    let read = read_trees(&held, None);
+    let read = read_trees(&held, None, &mut |_| {});
     assert_eq!(
         read,
         Err(NotJudged::Read(ErrorKind::IsADirectory)),
@@ -1944,7 +1977,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     );
     let null = File::open("/dev/null").expect("a device with no byte");
     READS.take();
-    let read = read_trees(&store, Some(&null));
+    let read = read_trees(&store, Some(&null), &mut |_| {});
     assert_eq!(read, Err(NotJudged::Log(0)), "a log that is no file");
     assert_eq!(READS.take(), [], "no walk of a log that is no file");
     let bound = 32 + 4_120 * ((1 << 20) + 1);
@@ -1956,7 +1989,7 @@ fn a_root_that_the_reader_does_not_know_is_not_judged() {
     let long = long.expect("make a log");
     long.set_len(bound).expect("a log of holes");
     long.write_all_at(&log(1, &[]), 0).expect("a sound header");
-    let read = read_trees(&store, Some(&long));
+    let read = read_trees(&store, Some(&long), &mut |_| {});
     assert_eq!(
         read,
         Err(NotJudged::Log(bound)),
@@ -2614,6 +2647,29 @@ fn an_entry_of_another_type_has_no_row_and_one_of_another_shape_is_unread() {
         assert_eq!(found, (rowless, unread), "{what}");
         assert!(read.count(TreeFault::Unreached) > 0, "{what}");
     }
+    remove(&moments.dir);
+}
+
+#[test]
+fn each_counted_row_is_handed_over_with_its_kind_and_its_body() {
+    let moments = moments("trees-handed");
+    let engine = connect(&moments.dir);
+    let mut rows = engine
+        .prepare("SELECT kind, body FROM record ORDER BY rowid")
+        .expect("the engine's rows");
+    let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let rows: Result<Vec<(i64, Vec<u8>)>, _> = rows.expect("the engine's rows").collect();
+    let rows = rows.expect("each row");
+    let mut handed = Vec::new();
+    let main = File::open(moments.dir.join(FILE_NAME)).expect("the main file");
+    let read = read_trees(&main, None, &mut |row| {
+        let (Value::Integer(kind), Value::Blob(body)) = (row[KIND_COLUMN], row[BODY_COLUMN]) else {
+            panic!("a kind and a body: {row:?}")
+        };
+        handed.push((kind, body.to_vec()));
+    });
+    assert_eq!(read.expect("a judged store").rows, rows.len() as u64);
+    assert!(handed == rows, "the rows in the table's order");
     remove(&moments.dir);
 }
 

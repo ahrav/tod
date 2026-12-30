@@ -18,6 +18,7 @@ use tod_listener_https::{Action, Admission, Answer, Code, Handler};
 use super::Stops;
 use super::health::Shown;
 use super::run::Wake;
+use super::wire::Gated;
 
 pub struct Endpoints {
     /// The intake's handler appends through `producer`.
@@ -33,20 +34,30 @@ pub struct Endpoints {
     pub settled: Arc<AtomicBool>,
 }
 
+/// The returned `Handler` answers every `Action::ProjectIntake(place)` with `unavailable()`.
 pub fn handler(endpoints: Endpoints) -> Handler {
+    handler_for(endpoints, Gated::default())
+}
+
+pub fn handler_for(endpoints: Endpoints, projects: Gated) -> Handler {
     Box::new(move |admission, body| match admission.action() {
-        Action::Intake | Action::Operator if !endpoints.settled.load(Ordering::Acquire) => {
-            let _ = read(admission, body);
-            unavailable()
+        Action::Intake | Action::ProjectIntake(_) | Action::Operator
+            if !endpoints.settled.load(Ordering::Acquire) =>
+        {
+            read_unavailable(admission, body)
         }
-        Action::Intake => intake::answer(&endpoints, admission, body),
+        Action::Intake => intake::answer(&endpoints, None, admission, body),
+        Action::ProjectIntake(place) => match projects.get(place) {
+            Some(project) => intake::answer(&endpoints, Some(project), admission, body),
+            None => read_unavailable(admission, body),
+        },
         Action::Operator => {
             let answer = operator::answer(&endpoints, admission, body);
             (endpoints.wake)();
             answer
         }
         Action::Health => health::answer(&endpoints.shown),
-        Action::Reports => reports::answer(&endpoints.sink, &*endpoints.ports.record_store),
+        Action::Reports => reports::answer(&endpoints, admission.query()),
     })
 }
 
@@ -58,7 +69,12 @@ fn read(admission: &Admission, body: &mut dyn Read) -> Result<Vec<u8>, Answer> {
     Ok(bytes)
 }
 
-fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+fn read_unavailable(admission: &Admission, body: &mut dyn Read) -> Answer {
+    let _ = read(admission, body);
+    unavailable()
+}
+
+pub(crate) fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let text = std::str::from_utf8(bytes).ok()?;
     if !text.trim_start().starts_with('{') {
         return None;

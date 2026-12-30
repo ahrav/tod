@@ -317,7 +317,11 @@ mod t9 {
         candidate: &dyn Version,
     ) -> String {
         let made = report(set, seed, thresholds, &CURRENT, candidate);
-        text(&made.expect("a report"))
+        let rendered = text(&made.expect("a report"));
+        assert!(!rendered.contains('\r'), "{rendered:?}");
+        assert!(!rendered.contains("\n\n"), "{rendered:?}");
+        assert!(!rendered.starts_with('\n'), "{rendered:?}");
+        rendered
     }
 
     pub fn whole(cases: &str) -> String {
@@ -359,6 +363,7 @@ mod t9 {
     }
 
     pub fn starting<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+        assert!(!text.contains('\r'), "{text:?}");
         text.lines()
             .filter(|line| line.starts_with(prefix))
             .collect()
@@ -640,6 +645,9 @@ mod acceptance {
                     };
                     let read: Vec<&str> = text.lines().filter(versions).collect();
                     assert_eq!(read, expected, "{thresholds:?}");
+                    for row in expected {
+                        assert!(text.contains(&format!("\n{row}\n")), "{row}");
+                    }
                 }
             }
 
@@ -804,7 +812,9 @@ mod acceptance {
                         (20, 0, expected.to_vec())
                     );
                 }
-                let first = text(&made).lines().next().map(str::to_owned);
+                let rendered = text(&made);
+                assert!(!rendered.contains('\r'), "{rendered:?}");
+                let first = rendered.lines().next().map(str::to_owned);
                 assert_eq!(
                     first.as_deref(),
                     Some("report valid=yes usable=yes change=controlled")
@@ -928,6 +938,7 @@ mod acceptance {
                 let current = WrongOnAlder11;
                 let made = report(&recorded(), 0, [None; 3], &current, &Scripted::IgnoreKnown);
                 let rendered = text(&made.expect("a report"));
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 let lists: Vec<&str> = rendered
                     .lines()
                     .skip_while(|line| !line.starts_with("paired split=dev "))
@@ -1207,6 +1218,7 @@ mod acceptance {
                     invalid,
                     "split name=dev cases=20 unreplayable=0",
                 ];
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 assert_eq!(rendered.lines().take(9).collect::<Vec<_>>(), kept);
                 let mut rows = [
                     "split name=dev cases=20 unreplayable=0",
@@ -1577,6 +1589,7 @@ mod acceptance {
                 let holdout = made.holdout().expect("the holdout split");
                 assert_eq!((dev.tally.paired, holdout.paired), (None, None));
                 let rendered = text(&made);
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 assert_eq!(rendered.lines().next(), Some(first));
                 assert_eq!(starting(&rendered, "version arm=candidate"), [candidate]);
                 for prefix in ["change ", "paired", "recovered", "regressed"] {

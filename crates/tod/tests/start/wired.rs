@@ -203,6 +203,7 @@ pub fn part(_: &str, _: u64) -> Part {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
     let held = tod::descriptors::inherited().expect("the descriptor table");
     let mut case = Case::new("wired-done", |sessions, task| {
@@ -236,6 +237,7 @@ fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
     let mut case = Case::new("wired-peer", launch);
     let kills = case.kill_in_call(2, |report| report.grandparent, 1);
@@ -248,6 +250,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
     let mut case = Case::new("wired-link", launch);
     let kills = case.kill_in_call(1, |report| report.parent, 2);
@@ -258,6 +261,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
     let role = |_: &mut Sessions, _| peer::launch(PART, "killed-ahead-of-its-step", SEED, GRACE);
     let mut case = Case::new("wired-step", role);

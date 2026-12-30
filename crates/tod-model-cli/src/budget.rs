@@ -54,26 +54,17 @@ impl Budget {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/budget_doubles.rs"]
+mod doubles;
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
-    use std::sync::{Arc, TryLockError, Weak};
-
-    use tod_core::ports::clock::Clock;
-    use tod_core::records::Timestamp;
+    use std::sync::Arc;
 
     use super::Budget;
+    use super::doubles::Probe;
     use crate::Values;
-
-    struct Probe(Weak<Budget>);
-
-    impl Clock for Probe {
-        fn now(&self) -> Timestamp {
-            let budget = self.0.upgrade().expect("the budget stands");
-            let held = matches!(budget.starts.try_lock(), Err(TryLockError::WouldBlock));
-            assert!(held, "the clock is read under the budget's lock");
-            Timestamp::from_millis(7)
-        }
-    }
 
     #[test]
     fn the_clock_is_read_under_the_budgets_lock() {

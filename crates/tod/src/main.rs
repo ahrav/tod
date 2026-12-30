@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tod::carry;
 use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
@@ -17,18 +18,24 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::{Handles, Opened};
-use tod::serve::{replace, status, wire};
+use tod::serve::{account::Account, across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_store_sqlite::{NotJudged, TreeFault};
+use tod_store_sqlite::{TreeFault, Trees, Value};
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
 }
 
+#[cfg(feature = "test-no-unit")]
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(feature = "test-no-unit"))]
+const fn in_test() -> bool {
+    false
 }
 
 fn hosted(
@@ -153,15 +160,28 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::ReplaceSpool(root)) => {
-            let command = Command::Status { root };
+        Ok(ref line @ (Line::ReplaceSpool(ref root) | Line::Spend(ref root, _))) => {
+            let (word, act) = match line {
+                Line::Spend(_, act) => ("spend", Some(act)),
+                Line::ReplaceSpool(_) => ("replace-spool", None),
+                _ => unreachable!("the arm takes these two words"),
+            };
+            let command = Command::Status { root: root.clone() };
             let failed = |text: String| (Exit::Failed, text);
             let now = tod_store_sqlite::system_clock();
-            let judge = |handles: Handles<'_>| replace::replaceable(command.root(), handles, now);
+            let judge = |handles: Handles<'_>| {
+                act.is_some() || replace::replaceable(command.root(), handles, now)
+            };
             let answer = match leased(&command, &judge) {
                 Ok(Leased::Served(opened)) => {
-                    let exchange = tod_host_os::exchange::names;
-                    replace::replace(command.root(), opened, now, exchange).map_err(failed)
+                    let done = match act {
+                        Some(act) => spend::write(opened, act),
+                        None => {
+                            let exchange = tod_host_os::exchange::names;
+                            replace::replace(command.root(), opened, now, exchange)
+                        }
+                    };
+                    done.map_err(failed)
                 }
                 Ok(Leased::Stores(..)) => {
                     let text = "the root is no data directory of a service";
@@ -188,15 +208,20 @@ fn main() -> ExitCode {
                 Ok(()) => Exit::Ran,
                 Err((exit, text)) => {
                     let text = text.replace('\r', "\\r").replace('\n', "\\n");
-                    let _ = err.write_all(format!("tod replace-spool: {text}\n").as_bytes());
+                    let _ = err.write_all(format!("tod {word}: {text}\n").as_bytes());
                     exit
                 }
             }
         }
-        Ok(Line::Check(root)) => {
-            let written = check(&root).and_then(|line| {
-                let put = writeln!(out, "{line}").and_then(|()| out.flush());
-                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))
+        Ok(Line::Check(root, record)) => {
+            let written = check(&root, record.as_deref()).and_then(|checked| {
+                let (text, failure) = match checked {
+                    Checked::Whole(line) => (format!("{line}\n"), None),
+                    Checked::Unfinished { rows, counts } => (rows, Some(counts)),
+                };
+                let put = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))?;
+                failure.map_or(Ok(()), |line| Err((Exit::Failed, line)))
             });
             match written {
                 Ok(()) => Exit::Ran,
@@ -205,6 +230,10 @@ fn main() -> ExitCode {
                     exit
                 }
             }
+        }
+        Ok(Line::Carry(directory, word)) => {
+            let (path, client) = (word.as_deref(), Client::system());
+            carry::carry(&directory, path, front(), client, &mut out, &mut err)
         }
         Ok(Line::Operator(command)) => match leased(&command, &|_| true) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),
@@ -256,12 +285,14 @@ fn main() -> ExitCode {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
                 let mut spooled = status::read(&opened.spool, None, None);
                 spooled.form_level = opened.records.form_level();
+                let unfailed = |_: &_| (None, None);
+                let projects = status::projects(&*opened.records, &opened.spool, unfailed);
                 let beside = operator::Beside {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
                     spooled: Some(spooled),
                 };
-                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
+                operator::run_over(&command, &ports, &beside, &projects, &mut out, &mut err)
             }
         },
     };
@@ -343,9 +374,20 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
+enum Checked {
+    Whole(String),
+    /// At least one line of the sender's record is outside `done`.
+    Unfinished {
+        rows: String,
+        counts: String,
+    },
+}
+
 // `misplaced` in `crates/tod/tests/serve.rs` reads this function's source text: each string of `STEPS` has to stand once,
 // in `STEPS` order.
-fn check(root: &Path) -> Result<String, (Exit, String)> {
+fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> {
+    let account = record.map(Account::of).transpose();
+    let mut account = account.map_err(|why| (Exit::Usage, format!("the record: {why}")))?;
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
         let clause = kind.map(|kind| format!(": {}", stores::Error::Root(kind)));
@@ -386,7 +428,7 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let Some(mains) = mains.filter(|_| lock.stands(&named)) else {
         return Err(unopened(None));
     };
-    let open_as = |path: &Path, kind: fn(&Metadata) -> bool| {
+    let try_open = |path: &Path, kind: fn(&Metadata) -> bool| {
         let mut options = File::options();
         let options = options
             .read(true)
@@ -399,9 +441,11 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         });
         match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            file => file.map(Some).map_err(unread),
+            file => file.map(Some),
         }
     };
+    let open_as = |path: &Path, kind| try_open(path, kind).map_err(unread);
+    let open_file = |path: &Path| try_open(path, Metadata::is_file);
     let open = |path: &Path| open_as(path, Metadata::is_file);
     let records = data.join(stores::RECORDS);
     let pinned = open_as(&records, Metadata::is_dir)?;
@@ -412,7 +456,8 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     };
     let mains: Vec<_> = mains.into_iter().map(pin).collect();
     let main = store.join(tod_store_sqlite::FILE_NAME);
-    let stamps = || stores::stamps(&main).map_err(unread);
+    let others = |own| across::stamps(own, &data, &mains);
+    let stamps = || stores::stamps(&main).and_then(others).map_err(unread);
     let ahead = stamps()?;
     let mut journal = ahead[3].is_some();
     let mut opened = Ok(());
@@ -438,7 +483,22 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         return Err(unjudged("a rollback journal"));
     }
     let log = open(&stores::beside(&main, "-wal"))?;
-    let walked = tod_store_sqlite::read_trees(&file, log.as_ref());
+    let mut stored = across::Stored::default();
+    let mut each_row = |row: &[Value<'_>]| {
+        stored.row(row);
+        if let Some(account) = &mut account {
+            account.row(row);
+        }
+    };
+    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);
+    let across = match &walked {
+        Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
+        _ => None,
+    };
+    let found = across.as_ref().and_then(|read| read.as_ref().ok());
+    let refusal = found.and_then(across::Found::refusal);
+    let accounted = account.zip(found).filter(|_| refusal.is_none());
+    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
     let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
     let stands = |dir: &File| stores::stands_at(dir, &records);
@@ -446,19 +506,26 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
         return Err(unjudged("a file changed under the walk"));
     }
 
-    let trees = walked.map_err(|reason| match reason {
-        NotJudged::PageSize(size) => unjudged(&format!("page size {size}")),
-        NotJudged::Layout(layout) => unjudged(&format!("layout {layout}")),
-        NotJudged::Header { .. } => unjudged("the first page"),
-        NotJudged::Schema { .. } => unjudged("the schema page"),
-        NotJudged::Log(_) => unjudged("the log"),
-        NotJudged::Read(kind) => read_failed(kind),
-    })?;
+    let trees = walked.map_err(|found| unjudged(&across::reason(found)))?;
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
-        return Ok(format!(
-            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14"
-        ));
+        let across = across.expect("the reads ran behind a whole walk");
+        let across = across.map_err(|reason| unjudged(&reason))?;
+        if let Some(refusal) = refusal {
+            return Err(failed(refusal));
+        }
+        let whole = format!(
+            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
+        );
+        let Some(accounted) = accounted else {
+            return Ok(Checked::Whole(whole));
+        };
+        let accounted = accounted.map_err(|reason| unjudged(&reason))?;
+        let (rows, counts) = (accounted.rows, accounted.counts);
+        return Ok(match accounted.all_done {
+            true => Checked::Whole(format!("{whole} {counts}")),
+            false => Checked::Unfinished { rows, counts },
+        });
     };
     let tree = match first.tree() {
         "record" => "table",
@@ -472,12 +539,16 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     )))
 }
 
-fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
-    let values = [
-        std::env::var_os("TOD_FRONT_FOR"),
+fn front() -> [Option<OsString>; 2] {
+    [
         std::env::var_os("TOD_FRONT"),
         std::env::var_os("TOD_FRONT_REGION"),
-    ];
+    ]
+}
+
+fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    let [front, region] = front();
+    let values = [std::env::var_os("TOD_FRONT_FOR"), front, region];
     forward::held(command, values, Client::system(), out, err)
 }
 

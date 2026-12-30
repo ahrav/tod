@@ -51,6 +51,7 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
     [layout::STEPS, later].concat()
 }
 
+mod cells;
 mod held;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
@@ -1062,6 +1063,36 @@ fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
 }
 
 #[test]
+fn a_log_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("unread-log");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join(FILE_NAME);
+    let answer = super::preflight_by(&main, |log| {
+        assert_eq!(log, super::sidecar(&main, "-wal"), "the log's name");
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert_eq!(
+        answer,
+        Err(OpenError::Failed {
+            step: "check the log's length",
+            class: ErrorClass::Io,
+            code: 5,
+        })
+    );
+    remove(&dir);
+}
+
+#[test]
+fn time_remains_below_the_wait_and_none_at_it_or_past_it() {
+    use super::store::remains;
+    let wait = std::time::Duration::from_secs(5);
+    let step = std::time::Duration::from_nanos(1);
+    assert!(remains(wait - step, wait), "one nanosecond is left");
+    assert!(!remains(wait, wait), "the wait has passed");
+    assert!(!remains(wait + step, wait), "the wait passed before");
+}
+
+#[test]
 fn attachment_lookup_error_is_not_an_absent_database() {
     let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
     assert_eq!(
@@ -1108,6 +1139,19 @@ fn admit_refuses_a_connection_with_an_active_statement() {
     assert!(full, "an admitted connection reads back FULL");
     drop(connection);
     remove(&dir);
+}
+
+#[test]
+fn from_connection_refuses_a_connection_of_no_file_at_its_locking_mode() {
+    for (kind, name) in [("in memory", ":memory:"), ("temporary", "")] {
+        let connection = Connection::open(name).expect("a database of no file");
+        assert_eq!(connection.path(), Some(""), "{kind}: the file's name");
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).map(drop),
+            Err(OpenError::setting("check the main locking mode")),
+            "{kind}"
+        );
+    }
 }
 
 #[test]
@@ -2017,6 +2061,74 @@ mod adapter {
         drop(inner);
         drop(store);
         remove(&dir);
+    }
+
+    #[test]
+    fn the_fourth_step_sets_no_page_limit_where_the_connection_s_own_limit_equals_it() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        use crate::OpenError;
+
+        let refused = OpenError::Failed {
+            step: crate::FOURTH_BUDGET,
+            class: ErrorClass::Other,
+            code: rusqlite::ffi::SQLITE_AUTH,
+        };
+        for (above, answer) in [(1, Err(refused)), (0, Ok(())), (-1, Ok(()))] {
+            let dir = layout_subjects("fourth-equal-limit", 3, 1, "");
+            let mut connection = connect(&dir);
+            let limit = crate::migration_page_limit(&connection, 0).expect("the step's limit");
+            connection
+                .execute_batch(&format!("PRAGMA max_page_count = {}", limit + above))
+                .expect("set the connection's own limit");
+            let hook = |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma {
+                    pragma_name: "max_page_count",
+                    pragma_value: Some(_),
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            };
+            connection
+                .authorizer(Some(hook))
+                .expect("refuse each later set of the limit");
+            let adopted = SqliteStore::from_connection(connection, clock()).map(drop);
+            assert_eq!(adopted, answer, "an own limit of the step's plus {above}");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_fourth_step_at_the_present_form_level_runs_no_raise() {
+        use crate::{OpenError, PENDING_STEPS};
+
+        let refused = OpenError::Failed {
+            step: PENDING_STEPS,
+            class: ErrorClass::Other,
+            code: rusqlite::ffi::SQLITE_INTERRUPT,
+        };
+        for (level, answer) in [(2, Err(refused)), (3, Ok(()))] {
+            let dir = layout_subjects("fourth-present-level", 3, 1, "");
+            sql(
+                &dir,
+                &format!("UPDATE meta SET form_level = {level} WHERE id = 1"),
+            );
+            let mut connection = connect(&dir);
+            let seen = traced(&mut connection);
+            let mut interrupted = false;
+            let once = move || {
+                let seen = seen.lock().expect("the trace");
+                let raises = seen
+                    .last()
+                    .is_some_and(|sql| sql.contains("SET form_level"));
+                raises && !std::mem::replace(&mut interrupted, true)
+            };
+            connection
+                .progress_handler(1, Some(once))
+                .expect("interrupt a raise");
+            let adopted = SqliteStore::from_connection(connection, clock()).map(drop);
+            assert_eq!(adopted, answer, "a store at form level {level}");
+            remove(&dir);
+        }
     }
 
     #[test]
@@ -8210,7 +8322,9 @@ mod directory_sync {
 
         use rusqlite::Connection;
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-        use rusqlite::ffi::{SQLITE_AUTH, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE};
+        use rusqlite::ffi::{
+            SQLITE_AUTH, SQLITE_BUSY, SQLITE_CORRUPT, SQLITE_INTERRUPT, SQLITE_IOERR_WRITE,
+        };
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
         use tod_core::ports::record_store::{
             CommitError, Expect, Record, RecordStore, Transaction, Versioned,
@@ -8982,6 +9096,78 @@ mod directory_sync {
         }
 
         #[test]
+        fn a_busy_reading_behind_a_commit_leaves_the_handle_usable() {
+            let dir = closed_store("busy-reading");
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            set_wait(&store, Duration::ZERO);
+            store.commit(one(1)).expect("one large commit");
+            assert!(len(&dir) >= Some(536_000), "the log reaches the length");
+            let side = dir.join("side");
+            let edit = |sql: &str| {
+                let edited = Connection::open(&side).and_then(|peer| peer.execute_batch(sql));
+                edited.expect("edit the second file");
+            };
+            edit("CREATE TABLE held (draw INTEGER)");
+            let armed = Arc::new(AtomicBool::new(false));
+            let (arm, path, mut peer) = (Arc::clone(&armed), side.clone(), None);
+            let hook = move |context: AuthContext<'_>| {
+                let reads = matches!(
+                    context.action,
+                    AuthAction::Pragma {
+                        pragma_name: "wal_checkpoint",
+                        ..
+                    }
+                );
+                if reads && arm.load(Ordering::SeqCst) && peer.is_none() {
+                    let locking = Connection::open(&path).expect("open the second file");
+                    let begun = locking.execute_batch("BEGIN EXCLUSIVE");
+                    begun.expect("lock it behind the commit, ahead of the reading's schema load");
+                    peer = Some(locking);
+                }
+                Authorization::Allow
+            };
+            let mut inner = store.raw();
+            let connection = inner.connection.as_mut().expect("a live connection");
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            drop(inner);
+            // Installing the authorizer expires the connection's prepared statements. This commit recompiles the expired
+            // statements it uses.
+            store.commit(put(2)).expect("a commit of one subject");
+            let code = |sql: &str| {
+                let run = live(&store.raw()).query_row(sql, [], |_| Ok(()));
+                run.map_err(|error| crate::error::extended_code(&error))
+            };
+            let name = side.to_str().expect("a path of text");
+            let attached = live(&store.raw()).execute("ATTACH DATABASE ?1 AS side", [name]);
+            attached.expect("attach the second file");
+            edit(
+                "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'none'; PRAGMA schema_version = 9",
+            );
+            // `ATTACH` loaded the schema of `side`. This statement's compilation drops that schema and fails to load the
+            // edited schema. The read after `COMMIT` retries the schema load and encounters the peer's lock.
+            let other = "SELECT 1 FROM side.other";
+            assert_eq!(
+                code(other),
+                Err(SQLITE_CORRUPT),
+                "the edited schema fails to load"
+            );
+            let cleared = live(&store.raw()).busy_timeout(Duration::ZERO);
+            cleared.expect("answer a held lock at once, with no call of `poll`");
+            // `BEGIN IMMEDIATE` holds a write lock on `side` until `COMMIT`, so the peer locks `side` after `COMMIT`.
+            armed.store(true, Ordering::SeqCst);
+            let answer = store.commit(put(3));
+            assert_eq!(code(other), Err(SQLITE_BUSY), "a lock from the reading on");
+            let noop = "PRAGMA main.wal_checkpoint(NOOP)";
+            assert_eq!(code(noop), Err(SQLITE_BUSY), "the reading beside the lock");
+            assert_eq!((answer, store.fault()), (Ok(()), None), "a usable handle");
+            drop(store);
+            fs::remove_file(&side).expect("remove the second file");
+            remove(&dir);
+        }
+
+        #[test]
         fn a_failed_read_behind_a_commit_quarantines_and_an_interrupted_pass_is_held() {
             let quarantined = |code| Some((Phase::Checkpoint, ErrorClass::Other, code));
             let legs = [
@@ -9498,6 +9684,36 @@ mod directory_sync {
                 "the sum over a header and 600 frames of zeros"
             );
             assert_eq!((file.read.get(), file.written.get()), (end, end));
+        }
+
+        #[test]
+        fn the_walk_reads_a_log_once_for_its_header_and_once_for_each_piece() {
+            const FRAME: usize = 4_096 + 24;
+            let dir = fresh("walk-pieces");
+            fs::create_dir(&dir).expect("make the directory");
+            let piece = (crate::PIECE / FRAME).max(1) * FRAME;
+            let mut made = vec![0; 32 + 3 * piece + FRAME];
+            made[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+            made[8..12].copy_from_slice(&4_096_u32.to_be_bytes());
+            fs::write(log(&dir), &made).expect("write the log");
+            let file = File::open(log(&dir)).expect("open the log");
+            let counts = [(); 2].map(|()| thread_io("syscr"));
+            let walked = crate::walk(&file, 4_096, 1 << 20);
+            let ended = thread_io("syscr");
+            assert!(walked.is_some(), "the walk knows the log");
+            let pieces = (made.len() - 32).div_ceil(piece);
+            match (counts, ended) {
+                ([Some(first), Some(began)], Some(ended)) => {
+                    let of_a_count = began - first;
+                    assert_eq!(
+                        usize::try_from(ended - began - of_a_count),
+                        Ok(1 + pieces),
+                        "the thread's reads between its two counts, less the reads of one count"
+                    );
+                }
+                _ => assert!(no_proc_io(), "a reading of the count of reads failed"),
+            }
+            remove(&dir);
         }
 
         #[test]
@@ -11210,6 +11426,29 @@ mod directory_sync {
         }
 
         #[test]
+        fn the_rewrite_refuses_other_salts_and_a_header_that_fails_its_checksum_ahead_of_its_write()
+        {
+            let dir = fresh("rewrite-refusals");
+            fs::create_dir(&dir).expect("make the directory");
+            let path = log(&dir);
+            for (leg, last, salts, answer) in [
+                ("a whole header under other salts", 0x14, [2; 8], Ok(None)),
+                ("a broken checksum under its salts", 0x15, [1; 8], Ok(None)),
+                ("a write of a sound header", 0x14, [1; 8], Err(Some(9))),
+            ] {
+                let mut bytes = [1; 64];
+                bytes[24..28].fill(0x0c);
+                bytes[28..31].fill(0x14);
+                bytes[31] = last;
+                fs::write(&path, bytes).expect("write the log");
+                let file = File::open(&path).expect("open the log for reads alone");
+                let read = crate::rewrite_prefix(&file, 64, 32, &salts);
+                assert_eq!(read.map_err(|error| error.raw_os_error()), answer, "{leg}");
+            }
+            remove(&dir);
+        }
+
+        #[test]
         fn at_a_count_of_0_a_changed_log_header_is_refused_a_failed_read_fails_and_a_log_of_31_bytes_passes()
          {
             let dir = fresh("unread-header");
@@ -12541,6 +12780,7 @@ mod directory_sync {
                         unreachable!("the walk writes nothing")
                     }
                 }
+                impl crate::Log for Pieces {}
                 let frames = format!("P{}F", "f".repeat(598));
                 let (mut log, sums) = made(false, FRAME, &frames);
                 log.extend([7; 100]);
@@ -12567,6 +12807,339 @@ mod directory_sync {
                     failed,
                     "a failed read of the second piece"
                 );
+                let (bytes, fails, reads) = (Vec::new(), 0, RefCell::default());
+                let file = Pieces {
+                    bytes,
+                    fails,
+                    reads,
+                };
+                let asked = crate::Log::next_data(&file, 0);
+                assert_eq!(asked, Err(rustix::io::Errno::NOSYS), "the trait's default");
+            }
+
+            struct Holed {
+                log: File,
+                asks: bool,
+                reads: RefCell<Vec<(u64, usize)>>,
+            }
+
+            impl FileExt for Holed {
+                fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    self.reads.borrow_mut().push((at, into.len()));
+                    self.log.read_exact_at(into, at).map(|()| into.len())
+                }
+
+                fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                    unreachable!("the walk writes nothing")
+                }
+            }
+
+            impl crate::Log for Holed {
+                fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+                    let last = self.reads.borrow().last().copied();
+                    let (at, length) = last.expect("a piece read ahead of the seek");
+                    let mut piece = vec![1; length];
+                    self.log.read_exact_at(&mut piece, at).expect("the piece");
+                    let zeros = piece.iter().all(|byte| *byte == 0);
+                    assert!(zeros, "a seek behind the piece at {at}, which holds data");
+                    let asked = self.asks.then(|| self.log.next_data(from));
+                    asked.unwrap_or(Err(rustix::io::Errno::INVAL))
+                }
+            }
+
+            const BEHIND: u64 = 70 << 20;
+            const HAS_DATA_SEEK: bool = cfg!(any(
+                target_vendor = "apple",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "illumos",
+                target_os = "solaris"
+            ));
+
+            type Writes<'a> = &'a [(u64, &'a [u8])];
+
+            fn over_a_hole<T: std::fmt::Debug + PartialEq>(
+                path: &std::path::Path,
+                each: usize,
+                walk: impl Fn(&Holed, std::ops::Range<u64>) -> T,
+            ) -> impl Fn(u64, Writes<'_>, T, &[u64]) {
+                move |end, writes, answer, read| {
+                    let start = BEHIND - 66 * each as u64;
+                    fs::write(path, [7; 32]).expect("make the log");
+                    let file = File::options().read(true).write(true).open(path);
+                    let file = file.expect("open the log");
+                    file.set_len(end + (1 << 20)).expect("set the length");
+                    for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                        file.write_all_at(bytes, at).expect("write the log");
+                    }
+                    let every = (start..end).step_by(each);
+                    let every = every.map(|at| (at, each.min((end - at) as usize)));
+                    let every: Vec<_> = every.collect();
+                    let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+                    let read = if HAS_DATA_SEEK { read } else { every.clone() };
+                    for (asks, expected) in [(true, read), (false, every)] {
+                        let (log, reads) = (file.try_clone().expect("the log"), RefCell::default());
+                        let log = Holed { log, asks, reads };
+                        assert_eq!(walk(&log, start..end), answer, "to {end}; asks: {asks}");
+                        assert_eq!(log.reads.into_inner(), expected, "to {end}; asks: {asks}");
+                    }
+                }
+            }
+
+            #[test]
+            fn each_walk_passes_a_hole_and_answers_as_the_walk_that_reads_every_piece() {
+                const DATA: u64 = BEHIND + 100 * FRAME as u64;
+                const LAST: u64 = DATA + (4 << 20);
+                const EDGE: u64 = BEHIND + (6 << 16);
+                let dir = fresh("passed-hole");
+                fs::create_dir(&dir).expect("make the directory");
+                let path = log(&dir);
+                let passes = over_a_hole(&path, 1 << 20, |log, within| {
+                    crate::past_zeros(log, within).expect("read the log")
+                });
+                let parts: Writes = &[(DATA, &[0; 1 << 20]), (LAST, &[8])];
+                passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+                passes(DATA, &[], DATA, &[0]);
+                passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+                passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
+                passes(EDGE, &[(EDGE, &[8])], EDGE, &[0]);
+                let (made, _) = made(false, FRAME, "XFFxFF");
+                let head = made.first_chunk().expect("the log's header");
+                let span = (1 << 20) / FRAME * FRAME;
+                let passes = over_a_hole(&path, span, |log, behind| {
+                    crate::later_commit(log, behind, FRAME as u64, head, [0, 0])
+                });
+                let commits = &made[at(3)..];
+                let end = DATA + commits.len() as u64;
+                passes(end, &[(DATA, commits)], Ok(true), &[0, 66]);
+                passes(DATA, &[], Ok(false), &[0]);
+                let failing = (BEHIND - (65 * span + FRAME) as u64, &made[at(0)..at(1)]);
+                let chained = (BEHIND, &made[at(1)..at(2)]);
+                passes(DATA, &[failing, chained], Ok(false), &[0, 1, 66]);
+                remove(&dir);
+            }
+
+            #[test]
+            fn behind_a_piece_of_fewer_than_three_frames_later_commit_reads_the_next_piece() {
+                let dir = fresh("wide-frames");
+                fs::create_dir(&dir).expect("make the directory");
+                let path = log(&dir);
+                for (frame, read) in [(65_560, vec![0, 66]), (400_024, (0..67).collect())] {
+                    let over = |sum: [u32; 2], frame: &[u8]| {
+                        let head = crate::checksum(sum, &frame[..8], false);
+                        crate::checksum(head, &frame[24..], false)
+                    };
+                    let marked = |sum: [u32; 2]| {
+                        let mut each = vec![7; frame];
+                        each[..8].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+                        each[8..16].copy_from_slice(&SALTS);
+                        let sum = over(sum, &each).map(u32::to_be_bytes);
+                        each[16..24].copy_from_slice(&sum.concat());
+                        each
+                    };
+                    let blank = vec![0; frame];
+                    let mut both = marked(over(over([1, 2], &blank), &blank));
+                    both.extend(marked(over([0, 0], &both)));
+                    let (made, _) = made(false, frame, "");
+                    let head = made.first_chunk().expect("the log's header");
+                    let passes = over_a_hole(&path, (1 << 20) / frame * frame, |log, behind| {
+                        crate::later_commit(log, behind, frame as u64, head, [1, 2])
+                    });
+                    let end = BEHIND + both.len() as u64;
+                    passes(end, &[(BEHIND, &both)], Ok(true), &read);
+                }
+                remove(&dir);
+            }
+
+            #[test]
+            fn over_a_log_cut_inside_a_hole_a_walk_ends_where_the_seek_finds_no_data() {
+                const END: u64 = 32 + (10 << 20);
+                let dir = fresh("cut-log");
+                fs::create_dir(&dir).expect("make the directory");
+                let (mut bytes, _) = made(false, 536, "");
+                let head = *bytes.first_chunk().expect("the log's header");
+                bytes.resize(9_000, 0);
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::options().write(true).read(true).open(log(&dir));
+                let file = file.expect("open the log");
+                file.set_len(3 << 20).expect("cut the log");
+                let asked = crate::Log::next_data(&file, 32 + (1 << 20));
+                let errno = if HAS_DATA_SEEK {
+                    rustix::io::Errno::NXIO
+                } else {
+                    rustix::io::Errno::NOSYS
+                };
+                assert_eq!(asked, Err(errno));
+                let short = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                for asks in [true, false] {
+                    let (first, later) = if asks && HAS_DATA_SEEK {
+                        (Ok(END), Ok(false))
+                    } else {
+                        (
+                            Err(short().kind()),
+                            Err(OpenError::io("sync the store's log")(short())),
+                        )
+                    };
+                    let log = || Holed {
+                        log: file.try_clone().expect("the log"),
+                        asks,
+                        reads: RefCell::default(),
+                    };
+                    let walked = crate::past_zeros(&log(), 32..END);
+                    let walked = walked.map_err(|error| error.kind());
+                    assert_eq!(walked, first, "the first-block test; asks: {asks}");
+                    let walked = crate::later_commit(&log(), 32..END, 536, &head, [0, 0]);
+                    assert_eq!(walked, later, "the walk for a later commit; asks: {asks}");
+                }
+                remove(&dir);
+            }
+
+            #[test]
+            fn an_open_reads_a_few_pieces_of_a_log_that_holds_a_hole_of_128() {
+                let (dir, share) = made_store("holed-open");
+                let (bytes, _) = made(false, 536, "");
+                fs::write(log(&dir), bytes).expect("write the log");
+                let file = File::options().write(true).read(true).open(log(&dir));
+                let file = file.expect("open the log");
+                file.set_len(32 + (128 << 20)).expect("set the length");
+                fs::write(shm(&dir), admitting(0, SALTS, [0, 0])).expect("write the index");
+                let before = thread_io("rchar");
+                let answer = crate::inspect(&dir.join(FILE_NAME), &file, 536);
+                let read = thread_io("rchar").zip(before);
+                let read = read.map(|(after, before)| after - before);
+                assert_eq!(answer, Ok(None), "a log of zeros behind its header");
+                assert!(
+                    read.is_none_or(|read| (read < 8 << 20) == HAS_DATA_SEEK),
+                    "bytes: {read:?}"
+                );
+                drop(share);
+                remove(&dir);
+            }
+
+            struct Told<'a> {
+                bytes: Writes<'a>,
+                zeros: u64,
+                data: rustix::io::Result<u64>,
+                reads: RefCell<Vec<u64>>,
+            }
+
+            impl FileExt for Told<'_> {
+                fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+                    self.reads.borrow_mut().push(at);
+                    assert!(self.reads.borrow().len() < 9, "the walk ends");
+                    into.fill(0);
+                    for (from, bytes) in self.bytes.iter().filter(|held| held.0 >= at) {
+                        let skip = (from - at) as usize;
+                        if let Some(held) = into.get_mut(skip..skip + bytes.len()) {
+                            held.copy_from_slice(bytes);
+                        }
+                    }
+                    Ok(into.len())
+                }
+
+                fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<usize> {
+                    unreachable!("the walk writes nothing")
+                }
+            }
+
+            impl crate::Log for Told<'_> {
+                fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+                    if from <= self.zeros {
+                        return Ok(self.zeros);
+                    }
+                    self.data
+                }
+            }
+
+            #[test]
+            fn each_walk_judges_an_answer_at_its_ranges_end_below_the_asked_offset_or_failed() {
+                let (made, _) = made(false, FRAME, "XFF");
+                let head = made.first_chunk().expect("the log's header");
+                type Finds<'a> = &'a dyn Fn(&Told<'_>, u64) -> bool;
+                let rows: [(u64, &[u8], Finds); 2] = [
+                    (1 << 20, &[8], &|log, end| {
+                        crate::past_zeros(log, 32..end).expect("read the log") == end - 1
+                    }),
+                    (254 * FRAME as u64, &made[32..], &|log, end| {
+                        let walked = crate::later_commit(log, 32..end, FRAME as u64, head, [0, 0]);
+                        walked.expect("read the log")
+                    }),
+                ];
+                for (each, bytes, finds) in rows {
+                    let ends = |pieces: u64| 32 + pieces * each + 100 * FRAME as u64;
+                    let judged = |end: u64,
+                                  zeros,
+                                  data: rustix::io::Result<u64>,
+                                  found: bool,
+                                  read: &[u64]| {
+                        let (bytes, reads) =
+                            (&[(end - bytes.len() as u64, bytes)], RefCell::default());
+                        let log = Told {
+                            bytes,
+                            zeros,
+                            data,
+                            reads,
+                        };
+                        assert_eq!(finds(&log, end), found, "{data:?}, pieces of {each}");
+                        let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                        assert_eq!(log.reads.into_inner(), read, "{data:?}, pieces of {each}");
+                    };
+                    let (zeros, end) = (32 + 2 * each, ends(4));
+                    judged(end, zeros, Ok(end - 1), true, &[0, 2, 4]);
+                    let end = ends(2);
+                    judged(end, 0, Ok(end - 1), true, &[0, 2]);
+                    judged(end, 0, Ok(end), false, &[0]);
+                    judged(end, 0, Ok(end + 1), false, &[0]);
+                    judged(end, 0, Ok(0), true, &[0, 1, 2]);
+                    for code in [1, 5, 9, 22, 29, 38, 75, 95, 117] {
+                        let failed = rustix::io::Errno::from_raw_os_error(code);
+                        judged(end, 0, Err(failed), true, &[0, 1, 2]);
+                    }
+                }
+            }
+
+            #[test]
+            fn behind_a_hole_later_commit_holds_no_sum_and_no_mark_of_a_frame_ahead_of_it() {
+                let (made, sums) = made(false, FRAME, "XFF");
+                let head = made.first_chunk().expect("the log's header");
+                let frame = |n: usize| &made[at(n)..at(n + 1)];
+                let summed = |sum, n| {
+                    let (mut each, sum) =
+                        (frame(n).to_vec(), crate::frame_sum(sum, frame(n), false));
+                    each[16..24].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                    each
+                };
+                let (each, size) = (254 * FRAME as u64, FRAME as u64);
+                let (ahead, behind) = ((32 + each - size, frame(0)), 32 + 3 * each);
+                let of_zeros = summed([0, 0], 1);
+                let later = summed(crate::frame_sum([0, 0], frame(1), false), 2);
+                let computed = summed(crate::frame_sum([0, 0], frame(0), false), 1);
+                let on_zeros = summed(crate::frame_sum(sums[1], &[0; FRAME], false), 1);
+                let rows: [(Writes, bool); 4] = [
+                    (&[ahead, (behind, &of_zeros)], false),
+                    (&[ahead, (behind, frame(1)), (behind + size, &later)], true),
+                    (&[ahead, (behind, &computed), (behind + size, &later)], true),
+                    (&[ahead, (behind, &on_zeros), (behind + size, &later)], true),
+                ];
+                for (bytes, stands) in rows {
+                    let every = Err(rustix::io::Errno::INVAL);
+                    for (data, read) in [(Ok(behind), &[0, 1, 3][..]), (every, &[0, 1, 2, 3])] {
+                        let reads = RefCell::default();
+                        let log = Told {
+                            bytes,
+                            zeros: 0,
+                            data,
+                            reads,
+                        };
+                        let within = 32..behind + 2 * size;
+                        let walked = crate::later_commit(&log, within, size, head, [0, 0]);
+                        assert_eq!(walked, Ok(stands), "{} frames, {data:?}", bytes.len());
+                        let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
+                        assert_eq!(log.reads.into_inner(), read, "the reads, {data:?}");
+                    }
+                }
             }
 
             #[test]
@@ -12887,6 +13460,8 @@ mod directory_sync {
                         unreachable!("the test writes nothing")
                     }
                 }
+
+                impl crate::Log for Firsts {}
 
                 #[test]
                 fn the_test_refuses_a_numbered_frame_1_to_65_536_fillings_above_its_header() {
@@ -13574,6 +14149,23 @@ mod directory_sync {
                 "a link to the same file"
             );
             assert_eq!(entries(&dir), before, "the link and its target as found");
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_link_at_the_log_s_name_passes_the_preflight_at_a_text_past_the_frame_bound() {
+            let dir = closed_store("long-log-link");
+            let (main, path) = (dir.join(FILE_NAME), log(&dir));
+            crate::FRAMES.with(|bound| bound.set(0));
+            let text = "t".repeat(32 + 536);
+            std::os::unix::fs::symlink(&text, &path).expect("a link at the log's name");
+            let found = fs::symlink_metadata(&path).expect("read the link");
+            assert_eq!(found.len(), 568, "the link's length");
+            assert_eq!(preflight(&main), Ok(()), "a link of that length");
+            fs::remove_file(&path).expect("remove the link");
+            fs::write(&path, &text).expect("a log of that length");
+            let long = Err(refused(LOG_LENGTH));
+            assert_eq!(preflight(&main), long, "a file of that length");
             remove(&dir);
         }
 
@@ -14282,6 +14874,26 @@ mod directory_sync {
             }
             assert_eq!(valid(&|files| zero(files, 0)), Some(2), "page 0");
             assert_eq!(valid(&|files| zero(files, 4)), Some(2), "no commit");
+        }
+
+        #[test]
+        fn the_valid_frames_of_a_log_in_either_checksum_order_are_walked() {
+            let (Files { main, mut log, .. }, _) = lives(3, Second::Passes);
+            for big in [false, true] {
+                log[3] = 0x82 | u8::from(big);
+                let mut sum = checksum([0, 0], &log[..24], big);
+                log[24..32].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                for n in 0..3 {
+                    sum = crate::frame_sum(sum, &log[frame(n)..frame(n + 1)], big);
+                    let stored = frame(n) + 16..frame(n) + 24;
+                    log[stored].copy_from_slice(&sum.map(u32::to_be_bytes).concat());
+                }
+                let dir = image(&main, &log, &[]);
+                let file = File::open(super::log(&dir)).expect("the log");
+                let count = walk(&file, 4_096, 3).map(|walked| walked.valid.frames.len());
+                assert_eq!(count, Some(3), "big-endian words: {big}");
+                remove(&dir);
+            }
         }
 
         #[test]
@@ -15358,6 +15970,18 @@ mod directory_sync {
             }
 
             #[test]
+            fn r1_a_row_with_a_key_of_no_byte_is_read() {
+                let dir = closed_store("rows-no-key");
+                let set = connect(&dir).execute("UPDATE record SET key = x''", []);
+                assert_eq!(set, Ok(1), "one row");
+                raise(held(&dir));
+                let older = Files::of(&dir);
+                raise(connect(&dir));
+                assert_eq!(unindexed(&main_of(&dir), &older.log), ROWS, "a row ahead");
+                remove(&dir);
+            }
+
+            #[test]
             fn r7_a_store_of_another_page_size_is_not_told() {
                 let dir = wide_store(8_192);
                 raise(held(&dir));
@@ -15563,6 +16187,33 @@ mod directory_sync {
                     let read = counts(&main, &files.log);
                     assert_eq!((read.found, read.ahead), (leaf.len(), 0), "{place}");
                     assert_eq!(unindexed(&main, &files.log), None, "{place}");
+                }
+            }
+
+            #[test]
+            fn r8_a_rowid_in_two_leaf_images_at_one_version_takes_the_row_of_the_lower_page() {
+                let dir = closed_store("rows-twice-at-one-version");
+                raise(held(&dir));
+                let mut files = Files::of(&dir);
+                raise(connect(&dir));
+                let newer = main_of(&dir);
+                remove(&dir);
+                assert_eq!(frames(&files), 1, "the leaf's one image");
+                files.log.extend_from_within(frame(0)..frame(1));
+                let first = page_of(&files, 0);
+                let leaf = &mut files.log[frame(1) + 24..];
+                let row = payload_of(leaf, 0);
+                let key = row + usize::from(leaf[row]) + 1;
+                leaf[key] ^= 1;
+                for (second, expected) in [(first + 1, (1, 1)), (first - 1, (0, 0))] {
+                    files.log[frame(1)..frame(1) + 4].copy_from_slice(&second.to_be_bytes());
+                    files.seal(1, 0);
+                    let read = counts(&newer, &files.log);
+                    assert_eq!(
+                        (read.found, read.ahead),
+                        expected,
+                        "frame pages: {first}, {second}"
+                    );
                 }
             }
 
@@ -15781,6 +16432,77 @@ mod directory_sync {
                     let read = read_held(&held[0], &held[1], &main);
                     let of_three = format!("{copied} copied of 3 frames");
                     assert_eq!((read, read_pair(&main)), (answer, None), "{of_three}");
+                    remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a26_the_word_of_an_unsynced_copy_leaves_index_no_frame_and_needs_every_counted_one()
+            {
+                use crate::HeldRead::{Mismatch, ShortIndex, Silent};
+
+                let (first, passed) = lives(3, Second::Passes);
+                let (older, grown) = older_main();
+                let (before, anew) = lives(4, Second::PassesAndCommits);
+                let beside = |main: &[u8], of: &Files, frames: usize| {
+                    let mut files = of.clone();
+                    files.main = main.to_vec();
+                    files.log.truncate(files.frame(frames).0.min(of.log.len()));
+                    files
+                };
+                let mut other = beside(&passed.main, &passed, 2);
+                for at in [32, 80] {
+                    other.index[at] ^= 1;
+                }
+                let mut apart = beside(&passed.main, &passed, 2);
+                apart.index[48] ^= 1;
+                let mut more = passed.clone();
+                more.count(4);
+                let [index, cover, tail] =
+                    ["index", "cover", "tail"].map(|word| Some(Mismatch(word)));
+                let (silent, short) = (Some(Silent), Some(ShortIndex));
+                let rows = [
+                    (beside(&first.main, &passed, 3), index, silent),
+                    (beside(&passed.main, &passed, 3), silent, silent),
+                    (beside(&passed.main, &passed, 2), short, short),
+                    (more, None, short),
+                    (beside(&first.main, &passed, 2), short, short),
+                    (beside(&older, &grown, 99), cover, cover),
+                    (beside(&before.main, &anew, 99), tail, tail),
+                    (other, silent, silent),
+                    (apart, silent, silent),
+                ];
+                for (at, (files, unset, set)) in rows.into_iter().enumerate() {
+                    for (word, answer) in [(0, unset), (1, set), (u32::MAX, set)] {
+                        let mut index = files.index.clone();
+                        index[132..136].copy_from_slice(&word.to_ne_bytes());
+                        let dir = image(&files.main, &files.log, &index);
+                        let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                        let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                        let read = read_held(&held[0], &held[1], &main);
+                        assert_eq!(read, answer, "row {at} at the word {word}");
+                        let named = answer.and_then(crate::HeldRead::word);
+                        assert_eq!(read_pair(&main), named, "row {at} at the word {word}");
+                        fs::remove_file(&log).expect("take the log away");
+                        assert_eq!(read_pair(&main), None, "row {at}: beside no log");
+                        remove(&dir);
+                    }
+                }
+            }
+
+            #[test]
+            fn a_held_pair_is_judged_at_a_page_of_512_bytes_and_at_no_smaller_or_uneven_one() {
+                let silent = Some(crate::HeldRead::Silent);
+                for (size, answer) in [(512_u16, silent), (256, None), (1_536, None)] {
+                    let (mut main, mut log) = ([0; 1_536], [0; 32]);
+                    main[16..18].copy_from_slice(&size.to_be_bytes());
+                    log[..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+                    log[8..12].copy_from_slice(&u32::from(size).to_be_bytes());
+                    let dir = image(&main, &log, &[]);
+                    let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                    let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                    let read = read_held(&held[0], &held[1], &main);
+                    assert_eq!(read, answer, "a page of {size} bytes");
                     remove(&dir);
                 }
             }

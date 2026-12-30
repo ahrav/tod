@@ -14,6 +14,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::{log_entry, sidecar};
 use crate::root::SyncDir;
+use crate::slices::{AGAIN, LONG};
 use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
@@ -34,12 +35,14 @@ const BEHIND: &str = "find no whole commit behind a frame that fails";
 pub(crate) const FIRST_USE: [&str; 5] = [EMPTY, LOG_SYNC, COMPARE, FIRST_BLOCK, BEHIND];
 const NOT_AS_WRITTEN: &str = "the first block of this compartment's log does not stand as it was written; copy the data directory aside with the service stopped and run no word on this root";
 const LATER_COMMIT: &str = "whole commits stand in this compartment's log behind a frame that fails; copy the data directory aside with the service stopped and run no word on this root";
-const COPY: &str = "copy the compartment's log";
-const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+pub(crate) const COPY: &str = "copy the compartment's log";
+pub(crate) const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 /// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
+/// `PUT_OFF` limits how long `copy` can defer a due pass after the handle's `noted` instant.
+const PUT_OFF: Duration = Duration::from_millis(250);
 /// The page size in whose frames a handle counts its threshold.
 const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
@@ -64,7 +67,7 @@ pub(crate) fn poll(connection: &mut Connection, wait: Duration) -> rusqlite::Res
 }
 
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
-const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+pub(crate) const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const PIECE: usize = 1 << 20;
 const ZERO_RUN: usize = PIECE / 4_096;
 
@@ -124,12 +127,14 @@ impl FsBlobStore {
         compartment: CompartmentId,
         rows: &[(ContentHash, &[u8])],
     ) -> Result<(), Failure> {
-        let (threshold, bound) = (state.threshold, state.bound);
+        let (threshold, bound, noted) = (state.threshold, state.bound, state.noted);
         if self.opened(state, compartment)?.is_none() {
             self.build(compartment)?;
+            self.opened(state, compartment)?;
         }
-        let entry = self
-            .opened(state, compartment)?
+        let (open, pass_held) = (&mut state.open, &mut state.pass_held);
+        let entry = open
+            .get_mut(&compartment)
             .ok_or_else(|| Fault::other("find the built compartment's file").usable())?;
         if !entry.synced {
             self.sync_root()
@@ -152,11 +157,18 @@ impl FsBlobStore {
             return Ok(());
         }
         let length = entry.share.as_ref().map_or(0, |share| share.log_length());
-        if length >= bound {
+        let cut = bound + u64::from(entry.catching_up) * (bound / 4 * 3);
+        if length >= cut {
+            entry.named = None;
+            entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
-                Ok(Pass::Whole(..)) => {}
-                Ok(Pass::Held) => return Err(busy(COPY).usable()),
+                Ok(Pass::Whole(..)) => entry.catching_up = false,
+                Ok(Pass::Held) => {
+                    pass_held.insert(compartment);
+                    return Err(busy(COPY).usable());
+                }
                 Err(error) if busy_class(&error) => {
+                    pass_held.insert(compartment);
                     return Err(Fault::engine(COPY, &error).usable());
                 }
                 Err(error) => {
@@ -192,6 +204,7 @@ impl FsBlobStore {
                 }
             }
         }
+        self.intact(entry)?;
         connection.execute_batch("COMMIT").map_err(|error| {
             Fault::engine(COMMIT, &error).quarantine(PortErrorKind::OutcomeUnknown)
         })?;
@@ -199,14 +212,35 @@ impl FsBlobStore {
             return Err(Fault::other(COMMIT).quarantine(PortErrorKind::OutcomeUnknown));
         }
         drop(guard);
+        pass_held.remove(&compartment);
         let payload = unstored.iter().fold(0_u64, |sum, (_, bytes)| {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
-        if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
-            let pass_at = entry.pass_at(threshold);
-            let connection = &mut entry.connection;
-            let copied = copy(connection, pass_at, entry.wait);
-            copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
+        let ended = entry.slices.is_some();
+        if (ended && self.slice(entry)?) || self.pieces_left(entry) {
+            return Ok(());
+        }
+        let full = self.durability == Durability::Full;
+        let standing = if length < cut { length } else { 0 };
+        let half = full && standing >= bound.div_ceil(2);
+        let statement = if half { TRUNCATE } else { FULL };
+        if ended || length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let pass_at = if ended { 0 } else { entry.pass_at(threshold) };
+            let long = full.then_some(if ended { AGAIN } else { LONG });
+            let age = |at| (self.clock)().saturating_duration_since(at);
+            let put_off = || !ended && !half && noted.is_some_and(|at| age(at) < PUT_OFF);
+            let long_due = |entry: &mut Compartment, long| {
+                let (connection, own) = (&mut entry.connection, entry.wait);
+                copy(connection, pass_at, long, statement, own, put_off)
+                    .map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))
+            };
+            if long_due(entry, long)? && !self.copy_unsynced(entry)? {
+                long_due(entry, None)?;
+            }
+            if entry.catching_up && entry.slices.is_none() {
+                let counts = answer(&entry.connection, NOOP);
+                entry.catching_up = !matches!(counts, Ok((0, log, mark)) if log == mark);
+            }
         }
         Ok(())
     }
@@ -226,24 +260,50 @@ impl FsBlobStore {
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+        let index = Compartment::unmarked;
         let step = if held {
-            let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
-            rewrite(&entry.connection, &log, index, Some(sync), failed)
-                .and_then(|()| empty(&mut entry.connection, entry.wait))
+            let ahead = index(entry);
+            if !matches!(ahead, Ok(Some(_))) {
+                entry.hold();
+            }
+            let again = |ahead: Option<[u8; 100]>| {
+                let header = ahead.and_then(|_| entry.header())?;
+                header.first_chunk().copied()
+            };
+            ahead
+                .and_then(|ahead| {
+                    rewrite(&entry.connection, &log, || again(ahead), Some(sync), failed)
+                })
+                .and_then(|uncopied| match index(entry)? {
+                    None => Err(busy(EMPTY).usable()),
+                    Some(_) if uncopied < LONG => {
+                        empty(&mut entry.connection, entry.wait).map(|()| false)
+                    }
+                    Some(_) if entry.connection.is_autocommit() => Ok(true),
+                    Some(_) => {
+                        let mut locked = busy(EMPTY);
+                        locked.code = ffi::SQLITE_LOCKED;
+                        Err(locked.usable())
+                    }
+                })
         } else {
-            Ok(())
+            Ok(false)
         };
-        let step = step.and_then(|()| sync(&log).map_err(failed));
+        let step = step.and_then(|long| sync(&log).map(|()| long).map_err(failed));
+        if held && step.is_err() && !matches!(index(entry), Ok(Some(_))) {
+            entry.hold();
+        }
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
-        step?;
+        let long = step?;
         if let Some(close) = entry.close {
             let restored = entry
                 .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
             restored.map_err(|error| write_failure(EMPTY, &error, false))?;
         }
+        entry.catching_up = long;
         entry.used = true;
         Ok(())
     }
@@ -260,21 +320,35 @@ impl FsBlobStore {
         if log.read_at(&mut [0; 1], 0).map_err(failed)? == 0 {
             return (self.sync)(&log).map_err(failed);
         }
-        let index = || entry.share.as_ref()?.header(&sidecar(&path, "-shm"));
-        let step = rewrite(&entry.connection, &log, index, None, failed);
+        let ahead = entry.unmarked()?;
+        let again = || ahead.and_then(|_| entry.header())?.first_chunk().copied();
+        let step = rewrite(&entry.connection, &log, again, None, failed);
+        let step = step.and_then(|_| entry.unmarked()?.ok_or_else(|| busy(EMPTY).usable()));
         if step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
-        step
+        step.map(drop)
     }
 }
 
 impl Compartment {
     /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
-    /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
-    /// row is not busy and the log holds at least this many frames and more frames than the mark.
+    /// the file's page size.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
+    }
+
+    fn unmarked(&self) -> Result<Option<[u8; 100]>, Failure> {
+        match self.header() {
+            Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
+            index => Ok(index.and_then(|index| index.first_chunk().copied())),
+        }
+    }
+
+    fn hold(&mut self) {
+        let setting = self.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
+        self.close = self.close.or(setting.ok());
+        drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
     }
 }
 
@@ -323,38 +397,49 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
     )
 }
 
-/// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
+/// `pass_at` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
 fn copy(
     connection: &mut Connection,
-    threshold: u64,
+    pass_at: u64,
+    long: Option<i64>,
+    statement: &str,
     own: Option<Duration>,
-) -> rusqlite::Result<()> {
+    put_off: impl FnOnce() -> bool,
+) -> rusqlite::Result<bool> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
-            pass(connection, FULL, false, own).map(drop)
+        Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off() => {
+            if long.is_some_and(|long| frames - mark >= long) {
+                return Ok(true);
+            }
+            pass(connection, statement, false, own).map(drop)
         }
         reading => reading.map(drop),
     };
-    copied.or_else(|error| {
+    copied.map(|()| false).or_else(|error| {
         if busy_class(&error) {
-            Ok(())
+            Ok(false)
         } else {
             Err(error)
         }
     })
 }
 
-fn busy_class(error: &rusqlite::Error) -> bool {
+/// `is_long` treats the log as long when `answer(connection, NOOP)` returns an error or a nonzero status.
+pub(crate) fn is_long(connection: &Connection) -> bool {
+    !matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark < LONG)
+}
+
+pub(crate) fn busy_class(error: &rusqlite::Error) -> bool {
     ErrorClass::of_code(extended_code(error)) == ErrorClass::Busy
 }
 
-enum Pass {
+pub(crate) enum Pass {
     Whole(i64, i64),
     Held,
 }
 
 /// A non-busy `statement` error takes precedence over an error restoring or reading back the busy timeout.
-fn pass(
+pub(crate) fn pass(
     connection: &mut Connection,
     statement: &str,
     patient: bool,
@@ -453,7 +538,7 @@ fn rewrite(
     index: impl FnOnce() -> Option<[u8; 100]>,
     back: Option<SyncDir<'_>>,
     failed: impl Fn(std::io::Error) -> Failure,
-) -> Result<(), Failure> {
+) -> Result<i64, Failure> {
     let engine = |error: rusqlite::Error| {
         if busy_class(&error) {
             drop(connection.release_memory());
@@ -469,12 +554,17 @@ fn rewrite(
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
+    let index = index();
+    let uncopied = index.map_or(0, |index| {
+        let count = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks().0[at / 4]));
+        count(16) - count(96)
+    });
     let written = match back {
-        Some(sync) => compare(log, index(), page, sync, &failed),
-        None => prefix(log, index(), page, |_, _| Ok(()), &failed).map(drop),
+        Some(sync) => compare(log, index, page, sync, &failed),
+        None => prefix(log, index, page, |_, _| Ok(()), &failed).map(drop),
     };
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
-    written.and(rolled)
+    written.and(rolled).map(|()| uncopied)
 }
 
 /// `compare` refuses at `COMPARE` where `index` is `None`, the index header's two copies differ, its `isInit` byte
@@ -488,7 +578,7 @@ fn rewrite(
 /// `write_all_at`. After `whole_header` accepts `head`, `compare` returns `Ok(())` before `later_commit` if
 /// `admitted == 0` and either `same_salts` is false or `magic` differs from `0x377f_0682`.
 /// For any `admitted` value, `compare` checks `not_as_written` after validating `head` and before `later_commit`.
-pub(crate) fn compare<L: FileExt + Borrow<File>>(
+pub(crate) fn compare<L: Log + Borrow<File>>(
     log: &L,
     index: Option<[u8; 100]>,
     page: u32,
@@ -502,7 +592,7 @@ pub(crate) fn compare<L: FileExt + Borrow<File>>(
     Ok(())
 }
 
-fn prefix<L: FileExt + Borrow<File>>(
+fn prefix<L: Log + Borrow<File>>(
     log: &L,
     index: Option<[u8; 100]>,
     page: u32,
@@ -588,7 +678,7 @@ enum OnMark {
     LaterCommit,
 }
 
-/// `later_commit` reads the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
+/// `later_commit` judges the whole frames of `behind` and returns true when a chained frame has a nonzero commit mark
 /// in bytes 4 through 7 after the most recent failing frame's own commit has ended. That commit ends at the failing
 /// frame where it holds a mark, and otherwise at the first chained mark behind it.
 ///
@@ -599,9 +689,13 @@ enum OnMark {
 /// of three seeds continued over it. The third seed chains a frame behind two adjacent frames with damaged stored
 /// checksums.
 ///
-/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md`.
+/// After a zero piece, `later_commit` resumes at the offset returned by `next_piece` and can skip whole pieces within a
+/// file-system-reported hole.
+///
+/// See `docs/decisions/588-a-compartment-s-first-use-refuses-a-log-with-a-later-put-beh.md` and
+/// `docs/decisions/657-an-open-of-each-store-passes-a-hole-of-its-log-by-the-file-s.md`.
 pub(crate) fn later_commit(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: usize,
     head: &[u8; 32],
@@ -613,7 +707,8 @@ pub(crate) fn later_commit(
     let mut buffer = vec![0; piece];
     let mut held = [sum; 3];
     let mut on_mark = OnMark::Ignore;
-    for at in behind.clone().step_by(piece) {
+    let (blank, mut at) = (vec![0; piece], behind.start);
+    while at + frame as u64 <= behind.end {
         let left = usize::try_from(behind.end - at).map_or(piece, |left| left.min(piece));
         let read = &mut buffer[..left / frame * frame];
         log.read_exact_at(read, at)?;
@@ -641,6 +736,10 @@ pub(crate) fn later_commit(
                 _ => {}
             }
         }
+        at += piece as u64;
+        if piece / frame >= 3 && *read == blank[..read.len()] {
+            at = next_piece(log, at, behind.end, piece as u64);
+        }
     }
     Ok(false)
 }
@@ -649,13 +748,51 @@ fn frame_sum(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
     checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
 }
 
+/// `next_data` returns the first data offset at or after the requested offset, or `Errno::NXIO` if the search reaches
+/// EOF. When the default `next_data` returns `Errno::NOSYS`, `next_piece` returns the offset `next`.
+/// When `next_data` returns an offset, `read_at` must return zeros from the requested offset up to the returned offset.
+/// When `next_data` returns `Errno::NXIO`, `read_at` must return zeros from the requested offset to EOF.
+/// For `File`, `next_data` relies on the file system's report of holes, and its `seek` moves the file position that
+/// `try_clone` handles share. `past_zeros` and `later_commit` read at explicit offsets.
+pub(crate) trait Log: FileExt {
+    fn next_data(&self, _: u64) -> rustix::io::Result<u64> {
+        Err(rustix::io::Errno::NOSYS)
+    }
+}
+
+impl Log for File {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
+    fn next_data(&self, from: u64) -> rustix::io::Result<u64> {
+        rustix::fs::seek(self, rustix::fs::SeekFrom::Data(from))
+    }
+}
+
+/// When `next_data(next)` finds data before `end`, `next_piece` returns the start of the piece containing that data.
+/// Piece boundaries occur every `each` bytes starting at `next`. If that data starts at or after `end`, or `next_data`
+/// returns `Errno::NXIO`, `next_piece` returns `end`. After any other error, it returns `next`.
+fn next_piece(log: &impl Log, next: u64, end: u64, each: u64) -> u64 {
+    match log.next_data(next) {
+        Ok(data) if data < end => next + data.saturating_sub(next) / each * each,
+        Ok(_) | Err(rustix::io::Errno::NXIO) => end,
+        Err(_) => next,
+    }
+}
+
 /// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
 /// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
 /// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
 /// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
 /// next nonzero byte. If the remaining bytes are all zero, the scan ends.
 pub(crate) fn not_as_written(
-    log: &impl FileExt,
+    log: &impl Log,
     behind: Range<u64>,
     frame: usize,
     header: &[u8; 32],
@@ -690,10 +827,11 @@ pub(crate) fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
-fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+pub(crate) fn past_zeros(log: &impl Log, within: Range<u64>) -> std::io::Result<u64> {
     let mut piece = vec![0; PIECE];
-    let blank = piece.clone();
-    for at in within.clone().step_by(PIECE) {
+    let (blank, mut at) = (piece.clone(), within.start);
+    while at < within.end {
         let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
         let read = &mut piece[..left];
         log.read_exact_at(read, at)?;
@@ -701,6 +839,7 @@ fn past_zeros(log: &impl FileExt, within: Range<u64>) -> std::io::Result<u64> {
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
+        at = next_piece(log, at + PIECE as u64, within.end, PIECE as u64);
     }
     Ok(within.end)
 }

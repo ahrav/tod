@@ -75,7 +75,7 @@ pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceC
     read_root_of(store, of).ok().flatten()
 }
 
-fn read_root_of(
+pub(super) fn read_root_of(
     store: &dyn RecordStore,
     of: &SourceId,
 ) -> Result<Option<(SourceCursor, Scope)>, PortError> {
@@ -96,6 +96,19 @@ fn read_root_of(
         && scope.is_well_formed()
         && scope.parent.is_none();
     Ok(root.then_some((cursor, scope)))
+}
+
+pub(super) fn scope_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(of.clone())).ok()??;
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        return None;
+    };
+    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
+    let Record::Scope(scope) = scope.into_record() else {
+        return None;
+    };
+    let own = scope.id == cursor.scope && scope.id != ScopeId::STORE && scope.is_well_formed();
+    own.then_some((cursor, scope))
 }
 
 pub(super) fn check_cursor(spool: &Path, cursor: Position, last: Position) -> Result<(), Refusal> {
@@ -549,6 +562,29 @@ pub fn judge(
     judge_with(data, uid, store_clock, lease, fns, open_stores, |_| Ok(()))
 }
 
+/// `judge_as_found` preserves the record store's form level.
+///
+/// # Errors
+///
+/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_held_as_found_on` returns an error.
+pub fn judge_as_found(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Refusal> {
+    judge_with(
+        data,
+        uid,
+        store_clock,
+        lease,
+        fns,
+        stores::open_held_as_found_on,
+        |_| Ok(()),
+    )
+}
+
 /// `judge_with` passes the pinned descriptor path to `repair` and opens the destination on that path only if
 /// `repair` succeeds.
 fn judge_with(
@@ -626,9 +662,12 @@ pub(super) fn first_steps(
     }
     // Closing a descriptor drops the process's record locks on that file, so `read_named_blocks` runs before
     // `open_stores`.
-    stores::read_named_blocks(&advised, fns.read_range);
+    let named = stores::read_named_blocks(&advised, fns.read_range);
     let opened =
         open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
+    for (main, pieces) in named {
+        opened.blobs.read_behind_puts(main, pieces, fns.read_range);
+    }
     if let Some(fault) = opened.blobs.root_fault() {
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));

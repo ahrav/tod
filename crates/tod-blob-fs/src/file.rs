@@ -133,7 +133,10 @@ impl FsBlobStore {
     /// durability section states. A connection that the store did not open or adopt, another program's or a
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and
     /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
-    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
+    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. The caller
+    /// closes its own connections on a compartment's file before a [`Durability::Full`] handle opens it: `beside_another`
+    /// counts `Share` values, so a handle can close with an unsynced copy while such a connection stands, and that
+    /// connection's next commit can restart the log before any sync covers the copied pages. A
     /// restore copies one snapshot into a new directory, places the marker last and must close every
     /// descriptor it opened on a restored file before any
     /// connection opens that file; under `Full` it syncs the restored files, any
@@ -310,9 +313,14 @@ impl FsBlobStore {
         state.open.insert(
             compartment,
             Compartment {
+                slices: None,
+                named: state.named.remove(&self.path(compartment)),
+                durability: self.durability,
+                path: self.path(compartment),
                 connection,
                 synced: false,
                 used: false,
+                catching_up: false,
                 page,
                 close: deferred.then_some(close),
                 wait: saved.is_none().then_some(BUSY_TIMEOUT),
@@ -831,6 +839,9 @@ pub(crate) fn strays(
     STRAYS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `WORD` locates a native-endian `u32` at a byte offset in the index.
+const WORD: u64 = 132;
+
 pub(crate) struct Index {
     pub(crate) file: (u64, u64),
     pub(crate) shares: usize,
@@ -844,7 +855,7 @@ pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
 
 /// Dropping the last `Share` removes the file's `INDEXES` entry and closes its descriptor under the list's lock.
 /// Each `Share` owns its optional log descriptor and closes it on drop.
-pub(crate) struct Share((u64, u64), pub(crate) Option<File>);
+pub(crate) struct Share((u64, u64), pub(crate) Option<File>, pub(crate) Option<File>);
 
 impl Share {
     pub(crate) fn take(file: &Metadata) -> Self {
@@ -859,7 +870,7 @@ impl Share {
                 retired: Vec::new(),
             }),
         }
-        Self(key, None)
+        Self(key, None, None)
     }
 
     /// `log_length` returns 0 where the share holds no log or the seek fails.
@@ -868,11 +879,16 @@ impl Share {
         end.and_then(Result::ok).unwrap_or(0)
     }
 
+    pub(crate) fn beside_another(&self) -> bool {
+        let another = |index: &Index| index.file == self.0 && index.shares > 1;
+        indexes().iter().any(another)
+    }
+
     /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached
     /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
     /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
     /// `STRAYS` and returns `None`.
-    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
+    pub(crate) fn header(&self, index: &Path) -> Option<[u8; 136]> {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
         let named = fs::symlink_metadata(index).ok();
@@ -882,7 +898,9 @@ impl Share {
             .as_ref()
             .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
-            let opened = File::open(index).ok()?;
+            let mut options = File::options();
+            let options = options.read(true).write(true).custom_flags(READ_FLAGS);
+            let opened = options.open(index).ok()?;
             let found = opened.metadata().ok();
             if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
                 strays(&mut list).push(opened);
@@ -890,10 +908,41 @@ impl Share {
             }
             entry.retired.extend(entry.descriptor.replace(opened));
         }
-        let mut header = [0; 100];
+        let mut header = [0; 136];
         let descriptor = entry.descriptor.as_ref()?;
         descriptor.read_exact_at(&mut header, 0).ok()?;
         Some(header)
+    }
+
+    pub(crate) fn set_word(&self, index: &Path, word: u32) -> Option<()> {
+        self.header(index)?;
+        let list = indexes();
+        let entry = list.iter().find(|entry| entry.file == self.0)?;
+        let held = entry.descriptor.as_ref()?;
+        let mut stands = [0; 4];
+        held.read_exact_at(&mut stands, WORD).ok()?;
+        if word > 0 && stands != [0; 4] {
+            return None;
+        }
+        held.write_all_at(&word.to_ne_bytes(), WORD).ok()?;
+        held.read_exact_at(&mut stands, WORD).ok()?;
+        (stands == word.to_ne_bytes()).then_some(())
+    }
+
+    pub(crate) fn main(&mut self, path: &Path) -> Option<()> {
+        let same = |found: &Metadata| (found.dev(), found.ino()) == self.0;
+        fs::symlink_metadata(path).ok().filter(same)?;
+        if self.2.is_none() {
+            let mut options = File::options();
+            let options = options.read(true).custom_flags(READ_FLAGS);
+            let opened = options.open(path).ok()?;
+            if opened.metadata().ok().filter(same).is_none() {
+                strays(&mut indexes()).push(opened);
+                return None;
+            }
+            self.2 = Some(opened);
+        }
+        Some(())
     }
 }
 
@@ -901,6 +950,8 @@ impl Drop for Share {
     fn drop(&mut self) {
         let mut list = indexes();
         if let Some(at) = list.iter().position(|index| index.file == self.0) {
+            // Closing the main file's descriptor here could release the process's POSIX locks on that file.
+            list[at].retired.extend(self.2.take());
             list[at].shares -= 1;
             if list[at].shares == 0 {
                 drop(list.swap_remove(at));

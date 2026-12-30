@@ -1267,7 +1267,13 @@ impl IntakeSpool {
         })
     }
 
-    /// `last` returns the source's last position, B for a source with no append.
+    /// Returns the position before the first delivery of every source in this spool.
+    #[must_use]
+    pub const fn base_position(&self) -> Position {
+        Position::new(self.base.unsigned_abs()).expect("the spool base is positive")
+    }
+
+    /// `last` returns the source's last position, or [`Self::base_position`] if the source has never appended.
     ///
     /// # Errors
     ///
@@ -1691,7 +1697,7 @@ fn run_checkpoint(
     let interrupt = connection.get_interrupt_handle();
     let started = std::time::Instant::now();
     let handler = move |_| {
-        if patient && started.elapsed() < wait {
+        if patient && remains(started.elapsed(), wait) {
             std::thread::sleep(STEP);
             return true;
         }
@@ -2080,14 +2086,19 @@ fn not_as_written(
 
 /// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
 /// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+/// When `seek` finds data at or beyond the range end, `past_zeros` stops. `walk` rounds the data offset down to a piece
+/// boundary and can read one more zero piece if that boundary falls inside the range.
 fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
     #[cfg(not(test))]
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
-    use tests::recorded::FileExt;
+    use tests::recorded::{FileExt, unnoted::seek};
     let mut piece = vec![0; PIECE];
-    let blank = piece.clone();
-    for at in within.clone().step_by(PIECE) {
+    let (blank, each, mut at) = (piece.clone(), PIECE as u64, within.start);
+    while at < within.end {
         let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
         let read = &mut piece[..left];
         log.read_exact_at(read, at)?;
@@ -2095,6 +2106,12 @@ fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> 
             let zeros = read.iter().take_while(|byte| **byte == 0).count();
             return Ok(at + zeros as u64);
         }
+        at += each;
+        at = match seek(log, rustix::fs::SeekFrom::Data(at)) {
+            Ok(data) if data < within.end => at + data.saturating_sub(at) / each * each,
+            Ok(_) | Err(rustix::io::Errno::NXIO) => within.end,
+            Err(_) => at,
+        };
     }
     Ok(within.end)
 }
@@ -2166,7 +2183,7 @@ fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, F
         _ if share.is_some_and(|share| share.hold() != Hold::Open) => Err(held()),
         None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
-                Err(error) if busy(&error) && started.elapsed() < timeout => {
+                Err(error) if busy(&error) && remains(started.elapsed(), timeout) => {
                     std::thread::sleep(STEP);
                 }
                 begun => break begun,
@@ -2746,7 +2763,11 @@ fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -
         return false;
     }
     sleep(RETRY.min(remaining));
-    elapsed() < BUSY_TIMEOUT
+    remains(elapsed(), BUSY_TIMEOUT)
+}
+
+fn remains(elapsed: Duration, wait: Duration) -> bool {
+    elapsed < wait
 }
 
 fn gate(dir: &Path) -> Option<File> {

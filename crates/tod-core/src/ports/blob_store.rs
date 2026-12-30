@@ -466,6 +466,7 @@ mod tests {
     use crate::port_error::PortErrorKind;
 
     /// `Recorded` exposes the default `put_batch` call order by recording every `put`, failed attempts included.
+    /// `Recorded` uses the default [`BlobStore::get_within`] implementation.
     #[derive(Default)]
     struct Recorded {
         inner: InMemoryBlobStore,
@@ -566,6 +567,20 @@ mod tests {
                     "{kind:?}: the payloads ahead of the failed put stay stored, and no other"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_default_bounded_read_gives_the_bytes_from_a_bound_of_their_length_on() {
+        let (store, at) = (Recorded::default(), home());
+        let hash = store.put(at, b"four").expect("put answers");
+        let within = || BoundedBlob::Within(b"four".to_vec());
+        for (bound, answer) in [(3, BoundedBlob::Longer(4)), (4, within()), (5, within())] {
+            assert_eq!(
+                store.get_within(at, &hash, bound),
+                Ok(answer),
+                "the trait's default body reads four bytes within {bound}"
+            );
         }
     }
 }

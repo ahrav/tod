@@ -139,12 +139,13 @@ were read at `42252c27a131`: the `Display` of `stores::Error`, `crates/tod/src/s
 
 In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. No act of this page
 asks for one of them here. Their forms are those of check 3 of step 5, of step 6 and of `the-replacement-word.md`, with
-the earlier build's `tod`:
+the earlier build's `tod`. The first four stand here as those pages have them now, and the second play typed them without
+the guard, with `"$data"`:
 
-    env -u TOD_FRONT_FOR tod status "$data"
-    env -u TOD_FRONT_FOR tod pause "$data"
-    env -u TOD_FRONT_FOR tod resume "$data"
-    env -u TOD_FRONT_FOR tod cancel "$data" <task id of 32 lowercase hexadecimal digits>
+    env -u TOD_FRONT_FOR tod status "${data:?}"
+    env -u TOD_FRONT_FOR tod pause "${data:?}"
+    env -u TOD_FRONT_FOR tod resume "${data:?}"
+    env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id of 32 lowercase hexadecimal digits>
     tod replace-spool "$data"
 
 Behind any of the three lines stop the unit by step 1. Then take point 5 again where the new build is to run, or point 7
@@ -210,7 +211,9 @@ printed. The text marks what it took from this play as "second play". A row is o
   build's word printed `store form_level=2 layout=4`, check 1 printed `ok`, and the start read healthy twice. Of the keys
   answered 202 ahead of the copy, 1,200 of 1,200 and 1,425 of 1,425 were handled once. Of those answered behind it, 400
   of 400 and 1,000 of 1,000 were absent. One probe beside the acts said again the cancel that point 6 had refused: it
-  ended at status 1 with `tod cancel: <id>: no task stands at the id`, the end at which step 6 keeps the unit stopped.
+  ended at status 1 with `tod cancel: <id>: no task stands at the id`. By the arrival's time step 6 reads that line as a
+  good end where the arrival came behind the copy, with the checks that it names there, and else as the end at which the
+  unit stays stopped.
 - **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
   rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
 

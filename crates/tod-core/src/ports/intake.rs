@@ -261,6 +261,8 @@ impl Intake for InMemoryIntake {
 /// adapter passes a fresh `run` for each call. `conformance` panics on the first failed assertion about `read`, `ack` or
 /// `last`. [`Intake`] states the rules of `read` and `ack`;
 /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` states those of `last`.
+/// Before it calls `intake` or `push`, `conformance` compares the IDs of the first five arrivals it built with their
+/// expected draws from `run`. A mismatch makes `conformance` panic.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
@@ -293,6 +295,30 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     };
     let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
     let arrivals = [a1, a2, a3, a4, a5];
+    let draw = |n: u128| (u128::from(run) * 65_536 + n).to_be_bytes();
+    let empty_ids = (&[][..], None, None);
+    let expected = [
+        empty_ids,
+        empty_ids,
+        (&[1, 2], Some(3), Some(4)),
+        (&[5], Some(6), Some(7)),
+        empty_ids,
+    ];
+    for (arrival, (subjects, correlation, task)) in arrivals.iter().zip(expected) {
+        assert!(
+            arrival
+                .subjects()
+                .iter()
+                .map(|id| id.to_bytes())
+                .eq(subjects.iter().copied().map(draw)),
+            "the suite's arrival carries its subject draws"
+        );
+        assert_eq!(
+            arrival.correlation_id().map(|id| id.to_bytes()),
+            correlation.map(draw)
+        );
+        assert_eq!(arrival.task().map(|id| id.to_bytes()), task.map(draw));
+    }
     let n = arrivals.len();
     let empty = |source: &SourceId| {
         assert_eq!(

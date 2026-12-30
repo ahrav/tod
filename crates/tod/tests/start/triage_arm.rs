@@ -28,15 +28,14 @@ use crate::support::{self, Case, Log, START, StoreClock};
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
-/// The test binary runs the built `tod` only when the test variable is set and the first and fourth arguments are
-/// `peer` and `--inputs`, respectively. `become_tod` removes the unit options and their values that stand directly
-/// behind the inputs file.
 extern "C" fn become_tod() {
     let mut words: Vec<OsString> = std::env::args_os().skip(1).collect();
     let arm = [words.first(), words.get(3)];
     if arm == [Some(&"peer".into()), Some(&"--inputs".into())] {
         if std::env::var_os(VARIABLE).is_some_and(|value| value == "1") {
-            strip_unit(&mut words);
+            if cfg!(feature = "test-no-unit") {
+                strip_unit(&mut words);
+            }
             let _ = Command::new(TOD).args(words).exec();
         }
         exit(1);
@@ -86,7 +85,7 @@ fn arm(sessions: &Sessions) -> Child {
 
 fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let mut words = sessions.words(task());
-    let unit: &[&str] = if variable == Some("1") {
+    let unit: &[&str] = if cfg!(feature = "test-no-unit") && variable == Some("1") {
         &[]
     } else {
         &["--wrap", "/w", "--hide", "/h", "--cover", "/c"]
@@ -127,6 +126,7 @@ fn padded(len: u64) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn an_inputs_file_that_does_not_read_inside_its_bound_ends_the_run_with_no_step_and_the_word_host()
 {
     guarded("the built peer", || {
@@ -190,6 +190,7 @@ fn bundled() -> (WakeContext, Snapshot, OperationId) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_session_past_the_call_cap_ends_with_no_step_and_the_one_line_of_the_word_cut() {
     guarded("the built peer", || {
         let post = Act::Post {
@@ -217,6 +218,7 @@ fn a_session_past_the_call_cap_ends_with_no_step_and_the_one_line_of_the_word_cu
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_judgment_that_stands_unconfirmed_ends_the_run_with_no_step_and_the_word_host() {
     guarded("the built peer", || {
         let acts = [
@@ -255,7 +257,14 @@ fn the_triage_arm_starts_no_program_outside_a_unit_that_does_not_start_and_ends_
         let (context, inputs, _) = bundled();
         fs::write(file(&sessions), inputs.into_bytes()).expect("the inputs file");
         let place = sessions.settings.working.join(task().to_string());
-        for (variable, ran) in [(Some("1"), true), (None, false), (Some("0"), false)] {
+        for (variable, ran) in [
+            #[cfg(feature = "test-no-unit")]
+            (Some("1"), true),
+            #[cfg(not(feature = "test-no-unit"))]
+            (Some("1"), false),
+            (None, false),
+            (Some("0"), false),
+        ] {
             let mut peer = arm_under(&sessions, variable);
             assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
             reply(&mut peer, &RunReply::WakeContext(context.clone()));
@@ -335,8 +344,14 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         serve(&body, &words);
     }
     for (program, word, ran) in [
+        #[cfg(feature = "test-no-unit")]
         ("/nonexistent/program", "link", false),
+        #[cfg(feature = "test-no-unit")]
         ("/bin/sh {root}/program", "failed", true),
+        #[cfg(not(feature = "test-no-unit"))]
+        ("/nonexistent/program", "unit", false),
+        #[cfg(not(feature = "test-no-unit"))]
+        ("/bin/sh {root}/program", "unit", false),
     ] {
         served(BUNDLE, &[program], |root, errors, task, event| {
             assert_eq!(errors, line(task.id, word), "{program}");
@@ -365,6 +380,7 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_line_of_an_ending_with_no_step_names_the_task_of_the_inputs_file_under_another_context() {
     guarded("the built peer", || {
         let sessions = Sessions::new("arm-other-task", &[]);
