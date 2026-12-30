@@ -167,9 +167,14 @@ stands there.
   the file stands ahead of the clearing and the read's end behind it. The descriptor of the main file stands ahead of the
   copy.
 - 4,095 frames run a pass with its own sync and 4,096 a copy, and 1,023 and 1,024 likewise behind a round.
+- While slices are left, a put of 4,096 frames or more begins no second copy; the round's end does, under a note too.
+- A copy runs at `OFF`. A shorter pass, a round's last one and the cuts at the bound and from half on run at `FULL`.
 - The pass at the bound and a close each sync the main file with the word at 1, and the engine's call finds it at 0.
+- Behind a put whose COMMIT is refused the close still syncs the copy and clears the word first: at that put where its
+  ROLLBACK is refused too, and else at the handle's end.
 - A first use over the word answers `Unavailable` and changes no byte of the three files. It does so beside a peer that
   outlived the setter, behind a failed range, and on a connection adopted beside an empty log.
+- A handle refused over the word begins no transaction. Behind the setter's sync it reads, and its close copies again.
 - A held copy writes no page, behind a reader and beside a sibling of a shared cache, and a `NoSync` store makes none.
 - A failure of a range, of the sync at a slice, of the sync and of the clearing at the bound, of the copy, of the level's
   restore and of its read back, and of the clearing behind a slice each quarantine, and no later sync clears the word or
@@ -197,6 +202,10 @@ Five landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one trun
 the case lowers the bound to 1 byte. One reads that pass in the place of the full one. One sets its bound past twice the
 log's length. In `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` the file that stands in for an
 index takes 136 bytes of it in the place of 100, since the first use now needs a word that reads.
+
+A mutation run over the changed lines leaves three mutants, all of `sync_range` in `crates/tod-host-os/src/cache.rs`:
+two put `^` for one `|` between its three flags, each a bit of its own, and are equal builds, and the third answers
+`Ok(())` in the function for systems other than Linux, which a run on Linux does not build.
 
 ## The limits
 
