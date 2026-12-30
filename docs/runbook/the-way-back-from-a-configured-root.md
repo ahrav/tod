@@ -404,7 +404,10 @@ Behind the compare, and not before:
 7. A sender sends each event again by itself until it has read 202 or 400 (the same file), so also one that the
    configured root answered 503 or 403. Let a sender run again only where the deployment's record shows that it holds
    back the bodies that are not to be sent and those not yet decided. Every other sender stays stopped: hand it over.
-   A sender of `/v1/intake/<word>` posts to `/v1/intake` from here on: the standing root answers the other path 403.
+   A sender of `/v1/intake/<word>` posts to `/v1/intake` from here on: the standing root answers the other path 403. Where
+   that sender uses `tod carry`, the word then takes no path word, and its record is moved away by step 3 of
+   `the-carry-word.md`. The next pass sends every file that stands in the directory, so take each file that is not to be
+   sent out of it ahead of that move.
 
 Played, eight rows with a full drain. Without the compare 5 of 5 bodies held under `intake` had a task on neither root
 (four rows), and 3 of 3 bundles whose answer the sender had not read were handled twice (two rows). With it both counts

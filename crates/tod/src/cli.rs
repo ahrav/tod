@@ -6,7 +6,7 @@ use tod_core::records::{TaskId, Timestamp};
 
 use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
-use crate::triage::projects::named;
+use crate::triage::projects::{named, worded};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
@@ -18,7 +18,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
-    Carry(PathBuf),
+    Carry(PathBuf, Option<String>),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -125,7 +125,7 @@ pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as deci
 
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
 
-pub const CARRY_USAGE: &str = "usage: tod carry <directory>";
+pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -270,6 +270,8 @@ fn spend(args: &[OsString]) -> Option<Line> {
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 /// Malformed `spend` commands select `SPEND_USAGE`.
 /// Malformed `check` commands select `CHECK_USAGE`.
+/// `carry` requires a directory and accepts one optional path word matching `[a-z0-9-]{1,64}`. An invalid argument count
+/// or path word selects `CARRY_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let mut args: Vec<OsString> = args.into_iter().collect();
@@ -303,7 +305,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     }
     if args.first().is_some_and(|word| word == "carry") {
         return match &args[1..] {
-            [directory] => Ok(Line::Carry(directory.into())),
+            [directory] => Ok(Line::Carry(directory.into(), None)),
+            [directory, word] => {
+                let text = word.to_str().filter(|text| worded(text));
+                let text = text.ok_or(CARRY_USAGE)?;
+                Ok(Line::Carry(directory.into(), Some(text.to_owned())))
+            }
             _ => Err(CARRY_USAGE),
         };
     }
@@ -529,13 +536,28 @@ mod tests {
     #[test]
     fn the_word_carry_takes_one_directory() {
         use super::{CARRY_USAGE, Line, line};
+        use std::os::unix::ffi::OsStringExt;
 
-        let directory = PathBuf::from("d");
-        assert_eq!(line(args(&["carry", "d"])), Ok(Line::Carry(directory)));
-        for words in [args(&["carry"]), args(&["carry", "d", "x"])] {
-            assert_eq!(line(words.clone()), Err(CARRY_USAGE), "{words:?}");
+        let carried = |word: Option<&str>| Ok(Line::Carry("d".into(), word.map(str::to_owned)));
+        assert_eq!(line(args(&["carry", "d"])), carried(None));
+        let (longest, longer) = ("b".repeat(64), "b".repeat(65));
+        for word in ["x", "beta", "b-2", "-", "--help", &longest] {
+            assert_eq!(line(args(&["carry", "d", word])), carried(Some(word)));
         }
-        assert_eq!(CARRY_USAGE, "usage: tod carry <directory>");
+        for words in [
+            &["carry"][..],
+            &["carry", "d", &longer],
+            &["carry", "d", "Beta"],
+            &["carry", "d", "a/b"],
+            &["carry", "d", ""],
+            &["carry", "d", "beta", "beta"],
+        ] {
+            assert_eq!(line(args(words)), Err(CARRY_USAGE), "{words:?}");
+        }
+        let raw = OsString::from_vec(vec![b'b', 0xff]);
+        let words = args(&["carry", "d"]).into_iter().chain([raw]);
+        assert_eq!(line(words), Err(CARRY_USAGE), "a path word outside UTF-8");
+        assert_eq!(CARRY_USAGE, "usage: tod carry <directory> [<path word>]");
         assert_eq!(parse(args(&["carry", "d"])), Err(Usage));
     }
 
