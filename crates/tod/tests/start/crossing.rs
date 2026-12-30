@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use tod::link::stream::events;
 use tod_core::records::{EventStatus, TaskState};
 use tod_sim::bundle::Bundle;
@@ -40,12 +42,42 @@ fn program(root: &Path) -> String {
     format!("/bin/sh {} {port}", file.display())
 }
 
+fn covered(door: &Door, store: &StoreClock) -> Value {
+    const REST: Duration = Duration::from_secs(10);
+    const SHARE: u32 = 20;
+    let asked = Instant::now();
+    let first = door.reports();
+    let answered = Instant::now();
+    let lines = first["reports"].as_array().expect("a list").iter();
+    let facts = lines.map(|line| {
+        let key = &line["key"];
+        json!({ "key": key, "at_ms": START, "cost_billionths": null })
+    });
+    let facts: Value = facts.collect();
+    assert_eq!(first["facts"], facts, "a scan at the lines' own time");
+    store.advance(1);
+    let due = answered + REST.max((answered - asked) * SHARE);
+    loop {
+        let sent = Instant::now();
+        let later = door.reports();
+        if later != first {
+            assert_eq!(later["reports"], first["reports"], "the same lines");
+            return later;
+        }
+        assert!(
+            sent < due,
+            "no scan 10 s and twenty times its length behind the first: {later}"
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_its_cost() {
     let (case, clock) = (Case::new("start-crossing"), StoreClock::at(START));
     let (keys, read) = (support::keys(), Arc::new(Mutex::new(None)));
     let (client, reports) = (Client::new(&keys), Arc::clone(&read));
+    let store = clock.clone();
     let phases: Vec<Phase<'static>> = vec![
         Box::new(|door: &Door| {
             for body in [HELD, BUNDLE] {
@@ -53,7 +85,7 @@ fn a_posted_bundle_crosses_every_process_to_one_report_line_with_its_time_and_it
             }
         }),
         Box::new(move |door: &Door| {
-            *reports.lock().expect("the answer") = Some(door.reports());
+            *reports.lock().expect("the answer") = Some(covered(door, &store));
         }),
     ];
     let wait = configured::wait(&keys, phases);
@@ -119,11 +151,12 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
         Box::new(move |door: &Door| door.accept(envelope.as_bytes()))
     });
     let mut phases: Vec<_> = posts.collect();
+    let (case, clock) = (Case::new("start-two-failures"), StoreClock::at(START));
+    let store = clock.clone();
     phases.push(Box::new(move |door: &Door| {
-        *reports.lock().expect("the answer") = Some(door.reports());
+        *reports.lock().expect("the answer") = Some(covered(door, &store));
     }));
 
-    let (case, clock) = (Case::new("start-two-failures"), StoreClock::at(START));
     let keys = support::keys();
     let client = Client::new(&keys);
     let wait = configured::wait(&keys, phases);

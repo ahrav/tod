@@ -1,8 +1,9 @@
 //! The front's forwarder: the gateway calls it with a request that IAM admitted, and it sends that request to the host over TLS.
 //!
 //! It presents the front's client certificate and accepts a host whose certificate the run's root signed for the host's name. The caller's
-//! name is the one that the gateway's own context holds, and it reaches the host as the one line `x-tod-principal`. Of what the caller sent,
-//! the body alone goes on. A host that cannot be reached or proven gives the caller 502 with no body, and the log one line with the reason.
+//! name is the one that the gateway's own context holds, and it reaches the host as the one line `x-tod-principal`.
+//! The front forwards the caller's body and, for `GET /v1/reports`, the optional query parameters `limit` (one number) and `cursor` (one or three dot-separated numbers), and it returns an empty 502 response for an invalid reports query before connecting to the host.
+//! A host that cannot be reached or proven gives the caller 502 with no body, and the log one line with the reason.
 
 #![forbid(unsafe_code)]
 
@@ -385,8 +386,32 @@ fn target(name: &str, address: &str) -> Result<(ServerName<'static>, SocketAddr)
 struct Request<'a> {
     principal: &'a str,
     path: &'a str,
+    query: String,
     method: &'a str,
     body: Cow<'a, [u8]>,
+}
+
+fn number(text: &str) -> bool {
+    text.parse::<u64>()
+        .is_ok_and(|number| number.to_string() == text)
+}
+
+fn query(given: &Value) -> Result<String, Fault> {
+    let fault = "the gateway gives the query in no known form";
+    let mut text = String::new();
+    if given.is_null() {
+        return Ok(text);
+    }
+    for (name, value) in given.as_object().ok_or(fault)? {
+        let value = value.as_str().ok_or(fault)?;
+        match (name.as_str(), value.split('.').count()) {
+            ("limit", 1) | ("cursor", 1 | 3) if value.split('.').all(number) => {}
+            _ => return Err(fault.into()),
+        }
+        text += if text.is_empty() { "?" } else { "&" };
+        text += &format!("{name}={value}");
+    }
+    Ok(text)
 }
 
 fn request(event: &Value) -> Result<Request<'_>, Fault> {
@@ -398,6 +423,10 @@ fn request(event: &Value) -> Result<Request<'_>, Fault> {
     let path = path.ok_or("the gateway names no path")?;
     let method = event["httpMethod"].as_str().filter(visible);
     let method = method.ok_or("the gateway names no method")?;
+    let query = match (method, path) {
+        ("GET", "/v1/reports") => query(&event["queryStringParameters"])?,
+        _ => String::new(),
+    };
     let body = match (&event["body"], &event["isBase64Encoded"]) {
         (Value::Null, Value::Null | Value::Bool(_)) => Cow::default(),
         (Value::String(text), Value::Null | Value::Bool(false)) => text.as_bytes().into(),
@@ -407,6 +436,7 @@ fn request(event: &Value) -> Result<Request<'_>, Fault> {
     Ok(Request {
         principal,
         path,
+        query,
         method,
         body,
     })
@@ -416,11 +446,12 @@ fn relayed(host: &mut (impl Read + Write), name: &str, request: &Request) -> Res
     let Request {
         principal,
         path,
+        query,
         method,
         body,
     } = request;
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {name}\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path}{query} HTTP/1.1\r\nHost: {name}\r\nx-tod-principal: {principal}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let answer = exchange(host, &head, body)?;
@@ -1270,6 +1301,85 @@ mod tests {
             let event = admitted(body, Some(flag));
             assert_eq!(*request(&event).unwrap().body, *sent.as_bytes(), "{event}");
             assert_eq!(says(&event), "TOD_FRONT_HOST_NAME is not set", "{event}");
+        }
+    }
+
+    #[test]
+    fn each_text_of_the_table_is_relayed_in_its_form_or_ends_as_the_fault_ahead_of_a_connection() {
+        let table = include_str!("../../../fixtures/listener/queries.txt");
+        let event = |method: &str, path: &str, given: Value| {
+            json!({
+                "httpMethod": method, "queryStringParameters": given,
+                "requestContext": { "resourcePath": path, "identity": { "userArn": "arn:a" } },
+            })
+        };
+        let asked = |event: &Value| {
+            let mut host = answered("200 OK", "", "{}");
+            let sent = request(event).and_then(|request| relayed(&mut host, "h", &request));
+            let sent = sent.map(|_| String::from_utf8(host.2).unwrap());
+            let sent = sent.map(|sent| sent.lines().next().unwrap().to_owned());
+            sent.map_err(|fault| fault.to_string())
+        };
+        let refused = "the gateway gives the query in no known form";
+        let mut read = [0, 0];
+        for row in table.lines() {
+            let (verdict, text) = row.split_once(' ').unwrap_or((row, ""));
+            let pairs: Option<Vec<_>> = text.split('&').map(|pair| pair.split_once('=')).collect();
+            let Some(mut pairs) = pairs else { continue };
+            let given: serde_json::Map<_, _> = pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), json!(value)))
+                .collect();
+            if given.len() < pairs.len() {
+                continue;
+            }
+            pairs.sort_unstable();
+            let event = event("GET", "/v1/reports", given.into());
+            if verdict == "admitted" {
+                let pairs: Vec<_> = pairs.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                let line = format!("GET /v1/reports?{} HTTP/1.1", pairs.join("&"));
+                assert_eq!(asked(&event), Ok(line), "{row}");
+                read[0] += 1;
+            } else {
+                assert_eq!(asked(&event), Err(refused.to_owned()), "{row}");
+                let fault = forward(&trusting_none(), &event).unwrap_err();
+                assert_eq!(fault.to_string(), refused, "{row}");
+                read[1] += 1;
+            }
+        }
+        assert!(read[0] > 0 && read[1] > 0, "{read:?}");
+
+        let plain = |method: &str, path: &str| Ok(format!("{method} {path} HTTP/1.1"));
+        for none in [Value::Null, json!({})] {
+            let event = event("GET", "/v1/reports", none);
+            assert_eq!(asked(&event), plain("GET", "/v1/reports"));
+        }
+        for form in [
+            json!("limit=1"),
+            json!(["limit"]),
+            json!(false),
+            json!({ "limit": 1 }),
+            json!({ "limit": null }),
+            json!({ "limit": ["1"] }),
+            json!({ "limit": " 1" }),
+            json!({ "limit": "1 " }),
+            json!({ "cursor": "0\n" }),
+            json!({ "limit": "1\r\nx-tod-principal: b" }),
+            json!({ "cursor": "0&limit=1" }),
+        ] {
+            let event = event("GET", "/v1/reports", form);
+            assert_eq!(asked(&event), Err(refused.to_owned()), "{event}");
+        }
+        for (method, path) in [
+            ("POST", "/v1/reports"),
+            ("GET", "/v1/health"),
+            ("POST", "/v1/intake"),
+            ("GET", "/v1/reports/"),
+        ] {
+            for unread in [json!({ "limit": "1" }), json!({ "other": "a b" })] {
+                let event = event(method, path, unread);
+                assert_eq!(asked(&event), plain(method, path));
+            }
         }
     }
 

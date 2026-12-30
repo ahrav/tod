@@ -1,5 +1,7 @@
 //! `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md` defines how `check` accounts for
-//! a sender's record.
+//! a sender's record, and
+//! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines when `check` reports
+//! `a stored project`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -306,6 +308,9 @@ impl Account {
     }
 
     pub fn read(mut self, data: &Path, found: &Found, open: Open<'_>) -> Result<Accounted, String> {
+        if found.projects {
+            return Err("a stored project".to_owned());
+        }
         if self.undecoded {
             return Err("a stored body".to_owned());
         }

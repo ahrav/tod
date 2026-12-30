@@ -33,7 +33,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/src/session.rs` the case of the
   prompt's exclusive create installs such a filter on its own process, the traced cases of `tod-runner-child` start a
   peer under `PTRACE_TRACEME`, and in `crates/tod/tests/serve.rs` two cases copy a store's files by `/bin/cp`. In
-  `crates/tod/tests/serve.rs` three cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
+  `crates/tod/tests/serve.rs` four cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
   `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
   opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`; in
   `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the

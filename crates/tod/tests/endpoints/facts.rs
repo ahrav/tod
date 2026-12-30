@@ -1,7 +1,8 @@
-use super::ep_13_reports_complete_lines::{listed, unheld};
+use super::ep_13_reports_complete_lines::{listed, page, unheld};
 use super::*;
 use std::alloc::{GlobalAlloc, Layout as Block, System};
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 use tod_core::ports::destination::Destination;
 use tod_core::records::{
     Cost, DestinationId, EffectKind, Operation, OperationId, PayloadRef, RunId, ScopeId, Serves,
@@ -20,6 +21,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 enum Refuses {
     Bytes(usize),
+    Above(usize),
     Next,
     Second,
 }
@@ -44,6 +46,7 @@ impl RefusesOne {
                 false
             }
             Some(Refuses::Bytes(asked)) => (block.size(), block.align()) == (asked, 1),
+            Some(Refuses::Above(most)) => block.size() > most,
         };
         if refuses {
             REFUSES.set(None);
@@ -94,7 +97,7 @@ pub(super) fn operation(kind: &str, task: TaskId, created: u64) -> Operation {
     Operation::new(id, task, hash, to, scope, compartment, at(created))
 }
 
-fn entry(draw: u128, task: TaskId, run: u128, kind: &str, cost: u64) -> Record {
+pub(super) fn entry(draw: u128, task: TaskId, run: u128, kind: &str, cost: u64) -> Record {
     let id = TraceId::mint(at(START), draw).expect("an id");
     let run = RunId::mint(at(START), run).expect("an id");
     let kind = TraceKind::new(kind).expect("a label");
@@ -118,7 +121,7 @@ fn entry(draw: u128, task: TaskId, run: u128, kind: &str, cost: u64) -> Record {
     Record::TraceEntry(entry)
 }
 
-fn put(records: &dyn RecordStore, rows: impl IntoIterator<Item = Record>) {
+pub(super) fn put(records: &dyn RecordStore, rows: impl IntoIterator<Item = Record>) {
     let rows = rows.into_iter();
     let rows = rows.fold(Transaction::new(), |rows, row| {
         rows.put(row, Expect::Absent)
@@ -126,31 +129,33 @@ fn put(records: &dyn RecordStore, rows: impl IntoIterator<Item = Record>) {
     records.commit(rows).expect("the case's rows");
 }
 
-fn deliver(sink: &Path, operations: &[&Operation]) {
+pub(super) fn deliver(sink: &Path, operations: &[&Operation]) {
     let file = FileDestination::open(sink).expect("the sink");
     for operation in operations {
         file.deliver(operation, REPORT).expect("a line");
     }
 }
 
-fn lines(sink: &[u8]) -> Vec<&[u8]> {
+pub(super) fn lines(sink: &[u8]) -> Vec<&[u8]> {
     let lines = sink.split_inclusive(|byte| *byte == b'\n');
     lines
         .map(|line| line.strip_suffix(b"\n").expect("a line end"))
         .collect()
 }
 
-fn key(operation: &Operation) -> String {
+pub(super) fn key(operation: &Operation) -> String {
     support::hex(operation.id.as_bytes())
 }
 
-fn fact(operation: &Operation, cost: u64) -> String {
+pub(super) fn fact(operation: &Operation, cost: u64) -> String {
     let (key, created) = (key(operation), operation.created_at.as_millis());
     format!(r#"{{"key":"{key}","at_ms":{created},"cost_billionths":{cost}}}"#)
 }
 
 #[test]
-fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read() {
+fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_one_process_s_last_scan() {
+    const REST: Duration = Duration::from_secs(10);
+    const SHARE: u32 = 20;
     let case = Case::new("ep-13-facts");
     let (layout, clock) = (case.layout(), StoreClock::at(START));
     settle(&case);
@@ -183,9 +188,21 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_the_read()
     let client = support::client(&keys, true);
     let up = Up::start(case.root(), "up", &stand_in);
     let read = || support::parts(&up.exchange(&client, &get("/v1/reports"))).2;
+    let asked = Instant::now();
     assert_eq!(read(), expected(2_107), "both runs with the fault");
+    let answered = Instant::now();
     put(&records, [entry(16, twice, 21, "output", 1)]);
-    assert_eq!(read(), expected(2_108), "one entry later");
+    let due = answered + REST.max((answered - asked) * SHARE);
+    loop {
+        let sent = Instant::now();
+        let later = read();
+        if later == expected(2_108) {
+            assert!(asked.elapsed() >= REST, "a scan ahead of 10 s");
+            break;
+        }
+        assert_eq!(later, expected(2_107), "one entry later, ahead of a scan");
+        assert!(sent < due, "the old cost at a read behind the due scan");
+    }
     drop(records);
     assert_eq!(up.finish().status.code(), Some(0));
     case.finish();
@@ -204,11 +221,15 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     let refused = |row: &str, hook: &Hook, refuses: Refuses| {
         let arms: CommitStop = Box::new(move || REFUSES.set(Some(refuses)));
         *hook.lock().expect("the hook") = Some(arms);
+        served.turned.advance(10_000);
         assert_eq!(read(), support::UNAVAILABLE, "{row}");
         assert_eq!(support::parts(&read()).2, expected, "the read behind {row}");
         REFUSED.swap(0, Ordering::SeqCst)
     };
     let (entered, scanned) = (&served.calls.entered, &served.calls.scanned);
+    for row in ["the count's chunk", "the page's chunk"] {
+        assert_eq!(refused(row, entered, Refuses::Bytes(3 * LINES)), 3 * LINES);
+    }
     let facts = LINES * LONGEST + 2;
     let list = refused("the facts", entered, Refuses::Bytes(facts));
     assert_eq!(list, facts);
@@ -224,6 +245,51 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
     put(&**records, fill.chain([duplicate]));
     let next = refused("a repeated task in a full table", scanned, Refuses::Second);
     assert_eq!(next, body, "updating a sum leaves the body allocation next");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn the_first_count_reads_a_sink_of_many_chunks_with_no_block_above_one_chunk() {
+    const CHUNK: usize = 64 * 1024;
+    let case = Case::new("ep-13-facts-counted");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let (count, sink) = (CHUNK, "{}\n".repeat(CHUNK));
+    std::fs::write(served.layout.data().join(SINK), &sink).expect("the sink, in place");
+    let arms: CommitStop = Box::new(|| REFUSES.set(Some(Refuses::Above(CHUNK))));
+    *served.calls.entered.lock().expect("the hook") = Some(arms);
+    let answer = served.exchange(&get(&format!("/v1/reports?cursor={}", sink.len())));
+    let idle = page(&[], &[], (count, sink.len()), "null");
+    assert_eq!(support::parts(&answer).2, idle);
+    assert_eq!(REFUSED.swap(0, Ordering::SeqCst), 0, "no larger block");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_limit_out_of_its_range_reads_400_and_no_chunk_of_a_sink_that_no_count_covers() {
+    let case = Case::new("ep-13-facts-limit");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    let sink = "{}\n".repeat(64 * 1024);
+    std::fs::write(served.layout.data().join(SINK), &sink).expect("the sink, in place");
+    let bytes = |query: &str, code: &str| {
+        let read = || {
+            let counts = std::fs::read_to_string("/proc/self/io").expect("the counts");
+            let count = counts.lines().find_map(|line| line.strip_prefix("rchar: "));
+            let count = count.expect("the bytes read").parse::<usize>();
+            count.expect("a count")
+        };
+        let ahead = read();
+        let answer = served.exchange(&get(&format!("/v1/reports?{query}")));
+        assert_eq!(status_line(&answer), code, "{query}");
+        read() - ahead
+    };
+    for query in ["limit=0", "limit=1025", "limit=1025&cursor=3"] {
+        let read = bytes(query, "HTTP/1.1 400 Bad Request");
+        assert!(read < 64 * 1024, "{query}: {read} bytes");
+    }
+    let read = bytes("limit=1", "HTTP/1.1 200 OK");
+    assert!(read >= sink.len(), "the control, the first count: {read}");
     served.close();
     case.finish();
 }
@@ -288,9 +354,9 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
         assert_eq!(served.calls.count(), calls, "{row} reads no row");
     }
 
-    let paid = operation("report", task(2), START - 3);
-    let most = operation("report", task(3), START - 2);
-    let absent = operation("report", task(4), START - 1);
+    let paid = operation("report", task(2), START - 4);
+    let most = operation("report", task(3), START - 3);
+    let absent = operation("report", task(4), START - 2);
     let free = operation("report", task(5), START);
     let rows = [&paid, &most, &free].map(|row| Record::Operation(row.clone()));
     let entries = [
@@ -320,17 +386,25 @@ fn a_line_with_no_row_or_no_readable_id_gives_nulls_and_a_failed_store_read_give
     let sink = std::fs::read(sink).expect("the sink");
     let mut facts = vec![fact(&paid, 9), fact(&most, u64::MAX)];
     facts.extend(foreign.iter().map(|_| NULLS.to_owned()));
-    facts.extend([unheld(&absent), fact(&free, 0)]);
+    let uncovered = fact(&free, 0).replace(":0}", ":null}");
+    facts.extend([unheld(&absent), uncovered]);
     let facts: Vec<&str> = facts.iter().map(String::as_str).collect();
     let expected = listed(&lines(&sink), &facts);
-    for (row, settled) in [("ahead of the settled write", false), ("behind it", true)] {
+    for (row, settled, made) in [
+        ("ahead of the settled write", false, 6),
+        ("behind it", true, 4),
+    ] {
         served.settled.store(settled, Ordering::SeqCst);
         let calls = served.calls.count();
         assert_eq!(support::parts(&read()).2, expected, "{row}");
-        let made = served.calls.count() - calls;
-        assert_eq!(made, 5, "{row}: four rows and one scan");
+        assert_eq!(
+            served.calls.count() - calls,
+            made,
+            "{row}: four rows at each read, and at the first the time and the scan"
+        );
     }
     served.calls.fail_scan();
+    served.turned.advance(10_000);
     assert_eq!(read(), support::UNAVAILABLE, "a failed scan");
     served.calls.fail_get(Key::Operation(paid.id));
     assert_eq!(read(), support::UNAVAILABLE, "a failed row read");
