@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
-use std::ops::Not;
 
 use serde::{Deserialize, Serialize};
 
@@ -183,34 +182,34 @@ struct RowLine<'a, T> {
 
 #[derive(Serialize)]
 struct Figures {
-    defects: usize,
-    found: usize,
-    late: usize,
-    missed: usize,
+    defects: Cell<usize>,
+    found: Cell<usize>,
+    late: Cell<usize>,
+    missed: Cell<usize>,
     accepted: Cell<usize>,
-    critical_misses: usize,
-    useful: usize,
-    redundant: usize,
-    r#false: usize,
-    supported: usize,
-    unsupported: usize,
-    minutes: i64,
-    times: usize,
+    critical_misses: Cell<usize>,
+    useful: Cell<usize>,
+    redundant: Cell<usize>,
+    r#false: Cell<usize>,
+    supported: Cell<usize>,
+    unsupported: Cell<usize>,
+    minutes: Cell<i64>,
+    times: Cell<usize>,
     p95_ms: Cell<u64>,
-    right_ahead: usize,
-    right_behind: usize,
-    wrong_ahead: usize,
-    wrong_behind: usize,
-    none: usize,
+    right_ahead: Cell<usize>,
+    right_behind: Cell<usize>,
+    wrong_ahead: Cell<usize>,
+    wrong_behind: Cell<usize>,
+    none: Cell<usize>,
 }
 
 #[derive(Serialize)]
 struct Cost {
-    spend_billionths: u64,
+    spend_billionths: Cell<u64>,
     budget_billionths: u64,
-    #[serde(skip_serializing_if = "Not::not")]
-    over: bool,
-    accepted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    over: Option<Cell<bool>>,
+    accepted: Cell<usize>,
     quotient_billionths: Cell<u64>,
 }
 
@@ -307,7 +306,12 @@ impl<'a> Run<'a> {
         export(self.part, &arms.collect::<Vec<_>>())
     }
 
-    fn tally<'b>(&'b self, marks: Option<&Marks>, pass: &'b Pass) -> Result<Tally<'b>, Refusal> {
+    fn tally<'b>(
+        &'b self,
+        marks: Option<&Marks>,
+        pass: &'b Pass,
+        is_kept: bool,
+    ) -> Result<Tally<'b>, Refusal> {
         let (Self { part, inputs, .. }, Pass { records, root }) = (self, pass);
         let scores = scores(part, records, inputs.deadline_ms)?;
         let units = review_minutes(&scores, marks, &inputs.minutes);
@@ -324,35 +328,37 @@ impl<'a> Run<'a> {
         let accepted = marks.map(|marks| marks.accepted(&scores));
         let (spend, counted) = (root.cost_billionths, accepted.unwrap_or_default());
         let quotient = (counted > 0).then(|| spend.div_ceil(counted as u64));
+        let is_over = spend > inputs.budget_billionths;
+        let told = |count: usize| Cell::Held(count).unless(is_kept);
         Ok(Tally {
             root,
             figures: Figures {
-                defects: defects.len(),
-                found: scores.recall(),
-                late: outcome(Outcome::Late),
-                missed: outcome(Outcome::Missed),
-                accepted: Cell::or(accepted, "none"),
-                critical_misses: scores.critical_misses(&inputs.critical).len(),
-                useful: score(Score::Useful).count(),
-                redundant: score(Score::Redundant).count(),
-                r#false: score(Score::False).count(),
-                supported: causes.clone().filter(|supported| *supported).count(),
-                unsupported: causes.filter(|supported| !supported).count(),
-                minutes: units.values().sum(),
-                times: times.len(),
-                p95_ms: nearest_rank(times),
-                right_ahead: ahead(Score::Right),
-                right_behind: score(Score::Right).count() - ahead(Score::Right),
-                wrong_ahead: ahead(Score::Wrong),
-                wrong_behind: score(Score::Wrong).count() - ahead(Score::Wrong),
-                none: rows.iter().filter(|(row, _)| unanswered(row)).count(),
+                defects: told(defects.len()),
+                found: told(scores.recall()),
+                late: told(outcome(Outcome::Late)),
+                missed: told(outcome(Outcome::Missed)),
+                accepted: Cell::or(accepted, "none").unless(is_kept),
+                critical_misses: told(scores.critical_misses(&inputs.critical).len()),
+                useful: told(score(Score::Useful).count()),
+                redundant: told(score(Score::Redundant).count()),
+                r#false: told(score(Score::False).count()),
+                supported: told(causes.clone().filter(|supported| *supported).count()),
+                unsupported: told(causes.filter(|supported| !supported).count()),
+                minutes: Cell::Held(units.values().sum()).unless(is_kept),
+                times: told(times.len()),
+                p95_ms: nearest_rank(times).unless(is_kept),
+                right_ahead: told(ahead(Score::Right)),
+                right_behind: told(score(Score::Right).count() - ahead(Score::Right)),
+                wrong_ahead: told(ahead(Score::Wrong)),
+                wrong_behind: told(score(Score::Wrong).count() - ahead(Score::Wrong)),
+                none: told(rows.iter().filter(|(row, _)| unanswered(row)).count()),
             },
             cost: Cost {
-                spend_billionths: spend,
+                spend_billionths: Cell::Held(spend).unless(is_kept),
                 budget_billionths: inputs.budget_billionths,
-                over: spend > inputs.budget_billionths,
-                accepted: counted,
-                quotient_billionths: Cell::or(quotient, "undefined"),
+                over: (is_kept || is_over).then(|| Cell::Held(true).unless(is_kept)),
+                accepted: told(counted),
+                quotient_billionths: Cell::or(quotient, "undefined").unless(is_kept),
             },
             scores,
             units,
@@ -381,15 +387,16 @@ impl<'a> Run<'a> {
     pub fn lines(&self, marks: Option<&[u8]>) -> Result<Lines, Refusal> {
         let export = self.export()?;
         let read = marks.map(|text| Marks::read(&export, text)).transpose()?;
-        let arms = || iter::zip(ARMS, &self.arms);
+        let arms = || iter::zip(ARMS, self.arms.iter().map(Option::as_ref));
         let ran = |x| arms().any(|((arm, _), pass)| arm == x && pass.is_some());
         let x = if ran("D") { "D" } else { "C" };
-        let mut lines = Lines::default();
+        let word = gate(self.part, Some(&self.inputs), self.rule, ran(x));
+        let is_kept = !matches!(word, None | Some("dev-part" | "no-arm"));
+        let (mut lines, mut tallies) = (Lines::default(), Vec::new());
         lines.public += &part_line(self.part);
-        let mut tallies = Vec::new();
         let is_told = |((_, nth), _): &((_, usize), _)| marks.is_some() || *nth == 0;
         for ((arm, nth), slot) in arms().take_while(is_told) {
-            let own = slot.as_ref().map(|pass| self.tally(read.as_ref(), pass));
+            let own = slot.map(|pass| self.tally(read.as_ref(), pass, is_kept && nth > 0));
             let (own, pass) = (own.transpose()?, (nth > 0).then_some(nth));
             let figures = Cell::or(own.as_ref().map(|own| &own.figures), NOT_RUN);
             lines.public += &line(&RowLine { arm, pass, figures });
@@ -398,6 +405,10 @@ impl<'a> Run<'a> {
                 lines.private += &line(&RowLine { arm, pass, figures });
             }
             tallies.push(own);
+        }
+        if let Some(word) = word {
+            lines.public += &format!("none {word}\n");
+            return Ok(lines);
         }
 
         let mut readings = [None; 2];
@@ -414,9 +425,7 @@ impl<'a> Run<'a> {
                 readings[pass - 1] = Some(pass_reading(&facts));
             }
         }
-        if let Some(word) = gate(self.part, Some(&self.inputs), self.rule, ran(x)) {
-            lines.public += &format!("none {word}\n");
-        } else if let (Some(freeze), Some(marks)) = (&self.part.freeze, marks) {
+        if let (Some(freeze), Some(marks)) = (&self.part.freeze, marks) {
             lines.public += &line(&ReadingLine {
                 rule: self.rule,
                 passes: readings.map(|reading| Cell::or(reading, NOT_RUN)),

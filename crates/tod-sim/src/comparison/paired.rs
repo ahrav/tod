@@ -22,6 +22,13 @@ impl<T> Cell<T> {
     pub(super) fn or(held: Option<T>, word: &'static str) -> Self {
         held.map_or(Self::Word(word), Self::Held)
     }
+
+    pub(super) fn unless(self, is_kept: bool) -> Self {
+        match is_kept {
+            true => Self::Word("kept-back"),
+            false => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

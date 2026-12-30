@@ -681,18 +681,17 @@ mod comparison {
         let holds = holds.map(|(ratio, agent, rule)| ratio_holds(ratio, [agent, rule]));
         assert_eq!(holds, [true, false, false]);
 
-        let null = ruled("/ruling", json!(null)).replace("\"B\"", "\"A\"");
-        for (text, own, word) in [
-            (&*null, Some((D1, 0, false)), "no-ruling"),
-            (&*null.replace("\"A\"", "\"B\""), None, "no-ruling"),
-            (&*ruled("/rule", json!("A")), None, "rule"),
-            (RULED, None, "no-arm"),
+        let null = ruled("/ruling", json!(null));
+        let other = ruled("/rule", json!("A"));
+        for (text, passes, word) in [
+            (&*null.replace("\"B\"", "\"A\""), FOUR, "no-ruling"),
+            (&*null, [None; 4], "no-ruling"),
+            (&*other, [FOUR[0], None, None, FOUR[3]], "rule"),
+            (&*other, [None; 4], "rule"),
+            (RULED, [None; 4], "no-arm"),
         ] {
-            let public = tabled(&dev(), text, [None, None, own, None], true).0.public;
-            assert!(public.ends_with(&format!("}}\nnone {word}\n")), "{public}");
-            assert!(!public.contains(r#""passes":"#), "{public}");
-            let pairs = public.matches(r#""low":"#).count();
-            assert_eq!(pairs, usize::from(own.is_some()), "{public}");
+            let lines = tabled(&dev(), text, passes, true).0;
+            assert_eq!([lines.public, lines.private], kept_back(word, passes));
             let made = inputs(text).expect("a sound file");
             assert_eq!(gate(&dev(), Some(&made), Rule::B, true), Some("dev-part"));
         }
@@ -827,6 +826,25 @@ mod comparison {
         format!(r#"{{"arm":{place},"figures":{{{figures}}}}}"#)
     }
 
+    fn kept_back(word: &str, passes: [Made<'_>; 4]) -> [String; 2] {
+        let ruled = tabled(&dev(), RULED, FOUR, true).0.public;
+        let ahead: String = ruled.split_inclusive('\n').take(3).collect();
+        let costs = "spend_billionths budget_billionths over accepted quotient_billionths";
+        let kept = r#""kept-back" "#;
+        let rows = |keys, values: &str| {
+            let places = iter::zip([("C", 1), ("C", 2), ("D", 1), ("D", 2)], passes);
+            let rows = places.map(|((arm, nth), pass)| {
+                let place = format!(r#""{arm}","pass":{nth}"#);
+                let not_run = format!(r#"{{"arm":{place},"figures":"not-run"}}"#);
+                pass.map_or(not_run, |_| row(&place, keys, values)) + "\n"
+            });
+            rows.collect::<String>()
+        };
+        let public = ahead + &rows(KEYS, &kept.repeat(19)) + &format!("none {word}\n");
+        let private = rows(costs, &format!("{kept}1000 {}", kept.repeat(3)));
+        [public, private]
+    }
+
     #[test]
     fn the_table_prints_each_column_for_each_arm_and_pass() {
         let (lines, marks) = tabled(&dev(), RULED, FOUR, true);
@@ -909,8 +927,7 @@ mod comparison {
         let places = r#""passes":[["not conclusive","few-units"],["B wins","recall"]]"#;
         assert!(public.contains(places), "{public}");
 
-        let text = ruled("/rule", json!("A"));
-        let public = of_d(&text, [later, None, None, swapped], false);
+        let public = of_d(RULED, [later, None, None, swapped], false);
         let pair = r#""pass":2,"rule":"B","n":6,"k":5,"sum":-53,"#;
         let counts = [r#""low":"#, pair, r#""accepted":0"#];
         let counts = counts.map(|text| public.matches(text).count());
@@ -1014,7 +1031,10 @@ mod comparison {
         let lines = lines.map_err(said("MARKS by TOD_COMPARISON_HOLDOUT"))?;
         let (name, text) = match marked {
             true => ("costs.jsonl", lines.private),
-            false => ("export.json", run.export().map_err(said("HOLDOUT"))?.reports_text()),
+            false => (
+                "export.json",
+                run.export().map_err(said("HOLDOUT"))?.reports_text(),
+            ),
         };
         let folder = path("EXPORT").canonicalize().map_err(said("EXPORT"))?;
         let staged = folder.join(format!("{}.new", process::id()));
