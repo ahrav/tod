@@ -6,7 +6,7 @@ Until this entry that read passed over two kinds of row that every start of the 
 launched over them. This entry has the read refuse both, and the two fixtures no longer hold such rows (#692). The reason:
 a line that ships takes no fixture's part, and on these two rows a launch refuses what a start refuses.
 
-It replaces one bullet and three more sentences of
+It replaces one bullet and four more sentences of
 `607-each-judgment-names-its-task-s-project-and-the-projects-whos.md`, which are quoted below. That file keeps its bytes.
 
 ## What the read refuses
@@ -18,9 +18,17 @@ It replaces one bullet and three more sentences of
   `Unavailable` and the text `a row of the source index is no source cursor`. A full page of 11 rows is still refused
   first, with its landed text.
 
-No road of the service writes either row. A damaged root can hold one, and the launch then started a session with a table
-that lacked what the read had passed over. Now no session starts, by the rules that file 607 gives for each failure of
-the snapshot: the launch spends a grant and commits no step, and the first launch behind the row's repair goes on.
+No road of the service writes either row. A damaged root can hold the first. Where that root's page of the source index was
+short and the rest of the snapshot read, the launch passed over a cursor whose scope had no parent and whose label did not
+open with `p-`, and it started a session with a table that lacked that row.
+
+The SQLite store gives no page with the second row. Its `records_with` selects the rows of the cursor's kind and fails the
+whole read on a selected row that does not decode and check as a cursor. A launch ended at that error before this entry,
+and it still does. The new refusal is for each store that breaks the port's rule and answers the source index with
+another record in a page that reads, as the double of the unit cases does.
+
+Now no session starts over either row, by the rules that file 607 gives for each failure of the snapshot: the launch
+spends a grant and commits no step, and the first launch behind the row's repair goes on.
 
 `crates/tod/src/burst.rs`, `footprint.rs` and `recovery.rs` store cursors over parentless scopes or over scopes with no
 row. Each does so in the directory of one run, and no service launches over that directory.
@@ -37,6 +45,10 @@ Each is quoted whole from file 607.
   that a start refuses fail the snapshot too: a cursor under a further label over a scope with no parent, and a row of
   the source index that is no cursor. The target `acceptance_p7` registers its held source as `intake`. The double of the
   snapshot's unit cases answers the source index from rows of its own, and each landed case gives it none.
+- Old: "It also takes a Scope row that did not read for one that is no project's, and the launch must tell the two apart."
+  New: For a cursor beside `intake` and `triage`, `serve::projects::listed` takes a Scope row that did not read for one
+  that is no project's. The launch refuses each of these. A failed read of the Scope row keeps the store's own error. An
+  absent row and a scope that is not below the triage root fail with one landed text, which names the scope's id.
 - Old: "The two do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that
   scope, passes over the two rows above, and checks each project's parent, name, source label and compartment." New: The
   two do not agree on every row: `scopes` takes the triage scope's id from its page and does not judge that scope. It

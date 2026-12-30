@@ -806,9 +806,11 @@ fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     }
     let cut = read().expect_err("a page that ends ahead of a project");
     assert_eq!(cut.detail(), CUT);
-    let (sound, home) = (Root::new(), CompartmentId::of(root.id));
+    let sound = Root::new();
     assert_eq!(sound.gain(&[A, B]).0, Ok(()));
-    assert_eq!(scopes(sound.family.record_store(), home), whole);
+    let own = |name: &str| (sound.project(name).0.id, name.to_owned());
+    let table = scopes(sound.family.record_store(), CompartmentId::of(sound.id));
+    assert_eq!(table, Ok(vec![own(B.0), own(A.0)]));
 }
 
 #[test]

@@ -22,8 +22,8 @@ pub fn read(pairs: &[Pair], out: &mut impl Write) {
     }
     let line = cost_line(spend, count).expect("a settled spend and a confirmed report");
     let text = format!("{line}\n");
-    let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
-    written.expect("the line is written");
+    out.write_all(text.as_bytes()).expect("the line is written");
+    out.flush().expect("the line is flushed");
 }
 
 fn settled(world: &World) -> Cost {
@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the line is written")]
+    #[should_panic(expected = "the line is flushed")]
     fn a_flush_that_fails_behind_the_line_fails_the_reading() {
         let mut full: [u8; 0] = [];
         let mut out = std::io::BufWriter::new(&mut full[..]);

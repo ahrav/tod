@@ -320,7 +320,7 @@ mod tests {
     use tod_core::records::{CorrelationId, Key};
 
     use super::doubles::{Away, Bounded, Bounds, Down, Unscanned, away};
-    use super::{Outcome, intended, judgment, replayed, snapshot};
+    use super::{Outcome, arrived, intended, judgment, replayed, snapshot};
     use crate::peer::{Course, Event as Woken, Move};
     use crate::triage::course::Triage;
     use crate::triage::judgment::{Replay, operation_id, report, verdict};
@@ -559,6 +559,8 @@ mod tests {
             };
             let read = delivered(&records, &stores.blobs, stores.task.id);
             assert_eq!(read, Err(away()), "the task's read fails: {task}");
+            let own = arrived(&records, &stores.blobs, &stores.task);
+            assert_eq!(own, if task { Ok(None) } else { Err(away()) });
         }
     }
 
@@ -859,6 +861,10 @@ mod tests {
         let (blobs, task) = (&waited.blobs, &waited.task);
         assert_eq!(snapshot(&unscanned, blobs, task.id), Err(away()));
         assert_eq!(snapshot(&waited.records, &Down, task.id), Err(away()));
+        let sent = Stores::new(found());
+        sent.pend(sent.event(1, BUNDLE.as_bytes()));
+        let read = snapshot(&sent.records, &Down, sent.task.id);
+        assert_eq!(read, Err(away()), "the delivery's payload alone");
         let judged = Stores::new(found());
         let row = stored(&judged, OperationState::Intended, &report(), b"judged");
         keep(&judged, Record::Operation(row));
@@ -1004,6 +1010,7 @@ mod tests {
         stores.pend(event);
         stored_project(&stores, "p-1", scope(2), None);
         let listed = keys.map(|key| stores.records.get(&key).unwrap().unwrap());
+        let full = vec![listed[1].clone(); crate::triage::projects::CURSORS.get()];
         let records = Away {
             rows: stores.records.worker(),
             task: false,
@@ -1013,6 +1020,11 @@ mod tests {
         let read = snapshot(&records, &stores.blobs, stores.task.id);
         let found = "a row of the source index is no source cursor";
         let error = PortError::new(PortErrorKind::Unavailable, found);
+        assert_eq!(read, Err(error));
+        let sources = full;
+        let read = snapshot(&Away { sources, ..records }, &stores.blobs, stores.task.id);
+        let crowded = "the store holds more source cursors than a start admits";
+        let error = PortError::new(PortErrorKind::Unavailable, crowded);
         assert_eq!(read, Err(error));
     }
 
