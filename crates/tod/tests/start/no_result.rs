@@ -133,6 +133,7 @@ fn an_ending_ahead_of_the_context_has_no_line() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_hands_the_limit_on_and_writes_the_one_line_with_no_byte_of_its_program() {
     guarded("the built peer", || {
         let body = format!(r#"{{"model":"m","system":"{CANARY}"}}"#);
