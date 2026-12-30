@@ -309,8 +309,10 @@ mod comparison {
     #[test]
     fn a_redundant_report_and_each_cause_of_one_event_have_items_of_their_own() {
         let laid = development().with("/labels/defects/0/fix", json!("f".repeat(512)));
-        let mut part = part(&laid.with("/labels/events/1/repeat_ok", json!(false)));
-        part.labels.defects.reverse();
+        let mut laid = laid.with("/labels/events/1/repeat_ok", json!(false));
+        let defects = laid.0["labels"]["defects"].as_array_mut();
+        defects.expect("a list").reverse();
+        let part = part(&laid);
         let [mut c, d] = ["new=lease new new new new", "new=Lease"].map(|own| answers(&part, own));
         c[1].cause = Some([" ", &"\u{e9}".repeat(2_047), " "].concat());
         let export = export(&part, &[&c, &d]).expect("an export");

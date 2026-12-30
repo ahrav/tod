@@ -31,22 +31,31 @@ pub fn longest() -> Vec<u8> {
     failed(&"c".repeat(55), 7, &"f".repeat(200), &rows, &EVERY)
 }
 
-pub fn with_rows(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
+pub fn with_texts(laid: &Laid, texts: impl IntoIterator<Item = (String, Vec<u8>)>) -> Part {
     let mut files = laid.files();
-    for event in read(&files, None).expect("a sound part").manifest.events {
-        if let (Some(case), Some(failure)) = (&event.sim_case, &event.failure) {
-            let seed: u64 = event.seed.parse().expect("a seed");
-            let words = &EVERY[..usize::try_from(seed % 8).expect("a cohort").min(5)];
-            let detail = format!(
-                "1 violation(s) at snapshot {seed}\n{}: {seed}",
-                pair(&event)
-            );
-            let text = failed(case, seed, failure, &detail, words);
-            files.insert(format!("evidence/{}.txt", event.case), text);
-        }
+    for (case, text) in texts {
+        let held = files.get_mut(&format!("evidence/{case}.txt"));
+        let (held, end) = (held.expect("a text"), |byte: &u8| *byte == b'\n');
+        let first = held.split_inclusive(end).next().expect("a first line");
+        let rest = text.split_inclusive(end).skip(1);
+        *held = [first].into_iter().chain(rest).collect::<Vec<_>>().concat();
     }
     complete(&mut files).expect("the part completes");
     read(&files, None).expect("a sound part")
+}
+
+pub fn with_rows(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
+    let mut texts = Vec::new();
+    for event in &with_texts(laid, []).manifest.events {
+        if let (Some(case), Some(failure)) = (&event.sim_case, &event.failure) {
+            let seed: u64 = event.seed.parse().expect("a seed");
+            let words = &EVERY[..usize::try_from(seed % 8).expect("a cohort").min(5)];
+            let detail = format!("1 violation(s) at snapshot {seed}\n{}: {seed}", pair(event));
+            let text = failed(case, seed, failure, &detail, words);
+            texts.push((event.case.clone(), text));
+        }
+    }
+    with_texts(laid, texts)
 }
 
 pub fn apart(laid: &Laid, seed: &str) -> Part {
@@ -64,18 +73,25 @@ fn arrival(case: &str) -> String {
     hash(case.as_bytes())[..32].to_owned()
 }
 
+pub fn enveloped(event: &Event) -> String {
+    event.envelope().expect("an event of a part")
+}
+
 pub fn delivery(part: &Part, case: &str) -> Value {
-    let payload = hash(event(part, case).envelope().as_bytes());
+    let payload = hash(enveloped(event(part, case)).as_bytes());
     json!({"key": case, "event": arrival(case), "payload": payload})
 }
 
-pub fn framed(lines: impl IntoIterator<Item = (String, Value, u64, u64)>) -> Value {
+pub fn framed(lines: impl IntoIterator<Item = (String, Value, String, u64, u64)>) -> Value {
     let (mut reports, mut facts) = (Vec::new(), Vec::new());
-    for (key, payload, at_ms, cost) in lines {
-        reports.push(json!({"key": key, "destination": "00", "payload": payload}));
+    for (key, payload, told, at_ms, cost) in lines {
+        let line =
+            json!({"key": key, "destination": "00", "payload": payload, "payload_hash": told});
+        reports.push(line);
         facts.push(json!({"key": key, "at_ms": at_ms, "cost_billionths": cost}));
     }
-    json!({"v": 1, "reports": reports, "facts": facts})
+    let cutoff = json!({"lines": reports.len(), "bytes": 900});
+    json!({"v": 1, "reports": reports, "facts": facts, "cutoff": cutoff})
 }
 
 pub type Row<'a> = (&'a str, &'a str, Option<&'a str>, u64, u64);
@@ -89,14 +105,17 @@ pub fn document(part: &Part, rows: &[Row<'_>]) -> Value {
             "repeat" => judgment["repeats"] = json!({"finding": "00", "operation": operation}),
             _ => judgment["ground"] = json!("judged"),
         }
-        (hash(case.as_bytes()), judgment, *at_ms, *cost)
+        let payload_hash = hash(judgment.to_string().as_bytes());
+        (hash(case.as_bytes()), judgment, payload_hash, *at_ms, *cost)
     }))
 }
 
 pub fn sealed(mut document: Value) -> Vec<u8> {
     for line in document["reports"].as_array_mut().expect("a list") {
         if line["payload"].is_object() {
-            line["payload"] = json!(hex(line["payload"].to_string().as_bytes()));
+            let bytes = line["payload"].to_string().into_bytes();
+            line["payload_hash"] = json!(hash(&bytes));
+            line["payload"] = json!(hex(&bytes));
         }
     }
     document.to_string().into_bytes()
@@ -105,7 +124,8 @@ pub fn sealed(mut document: Value) -> Vec<u8> {
 pub fn root(part: &Part) -> Root {
     let mut root = Root::default();
     for event in &part.manifest.events {
-        root.arrivals.insert(arrival(&event.case), event.at_ms);
+        let row = (event.at_ms, hash(enveloped(event).as_bytes()));
+        root.arrivals.insert(arrival(&event.case), row);
     }
     root
 }
