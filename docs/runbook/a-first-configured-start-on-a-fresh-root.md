@@ -11,9 +11,8 @@ A root is configured or it is not, from its first start on. A configured start r
 `intake` alone, and it makes a fresh root with the sources `triage` and `intake`. So *the new unit* is to serve
 `<new>`, a fresh directory, and `<root>` is kept aside.
 
-**Point 7 is a stop that no landed line passes.** Where the deployment has no way of its own to make the compare of
-that point, stop ahead of point 2, with the standing unit and its senders left as they run, and the new unit held off as
-point 1 has it.
+**Point 7 needs each sender's record of its deliveries.** Where a sender has none, stop ahead of point 2, with the
+standing unit and its senders left as they run, and the new unit held off as point 1 has it.
 
 *The entry* is `docs/decisions/550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`, *the launch's
 file* `docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`, and *the directories' file*
@@ -62,6 +61,9 @@ Take no `mkdir`, no mark and no copy of that point. The first configured start m
 **The unit.** This command prints the path that `new` holds behind `WorkingDirectory=`. At anything else, stop:
 
     systemctl show -p WorkingDirectory <the new unit>
+
+Size a memory ceiling of this unit beside a reader of every report on the largest root, and not from a start at rest. On
+one host the service stood at 9 MB at rest and at about 358 MB while 10,000 reports were read (not played here).
 
 Then take step 1 on the new unit to its good end, ahead of its first start, and hold off whatever starts it until point
 8. What keeps it off at a boot, what reads that this hold stands, and what lifts it: no line. Read the three in the
@@ -220,8 +222,9 @@ wait for point 8, since a start refuses a root of another user and the standing 
 
 ## 7. The compare of each sender's ids
 
-**No line, and a stop.** The compare is with the keys that the standing root holds. It takes in the ids that each sender
-holds as acknowledged, and each id that it still holds to send, whatever answer it read or missed. Only 202 and 400 retire
+**One word for each sender's record, and a stop at each open id.** The compare is with the keys that the standing root
+holds. It takes in the ids that each sender holds as acknowledged, and each id that it still holds to send, whatever
+answer it read or missed. Only 202 and 400 retire
 an event at its sender (`docs/decisions/219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`, "The sender's
 rule"): behind a 503, an answer of the front's own, a timeout or a closed connection the delivery may stand on the root.
 
@@ -234,8 +237,12 @@ engine that opens a store can write into its directory.
 If an id acknowledged with 202 is absent, stop: the sender retired it, but the drained root has no event for it. Reconcile
 that discrepancy before a transfer. The compare passes only when every 202 is held and every id still queued for retry is
 classified as held or absent. A read that fails or leaves one open is a stop. Record the held ids and the absent ids still
-queued at each sender: point 9 uses both lists. No landed line prints a key or
-reads a sender's record. Stop here: send nothing again, and take no first configured start.
+queued at each sender: point 9 uses both lists.
+
+`tod check "${data:?}" "<record>"` makes the compare on the stopped root, one record a run. "The senders' records" of step 6
+says how a record is made and what each end and class says. A line at `absent` is an absent id, and at every other class
+but `other` a held one. Stop at a line that reads `absent` beside its mark 202, at each `other`, and where a sender has no
+record: send nothing again there, and take no first configured start (the word is played, this compare is not).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no
@@ -317,9 +324,9 @@ was read in the code, and no landed case asserts it. With the hold still lifted,
 its second `healthy`, and go on to point 9. At status 0 with no such line the start was not configured: send nothing
 there and stop, since a configured start refuses that root (row 1). At any other end, stop.
 
-The line tells the mode alone, and the value of no name. The word prints no cap, and act 4 tells what the unit was to
-receive at the time of that read alone. Where that read was not taken, or this root turns out to hold another cap, send
-nothing there and stop: a later try takes another root.
+The line tells the mode alone, and the value of no name. The word's line `spend source=triage` prints the cap that the
+root stored as `cap_billionths=`: compare it with the record here, digit for digit. Where it is another cap, send nothing
+there and stop: a later try takes another root.
 
 The play at `6df62ae314a5` typed the word's command with `"$data"` and the start line with `date '+%F %T'`: with `data`
 set both forms of the word's command run the same command, and the form with `date -u` reads the same window on a host in
@@ -393,6 +400,12 @@ waits for the recorded word of whoever owns the deployment.
 
       tod peer: task <id> ended with no result: call-recover
 
+  A task is granted eight times, 30 s apart. It then rests 300 s behind the eighth and the ninth grant, and twice as long
+  each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`). A cause that kills the service inside
+  each call is bounded by these grants and not by the manager's start limit, since the lease spaces the starts. The same
+  line with `unit` for `call-recover`, every 30 s under a `healthy` document, says that the wrapper made no process
+  namespace or that the session's unit failed ahead of the link (not played).
+
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
   source's `last_good_check_age_ms` rising. A new delivery is answered 202 and waits in the spool. On a root with
@@ -405,9 +418,21 @@ waits for the recorded word of whoever owns the deployment.
   the limits of these figures. Read in one run on one host, apart from the two plays below (issue 671, Scope 3): the
   oldest check was 44,050 ms old at the most, in 240 readings under a call of 44 s. The issue dates its outside reading
   29 December 2026, at `3bc34ded7718`, a build from before the change that this file records. Not played: a real
-  provider, a loaded host, and a kill or a stop inside a call.
+  provider, a loaded host, and a kill or a stop inside a call. `a-deploy-of-a-new-build.md` says what those two cost.
+- **A clean end of the service inside a session** leaves that session's unit `failed` with `status=1/FAILURE`, and no line of
+  `tod` says why (not played). That is no fault of the unit. Where the end cut a provider call too, the store holds one
+  trace entry of the kind `fault` for it.
 - **Alerts** are read beside a running service at the operator's endpoint. Its command: no line. The deployment's
   record names what calls it.
+- **`alert kind=pending subject=<source>`** names each source whose oldest pending event is older than 60 s: the one at work
+  and each that waits behind it. It falls once the bundle is reported, and is by itself no sign of a fault (not played).
+- **`alert kind=unheld subject=<task id>`** says that a stored operation of that task has lost its payload and cannot be
+  sent. The document turns `degraded` about 15 s behind the line. The line's member `cancel=` names the act: `tod cancel` of
+  that task through the front, or with the service stopped. The report is lost for good, so write the delivery's key down
+  from the event ahead of the cancel. Behind it `tod status` passes the root, and `tod check` refuses it by `class=operation`
+  from then on, with a record and without one: point 4 of the copy page names that state (not played).
+- **Status 0 of `tod check` does not say that a start admits the root.** The word passes a log with whole commits behind a
+  frame that fails, which `tod status` and a start refuse. So read `tod status` behind it, as the copy page orders them.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
@@ -515,7 +540,9 @@ names for them, and keep the copy where it names none. This page removes nothing
 *Played:* an outside play of 28 December 2026 at `a61af22a016d`, whose `docs/runbook/` equals that of `7d937f78650c`,
 on one host with XFS. The build held the feature `agent`. The play's test program started the library's entry of the
 service in units of the user's manager with `Restart=on-failure` and `RestartSec=500ms`. A stand-in provider called
-nothing, and the repository's test agent ran each session under `TOD_SESSION_TEST_NO_UNIT` with no unit. A row is one
+nothing, and the repository's test agent ran each session under `TOD_SESSION_TEST_NO_UNIT` with no unit. A test build alone
+reads that name. In a build that ships a session with no unit settings ends with `tod peer: no session runs outside a test`,
+and its bundle stays pending. A row is one
 run where it gives no count, and no figure is a bound. The text marks its rows of this play, and these stand beside
 them:
 

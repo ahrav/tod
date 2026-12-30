@@ -27,7 +27,8 @@ The entry says:
 > store whatever the length of its rows. A store with no provider wired holds no hold: the peer that `tod serve` wires
 > asks for no model call and no provider call, and `reserve_spend` has no caller outside the tests.
 
-No command of `tod` makes that call or reads a row's holds (`Line`, `crates/tod/src/cli.rs`), so these lines give none.
+No command of `tod` makes that call (`Line`, `crates/tod/src/cli.rs`), so these lines give none. `tod status` reads a row's
+holds and prints their sum as `reserved_billionths=` on that scope's `spend` line, on a root with a source `triage`.
 
 - **A store that only the service of `tod serve` wrote** holds no hold, by the last sentence, which holds at both builds
   (`FixedPeer`, `crates/tod/src/serve/peer.rs`). Go on with point 2.
@@ -126,7 +127,9 @@ were read at `42252c27a131`: the `Display` of `stores::Error`, `crates/tod/src/s
     tod <word>: the stores did not open: stores: <data>: the record store's form level 3 is newer than this binary's form level 2
     tod <word>: the stores did not open: the record store's form level 3 is newer than this binary's form level 2
 
-In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. No act of this page
+In the play the five words changed no file of `<data>`, and the start changed `health.json` alone. That holds of a root at
+rest: on a root that a kill left, `tod status` and the start of the earlier build change the bytes of the record store's
+index (not played here). No act of this page
 asks for one of them here. Their forms are those of check 3 of step 5, of step 6 and of `the-replacement-word.md`, with
 the earlier build's `tod`. The first four stand here as those pages have them now, and the second play typed them without
 the guard, with `"$data"`:

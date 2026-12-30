@@ -7,11 +7,18 @@ one procedure:
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
   `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
   `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
+- The same page, its step 7: the unit reads `ActiveState=failed` while `tod status` ends at status 0 with
+  `service status=healthy ... process=gone`. A signal ended the service and the manager starts it no more, and
+  `health.json` is the last word of the ended process. Take the look at the start limit there, with its
+  `systemctl reset-failed`.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
+- `a-deploy-of-a-new-build.md`: the unit serves a root by one build of `tod` and is to serve the same root by another. Or a
+  deploy went through and the build of before is to serve again: set the names there and go to its point 9. Or a kill of
+  the service fell into a provider call: read its point 7.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
 - `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
   one with none. Or a start ends with a line that holds
@@ -23,7 +30,9 @@ one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
 - No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
   `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
-  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap.
+  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap. No page says yet what an
+  operator does at a spent share. Where the spend row of an idle scope is damaged, the first `tod status` at the
+  operator's endpoint ends with `tod status: the status read failed`, and the service then ends `unhealthy` with `stores`.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other
@@ -65,5 +74,6 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
   last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
   `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
-  needs a stopped root: beside a running service that form ends at status 3 with no such line. No line of these pages and no
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No bound stands on the
+  document's age: it can read `healthy` while it is old, so read its `host_ms` against the clock. No line of these pages and no
   code gives a command that reads the document.

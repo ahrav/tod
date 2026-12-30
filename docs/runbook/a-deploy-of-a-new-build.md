@@ -67,8 +67,8 @@ each `tod resume` of this page, and go to point 3.
 
 - **`paused=yes`:** someone else said a pause. Stop, and leave its end to whoever said it.
 - **Status 3 with `another process holds the root, and no front is named for it`:** one of the three names is absent or
-  out of its form. Correct it. A deployment with no front can say no pause beside the service: go to point 3, at the
-  price below.
+  out of its form. Correct it. A deployment with no front can say no pause beside the service: read "What an end without
+  the sign costs" below, and go to point 3.
 - **Status 1 or 3 with any other line:** the front was not reached, or it refused. Stop.
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
