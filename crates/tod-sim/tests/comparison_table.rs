@@ -1029,23 +1029,30 @@ mod comparison {
         let run = Run::new(dev, part, &ruled, passes).map_err(said("RULED"))?;
         let lines = run.lines(marks.as_deref());
         let lines = lines.map_err(said("MARKS by TOD_COMPARISON_HOLDOUT"))?;
-        let (name, text) = match marked {
-            true => ("costs.jsonl", lines.private),
-            false => (
-                "export.json",
-                run.export().map_err(said("HOLDOUT"))?.reports_text(),
-            ),
+        let own: Vec<_> = match marked {
+            true => vec![("costs.jsonl", lines.private)],
+            false => {
+                let export = run.export().map_err(said("HOLDOUT"))?;
+                let names = ["export-reports.json", "export-causes.json"];
+                iter::zip(names, texts(&export)).collect()
+            }
         };
         let folder = path("EXPORT").canonicalize().map_err(said("EXPORT"))?;
-        let staged = folder.join(format!("{}.new", process::id()));
-        let name = folder.join(name);
-        if taken.contains(&name) {
-            return Err(said("EXPORT")("the name of its file is another variable's"));
+        let own = own.into_iter();
+        let own: Vec<_> = own.map(|(name, text)| (folder.join(name), text)).collect();
+        let is_taken = |name: &PathBuf| taken.contains(name) || name.is_dir();
+        if own.iter().any(|(name, _)| is_taken(name)) {
+            return Err(said("EXPORT")("the name of its file is taken"));
         }
-        let file = fs::File::create_new(&staged);
-        let file = file.and_then(|mut file| file.write_all(text.as_bytes()));
-        let moved = file.and_then(|()| fs::rename(staged, name));
-        moved.map_err(said("EXPORT"))?;
+        let staged = |name: &Path| name.with_extension(format!("{}.new", process::id()));
+        for (name, text) in &own {
+            let file = fs::File::create_new(staged(name));
+            let file = file.and_then(|mut file| file.write_all(text.as_bytes()));
+            file.map_err(said("EXPORT"))?;
+        }
+        for (name, _) in &own {
+            fs::rename(staged(name), name).map_err(said("EXPORT"))?;
+        }
         Ok(lines.public)
     }
 
@@ -1139,13 +1146,31 @@ mod comparison {
         for name in &NAMES[5..] {
             whole.insert(name, Some("not-run".into()));
         }
+        let causes = root.join("EXPORT/export-causes.json");
+        let refused = |held: &BTreeMap<_, _>| {
+            let refusal = entry(held).expect_err("a taken name");
+            let files = fs::read_dir(root.join("EXPORT")).expect("a directory");
+            assert_eq!(files.count(), 1, "{refusal}");
+            assert!(refusal.starts_with("TOD_COMPARISON_EXPORT: "), "{refusal}");
+        };
+        fs::create_dir(&causes).expect("a directory");
+        refused(&whole);
+        fs::remove_dir(&causes).expect("the directory is removed");
+        fs::write(&causes, RULED).expect("a file");
+        let mut held = whole.clone();
+        held.insert("RULED", at("EXPORT/export-causes.json"));
+        refused(&held);
         let ahead = entry(&whole).expect("the lines ahead of the run");
         assert_eq!(ahead.matches(r#""accepted":"none""#).count(), 2, "{ahead}");
         assert!(ahead.ends_with("}\nnone no-arm\n"), "{ahead}");
         let written = |name| fs::read(root.join("EXPORT").join(name)).expect("a file");
-        let items = serde_json::from_slice::<Value>(&written("export.json")).expect("one object");
-        let reports = items["reports"].as_array().map(Vec::len);
-        assert_eq!(reports, Some(9), "{items}");
+        let counts = || {
+            ["export-reports.json", "export-causes.json"].map(|name| {
+                let items: Value = serde_json::from_slice(&written(name)).expect("one object");
+                ["reports", "causes"].map(|list| items[list].as_array().map(Vec::len))
+            })
+        };
+        assert_eq!(counts(), [[Some(9), None], [None, Some(0)]]);
 
         let part = frozen(&dev(), RULED);
         let made = |name: &str, words: &str| {
@@ -1182,6 +1207,7 @@ mod comparison {
         }
         let ran = entry(&whole).expect("the lines ahead of the marks");
         assert_eq!(ran + "none no-arm\n", ahead);
+        assert_eq!(counts(), [[Some(9), None], [None, Some(1)]]);
         let passes = [
             None,
             None,
