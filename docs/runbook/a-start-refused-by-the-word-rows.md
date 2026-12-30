@@ -663,8 +663,8 @@ Make the record file as below, from "Start a fresh record in a private directory
 two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
 `--arg project "<owner>/<name>"`:
 
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record"
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record"
 
 A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
 delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
@@ -796,7 +796,8 @@ count does not show that the two files are of one run, so go by the two paths th
 
 **A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
 project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
-of any sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
+of any sending and ahead of the stop that a mark of 202 names. `tod status` uses the logs, so the root is then no longer as
+laid, and a compartment's log of 4,096 frames or more stays beside its main file.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
@@ -1013,8 +1014,8 @@ of its first start: `env -u TOD_FRONT_FOR tod pause "${data:?}"`. (Outside plays
 start, stop, carry and resume in this order in units, on a root laid by hand and without the copy of act 2; and that copy
 apart, on a paused root.)
 
-1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again by row 3 of "The refusal lines"
-   of `a-first-configured-start-on-a-fresh-root.md`, with no start behind it.
+1. Where the record holds a `tod spend ... cap` said since the copy, say the last one of each scope again by step 2 of
+   `a-scope-at-its-cap.md`, which gives their order, with no start behind it.
 2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record, and with the
    unit's `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry:
    write its line into the record for act 4. Where another one is absent here, take step 7 and then step 1: that start gains
@@ -1031,7 +1032,8 @@ apart, on a paused root.)
    `<billionths>` is the figure as written down. A line of the record is as old as its read, and what was charged since is
    missing: write the time of the read beside the carry, and take no line that is no newer than the laid copy. Good end:
    status 0 with the scope's line, `settled_billionths` at the figure and `written=yes`, or `written=no` where it stood
-   there. A `reserved_billionths` on that line counts on top.
+   there. A `reserved_billionths` on that line counts on top. Do not take it off the figure: that sum can be released at
+   nothing, and the line can then end above what was spent, by the printed sum at most.
 4. Start the unit by step 7, still paused. Hand over each carry with its figure and the time of its line, and the line of
    each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
    carry holds.
@@ -1261,7 +1263,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
   answered 202 through a hold of 600 s and handled behind its end. From the build that holds
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
-  of these rows, a hold of the log of a compartment of the blob store at its bound of 256 MiB shows in the document, whose
+  of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
+  left a long log and its rounds have not caught up yet, shows in the document, whose
   `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread, and
   in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
   come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,

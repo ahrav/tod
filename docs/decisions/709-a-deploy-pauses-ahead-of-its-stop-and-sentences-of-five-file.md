@@ -67,11 +67,12 @@ In `652-no-build-that-ships-holds-the-test-switch-of-a-session.md`:
 
 - "Each of its 23 cases that needs the switch as a whole shows as ignored without the feature: 1 in `tests/start/bodies.rs`,
   2 in `crossing.rs`, 6 in `intake_paths.rs`, 1 in `members.rs`, 1 in `no_result.rs`, 2 in `peer_loop.rs`, 2 in
-  `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`." They are 24 since the change of issue 665.
-- "The other 210 run under `agent` alone, the set that a deployment ships." They were 214 behind that change, and are 221
-  since the change of issue 666. The section "Checks" of `AGENTS.md` holds the count of the head.
+  `session_unit.rs`, 4 in `triage_arm.rs` and 4 in `wired.rs`." They were 24 behind the change of issue 665, and later
+  changes add to them.
+- "The other 210 run under `agent` alone, the set that a deployment ships." They were 214 behind that change, and later
+  changes add to them. The section "Checks" of `AGENTS.md` names no count, and the run itself prints it.
 - "A run under `agent` alone is a part of the check of `start` and no evidence for the 23 cases that show as ignored there, so
-  the check needs both lines." It stands, with 24.
+  the check needs both lines." It stands but for the count.
 
 In `635-tod-carry-posts-event-files-to-a-front-s-intake-and-keeps-th.md`:
 

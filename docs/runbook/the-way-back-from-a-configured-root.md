@@ -285,8 +285,9 @@ At status 0 of act 4 take the first of these that holds, in this order (the orde
 4. **`pending=0`:** with the live `unread` 0 from act 2, the triage drain is complete. Go on with point 4. The root
    stays paused until `tod resume`.
    On a root that holds projects this branch needs 0 on every line that the paragraph on such a root names. The compare
-   of point 4 does not cover a body held from a project's path, since the bare id does not find it (`Project::held_key`,
-   `crates/tod/src/serve/projects.rs`; read in the code): hold it back, and ask whoever owns the deployment.
+   of point 4 covers a body held from a project's path where the record's line names that project in `project`, by "What
+   `project` holds" in "The senders' records" of point 4 of the copy page (`Project::held_key`,
+   `crates/tod/src/serve/projects.rs`; read in the code).
 5. **`pending` above 0:** the root is to run sessions again. Read two things in the deployment's record first. Where one
    is not so or the record does not say, leave the root paused, and stop.
    - Nobody else said a pause since the closing word of point 2, so the one that stands is this page's own.

@@ -44,8 +44,8 @@ level 2 refuses all six with the line `the record store's form level 3 is newer 
 - `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. All shares sum to at most
   `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. `tod status` prints the three on
   its line `spend source=triage`, as `cap_billionths=`, `settled_billionths=` and `reserved_billionths=`. Leave room at the
-  first gain: a root whose shares take all of `<cap>` is closed to a further project, but where `tod spend` raises the cap
-  (row 3 of "The refusal lines" of the first start's page). A spend that was carried onto the root counts here too.
+  first gain: a root whose shares take all of `<cap>` is closed to a further project, until `tod spend cap` lowers a stored
+  share or raises the root's cap (`a-scope-at-its-cap.md`). A spend that was carried onto the root counts here too.
 - `<word>` is 1 to 64 bytes of lowercase letters, digits and `-`, and `/v1/intake/<word>` is that project's path. With
   two entries or more at most one has no word, and its path is `/v1/intake`.
 
@@ -107,12 +107,12 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `outside its form` | The line names no entry. Compare each one with point 2, with no space at either end of the value. |
 | `more than 8 entries` | Take out entries that the root lacks. |
 | `one name twice` | Take out one of the two. A stored project keeps its stored share. |
-| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` takes the stored cap, `cap_billionths=` on the line `spend source=triage` of `tod status`. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or raise the cap (point 2). |
+| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` and each stored project's entry take the stored caps, `cap_billionths=` on the `spend` lines of `tod status`. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). |
 | `two entries with no path word` | Give a word to each project that the root lacks. |
 | `one path word twice` | Give another word to a project that the root lacks. |
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
-| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain, or raise the cap (point 2). Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
+| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
 | `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (not played). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at
@@ -133,9 +133,9 @@ the word below, and start the unit by step 7.
 Good end: status 0 with three lines for each project of the value. One opens with `source=<label>`, where the label is
 `p-` and 24 hexadecimal digits. One opens with `spool source=<label>` and one with `spend source=<label>`, and both end
 with `project=<owner>/<name>`. More than 60 s behind the last check, `state=stale` and an alert of the kind `stale` are
-no fault on a stopped root. Compare each name once more, and each share with `cap_billionths=` on the `spend` line: at a
-wrong one take "The copy laid back" ahead of point 7, while no sender has posted. At any other end read the line by "The
-line of a refusal" of step 5.
+no fault on a stopped root. Compare each name once more, and each share with `cap_billionths=` on the `spend` line. At a
+wrong name take "The copy laid back" ahead of point 7, while no sender has posted, and at a wrong share
+`a-scope-at-its-cap.md`. At any other end read the line by "The line of a refusal" of step 5.
 
 ## 7. The senders' turn
 

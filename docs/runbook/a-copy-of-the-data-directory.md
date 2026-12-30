@@ -180,7 +180,8 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
   of step 5, and `tod check` on the record store, alone look for a damaged page. The word writes on a stopped root too:
   for each alert that it records anew a note in `records/` and the alert's text in the source's file below `blobs/`, the
   onset of old work on the source's row, the store's clock mark, and `spool/spool.db-shm` at each run. So a copy on which
-  it ran differs from its source in these, and in the logs that the first run folded.
+  it ran differs from its source in these, and in the logs that the first run used: a compartment's log of 4,096 frames or
+  more stays beside its main file.
 - **Any other end:** write it down, and read the line by "The line of a refusal" of step 5. A line that holds
   `are not of one life` takes the first procedure from its start. In these three cases begin here again at point 1, with
   a new `at` and a record of its own, ahead of a further word:
@@ -394,12 +395,12 @@ that ends as not judged gives no class. A line that reads `other` is not `absent
 delivery: settle that delivery by the identity check below. Two deliveries that share an id on two paths are no such delivery.
 Judge each by its own line, where `absent` with a 202 is the stop whatever the other line reads.
 
-Make the record file as below, from "Start a fresh record in a private directory" on. Run these two in the place of the
-two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
+Make the record file by "The senders' records" of step 6, from "Start a fresh record in a private directory" on. Run these
+two in the place of the two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
 `--arg project "<owner>/<name>"`:
 
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
-    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record"
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,project:$project} else error("expected one posted body") end' "<posted body>" >> "$record"
 
 A line with the wrong project's name, or with `null` in the place of a name, reads `absent` although the root holds the
 delivery, or takes the class of another delivery of that id. So the name comes from the deployment's record and never from
@@ -503,7 +504,8 @@ count does not show that the two files are of one run, so go by the two paths th
 
 **A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
 project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
-of any sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
+of any sending and ahead of the stop that a mark of 202 names. `tod status` uses the logs, so the root is then no longer as
+laid, and a compartment's log of 4,096 frames or more stays beside its main file.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
