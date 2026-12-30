@@ -1,0 +1,54 @@
+# tod status prints the spool line of the source triage
+Area: Service
+
+Ticket 729, an addition to the service of issue #209. A bundle that was answered 202 and stood in the spool under
+`triage`, not yet taken in, showed in no line of the word. Now one print of `tod status` reads the drain of a root.
+
+## The line
+
+On a root that holds the triage root's scope the word prints `spool source=triage layout=.. left=.. unread=.. range=..
+append_failure_kind=.. append_failure_age_ms=..`, with no `project=`, behind the line of `intake` and ahead of the
+projects' lines. `serve::status::projects` reads it for both roads, and `operator::Listing` holds it as `triage`. The
+failure is that source's own, `-` on a stopped root as on each `spool` line there. A root of `intake` alone prints what it
+printed, and so does each other line. The word's status, its alerts and its refusals stay.
+
+## What it counts
+
+`unread` counts the positions above both the acknowledged one and the stored cursor's (`render::unread`). At status 0, by
+the `tod` of the root's own unit, each delivery that stands in the spool under `triage` is in this `unread`, in the
+`pending` of `source=triage`, or done. The take-in puts the event and the cursor in one commit (`Kernel::take_chunk`), and
+`Kernel::intake_health` gives the position and the pending count of one version of the cursor.
+
+- **`unread` also counts** a job's result, and an append that was answered 503 and stands.
+- **A body that sorts as held** stands under `intake`, and is in neither.
+- **A repeat** leaves `unread` at its take-in and gets no event: the first body of its id is pending or done.
+- **An arrival that the take-in refuses for its size** stays in `unread` with each one behind it, beside a
+  `last_failure_kind` on the source line.
+- **An event of a cancelled task** stays in `pending` until a pass of the worker retires it (`retire`,
+  `crates/tod-kernel/src/worker/inbox.rs`), and one whose payload is lost stays there.
+- **Beside a running service** the spool is read ahead of the cursors. A delivery taken in between is in `pending`, and one
+  answered between is in neither, so a drain is read with the senders stopped.
+- **A damaged row of a source in the spool** refuses a stopped root, at `the source's stored deliveries are damaged`.
+
+## The sentences that end
+
+Each is quoted whole, and each landed file keeps its bytes.
+
+- `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: "The document shows each on its row, and the
+  `spool` line prints those of `intake`." Each source's `spool` line prints its own.
+- The same file: "The `spool` line of `tod status` is of `intake` alone." and "What stands unread under `triage` is read from
+  `unread` in the health document of a running service." The sentence behind them stays: "A stored cursor can cover a
+  delivery before the spool acknowledges it, so `unread: 0` does not establish that replacement can proceed."
+- `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "Both hold for `triage` and `intake`." The second of
+  its two does not. "One further `spool` line for each stored project stands between those two." So does that of `triage`.
+- `628-the-way-back-from-a-configured-root-stops-at-a-compare.md`: "**Four landed words are the typed read of a stopped
+  configured root (point 3):** the pause, the start, the stop and `tod status`." Two are, the pause and `tod status`.
+- The same file: "**The paused start must show `unread` 0 for `triage` (point 3).**" No start is made there: the print of the
+  stopped root holds both counts. "A sound root reads so too, more than 60 s behind its last check (`STALE_AFTER_MS`, the
+  bound that the set-up stores for the source, `crates/tod/src/serve/setup.rs`), so the operator takes the start, the stop
+  and the word once more." Now the operator reads on: at `state=stale` too a failed take-in shows in `last_failure_kind`.
+- The same file: "The page waits on `pending` and `unread` of `triage` in that document and replaces no spool." It waits on
+  one print of the word.
+- `678-a-root-that-holds-projects-is-read-as-drained-on-every-proje.md`: "The word prints no spool line for `triage`, so its
+  row in one document, read ahead of the print, holds `pending` 0 and `unread` 0." The print alone is read, and "A root with
+  no project keeps each landed reading, end and command." ends with it.

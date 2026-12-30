@@ -53,11 +53,12 @@ pub fn projects(
         Some(format!("{line} project={}", alias(scope)?))
     });
     let spend_lines = root.into_iter().chain(own).collect::<Option<_>>()?;
+    let of_triage = |_| read_of(spool, &triage, failure(&triage));
+    let triage = listed.root.as_ref().map(of_triage);
     let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
     let named = named.into_iter().map(read).collect();
-    let of_triage = |_| read_of(spool, &triage, failure(&triage));
     Some(Listing {
-        triage: listed.root.as_ref().map(of_triage),
+        triage,
         named,
         spend_lines,
     })
