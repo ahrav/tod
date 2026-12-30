@@ -268,6 +268,7 @@ fn a_refused_reservation_gives_503_and_the_next_read_serves() {
 fn a_read_behind_eight_refused_reservations_in_turn_is_served_whole() {
     const LINES: usize = 101;
     const LONGEST: usize = 143;
+    const TAIL: usize = 177;
     let case = Case::new("ep-13-facts-refused-in-turn");
     let served = Served::new(&case, &StoreClock::at(START), quiet());
     let read = || served.exchange(&get("/v1/reports"));
@@ -280,6 +281,7 @@ fn a_read_behind_eight_refused_reservations_in_turn_is_served_whole() {
         ("the count's chunk", entered, Refuses::Bytes(chunk), chunk),
         ("the page's chunk", entered, Refuses::Bytes(chunk), chunk),
         ("the facts", entered, Refuses::Bytes(facts), facts),
+        ("the tail", entered, Refuses::Bytes(TAIL), TAIL),
         ("the body", scanned, Refuses::Next, expected.len()),
     ] {
         for turn in 1..=tod_listener_https::WORKERS {

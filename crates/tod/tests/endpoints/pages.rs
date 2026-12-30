@@ -788,3 +788,17 @@ fn six_held_reads_keep_their_permits_beside_five_early_ends() {
     served.close();
     case.finish();
 }
+
+#[test]
+fn a_read_behind_eight_pages_in_turn_that_end_at_the_byte_count_is_served() {
+    let case = Case::new("ep-pages-permits-bytes");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, [sized(0, BYTES), sized(1, 40)].concat().as_bytes());
+    for turn in 0..=tod_listener_https::WORKERS {
+        let (numbers, _, next) = read(&served, "");
+        assert_eq!(numbers, [0], "read {turn}");
+        assert!(next.is_some(), "line 1 stands on the next page");
+    }
+    served.close();
+    case.finish();
+}

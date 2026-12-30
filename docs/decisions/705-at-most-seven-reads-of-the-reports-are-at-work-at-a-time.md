@@ -5,7 +5,8 @@ A read of `GET /v1/reports` takes one of seven permits ahead of its first read, 
 gives the permit back when the handler returns. With none free the handler answers 503 with 0 bytes at once and reads
 nothing. So seven reads at work leave one of the listener's eight workers for a post, an operator's call or the health
 document. "Limits" names what else can hold that worker. *A page*, *the table* and *a scan* are those of
-`667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`.
+`667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`, and a page also ends at 3 MiB of lines by
+`688-a-page-of-the-reports-also-ends-at-3-mib-and-states-its-tabl.md`.
 
 The reason. A worker serves one connection at a time, and a read holds its worker while it reads the sink and the store.
 The store's handle is one lock. At most once in 10 s one read scans for the table, and the row reads of the others wait
@@ -35,6 +36,9 @@ with two trace entries each.
   Both send the reader 0 bytes. The gate stands ahead of the handler, so a request that it refuses takes no permit.
 
 The front relays this 503 as it relays each other one.
+
+No case turns red under a scan that holds no permit, a count that two services of one process share, an operator's call
+that takes a permit, or a refused read that reads the sink, so these four are held by reading alone.
 
 ## What a reader does at a 503
 
@@ -140,6 +144,15 @@ Of `667-the-reports-read-answers-in-pages-each-with-the-totals-at-it.md`:
     scan holds it." A call of the loop waits as before.
   - "Behind a start that is the whole sink, and each first page beside it waits too."
   - "The reports read answers with one page of them.", on the time ahead of the settled write of the health file.
+
+Of `688-a-page-of-the-reports-also-ends-at-3-mib-and-states-its-tabl.md`:
+
+- "A page holds its first line whole whatever its length, so a walk at the host always moves on." Each page that is served
+  moves it on. A try past the seventh read gets no page, and the walk stands where it is until a try is served.
+- "A walk by `next` needs no wait." It needs none behind a page. Behind a 503 it waits one second, by "What a reader does
+  at a 503".
+- "The read that made a failed scan got the 503." It still does. A read past the seventh gets a 503 of the same form and
+  makes no scan, so a 503 does not say that a scan failed.
 
 Of `539-the-reports-read-adds-each-line-s-time-and-its-task-s-cost.md`:
 
