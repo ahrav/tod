@@ -417,6 +417,15 @@ fn rows() -> i32 {
                 spend.settled.billionths(),
                 spend.holds.len()
             );
+            for hold in &spend.holds {
+                println!(
+                    "hold scope={} amount={} reserved_at_ms={} call={:?}",
+                    spend.scope,
+                    hold.amount.billionths(),
+                    hold.reserved_at.as_millis(),
+                    hold.call,
+                );
+            }
         }
     }
     for record in support::rows(&opened.records, RecordKind::Operation) {
@@ -433,13 +442,14 @@ fn rows() -> i32 {
     for record in support::rows(&opened.records, RecordKind::TraceEntry) {
         if let Record::TraceEntry(entry) = record {
             println!(
-                "trace task={} run={:?} kind={:?} cost={} outcome={:?} component={:?}",
+                "trace task={} run={:?} kind={:?} cost={} outcome={:?} component={:?} created_at_ms={}",
                 entry.task,
                 entry.run,
                 entry.kind,
                 entry.cost.billionths(),
                 entry.outcome,
                 entry.component,
+                entry.created_at.as_millis(),
             );
         }
     }
