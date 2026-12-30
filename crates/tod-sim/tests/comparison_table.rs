@@ -4,13 +4,14 @@ mod comparison_part;
 
 mod comparison {
     use std::collections::BTreeSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use serde_json::{Value, json};
     use tod_sim::comparison::arm::{Decision, Record, exact, grouped};
     use tod_sim::comparison::labels::Defect;
     use tod_sim::comparison::labels::Severity::{S1, S2};
     use tod_sim::comparison::marks::{Export, Marks, export};
-    use tod_sim::comparison::scores::scores;
+    use tod_sim::comparison::scores::{Scores, scores};
     use tod_sim::comparison::set::{Event, Part, Refusal, read};
 
     use crate::comparison_part::{Laid, development, hash, put};
@@ -83,11 +84,16 @@ mod comparison {
         assert_eq!(a, "useful useful right useful useful false - right useful");
         assert_eq!(b, "useful right right wrong useful false - right useful");
 
-        let mut records = answers(&part, "new");
-        records.swap(7, 8);
-        for records in [&records[..], &records[..7]] {
-            let refusal = scores(&part, records, 0).expect_err("another list");
-            assert_eq!(refusal.word, "records");
+        let whole = answers(&part, "new");
+        let mut swapped = whole.clone();
+        swapped.swap(7, 8);
+        for records in [&swapped[..], &whole[..7]] {
+            let scored = scores(&part, records, 0).err();
+            let exported = export(&part, &[&whole, records]).err();
+            for refusal in [scored, exported] {
+                let refusal = refusal.expect("another list");
+                assert_eq!((refusal.word, &*refusal.place), ("records", "records"));
+            }
         }
     }
 
@@ -148,6 +154,16 @@ mod comparison {
         Marks::read(export, marks.to_string().as_bytes())
     }
 
+    fn misses<'a>(
+        part: &'a Part,
+        records: &'a [Record],
+        rule: &Scores<'_>,
+    ) -> [Vec<&'a Defect>; 3] {
+        let arm = scores(part, records, 100).expect("scores");
+        let (s1, both) = (arm.critical_misses(&[S1]), arm.critical_misses(&[S1, S2]));
+        [s1, both, arm.new_critical_misses(&[S1], rule)]
+    }
+
     #[test]
     fn a_critical_miss_and_an_accepted_defect_read_their_lists() {
         let laid = development().with("/labels/defects/1/severity", json!("s2"));
@@ -156,16 +172,13 @@ mod comparison {
         let ids = |defects: Vec<&Defect>| defects.iter().map(|one| &*one.id).collect::<String>();
         let rule = answers(&part, "new+101 none none new new");
         let rule = scores(&part, &rule, 100).expect("scores");
-        for (words, [s1, both, new]) in [
+        for (words, expected) in [
             ("new none none none new", ["", "d2", ""]),
             ("none", ["d1d3", "d1d2d3", "d3"]),
             ("new none none new new+101", ["d3", "d3", "d3"]),
         ] {
             let records = answers(&part, words);
-            let arm = scores(&part, &records, 100).expect("scores");
-            assert_eq!(ids(arm.critical_misses(&[S1])), s1, "{words}");
-            assert_eq!(ids(arm.critical_misses(&[S1, S2])), both, "{words}");
-            assert_eq!(ids(arm.new_critical_misses(&[S1], &rule)), new, "{words}");
+            assert_eq!(misses(&part, &records, &rule).map(ids), expected, "{words}");
         }
 
         let records = answers(&part, "quiet new+15 new");
@@ -188,7 +201,7 @@ mod comparison {
         let part = part(&development());
         let [a, b] = rule_arms(&part);
         let one = "new=lease quiet none new=lease new none none none new=clock";
-        let two = "quiet new none new=lease none none none none new=clock";
+        let two = "quiet new none new=clock none none none none new=clock";
         let passes = [a, b, answers(&part, one), answers(&part, two)];
         let read = |order: [usize; 4]| {
             let arms = order.map(|nth| &*passes[nth]);
@@ -223,7 +236,8 @@ mod comparison {
         let part = part(&development().with("/labels/defects/1", planted));
         let arms = [
             "new new none none quiet none refused none repeat",
-            "none new none new",
+            "none new none new new",
+            "none none none new=clock",
             "none none none new=a\"lease\"\nends",
             "none none none new=a\"lease\"\nends none new=flake",
             "none none new=clock new=a\"lease\"\nends",
@@ -247,9 +261,11 @@ mod comparison {
         };
         let [one, two] = [1, 2].map(|seed| report("b1", seed, own));
         let flake = report("b3", 9, "null");
-        let reports = listed(&[one, two, report("b1", 3, planted), flake]);
+        let five = report("b2", 1, own);
+        let reports = listed(&[one, two, report("b1", 3, planted), five, flake]);
         let causes = listed(&[
             cause(3, r#""a\"lease\"\nends","fix":"a read takes one clock""#),
+            cause(3, r#""clock","fix":"a read takes one clock""#),
             cause(1, r#""clock","fix":"end_work keeps the lease""#),
         ]);
         let read = export(&part, &arms.each_ref().map(Vec::as_slice));
@@ -258,13 +274,35 @@ mod comparison {
         assert_eq!(text, expected);
     }
 
+    fn ends<T>(read: impl FnOnce() -> T) -> String {
+        let ended = catch_unwind(AssertUnwindSafe(read)).err();
+        let message = ended.expect("a panic").downcast::<String>();
+        *message.expect("a message")
+    }
+
     #[test]
     fn the_intake_takes_one_mark_of_each_family_for_each_item() {
         let part = part(&development());
         let records = answers(&part, "new none none new=lease");
-        let export = export(&part, &[&records]).expect("an export");
+        let beyond = answers(&part, "none new none new=clock");
+        let [export, other] =
+            [&records, &beyond].map(|records| export(&part, &[records]).expect("an export"));
         let sound = marked(&export, |_, _| true);
-        intake(&export, &sound).expect("a sound file");
+        let marks = intake(&export, &sound).expect("a sound file");
+        let rows = scores(&part, &beyond, 100).expect("scores").rows;
+        let (report, cause) = (rows[1].0, rows[3].0);
+        assert!(marks.actionable(&cause));
+        let other: Value = serde_json::from_str(&other.text()).expect("one object");
+        for (ended, list, seed) in [
+            (ends(|| marks.actionable(&report)), "reports", "2"),
+            (ends(|| marks.supported(&cause)), "causes", "3"),
+        ] {
+            let mut items = other[list].as_array().expect("a list").iter();
+            let item = items.find(|item| item["bundle"]["seed"] == seed);
+            let id = item.expect("an item")["item"].as_str().expect("an id");
+            assert!(ended.contains(id), "{ended}");
+        }
+
         let list = sound["marks"].as_array().expect("a list");
         assert_eq!(list.len(), 6);
         let less = |nth| json!([&list[..nth], &list[nth + 1..]].concat());
@@ -273,26 +311,37 @@ mod comparison {
             mark["mark"] = json!(word);
             json!([&list[..], &[mark]].concat())
         };
-        for (word, pointer, to) in [
-            ("version", "/v", json!(2)),
-            ("marks", "/note", json!(1)),
-            ("marks", "/marks/0/note", json!(1)),
-            ("unknown", "/marks/0/item", json!("0123456789abcdef")),
-            ("missing", "/marks", less(0)),
-            ("missing", "/marks", less(5)),
-            ("missing", "/marks", json!([])),
-            ("twice", "/marks", again(0, "actionable")),
-            ("twice", "/marks", again(1, "not-actionable")),
-            ("twice", "/marks/1/family", json!("a")),
-            ("other-kind", "/marks/0/mark", json!("supported")),
-            ("other-kind", "/marks/1/mark", json!("unsupported")),
-            ("other-kind", "/marks/4/mark", json!("actionable")),
-            ("other-kind", "/marks/5/mark", json!("not-actionable")),
+        let stray = "0123456789abcdef";
+        let unknown = json!({"item": stray, "family": "a", "mark": "actionable"});
+        let unknown = json!([&list[..], &[unknown]].concat());
+        let ids = list.iter().filter_map(|mark| mark["item"].as_str());
+        let ids: Vec<_> = ids.collect();
+        let (first, last) = (&ids[..1], &ids[5..]);
+        for (word, pointer, to, places) in [
+            ("version", "/v", json!(2), &["marks"][..]),
+            ("marks", "/note", json!(1), &[]),
+            ("marks", "/marks/0/note", json!(1), &[]),
+            ("unknown", "/marks", unknown, &[stray]),
+            ("missing", "/marks", less(0), first),
+            ("missing", "/marks", less(5), last),
+            ("missing", "/marks", json!([]), &ids),
+            ("twice", "/marks", again(0, "actionable"), first),
+            ("twice", "/marks", again(1, "not-actionable"), first),
+            ("twice", "/marks/1/family", json!("a"), first),
+            ("other-kind", "/marks/0/mark", json!("supported"), first),
+            ("other-kind", "/marks/1/mark", json!("unsupported"), first),
+            ("other-kind", "/marks/4/mark", json!("actionable"), last),
+            ("other-kind", "/marks/5/mark", json!("not-actionable"), last),
         ] {
             let mut marks = sound.clone();
             put(&mut marks, pointer, to);
+            let text = marks.to_string();
+            let note = text.find(r#""note""#).map(|at| format!("1:{}", at + 6));
+            let mut places = places.iter().copied().chain(note.as_deref());
             let refusal = intake(&export, &marks).expect_err(word);
             assert_eq!(refusal.word, word, "{pointer}: {refusal:?}");
+            let placed = places.any(|place| place == refusal.place);
+            assert!(placed, "{pointer}: {refusal:?}");
         }
     }
 
@@ -302,23 +351,35 @@ mod comparison {
         let [a, _] = rule_arms(&part);
         let one = answers(&part, "new=lease none none none none new=flake");
         let two = answers(&part, "none none new=lease");
-        let export = export(&part, &[&a, &one, &two]).expect("an export");
+        let other = answers(&part, "new=clock");
+        let quiet = answers(&part, "quiet=lease");
+        let export = export(&part, &[&a, &one, &two, &other]).expect("an export");
         for (report, cause) in [("ab", "a"), ("ab", "b"), ("a", "ab"), ("b", "ab")] {
-            let marks = marked(&export, |item, family| {
-                let is_cause = item["cause"].is_string();
-                (if is_cause { cause } else { report }).contains(family)
+            let marks = marked(&export, |item, family| match item["cause"].as_str() {
+                None => report.contains(family),
+                Some("lease") => cause.contains(family),
+                Some(_) => cause != "ab",
             });
             let marks = intake(&export, &marks).expect("a sound file");
-            let read = |records, event: usize| {
+            let row = |records, event: usize| {
                 let scores = scores(&part, records, 100).expect("scores");
-                let row = scores.rows[event - 1].0;
+                scores.rows[event - 1].0
+            };
+            let read = |records, event| {
+                let row = row(records, event);
                 (marks.actionable(&row), marks.supported(&row))
             };
             let (actionable, supported) = (report == "ab", cause == "ab");
-            assert_eq!(read(&a, 1), (actionable, false));
-            assert_eq!(read(&one, 1), (actionable, supported));
-            assert_eq!(read(&two, 3), (actionable, supported));
-            assert_eq!(read(&one, 6), (actionable, false));
+            assert_eq!(read(&a, 1), (actionable, None));
+            assert_eq!(read(&one, 1), (actionable, Some(supported)));
+            assert_eq!(read(&two, 3), (actionable, Some(supported)));
+            assert_eq!(read(&other, 1), (actionable, Some(!supported)));
+            assert_eq!(read(&one, 6), (actionable, Some(false)));
+            for (records, event) in [(&a, 3), (&quiet, 1)] {
+                let row = row(records, event);
+                ends(|| marks.actionable(&row));
+                ends(|| marks.supported(&row));
+            }
         }
     }
 }

@@ -75,8 +75,9 @@ pub fn scores<'a>(
     let rows = rows(part, records)?;
     let mut defects = Vec::new();
     for defect in &part.labels.defects {
-        let own: Vec<_> = rows.iter().filter(|row| row.label.names(defect)).collect();
-        let reports: Vec<_> = own.iter().filter(|row| row.is_report()).collect();
+        let own = rows.iter().copied().filter(|row| row.label.names(defect));
+        let own: Vec<_> = own.collect();
+        let reports: Vec<_> = own.iter().copied().filter(Row::is_report).collect();
         let mut times = Vec::new();
         for row in &reports {
             let settled = row.event.at_ms.checked_add(row.record.elapsed_ms);
@@ -93,7 +94,7 @@ pub fn scores<'a>(
             defect,
             outcome,
             time_ms,
-            first_report: reports.first().map(|row| ***row),
+            first_report: reports.first().copied(),
         });
     }
     let scored = rows.iter().enumerate().map(|(index, row)| {
@@ -105,8 +106,8 @@ pub fn scores<'a>(
     Ok(Scores { rows, defects })
 }
 
-impl Scores<'_> {
-    pub(super) fn found(&self) -> impl Iterator<Item = &Judged<'_>> {
+impl<'a> Scores<'a> {
+    pub(super) fn found(&self) -> impl Iterator<Item = &Judged<'a>> {
         let defects = self.defects.iter();
         defects.filter(|one| one.outcome == Outcome::Found)
     }
@@ -117,7 +118,7 @@ impl Scores<'_> {
     }
 
     #[must_use]
-    pub fn critical_misses(&self, critical: &[Severity]) -> Vec<&Defect> {
+    pub fn critical_misses(&self, critical: &[Severity]) -> Vec<&'a Defect> {
         let unfound = |one: &&Judged<'_>| one.outcome != Outcome::Found;
         let missed = self.defects.iter().filter(unfound).map(|one| one.defect);
         let missed = missed.filter(|defect| critical.contains(&defect.severity));
@@ -125,7 +126,7 @@ impl Scores<'_> {
     }
 
     #[must_use]
-    pub fn new_critical_misses(&self, critical: &[Severity], rule: &Self) -> Vec<&Defect> {
+    pub fn new_critical_misses(&self, critical: &[Severity], rule: &Scores<'_>) -> Vec<&'a Defect> {
         let mut misses = self.critical_misses(critical);
         misses.retain(|defect| rule.found().any(|one| one.defect == *defect));
         misses

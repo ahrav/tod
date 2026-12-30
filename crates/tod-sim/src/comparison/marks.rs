@@ -1,4 +1,6 @@
 //! `export` gives the items that the judging seats mark, and `Marks::read` takes one mark of each family for each item.
+//! `docs/decisions/696-the-judges-export-names-no-arm-and-each-item-takes-one-mark.md` specifies the `export` and `marks`
+//! file formats and the errors `Marks::read` can return.
 
 use std::collections::BTreeMap;
 use std::iter;
@@ -141,7 +143,12 @@ struct Given {
     mark: Mark,
 }
 
-words!(Family: A, B);
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Family {
+    A,
+    B,
+}
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -176,16 +183,28 @@ impl Marks {
         both.collect::<Result<_, _>>().map(Self)
     }
 
+    fn counted(&self, report: &Row<'_>, content: &Content<'_>) -> bool {
+        let (id, case) = (content.id(), &report.event.case);
+        let counted = self.0.get(&id).copied();
+        counted.unwrap_or_else(|| panic!("{case}: the item {id} is not in the marked export"))
+    }
+
     #[must_use]
     pub fn actionable(&self, report: &Row<'_>) -> bool {
-        self.0[&Content::report(report).id()]
+        assert!(report.is_report(), "{}: no report", report.event.case);
+        self.counted(report, &Content::report(report))
     }
 
+    /// `supported` returns `None` for a report whose `record.cause` is `None`, and `Some(false)` for a report that states a
+    /// cause while its `defect` is `None`.
     #[must_use]
-    pub fn supported(&self, report: &Row<'_>) -> bool {
-        Content::cause(report).is_some_and(|cause| self.0[&cause.id()])
+    pub fn supported(&self, report: &Row<'_>) -> Option<bool> {
+        assert!(report.is_report(), "{}: no report", report.event.case);
+        report.record.cause.as_ref()?;
+        Some(Content::cause(report).is_some_and(|cause| self.counted(report, &cause)))
     }
 
+    /// `accepted` panics if, for any `first_report` in `scores.found()`, `self.0` has no entry for the report item's id.
     #[must_use]
     pub fn accepted(&self, scores: &Scores<'_>) -> usize {
         let first = scores.found().filter_map(|one| one.first_report);
