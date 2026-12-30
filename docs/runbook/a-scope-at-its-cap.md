@@ -22,16 +22,22 @@ Good end: status 0 with the path. Any other end: the path is wrong; correct it a
 ## 1. The reads, the stop and the figures
 
 **Ahead of the stop** read in the deployment's record what sets the unit's values, what reads those that its next start
-receives, and what calls `tod status` at the operator's endpoint. Where it lacks one, stop: nothing is changed yet.
-While the unit serves, take the `spend` lines there, tell by the two points below which caps have to move, and have the
-owner name each new cap. Then stop the unit by step 1 of the first procedure, and write down each `spend` line of:
+receives, what says `tod status`, `tod pause` and `tod resume` at the operator's endpoint, and what reads the answer of
+`GET /v1/health`. Where it lacks one, stop: nothing is changed yet. While the unit serves, take the `spend` lines there,
+tell by the two points below which caps have to move, and have the owner name each new cap.
+
+**The pause and the stop.** At the manager's default `KillMode` a stop inside a call charges its scope the call's whole
+reservation. So where the unit serves and the line `status` reads `paused=no`, say `tod pause`, and read the answer of
+`GET /v1/health` until it holds both `"paused":true` and `"leases_held":0`: the session that runs ends first. Then stop
+the unit by step 1 of the first procedure, and write down each `spend` line of this command:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
 Good end: status 0 with the `spend` lines. Any other end: stop. Hold each named cap against these figures too:
 
-- *The new cap* is above the scope's settled and reserved figures together by what its next calls can reserve: a call at
-  most `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, and a session makes at most 32 calls.
+- *The new cap* is the scope's settled and reserved figures, what the calls that you want cost, and two reservations, so
+  that one cut call does not deny the scope again. Read a call's reservation as `reserved_billionths` while it is in
+  flight. At most it is `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, 32 calls a session.
 - *The sum,* for a project alone: add `cap_billionths` of each project's line, the new share in the place of its own,
   and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
   `cap_billionths`, the root needs a new cap too, of the sum or more.
@@ -57,24 +63,32 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 | 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
 | 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. A word with the same two figures for another scope, said just ahead of it, can cause this. Read the line `status` of the command of step 1. Where it holds `store_ahead_ms=0`, say the same word once more. At another figure, which is how far the host's clock stands behind the store, or at this line again, stop. |
 | 1 | `the commit's outcome is unknown; tod status shows what stands`, or `standard output failed` | The cap can stand: read it by the command of step 1. Where it does not, say the word again. |
-| any | any other end | Read the figures by the command of step 1, and stop. Hand them over with the line of each word that wrote. Where a cap moved, the unit starts no more with its former values: the way on is step 3 with the caps that stand, and the way back is the act of the first row. |
+| any | any other end | Read the figures by the command of step 1, and stop. Hand them over with the line of each word that wrote, and say whether the pause of step 1 stands. Where a cap moved, the unit starts no more with its former values: the way on is step 3 with the caps that stand, and the way back is the act of the first row. |
 
 ## 3. The settings and the start
 
 Where a cap that stands is another than the owner named, take step 2 first. Set `TOD_SPEND_CAP` to the root's
 `cap_billionths` and the share in the project's entry of `TOD_PROJECTS` to that of its line, digit for digit and nothing
-else, by what step 1 read in the record, and write both down there. Start the unit by step 7 of the first procedure.
-With a former value it ends at status 1 with `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`,
-`in TOD_PROJECTS differs from the stored cap, <share>` or `the shares sum to more than TOD_SPEND_CAP`: set the new one,
-and start again.
+else, by what step 1 read in the record, and write both down there. Then read what the next start receives:
 
-Good end: the unit has started healthy, and the scope's next report is written or, by `tod status` at the operator's
-endpoint, its `settled_billionths` stands above the settled and reserved figures of step 1 together. The word itself
-ended the alert, so its absence is no sign. At the alert, take step 1. A denied task is claimed again with no act of
-yours. One that was claimed 8 times or more behind its last step rests first, at most 160 minutes behind its last
-lease's end, and `tod status` lists it as `alert kind=restarts subject=<task id>`: wait for it.
+    systemctl daemon-reload && systemctl show -p Environment,EnvironmentFiles,NeedDaemonReload <unit>
+
+Good end: `NeedDaemonReload=no`, and both figures behind `Environment=` or in a file that `EnvironmentFiles=` names. At
+any other end correct the values, and run it again. Then start the unit by step 7 of the first procedure. With a former
+value the process ends at status 1 while `systemctl start` can end at status 0, and the unit reads `ActiveState=failed`.
+Then the journal holds, behind `tod serve: stores: `, `in TOD_PROJECTS differs from the stored cap, <share>` or
+`TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`, or, behind `tod serve: agent: `,
+`the shares sum to more than TOD_SPEND_CAP`: take this step again.
+
+Good end: the unit has started healthy. Where step 1 said the pause, say `tod resume`, to `paused=no`. Then the scope's
+next report is written, or its `settled_billionths` stands above its settled and reserved figures of step 1 together.
+The word ended the former alert; at a new one take step 1. A denied task is claimed again by itself. One claimed 8 times
+or more behind its last step rests first, at most 160 minutes behind its last lease's end, and `tod status` lists it as
+`alert kind=restarts subject=<task id>`: wait for it.
 
 ## What the word does not do, and what was measured
 
 It moves no cap of a running service, lowers no spend and takes no project out. A copy of `<data>` taken ahead of it
-holds the former cap. Cases of `crates/tod/tests/start/intake_paths.rs` run the word. No step was played under a unit.
+holds the former cap. This page alone was played twice at `59bb48cef745` on one host, with sessions in units, a made
+provider and a made client for the front: a project denied behind two cut calls came back, once behind a new root's cap,
+and the other's records stood. Not played: the pause (played for a deploy), resume, reload, way back, refused commit.
