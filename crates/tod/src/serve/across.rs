@@ -8,7 +8,9 @@ use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
-use tod_core::records::{CompartmentId, EventStatus, OperationState, Position, Receipt, SourceId};
+use tod_core::records::{
+    CompartmentId, EventStatus, FormError, OperationState, Position, Receipt, SourceId,
+};
 use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
 use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
@@ -19,14 +21,14 @@ use super::{setup, wire};
 use crate::stores::{self, BLOBS, Stamp};
 
 const COMPARTMENT: (i64, i64) = (0x546F_6442, 1);
-const SPOOLED: (i64, i64) = (0x546F_6449, 1);
+pub(super) const SPOOLED: (i64, i64) = (0x546F_6449, 1);
 const _: () = assert!(
     tod_intake_spool::LAYOUT == SPOOLED.1,
-    "`positions` reads the tables `base` and `source` as layout 1 forms them: a new layout step needs a look at it"
+    "`positions` reads the tables `base` and `source`, and `account` the table `delivery`, as layout 1 forms them: a new layout step needs a look at both"
 );
 
 type Stamps = [Option<Stamp>; 4];
-type Open<'a> = &'a dyn Fn(&Path) -> io::Result<Option<File>>;
+pub(super) type Open<'a> = &'a dyn Fn(&Path) -> io::Result<Option<File>>;
 /// `Payloads` maps each compartment and payload hash to `(stored events, pending events among them)`.
 type Payloads = BTreeMap<CompartmentId, HashMap<[u8; 32], (u64, u64)>>;
 
@@ -56,6 +58,19 @@ pub fn reason(found: NotJudged) -> String {
     }
 }
 
+pub(super) fn kind_of(values: &[Value<'_>], read: &[Kind]) -> Option<Kind> {
+    let named = |kind: &&Kind| values.get(KIND_COLUMN) == Some(&Integer(kind.code().into()));
+    read.iter().find(named).copied()
+}
+
+pub(super) fn record_of(kind: Kind, values: &[Value<'_>]) -> Result<Record, FormError> {
+    let body = match values.get(BODY_COLUMN) {
+        Some(Blob(body)) => *body,
+        _ => &[],
+    };
+    tod_core::records::decode(kind, body)
+}
+
 #[derive(Default)]
 pub struct Stored {
     undecoded: bool,
@@ -66,16 +81,11 @@ pub struct Stored {
 
 impl Stored {
     pub fn row(&mut self, values: &[Value<'_>]) {
-        let named = |kind: &Kind| values.get(KIND_COLUMN) == Some(&Integer(kind.code().into()));
         let read = [Kind::Event, Kind::SourceCursor, Kind::Operation];
-        let Some(kind) = read.into_iter().find(named) else {
+        let Some(kind) = kind_of(values, &read) else {
             return;
         };
-        let body = match values.get(BODY_COLUMN) {
-            Some(Blob(body)) => *body,
-            _ => &[],
-        };
-        match tod_core::records::decode(kind, body) {
+        match record_of(kind, values) {
             Ok(Record::Event(event)) => {
                 let hashes = self.payloads.entry(event.compartment).or_default();
                 let owed = hashes.entry(*event.payload_hash.as_bytes()).or_default();
@@ -105,7 +115,7 @@ pub struct Found {
     events: u64,
     unheld: u64,
     pending: u64,
-    serves: bool,
+    pub(super) serves: bool,
     cursors: usize,
     apart: u64,
     lines: u64,

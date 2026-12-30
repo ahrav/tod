@@ -53,6 +53,7 @@ fn whole(mut stream: TcpStream) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_call_is_shaped_and_streamed_with_the_limit_word_and_crosses_as_it_came_without_it() {
     for (limit, framed, read) in [(&LIMIT[..], SHAPED, STREAM), (&[], ASKED, ANSWER)] {
         let acts = [
@@ -119,6 +120,7 @@ fn assert_stream(stream: TcpStream) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_stream_goes_to_the_request_that_asked_it_and_a_refused_call_closes_with_no_answer() {
     within(|| {
         let mut listening = Listening::new("link-placed-listener");
@@ -149,6 +151,7 @@ fn a_stream_goes_to_the_request_that_asked_it_and_a_refused_call_closes_with_no_
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_body_that_does_not_shape_reads_its_document_and_the_next_request_is_served() {
     within(|| {
         let mut listening = Listening::new("link-placed-refused");
@@ -177,6 +180,7 @@ fn a_body_that_does_not_shape_reads_its_document_and_the_next_request_is_served(
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_body_that_is_json_and_no_object_reads_400_and_nothing_of_it_is_framed() {
     within(|| {
         let mut listening = Listening::new("link-placed-no-object");
@@ -198,6 +202,7 @@ fn a_body_that_is_json_and_no_object_reads_400_and_nothing_of_it_is_framed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_request_refused_on_its_head_has_its_stated_body_taken() {
     within(|| {
         let mut listening = Listening::new("link-placed-head");
@@ -221,6 +226,7 @@ fn a_request_refused_on_its_head_has_its_stated_body_taken() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_call_whose_frame_the_link_cannot_write_closes_its_connection_with_no_answer() {
     within(|| {
         let case = Case::new("link-placed-unframed");
@@ -269,6 +275,7 @@ fn a_call_whose_frame_the_link_cannot_write_closes_its_connection_with_no_answer
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_body_past_the_bound_reads_413_on_its_head_though_its_shaped_form_would_fit() {
     within(|| {
         let mut listening = Listening::new("link-placed-past");
