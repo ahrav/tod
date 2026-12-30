@@ -61,7 +61,7 @@ last line of the table below. A cap is written there, since `Scope` and `Note` s
 ## The carry
 
 The carry sets the row's `settled` to the figure where the figure is above it, and changes nothing else of the row. Each
-hold stands, and the next start settles a dead one as landed.
+hold stands, and the scope's next run start settles a dead one as landed.
 
 - A scope with no row gains one with a figure above 0 and no hold.
 - A figure equal to the spend writes nothing and ends at status 0 with `written=no`.
@@ -74,6 +74,12 @@ hold stands, and the next start settles a dead one as landed.
   at least that line's `settled_billionths`, with its `reserved_billionths` where calls were cut, since a hold is settled at
   most at its amount. It is typed ahead of the laid root's first start. The carry takes the higher figure and adds nothing,
   so behind a start the figure also holds what the laid root charged since.
+- **A project that the laid root does not hold cannot be carried ahead of that start.** A copy taken ahead of the gain of a
+  project has no scope for it, and the word ends with `the root holds no project of that name`. A start that names the
+  project gains it at a spend of 0. Its line is then carried on the stopped root behind that start, and until then its calls
+  count from 0 under its whole share.
+- **A root's spend that is carried first can refuse that gain.** The gain asks that the shares with what the root settled and
+  holds sum to at most the cap. The operator then raises the cap, or gains the project ahead of the root's carry.
 
 ## The cap
 
@@ -112,12 +118,16 @@ tod spend v1: cap from <old> to <new>
 | `scope`, `compartment` | those of the scope row that the act writes for |
 | `created_at` | the store's time that the act read |
 
-The two texts are the first of a fixed form of Tod's own in a note that is no alert's. The other notes that are no alert's
-hold a kept read or a tool call's command. A note of either word is the first that cites a `Key::Spend`, or a `Key::Scope`
-outside an alert. No record gains or loses a field and no kind is added.
+The two texts are the first that a word of the binary stores in a note that is no alert's. The kernel's other notes that are
+no alert's hold a kept read, which opens with `tod kept read v1`, a tool call's command or a question's text. No production
+code put a `Key::Spend` into a note ahead of the carry. No record gains or loses a field and no kind is added.
 
-One act made again inside one millisecond of the store's clock with the same two figures meets its own note: a cap moved,
-moved back and moved again. That commit is refused whole, and the word ends with the last line of the table below.
+**Two acts of one text at one time of the store share an id.** The second commit is refused whole, and the word ends with the
+last line of the table below. That is one act made again inside one millisecond, such as a cap moved, moved back and moved
+again. It is also a carry of the root and a carry of a project with the same two figures, since the id names no scope and
+the two share a compartment. The store's clock gives the greater of the host's clock and the time of its last commit. So on
+a host whose clock is behind that time, each word reads one time until the clock has passed it. A figure one billionth
+higher makes another text.
 
 ## The answer and the refusals
 
@@ -133,7 +143,8 @@ spend source=<label> scope=<scope id> settled_billionths=<n> reserved_billionths
 that both words share, from a read of the row behind the commit.
 
 A refusal of the word's own ends at status 1 with nothing on standard output and one line on standard error, which names
-figures and no path. The first that holds, in this order, ends the word:
+figures and no path. The first that holds, in this order, ends the word. A failed read of the scope's two rows or of the
+clock stands behind the second and the third line.
 
 | The line behind `tod spend: ` | Where |
 |---|---|
@@ -144,13 +155,13 @@ figures and no path. The first that holds, in this order, ends the word:
 | `the carry <figure> with the reserved sum <sum> passes the range of a spend` | |
 | `the cap <figure> is below the stored spend with its reserved sum, <both> (settled <spend>, reserved <sum>)` | |
 | `the cap <figure> is below the sum of the stored projects' shares, <sum>` | |
-| `the text of the act's note was not stored` | |
+| `the text of the act's note was not stored` | the blob store's put gave an error |
 | `the store's time is past the range of an id` | |
 | `the commit's outcome is unknown; tod status shows what stands` | also a commit that stands, where the read behind it failed |
 | `the store refused the commit, and nothing was written` | a version moved, the note stood, a row's body would pass the store's largest, or a carry over a store below form level 3 |
 
 A refusal puts no record, the tenth aside, whose commit can stand. The last three can leave the note's text in the blob
-store.
+store. So can the eighth, where the blob store's put gave an unknown outcome over a payload that it stored.
 
 **Who runs the words.** The user that owns the stopped root, on the root's host. A word opens no listener. An answer and a
 refusal of the word's own hold a scope id, a project's name and figures of money: no account, no provider and no path. A
@@ -158,8 +169,9 @@ line of the road can name a path of the root, as landed.
 
 ## Limits
 
-- **The figure is typed.** The word knows no other root, and a carry above the true spend stands. The cap word is the way
-  back.
+- **The figure is typed.** The word knows no other root, and a carry above the true spend stands. For the root the cap word is
+  the way back. For a project no word is, since a share does not move.
+- **The last line has four causes** and names none. `tod status` shows the two figures and the store's form level.
 - **A raise stands in no trace entry.** Behind a carry the row stands above the sum of `cost` over its scope's entries by the
   raise, which the note names.
 - **A copy laid later than a carry or a cap lacks it,** as it lacks each pause said since the copy.
@@ -167,7 +179,7 @@ line of the road can name a path of the root, as landed.
 - **The cap bounds the root's own row, and each share its project's row,** as landed. So the root with its projects can pass
   the cap by at most the shares, and the cap word adds no third refusal.
 - **A row whose body would pass the store's largest body** ends the carry with the last line of the table.
-- **The text of a note can be stored with no note** behind each of the last three lines. No rule removes a blob.
+- **The text of a note can be stored with no note** behind each of the last four lines. No rule removes a blob.
 
 ## The sentences this file ends or narrows
 
@@ -187,6 +199,11 @@ In `71-the-command-line-its-exit-statuses-and-its-lines.md`:
 - "the line holds no path, payload byte or engine text." The word's own refusals hold none either. They hold figures, which
   the four commands' refusals do not.
 
+In `71-the-binary-wires-four-in-memory-ports-beside-the-two-stores.md`:
+
+- "No command mints an id or opens the spool". It holds of the four operator commands. The word mints a note's id from the
+  store's clock and the text, with no draw, and the judgment that it runs opens the spool.
+
 In `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`:
 
 - "`Spend` (in `crates/tod-core/src/records/spend.rs`) holds `settled: Cost`, the sum of the charges of settled requests, and
@@ -201,7 +218,7 @@ In `79-spend-is-the-twelfth-record-kind-with-the-code-12.md`:
   the cap behind a carry.
 - "A settle below its hold lowers the sum only while holds remain to settle, and a settle never lowers `settled`: once
   `settled` alone stands above the cap, only the owner's raise of the cap admits a reservation." No word lowers `settled`
-  either. The cap word is the owner's raise.
+  either. For the root the cap word is the owner's raise. For a project there is none.
 
 In `79-what-a-verb-puts-notes-trace-entries-and-the-spend-row-and-n.md`:
 
@@ -217,8 +234,8 @@ In `79-the-budget-alert-and-the-refusal-denied-budget.md`:
 
 In `81-sandbox-and-compute-join-the-wiring-and-a-call-note-s-id-is.md`:
 
-- "**A note's kind is told by its id.**" The note of an act is told by its text: its id holds the first bytes of the text's
-  hash and the time, so a reader that has the figures and the time makes the id again.
+- "**A note's kind is told by its id.**" The note of an act is told by its text. A reader that has the
+  word, the two figures and the time makes its id again.
 
 In `223-the-sentences-that-the-word-serve-ends.md`:
 
@@ -254,8 +271,8 @@ In `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`:
   found.
 - "Each of those kinds stands at level 1, so each word lands over a store at level 1. A later raise of one of those kinds makes
   the word's put over a lower store `Invalid`, and the change that makes it owes that word a line of its own." A carry puts
-  `Spend`, which stands at level 3, so over a lower store it does not land. Its line is the last of the table above. A cap
-  puts `Scope` and `Note` and lands there.
+  `Spend`, which stands at level 3, so over a lower store it does not land. Its line is the last of the table above, which it
+  shares with three other causes. A cap puts `Scope` and `Note` and lands there.
 
 In `528-the-spend-record-rises-to-form-level-3-for-a-hold-s-call.md`:
 
@@ -315,7 +332,7 @@ In `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`:
 - "No word of the binary takes a project out, changes a share or changes the cap of the triage root." Its last clause ends. The
   two others stand.
 - "A root restored from it holds nothing that was accepted, reported or spent since." It holds of the restored root. A carry
-  for each `spend` line of the replaced root then brings the spend over.
+  brings the triage root's spend over. That of a project follows once a start has gained it again, as "The carry" says.
 
 In `610-the-word-check-judges-a-stopped-root-s-record-store-and-writ.md`:
 
@@ -327,6 +344,8 @@ In `627-a-first-configured-start-takes-a-fresh-root-a-typed-drain-an.md`:
   a cap word moves it. The second half ended with file 665.
 - "A root that served as configured starts again only where the record of today names its unit as configured under that cap,
   with its recorded project configuration." It stands, and a cap word changes what the record has to name.
+- "At another cap, at names taken out on purpose, at `unread` and at a silent record the operator stops." At another cap the
+  cap word is a way on, where whoever owns the deployment names that cap and it passes both refusals.
 - "The root's spend record falls back to the copy's, and the reports since the copy are absent." It stands until the carries
   are said.
 - "`TOD_SPEND_CAP` is the deployment's bound on money and is meant to hold across a restore, and no operator's word prints a
@@ -353,8 +372,11 @@ This change edits no page. The later ticket of the pages takes these.
 
 - `a-start-refused-by-the-word-rows.md`, step 6: "No operator's word prints a root's spend or carries it onto a laid root." It
   ends. **The carry enters here:** on a laid configured root, behind the pause and ahead of step 7, one carry for each `spend`
-  line that `tod status` prints on the directory moved aside, of its spend with its reserved sum. Where that directory does
-  not open, the deployment's record is the one source of the figures.
+  line that `tod status` prints on the directory moved aside, of its spend with its reserved sum. The line of a project that
+  the copy does not hold waits for the start that gains it, as "The carry" says. Where that directory does not open, the
+  deployment's record is the one source of the figures.
+- The same step: "This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume` and `tod cancel`
+  said since." It takes back each `tod spend` too.
 - The same step: "undone sessions can then run again, and the stored cap counts from the copy's spend record, which lacks what
   was spent since." Its second half holds only where no carry was said.
 - The same step: "The root's spend record falls back to the copy's, and the reports since the copy are absent." It stands until
@@ -365,12 +387,18 @@ This change edits no page. The later ticket of the pages takes these.
 - `a-first-configured-start-on-a-fresh-root.md`, row 3 of "The refusal lines": "the root serves under its first cap alone,
   `<cap>`, by the act below". It serves under its stored cap, which a cap word can have moved. **The cap word enters here,**
   where whoever owns the deployment names another cap for the root.
-- The same page: "Another cap needs another fresh root." It ends: the cap word gives the standing root another cap.
+- The same page: "Where the record names another cap, where the names were taken out on purpose, where it does not say, and
+  where the line holds `unread` for `<cap>`, stop. Another cap needs another fresh root." Its first case and its last sentence
+  end: the cap word gives the standing root another cap.
+- The same page, point 8: "Where that read was not taken, or this root turns out to hold another cap, send nothing there and
+  stop: a later try takes another root." The cap word can move that root's cap.
 - The same page, point 1: "`TOD_SPEND_CAP` is the cap in billionths of a dollar, and "a root keeps the cap of its first
   configured start" (the entry)." And: "A start compares its cap with the root's stored one alone, and a first configured
   start stores it for the life of the root." A root keeps that cap until a cap word moves it.
 - `the-way-back-from-a-configured-root.md`, "The state": "The new unit has its names, with `TOD_SPEND_CAP` as at its first
   configured start: "a root keeps the cap of its first configured start" (the entry)." The unit names the stored cap, which
   `tod status` prints.
+- `a-copy-of-the-data-directory.md`: "For as long as the copy is kept, write down there each `tod pause`, `tod resume` and
+  `tod cancel` said since the copy". Each `tod spend` has to be written down there too.
 - `README.md`: the last entry of the list, "No page holds this state: the service's health document reads `healthy`, and the
   service writes no report." It stands. The way on at a cap is the cap word and a start with the new value.

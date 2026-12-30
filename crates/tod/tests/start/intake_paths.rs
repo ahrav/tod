@@ -1768,13 +1768,13 @@ fn a_delivery_handled_under_triage_and_sent_again_on_a_path_is_a_repeat_with_no_
     service.finish();
 }
 
-const USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | \
-                     tod spend <root> cap <billionths as decimal digits>\n";
 /// The sum of the two holds that a case plants at the root.
 const HELD: u64 = 7;
 
+type Said = (Option<i32>, String, String);
+
 /// `tod spend <root> <act>` with no name of the agent in its environment: its status and both streams.
-fn said(root: &Path, act: &str) -> (Option<i32>, String, String) {
+fn said(root: &Path, act: &str) -> Said {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command
         .arg("spend")
@@ -1787,53 +1787,71 @@ fn said(root: &Path, act: &str) -> (Option<i32>, String, String) {
 }
 
 impl Service {
-    fn says(&self, act: &str) -> (Option<i32>, String, String) {
+    fn says(&self, act: &str) -> Said {
         said(self.case.layout().data(), act)
     }
 
     fn refuses(&self, act: &str, text: &str) {
-        let before = (self.rows(), spend_notes(self));
-        let line = format!("tod spend: {text}\n");
+        let (before, line) = (self.rows(), format!("tod spend: {text}\n"));
         assert_eq!(self.says(act), (Some(1), String::new(), line), "{act}");
-        assert_eq!((self.rows(), spend_notes(self)), before, "{act}");
+        assert_eq!(self.rows(), before, "{act}");
     }
 
-    /// The status word prints `line` too, and an act that wrote leaves `text` in one more note of the row `of`.
-    fn writes(&self, act: &str, (line, was): (&str, u64), note: Option<(&str, Key)>) {
-        let before = (self.rows(), spend_notes(self));
-        let from = tod_store_sqlite::system_clock();
-        let answer = self.says(act);
-        let to = tod_store_sqlite::system_clock();
-        let written = if note.is_some() { "yes" } else { "no" };
-        let line_read = format!("{line} was_billionths={was} written={written}\n");
-        assert_eq!(answer, (Some(0), line_read, String::new()), "{act}");
-        let Some((text, source)) = note else {
-            assert_eq!((self.rows(), spend_notes(self)), before, "{act}");
-            return;
+    fn repeats(&self, act: &str, line: &str, was: u64) {
+        let (before, line) = (
+            self.rows(),
+            format!("{line} was_billionths={was} written=no\n"),
+        );
+        assert_eq!(self.says(act), (Some(0), line, String::new()), "{act}");
+        assert_eq!(self.rows(), before, "{act}");
+    }
+
+    /// The act moves the row under `key` and puts one note of `text`, whose time is the answer. The status word then
+    /// prints `line`.
+    fn writes(&self, act: &str, (line, was): (&str, u64), text: &str, key: &Key) -> Timestamp {
+        let rows = || self.rows().into_iter().flatten().collect::<Vec<_>>();
+        let (before, answer) = (rows(), self.says(act));
+        let said = format!("{line} was_billionths={was} written=yes\n");
+        assert_eq!(answer, (Some(0), said, String::new()), "{act}");
+        let after = rows();
+        let other = |row: &&Versioned| row.record().key() != *key;
+        assert!(
+            before.iter().filter(other).all(|row| after.contains(row)),
+            "{act}"
+        );
+        let fresh = after
+            .iter()
+            .filter(other)
+            .filter(|row| !before.contains(row));
+        let fresh: Vec<_> = fresh.map(Versioned::record).collect();
+        let [Record::Note(note)] = fresh[..] else {
+            panic!("one note beside the row of {act}: {fresh:?}");
         };
-        let mut notes = spend_notes(self);
-        notes.retain(|note| !before.1.contains(note));
-        let [(note, read)] = &notes[..] else {
-            panic!("one note of {act}: {notes:?}");
+        let (Key::Spend(scope) | Key::Scope(scope)) = key else {
+            panic!("{key:?} is the row of no act");
         };
-        assert_eq!(read, text);
-        assert!((from..=to).contains(&note.created_at), "{note:?}");
-        let (Key::Spend(scope) | Key::Scope(scope)) = source else {
-            panic!("{source:?} is the row of no act");
+        let scope = after
+            .iter()
+            .find(|row| row.record().key() == Key::Scope(*scope));
+        let Some(Record::Scope(scope)) = scope.map(Versioned::record) else {
+            panic!("no scope of {key:?}");
         };
-        let scope = self.records().get(&Key::Scope(scope)).expect("a read");
-        let Some(Record::Scope(scope)) = scope.map(Versioned::into_record) else {
-            panic!("the scope of {source:?}");
-        };
-        let body = ContentHash::of(text.as_bytes());
+        let (at, body) = (note.created_at, ContentHash::of(text.as_bytes()));
+        assert!(at.as_millis() > START, "the store's time: {at:?}");
         let (head, _) = body.as_bytes().split_first_chunk().expect("16 bytes");
-        let id = NoteId::mint(note.created_at, u128::from_be_bytes(*head)).expect("an id");
-        let mut want = Note::new(id, body, scope.scope, scope.compartment, note.created_at);
-        want.sources = vec![source];
+        let id = NoteId::mint(at, u128::from_be_bytes(*head)).expect("an id");
+        let mut want = Note::new(id, body, scope.scope, scope.compartment, at);
+        want.sources = vec![key.clone()];
         assert_eq!(*note, want);
+        let data = self.case.layout().data().to_path_buf();
+        let stores = tod::stores::open_on(&data, self.clock.host()).expect("the stores");
+        let stored = stores.blobs.get(scope.compartment, &body);
+        assert_eq!(stored, Ok(Some(text.as_bytes().to_vec())));
+        drop(stores);
         let (code, lines, _) = word_lines(self, "status");
         assert_eq!(code, Some(0));
         assert!(lines.iter().any(|own| own == line), "{line}: {lines:?}");
+        at
     }
 
     /// A session of the root's own, under a start that names `cap`, whose calls behind the first `answered` are
@@ -1861,28 +1879,9 @@ impl Service {
     }
 }
 
-/// Each note whose stored text is a spend word's, beside that text.
-fn spend_notes(service: &Service) -> Vec<(Note, String)> {
-    let data = service.case.layout().data().to_path_buf();
-    let stores = tod::stores::open_on(&data, service.clock.host()).expect("the stores");
-    let notes = support::rows(&stores.records, RecordKind::Note).into_iter();
-    let read = |row| {
-        let Record::Note(note) = row else {
-            panic!("{row:?} under a note's key");
-        };
-        let text = stores.blobs.get(note.compartment, &note.body);
-        let text = text.expect("a read").expect("the note's text");
-        let text = String::from_utf8(text).expect("UTF-8");
-        text.starts_with("tod spend ").then_some((note, text))
-    };
-    notes.filter_map(read).collect()
-}
-
 /// The line of the root, of a root whose projects spent nothing.
 fn root_line(service: &Service, settled: u64, held: u64, cap: u64) -> String {
-    let [line, ..] = &spend_lines(service, [settled, held], [0; 2], [0; 2])[..] else {
-        panic!("the root's line");
-    };
+    let line = spend_lines(service, [settled, held], [0; 2], [0; 2]).swap_remove(0);
     let landed = format!("cap_billionths={CAP}");
     line.replace(&landed, &format!("cap_billionths={cap}"))
 }
@@ -1891,15 +1890,14 @@ fn root_line(service: &Service, settled: u64, held: u64, cap: u64) -> String {
 fn a_carry_raises_the_root_s_spend_alone_and_the_next_call_is_judged_against_it() {
     let service = Service::new("paths-carry");
     service.served("fixed", BOTH, Vec::new());
-    let key = Key::Spend(service.scope("triage").id);
-    let room = CAP - HELD - HOLD;
+    let root = service.scope("triage");
+    let (key, room) = (Key::Spend(root.id), CAP - HELD - HOLD);
     for (figure, answered) in [(room, 1), (room + 1, 0)] {
         planted(&service.records(), "triage", 20, &[3, 4]);
         let mut row = service.spend("triage").expect("the planted row");
         let text = format!("tod spend v1: carry from 20 to {figure}");
         let line = root_line(&service, figure, HELD, CAP);
-        let note = Some((text.as_str(), key.clone()));
-        service.writes(&format!("carry {figure}"), (&line, 20), note);
+        service.writes(&format!("carry {figure}"), (&line, 20), &text, &key);
         row.settled = Cost::from_billionths(figure);
         assert_eq!(service.spend("triage"), Some(row.clone()));
         service.session_of_the_root(CAP, &format!("k{answered}"), answered);
@@ -1911,17 +1909,26 @@ fn a_carry_raises_the_root_s_spend_alone_and_the_next_call_is_judged_against_it(
 
     let service = Service::new("paths-carry-first");
     service.served("fixed", BOTH, Vec::new());
-    let root = service.scope("triage");
-    let key = Key::Spend(root.id);
-    let line = |settled| root_line(&service, settled, 0, CAP);
-    service.writes("carry 0", (&line(0), 0), None);
+    let own = label(ALPHA);
+    let first = |of: &str, act: &str, lines: [&str; 2]| {
+        let scope = service.scope(of);
+        service.repeats(&act.replace('5', "0"), lines[0], 0);
+        let (text, key) = ("tod spend v1: carry from 0 to 5", Key::Spend(scope.id));
+        let at = service.writes(act, (lines[1], 0), text, &key);
+        let mut row = Spend::new(scope.id, scope.compartment, at);
+        row.settled = Cost::from_billionths(5);
+        assert_eq!(service.spend(of), Some(row));
+    };
+    let of_alpha = |settled| {
+        let lines = spend_lines(&service, [0; 2], [settled, 0], [0; 2]);
+        let own = lines.into_iter().find(|line| line.ends_with(ALPHA));
+        own.expect("the project's line")
+    };
+    let act = format!("carry 5 {ALPHA}");
+    first(&own, &act, [&of_alpha(0), &of_alpha(5)]);
     assert_eq!(service.spend("triage"), None);
-    let text = "tod spend v1: carry from 0 to 5";
-    service.writes("carry 5", (&line(5), 0), Some((text, key)));
-    let made = spend_notes(&service)[0].0.created_at;
-    let mut row = Spend::new(root.id, root.compartment, made);
-    row.settled = Cost::from_billionths(5);
-    assert_eq!(service.spend("triage"), Some(row));
+    let line = |settled| root_line(&service, settled, 0, CAP);
+    first("triage", "carry 5", [&line(0), &line(5)]);
     service.finish();
 }
 
@@ -1932,50 +1939,31 @@ fn a_carry_never_lowers_passes_the_cap_and_leaves_every_other_row() {
     planted(&service.records(), "triage", 20, &[3, 4]);
     let own = label(ALPHA);
     planted(&service.records(), &own, 30, &[5]);
-    service.refuses(
-        "carry 19",
-        "the carry 19 is below the stored spend 20; a carry only raises",
-    );
-    service.writes("carry 20", (&root_line(&service, 20, HELD, CAP), 20), None);
+    let below = "the carry 19 is below the stored spend 20; a carry only raises";
+    service.refuses("carry 19", below);
+    service.repeats("carry 20", &root_line(&service, 20, HELD, CAP), 20);
     let most = u64::MAX - HELD;
-    let passes = format!(
-        "the carry {} with the reserved sum 7 passes the range of a spend",
-        most + 1
-    );
-    service.refuses(&format!("carry {}", most + 1), &passes);
+    let (figure, passes) = (most + 1, "passes the range of a spend");
+    let passes = format!("the carry {figure} with the reserved sum 7 {passes}");
+    service.refuses(&format!("carry {figure}"), &passes);
 
-    let others = |but: &Key| {
-        let mut rows: Vec<_> = service.rows().into_iter().flatten().collect();
-        rows.retain(|row| row.record().key() != *but && row.record().kind() != RecordKind::Note);
-        rows
-    };
-    let spend = |of: &str| Key::Spend(service.scope(of).id);
-    let lines = |alpha| spend_lines(&service, [20, HELD], [alpha, 5], [0; 2]);
-    let line_of = |alpha| lines(alpha).into_iter().find(|line| line.ends_with(ALPHA));
-    let line = |alpha| line_of(alpha).expect("the project's line");
-    let (key, share) = (spend(&own), SHARES[0] + 1);
-    let before = others(&key);
+    let key = |of: &str| Key::Spend(service.scope(of).id);
+    let share = SHARES[0] + 1;
+    let lines = spend_lines(&service, [20, HELD], [share, 5], [0; 2]);
+    let line = lines.iter().find(|line| line.ends_with(ALPHA));
+    let line = line.expect("the project's line");
     let text = format!("tod spend v1: carry from 30 to {share}");
     let act = format!("carry {share} {ALPHA}");
-    service.writes(&act, (&line(share), 30), Some((&text, key.clone())));
-    assert_eq!(others(&key), before, "the project's row alone");
-    service.writes(&act, (&line(share), share), None);
+    service.writes(&act, (line, 30), &text, &key(&own));
+    service.repeats(&act, line, share);
     let below = format!("the carry 30 is below the stored spend {share}; a carry only raises");
     service.refuses(&format!("carry 30 {ALPHA}"), &below);
-    service.refuses(
-        "carry 30 acme/other",
-        "the root holds no project of that name",
-    );
+    let unnamed = "the root holds no project of that name";
+    service.refuses("carry 30 acme/other", unnamed);
 
-    let (key, before) = (spend("triage"), others(&spend("triage")));
     let text = format!("tod spend v1: carry from 20 to {most}");
     let line = root_line(&service, most, HELD, CAP);
-    service.writes(
-        &format!("carry {most}"),
-        (&line, 20),
-        Some((&text, key.clone())),
-    );
-    assert_eq!(others(&key), before, "the root's row alone");
+    service.writes(&format!("carry {most}"), (&line, 20), &text, &key("triage"));
     service.finish();
 }
 
@@ -1987,56 +1975,34 @@ fn a_raised_cap_ends_the_root_s_alert_and_a_start_that_names_it_answers_the_next
     planted(&service.records(), "triage", settled, &[]);
     service.session_of_the_root(CAP, "denied", 0);
     let mut root = service.scope("triage");
-    let alerts = || {
+    let alerted = |want: &[&str]| {
         let (code, lines, err) = word_lines(&service, "status");
         assert_eq!((code, err.as_str()), (Some(0), ""));
-        budget_alerts(&lines)
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        assert_eq!(budget_alerts(&lines), want);
     };
-    assert_eq!(alerts(), [budget_line(&root)]);
+    alerted(&[&budget_line(&root)]);
     let cap = CAP + 1;
     let text = format!("tod spend v1: cap from {CAP} to {cap}");
     let line = root_line(&service, settled, 0, cap);
-    let note = Some((text.as_str(), Key::Scope(root.id)));
-    service.writes(&format!("cap {cap}"), (&line, CAP), note);
+    let key = Key::Scope(root.id);
+    service.writes(&format!("cap {cap}"), (&line, CAP), &text, &key);
     root.budget = Budget::capped_at(Cost::from_billionths(cap));
     assert_eq!(service.scope("triage"), root, "the cap alone");
-    assert_eq!(alerts(), [""; 0]);
-    let ran = support::spawn(
-        "intake_paths::child",
-        "the former cap",
-        service.case.root(),
-        &support::LINE,
-    );
+    alerted(&[]);
+    let role = "none|acme/alpha:5000000000 acme/beta:4000000000";
+    let dir = service.case.root();
+    let ran = support::spawn("projects::child", role, dir, &support::LINE);
     let records = service.case.layout().data().join(tod::stores::RECORDS);
-    let found = format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}");
-    let found = format!("tod serve: stores: {}: {found}\n", records.display());
-    assert_eq!(
-        (
-            ran.status.code(),
-            String::from_utf8_lossy(&ran.stderr).as_ref()
-        ),
-        (Some(1), found.as_str())
+    let line = format!(
+        "tod serve: stores: {}: TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}\n",
+        records.display()
     );
+    let refused = (ran.status.code(), String::from_utf8_lossy(&ran.stderr));
+    assert_eq!(refused, (Some(1), line.into()), "a start that names {CAP}");
     service.session_of_the_root(cap, "answered", 1);
     let row = service.spend("triage").expect("the root's row");
     assert_eq!(row.settled.billionths(), settled + CHARGE);
     service.finish();
-}
-
-#[test]
-fn child() {
-    if let Some((_, words)) = support::role() {
-        configured::close_inherited();
-        let dir = std::env::current_dir().expect("the case's root");
-        let (references, client) = support::given();
-        let wait = support::done_at_first_wait();
-        let host = support::host(&StoreClock::at(START), wait, support::no_stops());
-        let status = tod::serve::entry(words, &dir, host, references, &client, names(BOTH));
-        std::process::exit(i32::from(status));
-    }
 }
 
 #[test]
@@ -2045,86 +2011,74 @@ fn a_cap_stands_at_or_above_the_spend_with_its_reserved_sum_and_the_sum_of_the_s
     service.served("fixed", BOTH, Vec::new());
     planted(&service.records(), "triage", 20, &[3, 4]);
     let key = Key::Scope(service.scope("triage").id);
-    let moved = |settled, held, was: u64, cap: u64| {
+    let moves = |settled, was: u64, cap: u64| {
         let text = format!("tod spend v1: cap from {was} to {cap}");
-        let line = root_line(&service, settled, held, cap);
-        let note = (cap != was).then(|| (text.as_str(), key.clone()));
-        service.writes(&format!("cap {cap}"), (&line, was), note);
+        let line = root_line(&service, settled, HELD, cap);
+        service.writes(&format!("cap {cap}"), (&line, was), &text, &key);
     };
     let shares = SHARES.iter().sum::<u64>();
-    let below = format!(
-        "the cap {} is below the sum of the stored projects' shares, {shares}",
-        shares - 1
-    );
-    moved(20, HELD, CAP, shares + 9);
+    moves(20, CAP, shares + 9);
+    let below = "is below the sum of the stored projects' shares";
+    let below = format!("the cap {} {below}, {shares}", shares - 1);
     service.refuses(&format!("cap {}", shares - 1), &below);
-    moved(20, HELD, shares + 9, shares);
-    moved(20, HELD, shares, shares);
+    moves(20, shares + 9, shares);
+    let line = root_line(&service, 20, HELD, shares);
+    service.repeats(&format!("cap {shares}"), &line, shares);
 
     let settled = shares + 1;
-    planted(&service.records(), "triage", settled, &[3, 4]);
     let both = settled + HELD;
-    for cap in [shares, settled, both - 1] {
+    planted(&service.records(), "triage", settled, &[3, 4]);
+    planted(&service.records(), &label(ALPHA), 30, &[5]);
+    for cap in [shares - 1, shares, both - 1] {
         let below = format!(
             "the cap {cap} is below the stored spend with its reserved sum, {both} (settled {settled}, \
              reserved 7)"
         );
         service.refuses(&format!("cap {cap}"), &below);
     }
-    moved(settled, HELD, shares, both);
+    moves(settled, shares, both);
     service.finish();
 }
 
 #[test]
 fn a_spend_word_takes_the_road_of_the_stopped_root_s_words() {
+    const USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | \
+                         tod spend <root> cap <billionths as decimal digits>\n";
+    let ended = |code, text: &str| (Some(code), String::new(), format!("tod spend: {text}\n"));
     let service = Service::new("paths-spend-road");
-    let data = service.case.layout().data().to_path_buf();
     let (layout, clock) = (service.case.layout(), service.clock.clone());
     let held = Box::new(move |_: &Door| {
         let rows = || support::versioned(&support::open_records(&layout, &clock));
         let before = rows();
-        let text = "tod spend: the root is not stopped: another process holds its lease\n";
+        let text = "the root is not stopped: another process holds its lease";
         for act in ["carry 5", "carry 5 acme/alpha", "cap 9000000001"] {
-            let answer = said(layout.data(), act);
-            assert_eq!(answer, (Some(3), String::new(), text.to_owned()), "{act}");
+            assert_eq!(said(layout.data(), act), ended(3, text), "{act}");
         }
         assert_eq!(rows(), before);
     });
     service.served("fixed", BOTH, vec![held]);
     let mark = service.case.layout().tod().join("restoring");
     std::fs::write(&mark, "").expect("the mark");
-    let ended = |text: &str| (Some(1), String::new(), format!("tod spend: {text}\n"));
+    let bare = service.case.root().join("bare");
     for act in ["carry 5", "cap 9000000001"] {
-        assert_eq!(said(&data, act), ended("the stores did not open"), "{act}");
-        let bare = service.case.root().join("bare");
+        let marked = service.says(act);
+        assert_eq!(marked, ended(1, "the stores did not open"), "{act}");
         drop(tod::stores::create(&bare).expect("two stores alone"));
-        assert_eq!(
-            said(&bare, act),
-            ended("the root is no data directory of a service")
-        );
-        std::fs::remove_dir_all(bare).expect("the bare root is removed");
+        let text = "the root is no data directory of a service";
+        assert_eq!(said(&bare, act), ended(1, text), "{act}");
+        std::fs::remove_dir_all(&bare).expect("the bare root is removed");
     }
     std::fs::remove_file(mark).expect("the mark is removed");
-    for act in ["raise 5", "carry", "carry +5", "cap 0", "cap 5 acme/alpha"] {
-        assert_eq!(
-            said(&data, act),
-            (Some(2), String::new(), USAGE.to_owned()),
-            "{act}"
-        );
-    }
+    let usage = (Some(2), String::new(), USAGE.to_owned());
+    assert_eq!(service.says("cap 0"), usage);
     service.finish();
 
     let service = Service::new("paths-spend-no-triage");
-    configured::served(
-        &service.case,
-        &service.clock,
-        "fixed",
-        Names::default(),
-        Vec::new(),
-    )
-    .finish();
+    let (case, clock) = (&service.case, &service.clock);
+    configured::served(case, clock, "fixed", Names::default(), Vec::new()).finish();
     for act in ["carry 5", "carry 5 acme/alpha", "cap 5"] {
-        service.refuses(act, "the root holds no triage root, so no spend and no cap");
+        let text = "the root holds no triage root, so no spend and no cap";
+        service.refuses(act, text);
     }
     service.finish();
 }

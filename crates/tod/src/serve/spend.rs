@@ -24,12 +24,12 @@ pub fn write(
     blobs: &dyn BlobStore,
     act: &SpendAct,
 ) -> Result<String, String> {
-    let named = |listed: &Listed| !listed.root_unread && listed.named().is_some();
-    let listed = admitted(records).filter(named).ok_or(UNREAD)?;
+    let whole = |listed: &Listed| !listed.root_unread && listed.named().is_some();
+    let listed = admitted(records).filter(whole).ok_or(UNREAD)?;
     let root = listed.root.ok_or(ROOTLESS)?;
-    let mut stored = listed.stored.iter();
     let (source, id, project) = match act {
         SpendAct::Carry(_, Some(name)) => {
+            let mut stored = listed.stored.iter();
             let own = stored.find(|(_, scope)| alias(scope) == Some(name));
             let (cursor, scope) = own.ok_or(UNNAMED)?;
             (cursor.source.clone(), scope.id, format!(" project={name}"))
@@ -44,9 +44,8 @@ pub fn write(
     let Some((scope_at, Record::Scope(mut scope))) = read(&scope_key)? else {
         return Err(UNREAD.to_owned());
     };
-    let spend_row = read(&spend_key)?;
     let now = records.now().map_err(|_| UNREAD)?;
-    let (spend_at, mut spend) = match spend_row {
+    let (spend_at, mut spend) = match read(&spend_key)? {
         None => (Expect::Absent, Spend::new(id, scope.compartment, now)),
         Some((at, Record::Spend(spend))) => (at, spend),
         Some(_) => return Err(UNREAD.to_owned()),
@@ -61,36 +60,35 @@ pub fn write(
         SpendAct::Cap(figure) => ("cap", scope.budget.cap(), figure),
     };
     let was = was.billionths();
-    let (mut unread, mut written) = (UNREAD, "no");
-    if figure != was {
+    let (unread, written) = if figure == was {
+        (UNREAD, "no")
+    } else {
         let text = format!("tod spend v1: {word} from {was} to {figure}");
         let body = blobs.put(scope.compartment, text.as_bytes());
         let body = body.map_err(|_| UNSTORED)?;
         let (head, _) = body.as_bytes().split_first_chunk().expect("32 bytes");
         let note = NoteId::mint(now, u128::from_be_bytes(*head)).ok_or(UNTIMED)?;
         let mut note = Note::new(note, body, scope.scope, scope.compartment, now);
-        let (figure, put) = (Cost::from_billionths(figure), Transaction::new());
-        let put = match act {
+        let figure = Cost::from_billionths(figure);
+        let (other, other_at, row, row_at) = match act {
             SpendAct::Carry(..) => {
-                note.sources = vec![spend_key];
                 spend.settled = figure;
-                put.check(scope_key, scope_at)
-                    .put(Record::Spend(spend), spend_at)
+                (scope_key, scope_at, Record::Spend(spend), spend_at)
             }
             SpendAct::Cap(_) => {
-                note.sources = vec![scope_key];
                 scope.budget = Budget::capped_at(figure);
-                put.check(spend_key, spend_at)
-                    .put(Record::Scope(scope.clone()), scope_at)
+                (spend_key, spend_at, Record::Scope(scope.clone()), scope_at)
             }
         };
+        note.sources = vec![row.key()];
+        let put = Transaction::new().check(other, other_at).put(row, row_at);
         let put = put.put(Record::Note(note), Expect::Absent);
         records.commit(put).map_err(|error| match error {
             CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => REFUSED,
             _ => UNKNOWN,
         })?;
-        (unread, written) = (UNKNOWN, "yes");
-    }
+        (UNKNOWN, "yes")
+    };
     let line = status::spend(records, &source, &scope).ok_or(unread)?;
     Ok(format!(
         "{line}{project} was_billionths={was} written={written}"

@@ -1097,12 +1097,10 @@ fn a_spend_word_whose_read_fails_writes_nothing_or_ends_with_an_unknown_outcome(
     }
 }
 
-#[derive(Default)]
-struct Full(AtomicUsize);
+struct Full;
 
 impl BlobStore for Full {
     fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
         Err(PortError::new(PortErrorKind::Unavailable, "a full disk"))
     }
     fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
@@ -1117,7 +1115,7 @@ fn a_spend_word_whose_note_or_commit_fails_names_the_cause_and_leaves_both_recor
     for (word, back) in words.iter().zip([None, Some(SpendAct::Cap(CAP))]) {
         let root = Root::new();
         let (store, before) = (root.family.record_store(), root.rows());
-        let answer = spend::write(store, &Full::default(), word);
+        let answer = spend::write(store, &Full, word);
         assert_eq!(answer, refused("the text of the act's note was not stored"));
         let fails = (Method::Commit, 1, Grant::FailBefore);
         assert_eq!(root.said(word, fails, None).0, refused(SPEND_UNKNOWN));
@@ -1148,18 +1146,13 @@ fn a_spend_word_whose_note_or_commit_fails_names_the_cause_and_leaves_both_recor
     assert_eq!(root.says(&words[1]), refused(late));
     assert_eq!(root.rows(), before);
 
-    let (root, full) = (Root::new(), Full::default());
+    let root = Root::new();
     root.spend(5, 1);
     let quiet = [4, 5].map(|figure| SpendAct::Carry(figure, None));
     for word in quiet.into_iter().chain([5, CAP].map(SpendAct::Cap)) {
-        let answer = spend::write(root.family.record_store(), &full, &word);
-        assert_ne!(answer, refused("the text of the act's note was not stored"));
+        let (_, puts) = root.said(&word, (Method::BlobPut, 0, Grant::Proceed), None);
+        assert_eq!(puts, 0, "{word:?} writes nothing");
     }
-    assert_eq!(
-        full.0.into_inner(),
-        0,
-        "no text of an act that writes nothing"
-    );
 }
 
 #[test]
@@ -1167,7 +1160,10 @@ fn two_stored_projects_of_one_name_end_each_spend_word_ahead_of_its_commit() {
     let root = Root::new();
     assert_eq!(root.gain(&[A, B]).0, Ok(()));
     let named = SpendAct::Carry(9, Some(A.0.to_owned()));
-    assert!(root.says(&named).is_ok(), "the control");
+    let answer = root.says(&named).expect("the control");
+    assert!(answer.contains(" settled_billionths=9 "), "{answer}");
+    let same = root.says(&SpendAct::Carry(9, None));
+    assert_eq!(same, Err(SPEND_REFUSED.to_owned()), "one text at one time");
     let (first, mut second) = (root.project(A.0).0, root.project(B.0).0);
     second.aliases = first.aliases;
     replace_scope(&root, second);

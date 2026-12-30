@@ -54,12 +54,7 @@ fn hosted(
 
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    let line = cli::line(std::env::args_os().skip(1));
-    let act = match &line {
-        Ok(Line::Spend(_, act)) => Some(act.clone()),
-        _ => None,
-    };
-    let exit = match line {
+    let exit = match cli::line(std::env::args_os().skip(1)) {
         Err(usage) => {
             let _ = writeln!(err, "{usage}");
             Exit::Usage
@@ -158,15 +153,18 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::ReplaceSpool(root) | Line::Spend(root, _)) => {
-            let word = act.as_ref().map_or("replace-spool", |_| "spend");
-            let command = Command::Status { root };
+        Ok(ref line @ (Line::ReplaceSpool(ref root) | Line::Spend(ref root, _))) => {
+            let (word, act) = match line {
+                Line::Spend(_, act) => ("spend", Some(act)),
+                _ => ("replace-spool", None),
+            };
+            let command = Command::Status { root: root.clone() };
             let failed = |text: String| (Exit::Failed, text);
             let answer = match leased(&command) {
                 Ok(Leased::Served(opened)) => {
                     let now = tod_store_sqlite::system_clock();
                     let exchange = tod_host_os::exchange::names;
-                    let done = match &act {
+                    let done = match act {
                         Some(act) => spend::write(&*opened.records, &*opened.blobs, act),
                         None => replace::replace(command.root(), opened, now, exchange),
                     };

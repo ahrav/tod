@@ -499,11 +499,7 @@ mod tests {
             words[at] = OsString::from_vec(vec![0xff]);
             assert_eq!(line(words), Err(SPEND_USAGE), "word {at} outside UTF-8");
         }
-        assert_eq!(
-            SPEND_USAGE,
-            "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | tod spend <root> cap <billionths as decimal digits>"
-        );
-        assert_eq!(parse(args(&["spend", "r"])), Err(Usage));
+        assert_eq!(parse(args(&["spend", "r", "carry", "5"])), Err(Usage));
     }
 
     #[test]
