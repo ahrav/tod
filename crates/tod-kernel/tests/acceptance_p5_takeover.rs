@@ -3068,6 +3068,308 @@ mod dead_holds {
     }
 }
 
+mod renewal_left_due {
+    use super::*;
+    use tod_core::verbs::{EffectRequest, ProviderPolicy};
+    use tod_kernel::TAKE_IN_MS;
+
+    const DUE: u64 = START + LEASE_TERM_MS / 3;
+
+    macro_rules! kinds {
+        (held: $($held:ident),+; relayed: $($relayed:ident),+ $(,)?) => {
+            const HELD: &[RequestKind] = &[$(RequestKind::$held),+];
+            const RELAYED: &[RequestKind] = &[$(RequestKind::$relayed),+];
+            const _: fn(&RunRequest) = |request| match request {
+                $(RunRequest::$held { .. })|+ | $(RunRequest::$relayed { .. })|+ => {}
+            };
+        };
+    }
+    kinds! {
+        held: ProviderCall, ModelCall;
+        relayed: WakeContext, Read, RequestEffect, RegisterWait, RunTool, AskPerson, JobRead, RowKeys, CommitStep,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Left {
+        Refused,
+        Conflicted,
+        Lost,
+    }
+
+    fn at_due(kind: RequestKind, served: bool, turns: u32) -> (World, TaskId, Hand) {
+        let mut draws = Stream::new(tod_seed(), "renewal_left_due");
+        let policy = policy(&mut draws);
+        let body = drawn_bytes(&mut draws, 1, 400);
+        let world = World::new();
+        world.set_cap(ROOMY);
+        let task = world.task("renewing");
+        let mut hand = world.hand(turns, Some(&policy), |store| store);
+        if (kind == RequestKind::ProviderCall) == served {
+            let policy = ProviderPolicy::new(policy.model, policy.instructions, 64);
+            hand.worker = hand.worker.with_provider(policy, Cost::from_billionths(0));
+        }
+        let call = match kind {
+            RequestKind::ProviderCall => RunRequest::ProviderCall(body),
+            RequestKind::ModelCall => RunRequest::ModelCall(body),
+            other => panic!("no held call of the kind {other:?}"),
+        };
+        let steps = [RunRequest::WakeContext, call].map(Step::Ask).to_vec();
+        hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+        hand.start();
+        world.at(DUE - 1);
+        assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+        world.at(DUE);
+        (world, task, hand)
+    }
+
+    fn refuse_renewal(hand: &Hand) {
+        let made = hand.store.commit_attempts().len();
+        hand.store
+            .refuse_attempt_after(made, CommitError::Unavailable);
+    }
+
+    /// `leave_due` configures the next renewal and returns its expected commit results and post-renewal lease expiry.
+    fn leave_due(
+        world: &World,
+        task: TaskId,
+        hand: &Hand,
+        left: Left,
+    ) -> (Vec<Result<(), CommitError>>, u64) {
+        let granted = world.expiry(task);
+        match left {
+            Left::Refused => {
+                refuse_renewal(hand);
+                (vec![Err(CommitError::Unavailable)], granted)
+            }
+            Left::Conflicted => {
+                for _ in 0..8 {
+                    let row = Record::Task(world.rig.task(task).0);
+                    hand.store.before_commit(peer_put(&world.rig, row));
+                }
+                let conflict = Err(CommitError::Conflict(Key::Task(task)));
+                (vec![conflict; 8], granted)
+            }
+            Left::Lost => {
+                hand.store.lose_commit_reply_after(0);
+                (vec![Err(CommitError::Unavailable)], DUE + LEASE_TERM_MS)
+            }
+        }
+    }
+
+    #[track_caller]
+    fn renewing(hand: &mut Hand, refusals: &[Result<(), CommitError>]) -> PassKind {
+        let made = hand.store.commit_attempts().len();
+        let pass = hand.worker.pass();
+        assert!(pass.renewed, "the renewal is due");
+        let tried = &hand.store.commit_attempts()[made..];
+        assert_eq!(tried, refusals, "the renewal's attempts alone");
+        pass.did
+    }
+
+    fn calls(world: &World) -> usize {
+        let stand_in = world.rig.ports.model_access();
+        stand_in.calls().len() + stand_in.forwards().len()
+    }
+
+    #[test]
+    fn a_call_waits_for_a_pass_whose_renewal_stands() {
+        let unavailable = [Err(CommitError::Unavailable)];
+        let legs = [
+            (Left::Refused, true),
+            (Left::Conflicted, true),
+            (Left::Lost, true),
+            (Left::Refused, false),
+        ];
+        let legs = legs.into_iter();
+        for (kind, (left, served)) in legs.flat_map(|leg| HELD.iter().map(move |kind| (*kind, leg)))
+        {
+            let leg = format!("{kind:?}, {left:?}, served: {served}");
+            let (world, task, mut hand) = at_due(kind, served, 64);
+            let (attempts, expiry) = leave_due(&world, task, &hand, left);
+            assert_eq!(renewing(&mut hand, &attempts), PassKind::Quiet, "{leg}");
+            assert_eq!(world.expiry(task), expiry, "{leg}");
+            assert_eq!(hand.log().last(), Some(&RunEvent::Asked(2)), "{leg}");
+            assert_eq!(calls(&world), 0, "{leg}");
+
+            let next = DUE + TAKE_IN_MS - 1;
+            world.at(next);
+            let observer = world.rig.worker_store();
+            let due_again = Timestamp::from_millis(next + LEASE_TERM_MS / 3);
+            before_commit_number(&hand, 2, move || observer.set(due_again));
+            let pass = hand.worker.pass();
+            assert!(pass.renewed, "{leg}");
+            assert_eq!(turn(pass.did, kind).refused, None, "{leg}");
+            assert_eq!(world.expiry(task), next + LEASE_TERM_MS, "{leg}");
+            let cursor = world.rig.row(&Key::SourceCursor(world.rig.source.clone()));
+            let taken = matches!(cursor.record(), Record::SourceCursor(cursor)
+                if cursor.checked_at == Some(Timestamp::from_millis(next)));
+            assert!(taken, "the pass that renews takes in: {leg}");
+            let invalid = hand.answered(2) == RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!((invalid, calls(&world)), (!served, served.into()), "{leg}");
+        }
+
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 1);
+        refuse_renewal(&hand);
+        let did = renewing(&mut hand, &unavailable);
+        assert_eq!(did, PassKind::Ended(EndCause::TurnCap));
+        assert_eq!(calls(&world), 0);
+
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        for at in (DUE..START + LONG).step_by(5_000) {
+            world.at(at);
+            refuse_renewal(&hand);
+            assert_eq!(renewing(&mut hand, &unavailable), PassKind::Quiet, "{at}");
+        }
+        world.at(START + LONG);
+        assert_eq!(hand.did(), PassKind::Ended(EndCause::Deadline));
+        assert_eq!((calls(&world), hand.reply(2)), (0, None));
+    }
+
+    #[test]
+    fn every_other_request_is_relayed_in_the_pass_of_a_refused_renewal() {
+        let name = "every_other_request_is_relayed_in_the_pass_of_a_refused_renewal";
+        let mut draws = Stream::new(tod_seed(), name);
+        for left in [Left::Refused, Left::Lost] {
+            let world = World::new();
+            let task = world.task("renewing");
+            let (wait, job) = (world.rig.correlation(), world.rig.correlation());
+            let mut request = |kind| match kind {
+                RequestKind::WakeContext => RunRequest::WakeContext,
+                RequestKind::Read => RunRequest::Read(Key::Task(task)),
+                RequestKind::RequestEffect => {
+                    let effect = EffectKind::new("report").unwrap();
+                    let effect = EffectRequest::new(effect, tracker(), b"body".to_vec());
+                    RunRequest::RequestEffect(effect)
+                }
+                RequestKind::RegisterWait => RunRequest::RegisterWait(wait_on(wait, START + LONG)),
+                RequestKind::RunTool => RunRequest::RunTool(tool_input(&mut draws)),
+                RequestKind::AskPerson => {
+                    let question = Statement::new("which build?").unwrap();
+                    RunRequest::AskPerson(Question::new(question))
+                }
+                RequestKind::JobRead => {
+                    let (from, max) = (0, 1);
+                    RunRequest::JobRead { job, from, max }
+                }
+                RequestKind::RowKeys => RunRequest::RowKeys { after: None },
+                RequestKind::CommitStep => {
+                    let step = Committed::new(vec![], vec![], vec![], StepEnd::Continue);
+                    RunRequest::CommitStep(step)
+                }
+                RequestKind::ProviderCall | RequestKind::ModelCall => panic!("{kind:?} is held"),
+            };
+            let steps: Vec<_> = RELAYED
+                .iter()
+                .map(|kind| Step::Ask(request(*kind)))
+                .collect();
+            let mut hand = world.plain(64);
+            hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+            hand.start();
+            world.at(DUE);
+            for &kind in RELAYED {
+                let leg = format!("{kind:?}, {left:?}");
+                let (attempts, expiry) = leave_due(&world, task, &hand, left);
+                let made = hand.store.commit_attempts().len();
+                let pass = hand.worker.pass();
+                assert!(pass.renewed, "{leg}");
+                turn(pass.did, kind);
+                let refusal = &hand.store.commit_attempts()[made];
+                assert_eq!(*refusal, attempts[0], "{leg}");
+                assert_eq!(world.expiry(task), expiry, "{leg}");
+            }
+        }
+    }
+
+    const UNAVAILABLE: [Result<(), CommitError>; 1] = [Err(CommitError::Unavailable)];
+
+    fn started(hand: &mut Hand, asked: Vec<RunRequest>) {
+        hand.play(tod_seed(), move |_| {
+            Role::once(asked.iter().cloned().map(Step::Ask).collect())
+        });
+        hand.start();
+        turn(hand.did(), RequestKind::WakeContext);
+    }
+
+    #[test]
+    fn an_ended_run_ends_in_the_pass_of_a_refused_renewal() {
+        let world = World::new();
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        started(&mut hand, vec![RunRequest::WakeContext]);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        let did = renewing(&mut hand, &UNAVAILABLE);
+        assert_eq!(did, PassKind::Ended(EndCause::PeerGone));
+    }
+
+    #[test]
+    fn a_held_call_ends_at_the_deadline_while_the_store_refuses() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        world.at(START + LONG - 1);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        world.at(START + LONG);
+        refuse_renewal(&hand);
+        let pass = hand.worker.pass();
+        assert_eq!(pass.did, PassKind::Ended(EndCause::Deadline));
+        assert!(!pass.renewed, "the deadline is judged ahead of the renewal");
+        assert_eq!((calls(&world), hand.stops()), (0, 1));
+    }
+
+    #[test]
+    fn a_held_call_stores_no_body_and_is_the_run_s_first_request() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        let puts = hand.puts();
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        assert_eq!(hand.puts(), puts, "the held pass stores no body");
+        assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+        let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+        let requests = rows.into_iter().filter_map(|row| match row.into_record() {
+            Record::TraceEntry(entry) if entry.kind == TraceLabel::Request.kind() => Some(entry),
+            _ => None,
+        });
+        let requests: Vec<_> = requests.map(|entry| (entry.id, entry.run)).collect();
+        let [(id, run)] = requests[..] else {
+            panic!("one `request` entry stands: {requests:?}");
+        };
+        assert_eq!(id, run_entry_id(run, TraceLabel::Request, 0));
+    }
+
+    #[test]
+    fn a_held_call_leaves_the_run_s_wait_rule_as_it_stood() {
+        let name = "a_held_call_leaves_the_run_s_wait_rule_as_it_stood";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = policy(&mut draws);
+        let world = World::new();
+        world.set_cap(ROOMY);
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        let policy = ProviderPolicy::new(policy.model, policy.instructions, 64);
+        hand.worker = hand.worker.with_provider(policy, Cost::from_billionths(0));
+        let effect = EffectKind::new("report").unwrap();
+        let effect = EffectRequest::new(effect, tracker(), b"body".to_vec());
+        let asked = vec![
+            RunRequest::WakeContext,
+            RunRequest::RegisterWait(wait_on(world.rig.correlation(), START + LONG)),
+            RunRequest::ProviderCall(drawn_bytes(&mut draws, 1, 400)),
+            RunRequest::RequestEffect(effect),
+        ];
+        started(&mut hand, asked);
+        turn(hand.did(), RequestKind::RegisterWait);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        turn(hand.did(), RequestKind::ProviderCall);
+        let quiet = RunReply::Refused(RunRefusal::Quiet);
+        assert_eq!(hand.answered(3), quiet, "no budget under an open wait");
+        assert_eq!(calls(&world), 0);
+        turn(hand.did(), RequestKind::RequestEffect);
+        let effect = hand.answered(4);
+        assert!(matches!(effect, RunReply::Effect(..)), "{effect:?}");
+    }
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
