@@ -12,10 +12,14 @@ cargo-mutants 27.1.0 under `.cargo/mutants.toml`, and the run is that at `c68eef
   and once in `tod-intake-spool`, for `run_checkpoint`, `begin` and `wait_to_retry`. Each caller reads the elapsed
   time where it did before and passes the value, so no clock became a parameter. Each crate holds its own: for one
   comparison a shared home would be a third crate to depend on, or a helper of two adapters in the public surface of
-  `tod-core`.
+  `tod-core`. The cases judge the comparison itself: none reads an elapsed time equal to the wait where `poll`,
+  `checkpoint`, `run_checkpoint` or `begin` calls it, since each of the four reads the system's clock.
 - `pass_together` is the gate of `race`. It takes its pause as a value, and `race` gives `std::thread::yield_now`. A
-  case on one thread, with no clock, stands in for the second worker inside the pause. The case judges the gate. No case
-  judges the count that `race` passes to it, and the tool makes no mutant of that argument.
+  case on one thread, with no clock, stands in for the absent workers inside the pause. It reads the gate for two
+  callers, as the ticket states it, and for three, since a gate that pauses once and does not loop passes with two.
+  Behind the gate each worker asserts that `released` reads `count`, so a `race` that leaves the gate out fails
+  `a_round_with_every_spawn_delivers_through_each_worker`. A smaller count fails there only where a worker leaves the
+  gate ahead of another's arrival: no case judges that argument in every schedule, and the tool makes no mutant of it.
 - `race` asserts, before it sends a permit, that it spawned as many workers as `count`. A panic there drops the permits,
   and no worker delivers.
 - `preflight_by` holds the body of `preflight` and takes the read of the log's metadata as a value. `preflight` keeps
@@ -100,8 +104,10 @@ changes the function or the printed text of eleven. A place on the left is that 
 | 647 | `1613:41: replace < with > in run_checkpoint` | `replace < with > in remains` of the spool |
 | 647 | `2084:31: replace match guard busy(&error) && started.elapsed() < timeout with true in begin` | `replace match guard busy(&error) && remains(started.elapsed(), timeout) with true in begin` |
 
-**The three timed-out rows of `race`.** The entry of ticket 645 names three, and two forms of a run read them. In the
-form that ends a mutant's cases at the first failure, each reads caught now:
+**The three timed-out rows of `race`.** The entry of ticket 645 names three, and two forms of a run read them. The
+builder of the seams ran both over `destination.rs` as `ce0f71493210` holds it, ahead of the gate's row for three
+callers. In the form that ends a mutant's cases at the first failure, `--max-fail=1:immediate --test-threads=8`, each
+reads caught, and each fails the same case when it is laid by hand over the code as it stands here:
 
 - `431:31: replace * with +`: `a_round_with_every_spawn_delivers_through_each_worker` fails by the assertion in `race`,
   8 workers against a count of 6, and no worker reaches the barrier.
@@ -110,66 +116,74 @@ form that ends a mutant's cases at the first failure, each reads caught now:
   and the second not at all.
 
 In nextest's default form, which starts no further case behind a failure and waits for those that still run, both rows
-of the gate still read timed out in the builder's run, since a landed round that has started waits at the gate behind
+of the gate still read timed out in that builder's run, since a landed round that has started waits at the gate behind
 the new case's failure, and which case starts first decides.
 
-**The counts of the four files.** Those before are of the run at `c68eefe9b67e`, which stands ahead of the cases of
-tickets 645 to 647 as well. Those after are of a run over the four files at this change's head, by a session that built
-none of the cases, and the pull request's text takes them.
+**The counts of the four files, before.** They are of the run at `c68eefe9b67e`, which stands ahead of the cases of
+tickets 645 to 647 as well. The counts after are owed here. They come from a run over the four whole files in the form
+that ends a mutant's cases at the first failure, by a session that built none of the cases, and they stand with the
+commit that the run reads. The cases and the lines that landed between the two runs move the counts too, so the
+difference is not this change's alone.
 
 | File | Mutants | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|---|
-| `tod-core/src/ports/destination.rs` | 52 | 29 | 7 | 3 | 13 |
-| `tod-store-sqlite/src/store.rs` | 235 | 200 | 4 | 2 | 29 |
-| `tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
-| `tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
+| `crates/tod-core/src/ports/destination.rs` | 52 | 29 | 7 | 3 | 13 |
+| `crates/tod-store-sqlite/src/store.rs` | 235 | 200 | 4 | 2 | 29 |
+| `crates/tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
+| `crates/tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
 
 **The counts of the run at `c68eefe9b67e` by file.** Each row below is of that run and that commit: the files that
 issues 644 to 647 name, and the line for all 88 files of the kernel's crates. The descriptions of the pull requests of
 those four issues name the counts before as not met, and the four entries call them not stated: these are those
-counts. The line for all holds the 156 mutants of `tod-kernel/src/retrieval/mod.rs` as missed, since that run built
-the crate without the feature of that file.
+counts. By the lead's ruling beside the ticket's text the table stands here, once for the repository. The line for all
+holds the 156 mutants of `crates/tod-kernel/src/retrieval/mod.rs` as missed, since that run built the crate without the
+feature of that file.
 
 | Issue | File | Mutants | Caught | Missed | Timed out | Unviable |
 |---|---|---|---|---|---|---|
-| 644 | `tod-core/src/ports/record_store.rs` | 846 | 631 | 58 | 6 | 151 |
-| 645 | `tod-core/src/ports/blob_store.rs` | 31 | 17 | 4 | 0 | 10 |
-| 645 | `tod-core/src/ports/connector.rs` | 66 | 42 | 2 | 0 | 22 |
-| 645 | `tod-core/src/ports/destination.rs` | 52 | 29 | 7 | 3 | 13 |
-| 645 | `tod-core/src/ports/entropy.rs` | 24 | 16 | 1 | 0 | 7 |
-| 645 | `tod-core/src/ports/intake.rs` | 58 | 30 | 5 | 0 | 23 |
-| 645 | `tod-core/src/ports/memory.rs` | 18 | 9 | 8 | 0 | 1 |
-| 645 | `tod-core/src/ports/model_access.rs` | 54 | 35 | 3 | 0 | 16 |
-| 645 | `tod-core/src/ports/retrieval.rs` | 267 | 190 | 15 | 0 | 62 |
-| 645 | `tod-core/src/ports/runner.rs` | 67 | 48 | 2 | 1 | 16 |
-| 645 | `tod-core/src/ports/sandbox.rs` | 38 | 22 | 1 | 0 | 15 |
-| 645 | `tod-core/src/ports/search.rs` | 11 | 7 | 3 | 0 | 1 |
-| 645 | `tod-core/src/ports/task_engine.rs` | 7 | 4 | 2 | 0 | 1 |
-| 646 | `tod-store-sqlite/src/layout.rs` | 54 | 42 | 2 | 2 | 8 |
-| 646 | `tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
-| 646 | `tod-store-sqlite/src/rows.rs` | 199 | 178 | 10 | 0 | 11 |
-| 646 | `tod-store-sqlite/src/store.rs` | 235 | 200 | 4 | 2 | 29 |
-| 647 | `tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
-| 647 | `tod-core/src/records/form.rs` | 112 | 89 | 5 | 1 | 17 |
-| 647 | `tod-core/src/records/ids.rs` | 25 | 18 | 2 | 0 | 5 |
-| 647 | `tod-core/src/retention.rs` | 23 | 12 | 4 | 0 | 7 |
-| 647 | `tod-core/src/run.rs` | 24 | 18 | 1 | 0 | 5 |
-| 647 | `tod-core/src/trace.rs` | 76 | 53 | 8 | 0 | 15 |
-| 647 | `tod-kernel/src/connectors/mod.rs` | 107 | 76 | 2 | 0 | 29 |
-| 647 | `tod-kernel/src/gate/mod.rs` | 70 | 51 | 0 | 1 | 18 |
-| 647 | `tod-kernel/src/intake/mod.rs` | 108 | 87 | 0 | 4 | 17 |
-| 647 | `tod-kernel/src/lib.rs` | 43 | 25 | 0 | 2 | 16 |
-| 647 | `tod-kernel/src/model/provider.rs` | 45 | 37 | 1 | 0 | 7 |
-| 647 | `tod-kernel/src/operator/status.rs` | 24 | 17 | 0 | 2 | 5 |
-| 647 | `tod-kernel/src/tasks/mod.rs` | 193 | 134 | 0 | 3 | 56 |
-| 647 | `tod-kernel/src/tasks/wake.rs` | 59 | 49 | 0 | 2 | 8 |
-| 647 | `tod-kernel/src/worker/inbox.rs` | 160 | 143 | 1 | 2 | 14 |
-| 647 | `xtask/src/model.rs` | 100 | 92 | 1 | 0 | 7 |
+| 644 | `crates/tod-core/src/ports/record_store.rs` | 846 | 631 | 58 | 6 | 151 |
+| 645 | `crates/tod-core/src/ports/blob_store.rs` | 31 | 17 | 4 | 0 | 10 |
+| 645 | `crates/tod-core/src/ports/connector.rs` | 66 | 42 | 2 | 0 | 22 |
+| 645 | `crates/tod-core/src/ports/destination.rs` | 52 | 29 | 7 | 3 | 13 |
+| 645 | `crates/tod-core/src/ports/entropy.rs` | 24 | 16 | 1 | 0 | 7 |
+| 645 | `crates/tod-core/src/ports/intake.rs` | 58 | 30 | 5 | 0 | 23 |
+| 645 | `crates/tod-core/src/ports/memory.rs` | 18 | 9 | 8 | 0 | 1 |
+| 645 | `crates/tod-core/src/ports/model_access.rs` | 54 | 35 | 3 | 0 | 16 |
+| 645 | `crates/tod-core/src/ports/retrieval.rs` | 267 | 190 | 15 | 0 | 62 |
+| 645 | `crates/tod-core/src/ports/runner.rs` | 67 | 48 | 2 | 1 | 16 |
+| 645 | `crates/tod-core/src/ports/sandbox.rs` | 38 | 22 | 1 | 0 | 15 |
+| 645 | `crates/tod-core/src/ports/search.rs` | 11 | 7 | 3 | 0 | 1 |
+| 645 | `crates/tod-core/src/ports/task_engine.rs` | 7 | 4 | 2 | 0 | 1 |
+| 646 | `crates/tod-store-sqlite/src/layout.rs` | 54 | 42 | 2 | 2 | 8 |
+| 646 | `crates/tod-store-sqlite/src/lib.rs` | 614 | 521 | 28 | 3 | 62 |
+| 646 | `crates/tod-store-sqlite/src/rows.rs` | 199 | 178 | 10 | 0 | 11 |
+| 646 | `crates/tod-store-sqlite/src/store.rs` | 235 | 200 | 4 | 2 | 29 |
+| 647 | `crates/tod-intake-spool/src/lib.rs` | 596 | 501 | 13 | 11 | 71 |
+| 647 | `crates/tod-core/src/records/form.rs` | 112 | 89 | 5 | 1 | 17 |
+| 647 | `crates/tod-core/src/records/ids.rs` | 25 | 18 | 2 | 0 | 5 |
+| 647 | `crates/tod-core/src/retention.rs` | 23 | 12 | 4 | 0 | 7 |
+| 647 | `crates/tod-core/src/run.rs` | 24 | 18 | 1 | 0 | 5 |
+| 647 | `crates/tod-core/src/trace.rs` | 76 | 53 | 8 | 0 | 15 |
+| 647 | `crates/tod-kernel/src/connectors/mod.rs` | 107 | 76 | 2 | 0 | 29 |
+| 647 | `crates/tod-kernel/src/gate/mod.rs` | 70 | 51 | 0 | 1 | 18 |
+| 647 | `crates/tod-kernel/src/intake/mod.rs` | 108 | 87 | 0 | 4 | 17 |
+| 647 | `crates/tod-kernel/src/lib.rs` | 43 | 25 | 0 | 2 | 16 |
+| 647 | `crates/tod-kernel/src/model/provider.rs` | 45 | 37 | 1 | 0 | 7 |
+| 647 | `crates/tod-kernel/src/operator/status.rs` | 24 | 17 | 0 | 2 | 5 |
+| 647 | `crates/tod-kernel/src/tasks/mod.rs` | 193 | 134 | 0 | 3 | 56 |
+| 647 | `crates/tod-kernel/src/tasks/wake.rs` | 59 | 49 | 0 | 2 | 8 |
+| 647 | `crates/tod-kernel/src/worker/inbox.rs` | 160 | 143 | 1 | 2 | 14 |
+| 647 | `crates/xtask/src/model.rs` | 100 | 92 | 1 | 0 | 7 |
 | | all 88 files | 6,193 | 4,714 | 396 | 45 | 1,038 |
 
-**Four mutants of the retrieval consumer.** `tod-kernel/src/retrieval/mod.rs` stands behind the feature `retrieval`. A
-run with that feature over its 156 mutants, at `2fc070facde4`, listed four as missed. Two cases in
-`crates/tod-kernel/tests/retrieval.rs` fail under them:
+**Four mutants of the retrieval consumer.** `crates/tod-kernel/src/retrieval/mod.rs` stands behind the feature
+`retrieval`. A run with that feature over its 156 mutants, at `2fc070facde4`, listed four as missed. Two cases in
+`crates/tod-kernel/tests/retrieval.rs` fail under them. None of the seven rows fails either case. They ride with ticket
+662 by the lead's ruling of 30 December 2026 beside its text: the files of the kernel that no mutation run had read were
+read in that night, and these four of their missed mutants have an input. By the same ruling that test file joins the
+files that the ticket may change, the lines of the two cases stand beside its bound of 60 new test lines and not in it,
+and this entry names the four and the 47 below. This change's builders made the run at the base and laid each change
+below by hand over the cases as they stand here. The run over the four files of the seven rows does not judge them.
 
 | Function | The change | The case that fails under it |
 |---|---|---|
@@ -179,6 +193,7 @@ run with that feature over its 156 mutants, at `2fc070facde4`, listed four as mi
 | `Retriever::provider_part` | `454:30: replace > with >=` | `a_find_that_carries_a_candidate_is_sent_where_the_clock_reads_the_deadline` |
 
 47 further ones of the 396 missed mutants stand in `crates/tod-core/src/proofs.rs`, the prover's own file of
-harnesses, which no ordinary build compiles, and the case
-`each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks` of `xtask` over the harness
-text fails under each of them.
+harnesses, which no ordinary build compiles. A run under `.cargo/mutants.toml` judges them by the cases of `tod-core`,
+which never build that file, so it lists them as missed. In the builder's run with the cases of `xtask` as their judge,
+the case `each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks` fails under each of
+them: it reads the harnesses as text and runs no proof.

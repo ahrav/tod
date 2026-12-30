@@ -449,6 +449,7 @@ fn race(
                     // from `barrier.wait()`. Workers can resume at different times after the barrier opens, and
                     // the gate raises the chance that the two handles' deliveries overlap.
                     pass_together(released, count, std::thread::yield_now);
+                    assert_eq!(released.load(Ordering::SeqCst), count, "every worker is in");
                     Some(handle.deliver(record, payload))
                 }));
                 permits.push(permit);
@@ -524,14 +525,16 @@ mod tests {
 
     #[test]
     fn the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in() {
-        let released = AtomicUsize::new(0);
-        let mut pauses = 0;
-        pass_together(&released, 2, || {
-            pauses += 1;
-            assert_eq!(pauses, 1, "no pause follows the last caller");
-            released.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(pauses, 1, "the first caller pauses until the second is in");
+        for (count, away) in [(2, 1), (3, 2)] {
+            let released = AtomicUsize::new(0);
+            let mut pauses = 0;
+            pass_together(&released, count, || {
+                pauses += 1;
+                assert!(pauses <= away, "no pause follows the last caller");
+                released.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(pauses, away, "a pause for each caller that is away");
+        }
     }
 
     #[test]
