@@ -472,6 +472,8 @@ mod acceptance {
                     let posted = self.world.posted();
                     let twice = [&bodies[..], bodies].concat();
                     assert!(posted.ends_with(&twice), "{}", self.at);
+                    let log = self.world.run_tasks();
+                    assert!(log.ends_with(&[parked.task; 2]), "{}: {log:?}", self.at);
                     let runs = self.world.run_tasks().into_iter();
                     let runs = runs.filter(|task| *task == parked.task).count();
                     assert_eq!(runs, 2, "{}: one run asks and one judges", self.at);
