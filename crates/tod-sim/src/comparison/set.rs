@@ -30,7 +30,7 @@ pub struct Refusal {
     pub place: String,
 }
 
-fn refusal(word: &'static str, place: impl Display) -> Refusal {
+pub(super) fn refusal(word: &'static str, place: impl Display) -> Refusal {
     let place = place.to_string();
     Refusal { word, place }
 }
@@ -110,7 +110,7 @@ fn text<'a>(files: &'a Files, path: &str) -> &'a [u8] {
     files.get(path).map_or(&[], Vec::as_slice)
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     hex(ContentHash::of(bytes).as_bytes())
 }
 

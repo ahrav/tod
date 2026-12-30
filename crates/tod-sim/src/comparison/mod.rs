@@ -3,7 +3,7 @@
 
 macro_rules! words {
     ($name:ident: $($value:ident),+) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum $name {
             $($value),+
@@ -11,5 +11,8 @@ macro_rules! words {
     };
 }
 
+pub mod arm;
+pub mod extract;
 pub mod labels;
+pub mod reports;
 pub mod set;
