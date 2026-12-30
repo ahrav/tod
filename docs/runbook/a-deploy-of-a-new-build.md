@@ -81,7 +81,7 @@ line. At `range=low` or `ended` take `the-replacement-word.md` first. At another
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end:
 what is left holds three reservations of a call, each 17,396 billionths in the play ("The size of a share" of the page of a
-gain). With less a cut call can close the project: say the pause only while that line reserves nothing.
+gain). With less than two one cut call closes the project for good: say the pause only while that line reserves nothing.
 
 **The pause.** Say it while each `spend` line reads `reserved_billionths=0` or has stood unchanged for 60 s, or at the end
 of a wait that you set. Inside a call it cuts that session: the call in flight ends, the next one is refused, and the
@@ -177,8 +177,8 @@ where this shell lacks them. With no front acts 1 to 3 fall away, and started he
    `paused=yes` say the resume once more, and at `paused=yes` again stop, and hand over that the store is paused.
 3. Run `tod status "${data:?}"` twice, 10 minutes apart, the most that one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). Good end: no line `alert kind=pause`, and a `pending` at 0 or lower the second time on
-   each source line but `source=intake`, which keeps the held bodies of a configured root. A cut session began again 15 s
-   behind the resume in the play. Where one stands still with no `alert` of the kind `budget` or `restarts`, go to point 9.
+   each source line but `source=intake`, which keeps the held bodies. A cut session began again 15 to 25 s behind the resume
+   in five plays. Where one stands still with no `alert` of the kind `budget` or `restarts`, go to point 9.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: the service's own listener, at the
    address of its start line, is the only row on an address other than `127.0.0.1` and `[::1]`. Another row, such as a
    remote shell that the boot started, is not of the deployment: tell whoever owns the host.
@@ -254,7 +254,7 @@ of 13 posted bundles one report line. So had a unit that was down at point 2, an
 the way back behind it. The sign was read over a pause 3 s into a call of 12 s: for the 9 s that were left the document
 held `"paused":false` and `"leases_held":1`, and the word `paused=yes` and `reserved_billionths=17396`. A stop inside a
 call took 8.1 s and charged 41 at `KillMode=mixed`, and 0.1 s and 17,396 at `KillMode=control-group`. The figures of point
-3 are of another play, at `728c10efe547` on one host, with no session at work.
+3 are of another play, at `728c10efe547` on one host, with no session at work, and four of the five in point 6 are too.
 
 **Not played:** a word or a read through a front, its rollout and its way back; two builds that differ; a real provider or
 agent; the system's manager; each other row of the table in point 5; `failed` behind a stop.

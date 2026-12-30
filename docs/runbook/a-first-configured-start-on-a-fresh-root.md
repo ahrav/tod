@@ -423,9 +423,9 @@ waits for the recorded word of whoever owns the deployment.
   oldest check was 44,050 ms old at the most, in 240 readings under a call of 44 s. The issue dates its outside reading
   29 December 2026, at `3bc34ded7718`, a build from before the change that this file records. Not played: a real
   provider, a loaded host, and a kill or a stop inside a call. `a-deploy-of-a-new-build.md` says what those two cost.
-- **A clean end of the service inside a session** leaves that session's unit `failed` with `status=1/FAILURE` (not played),
-  beside no line of `tod` or the one that ends with `no result: host`. That is no fault of the unit. Where the end cut a
-  provider call too, the store holds one trace entry of the kind `fault` for it.
+- **A clean end of the service inside a session** leaves that session's unit `failed` with `status=1/FAILURE` in the
+  manager's lines (played), beside no line of `tod` or the one that ends with `no result: host`. That is no fault of the
+  unit. Where the end cut a provider call too, the store holds one trace entry of the kind `fault` for it.
 - **Alerts** are read beside a running service at the operator's endpoint. Its command: no line. The deployment's
   record names what calls it.
 - **`alert kind=pending subject=<source>`** names `triage` and each project whose oldest pending event is older than 60 s:
