@@ -97,6 +97,17 @@ mod comparison {
         }
     }
 
+    #[test]
+    fn two_events_of_one_time_and_a_sum_at_its_end_are_judged() {
+        let laid = development().with("/manifest/events/1/at_ms", json!(10));
+        let part = part(&laid.with("/labels/events/2/repeat_ok", json!(true)));
+        let read = ["new quiet new", "quiet new new"].map(|own| kinds(&part, &answers(&part, own)));
+        let own = ["useful right useful", "wrong useful useful"];
+        assert_eq!(read, own.map(|own| own.to_owned() + " - - - - - -"));
+        assert!(outcomes(&part, &format!("new+{}", u64::MAX - 10)).is_ok());
+        assert!(outcomes(&part, &format!("new new+{}", u64::MAX)).is_err());
+    }
+
     fn outcomes(part: &Part, words: &str) -> Result<String, Refusal> {
         let records = answers(part, words);
         let scores = scores(part, &records, 100)?;
@@ -197,6 +208,15 @@ mod comparison {
     }
 
     #[test]
+    fn a_critical_miss_is_new_only_where_the_rule_found_the_defect() {
+        let part = part(&development().with("/labels/defects/1/severity", json!("s2")));
+        let [r, x] = ["new none none none new", "none"].map(|words| answers(&part, words));
+        let [r, x] = [&r, &x].map(|list| scores(&part, list, 100).expect("scores"));
+        let [new, s2] = [x.new_critical_misses(&[S1], &r), x.critical_misses(&[S2])];
+        assert_eq!((r.recall(), new.len(), s2.len()), (2, 2, 1));
+    }
+
+    #[test]
     fn the_export_has_equal_bytes_for_every_order_of_the_arms_and_passes() {
         let part = part(&development());
         let [a, b] = rule_arms(&part);
@@ -281,6 +301,27 @@ mod comparison {
     }
 
     #[test]
+    fn a_redundant_report_and_each_cause_of_one_event_have_items_of_their_own() {
+        let laid = development().with("/labels/defects/0/fix", json!("f".repeat(512)));
+        let mut part = part(&laid.with("/labels/events/1/repeat_ok", json!(false)));
+        part.labels.defects.reverse();
+        let [mut c, d] = ["new=lease new new new new", "new=Lease"].map(|own| answers(&part, own));
+        c[1].cause = Some([" ", &"\u{e9}".repeat(2_047), " "].concat());
+        let export = export(&part, &[&c, &d]).expect("an export");
+        let text = export.text();
+        assert!(text.contains(&json!(c[1].cause).to_string()));
+        assert_eq!(text.matches(&"f".repeat(512)).count(), 5);
+        let marks = marked(&export, |item, _| item["cause"] != "lease");
+        let marks = intake(&export, &marks).expect("the marks");
+        let [c, d] = [&c, &d].map(|list| scores(&part, list, 100).expect("scores"));
+        let supported = [&c, &d].map(|scores| marks.supported(&scores.rows[0].0));
+        assert_eq!(
+            (supported, marks.accepted(&c)),
+            ([Some(false), Some(true)], 3)
+        );
+    }
+
+    #[test]
     fn the_intake_takes_one_mark_of_each_family_for_each_item() {
         let part = part(&development());
         let records = answers(&part, "new none none new=lease");
@@ -342,6 +383,22 @@ mod comparison {
             assert_eq!(refusal.word, word, "{pointer}: {refusal:?}");
             let placed = places.any(|place| place == refusal.place);
             assert!(placed, "{pointer}: {refusal:?}");
+        }
+    }
+
+    #[test]
+    fn each_mark_left_out_and_each_word_outside_the_form_is_refused() {
+        let part = part(&development());
+        let records = answers(&part, "new=lease");
+        let export = export(&part, &[&records]).expect("an export");
+        let sound = marked(&export, |_, _| true);
+        for nth in 0..4 {
+            let [mut third, mut mark, mut less] = [(); 3].map(|()| sound.clone());
+            third["marks"][nth]["family"] = json!("c");
+            mark["marks"][nth]["mark"] = json!("c");
+            less["marks"].as_array_mut().expect("a list").remove(nth);
+            let read = |marks| intake(&export, &marks).expect_err("a refusal").word;
+            assert_eq!([third, mark, less].map(read), ["marks", "marks", "missing"]);
         }
     }
 
