@@ -182,15 +182,17 @@ bytes. The second shares its first 3,186 bytes with the first, and the third its
 
 - The front has two routes, both posts, and none for the health document or the reports. So what a line asks of either is
   unread on the deployment: the document's list of sources and its count of refused requests (DH-1), the reports read
-  (DH-17), the two facts beside the report line with the shadow measure (DH-18), and the two events' standing under
-  `intake` (DH-19). The status word, the sink and the trace, read on the host, stand beside them. In the trace the report's
-  operation has its time and that cost, and no task without an operation had one. Whether the line is marked accepted is
-  unread.
+  (DH-17), the two facts beside the report line (DH-18), and the two events' standing under `intake` (DH-19). The status
+  word, the sink and the trace, read on the host, stand beside them. In the trace the report's operation has its time and
+  that cost, and no task without an operation had one. The shadow measure holds one line since 14:36 UTC with the cost
+  132,195,000 billionths, written by hand from the trace. A second line since 15:24 UTC marks that report as not accepted,
+  by a rule written ahead of its text: it names no cause and no reproduction.
 - The exposure check of the template and of the live stacks, the recorded stale alerts and the growth of the agent's
   directory over the stress stage have no reading.
 - DH-21 asks for the health document of a service whose record store turns read-only under a session. The host gives no
-  such means, since a file with the attribute `immutable` still took a write by its open handle. That clause is owed to a
-  case of the repository.
+  such means, since a file with the attribute `immutable` still took a write by its open handle. A case of the target
+  `start` reads that clause since `aa5b121e8add`, with a held write lock as the refusal:
+  `held_run::a_last_step_that_a_busy_store_refuses_reads_healthy_with_no_lease_and_leaves_one_report`.
 
 **Three facts of the placed program.** Ticket 553 played it on a worker on 30 December 2026, in units that the same build
 made and with made answers. These are no host-run lines.
