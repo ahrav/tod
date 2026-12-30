@@ -77,13 +77,16 @@ pub fn delivery(part: &Part, case: &str) -> Value {
     json!({"key": case, "event": arrival(case), "payload": payload})
 }
 
-pub fn framed(lines: impl IntoIterator<Item = (String, Value, u64, u64)>) -> Value {
+pub fn framed(lines: impl IntoIterator<Item = (String, Value, String, u64, u64)>) -> Value {
     let (mut reports, mut facts) = (Vec::new(), Vec::new());
-    for (key, payload, at_ms, cost) in lines {
-        reports.push(json!({"key": key, "destination": "00", "payload": payload}));
+    for (key, payload, told, at_ms, cost) in lines {
+        let line =
+            json!({"key": key, "destination": "00", "payload": payload, "payload_hash": told});
+        reports.push(line);
         facts.push(json!({"key": key, "at_ms": at_ms, "cost_billionths": cost}));
     }
-    json!({"v": 1, "reports": reports, "facts": facts})
+    let cutoff = json!({"lines": reports.len(), "bytes": 900});
+    json!({"v": 1, "reports": reports, "facts": facts, "cutoff": cutoff})
 }
 
 pub type Row<'a> = (&'a str, &'a str, Option<&'a str>, u64, u64);
@@ -97,14 +100,17 @@ pub fn document(part: &Part, rows: &[Row<'_>]) -> Value {
             "repeat" => judgment["repeats"] = json!({"finding": "00", "operation": operation}),
             _ => judgment["ground"] = json!("judged"),
         }
-        (hash(case.as_bytes()), judgment, *at_ms, *cost)
+        let payload_hash = hash(judgment.to_string().as_bytes());
+        (hash(case.as_bytes()), judgment, payload_hash, *at_ms, *cost)
     }))
 }
 
 pub fn sealed(mut document: Value) -> Vec<u8> {
     for line in document["reports"].as_array_mut().expect("a list") {
         if line["payload"].is_object() {
-            line["payload"] = json!(hex(line["payload"].to_string().as_bytes()));
+            let bytes = line["payload"].to_string().into_bytes();
+            line["payload_hash"] = json!(hash(&bytes));
+            line["payload"] = json!(hex(&bytes));
         }
     }
     document.to_string().into_bytes()
@@ -113,7 +119,8 @@ pub fn sealed(mut document: Value) -> Vec<u8> {
 pub fn root(part: &Part) -> Root {
     let mut root = Root::default();
     for event in &part.manifest.events {
-        root.arrivals.insert(arrival(&event.case), event.at_ms);
+        let row = (event.at_ms, hash(enveloped(event).as_bytes()));
+        root.arrivals.insert(arrival(&event.case), row);
     }
     root
 }

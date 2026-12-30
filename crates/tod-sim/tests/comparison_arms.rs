@@ -26,6 +26,7 @@ mod world;
 mod comparison {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::{env, fs, process};
 
@@ -60,7 +61,7 @@ mod comparison {
     const DECISION: &str = include_str!(
         "../../../docs/decisions/695-four-arms-answer-one-frozen-event-list-in-one-record-form.md"
     );
-    const EMPTY: &[u8] = br#"{"v":1,"reports":[],"facts":[]}"#;
+    const EMPTY: &[u8] = br#"{"v":1,"reports":[],"facts":[],"cutoff":{"lines":0}}"#;
 
     fn rows(pairs: usize) -> String {
         let row = |nth| format!("\n  i1_c{nth} I1.c: Task {{ id: {nth} }}");
@@ -218,8 +219,13 @@ mod comparison {
 
     #[test]
     fn the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports() {
-        let letters = ["3", "none"].map(|row| stronger(&apart(&development(), row)));
+        let letters = ["3", "none"].map(|row| stronger(&apart(&development(), row)).ok());
         assert_eq!(json!(letters), json!(["B", "A"]));
+        let files = comparison_part::holdout().files();
+        let freeze = comparison_part::freeze(&files).to_string();
+        let holdout = read(&files, Some((&made(), freeze.as_bytes()))).expect("a sound pair");
+        let refusal = stronger(&holdout).expect_err("a holdout part");
+        assert_eq!((refusal.word, &*refusal.place), ("part", "manifest.json"));
 
         let Some(part) = fixture() else { return };
         let mut keys: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
@@ -231,7 +237,7 @@ mod comparison {
             }
         }
         let whole = keys.values().filter(|keys| keys.len() == 1).count();
-        let (split, letter) = (keys.len() - whole, stronger(&part));
+        let (split, letter) = (keys.len() - whole, stronger(&part).expect("a letter"));
         let states = format!(
             "The stronger rule is {letter:?}: B's key holds {whole} defects whole and splits {split}."
         );
@@ -342,6 +348,23 @@ mod comparison {
         assert_eq!(of(b"{}").expect_err("no file").word, "document");
     }
 
+    #[test]
+    fn d_s_file_is_refused_where_its_document_answers_the_event_or_a_later_one() {
+        let part = made();
+        let row = |case, word| (case, word, None, 90, 1);
+        let earlier = ["dev-0004", "dev-0001", "dev-0003", "dev-0002"].map(|case| row(case, "new"));
+        let of = |rows: &[_]| {
+            let document = sealed(document(&part, rows));
+            handed(&part, event(&part, "dev-0005"), &document)
+        };
+        of(&earlier).expect("a file");
+        let [own, later] = ["dev-0005", "dev-0006"];
+        for (case, word) in [(own, "new"), (own, "quiet"), (later, "new")] {
+            let refusal = of(&[&[row(case, word)], &earlier[..]].concat()).expect_err(case);
+            assert_eq!((refusal.word, &*refusal.place), ("ahead", case));
+        }
+    }
+
     type Failing = (String, Vec<u8>);
 
     fn reported(held: &[Failing]) -> Value {
@@ -350,11 +373,12 @@ mod comparison {
             let seed = format!("seed {}", 10 + nth);
             let text = String::from_utf8_lossy(text).replacen("seed 7", &seed, 1);
             let words: Vec<&str> = text.split_whitespace().take(9).collect();
-            let [defect, family] = ["d1", "f1"].map(|one| format!("{one}{nth:02}"));
-            let mut more = laid.0["labels"]["defects"][0].clone();
-            (more["id"], more["family"]) = (json!(defect), json!(family));
+            let defect = format!("d1{nth:02}");
             let defects = laid.0["labels"]["defects"].as_array_mut();
-            defects.expect("a list").push(more);
+            defects
+                .expect("a list")
+                .push(json!({"id": defect, "kind": "own",
+                "family": format!("f1{nth:02}"), "severity": "s1", "fix": "x"}));
             let failure = words[8].trim_end_matches(':');
             laid.push(200, [build, words[6], failure], Some(&defect), None);
             laid.0["manifest"]["events"][9 + texts.len()]["sim_case"] = json!(words[2]);
@@ -399,11 +423,18 @@ mod comparison {
             ("dev-0002", "new", Some("a cause"), 90, 5),
             ("dev-0005", "quiet", None, 51, 3),
         ];
-        let mut document = document(&part, &rows);
+        let [mut document, mut last] = [&rows[..2], &rows[2..]].map(|rows| document(&part, rows));
+        document["cutoff"]["lines"] = json!(4);
+        last["cutoff"] = document["cutoff"].clone();
+        let refusal = records(&part, &sealed(last.clone()), &root(&part)).expect_err("a last page");
+        assert_eq!((refusal.word, &*refusal.place), ("page", "cutoff"));
+        for list in ["reports", "facts"] {
+            let more = last[list].as_array_mut().expect("a list");
+            document[list].as_array_mut().expect("a list").append(more);
+        }
         document["facts"].as_array_mut().expect("a list").reverse();
         let judgment = &mut document["reports"][2]["payload"];
         (judgment["home"], judgment["cited"]) = (json!("tod"), json!(["tod"]));
-        document["cutoff"] = json!({"lines": 4, "bytes": 900});
         document["next"] = json!(null);
         let read = records(&part, &sealed(document), &root(&part)).expect("records");
         let words = said(&part, &read);
@@ -425,11 +456,17 @@ mod comparison {
         ];
         let sound = document(&part, &rows);
         let (f, r) = (&sound["facts"], &sound["reports"]);
-        let loud = hex(r[0]["payload"].to_string().as_bytes()).to_uppercase();
+        let told = |line: &Value| hex(line["payload"].to_string().as_bytes());
+        let mut changed = sound.clone();
+        changed["reports"][0]["payload"]["suspected_cause"] = json!("b");
+        let [loud, edited] = [told(&r[0]).to_uppercase(), told(&changed["reports"][0])];
+        let unhashed = json!({"key": r[1]["key"], "payload": told(&r[1])});
+        let changed = records(&part, &sealed(changed), &root(&part)).expect("records");
+        assert_eq!(changed[0].cause.as_deref(), Some("b"));
         let spaced = enveloped(event(&part, "dev-0002")) + " ";
         let [spaced, not_new] = [&*spaced, "dev-0002"].map(|text| json!(hash(text.as_bytes())));
         let [malformed, first] = ["dev-0007", "dev-0001"].map(|case| delivery(&part, case));
-        let places = "document - - next facts @1 @2 @1 @1 @2 @3 @1 x @2 @7 @1 @3 @2";
+        let places = "document - - next facts @1 @2 @1 @1 @2 @1 @2 @3 @1 x @2 @7 @2 @1 @3 @2";
         let places = places.replace('@', "dev-000");
         let faults = [
             ("version", "/v", json!(2)),
@@ -438,8 +475,10 @@ mod comparison {
             ("page", "/next", json!("900.1800.6")),
             ("facts", "/facts", json!([f[0], f[0], f[1], f[2]])),
             ("facts", "/reports/2/key", f[0]["key"].clone()),
-            ("time", "/facts/1/at_ms", json!(19)),
+            ("early", "/facts/1/at_ms", json!(19)),
             ("judgment", "/reports/0/payload", json!(loud)),
+            ("judgment", "/reports/0/payload", json!(edited)),
+            ("judgment", "/reports/1", unhashed),
             ("judgment", "/reports/0/payload/verdict", json!("none")),
             ("judgment", "/reports/1/payload/verdict", json!("new")),
             ("judgment", "/reports/2/payload/repeats", json!(null)),
@@ -447,6 +486,11 @@ mod comparison {
             ("unknown", "/reports/1/payload/delivery/key", json!("x")),
             ("envelope", "/reports/1/payload/delivery/payload", spaced),
             ("malformed", "/reports/1/payload/delivery", malformed),
+            (
+                "no-row",
+                "/reports/1/payload/delivery/event",
+                first["event"].clone(),
+            ),
             ("twice", "/reports/2/payload/delivery", first),
             ("repeats", "/reports/2/payload/repeats/operation", not_new),
             ("no-row", "/reports/1/payload/delivery/event", json!("0")),
@@ -454,14 +498,20 @@ mod comparison {
         for ((word, pointer, to), at) in faults.into_iter().zip(places.split(' ')) {
             let mut document = sound.clone();
             put(&mut document, pointer, to);
-            let refusal = records(&part, &sealed(document), &root(&part)).expect_err(pointer);
+            let document = sealed(document);
+            let refusal = records(&part, &document, &root(&part)).expect_err(pointer);
+            let of_d = (!["no-row", "early"].contains(&word)).then(|| refusal.clone());
+            let file = handed(&part, event(&part, "dev-0004"), &document);
+            assert_eq!(file.err(), of_d, "{pointer}");
             let at = [at.to_owned(), hash(at.as_bytes())].contains(&refusal.place);
             assert_eq!((refusal.word, at), (word, word != "document"), "{pointer}");
         }
-        let mut lacking = sound;
-        lacking.as_object_mut().expect("one object").remove("facts");
-        let read = records(&part, &sealed(lacking), &root(&part));
-        assert_eq!(read.expect_err("no facts").word, "document");
+        for (member, word) in [("facts", "document"), ("cutoff", "page")] {
+            let mut lacking = sound.clone();
+            lacking.as_object_mut().expect("one object").remove(member);
+            let read = records(&part, &sealed(lacking), &root(&part));
+            assert_eq!(read.expect_err(member).word, word);
+        }
     }
 
     fn entry(task: u128, nth: u128, cost: u64) -> Row {
@@ -559,8 +609,9 @@ mod comparison {
                 _ => 0,
             };
             let (key, payload) = (hex(id.as_bytes()), json!(hex(write.payload())));
+            let told = hash(write.payload());
             let at_ms = operation.created_at.as_millis();
-            (key, payload, at_ms, entries.iter().map(cost).sum())
+            (key, payload, told, at_ms, entries.iter().map(cost).sum())
         });
         sealed(framed(lines))
     }
@@ -679,6 +730,17 @@ mod comparison {
         let file = file.map_err(|refusal| format!("{DOCUMENT}: {refusal:?}"))?;
         let envelope = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
         let file = (format!("{}.bundle.json", event.case), file);
+        let bundles = events.iter().filter(|event| event.malformed.is_none());
+        let bundles = bundles.map(|event| format!("{}.bundle.json", event.case));
+        let envelopes = events.iter().map(|event| envelope(event).0);
+        let own: Vec<_> = envelopes.chain(bundles).collect();
+        for entry in fs::read_dir(value(INPUTS)).map_err(unread(INPUTS))? {
+            let entry = entry.map_err(unread(INPUTS))?;
+            let plain = entry.file_type().map_err(unread(INPUTS))?.is_file();
+            if !(plain && own.iter().any(|name| entry.file_name() == **name)) {
+                return Err(format!("{INPUTS}: {entry:?} is no file of the part"));
+            }
+        }
         for (name, text) in events.iter().map(envelope).chain([file]) {
             fs::write(value(INPUTS).join(name), text).map_err(unread(INPUTS))?;
         }
@@ -711,17 +773,17 @@ mod comparison {
         let mut events = part.manifest.events.iter();
         let first = events.find(|event| event.malformed.is_none());
         let (root, first) = (scratch("inputs"), first.expect("a bundle event"));
-        let document = root.join("document");
+        let [inputs, document] = ["inputs", "document"].map(|name| root.join(name));
+        fs::create_dir(&inputs).expect("a directory");
         fs::write(&document, EMPTY).expect("a file");
         let held = |name: &str| match name {
-            INPUTS => Some(root.clone().into()),
+            INPUTS => Some(inputs.clone().into()),
             EVENT => Some(first.case.clone().into()),
             _ => (name == DOCUMENT).then(|| document.clone().into()),
         };
         write_inputs(&held, &part).expect("the inputs");
-        let mut texts = texts(&root);
+        let mut texts = texts(&inputs);
         fs::remove_dir_all(root).expect("the directory is removed");
-        texts.remove("document");
         let file = texts.remove(&format!("{}.bundle.json", first.case));
         assert_eq!(file, handed(&part, first, EMPTY).ok());
         let named = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
@@ -767,9 +829,25 @@ mod comparison {
             assert!(refusal.contains(name) && refusal.contains(text));
             assert!(texts(&inputs).is_empty(), "{refusal}");
         }
+        let target = root.join(DOCUMENT);
+        for name in "dev-0001.envelope hold-0007.bundle hold-0001.envelope".split(' ') {
+            let (name, link) = (format!("{name}.json"), name.starts_with("hold-0001"));
+            let lay = |entry| match link {
+                true => symlink(&target, entry),
+                false => fs::hard_link(&target, entry),
+            };
+            lay(inputs.join(&name)).expect("an entry");
+            let refusal = write(&whole).expect_err(&name);
+            assert!(refusal.contains(INPUTS) && refusal.contains(&name));
+            fs::remove_file(inputs.join(&name)).expect("the entry is removed");
+            assert!(texts(&inputs).is_empty(), "{refusal}");
+            assert_eq!(fs::read(&target).expect("the target"), EMPTY);
+        }
         write(&whole).expect("a whole set");
+        whole.insert(EVENT, Some("hold-0003".into()));
+        write(&whole).expect("the next event of the pass");
         let texts = texts(&inputs);
-        assert!(texts.len() == 10 && texts.keys().all(|name| name.starts_with("hold-")));
+        assert!(texts.len() == 11 && texts.keys().all(|name| name.starts_with("hold-")));
         assert!(texts["hold-0002.bundle.json"].contains(r#""seed":"2""#));
         fs::remove_dir_all(root).expect("the directory is removed");
     }

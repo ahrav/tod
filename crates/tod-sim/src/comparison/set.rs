@@ -20,7 +20,7 @@ use crate::eval::replay::check;
 use crate::report::FailureId;
 
 pub(super) const LABELS: &str = "labels.json";
-const MANIFEST: &str = "manifest.json";
+pub(super) const MANIFEST: &str = "manifest.json";
 const LIMITS: Limits = Limits {
     text: 65_536,
     inputs: 16,

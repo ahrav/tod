@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::extract::{extract, key};
 use super::reports::answers;
-use super::set::{Event, Part, Refusal, refusal};
+use super::set::{Event, MANIFEST, Part, PartWord, Refusal, refusal, rule};
 
 const REPORTED_BYTES: usize = 32_768;
 
@@ -81,8 +81,8 @@ pub enum Rule {
     B,
 }
 
-#[must_use]
-pub fn stronger(development: &Part) -> Rule {
+pub fn stronger(development: &Part) -> Result<Rule, Refusal> {
+    rule(development.manifest.part == PartWord::Dev, "part", MANIFEST)?;
     let reported = |records: Vec<Record>| -> BTreeSet<_> {
         let labelled = iter::zip(&development.labels.events, records);
         let new = labelled.filter(|(_, record)| record.decision == Decision::New);
@@ -90,11 +90,8 @@ pub fn stronger(development: &Part) -> Rule {
     };
     let events = &development.manifest.events;
     let by_b = reported(grouped(events, &development.evidence));
-    if reported(exact(events)).is_subset(&by_b) {
-        Rule::B
-    } else {
-        Rule::A
-    }
+    let within = reported(exact(events)).is_subset(&by_b);
+    Ok(if within { Rule::B } else { Rule::A })
 }
 
 impl Event {
@@ -121,9 +118,16 @@ pub fn handed(part: &Part, event: &Event, document: &[u8]) -> Result<String, Ref
         let text = text.ok_or_else(|| no_file(event))?;
         Ok(extract(&event.build, text))
     };
+    let answers = answers(part, document)?;
+    let mut ahead = part.manifest.events.iter();
+    let own = ahead.position(|one| one.case == event.case);
+    let own = own.ok_or_else(|| no_file(event))?;
+    for answer in &answers {
+        rule(answer.index < own, "ahead", &answer.record.event)?;
+    }
     let mut left = REPORTED_BYTES;
     let mut reported = Vec::new();
-    for answer in answers(part, document)?.iter().rev() {
+    for answer in answers.iter().rev() {
         if answer.record.decision != Decision::New {
             continue;
         }

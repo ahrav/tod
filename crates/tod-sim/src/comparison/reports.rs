@@ -16,13 +16,20 @@ struct Document {
     v: u64,
     reports: Vec<Line>,
     facts: Vec<Fact>,
+    cutoff: Option<Cutoff>,
     next: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Cutoff {
+    lines: usize,
 }
 
 #[derive(Deserialize)]
 struct Line {
     key: String,
     payload: String,
+    payload_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,7 +75,7 @@ struct Repeats {
 pub(super) struct Answer {
     pub(super) index: usize,
     pub(super) record: Record,
-    arrival: String,
+    delivery: Delivery,
     at_ms: u64,
 }
 
@@ -85,8 +92,10 @@ fn judgments(document: &Document) -> Result<Vec<(Judgment, &Fact)>, Refusal> {
     let paired = document.facts.len() == document.reports.len();
     rule(paired, "facts", "facts")?;
     let mut judged = Vec::new();
-    for Line { key, payload } in &document.reports {
-        let judgment = unhex(payload).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    for line in &document.reports {
+        let (key, hash) = (&line.key, line.payload_hash.as_ref());
+        let bytes = unhex(&line.payload).filter(|bytes| hash == Some(&digest(bytes)));
+        let judgment = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let judgment: Judgment = judgment.ok_or_else(|| refusal("judgment", key))?;
         rule(judgment.v == 1, "version", key)?;
         let fact = facts.remove(key).ok_or_else(|| refusal("facts", key))?;
@@ -99,6 +108,8 @@ pub(super) fn answers(part: &Part, text: &[u8]) -> Result<Vec<Answer>, Refusal> 
     let document: Document = shape("document", text)?;
     rule(document.v == 1, "version", "document")?;
     rule(document.next.is_none(), "page", "next")?;
+    let lines = document.cutoff.as_ref().map(|cutoff| cutoff.lines);
+    rule(lines == Some(document.reports.len()), "page", "cutoff")?;
     let judged = judgments(&document)?;
     let mut new = BTreeMap::new();
     for (judgment, fact) in &judged {
@@ -135,12 +146,11 @@ pub(super) fn answers(part: &Part, text: &[u8]) -> Result<Vec<Answer>, Refusal> 
             }
             Verdict::Quiet => Decision::Quiet,
         };
-        let (arrival, at_ms) = (delivery.event, fact.at_ms);
         answers.push(Answer {
             index,
             record,
-            arrival,
-            at_ms,
+            delivery,
+            at_ms: fact.at_ms,
         });
     }
     Ok(answers)
@@ -151,10 +161,11 @@ pub fn records(part: &Part, document: &[u8], root: &Root) -> Result<Vec<Record>,
     let mut records: Vec<_> = events.map(Record::unanswered).collect();
     for mut answer in answers(part, document)? {
         let case = &answer.record.event;
-        let taken_in = root.arrivals.get(&answer.arrival);
-        let taken_in = taken_in.ok_or_else(|| refusal("no-row", case))?;
+        let row = root.arrivals.get(&answer.delivery.event);
+        let row = row.filter(|(_, payload)| *payload == answer.delivery.payload);
+        let (taken_in, _) = row.ok_or_else(|| refusal("no-row", case))?;
         let elapsed = answer.at_ms.checked_sub(*taken_in);
-        answer.record.elapsed_ms = elapsed.ok_or_else(|| refusal("time", case))?;
+        answer.record.elapsed_ms = elapsed.ok_or_else(|| refusal("early", case))?;
         records[answer.index] = answer.record;
     }
     Ok(records)
@@ -164,7 +175,7 @@ pub fn records(part: &Part, document: &[u8], root: &Root) -> Result<Vec<Record>,
 pub struct Root {
     pub cost_billionths: u64,
     pub capped: bool,
-    pub arrivals: BTreeMap<String, u64>,
+    pub arrivals: BTreeMap<String, (u64, String)>,
 }
 
 impl Root {
@@ -182,7 +193,8 @@ impl Root {
                     Row::Note(note) => root.capped |= note.body == budget,
                     Row::Event(event) => {
                         let at_ms = event.created_at.as_millis();
-                        root.arrivals.insert(event.id.to_string(), at_ms);
+                        let payload = hex(event.payload_hash.as_bytes());
+                        root.arrivals.insert(event.id.to_string(), (at_ms, payload));
                     }
                     _ => {}
                 }
