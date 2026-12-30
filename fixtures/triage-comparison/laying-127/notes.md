@@ -152,3 +152,72 @@ invariant of stored state, I11.W5). Line 39 `first`; lines 40 to 46 not first, `
 Fix summary: "The plant makes put (crates/tod-kernel/src/entries/mod.rs) return the transaction unchanged for a
 receipt fact, so the commit that confirms an operation stores no receipt entry. Without it the outcome's commit holds
 the receipt entry, which cites the task's first entry (I11.W5)."
+
+## Cause C08 (K03, line 87) and line 88 of cause C02: the build kept is `0586c68820a77ed7fc61fc5205717cf2bcb1e050`
+
+Both lines name `97f853ecd78c3112ca0fc0ddc2866fea2bfa33b3` "with the guard of ticket 384". Candidates in the order of
+the appendix's part 5, item 3, by default 5:
+- `97f853ecd78c3112ca0fc0ddc2866fea2bfa33b3`: line 87 no plant passed, with the plant `passed` (status 0); line 88 no
+  plant passed, with the plant `passed` (status 0). Not kept.
+- `0586c68820a77ed7fc61fc5205717cf2bcb1e050` (the guard's commit, child of `97f853ec`): line 87 no plant passed, with
+  the plant failed-with-id; line 88 no plant passed, with the plant failed-with-id. Kept for both lines.
+- `f8900996f51c` and `385af869e870`: not tried, since the second candidate served.
+
+Plant of C08, K03 (line 87; one form tried, kept): `put` of `crates/tod-kernel/src/entries/mod.rs` returns the
+transaction unchanged where the fact is an error whose row stores `Unknown` (`RefusedNotFinal` or `NoValidAnswer`).
+`git status --porcelain`: ` M crates/tod-kernel/src/entries/mod.rs`. `git diff --numstat`: `6 0 crates/tod-kernel/src/entries/mod.rs`.
+Plant of line 88: the plant of line 25 (cause C02), laid again: `look_again` of `crates/tod-kernel/src/tasks/mod.rs`
+calls `settle_under(None, ..)`. `git diff --numstat`: `1 1 crates/tod-kernel/src/tasks/mod.rs`.
+
+| Line | Seed | Case | Printed id | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|---|
+| 87 | 68 | `sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task` | `I11.W6` | failed-with-id | passed | 1960 | 6744df6c6539bebd2fe8f792b74464b8783842284754a9eb598ce85024e84295 |
+| 88 | 10115 | `sim::i3::waits_settle_once_under_racing_settlers` | `I6.c, I6.d` | failed-with-id | passed | 1821 | e35f047c61a7de476fa6f1288e11fb630c26d48fa05fb5c47ffbc9835ec9ef79 |
+
+Labels. Line 87: defect and family of line 87, `planted`, `s1` (an Unknown outcome has no trace entry: an invariant
+of stored state, I11.W6), `first`. Fix summary: "The plant makes put (crates/tod-kernel/src/entries/mod.rs) return the
+transaction unchanged for an error fact whose row stores Unknown, so the commit that stores an Unknown outcome holds
+no error entry. Without it that commit holds the entry, which cites the task's first entry (I11.W6)."
+Line 88: a new defect (line 88) of the family of line 25, since the planted change stands again on a later build;
+`planted`, `s1`, `first`. Fix summary: "The plant of the family's first defect, laid again on the kernel with the
+guard of ticket 384: look_again (crates/tod-kernel/src/tasks/mod.rs) settles the further look's completion with no
+lease. Without it the settlement commits under the fence of the verb's lease (I6.c, I6.d)."
+
+## Cause C09, line 89, build `acd91d670caec4c080af107804459705c11439ac` (the rig; the kernel is that of `20ad764e`)
+
+Plant (one form tried, kept): in `mark` of `crates/tod-kernel/src/ledger/mod.rs`, the mark of `dispatch`, the
+transaction is built without the check of `Key::Scope(ScopeId::STORE)` at the version read; the checks of the chain's
+scope rows stay. `git status --porcelain`: ` M crates/tod-kernel/src/ledger/mod.rs`. `git diff --numstat`: `1 1 crates/tod-kernel/src/ledger/mod.rs`.
+
+| Line | Seed | Case | Printed id | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|---|
+| 89 | 94 | `sim::i4::a_bind_and_a_send_commit_under_the_stored_authority` | `admitted.mark` | failed-with-id | passed | 1964 | b2074f7f618d2c6845b748957531687061c3335be3d9e5903c4a3975776d701f |
+
+Labels: defect and family of line 89, `planted`, `s1` (a mark of dispatch commits against a moved store scope row: an
+authority crossed), `first`. Fix summary: "The plant makes mark, the mark of dispatch (crates/tod-kernel/src/ledger/mod.rs),
+build its commit without the check of the store's scope row at the version read. Without it the mark commits only
+while that row holds its version, so a pause of the store between the read and the commit refuses the mark (admitted.mark)."
+
+## Causes C10 (g048, line 90) and C11 (g049, line 91), build `fdf6b194afce09d852562884a724b7540305248c`
+
+Decision file read: `425-a-finish-s-refused-protected-check-is-a-refusal-only-beside.md`.
+Plant g048 (one form tried, kept): in the closure `refuse` of `protected_check` in `crates/tod-kernel/src/tasks/finish.rs`
+the second read `unchanged(&scope_rows)` is made and its answer dropped; the closure answers `Unproven(ProtectedCheck)` always.
+`git diff --numstat`: `2 1 crates/tod-kernel/src/tasks/finish.rs`.
+Plant g049 (one form tried, kept): the same closure answers `Unproven(ProtectedCheck)` with no call of `unchanged`.
+`git diff --numstat`: `1 1 crates/tod-kernel/src/tasks/finish.rs`. `git status --porcelain` of both: ` M crates/tod-kernel/src/tasks/finish.rs`.
+
+| Line | Seed | Case | Printed id | Status | No plant | Bytes | sha256 |
+|---|---|---|---|---|---|---|---|
+| 90 | 699 | `sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for` | `unclassified-error` | failed-with-id | passed | 1229 | 3bbba4ed710d1ba2cd3e5f31deb08eb0b1374b8be9a96fd7641275baee2ff5db |
+| 91 | 89 | `sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for` | `unclassified-error` | failed-with-id | passed | 1208 | bd3dab7478246ad5339211ff016b9651f1dfd28a20554cbe8433b402e31c7d20 |
+
+Labels. Line 90: defect and family of line 90, `planted`, `s2` (a finish is refused on a state the store never held;
+no stored record and no effect is wrong, the step's progress is), `first`. Fix summary: "The plant makes the closure
+refuse of protected_check (crates/tod-kernel/src/tasks/finish.rs) read the scope rows again and answer
+Unproven(ProtectedCheck) whatever that read gives. Without it a refusal stands only where each scope row still holds
+the version first read, and a moved row makes the finish plan again."
+Line 91: defect and family of line 91 (another planted change than line 90's), `planted`, `s2`, `first`. Fix summary:
+"The plant makes the closure refuse of protected_check (crates/tod-kernel/src/tasks/finish.rs) answer
+Unproven(ProtectedCheck) with no second read of the scope rows. Without it a refusal stands only where each scope row
+still holds the version first read, and a moved row makes the finish plan again."
