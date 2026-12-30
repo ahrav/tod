@@ -312,7 +312,10 @@ earlier change and keep off no later one: condition 4 does that. Only behind bot
 This is the first call of the word over the network to a deployment's front. Write down the client's version and each
 end that was not the good one. At another end read the cause in the table of step 1 of `the-carry-word.md`, and take
 none of its acts: the play stops, with no second post. The event may stand at the service behind an answer that is no
-202, at `no answer was read`, at `the record did not take a line`, at `standard output failed` and where the word was
+202, at `no answer was read`, at `the record did not take a line`, at `standard output failed`, at
+`tod carry: the client's home was not removed` at status 1 (the word prints it behind a call whatever that call's answer
+was, so read the `202` line of the record and the count `accepted=`, and where there is no line and the count is 0,
+treat the event as one whose answer was not read) and where the word was
 killed. So read the health document once more at the stop, and write down `accepted` and `append_failure_kind` of both
 rows. An `accepted` of 1 says that a post reached the spool. A 0, or no document, leaves it open, also beside a `202`
 line: the count of the cleanup, on a copy of the stopped root, says whether this root took the event, and its point 1
