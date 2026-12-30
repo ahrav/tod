@@ -130,9 +130,11 @@ end read the line by "The line of a refusal" of step 5. A project's share and it
 A sender posts to its project's path, and one that uses `tod carry` gives it that path's word, or none at `/v1/intake`
 (`the-carry-word.md`). Where every project has a word, `POST /v1/intake` answers 403. Where a sender's path changed, a
 `tod carry` changes its word and moves its record away by step 3 of that page, and the next pass sends every file that
-still stands in the directory. What binds and starts a sender: no line. A delivery from ahead of the first gain, sent
-again, is a second event (ticket 606's entry), and so is one that another project's path took, sent to this one. Each
-such file leaves the directory ahead of that move.
+still stands in the directory. A path that was given to another project counts as a changed one, though its text is the
+same. The first gain is no such case for a file with a `202` line: the root holds that event, and the record retires it
+rightly. What binds and starts a sender: no line. A delivery from ahead of the first gain, sent again, can be a second
+event (SL7 of ticket 606's entry, with the one held body that is dropped as a repeat), and so can one that another
+project's path took, sent to this one. Each such file leaves the directory ahead of that move.
 
 ## The copy laid back, and the cleanup
 
@@ -145,12 +147,13 @@ such file leaves the directory ahead of that move.
    the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
 6. `tod resume` lifts the pause, on the word of whoever owns the deployment. Then take step 7. Each sender goes back to
    its path beside the earlier value, a `tod carry` as in point 7; one with none stays stopped: `/v1/intake` can be
-   another project's, and no line tells of it. That owner decides on each delivery answered since the copy: a resend is a
-   new event, charged anew. So a `tod carry` whose path changes makes no pass until each file that can have been answered
-   since the copy, and that the owner has not chosen to send again, is out of its directory (step 3 of that page); where
-   those files cannot be told, it stays stopped. One whose path stays keeps its record, which retires each file answered
-   since the copy, though this root does not hold it: for one that the owner chose to send again, take its line out by
-   that page's "A copy in the record's place".
+   another project's, and no line tells of it. That owner decides on each delivery answered since the copy: a resend can
+   be a new event, charged anew. So a `tod carry` makes no pass until each file that it would send, that can have been
+   answered since the copy and that the owner has not chosen to send again is out of its directory (step 3 of that
+   page); where those files cannot be told, it stays stopped. One whose path changes would send every file. One whose
+   path stays keeps its record and would send each file with no `202` line, also where the reply was lost or the line was
+   not written. That record retires each other file answered since the copy, though this root does not hold it: for one
+   that the owner chose to send again, take its lines out by that page's "A copy in the record's place".
 
 "Cleanup after recovery" of the first procedure keeps and removes each copy of point 4, behind a good gain too, on that
 owner's recorded word and as the user that the record names for it. The directory that step 6 moved can hold the only

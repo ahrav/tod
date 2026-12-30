@@ -93,7 +93,7 @@ Each is quoted whole from file 635, which keeps its bytes.
 - "It stands at `MODEL_PATH` of the call's home.", of `INTAKE_MODEL`. Narrowed: with a path word the model at that place is
   `INTAKE_MODEL` with that word's path as its `requestUri`. Its operation, its shapes and its place stand.
 - "The kernel stores no second event for a file that is posted twice." Narrowed: twice to one project. A file posted to the
-  paths of two projects is one event at each.
+  paths of two projects can be an event at each.
 - "Line 1 is `tod-carry 1 <address> <region>`." Narrowed: that is line 1 of a pass with no path word. With one it is
   `tod-carry 1 <address> <region> <path word>`.
 - "Line 1 holds the front's names, so where the pass's own line 1 is longer than 8,260 bytes, its length is the bound of

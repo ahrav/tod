@@ -5481,6 +5481,10 @@ mod held_words_go_through_the_front {
                 assert_eq!(sender.pass_to(Some(word), 0, taken), due, "{word:?}");
                 assert!(!sender.record().exists(), "{word:?}");
             }
+            fs::remove_dir_all(&sender.events).expect("the directory");
+            let [bad, sound] = ["Beta", "beta"].map(|word| sender.pass_to(Some(word), 0, taken));
+            assert_eq!(bad, (Exit::Usage, String::new(), usage));
+            assert_eq!(sound, unrun("the directory did not read"));
             sender.finish();
         }
 
