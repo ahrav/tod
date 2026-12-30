@@ -215,6 +215,33 @@ impl Flavor for BoundedSize {
     }
 }
 
+/// `Unmatched` holds the remaining bytes of a stored body. `try_extend` consumes `bytes` when the remaining body
+/// starts with `bytes`; otherwise it returns `SerializeBufferFull`. `finalize` succeeds only when the remaining
+/// body is empty.
+struct Unmatched<'a>(&'a [u8]);
+
+impl Flavor for Unmatched<'_> {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        let rest = self.0.strip_prefix(bytes);
+        self.0 = rest.ok_or(postcard::Error::SerializeBufferFull)?;
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(postcard::Error::SerializeBufferFull)
+        }
+    }
+}
+
 fn body<T: Serialize, F: Flavor>(
     kind: RecordKind,
     version: SchemaVersion,
@@ -323,9 +350,8 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
         RecordKind::Spend => Record::Spend(whole(rest)?),
         RecordKind::Connection => Record::Connection(whole(rest)?),
     };
-    match encode(&record) {
-        Ok(again) if again == bytes => Ok(record),
-        Ok(_) => Err(FormError::NotCanonical),
+    match serialize_body(&record, Unmatched(bytes)) {
+        Ok(()) => Ok(record),
         // On this path the tag equals `kind.level()`, so `NotCurrent` means the body's own
         // `schema_version` differs from the tag.
         Err(FormError::NotCurrent { version, .. }) => Err(FormError::TagMismatch {
@@ -333,7 +359,8 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
             tag,
             body: version,
         }),
-        Err(other) => Err(other),
+        // A comparison failure from `Unmatched` means the stored body differs from its encoding.
+        Err(_) => Err(FormError::NotCanonical),
     }
 }
 
