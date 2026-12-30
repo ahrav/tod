@@ -22,7 +22,7 @@ which `slot::short` builds from the earlier row:
 | The earlier row | The floor of the new expiry | The reason |
 |---|---|---|
 | stood at `REST_BOUND` grants or more, under any holder | the earlier expiry, the rest, one term and 1 ms | such a task is granted behind the rest alone |
-| had another holder, under the bound | the earlier expiry, one term and 1 ms | a lease of another holder is taken behind its end alone |
+| had another holder, under the bound | the earlier expiry, one term and 1 ms | a lease of another holder is taken behind its end alone; a row with an expiry and no holder is read under this floor where the later row names a holder, though the kernel refuses to claim over such a row and no line of a run reaches it |
 | had the same holder, under the bound | the earlier expiry | a holder may claim its own live lease again |
 
 The clause fails at the task's key. A floor past the largest time is reached by no expiry, so such a grant fails, as the
@@ -91,7 +91,10 @@ the oracle on. It shows that such a grant is reached. The kernel above fails it 
 **The control.** The unchanged kernel passes every line of both, and the 15 lines of seed 451. Each of the 1,620 lines of
 the seed run, each of those 15 and each of the 138,240 listed lines is equal to the base's in every byte. By the
 outside search, no line of the unchanged kernel moved on 786,432 forced lines, and no line of three right kernels with
-another count or place of the clock reading failed.
+another count or place of the clock reading failed. An outside session read the rule at `adbb4f64d00d` with 24 wrong builds
+of it, the eight turns planted there and 16 of its own, over the 1,102 tests of `tod-sim`, where 21 builds were red and
+three passed every test, and it read the rule beside its own form of it, where under nine kernels on the seed file and the
+listed cases and under five on forced rows both printed the same bytes and marked no line of the unchanged kernel.
 
 **The cases.** Two stand beside those of `rests` in `slot.rs`.
 `rests_fails_a_grant_whose_lease_ends_ahead_of_its_floor` reads each floor of the table at its millisecond and 1 ms less,
