@@ -1136,6 +1136,73 @@ fn a_further_look_under_a_lost_lease_is_fenced_at_a_searched_seed() {
     passed(&report);
 }
 
+/// The search targets the grant that seed 451 exercises in `sim/seeds.txt`.
+#[test]
+fn a_task_that_stood_above_ten_grants_is_granted_at_a_searched_seed() {
+    use crate::plan_tasks::TaskPlan;
+    use crate::roles::restarts::Restarts;
+    use crate::roles::worker::Stepper;
+    use crate::scenarios::tasks::{captured, scenario};
+    use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_RESTED, cases};
+    const SEARCH_BOUND: u64 = 1_024;
+    let rested = |seed: u64, oracle: Oracle| {
+        let (mut hooks, cell) = super::run_handle();
+        let ahead: Arc<Mutex<Option<(SlotId, Task)>>> = Arc::default();
+        let grants: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let (sent, sends) = (Arc::clone(&cell), Arc::clone(&ahead));
+        hooks.grant = Some(Box::new(move |slot, call: &Call, _| {
+            let Keys::Puts(puts) = &call.keys else {
+                return;
+            };
+            let run = hold(&sent, "run").upgrade().expect("the run stands");
+            let stored = puts.iter().find_map(|key| match key {
+                Key::Task(id) => run.world.task(*id),
+                _ => None,
+            });
+            *hold(&sends, "ahead") = stored.map(|task| (slot, task));
+        }));
+        let seen = Arc::clone(&grants);
+        hooks.watch = Some(Box::new(move |slot, _: &Call, _, _| {
+            let put = hold(&ahead, "ahead").take_if(|(from, _)| *from == slot);
+            let Some((_, before)) = put else {
+                return;
+            };
+            let run = hold(&cell, "run").upgrade().expect("the run stands");
+            let after = run.world.task(before.id).expect("the stored task");
+            let granted = after.state == TaskState::Running
+                && after.fencing_token > before.fencing_token
+                && after.lease_expires_at.is_some();
+            if granted && before.grants_since_step > 10 {
+                hold(&seen, "grants").push(before.grants_since_step);
+            }
+        }));
+        let report = captured(I6_RESTED, seed, || {
+            let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_RESTED, seed);
+            plan.worker = true;
+            let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+            let plan = Arc::new(plan);
+            scenario.slots[0].push(Box::new(Restarts::new(Arc::clone(&plan))));
+            scenario.slots.push(vec![Box::new(Stepper::new(plan))]);
+            execute(scenario, I6_RESTED, seed, oracle, hooks).0
+        });
+        let grants = std::mem::take(&mut *hold(&grants, "grants"));
+        (report, grants)
+    };
+    let premise = "an applied commit grants a task that stood at more than ten grants";
+    let reached = |seed: u64| (!rested(seed, Oracle::Off).1.is_empty()).then_some(());
+    let (seed, ()) = crate::search::first_seed(0..SEARCH_BOUND, premise, reached);
+    let (report, grants) = rested(seed, Oracle::On);
+    assert!(!grants.is_empty(), "seed {seed}: {premise}");
+    passed(&report);
+    let listed = cases().into_iter().find(|case| case.name == I6_RESTED);
+    let listed = (listed.expect("the listed case").run)(seed, Oracle::On);
+    assert_eq!(
+        report.digest(),
+        listed.digest(),
+        "seed {seed}: the listed run"
+    );
+}
+
 fn puts_wait(call: &Call) -> bool {
     matches!(&call.keys, Keys::Puts(puts) if puts.contains(&Key::Wait(super::correlation())))
 }
@@ -1892,12 +1959,21 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
         scenario
     };
     let seed = seed_of(2);
-    // `Oracle::Off` skips `lease.long`, which flags a task when `leased(row)` returns an expiry later than
-    // `after.at().as_millis().saturating_add(REST_LEASE_MS)`.
+    // `Oracle::Off` turns off the predicates, the call rules and the end conditions, so `passed` rejects only other
+    // failures here, such as a bound, a panic, `not-live` or an unclassified error of a role step.
     let edited = run(scenario(true), CASE, seed, Oracle::Off);
     passed(&edited);
     assert_eq!(fired(&edited), None, "{}", edited.line());
     assert_eq!(count(&edited, witness::ROW_13_REGISTER_WAIT), 0);
+    let judged = run(scenario(true), CASE, seed, Oracle::On);
+    let clause = judged.failure.as_ref().map(|failure| &failure.id);
+    let long = FailureId::Clause("lease.long".to_owned());
+    assert_eq!(
+        clause,
+        Some(&long),
+        "an expiry of 2^50 ms: {}",
+        judged.line()
+    );
     let stored = run(scenario(false), CASE, seed, Oracle::On);
     passed(&stored);
     assert_eq!(
@@ -1977,8 +2053,8 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
             seen.store(true, Ordering::Relaxed);
         }
     }));
-    // `Oracle::Off` skips `lease.long`, which flags a task when `leased(row)` returns an expiry later than
-    // `after.at().as_millis().saturating_add(REST_LEASE_MS)`.
+    // `Oracle::Off` turns off the predicates, the call rules and the end conditions, so `passed` rejects only other
+    // failures here, such as a bound, a panic, `not-live` or an unclassified error of a role step.
     let (edited, _) = execute(scenario(true), CASE, seed, Oracle::Off, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "seed {seed}: {}", edited.line());

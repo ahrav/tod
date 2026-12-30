@@ -6,7 +6,7 @@ use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, WorkerId};
+use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, Timestamp, WorkerId};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RunLimits, WorkerPass};
 
@@ -1309,6 +1309,8 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
                     stage.renew(&lease);
                 }
                 Expiry => {
+                    // `lease.long` accepts an expiry up to `REST_LEASE_MS` after the store's time. The tick moves that
+                    // time by the 1 ms added to the expiry.
                     stage.tick(1);
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
                     stage.bare(Record::Task(task));
@@ -1386,6 +1388,36 @@ fn a_grant_inside_the_rest_or_off_the_count_fails_the_run_outside_a_pass() {
 }
 
 #[test]
+fn a_grant_under_its_floor_or_a_lease_past_one_term_fails_the_run() {
+    let floors = [(0, None), (1, Some("grant.short"))];
+    for row @ (less, rule) in floors {
+        let report = judged(move |stage| {
+            let (_, lease) = stage.claim();
+            let mut task = stage.run.world.task(lease.task).expect("the held task");
+            task.grants_since_step += 1;
+            task.fencing_token = lease.token.successor().expect("a later token");
+            let ends = lease.expires_at.as_millis() - less;
+            task.lease_expires_at = Some(Timestamp::from_millis(ends));
+            let held = stage.ctx.world().stored(&Key::Task(task.id));
+            let expect = Expect::Version(held.expect("the task").version());
+            let put = Transaction::new().put(Record::Task(task), expect);
+            stage.ctx.store().commit(put).expect("the commit applies");
+        });
+        ends(&report, &row, rule, &[]);
+    }
+    let report = judged(|stage| {
+        let lease = stage.claimed();
+        let mut task = stage.run.world.task(lease.task).expect("the held task");
+        task.lease_expires_at = Some(after(lease.expires_at, 1));
+        stage.bare(Record::Task(task));
+    });
+    let row = "a lease 1 ms past one term, put in a pass with no guard";
+    ends(&report, &row, Some("lease.long"), &[]);
+    let detail = report.failure.expect("the failure").detail;
+    assert!(detail.contains("fence.owed"), "{row}: {detail}");
+}
+
+#[test]
 fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_place() {
     use Act::{Cancel, ClaimOutside, Hire, LostClaim};
     #[derive(Debug, Clone, Copy)]
@@ -1423,6 +1455,8 @@ fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_pla
                 }
                 Hire => {
                     stage.scans(1);
+                    // `lease.long` accepts an expiry up to `REST_LEASE_MS` after the store's time. The tick moves that
+                    // time by the 1 ms added to the expiry.
                     stage.tick(1);
                     let mut task = stage.run.world.task(lease.task).expect("the held task");
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
@@ -1511,6 +1545,8 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
                     let theirs = stage.run.world.task(other).expect("the second task");
                     let held = stage.ctx.world().stored(&Key::Task(task.id));
                     let version = held.expect("the held row").version();
+                    // `lease.long` accepts an expiry up to `REST_LEASE_MS` after the store's time. The tick moves that
+                    // time by the 1 ms added to the expiry.
                     stage.tick(1);
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
                     let put = Transaction::new()

@@ -29,17 +29,30 @@ The clause fails at the task's key. A floor past the largest time is reached by 
 grant inside a rest that ends past that time does. The clause is not read at a task where `rest.early` failed, so one
 grant is named by one of the two.
 
+*Another holder* means that the field `lease_holder` differs between the two rows. Under the bound, an earlier row with an
+expiry and no holder therefore takes the higher floor where the later row names a holder, since the rows show a change of
+holder. Two rows with no holder show none and take the lowest floor. The kernel writes neither pair: its claim refuses a
+row that holds an expiry and no holder with `NotLeased`. At the bound the holder counts for nothing.
+
+The floor of the same holder rests on a store's clock that never steps back, as the upper side does: a claim that reads the
+clock behind its fetch of the row reads a time at or past the one from which the earlier expiry was reckoned, by a grant or
+by a renewal, so one term from it ends at or past that expiry. The other two floors rest on the claim's own comparison of
+its reading with the earlier expiry.
+
 **The upper side, `lease.long`.** Every task that stands `Running` with an expiry in the later snapshot holds one that is
 at most one term behind that snapshot's time, whether this change wrote it or not. So a renewal is read as well as a
 grant, and so is a row that enters with no earlier one. The clause rests on a store's clock that never steps back: the
 record store's port suite fails a store whose clock does, and the in-memory store keeps the greater of its clock and a
 set time.
 
-**The order.** A failure names the first violation of the rule. The two landed clauses stand first, `rest.early` and then
-`rest.count`, and the two of this entry behind them, so a change that a landed clause fails keeps its name. Neither new
-clause counts a premise: the count under `rests` stays the count of grants at the bound, and `premises=` of each line
-keeps its text. `Run::judge` joins the rule as before, for every judged change with an earlier snapshot, with the oracle
-on alone.
+**The order.** A failure is named by its first violation, in the order in which `Run::judge` joins the rules. Inside
+`rests` the two landed clauses stand first, `rest.early` and then `rest.count`, and the two of this entry behind them. So
+a change that fails one of those two, or a clause of a rule joined ahead of `rests`, keeps its name. `pass_fence` and
+`finished` are joined behind `rests`: a change that fails a clause of theirs and one of this entry is named by the clause
+of this entry, and the other stands in the same failure's detail. Neither new clause counts a premise: the count under
+`rests` stays the count of grants at the bound, and `premises=` of each line keeps its text. On a line that passes, a count
+above 0 there shows that `grant.short` was read at a grant at the bound. `Run::judge` joins the rule as before, for every
+judged change with an earlier snapshot, with the oracle on alone.
 
 **What the rule takes no stand on.** It reads no count of a claim's clock readings and no place of one. Three kernels
 that read the clock twice, or ahead of their fetch of the row, grant right terms and pass both sides. That a granted claim
@@ -70,19 +83,31 @@ one of a task at 11, in `sim::i6::a_worker_runs_a_task_at_the_restart_bound_behi
 terms above ten grants, one changed line in a scratch copy, passes each of the 1,620 lines and fails that case at 451 by
 `lease.long`.
 
+The searched test that `271-a-rig-test-finds-its-seed-by-a-search-at-run-time.md` asks for beside such a line is
+`a_task_that_stood_above_ten_grants_is_granted_at_a_searched_seed` in `engine/tests/work.rs`. It takes the first seed of 0 to
+1,023 whose run of that case grants a task that stood at more than ten grants, 451 on this tree, and judges that run with
+the oracle on. It shows that such a grant is reached. The kernel above fails it by `lease.long`.
+
 **The control.** The unchanged kernel passes every line of both, and the 15 lines of seed 451. Each of the 1,620 lines of
 the seed run, each of those 15 and each of the 138,240 listed lines is equal to the base's in every byte. By the
 outside search, no line of the unchanged kernel moved on 786,432 forced lines, and no line of three right kernels with
 another count or place of the clock reading failed.
 
-**The unit cases.** Two stand beside those of `rests` in `slot.rs`.
-`rests_fails_a_grant_whose_lease_ends_ahead_of_its_floor` reads each floor of the table at its millisecond and 1 ms less, a
-short grant inside the rest, a floor at the largest time and past it, and the changes that the clause leaves alone.
+**The cases.** Two stand beside those of `rests` in `slot.rs`.
+`rests_fails_a_grant_whose_lease_ends_ahead_of_its_floor` reads each floor of the table at its millisecond and 1 ms less,
+from an earlier row that is `Running`, `Pending` or `Waiting`, with a holder on both rows, on one and on neither, and at 1,
+7, 8 and 9 grants. It also reads a short grant inside the rest, a floor at the largest time and past it, the place of each
+new clause behind `rest.count`, and the changes that the clause leaves alone.
 `rests_fails_each_running_row_whose_lease_ends_past_one_term_from_the_later_time` reads a grant, a renewal, a row that no
 change touched and a new row, each at one term and 1 ms past it, and the rows that are not judged. One of the two is red
 under each of these, planted alone: the 1 ms left out of either floor that has it, the rest left out, another holder's floor
-given to the same holder, the same holder's floor left out, `grant.short` read beside a failed `rest.early`, `lease.long` on
-rows of a higher token alone, and `lease.long` read against the earlier snapshot's time.
+given to the same holder, the same holder's floor left out, `grant.short` read beside a failed `rest.early`, `grant.short`
+read behind a `Running` row alone, the floor at the bound given at exactly eight grants or only where the count rose,
+`lease.long` joined ahead of `rest.count`, `lease.long` on rows of a higher token alone, and `lease.long` read against the
+earlier snapshot's time.
+
+`a_grant_under_its_floor_or_a_lease_past_one_term_fails_the_run` in `engine/tests/passes.rs` reads both clauses as the name
+of a run's failure, `lease.long` ahead of a `fence.owed` that the same change fails.
 
 **The landed cases that change.** Six, and no assertion of any changes. Ahead of these edits they were the only red cases of
 the package `tod-sim` under the rule: the first by `grant.short`, the five others by `lease.long`.
@@ -93,8 +118,8 @@ the package `tod-sim` under the rule: the first by `grant.short`, the five other
 | `a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under`, `engine/tests/passes.rs` | a put moves the held expiry 1 ms on, at the time of the claim | the clock moves 1 ms ahead of that put |
 | `a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_place`, the same file | the same | the same |
 | `the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_guard`, the same file | the same | the same |
-| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`, `engine/tests/work.rs` | the edited scenario, which stores an expiry of 2^50 ms, runs with the oracle on | it runs with the oracle off |
-| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed`, the same file | the same | the same |
+| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2`, `engine/tests/work.rs` | the edited scenario, which stores an expiry of 2^50 ms, runs with the oracle on | it runs with the oracle off, and a run of it with the oracle on is added, which fails by `lease.long` |
+| `a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_seed`, the same file | the same | it runs with the oracle off |
 
 Two fixtures, the last two, run with the oracle off: they need their far expiry, and no form of `lease.long` passes over
 one. With the oracle off no rule judges the edited run, so `passed(&edited)` says nothing of it under the rules of the
@@ -109,10 +134,10 @@ of this entry. The scenario as the kernel leaves it still runs with the oracle o
 > them (issue 17, Verification Strategy). Under the kept token episode 2 ends with no commit answered `Fenced`,
 > so the sweep fails on the three witnesses of row 13.
 
-The oracle no longer takes the end of a lease as the kernel wrote it. A claim over another worker's live lease that runs one
-term from its reading ends ahead of the floor, so `grant.short` fails it. A claim that keeps the token is read by
-`lease.long` alone. The stored deadline is still taken as written, and the last sentence stands. In
-`24-the-oracle-stays-neutral-where-the-contract-is-open.md`:
+The oracle no longer takes the end of a lease as the kernel wrote it. A claim over another worker's live lease that stores
+the claimant as the holder and runs one term from its reading ends ahead of the floor, so `grant.short` fails it. A claim
+that keeps the token is read by `lease.long` alone. The stored deadline is still taken as written, and the last sentence
+stands. In `24-the-oracle-stays-neutral-where-the-contract-is-open.md`:
 
 > No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
 > refusals, or the result of a claim by the current holder or at the exact instant of expiry.
@@ -123,9 +148,9 @@ and in `465-a-settlement-wakes-its-wait-s-task-a-finish-stands-on-a-stat.md`, un
 > first `dispatch` that meets an unknown outcome stays unjudged, and no rule reads a claim's result.
 
 What a claim answers stays unread. The expiry that it stores is read now. A claim by the current holder is held to the
-earlier expiry. A grant to another holder at the exact instant of the expiry ends one term behind it, 1 ms ahead of the
-floor, and fails `grant.short`. In `500-a-worker-meets-a-task-at-the-restart-bound-and-no-grant-fall.md`, under "The count
-clause":
+earlier expiry. A grant that stores another holder at the exact instant of the expiry ends one term behind it, 1 ms ahead
+of the floor, and fails `grant.short`. In `500-a-worker-meets-a-task-at-the-restart-bound-and-no-grant-fall.md`, under "The
+count clause":
 
 > `rests` holds a second clause, `rest.count`: a grant raises its task's count by one.
 
@@ -144,7 +169,8 @@ It now walks the later tasks once more for `lease.long`, and it joins the failur
 > The clause runs with the oracle on alone and reads the store's time at the commit: a wrong grant whose commit lands
 > behind a clock move past the rest's end passes it.
 
-It still passes `rest.early`. Where its lease runs one term from the kernel's reading inside the rest, `grant.short` fails it.
+It still passes `rest.early`. Where its lease runs one term from a kernel's reading inside the first ten terms of the rest,
+`grant.short` fails it.
 
 **Limits.**
 
@@ -152,12 +178,20 @@ It still passes `rest.early`. Where its lease runs one term from the kernel's re
 - `lease.long` fails at the first judged change that shows the row, which is not always the commit that wrote it.
 - Neither clause reads a renewal that is too short, since a renewal keeps the token. `renewal.late` of
   `481-what-a-worker-owes-between-the-two-marks-of-a-pass-is-judged.md` judges one inside a worker's pass.
-- A grant that a slot read in the last 2 ms of a rest and that landed behind it passes both sides. Measured outside this
-  lane, it was read on 129 of 675,840 lines with more than one hired worker, under a kernel that writes two terms at the
-  bound.
+- A claim under the bound that takes another worker's live lease and leaves the old holder in the row is held to the floor of
+  the same holder. An expiry from the earlier one up to one term behind the later snapshot's time passes both sides.
+- From ten grants on, the kernel's rest is longer than the ten terms of the floor. A grant there that keeps its whole rest
+  clears the floor with any expiry at or past its reading, so `grant.short` fails no short term of it. At eight and nine
+  grants the rest is ten terms, and `grant.short` fails a short term whose end stands ahead of the floor.
+- `lease.long` reads what is left of a lease at the later snapshot's time. Where the store's clock moved between the kernel's
+  reading and that snapshot by the excess over one term or more, a grant or a renewal that is too long passes it.
+- A grant that a slot read in the last 2 ms of a rest and that landed behind it passes both sides where its term is long
+  enough to end at the floor and the later snapshot stands the excess over one term or more behind that reading. A grant of
+  one term, read there, ends ahead of the floor and fails `grant.short`. Measured outside this lane, such a pass was read on
+  129 of 675,840 lines with more than one hired worker, under a kernel that writes two terms at the bound.
 - A short term whose end still clears the floor passes: by the outside search about 22,488 of 110,592 forced lines under half
   a term.
-- The upper side was read over the in-memory store alone.
+- Both sides were read over the in-memory store alone.
 
-**Doc comments.** The worker's comment check refused three wordings of a doc for `slot::short`, so it stands without one.
-The table of the lower side states what it would have said: the three floors and the reason of each.
+**Doc comments.** The worker's comment check refused three wordings of a doc for `slot::short`, so it stands without one. The
+doc of `rests` states the three floors, and the table of the lower side the reason of each.

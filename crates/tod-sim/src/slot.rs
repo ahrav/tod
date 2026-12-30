@@ -912,15 +912,20 @@ pub fn woke(before: &Snapshot, after: &Snapshot) -> Tally {
 pub(crate) const REST_BOUND: u32 = 8;
 const REST_LEASE_MS: u64 = 30_000;
 const REST_LEASES: u64 = 10;
+const REST_MS: u64 = REST_LEASES * REST_LEASE_MS;
 
 /// Each task whose `grants_since_step` in `before` is at least `REST_BOUND` counts one `rests` premise when both
 /// `grants_since_step` and `fencing_token` are higher in `after`. Clause `rest.early` fails at that task when its
 /// row in `before` has no `lease_expires_at`, or when
-/// `after.at().as_millis() <= lease_expires_at.as_millis().saturating_add(300_000)`.
+/// `after.at().as_millis() <= lease_expires_at.as_millis().saturating_add(REST_MS)`.
 /// For a `Running` task with `lease_expires_at` set in `after`, a higher `fencing_token` than in `before` fails
 /// clause `rest.count` when `after`'s `grants_since_step` differs from `before`'s
 /// `grants_since_step.saturating_add(1)`.
-/// `short(row, later)` triggers `grant.short` when true, with `rest.early` taking precedence for the same task.
+/// For a task with `lease_expires_at` set in `before` that is `Running` with `lease_expires_at` set in `after`
+/// under a higher `fencing_token`, clause `grant.short` fails when `after`'s `lease_expires_at` is below
+/// `before`'s plus an offset, or when that sum exceeds `u64::MAX`. The offset is `REST_MS + REST_LEASE_MS + 1`
+/// where `before`'s `grants_since_step` is at least `REST_BOUND`, else `REST_LEASE_MS + 1` where `lease_holder`
+/// differs between the two rows, else 0. A task that fails `rest.early` skips `grant.short`.
 /// `lease.long` fails at each `Running` task of `after` whose `lease_expires_at` is later than `after.at()` plus
 /// `REST_LEASE_MS`.
 pub fn rests(before: &Snapshot, after: &Snapshot) -> Tally {
@@ -928,10 +933,8 @@ pub fn rests(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut tally = rule(NAME, false);
     let mut miscounts = Tally::default();
     let mut terms = Tally::default();
-    let early = |expiry: Timestamp| {
-        let rest = REST_LEASES * REST_LEASE_MS;
-        after.at().as_millis() <= expiry.as_millis().saturating_add(rest)
-    };
+    let early =
+        |expiry: Timestamp| after.at().as_millis() <= expiry.as_millis().saturating_add(REST_MS);
     for row in before.tasks() {
         let later = after.task(row.id);
         let Some(later) = later.filter(|later| later.fencing_token > row.fencing_token) else {
@@ -971,7 +974,7 @@ fn short(row: &Task, later: &Task) -> bool {
         return false;
     };
     let owed = if row.grants_since_step >= REST_BOUND {
-        (REST_LEASES + 1) * REST_LEASE_MS + 1
+        REST_MS + REST_LEASE_MS + 1
     } else if row.lease_holder != later.lease_holder {
         REST_LEASE_MS + 1
     } else {
@@ -1796,8 +1799,8 @@ mod tests {
             Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
             CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventKind, EventStatus,
             EvidenceRef, FencingToken, Key, Link, LinkId, LinkKind, Operation, OperationId, Origin,
-            RunId, Scope, ScopeId, Serves, SourceId, Statement, SubjectId, Task, TaskId, TaskState,
-            Timestamp, Trigger, Wait, WaitState, WorkerId,
+            RunId, Scope, ScopeId, Serves, SourceId, Statement, SubjectId, Task, TaskId, Trigger,
+            Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
@@ -3244,14 +3247,20 @@ mod tests {
             }
         }
 
-        type Held = (TaskState, u128, u32, u64, Option<u64>);
+        const NOBODY: u128 = 0;
+        type TermRow = (tod_core::records::TaskState, u128, u32, u64, Option<u64>);
 
-        fn terms([earlier, later]: [u64; 2], from: Option<Held>, to: Held) -> Vec<&'static str> {
-            let view = |at, held: Option<Held>| {
+        fn terms(
+            [earlier, later]: [u64; 2],
+            from: Option<TermRow>,
+            to: TermRow,
+        ) -> Vec<&'static str> {
+            use tod_core::records::{Timestamp, WorkerId};
+            let view = |at, held: Option<TermRow>| {
                 let row = held.map(|(state, holder, count, token, expiry)| {
                     let mut row = Task::new(task(), Serves::Goal, scope(), home(), START);
                     (row.state, row.grants_since_step) = (state, count);
-                    row.lease_holder = WorkerId::mint(START, holder);
+                    row.lease_holder = WorkerId::mint(START, holder).filter(|_| holder != NOBODY);
                     row.fencing_token = FencingToken::new(token).expect("a token");
                     row.lease_expires_at = expiry.map(Timestamp::from_millis);
                     Versioned::new(Record::Task(row), token)
@@ -3269,32 +3278,49 @@ mod tests {
 
         #[test]
         fn rests_fails_a_grant_whose_lease_ends_ahead_of_its_floor() {
-            use TaskState::{Cancelled, Running};
+            use tod_core::records::TaskState::{Cancelled, Pending, Running, Waiting};
             const RESTED: u64 = 330_001;
             const MAX: u64 = u64::MAX;
             const NONE: [&str; 0] = [];
             const SHORT: [&str; 1] = ["grant.short"];
-            let grant = |at, count, holder, earlier, expiry| {
-                let from = (Running, 1, count, 4, earlier);
+            let grant_from = |state, at, [held, holder]: [u128; 2], count, earlier, expiry| {
+                let from = (state, held, count, 4, earlier);
                 let to = (Running, holder, count + 1, 5, Some(expiry));
                 terms([0, at], Some(from), to)
             };
             let floors = [
-                ("its holder's", 1, 1, 30_000),
-                ("its holder's under the bound", 7, 1, 30_000),
-                ("another's", 1, 2, 60_001),
-                ("its holder's at the bound", 8, 1, 360_001),
-                ("another's at the bound", 8, 2, 360_001),
+                ("its holder's", [1, 1], 1, 30_000),
+                ("its holder's under the bound", [1, 1], 7, 30_000),
+                ("another's", [1, 2], 1, 60_001),
+                ("a holder's behind none", [NOBODY, 2], 1, 60_001),
+                ("no holder's behind one", [1, NOBODY], 1, 60_001),
+                ("no holder's behind none", [NOBODY; 2], 1, 30_000),
+                ("its holder's at the bound", [1, 1], 8, 360_001),
+                ("another's at the bound", [1, 2], 8, 360_001),
+                (
+                    "no holder's behind none at the bound",
+                    [NOBODY; 2],
+                    8,
+                    360_001,
+                ),
+                ("its holder's above the bound", [1, 1], 9, 360_001),
+                ("another's above the bound", [1, 2], 9, 360_001),
             ];
-            for (leg, count, holder, floor) in floors {
-                let judged = |expiry| grant(RESTED, count, holder, Some(30_000), expiry);
-                assert_eq!(judged(floor), NONE, "{leg}");
-                assert_eq!(judged(floor - 1), SHORT, "{leg}, 1 ms less");
+            for state in [Running, Pending, Waiting] {
+                for (leg, holders, count, floor) in floors {
+                    let judged =
+                        |expiry| grant_from(state, RESTED, holders, count, Some(30_000), expiry);
+                    assert_eq!(judged(floor), NONE, "{state:?}, {leg}");
+                    assert_eq!(judged(floor - 1), SHORT, "{state:?}, {leg}, 1 ms less");
+                }
             }
-            let early = grant(RESTED - 1, 8, 1, Some(30_000), 360_000);
+            let grant = |at, holder, count, earlier, expiry| {
+                grant_from(Running, at, [1, holder], count, earlier, expiry)
+            };
+            let early = grant(RESTED - 1, 1, 8, Some(30_000), 360_000);
             assert_eq!(early, ["rest.early"], "a short grant inside the rest");
-            assert_eq!(grant(RESTED, 1, 2, None, 1), NONE, "no earlier expiry");
-            let last = |count, before| grant(MAX, count, 2, Some(MAX - before), MAX);
+            assert_eq!(grant(RESTED, 2, 1, None, 1), NONE, "no earlier expiry");
+            let last = |count, before| grant(MAX, 2, count, Some(MAX - before), MAX);
             assert_eq!(last(1, 30_001), NONE, "a floor at the largest time");
             assert_eq!(last(1, 30_000), SHORT, "a floor past it");
             assert_eq!(last(8, 330_000), SHORT, "a floor past it at the bound");
@@ -3309,6 +3335,16 @@ mod tests {
                     (Running, 2, 8, 5, Some(1)),
                     &["rest.count", "grant.short"],
                 ),
+                (
+                    "a grant that leaves the count, 1 ms under the floor at the bound",
+                    (Running, 2, 8, 5, Some(360_000)),
+                    &["rest.count", "grant.short"],
+                ),
+                (
+                    "a grant that leaves the count, 1 ms past one term",
+                    (Running, 2, 8, 5, Some(360_002)),
+                    &["rest.count", "lease.long"],
+                ),
             ];
             for (leg, to, end) in changes {
                 assert_eq!(terms([0, RESTED], held, to), end, "{leg}");
@@ -3317,7 +3353,7 @@ mod tests {
 
         #[test]
         fn rests_fails_each_running_row_whose_lease_ends_past_one_term_from_the_later_time() {
-            use TaskState::{Cancelled, Done, Pending, Running, Waiting};
+            use tod_core::records::TaskState::{Cancelled, Done, Pending, Running, Waiting};
             const NONE: [&str; 0] = [];
             let held = |count, token, expiry| (Running, 1, count, token, Some(expiry));
             let first = Some(held(1, 4, 30_000));
