@@ -772,19 +772,14 @@ fn the_launch_s_table_holds_each_project_and_a_failed_read_is_an_error_and_no_ab
 #[test]
 fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     let root = Root::new();
-    plant_intake(&root);
+    let apart = plant_apart(&root, "intake", 8);
     assert_eq!(root.gain(&[A, B]).0, Ok(()));
     let foreign = |draw: u128| plant_apart(&root, &format!("held-{draw}"), draw);
-    let held = foreign(20);
     let read = || scopes(root.family.record_store(), CompartmentId::of(root.id));
     let (kept, other) = (root.project(A.0).0, root.project(B.0).0.id);
     let whole = Ok(vec![(other, B.0.to_owned()), (kept.id, A.0.to_owned())]);
-    assert_eq!(
-        read(),
-        whole,
-        "a root scope under a foreign label is passed over"
-    );
-    for parent in [None, Some(held.id), Some(other)] {
+    assert_eq!(read(), whole);
+    for parent in [None, Some(apart.id), Some(other)] {
         for aliases in [kept.aliases.clone(), AliasSet::empty()] {
             let mut moved = kept.clone();
             (moved.parent, moved.aliases) = (parent, aliases);
@@ -798,18 +793,24 @@ fn the_launch_s_table_ends_at_a_project_whose_parent_is_not_the_triage_root() {
     }
     replace_scope(&root, kept);
     assert_eq!(read(), whole);
+    let held = foreign(20);
+    let error = read().expect_err("a root scope under a foreign label");
+    assert!(error.detail().contains(&held.id.to_string()), "{error}");
     let mut below = held.clone();
     below.parent = Some(other);
     replace_scope(&root, below);
     let error = read().expect_err("a foreign label over a scope below a project");
     assert!(error.detail().contains(&held.id.to_string()), "{error}");
-    replace_scope(&root, held);
-    assert_eq!(read(), whole);
     for draw in 21..30 {
         foreign(draw);
     }
     let cut = read().expect_err("a page that ends ahead of a project");
     assert_eq!(cut.detail(), CUT);
+    let sound = Root::new();
+    assert_eq!(sound.gain(&[A, B]).0, Ok(()));
+    let own = |name: &str| (sound.project(name).0.id, name.to_owned());
+    let table = scopes(sound.family.record_store(), CompartmentId::of(sound.id));
+    assert_eq!(table, Ok(vec![own(B.0), own(A.0)]));
 }
 
 #[test]
@@ -932,4 +933,73 @@ fn the_launch_s_table_holds_all_of_eight_projects_and_ends_at_a_ninth() {
             assert_eq!(error.detail(), CUT, "served {served}, {name}");
         }
     }
+}
+
+#[test]
+fn a_read_that_fails_at_any_place_leaves_every_spend_line_as_stored_or_ends_the_listing() {
+    use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
+    let at = Timestamp::from_millis(1);
+    let binary = std::env::current_exe().expect("the test binary");
+    let place = binary.parent().expect("its directory");
+    let case = crate::stores::Scratch::new(place, "projects-spends").expect("a directory");
+    let dir = case.path().join("spool");
+    let spool = IntakeSpool::create(&dir, at).expect("a spool");
+    for (stored, gets) in [(&[][..], 3), (&[A, B][..], 7)] {
+        let root = Root::new();
+        plant_intake(&root);
+        assert_eq!(root.gain(stored).0, Ok(()));
+        let own = |&(name, share): &(&str, u64)| {
+            let id = root.project(name).0.id;
+            (label(name), id, share, format!(" project={name}"))
+        };
+        let mut scopes: Vec<_> = stored.iter().map(own).collect();
+        scopes.sort_unstable();
+        scopes.insert(0, ("triage".to_owned(), root.id, CAP, String::new()));
+        for (_, id, ..) in &scopes {
+            let mut row = Spend::new(*id, CompartmentId::of(root.id), at);
+            row.settled = cost(7);
+            let hold = CorrelationId::mint(at, 3).expect("an id");
+            row.holds.push(Hold::new(hold, cost(2), at));
+            let put = Transaction::new().put(Record::Spend(row), Expect::Absent);
+            root.family.record_store().commit(put).expect("a row");
+        }
+        let lines = scopes.iter().map(|(source, id, cap, end)| {
+            format!(
+                "spend source={source} scope={id} settled_billionths=7 reserved_billionths=2 \
+                 cap_billionths={cap}{end}"
+            )
+        });
+        let want = Some(lines.collect::<Vec<_>>());
+        let listed = |fault: Fault| {
+            let rig = counting(&root, fault);
+            let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+            let failure = |_: &SourceId| (None, None);
+            let listed = crate::serve::status::projects(&*ports.record_store, &spool, failure);
+            let spends = listed.map(|listing| listing.spend_lines);
+            (spends, rig.calls.load(Ordering::SeqCst))
+        };
+        for (method, calls) in [(Method::Get, gets), (Method::RecordsWith, 1)] {
+            let (whole, read) = listed((method, 0, Grant::Proceed));
+            assert_eq!(read, calls, "{method:?} over {stored:?}");
+            assert_eq!(whole, want);
+            for at in 1..=calls {
+                let (answer, _) = listed((method, at, Grant::FailBefore));
+                assert!(answer.is_none() || answer == whole, "{method:?} {at}");
+            }
+        }
+        if let [(first, _), (second, _)] = stored {
+            let (first, mut second) = (root.project(first).0, root.project(second).0);
+            assert_ne!(first.id, second.id);
+            second.aliases = first.aliases;
+            replace_scope(&root, second);
+            let (answer, _) = listed((Method::Get, 0, Grant::Proceed));
+            assert_eq!(answer, None, "two scopes under one name");
+        }
+    }
+    drop(spool);
+    let files = crate::stores::engine_files(&dir, FILE_NAME);
+    let files: Vec<_> = files.chain([dir.join(LOCK_FILE)]).collect();
+    let dirs = [dir, case.path().to_path_buf()];
+    case.remove(&files, &dirs)
+        .expect("the case's files are removed");
 }

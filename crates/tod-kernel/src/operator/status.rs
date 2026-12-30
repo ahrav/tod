@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
-    Alert, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId, Task,
-    TaskId, TaskState, Timestamp,
+    Alert, AlertKind, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId,
+    Task, TaskId, TaskState, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
+use crate::spend::budget_alert;
 use crate::{Kernel, KernelError, advances, commit_error, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
@@ -161,6 +162,7 @@ impl Kernel {
         let cursors: Vec<SourceCursor> =
             self.holding_as(&IndexEntry::Source, |(cursor, _)| cursor)?;
         let mut sources = Vec::with_capacity(cursors.len());
+        let mut seen = BTreeSet::new();
         for mut cursor in cursors {
             let health = self.intake_health(&cursor.source)?;
             let chain = self.judged_chain(store.as_ref(), cursor.scope, &mut Vec::new())?;
@@ -178,6 +180,11 @@ impl Kernel {
                 let source = source.clone();
                 alerts.push(Alert::OldWork { source, onset });
             }
+            if let Some((scope, version)) = chain.chain.iter().flatten().next()
+                && seen.insert(scope.id)
+            {
+                alerts.push(budget_alert(scope, *version));
+            }
             sources.push(SourceStatus::new(source, state, health));
         }
         alerts.extend(self.restart_alerts(at)?);
@@ -187,7 +194,9 @@ impl Kernel {
                 Some(id) => self.load::<Note>(&Key::Note(id))?.is_some(),
                 None => false,
             };
-            standing.push(StandingAlert::new(alert, recorded));
+            if recorded || alert.kind() != AlertKind::Budget {
+                standing.push(StandingAlert::new(alert, recorded));
+            }
         }
         standing.extend(self.unheld_of(sources.iter().map(|one| &one.source))?);
         Ok(FleetStatus::new(at, paused_at, sources, standing))

@@ -69,10 +69,11 @@ pub(crate) fn scopes(
     if page.len() == CURSORS.get() {
         return Err(crowded());
     }
-    let cursors = page.into_iter().filter_map(|row| match row.into_record() {
-        Record::SourceCursor(cursor) => Some(cursor),
-        _ => None,
+    let cursors = page.into_iter().map(|row| match row.into_record() {
+        Record::SourceCursor(cursor) => Ok(cursor),
+        _ => Err(unread("a row of the source index is no source cursor")),
     });
+    let cursors = cursors.collect::<Result<Vec<_>, _>>()?.into_iter();
     let (own, further): (Vec<_>, Vec<_>) =
         cursors.partition(|cursor| landed.contains(&cursor.source));
     let triage = own.iter().find(|cursor| cursor.source == landed[1]);
@@ -88,11 +89,6 @@ pub(crate) fn scopes(
                     )));
                 }
                 alias(scope).filter(|name| label(name) == cursor.source.as_str())
-            }
-            Some(Record::Scope(scope))
-                if scope.parent.is_none() && !cursor.source.as_str().starts_with(LABEL) =>
-            {
-                continue;
             }
             _ => None,
         };

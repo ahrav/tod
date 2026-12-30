@@ -21,6 +21,9 @@ one procedure:
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
+- No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
+  `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
+  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other
