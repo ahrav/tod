@@ -90,7 +90,9 @@ refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` 
 and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
 The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
 cap with the root's stored one alone, and a first configured start stores it. The read says that
-the values were equal at its time, and no more.
+the values were equal at its time, and no more. "The unit" in point 2 of `a-deploy-of-a-new-build.md` has the command that
+prints what the manager holds, but for the text of a file behind `EnvironmentFiles=`, and act 2 of point 5 there has a compare
+of two prints.
 
 **The host's readings.** Stop unless the deployment's record shows each of the lines DH-2 to DH-7 of issue 533 as passed
 on this host. A line that is absent, open or failed is a stop. In DH-2 to DH-5 a pass is an attempt that failed inside
@@ -242,7 +244,8 @@ queued at each sender: point 9 uses both lists.
 
 `tod check "${data:?}" "<record>"` makes the compare on the stopped root, one record a run. "The senders' records" of step 6
 says how a record is made and what each end means. The class `absent` is an absent id, `other` an unsettled one, and each
-other class, `open` among them, a held one. At a stop, and where a sender has no record, send nothing again and take no first
+other class, `open` among them, a held one. Status 0 of this word does not say that a start admits the root (point 4 of the
+copy page). At a stop, and where a sender has no record, send nothing again and take no first
 configured start (the word is played, this compare is not).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
@@ -440,6 +443,10 @@ waits for the recorded word of whoever owns the deployment.
   delivery's key ahead of it from the sender's record, or write down that it is not known: what names the delivery of a
   task: no line. Behind the cancel `tod check` refuses the root for good: point 4 of the copy page, `class=operation` (not
   played).
+- **`alert kind=restarts subject=<task id>`** stands from the eighth grant of a task that commits no step, as the rest of
+  300 s above does. Its `onset_ms` is the task's creation and not the second of the raise. A task whose operation lost its
+  payload comes to it by one grant each 30 s. The line names no cause: `alert kind=unheld` of the same task does, and on a
+  stopped root `operations_unheld=1` on the line of `tod check` (read in the code).
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
@@ -496,7 +503,8 @@ taken out starts unconfigured and needs none of it.
   `crates/tod/tests/serve_parts.rs`). Move nothing and remove nothing there. At `<root>` itself, and at a root that has
   served, stop. A `<new>` that never served is not fresh: go to "A later try" of point 8. Played, two plays: five starts
   at status 1 with the line, and the unit `failed`.
-- **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend.
+- **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend. Where a cap word of `tod spend` was
+  said on this root, go by the entry of `README.md` that names this line first.
   - At the first configured start on `<new>`, that root is not fresh: go to "A later try" of point 8.
   - On a root that started healthy as configured before, set `TOD_SPEND_CAP` to `<cap>` with the other names in the
     unit's lines, by point 1, and start it by step 7. Do so only where the deployment's record of today names this unit

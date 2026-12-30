@@ -112,10 +112,16 @@ A refused start can have raised the store, by the entry:
 > behind the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start
 > attempt.
 
-In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
+In the play a start refused at the listener left `store form_level=3`. So does a start that is refused with
+`TOD_SPEND_CAP is unset or differs from the stored triage cap`, with no other row changed (played on a root whose level was
+laid by hand). So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
 status word tells it by `form_level` where it prints its `store` line: at status 0, and it can at status 1 too (`status`,
 `crates/tod/src/operator.rs`). What it tells changes no act here.
+
+On a store below level 3 the new build's `tod spend <data> carry` ends at status 1 with
+`the store refused the commit, and nothing was written`, until a start of that build has raised it. Its `tod spend <data> cap`
+is written there (both played as above). So say a carry behind the raise.
 
 ## 6. The earlier build on a raised, stopped root
 

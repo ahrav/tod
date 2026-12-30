@@ -86,6 +86,13 @@ plays).
 
 ## 5. The one start with the name set
 
+**Ahead of these acts read the root's own line,** `spend source=triage`, by the word of point 6 on the stopped root. Where its
+`reserved_billionths` is above 0, a kill left the reservation of a call there. Start the unit once more with the earlier value,
+let the cut bundle or one more under `triage` run 60 s or more behind that kill, and take points 3 and 4 again, the copy among
+them. Good end: `reserved_billionths=0`. That run settles the sum by the rule of `a-scope-at-its-cap.md`, *What a kill left*.
+Behind the gain no new post makes a task under `triage`. So once the last of those tasks has ended the sum stays for good, and
+it takes its room from each later gain. Where the projects stand already, write it into the deployment's record.
+
 In this order, at each start of this page with a changed value:
 
 1. Take what point 10 of the first start's page asks of each copy, since sessions run behind this start.
@@ -158,7 +165,11 @@ report's line names the project under which the delivery was worked (not played)
 1. The senders stopped: set the names again, and take step 1. Change the user of the copy of point 4 back, and no more.
 2. Set the earlier value, or take the name out where there was none, by acts 2 and 3 of point 5, since a start with the
    new one gains the projects again. At a line with `TOD_PROJECTS lacks` ahead of act 3 here, add no entry.
-3. Take step 6 with that copy: it pauses a configured root. Where it lays nothing, the new value alone serves the root.
+3. Take step 6 with that copy: it pauses a configured root. Where it lays nothing, the new value alone serves the root. In its
+   carry of the spend the root's row takes the spend of each project that this copy drops. Add to the root's own figure, for
+   each of them, `settled_billionths` with `reserved_billionths` of its line on the replaced root, and say the sum once with
+   no name: `tod spend "${data:?}" carry <the sum>`. It is the root's own spend from then on, and a later gain has that much
+   less room. Behind such a gain carry nothing by that project's name: the root would hold it twice.
 4. Take what point 10 of the first start's page asks of that copy and of the directory that step 6 moved. Take step 7.
 5. Take step 1, run the word of point 6, and leave the unit stopped until act 6. Good end: status 0 with the projects of
    the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
@@ -184,7 +195,10 @@ record of the work since the copy: hand its path over, and remove it on a record
   A reservation is `TOD_PRICE_IN` for each byte of the request's body and 1,024 more, and `TOD_PRICE_OUT` for each of
   2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code). A share
   with room for one reservation beside its expected spend denies each later call once a cut call has cost that one (point 7
-  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it.
+  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it. What a kill inside a call leaves on the project's line,
+  and until when, is told by `a-scope-at-its-cap.md`, *What a kill left*.
+- **The room for a log.** Every project writes into the one compartment of the triage root. So the room that decision file 682
+  names for a compartment, 448 MiB and one transaction more, is taken once for the root and not once for each project.
 - **A spent share.** A call denied at a share prints `alert kind=budget subject=<the project's scope id>` in
   `tod status`: go to `a-scope-at-its-cap.md`. The project's source line stands at `state=busy` with `pending` above 0,
   and behind the eighth grant of a task a second alert, `alert kind=restarts subject=<task id>`, names the task. The
@@ -199,8 +213,12 @@ record of the work since the copy: hand its path over, and remove it on a record
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
   of a minute sooner. A pause, a cancel or a kill that falls into one project's session costs that project alone (not
   played).
-- **A long backlog.** Post it in parts. The projects are served in runs of up to 64 bundles, in the order of their source
-  labels. On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
+- **A long backlog.** Post it in parts, with a pause of one provider call's length or more between them: a part is served as
+  its own where a call ends between it and the part ahead. The projects are served in runs of up to 64 bundles, in the order
+  of their source labels. A project that posts behind a busy one stands behind that one's whole backlog of the moment, and
+  every project is served. The busy one's line `source=<label>` shows it by its `pending`, and from 60 s on the waiting one has
+  its own `alert kind=pending`. On one host, on eight projects with a backlog and calls of 2 s, the second project's first
+  report came 278 s in
   and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
   names no project.
 - **A cancelled task** (`tod cancel`) keeps what it spent on its project's share. Its bundle stands in no report, and the
@@ -216,4 +234,6 @@ compared ends, two places set right since (point 1, the laid copy), three acts w
 unit's file, the read of what a start will receive, the word through a running service. The others are of 29 December:
 at `92e8ff88e7e2`, but the share under two reservations at `0202098278b6`, the four refusal lines at `2fd956c5420e`, and
 the 40 starts, the kills, the stopped call and the pause at `ea7c52eec9b6`, `b5929201c023` or `76af531c655c`. No figure
-is a bound. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
+is a bound. Played on 30 December at the build that holds issue 709, once each on made roots with no unit: a gain over a sum
+that a kill had left, with the later gain that it refused, and the carry of a dropped project's spend with a later gain.
+**Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.

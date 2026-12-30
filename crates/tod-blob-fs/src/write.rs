@@ -44,6 +44,8 @@ pub(crate) const THRESHOLD: u64 = 1_000;
 const PUT_OFF: Duration = Duration::from_millis(250);
 /// The page size in whose frames a handle counts its threshold.
 const THRESHOLD_PAGE: u64 = 1_024;
+/// When `bound == LOG_BOUND`, a put uses a log-length cutoff of 256 MiB if `catching_up` is `false` and 448 MiB if
+/// `catching_up` is `true`.
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
 /// Multiplying the handle's threshold by `SMALLEST_FRAME` gives the byte gate of the reading behind a commit; at the
 /// starting threshold a log that holds a compartment's `pass_at` frames is longer than the gate at every page size the
