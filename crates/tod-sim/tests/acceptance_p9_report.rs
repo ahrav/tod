@@ -363,6 +363,7 @@ mod t9 {
     }
 
     pub fn starting<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+        assert!(!text.contains('\r'), "{text:?}");
         text.lines()
             .filter(|line| line.starts_with(prefix))
             .collect()
@@ -811,7 +812,9 @@ mod acceptance {
                         (20, 0, expected.to_vec())
                     );
                 }
-                let first = text(&made).lines().next().map(str::to_owned);
+                let rendered = text(&made);
+                assert!(!rendered.contains('\r'), "{rendered:?}");
+                let first = rendered.lines().next().map(str::to_owned);
                 assert_eq!(
                     first.as_deref(),
                     Some("report valid=yes usable=yes change=controlled")
@@ -935,6 +938,7 @@ mod acceptance {
                 let current = WrongOnAlder11;
                 let made = report(&recorded(), 0, [None; 3], &current, &Scripted::IgnoreKnown);
                 let rendered = text(&made.expect("a report"));
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 let lists: Vec<&str> = rendered
                     .lines()
                     .skip_while(|line| !line.starts_with("paired split=dev "))
@@ -1214,6 +1218,7 @@ mod acceptance {
                     invalid,
                     "split name=dev cases=20 unreplayable=0",
                 ];
+                assert!(!rendered.contains('\r'), "{rendered:?}");
                 assert_eq!(rendered.lines().take(9).collect::<Vec<_>>(), kept);
                 let mut rows = [
                     "split name=dev cases=20 unreplayable=0",

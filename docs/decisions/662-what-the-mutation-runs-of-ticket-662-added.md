@@ -260,3 +260,6 @@ harnesses, which no ordinary build compiles. A run under `.cargo/mutants.toml` j
 which never build that file, so it lists them as missed. In the builder's run with the cases of `xtask` as their judge,
 the case `each_lanes_harness_text_holds_its_covers_unwind_assumptions_messages_and_fixed_blocks` fails under each of
 them: it reads the harnesses as text and runs no proof.
+
+In `crates/tod-sim/tests/acceptance_p9_report.rs` the reports of package 9 hold no carriage return in any case that
+reads their lines by `str::lines`, by the clause "Quoted lines are compared byte for byte" of issue 511.
