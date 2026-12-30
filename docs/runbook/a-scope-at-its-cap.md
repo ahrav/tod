@@ -26,11 +26,11 @@ Stop the unit by step 1 of the first procedure. Then read the figures, and write
 
     env -u TOD_FRONT_FOR tod status "$data"
 
-Good end: status 0 with the lines of "The state". Any other end: stop.
+Good end: status 0 with the `spend` lines. Any other end: stop.
 
-- *The new figure* is above the scope's settled and reserved figures together by what its next calls can reserve: each at
-  most `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT` (`crates/tod-model-cli/src/budget.rs`),
-  and a session at most 32 calls (`crates/tod/src/triage/course.rs`). A call that was cut can cost all that it reserved.
+- *The new figure* is above the scope's settled and reserved figures together by what its next calls can reserve. A call
+  that can be sent reserves at most `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, and a
+  session makes at most 32 calls (`crates/tod-model-cli/src/budget.rs`, `crates/tod/src/triage/course.rs`).
 - *The sum,* for a project alone: add `cap_billionths` of each project's line, with the new figure in the place of this
   project's own, and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
   `cap_billionths`, as where the shares were set to sum to the cap, the root needs a new cap too, of the sum or more.
@@ -61,13 +61,13 @@ Set `TOD_SPEND_CAP` to the root's `cap_billionths`, and the share in the project
 line, digit for digit, and change nothing else. The deployment's record names what sets the unit's values and what reads
 those that its next start receives: stop where it does not. Write both values into the record.
 
-Start the unit by step 7 of the first procedure. A start ends at status 1 where the unit still holds a former value: set
-it, and start again. Its line holds `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`,
+Start the unit by step 7 of the first procedure. Where the unit still holds a former value the start ends at status 1: set
+the new one, and start again. Its line holds `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`,
 `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` or, where the share was set and the
 root's new cap was not, `the shares sum to more than TOD_SPEND_CAP`. The word itself ended the alert, so its absence is no
-sign. Good end: the unit has started healthy, and behind the next session `settled_billionths` stands above the settled
-and reserved figures of step 1 together, since a call passed. Read it by `tod status` at the operator's endpoint; the
-deployment's record names what calls it. At the alert, take step 1.
+sign. Good end: the unit has started healthy, and the scope's next report is written, or `settled_billionths` stands above
+the settled and reserved figures of step 1 together. Read it by `tod status` at the operator's endpoint; the deployment's
+record names what calls it. At the alert, take step 1.
 
 **A denied task can rest first.** It is claimed again with no act of yours. One that was claimed 8 times or more behind its
 last step rests ahead of its next claim, at most 160 minutes behind its last lease's end (`rest_ms`,
