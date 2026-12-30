@@ -195,26 +195,19 @@ mod comparison {
         assert_eq!(b, "new =0001 new =0001 new new refused =0001 new");
     }
 
-    fn fixture() -> Option<Part> {
+    fn fixture() -> Part {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
-        let stands = fs::exists(&root).expect("the directory's state");
-        let files = stands.then(|| set::files(&root).expect("the fixture reads"));
-        files.map(|files| read(&files, None).expect("a whole part"))
+        let files = set::files(&root).expect("the fixture reads");
+        read(&files, None).expect("a whole part")
     }
 
     fn made() -> Part {
         apart(&development(), "3")
     }
 
-    fn parts() -> impl Iterator<Item = Part> {
-        [made()].into_iter().chain(fixture())
-    }
-
-    #[test]
-    #[ignore = "open: fixtures/triage-comparison/v1 comes with ticket 694"]
-    fn the_fixture_stands_for_each_case_that_reads_it() {
-        assert!(fixture().is_some());
+    fn parts() -> [Part; 2] {
+        [made(), fixture()]
     }
 
     #[test]
@@ -227,7 +220,7 @@ mod comparison {
         let refusal = stronger(&holdout).expect_err("a holdout part");
         assert_eq!((refusal.word, &*refusal.place), ("part", "manifest.json"));
 
-        let Some(part) = fixture() else { return };
+        let part = fixture();
         let mut keys: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
         for (event, label) in part.manifest.events.iter().zip(&part.labels.events) {
             if let Some(defect) = &label.defect {
@@ -678,7 +671,7 @@ mod comparison {
     #[test]
     fn the_door_routes_each_event_as_the_manifest_says() {
         let long = development().with("/manifest/events/4/build", json!("b".repeat(256)));
-        for part in [apart(&long, "3")].into_iter().chain(fixture()) {
+        for part in [apart(&long, "3"), fixture()] {
             for event in &part.manifest.events {
                 let body = enveloped(event);
                 let routed = route(body.as_bytes()).expect("the door takes the envelope");
@@ -766,28 +759,28 @@ mod comparison {
     fn the_host_s_inputs() {
         let own = |name: OsString| name.to_string_lossy().starts_with("TOD_COMPARISON_");
         if env::vars_os().any(|(name, _)| own(name)) {
-            let part = fixture().expect("the development part stands");
-            return write_inputs(&|name| env::var_os(name), &part).expect("the inputs");
+            return write_inputs(&|name| env::var_os(name), &fixture()).expect("the inputs");
         }
-        let part = fixture().unwrap_or_else(made);
-        let mut events = part.manifest.events.iter();
-        let first = events.find(|event| event.malformed.is_none());
-        let (root, first) = (scratch("inputs"), first.expect("a bundle event"));
-        let [inputs, document] = ["inputs", "document"].map(|name| root.join(name));
-        fs::create_dir(&inputs).expect("a directory");
-        fs::write(&document, EMPTY).expect("a file");
-        let held = |name: &str| match name {
-            INPUTS => Some(inputs.clone().into()),
-            EVENT => Some(first.case.clone().into()),
-            _ => (name == DOCUMENT).then(|| document.clone().into()),
-        };
-        write_inputs(&held, &part).expect("the inputs");
-        let mut texts = texts(&inputs);
-        fs::remove_dir_all(root).expect("the directory is removed");
-        let file = texts.remove(&format!("{}.bundle.json", first.case));
-        assert_eq!(file, handed(&part, first, EMPTY).ok());
-        let named = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
-        assert!(texts.into_iter().eq(part.manifest.events.iter().map(named)));
+        for part in parts() {
+            let mut events = part.manifest.events.iter();
+            let first = events.find(|event| event.malformed.is_none());
+            let (root, first) = (scratch("inputs"), first.expect("a bundle event"));
+            let [inputs, document] = ["inputs", "document"].map(|name| root.join(name));
+            fs::create_dir(&inputs).expect("a directory");
+            fs::write(&document, EMPTY).expect("a file");
+            let held = |name: &str| match name {
+                INPUTS => Some(inputs.clone().into()),
+                EVENT => Some(first.case.clone().into()),
+                _ => (name == DOCUMENT).then(|| document.clone().into()),
+            };
+            write_inputs(&held, &part).expect("the inputs");
+            let mut texts = texts(&inputs);
+            fs::remove_dir_all(root).expect("the directory is removed");
+            let file = texts.remove(&format!("{}.bundle.json", first.case));
+            assert_eq!(file, handed(&part, first, EMPTY).ok());
+            let named = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
+            assert!(texts.into_iter().eq(part.manifest.events.iter().map(named)));
+        }
     }
 
     #[test]

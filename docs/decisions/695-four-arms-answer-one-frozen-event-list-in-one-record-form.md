@@ -18,7 +18,7 @@ stands in its section with its reason.
 **The rule.** The four arms give one `Record` for each event, in the manifest's order. A and B compute theirs from the part.
 Those of C and of D are read, for each pass, from the saved reports document and from the rows of a copy of the pass's
 stopped root. The program starts no real session. The cases play C and D through the landed test support of the triage
-course with scripted sessions, over a part made in code, and over the development part once it stands. That course's
+course with scripted sessions, over a part made in code and over the development part. That course's
 in-memory store stands in the stopped root's place, and test code builds the document from the course's writes. The commit
 that lands this entry freezes the extract, B's key, D's file and the stronger rule: no failure of the holdout part is made
 ahead of it.
@@ -90,11 +90,14 @@ the holdout's labels would break the comparison with no sign. The rule reads the
 the part is the one that stands in this repository. Where a bundle event's text is missing the function panics as
 `arm::grouped` does.
 
-**The letter, and what B's key does to the development part's defects.** Open: the development part does not stand in the
-repository yet. When it does, this paragraph takes one line of the form `The stronger rule is <A or B>: B's key holds <n>
-defects whole and splits <m>.` From that part's arrival on, the case
-`the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports` computes the line and fails until it stands here, alone on
-its line. A defect is held whole where all its events have one key.
+**The letter, and what B's key does to the development part's defects.** Over `fixtures/triage-comparison/v1/`:
+
+The stronger rule is A: B's key holds 20 defects whole and splits 2.
+
+Three defects have a `new` record of A and none of B's, since B's key joins each of them to an event of another defect. A
+defect is held whole where all its events have one key. The case
+`the_stronger_rule_is_b_unless_b_swallows_a_defect_that_a_reports` computes the line and fails unless it stands here, alone on
+its line.
 
 ## The reports document
 
@@ -205,8 +208,6 @@ other part stop the case. Two passes over one part write the same names, so the 
 
 A variable that is absent from its set, empty, or no absolute path that stands fails the case with its name ahead of the first
 write. So does an event that is no bundle event of the part, a refused document, a refused part, and a directory that the
-paragraph above refuses. Any other variable of the
-prefix, such as `TOD_COMPARISON_PART` of ticket 694, also turns the case to the named sets: alone, it fails the case by
-`TOD_COMPARISON_INPUTS`. While the development part does not stand in the repository, the case with no variable uses a part
-made in code, and every other set fails. So the ordinary run of the workspace's cases needs every variable of the prefix
-unset.
+paragraph above refuses. Any other variable of the prefix, such as `TOD_COMPARISON_PART` of ticket 694, also turns the case
+to the named sets: alone, it fails the case by `TOD_COMPARISON_INPUTS`. With no variable the case also writes and reads back
+the inputs of a part made in code. So the ordinary run of the workspace's cases needs every variable of the prefix unset.
