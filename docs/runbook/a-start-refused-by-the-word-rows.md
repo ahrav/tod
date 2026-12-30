@@ -591,7 +591,8 @@ that holds the one line `{"id":"x","project":"tod"}`:
 says nothing of a delivery. At any other end, `form` and a usage line among them, the `tod` is an older one, and its classes
 do not show that the root holds no project.
 
-What `project` holds (this part was not played):
+What `project` holds (this part was played once on made roots, with the word alone, and without the sending, a split record,
+the correction of a name and the addition of a line):
 
 - **The project's name,** `<owner>/<name>`, for each delivery that a start took on a path while that path named the project.
   Read the name in the deployment's record of each start's `TOD_PROJECTS`. The landed path `/v1/intake` is a project's path
@@ -646,8 +647,10 @@ Two ends at status 1 ask for another record. They are not the "Any other end" of
       sort -u "<names>"
 
   At any status but 0 the list is not whole. Correct a name that differs, in the case of a letter too, and run the word again.
-  Where they agree, the root shows no cursor of one of these projects at least. The word does not say which, so take one name at
-  a time. `<lacking>` and `<rest>` take new names at each:
+  Where they agree, the root shows no cursor of one of these projects at least. The word does not say which, and each try is a
+  run. At status 0 `env -u TOD_FRONT_FOR tod status "${data:?}"` prints each stored project behind `project=` in one read, and
+  the root is then no longer as laid. Take one name at a time, first one that this read lacks. The proof stays the word on
+  `<lacking>` alone, with the deployment's record. `<lacking>` and `<rest>` take new names at each:
 
       name="<owner>/<name>"
       jq -c --arg project "$name" 'select(.project == $project)' "<record>" > "<lacking>"; echo "$?"
@@ -699,7 +702,7 @@ the tasks of the store ("Limits" of `docs/decisions/626-the-word-check-accounts-
 Where the host lacks that room, split the record at its line ends ahead of the run, and take each part as a record of its own,
 with its lines counted from 1. A part lowers the share of the lines and of their events. Each part still walks the whole store
 and holds its tasks. A line with a project's name and an id of 14 bytes holds keys of 42 and 99 bytes, where a plain line
-holds 22 and 22: about 100 MB more at 1,048,576 lines, a count and no reading
+holds 22 and 22: about 115 MB more at 1,048,576 lines, by two readings and no bound
 (`docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md`).
 
 Run the word once for each record, with both of its streams in a file that you keep:
@@ -739,9 +742,9 @@ too, where the word is not run again:
 At any other count one of the files did not open or is of another run: correct the paths, and run both lines again. An equal
 count does not show that the two files are of one run, so go by the two paths that the deployment's record holds for it.
 
-**A second look at each `absent` line, on a root that holds projects** (not played). A line with the name of another project
-that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead of any
-sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
+**A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
+project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
+of any sending and ahead of the stop that a mark of 202 names. `tod status` folds the logs, so the root is then no longer as laid.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
@@ -756,18 +759,36 @@ look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<se
 `tod status` go by its step below. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
 word on it as on a record, with a `<told>` of its own:
 
-- **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record, send
-  nothing for it, take its 202 for no stop, and run the word on the first record again. In two cases the first line stands.
-  Where the other place is another line of a delivery with several, their rule holds. Where the sender's records show a post of
-  that id on both paths, the hit is the other delivery's, and the command below leaves the line out: behind that command add it
-  to `<send>` by hand, ahead of the marks. Where it cannot be shown which delivery the hit is, send nothing for either, and write
-  the id of each with its project into the operator's record. With this look left out and a wrong name sent, the root takes a
-  second delivery: with equal bytes its destination gets one line more at no charge (played once), and with other bytes under
-  that id nothing was played.
+- **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record by the two
+  lines below, send nothing for it, take its 202 for no stop, and run the word on the corrected record. In two cases the first
+  line stands. Where the other place is another line of a delivery with several, their rule holds. Where the sender's
+  records show a post of that id on both paths, the hit is the other delivery's. One wrong name prints the same lines, and the
+  count of posts alone tells the two apart: but for a delivery with several, the record holds one line for each post, and its
+  count was held against the sender's own ahead of the first run. The command for `<send>` leaves such a line out, and the one
+  behind it adds the line, ahead of the marks. Where it cannot be shown which delivery the hit is, send nothing for either, and
+  write the id of each with its project into the operator's record. With this look left out and a wrong name sent, the root
+  takes a second delivery: with equal bytes its destination gets one line more at no charge, and with other bytes the wrong
+  project pays a session and the destination gets a second finding under that key (each played once).
+
+  The first line writes the corrected record, and the second counts the lines changed. `<id>` is the text behind `"id":` with
+  its quotes, each `'` in it typed `'\''`. For null write `--argjson from null` or `--argjson to null`:
+
+      jq -c --argjson id '<id>' --arg from "<former name>" --arg to "<owner>/<name>" 'if .id == $id and .project == $from then .project = $to else . end' "<record>" > "<corrected>"; echo "$?"
+      jq -c . "<record>" | diff - "<corrected>" | grep -c '^>'
+
+  **Good end:** 0, then 1. `<corrected>` is the `<record>` of the next run, and the old one stays. At any other end do not use
+  it. Above 1 more lines hold both: add `and .feed == "<feed>"` behind `$from`.
 - **Each line of a delivery reads `absent`:** the root holds it nowhere, which no single line shows. With the `<told>` of this
   run, this writes the lines of `<absent>` to send, by the marks below and the rule of several lines, into a new file, `<send>`:
 
       sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | jq -nc --slurpfile first "<absent>" --slurpfile second "<elsewhere>" 'def key: del(.project) | tojson; (reduce inputs as $n ([]; .[$n - 1] = true)) as $read | (reduce range($second | length) as $at ({}; .[$second[$at] | key] |= (. != false and $read[$at]))) as $send | $first[] | select($send[key])' > "<send>"; echo "$?"
+
+  This adds the lines of the two posts above, once, by their numbers in `<absent>` (`cat -n`), and counts `<send>`:
+
+      added=$(printf '%s\n' '<n>' '<n>' | awk 'NR == FNR { n[$1]; next } FNR in n { print; delete n[FNR] } END { for (left in n) exit 1 }' - "<absent>") && printf '%s\n' "$added" | tee -a "<send>"; echo "$?"; wc -l < "<send>"
+
+  **Good end:** those lines, 0, and a count that is higher by as many. A number that names no line ends it at 1, and nothing is
+  added.
 
 Then read the sender's marks in `<send>`, or in `<absent>` where no second look was taken, ahead of any sending and of any start
 but the one start of the pending layout steps below. `<absent>` and `<lacking>` stay as they are, as evidence:

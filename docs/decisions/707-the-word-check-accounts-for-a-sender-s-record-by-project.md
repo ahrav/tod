@@ -64,8 +64,8 @@ read `absent`. `tod check <root>` with no record keeps each answer, since `Store
 
 By `DeliveryId::to_bytes` a line with a name and an id of 14 bytes holds keys of 42 and 99 bytes, where a plain line holds 22
 and 22. That is about 100 MB more at 1,048,576 lines: a count of the keys' bytes and no reading. A name on each of 1,048,576
-lines cost about 114,700 KB more on one host, where the pages say about 100 MB. The account also holds the source of each distinct
-name of the record, 26 bytes of text.
+lines cost about 114,700 KB more on one host, and the pages say about 115 MB. The account also holds the source of each
+distinct name of the record, 26 bytes of text.
 
 ## The cases
 
