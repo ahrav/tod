@@ -1,6 +1,6 @@
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
-use tod_core::records::{Budget, Cost, Key, Note, NoteId, Spend};
+use tod_core::records::{Budget, Cost, Key, Note, NoteId, Scope, Spend};
 
 use super::projects::{Listed, MOST, admitted};
 use super::setup::Opened;
@@ -66,12 +66,12 @@ pub(super) fn write_locked(
         return Err(UNREAD.to_owned());
     };
     let now = records.now().map_err(|_| UNREAD)?;
-    let row = |id| match read(&Key::Spend(id))? {
-        None => Ok((Expect::Absent, Spend::new(id, scope.compartment, now))),
+    let spend_of = |scope: &Scope| match read(&Key::Spend(scope.id))? {
+        None => Ok((Expect::Absent, Spend::new(scope.id, scope.compartment, now))),
         Some((at, Record::Spend(row))) if row.compartment == scope.compartment => Ok((at, row)),
         Some(_) => Err(UNREAD),
     };
-    let (spend_at, mut spend) = row(id)?;
+    let (spend_at, mut spend) = spend_of(&scope)?;
     let wide = |cost: Cost| u128::from(cost.billionths());
     let held = spend.holds.iter().map(|hold| wide(hold.amount)).sum();
     let shares = listed.stored.iter();
@@ -85,14 +85,13 @@ pub(super) fn write_locked(
     refused(act, figure, [wide(spend.settled), held, shares])?;
     let was = was.billionths();
     if matches!(act, SpendAct::Share(..)) && figure > was {
-        let (spent, cap) = (row(root.id)?.1.sum(), root.budget.cap());
-        let over = |spent| shares + u128::from(figure) + wide(spent) > wide(cap) + u128::from(was);
-        if spent.is_none_or(over) {
-            let spent = spent.map(|spent| spent.billionths().to_string());
-            let spent = spent.unwrap_or_else(|| "out of range".to_owned());
+        let spent = spend_of(&root)?.1.sum().map(Cost::billionths);
+        let cap = root.budget.cap().billionths();
+        let shares = shares + u128::from(figure - was);
+        if spent.is_none_or(|spent| shares + u128::from(spent) > u128::from(cap)) {
+            let spent = spent.map_or_else(|| "out of range".to_owned(), |spent| spent.to_string());
             return Err(format!(
-                "the stored shares and the triage root's spend, {spent}, sum to more than its cap, {}",
-                cap.billionths()
+                "the stored shares and the triage root's spend, {spent}, sum to more than its cap, {cap}"
             ));
         }
     }

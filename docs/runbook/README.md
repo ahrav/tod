@@ -22,9 +22,10 @@ one procedure:
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
-  `healthy` and each call of that scope is denied. Where the service writes no report, ask `tod status`, beside a running
+  `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
-  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`: read its step 3.
+  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`: where a new share is meant, begin at
+  its step 1, and otherwise set `<share>` by its step 3.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other

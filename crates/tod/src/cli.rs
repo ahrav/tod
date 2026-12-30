@@ -33,6 +33,7 @@ pub enum SpendAct {
     /// The spend to carry, and the `<owner>/<name>` of the stored project whose row takes it. `None` names the triage
     /// root.
     Carry(u64, Option<String>),
+    /// The cap to set for the triage root.
     Cap(NonZeroU64),
     /// The cap to set, and the `<owner>/<name>` of the stored project whose `Scope` row takes it.
     Share(NonZeroU64, String),
@@ -246,12 +247,12 @@ fn spend(args: &[OsString]) -> Option<Line> {
     };
     let text = figure.to_str()?;
     let figure: u64 = text.parse().ok()?;
-    let own = |name: &OsString| name.to_str().filter(|name| named(name)).map(str::to_owned);
+    let project = |name: &OsString| name.to_str().filter(|name| named(name)).map(str::to_owned);
     let act = match (act.to_str()?, name) {
         ("carry", []) => SpendAct::Carry(figure, None),
-        ("carry", [name]) => SpendAct::Carry(figure, Some(own(name)?)),
+        ("carry", [name]) => SpendAct::Carry(figure, Some(project(name)?)),
         ("cap", []) => SpendAct::Cap(NonZeroU64::new(figure)?),
-        ("cap", [name]) => SpendAct::Share(NonZeroU64::new(figure)?, own(name)?),
+        ("cap", [name]) => SpendAct::Share(NonZeroU64::new(figure)?, project(name)?),
         _ => return None,
     };
     (figure.to_string() == text).then(|| Line::Spend(root.into(), act))

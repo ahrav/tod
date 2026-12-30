@@ -1343,11 +1343,12 @@ fn a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken() {
             }
             root
         };
-        for figure in 2..=CAP {
+        for figure in (2..=CAP).chain([u64::MAX - B.1]) {
             let gained = made(&[B]).gain(&[(A.0, figure), B]).0;
             let want =
                 gained.map_err(|text| text.replace("shares of TOD_PROJECTS", "stored shares"));
-            let raised = made(&[(A.0, 1), B]).says(&share(figure));
+            let (raised, puts) = made(&[(A.0, 1), B]).puts(&share(figure));
+            assert_eq!(puts, usize::from(raised.is_ok()), "{spent:?}: {figure}");
             assert_eq!(raised.map(drop), want, "{spent:?}: {figure}");
         }
     }
@@ -1377,7 +1378,8 @@ fn a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its
             assert_eq!((answer, still), want, "{method:?} {at}");
         }
     }
-    let moves: [(bool, fn(&InMemoryRecordStore, ScopeId)); 3] = [
+    type Moves = fn(&InMemoryRecordStore, ScopeId);
+    let moves: [(bool, Moves); 3] = [
         (false, |records, id| moved(records, &Key::Scope(id))),
         (true, |records, id| moved(records, &Key::Spend(id))),
         (false, |records, id| {

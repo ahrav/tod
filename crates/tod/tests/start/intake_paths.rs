@@ -2214,20 +2214,17 @@ fn a_project_at_its_share_comes_back_behind_the_cap_word_and_its_denied_task_is_
     let role = format!("none|{ALPHA}:{former} {BETA}:{beside}");
     let dir = service.case.root();
     let ran = support::spawn("projects::child", &role, dir, &support::LINE);
-    let differs = "in TOD_PROJECTS differs from the stored cap";
-    let line = format!("the share of {ALPHA} {differs}, {share}\n");
+    let line = format!("{ALPHA} in TOD_PROJECTS differs from the stored cap, {share}\n");
     let refused = String::from_utf8_lossy(&ran.stderr);
     assert_eq!(ran.status.code(), Some(1), "a start that names {former}");
     assert!(refused.ends_with(&line), "{refused}");
-    service.clock.advance(tod_core::verbs::LEASE_TERM_MS + 1);
     let place = service.case.layout().tod().join("agent/work");
     let place = place.join(denied.0.to_string());
     std::fs::remove_dir_all(place).expect("with no unit, a program's files stay on the host");
-    let quiet: Phase<'static> = Box::new(|_| {});
-    let counts = service.sessions(Some(&projects(share)), |_, own| own, vec![quiet]);
+    let counts = service.sessions(Some(&projects(share)), |_, own| own, vec![posts(&[])]);
     assert_eq!(counts, [1, 1, 1], "the denied task's session");
-    let done = [("new", "two"), ("new", "one")];
-    assert_eq!(verdicts(&service.lines()), pairs(&done));
+    let done = pairs(&[("new", "two"), ("new", "one")]);
+    assert_eq!(verdicts(&service.lines()), done);
     assert_eq!(task(), (denied.0, TaskState::Done, 0));
     own.budget = Budget::capped_at(Cost::from_billionths(share));
     assert_eq!(service.scope(&label(ALPHA)), own, "the share alone");
@@ -2240,7 +2237,7 @@ fn a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap
     service.served("fixed", BOTH, Vec::new());
     let (own, share) = (label(ALPHA), SHARES[0]);
     let act = |figure: u64| format!("cap {figure} {ALPHA}");
-    let line = |figure| share_line(&service, [0; 2], figure);
+    let line = |figure| share_line(&service, [20, HELD], figure);
     let writes = |was: u64, figure| {
         let text = format!("tod spend v1: cap from {was} to {figure}");
         let key = Key::Scope(service.scope(&own).id);
@@ -2252,16 +2249,19 @@ fn a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap
     };
     service.refuses("cap 5 acme/other", "the root holds no project of that name");
     planted(&service.records(), "triage", 20, &[3, 4]);
+    planted(&service.records(), &own, 20, &[3, 4]);
     service.repeats(&act(share), &line(share), share);
+    let held = tod::stores::lock(service.case.layout().data()).expect("the lease");
+    assert_eq!(service.says(&act(share - 1)).0, Some(3), "a held root");
+    drop(held);
     writes(share, share - 1);
     over(share, CAP);
-    let cap = CAP + 20 + HELD + 5;
+    let (cap, spent) = (CAP + 20 + HELD + 5, share + 9);
     assert_eq!(service.says(&format!("cap {cap}")).0, Some(0));
     over(share + 6, cap);
     writes(share - 1, share + 5);
-    let spent = share + 9;
     planted(&service.records(), &own, spent, &[]);
-    for figure in [share + 5, share + 6, spent - 1] {
+    for figure in [share + 5, spent - 1] {
         let below = "is below the stored spend with its reserved sum";
         let sums = format!("{spent} (settled {spent}, reserved 0)");
         service.refuses(&act(figure), &format!("the cap {figure} {below}, {sums}"));

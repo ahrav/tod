@@ -46,8 +46,9 @@ spend source=<label> scope=<scope id> settled_billionths=<n> reserved_billionths
 
 ## The refusals
 
-Each ends the word at status 1 with one line and writes nothing. They stand in this order, behind the failed reads of file
-666 and ahead of the comparison with the stored share, so an equal figure that fails the second is refused.
+Each ends the word at status 1 with one line and writes nothing. They stand in this order, each ahead of the comparison
+with the stored share, so an equal figure that fails the second is refused. The first stands behind the listing. The
+project's two rows and the clock are read ahead of the second, and the root's row ahead of the third.
 
 | | The line behind `tod spend: ` | Where |
 |---|---|---|
@@ -96,11 +97,9 @@ project with the same two figures meet too, and so do the caps of two projects. 
 
 ## Limits
 
-- **The figure is typed,** as for the other acts. Whoever owns the deployment names it. The word asks for no reason and its
-  note holds none.
+- **The figure is typed,** as for the other acts. The word asks for no reason and its note holds none.
 - **A share moves on a stopped root alone.** Over a running service the word ends at status 3, as each act does.
 - **No word takes a project out of a root,** and none lowers a spend.
-- **A start compares what it compared.** So a raise takes a stop, the word, the unit's new value and a start.
 - **A raise is judged at its own time.** The root's own spend can grow behind it, as behind a gain. So the root with its
   projects can pass the cap by at most the shares, as file 666 says.
 - **A copy laid later than the act lacks it,** as it lacks each cap and each carry said since the copy.
@@ -150,12 +149,17 @@ In "The note":
 - Old: "It is also a carry of the root and a carry of a project with the same two figures, since the id names no scope and the
   two share a compartment." New: it is also a cap of the root and one of a project, and the caps of two projects.
 
-In "The answer and the refusals":
+In "The answer and the refusals", whose table gains the third refusal above as its eighth row:
 
 - Old: "`was_billionths` is the former spend behind a carry and the former cap behind a cap." New: with a name it is the former
   share behind a cap.
-- Old: the row "`the root holds no project of that name`" with "a carry with a name". New: a cap with a name too. The table
-  gains the third refusal above, ahead of "`the text of the act's note was not stored`".
+- Old: the row "`the root holds no project of that name`" with "a carry with a name". New: a cap with a name too.
+- Old: "A failed read of the scope's two rows or of the clock, and a row in another compartment, stand behind the second and
+  the third line." New: the read of the root's row for a raise stands behind the second refusal of a share.
+- Old: "A refusal puts no record, the tenth aside, whose commit can stand. The last three can leave the note's text in the
+  blob store. So can the eighth, where the blob store's put gave an unknown outcome over a payload that it stored." New:
+  the two places are the eleventh, `the commit's outcome is unknown; tod status shows what stands`, and the ninth,
+  `the text of the act's note was not stored`. The new row leaves no text.
 
 In "Limits":
 
