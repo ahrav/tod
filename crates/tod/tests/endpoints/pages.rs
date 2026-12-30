@@ -502,3 +502,68 @@ fn a_read_beside_a_held_scan_waits_at_no_lock_of_the_table() {
     table.served.close();
     case.finish();
 }
+
+#[test]
+fn beside_seven_held_reads_a_further_read_is_503_with_no_store_call_and_a_post_is_served() {
+    const READS: usize = tod_listener_https::WORKERS - 1;
+    let case = Case::new("ep-pages-permits");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    let whole = served.exchange(&asked(""));
+    assert_eq!(status_line(&whole), "HTTP/1.1 200 OK");
+    let calls = served.calls.count();
+    let row_reads = served.calls.key.lock().expect("the row reads' lock");
+    let read = || {
+        let (address, client) = (served.address, served.client.clone());
+        std::thread::spawn(move || support::exchange(address, &client, &asked("")))
+    };
+    let held: Vec<_> = (0..READS).map(|_| read()).collect();
+    while served.calls.count() < calls + READS {
+        let ended = held.iter().any(std::thread::JoinHandle::is_finished);
+        assert!(!ended, "each of the seven reads is at work");
+        std::thread::yield_now();
+    }
+    for query in ["?limit=0", "?limit=0", "", ""] {
+        let answer = served.exchange(&asked(query));
+        assert_eq!(answer, support::UNAVAILABLE, "{query:?} past the seventh");
+    }
+    assert_eq!(served.calls.count(), calls + READS, "no store call");
+    let sent = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
+    assert_eq!(sent, ACCEPTED, "a post beside the seven");
+    let health = served.exchange(&get("/v1/health"));
+    assert_eq!(status_line(&health), "HTTP/1.1 200 OK");
+    drop(row_reads);
+    for read in held {
+        assert_eq!(read.join().expect("a held read"), whole);
+    }
+    assert_eq!(served.exchange(&asked("")), whole, "behind the seven");
+    served.close();
+    case.finish();
+}
+
+#[test]
+fn a_read_behind_eight_failed_or_panicking_reads_in_turn_is_served_whole() {
+    let case = Case::new("ep-pages-permits-back");
+    let served = Served::new(&case, &StoreClock::at(START), quiet());
+    append(&served, &numbered(0..1));
+    let whole = served.exchange(&asked(""));
+    assert_eq!(status_line(&whole), "HTTP/1.1 200 OK");
+    let panics = |calls: &Calls| {
+        let panics: CommitStop = Box::new(|| panic!("a planted panic"));
+        *calls.scanned.lock().expect("the hook") = Some(panics);
+    };
+    let ends: [(&str, fn(&Calls), &[u8]); 2] = [
+        ("a failed scan", Calls::fail_scan, support::UNAVAILABLE),
+        ("a scan that panics", panics, b""),
+    ];
+    for (row, arm, answer) in ends {
+        for turn in 1..=tod_listener_https::WORKERS {
+            arm(&served.calls);
+            served.turned.advance(10_000);
+            assert_eq!(served.exchange(&asked("")), answer, "{row}, read {turn}");
+        }
+        assert_eq!(served.exchange(&asked("")), whole, "behind {row}");
+    }
+    served.close();
+    case.finish();
+}

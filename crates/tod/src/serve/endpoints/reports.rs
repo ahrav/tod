@@ -5,12 +5,13 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
 use tod_core::records::{Key, TaskId, Timestamp};
-use tod_listener_https::{Answer, Code, Cutoff, Query, WorkerClock};
+use tod_listener_https::{Answer, Code, Cutoff, Query, WORKERS, WorkerClock};
 
 use super::{Endpoints, refused, unavailable};
 
@@ -32,6 +33,7 @@ pub struct Sink {
     /// `due` holds the earliest start of the next scan, and stays locked while a scan runs.
     due: Mutex<Option<Instant>>,
     costs: Mutex<Option<Arc<Costs>>>,
+    at_work: AtomicUsize,
 }
 
 struct Costs {
@@ -52,6 +54,7 @@ impl Sink {
             counted: Mutex::default(),
             due: Mutex::default(),
             costs: Mutex::default(),
+            at_work: AtomicUsize::default(),
         }
     }
 }
@@ -64,12 +67,31 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The per-sink read limit reserves one listener worker for other requests.
+const READS: usize = WORKERS - 1;
+const _: () = assert!(READS > 0);
+
+struct Permit<'a>(&'a AtomicUsize);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn permit(at_work: &AtomicUsize) -> Option<Permit<'_>> {
+    let one_more = |held| (held < READS).then_some(held + 1);
+    let taken = at_work.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
+    taken.ok().map(|_| Permit(at_work))
+}
+
 #[must_use]
 pub(super) fn answer(endpoints: &Endpoints, query: Query) -> Answer {
     page(&endpoints.sink, query, &*endpoints.ports.record_store).unwrap_or_else(unavailable)
 }
 
 fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
+    let _permit = permit(&sink.at_work)?;
     let file = opened(sink)?;
     let (limit, offset) = (query.limit.unwrap_or(LINES), query.offset.unwrap_or(0));
     if !(1..=MOST).contains(&limit) {
