@@ -380,6 +380,30 @@ mod comparison {
     }
 
     #[test]
+    fn each_rule_of_a_part_is_judged_on_a_holdout_part() {
+        let ahead = read(&development().files(), None).expect("a sound part");
+        let sound = holdout().files();
+        let judged = |files: &Files, word| refused(beside(files, &ahead, &freeze(files)), word);
+        for path in ["evidence/hold-0007.txt", "cases/README.md", "notes.txt"] {
+            let mut files = sound.clone();
+            files.insert(path.to_owned(), Vec::new());
+            assert_eq!(judged(&files, "stray"), path);
+        }
+        judged(&respelled(&sound, LABELS, "left\":0", "left\":1"), "moved");
+        let more = r#",{"case":"x","first":false,"repeat_ok":false,"made":null}],"v""#;
+        for (word, path, from, to) in [
+            ("evidence", "evidence/hold-0001.txt", "tod-sim", " tod-sim"),
+            ("case", "cases/hold-0001.json", "\"v\":1}", "\"v\":1} "),
+            ("events", LABELS, "],\"v\"", more),
+            ("form", LABELS, "\"f5\"", "\"f+3\""),
+        ] {
+            judged(&relisted(respelled(&sound, path, from, to)), word);
+        }
+        let to = json!([window(1_020, 1_030), window(1_090, 1_100)]);
+        judged(&holdout().with("/manifest/quiet", to).files(), "no-windows");
+    }
+
+    #[test]
     #[ignore = "writes cases/ and manifest.json into the directory that TOD_COMPARISON_PART names"]
     fn the_derived_files() {
         let root = env::var_os("TOD_COMPARISON_PART").expect("TOD_COMPARISON_PART names a part");
