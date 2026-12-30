@@ -1076,7 +1076,9 @@ fn word_lines(service: &Service, word: &str) -> (Option<i32>, Vec<String>, Strin
     let ran = support::ran_with(command, word, "");
     let out = String::from_utf8(ran.stdout).expect("UTF-8");
     let err = String::from_utf8(ran.stderr).expect("UTF-8");
-    let lines = out.lines().map(str::to_owned).collect();
+    let lines: Vec<_> = out.lines().map(str::to_owned).collect();
+    let ended = lines.iter().flat_map(|line| [line.as_str(), "\n"]);
+    assert_eq!(out, ended.collect::<String>());
     (ran.status.code(), lines, err)
 }
 
