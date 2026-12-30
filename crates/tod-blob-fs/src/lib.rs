@@ -150,7 +150,7 @@
 //! An index word marks a log copy awaiting sync. The handle that set the word clears it after syncing the copy.
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
 //! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `index(entry)` returns `Ok(Some(_))`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
-//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `clear()` returns `false`, or `is_long` reports at least `LONG` uncopied WAL frames.
+//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `clear()` returns `false`, or `is_long` returns `true`.
 //! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!

@@ -1407,7 +1407,7 @@ fn asked(context: AuthContext<'_>) -> Authorization {
 }
 
 #[test]
-fn a_close_whose_reading_fails_runs_the_landed_pass() {
+fn a_close_whose_reading_fails_leaves_the_log() {
     let mut case = Case::long("close_unread");
     case.hook(answered(
         Authorization::Deny,
@@ -1415,8 +1415,9 @@ fn a_close_whose_reading_fails_runs_the_landed_pass() {
         Some("NOOP"),
         0,
     ));
+    let laid = bytes(&case.main);
     drop(case.store.take());
-    assert!(!sidecar(&case.main, "-wal").exists(), "the log leaves");
+    assert!(bytes(&case.main) == laid, "behind the close");
     case.reads_all();
 }
 
@@ -2088,6 +2089,42 @@ fn past_the_bound_the_rounds_behind_a_first_use_run_in_slices_until_a_short_one_
     assert!(case.stand().log < bound / 4 * 7, "under the longer cut");
     assert_eq!(case.ran(100), [main_synced(false), cut()]);
     assert!(case.stand().log < bound, "the pass cuts the log");
+    case.reads_all();
+}
+
+#[test]
+fn a_round_whose_count_fails_keeps_the_longer_cut() {
+    let (mut case, bound) = Case::used("cut_uncounted", 3_000_000, &[]);
+    assert!(copies(&case.ran(100)), "the first copy");
+    let mut passes = full(&case.main);
+    case.hook(move |context: AuthContext<'_>| {
+        let counts = AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("NOOP"),
+        };
+        if context.action == counts && MAIN.with_borrow(|main| Stand::of(main)).word == 1 {
+            return Authorization::Deny;
+        }
+        passes(context)
+    });
+    for round in 0..2 {
+        let mark = case.stand().mark;
+        let mut ran = case.ran(600_000);
+        while case.stand().mark == mark {
+            assert!(slices(&ran), "round {round}: {ran:?}");
+            ran = case.ran(100);
+        }
+        let next = i64::from(case.stand().mark - mark);
+        assert!(
+            (AGAIN..LONG).contains(&next),
+            "round {round}: {next} frames"
+        );
+    }
+    let copied = case.stand();
+    assert!(copied.unsynced(), "{copied:?}");
+    assert!((bound..bound / 4 * 7).contains(&copied.log), "{copied:?}");
+    let ran = case.ran(100);
+    assert!(slices(&ran), "no pass at the bound: {ran:?}");
     case.reads_all();
 }
 

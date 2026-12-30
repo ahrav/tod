@@ -381,7 +381,7 @@ fn copy(
 }
 
 pub(crate) fn is_long(connection: &Connection) -> bool {
-    matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark >= LONG)
+    !matches!(answer(connection, NOOP), Ok((0, frames, mark)) if frames - mark < LONG)
 }
 
 pub(crate) fn busy_class(error: &rusqlite::Error) -> bool {
