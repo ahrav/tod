@@ -239,7 +239,7 @@ fn child() {
                 connection
                     .execute("DELETE FROM meta", [])
                     .expect("the meta row is deleted");
-                kept.push((connection, filled()));
+                kept.push((connection, filled(tod_listener_https::WORKERS)));
                 armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 Woke::Again
             });
@@ -247,14 +247,14 @@ fn child() {
                 if let Stop::Cleared = stop
                     && cleared.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    println!("\n@cleared full={}", full());
+                    println!("\n@cleared full={}", full(tod_listener_https::WORKERS));
                 }
             });
             (dir.clone(), stops)
         }
         #[cfg(target_os = "linux")]
         "fault behind a full settle" => {
-            let held = Mutex::new((0_u8, None, Vec::new()));
+            let held = Mutex::new((0_u8, None, Vec::new(), 0));
             let stops = support::stops(move |stop| {
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
                 match stop {
@@ -271,18 +271,17 @@ fn child() {
                                 .execute("DELETE FROM meta", [])
                                 .expect("the meta row is deleted");
                             held.1 = Some(connection);
-                            held.2 = filled();
+                            let bound = usize::from(!support::listeners().is_empty());
+                            held.3 = bound * tod_listener_https::WORKERS;
+                            held.2 = filled(held.3);
                         }
                         if held.0 >= 2 {
-                            println!("\n@cleared full={}", full());
+                            println!("\n@cleared full={}", full(held.3));
                         }
                     }
                     Stop::Written(_) if held.0 >= 2 => {
-                        let taken = held.2.len();
-                        while let Ok(file) = std::fs::File::open("/dev/null") {
-                            held.2.push(file);
-                        }
-                        println!("\n@written free={}", held.2.len() - taken);
+                        let free = unlinked().cast_signed() - held.3.cast_signed();
+                        println!("\n@written free={free}");
                     }
                     _ => {}
                 }
@@ -299,14 +298,14 @@ fn child() {
                 let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
                     Stop::Cleared if filled == Some(false) => {
-                        println!("\n@cleared full={}", full())
+                        println!("\n@cleared full={}", full(0))
                     }
                     Stop::Written(Status::Healthy) => {
                         let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());
                         println!("\n@freed {count}");
                     }
                     Stop::Stepped(_) if filled == Some(true) => {
-                        println!("\n@stepped full={}", full())
+                        println!("\n@stepped full={}", full(tod_listener_https::WORKERS))
                     }
                     _ => {}
                 }
@@ -314,7 +313,7 @@ fn child() {
             store_clock = Some(Arc::new(move || {
                 let mut held = full_table.lock().unwrap_or_else(PoisonError::into_inner);
                 if held.is_none() && !support::listeners().is_empty() {
-                    *held = Some(filled());
+                    *held = Some(filled(0));
                 }
                 drop(held);
                 read()
@@ -357,7 +356,10 @@ fn child() {
                 Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
                     let set = setrlimit(7, &[0, limit[1]]) == 0;
                     lowered.store(set, std::sync::atomic::Ordering::SeqCst);
-                    println!("\n@cleared full={}", full());
+                    // If `setrlimit` succeeds, the zero soft descriptor limit blocks `open` even when a descriptor
+                    // number is free. `full` measures descriptor occupancy through links in `/proc/self/fd`.
+                    let refused = std::fs::File::open("/dev/null").is_err();
+                    println!("\n@cleared full={refused}");
                 }
                 Stop::Written(status) if cleared.load(std::sync::atomic::Ordering::SeqCst) == 2 => {
                     let set = setrlimit(7, &limit) == 0;
@@ -537,7 +539,7 @@ fn child() {
     };
     #[cfg(target_os = "linux")]
     let before = (role == "bind").then(stderr_handles);
-    let _full = (role == "no user").then(filled);
+    let _full = (role == "no user").then(|| filled(0));
     let status = tod::serve::entry(words, &root, host, references, &client, Default::default());
     #[cfg(target_os = "linux")]
     if before.is_some_and(|before| stderr_handles() != before) {
@@ -555,17 +557,34 @@ fn held() {
         .expect("the parent closes its input");
 }
 
-fn filled() -> Vec<std::fs::File> {
+const TABLE: usize = 256;
+
+fn filled(workers: usize) -> Vec<std::fs::File> {
     let mut full = Vec::new();
     while let Ok(file) = std::fs::File::open("/dev/null") {
         full.push(file);
     }
+    // A worker retrying `accept` can claim a descriptor slot released by `full.truncate`.
+    let starved = workers.saturating_sub(unlinked());
+    full.truncate(full.len() - starved);
     assert!(!full.is_empty(), "the table took a descriptor");
+    let start = std::time::Instant::now();
+    while std::fs::File::open("/dev/null").is_ok() {
+        let count = unlinked();
+        let inside = start.elapsed() < support::DEADLINE / 2;
+        assert!(inside, "{count} unlinked numbers for {workers} workers");
+    }
+    assert_eq!(unlinked(), workers, "unlinked numbers at the fill");
     full
 }
 
-fn full() -> bool {
-    std::fs::File::open("/dev/null").is_err()
+fn unlinked() -> usize {
+    let gone = |number: &usize| std::fs::read_link(format!("/proc/self/fd/{number}")).is_err();
+    (0..TABLE).filter(gone).count()
+}
+
+fn full(workers: usize) -> bool {
+    unlinked() <= workers
 }
 
 /// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
@@ -573,7 +592,8 @@ fn full() -> bool {
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
     limited
-        .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+        .arg("-c")
+        .arg(format!("ulimit -n {TABLE} && exec \"$0\" \"$@\""))
         .arg(command.get_program())
         .args(command.get_args());
     for (name, value) in command.get_envs() {
