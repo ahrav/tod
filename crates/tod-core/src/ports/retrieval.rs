@@ -1042,6 +1042,9 @@ impl<'a> Play<'a> {
 
     fn call(&mut self, step: &fixture::Step) -> Call {
         self.calls += 1;
+        if self.calls > u128::from(u32::MAX) {
+            panic!("the playback's request ids hold no further call");
+        }
         let now = self.factory.now().as_millis();
         let deadline = match step.deadline {
             Some(fixture::Deadline::Past) => now
@@ -1049,7 +1052,7 @@ impl<'a> Play<'a> {
                 .expect("the factory's clock reads past 0"),
             None => now.saturating_add(DEADLINE_MS),
         };
-        let draw = (u128::from(self.place) << 32) | self.calls;
+        let draw = (u128::from(self.place) << 32) + self.calls;
         let id = CorrelationId::mint(Timestamp::from_millis(0), draw)
             .expect("time 0 lies inside the id range");
         Call {
@@ -2594,21 +2597,20 @@ mod tests {
         let set = playback_set(serde_json::json!([{"id":"b"}]));
         let tokens = set.tokens();
         let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
-        play.calls = u128::from(u32::MAX);
+        play.calls = u128::from(u32::MAX - 1);
         let id = play.call(set.steps().next().unwrap()).id;
-        assert_eq!(u128::from_be_bytes(id.to_bytes()), 1 << 32);
+        let draw = u128::from_be_bytes(id.to_bytes());
+        assert_eq!(draw, (1 << 32) | u128::from(u32::MAX));
     }
 
     #[test]
-    #[ignore = "case 1 reuses its first request id at call 2^32 + 1"]
+    #[should_panic(expected = "the playback's request ids hold no further call")]
     fn playback_uses_each_request_id_once_even_after_the_call_ordinal_reaches_bit_32() {
         let set = playback_set(serde_json::json!([{"id":"b"}]));
         let tokens = set.tokens();
         let mut play = super::Play::new(&PlaybackPort, &set, &tokens, BTreeSet::new(), 1, "case");
-        let step = set.steps().next().unwrap();
-        let first = play.call(step).id;
-        play.calls = 1 << 32;
-        assert_ne!(play.call(step).id, first);
+        play.calls = u128::from(u32::MAX);
+        play.call(set.steps().next().unwrap());
     }
 
     #[test]

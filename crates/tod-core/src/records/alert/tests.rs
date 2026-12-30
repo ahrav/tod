@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
     AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, FencingToken, GoalVersion, Key,
-    NoteId, SchemaVersion, Scope, ScopeId, ScopeState, SourceId, TaskId, Timestamp,
+    NoteId, OperationId, SchemaVersion, Scope, ScopeId, ScopeState, SourceId, TaskId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -314,4 +314,49 @@ fn a_restart_alert_s_frame_is_the_written_bytes() {
     assert_ne!(later, id(&alert), "a later stand takes another id");
     let other = id(&restart(TaskId::from_bytes([0x5b; 16]), PAUSED, token));
     assert_ne!(other, id(&alert), "another task takes another id");
+}
+
+fn unheld(task: u8, onset: u64, operation: u8) -> Alert {
+    Alert::OperationUnheld {
+        task: TaskId::from_bytes([task; 16]),
+        onset: at(onset),
+        operation: OperationId::from_bytes([operation; 32]),
+    }
+}
+
+#[test]
+fn an_unheld_operation_s_alert_keeps_its_code_its_text_its_id_and_its_note() {
+    let (alert, text) = (unheld(0x5a, ONSET, 0xa5), "tod alert v1: operation unheld");
+    let kind = AlertKind::OperationUnheld;
+    assert_eq!((kind.code(), kind.text()), (6, text));
+    assert_eq!((alert.kind(), alert.text()), (kind, text));
+    assert_eq!(alert.onset(), at(ONSET));
+    assert_eq!(hex(id(&alert)), "018bcfe65260c9b642de62dfa02a5722");
+    for other in [unheld(0x5b, ONSET, 0xa5), unheld(0x5a, ONSET, 0xa6)] {
+        assert_ne!(id(&other), id(&alert), "{other:?}");
+    }
+    assert_eq!(unheld(0x5a, LAST_MILLI + 1, 0xa5).id(), None);
+    let scope = ScopeId::mint(at(1), 1).unwrap();
+    let compartment = CompartmentId::of(ScopeId::mint(at(1), 2).unwrap());
+    let note = alert.note(scope, compartment, at(7)).unwrap();
+    assert_eq!(note.id, id(&alert));
+    assert_eq!(note.body, ContentHash::of(text.as_bytes()));
+    assert_eq!(note.sources, [Key::Task(TaskId::from_bytes([0x5a; 16]))]);
+    assert!(note.subjects.is_empty());
+    assert_eq!(
+        (note.scope, note.compartment, note.created_at),
+        (scope, compartment, at(7))
+    );
+}
+
+#[test]
+fn an_unheld_operation_s_frame_is_the_written_bytes() {
+    let mut frame = vec![0x01];
+    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x06]);
+    frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x03]);
+    frame.extend_from_slice(&[0x5a; 16]);
+    frame.extend_from_slice(&[32, 0, 0, 0, 0, 0, 0, 0]);
+    frame.extend_from_slice(&[0xa5; 32]);
+    let bytes = id(&unheld(0x5a, ONSET, 0xa5)).to_bytes();
+    assert_eq!(bytes[6..], draw_of(&frame));
 }

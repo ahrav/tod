@@ -1,10 +1,11 @@
 //! `reserve_spend` holds an amount against a scope's cap for a request in flight, and `settle_spend` replaces
 //! that hold by the request's charge.
 
+use tod_core::ports::model_access::ModelFault;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, RunId, Scope, ScopeId,
-    Settle, Spend, Task, TaskId, TaskState, TraceEntry,
+    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, PayloadRef, RunId, Scope,
+    ScopeId, Settle, Spend, Task, TaskId, TaskState, TraceEntry, TraceId,
 };
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::Lease;
@@ -19,6 +20,23 @@ pub(crate) enum Settlement<'a> {
     Correlation(CorrelationId),
     Reserved(&'a Hold),
     Dead(&'a Hold, &'a Lease),
+}
+
+/// `Unended` holds the `TraceLabel::Request` entry of a call whose hold is at the bound and for which `dead_charge`
+/// read no entry under any label in `ENDS`. The `TraceLabel::Request` entry and its owner task share the settled row's
+/// `scope`, and the `TraceLabel::Request` entry has the owner task's `compartment`.
+enum Judged {
+    Charged(Cost),
+    Unended(Box<TraceEntry>),
+}
+
+/// `version` is the store version of the `scope` row that the caller read.
+pub(crate) fn budget_alert(scope: &Scope, version: u64) -> Alert {
+    Alert::Budget {
+        scope: scope.id,
+        onset: scope.created_at,
+        version,
+    }
 }
 
 /// `dead_charge` treats a hold as having reached the bound when its age on the record store's clock is at least
@@ -127,11 +145,7 @@ impl Kernel {
                     KernelError::OutOfRange
                 }
                 Admit::OverCap => {
-                    let alert = Alert::Budget {
-                        scope: scope.id,
-                        onset: scope.created_at,
-                        version: vs,
-                    };
+                    let alert = budget_alert(&scope, vs);
                     match alert.note(scope.scope, scope.compartment, now) {
                         None => KernelError::OutOfRange,
                         Some(note) if self.load::<Note>(&Key::Note(note.id))?.is_some() => DENIED,
@@ -245,24 +259,64 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            let charge = match self.dead_charge(task.id, run, &hold) {
+            let judged = match self.dead_charge(task.scope, task.id, run, &hold) {
                 Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
                 judged => judged?,
             };
-            if let Some(charge) = charge {
-                self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
+            match judged {
+                Some(Judged::Unended(request)) => {
+                    self.settle_unended(task.scope, &hold, lease, &request)?;
+                }
+                Some(Judged::Charged(charge)) => {
+                    self.settle_applied(task.scope, Settlement::Dead(&hold, lease), charge)?;
+                }
+                None => {}
             }
         }
         Ok(())
     }
 
-    /// `None` leaves the hold reserved; `Some(charge)` gives the amount to settle.
+    /// `settle_unended` commits the settlement of `hold` at `hold.amount` and the `ModelFault::Unknown` trace entry for
+    /// `request` atomically. The entry's one input is `Key::TraceEntry(request.id)`. Where `settled_row` returns `None`,
+    /// `settle_unended` returns `Ok(())` and skips the commit. See
+    /// `docs/decisions/665-tod-status-prints-each-scope-s-spend-and-a-dead-call-s-charg.md`.
+    fn settle_unended(
+        &self,
+        scope: ScopeId,
+        hold: &Hold,
+        lease: &Lease,
+        request: &TraceEntry,
+    ) -> Result<(), KernelError> {
+        let dead = Settlement::Dead(hold, lease);
+        self.attempt(|| {
+            let Some(row) = self.settled_row(scope, &dead, hold.amount)? else {
+                return Ok(Plan::Done(()));
+            };
+            let word = ModelFault::Unknown.as_str().as_bytes();
+            let stored = self.ports.blob_store.put(request.compartment, word);
+            let stored = stored.map_err(unavailable)?;
+            let entry = TraceEntry {
+                id: self.mint(TraceId::mint)?,
+                kind: TraceLabel::Fault.kind(),
+                payload_ref: PayloadRef::Stored(stored),
+                cost: hold.amount,
+                inputs: vec![Key::TraceEntry(request.id)],
+                created_at: self.now()?,
+                ..request.clone()
+            };
+            let put = row.put(Record::TraceEntry(entry), Expect::Absent);
+            Ok(Plan::Commit(put, ()))
+        })
+    }
+
+    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
     fn dead_charge(
         &self,
+        scope: ScopeId,
         task: TaskId,
         starting: RunId,
         hold: &Hold,
-    ) -> Result<Option<Cost>, KernelError> {
+    ) -> Result<Option<Judged>, KernelError> {
         let Some((run, position)) = hold.call.filter(|(run, _)| *run != starting) else {
             return Ok(None);
         };
@@ -285,14 +339,22 @@ impl Kernel {
             return Ok(None);
         }
         let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
-        if entry(TraceLabel::Request)?.is_none() {
-            return Ok(Some(Cost::from_billionths(0)));
-        }
+        let Some(request) = entry(TraceLabel::Request)? else {
+            return Ok(Some(Judged::Charged(Cost::from_billionths(0))));
+        };
         for label in ENDS {
             if let Some(end) = entry(label)? {
-                return Ok(Some(end.cost.min(hold.amount)));
+                return Ok(Some(Judged::Charged(end.cost.min(hold.amount))));
             }
         }
-        Ok(at_bound.then_some(hold.amount))
+        let placed = owner.scope == scope
+            && request.scope == scope
+            && request.compartment == owner.compartment;
+        let unended = if placed {
+            Judged::Unended(Box::new(request))
+        } else {
+            Judged::Charged(hold.amount)
+        };
+        Ok(at_bound.then_some(unended))
     }
 }

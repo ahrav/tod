@@ -313,7 +313,7 @@ impl Intake for Counted<InMemoryIntake> {
     }
 
     fn last(&self, source: &SourceId) -> Result<Position, PortError> {
-        self.inner.last(source)
+        self.count().last(source)
     }
 }
 
@@ -710,6 +710,16 @@ fn fleet(
     held.extend(cursors.iter().cloned().map(Record::SourceCursor));
     put(records, held);
     (at, cursors)
+}
+
+#[test]
+fn the_counting_intake_counts_each_call_of_last() {
+    let memory = Memory::new(Timestamp::from_millis(HOUR));
+    let intake = memory.ports(memory.records.worker()).intake;
+    for calls in 1..=2 {
+        intake.last(&SourceId::new("counted").unwrap()).unwrap();
+        assert_eq!(memory.unused(), [0, 0, calls, 0]);
+    }
 }
 
 mod acceptance {

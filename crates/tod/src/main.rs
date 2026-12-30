@@ -17,7 +17,7 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{account::Account, across, replace, status, wire};
+use tod::serve::{account::Account, across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -159,14 +159,25 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::ReplaceSpool(root)) => {
-            let command = Command::Status { root };
+        Ok(ref line @ (Line::ReplaceSpool(ref root) | Line::Spend(ref root, _))) => {
+            let (word, act) = match line {
+                Line::Spend(_, act) => ("spend", Some(act)),
+                Line::ReplaceSpool(_) => ("replace-spool", None),
+                _ => unreachable!("the arm takes these two words"),
+            };
+            let command = Command::Status { root: root.clone() };
             let failed = |text: String| (Exit::Failed, text);
             let answer = match leased(&command) {
                 Ok(Leased::Served(opened)) => {
-                    let now = tod_store_sqlite::system_clock();
-                    let exchange = tod_host_os::exchange::names;
-                    replace::replace(command.root(), opened, now, exchange).map_err(failed)
+                    let done = match act {
+                        Some(act) => spend::write(opened, act),
+                        None => {
+                            let now = tod_store_sqlite::system_clock();
+                            let exchange = tod_host_os::exchange::names;
+                            replace::replace(command.root(), opened, now, exchange)
+                        }
+                    };
+                    done.map_err(failed)
                 }
                 Ok(Leased::Stores(..)) => {
                     let text = "the root is no data directory of a service";
@@ -193,7 +204,7 @@ fn main() -> ExitCode {
                 Ok(()) => Exit::Ran,
                 Err((exit, text)) => {
                     let text = text.replace('\r', "\\r").replace('\n', "\\n");
-                    let _ = err.write_all(format!("tod replace-spool: {text}\n").as_bytes());
+                    let _ = err.write_all(format!("tod {word}: {text}\n").as_bytes());
                     exit
                 }
             }
@@ -476,9 +487,9 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
         _ => None,
     };
-    let across = across.transpose().map_err(|reason| unjudged(&reason))?;
-    let refusal = across.as_ref().and_then(across::Found::refusal);
-    let accounted = account.zip(across.as_ref()).filter(|_| refusal.is_none());
+    let found = across.as_ref().and_then(|read| read.as_ref().ok());
+    let refusal = found.and_then(across::Found::refusal);
+    let accounted = account.zip(found).filter(|_| refusal.is_none());
     let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
     let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
@@ -491,6 +502,7 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
+        let across = across.map_err(|reason| unjudged(&reason))?;
         if let Some(refusal) = refusal {
             return Err(failed(refusal));
         }
