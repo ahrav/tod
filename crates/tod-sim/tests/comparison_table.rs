@@ -1354,7 +1354,7 @@ tod-record {"event":"dev-0003","decision":"quiet","with":null,"cause":null,"elap
         let capped = text.replace(r#""capped":false"#, r#""capped":true"#);
         assert_eq!(printed(&dev, &document, &root, true), Ok(capped));
         for (absent, loose, state, whole) in [
-            ("dev-0041", "", Done, true),
+            ("", "dev-0041", Done, true),
             ("dev-0041", "", Cancelled, true),
             ("dev-0044", "", Done, false),
             ("dev-0041", "dev-0044", Done, false),

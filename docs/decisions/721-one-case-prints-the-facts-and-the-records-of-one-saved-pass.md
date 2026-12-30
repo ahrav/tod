@@ -83,3 +83,4 @@ the cause that the agent wrote. A line end in a cause prints as an escape of its
 - The case opens the stores of `data`, which can write there, so it is handed a copy.
 - `completed` is `false` too for a pass in which one event got no answer by its stop time, since that event's task stays open.
   It tells a pass that broke off from a whole one, and it does not tell why.
+- `completed` is `true` where an event's task was cancelled ahead of its answer, and the record of that event reads `none`.
