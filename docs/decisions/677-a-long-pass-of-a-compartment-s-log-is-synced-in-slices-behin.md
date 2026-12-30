@@ -24,7 +24,10 @@ read* is the transaction of a second connection that holds the log's end, and *a
    runs no checkpoint, begins the read. Ahead of that connection's open and again behind its read, the file at the main
    file's name is compared with the handle's own by device and inode, at every round. The word is written as 1 and read back.
    The handle's connection then goes to `synchronous=OFF`, runs the pass function of entry 292 with the full statement, not
-   patient, and goes back to its level, which is read back. The pass copies every frame or none.
+   patient, and goes back to its level, which is read back. The pass copies every frame or none. An interrupt from another
+   thread inside the engine's copy loop counts no frame and has written pages of the main file (`sqlite3.c` 69262, 69291).
+   No frame is given up by it: the log keeps every frame above the mark, and the mark reaches the log's end only by a pass
+   with its own sync or by a copy under the word.
    - Held back, with the mark in the index as it read ahead of the copy: no frame came to count as copied. The word is
      cleared, the read ends and the put answers `Ok`.
    - The answer alone does not say so. An interrupt from a caller's progress handler behind the statement's row, or a busy
@@ -52,7 +55,8 @@ read* is the transaction of a second connection that holds the log's end, and *a
 5. **No frame is given up ahead of the sync that covers it.** While the read stands, no commit starts the log anew. The
    truncating pass at the bound and each close of the handle's connection first sync the main file, clear the word and
    end the read. Every close runs that step, since a handle cannot tell that its connection is the file's last.
-6. **A first use that finds the word set** gives up nothing and writes nothing. It answers `Unavailable` with the detail
+6. **A first use that finds the word set** gives up nothing. It changes no byte of the main file and of the log, and in
+   the index nothing but the engine's own locks and read marks. It answers `Unavailable` with the detail
    of a held first use, `empty the compartment's log failed: busy error, code 5`, and leaves the handle usable and its
    close with no checkpoint. The index of a killed process lives on where another process has the file open, and its mark
    counts every frame of the copy. A sync there would prove nothing, since the system reports a failed write once, to a
@@ -70,6 +74,13 @@ read* is the transaction of a second connection that holds the log's end, and *a
    A word that does not read beside a log that holds bytes ends the first use as an index that does not read ends it: the
    refusal of `compare the log with the engine's index`, with the quarantine, ahead of any write. The close's checkpoint is
    held off ahead of the step's first statement. Beside an empty log the word is not read.
+   Over a sound log a start or a status word meets that refusal by the compare step only beside another process that holds
+   the index file open, with the engine's shared lock on its byte 128, and no other file of the compartment. With no such
+   lock the open makes the index anew from the log. A connection of the engine in another process is met earlier, by the
+   lease of the start's step (`no sole lease stood on <file> or its log`), with no file changed.
+   For a reader of a stopped root: a compartment's file that is opened with the engine's own program gets its index anew
+   and, at that program's close, every frame copied and the log and the index removed, so a root that is to be kept as it
+   was found is read on a copy.
 7. **Failures.** A copy, a range or a sync of the file that fails, a failed write that the question of rule 3 finds, a held
    or busy answer of a copy over a mark that moved, a level that does not read back and a word that does not clear each
    quarantine the handle at the step `copy the compartment's log`. The put answers `OutcomeUnknown` behind a commit and
@@ -192,8 +203,10 @@ stands there.
 - The pass at the bound and a close each sync the main file with the word at 1, and the engine's call finds it at 0.
 - Behind a put whose COMMIT is refused the close still syncs the copy and clears the word first: at that put where its
   ROLLBACK is refused too, and else at the handle's end.
-- A first use over the word answers `Unavailable` and changes no byte of the three files. It does so beside a peer that
-  outlived the setter, behind a failed range, and on a connection adopted beside an empty log.
+- A first use over the word answers `Unavailable` and changes no byte of the main file and of the log, and in the index
+  nothing but the engine's own locks and read marks. It does so beside a peer that outlived the setter, behind a failed
+  range, and on a connection adopted beside an empty log. The peer's read has set the marks by then, so the case finds every
+  byte of the three files as it was.
 - A handle refused over the word begins no transaction. Behind the setter's sync it reads, and its close copies again.
 - A held copy writes no page, behind a reader and beside a sibling of a shared cache, and a `NoSync` store makes none.
 - A failure of a range, of the sync at a slice, of the sync and of the clearing at the bound, of the copy, of the level's
@@ -272,6 +285,28 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
   to such a build a start of this one alone does not clear the word. The start itself reads one payload in the compartment of
   the intake's root scope, and of triage's where the root holds one. Any other compartment's file opens at its first put or
   get. The word reads 0 behind a first use of each compartment whose log holds bytes.
+  One status word of this build (`tod status`) that ended at status 0 clears an earlier build's refusal by `index` for each
+  compartment that the root registers. A file of a compartment that no registration names is opened by no status word and,
+  by itself, by no start, so its word stays, and an earlier build, which reads every file of the directory, still refuses
+  it. The store's own compartment is one of them. A later put or get there clears its word, as the alert of a `tod pause`
+  over a store that is not paused does.
+- **A short index that another process holds.** On a root that lost power inside a slice a compartment's index can be
+  shorter than the 136 bytes that hold the word. With no lock on it the next open makes it anew, and no frame is lost. Where
+  another process holds the engine's shared lock on that index, and no other file of the compartment, the engine keeps the
+  index and lengthens it with zeros (`sqlite3.c` 45532, 45836). An index of 100 to 132 bytes then holds a count and a word
+  of 0.
+  - With frames in the log behind the copy, a status word of any build ends at the set of the engine's synchronous level
+    (`other error, code 1`). From there each build refuses the root by `index` where the volume lacks pages of the copy,
+    although the log holds every frame. The way out: end that process, take that compartment's index file away and run the
+    status word again. Not without that earlier end: under a plain refusal by `index` a removed index hides a pass that the
+    volume lost.
+  - With no frame behind the copy, the status word ends at status 0 instead, and its first use empties the log by that
+    count. The pages that the volume lacks are then lost, and a whole copy is the way back. In the run the next status word
+    was refused by `cover`.
+
+  Both were read at 100 and at 132 bytes on files laid by hand, with the status word of this build and with that of its base.
+  The engine itself gives the index 3 bytes or a multiple of 4,096 (`sqlite3.c` 45556, 45836). Whether a volume leaves
+  another length was not read.
 - **The stop.** Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the
   earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once. Where frames were committed
   behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file.
@@ -321,6 +356,14 @@ holds bytes is refused where the word does not read, by rule 6. Admitted are:
 - Two readings of the issue: from half on the pass behind a round's last slice takes the truncating statement; and a handle
   that failed keeps the word and the log of the compartment whose sync failed, while its other compartments close as before.
 
+The panel ruled on 30 December 2026 on the form as fixed behind round 1 of the review, and admitted it. A held or busy
+answer of a copy is taken as nothing copied only where the index's mark says so too, by rule 2. A first use beside a log
+that holds bytes is refused where the word does not read, by rule 6.
+
+Round 2 of the review changed the form behind that ruling in three points: the question for a failed write ahead of each
+commit and behind each read while a copy stands unsynced, by rule 3; the `get` that is refused behind such a failure, by
+rule 7; and the second reading of the word, by rule 6. These three points are before the panel, and a later step writes its
+ruling here.
+
 The truncating statement of rule 4 and the quarantine behind a word that does not clear, in rule 7, are this entry's own:
-issue 677 states neither. So are the question of rule 3 and the second reading of the word in rule 6, which came behind
-that ruling.
+issue 677 states neither. The three points of round 2 are this entry's own too.
