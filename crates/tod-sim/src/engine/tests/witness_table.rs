@@ -634,6 +634,11 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                 let Record::Task(mut held) = row.record().clone() else {
                     panic!("a task under the task's key");
                 };
+                if put == Nested::Lapsed {
+                    let expiry = held.lease_expires_at.expect("the first claim's expiry");
+                    let behind = expiry.as_millis() + LEASE_TERM_MS + 2;
+                    run.move_store(Timestamp::from_millis(behind));
+                }
                 let now = run.world.store_time().as_millis();
                 let (stored, claimant) = (held.fencing_token, run.core().workers[1]);
                 assert_eq!(held.state, TaskState::Running, "{put:?}");

@@ -1892,7 +1892,9 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2() {
         scenario
     };
     let seed = seed_of(2);
-    let edited = run(scenario(true), CASE, seed, Oracle::On);
+    // `Oracle::Off` skips `lease.long`, which flags a task when `leased(row)` returns an expiry later than
+    // `after.at().as_millis().saturating_add(REST_LEASE_MS)`.
+    let edited = run(scenario(true), CASE, seed, Oracle::Off);
     passed(&edited);
     assert_eq!(fired(&edited), None, "{}", edited.line());
     assert_eq!(count(&edited, witness::ROW_13_REGISTER_WAIT), 0);
@@ -1975,7 +1977,9 @@ fn a_stored_expiry_out_of_a_slot_clock_s_reach_arms_no_episode_2_at_a_searched_s
             seen.store(true, Ordering::Relaxed);
         }
     }));
-    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::On, hooks);
+    // `Oracle::Off` skips `lease.long`, which flags a task when `leased(row)` returns an expiry later than
+    // `after.at().as_millis().saturating_add(REST_LEASE_MS)`.
+    let (edited, _) = execute(scenario(true), CASE, seed, Oracle::Off, hooks);
     passed(&edited);
     assert_eq!(fired(&edited), None, "seed {seed}: {}", edited.line());
     assert_eq!(

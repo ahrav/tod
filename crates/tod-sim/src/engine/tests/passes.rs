@@ -1309,6 +1309,7 @@ fn a_pass_s_commit_is_judged_against_the_lease_its_pass_runs_under() {
                     stage.renew(&lease);
                 }
                 Expiry => {
+                    stage.tick(1);
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
                     stage.bare(Record::Task(task));
                 }
@@ -1422,6 +1423,7 @@ fn a_held_lease_ends_with_its_token_or_its_worker_and_a_lost_claim_takes_its_pla
                 }
                 Hire => {
                     stage.scans(1);
+                    stage.tick(1);
                     let mut task = stage.run.world.task(lease.task).expect("the held task");
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
                     stage.bare(Record::Task(task));
@@ -1509,6 +1511,7 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
                     let theirs = stage.run.world.task(other).expect("the second task");
                     let held = stage.ctx.world().stored(&Key::Task(task.id));
                     let version = held.expect("the held row").version();
+                    stage.tick(1);
                     task.lease_expires_at = task.lease_expires_at.map(|at| after(at, 1));
                     let put = Transaction::new()
                         .fence(lease.task, lease.token)
