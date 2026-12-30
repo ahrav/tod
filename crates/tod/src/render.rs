@@ -97,6 +97,8 @@ pub fn store(form_level: u64, layout: i64) -> String {
     format!("store form_level={form_level} layout={layout}")
 }
 
+pub(crate) const UNHELD: &str = "operations_unheld";
+
 #[must_use]
 pub fn alert(standing: &StandingAlert) -> String {
     let (kind, subject) = match &standing.alert {
@@ -106,12 +108,20 @@ pub fn alert(standing: &StandingAlert) -> String {
         Alert::Budget { scope, .. } if *scope == ScopeId::STORE => ("budget", "store".to_owned()),
         Alert::Budget { scope, .. } => ("budget", scope.to_string()),
         Alert::RestartBound { task, .. } => ("restarts", task.to_string()),
+        Alert::OperationUnheld { task, .. } => ("unheld", task.to_string()),
     };
     let recorded = if standing.recorded { "yes" } else { "no" };
-    format!(
+    let mut line = format!(
         "alert kind={kind} subject={subject} onset_ms={} recorded={recorded}",
         standing.alert.onset().as_millis()
-    )
+    );
+    if let Alert::OperationUnheld { .. } = standing.alert {
+        let _ = write!(
+            line,
+            " reason={UNHELD} cancel=tod_cancel_through_the_front_or_with_service_stopped"
+        );
+    }
+    line
 }
 
 #[must_use]

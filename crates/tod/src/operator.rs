@@ -242,7 +242,10 @@ fn status(
     let mut fleet = read()?;
     fleet.alerts.retain(|standing| match &standing.alert {
         Alert::StaleIntake { source, .. } | Alert::OldWork { source, .. } => watched(source),
-        Alert::Pause { .. } | Alert::Budget { .. } | Alert::RestartBound { .. } => true,
+        Alert::Pause { .. }
+        | Alert::Budget { .. }
+        | Alert::RestartBound { .. }
+        | Alert::OperationUnheld { .. } => true,
     });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
