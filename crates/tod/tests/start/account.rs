@@ -191,6 +191,8 @@ fn a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body() {
     let rows = "WHERE key BETWEEN CAST('p-' AS BLOB) AND CAST('p.' AS BLOB)";
     let bodies = format!("FROM (SELECT key AS at, body FROM record {rows}) AS other");
     let triage = "(SELECT body FROM record WHERE key = CAST('triage' AS BLOB))";
+    let sound = word_lines(&service, "check");
+    assert!(sound.1.concat().contains(" cursors=4 "), "{sound:?}");
     for (change, unjudged_line) in [
         (format!("kind = 99 {rows}"), Some(&own[..])),
         (format!("kind = 10 {rows}"), None),
@@ -208,7 +210,9 @@ fn a_cursor_that_is_not_that_of_its_row_ends_the_record_as_a_stored_body() {
             None => accounts(&service, &judged),
             Some(line) => unjudged(&service, &[line], "a stored body"),
         }
-        assert_eq!(word_lines(&service, "check").0, Some(0), "{change}");
+        let ended = word_lines(&service, "check");
+        assert_eq!(ended.0, Some(0), "{change}");
+        assert!(ended == sound || change.contains("99"), "{ended:?}");
     }
     service.finish();
 }
