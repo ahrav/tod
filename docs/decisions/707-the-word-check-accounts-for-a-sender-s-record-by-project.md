@@ -84,7 +84,8 @@ Two landed rows of the last case change: the text `tod` is refused by `project` 
 
 - A line with the name of another project that the root holds is told by no class. It reads `absent`, or what a
   delivery of that id on the other path gives it. The runbook takes the name from the deployment's record for that reason.
-- An id whose text equals a labelled held key meets that key: a line with that id and null finds the held body of a project.
+- An id whose text equals a labelled held key meets that key: a line with that id and null finds the held body of a project. A
+  line with the project's name finds the body of such an id too, where it was posted ahead of the gain.
 - A stored cursor beside `intake` and `triage` that is no project's ends a record with a line that lacks the member, as
   before. Where every line states it, the account passes that cursor over.
 - The line of `a project of the record` does not say which name the root lacks, since no line of the word holds a text of the

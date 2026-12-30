@@ -496,6 +496,9 @@ other place where the root can hold it. Run the word on it as on a record, with 
   nothing for it, take its 202 for no stop, and run the word on the first record again. Where the sender's records show a post
   of that id on both paths, or where the other place is another line of a delivery with several, the first line stands.
 
+Where this look is left out and such a line is sent, the root takes it as a second delivery: with equal bytes its destination
+gets one line more at no charge (played once, on a made root), and with other bytes under that id nothing was played.
+
 Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout
 steps:
 
