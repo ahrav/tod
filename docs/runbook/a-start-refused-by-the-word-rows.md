@@ -536,7 +536,8 @@ the unit stopped, and record that the mark is not shown to last. The mark bars n
 whatever starts the unit stays held off beside it. This is for a mark that you lay again: act 1 itself stops where a mark
 stands already.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with `tod status`.
+- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with
+  the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the three
   reads below were not made. Go on with `tod status`.
@@ -571,19 +572,131 @@ no line: the next start removes those bytes and publishes the operation whose li
 `Dispatched`, and until then `tod status` leaves them in place. And the word compares no payload of a record other than an
 event: a hash that stands is no proof that a read answers its bytes.
 
-The word is handed no record of a sender. A root that lacks a whole acknowledged delivery in every store alike passes, and
-so does a whole copy of an earlier moment. Until a word makes that comparison it is the operator's act, and no line here
-gives a command for it (not played). Make it ahead of any start on this root, and open no store by hand for it: behind the
-good ends of `tod status` and of check 1 below and ahead of step 7, or, at the line of the pending layout steps, behind the
-good end of check 1 and ahead of that row's one start. Take the deliveries that each sender records as acknowledged ahead of
-the copy, and match them by source and id, not by a count, with a record of what this copy holds. The words of `tod` that
-this page runs print positions and counts and no delivery's id, so that record is one that the deployment keeps itself.
+**The senders' records** (not played). With no record of a sender the word passes a root that lacks a whole acknowledged
+delivery in every store alike, and so does a whole copy of an earlier moment. Behind the good end above, and ahead of
+`tod status` and of every start on this root but the one start of the pending layout steps below, hand the word the record of
+each sender, one record a run.
 
-- **Each id is accounted for,** as a stored event or as a delivery that stands unread in the spool: write down the record
-  that you used, and go on.
-- **An id is missing:** the record rules out a stored event and an unread delivery both. Take that as any other end.
-- **You cannot tell,** since no such record stands or it does not tell an unread delivery from an absent one: write into the
-  deployment's record that this comparison was not made, apart from the reads that the word did not make, and go on.
+Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
+there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. A
+configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's
+record of the configuration says whether a project was named. Read that record whichever build served the root or the
+copy. Where it does not say, take the root as one that holds projects.
+
+The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
+those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
+copy. Keep the path printed by `mktemp` as `<record>`:
+
+    record=$(mktemp "<private directory>/sender.XXXXXXXX") || exit 1
+    printf '%s\n' "$record"
+
+For each posted body, in send order, run exactly one extraction. Where the sender read the answer 202 ahead of the copy:
+
+    jq -cse 'if length == 1 then .[0] | {id,feed,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+
+Every other delivery takes the plain line, whether its answer was another one, came later or was never read:
+
+    jq -cse 'if length == 1 then .[0] | {id,feed} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+
+The word passes over `status`, which is the sender's own mark for `absent` below: the JSON number 202, and no text. Where a
+sender marked none, write into the deployment's record that its answers were not compared. If any extraction fails, leave the
+partial record unused. Correct the cause and start with a fresh record from the first delivery. After all extractions succeed, count the lines with
+`wc -l < "<record>"`, and go on only where the count is that of the deliveries that the sender sent.
+
+The word's memory grows with the record's lines too. Three readings each on one host, by the build that this line came with on
+a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 bytes, 394 MB where each line holds a short
+`feed` too, and 885 MB with ids of 256. That is no bound: the stored events that the lines name add to it, beside the rows and
+the tasks of the store ("Limits" of `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`).
+Where the host lacks that room, split the record at its line ends ahead of the run, and take each part as a record of its own,
+with its lines counted from 1. A part lowers the share of the lines and of their events. Each part still walks the whole store
+and holds its tasks.
+
+Run the word once for each record, with both of its streams in a file that you keep:
+
+    tod check "${data:?}" "<record>" > "<told>" 2>&1; echo "$?"
+
+`<record>` and `<told>` are absolute paths outside `<data>` and the copy, and `<told>` is a new name at each run. The number
+that this prints is the word's status, and `tail -n 1 "<told>"` prints its last line. Write both into the deployment's record,
+beside the two paths. Keep the two files with it and change neither, since the rows hold no more than the numbers of the
+record's lines. The word reads the record ahead of the root, takes the lease as above and changes no file.
+
+- **Status 0,** with one line that opens with `check records=whole` and ends with `other=0 done=<n>`: each line matched a
+  done task. Apply the identity check below before withholding any delivery. Then go on with the next record and `tod status`.
+- **Status 1 with a last line that opens with `tod check: ids=`:** ahead of it stands one line `line=<n> class=<class>` for
+  each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
+- **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
+  again. `line <n>: ` names the first line at fault. `long` is a line past 4,096 bytes, and `many` a record past 1,048,576
+  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id`, `feed` or `hash` twice
+  or as no text, or holds `project`. `id` is an id of no byte or of more than 256. `hash` is one of other than 64 lowercase
+  hexadecimal digits. With no line named, `no line` is an empty file, and `a read failed: <kind>` one that does not open or
+  read.
+- **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
+  shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
+  `tod` that takes no record.
+- **Any other end,** an end by a signal among them: as at the run with no record. What `<told>` holds then says no class.
+
+`<n>` is the number of the line in the record. Behind status 1 with the line of the counts, this writes the record's lines of
+one class, here `absent`, into a new file and counts them. It reads the kept files, so it serves behind the start of step 7
+too, where the word is not run again:
+
+    sed -n 's/^line=\([0-9]*\) class=absent$/\1/p' "<told>" | awk 'NR==FNR {n[$1]; next} FNR in n' - "<record>" > "<absent>"
+    wc -l < "<absent>"; tail -n 1 "<told>"
+
+`<absent>` stands beside `<told>`, under a new name at each run. **Good end:** the count is the `absent=<n>` of the last line.
+At any other count one of the files did not open or is of another run: correct the paths, and run both lines again. An equal
+count does not show that the two files are of one run, so go by the two paths that the deployment's record holds for it.
+
+Then read the sender's marks in that file, ahead of any sending and of any start but the one start of the pending layout steps
+below:
+
+    jq -c 'select(.status == 202)' "<absent>"; echo "$?"
+    jq -c 'select(has("status") and .status != 202)' "<absent>"; echo "$?"
+
+**Good end:** each prints 0 as its last line. At any other status its output says nothing: correct it, and run it again. A
+line that the first prints is the stop at `absent` below. A line that the second prints holds a mark of another form: settle
+with the sender what it read ahead of the copy, and act on that. Neither shows a delivery with no mark or with one of another
+name.
+
+**Identity check, at status 0 and at status 1 with counts.** Compare the original posted bodies across senders and records,
+including split parts, before using a class to send or withhold a delivery. One `dst` bundle and a `dst` envelope with `body:1`
+can share an id but route to `triage` and `intake` respectively. If only the bundle is present and done, both lines of `id` and
+`feed` read `done`. For such a collision, use independent delivery evidence that identifies the source and body. If it does
+not settle each delivery, stop before sending or withholding either one and record the unresolved ids for the operator.
+
+A line of `id` and `feed` does not tell two bodies of one feed apart. Of the bodies that a sender posted under one id and that
+go to one source, a root takes in the one that its service stored first, whatever their feeds, and drops the others. A later
+body of another feed reads `other`. A later one of the same feed reads the class of the first, `spooled` and `done` among
+them, behind a start too. Where its bytes are not those of the first, it takes an id of its own, as at `other`. Where they
+are, it is a repeat and is not sent beside the first. Where the sender does not know which one the service stored first, hand
+them to whoever owns the deployment ahead of any sending. On a root that is configured for the agent, a bundle and an empty
+delivery of the feed `dst` go to one source and every other body to the other, and a start takes in the first of each.
+
+What each class says of sending the delivery again:
+
+- `done` and `published` are not sent: the root ended the work, or published for it.
+- `absent` is sent, behind the good end of step 7: no store of this root holds the id. There is one exception, and it is a
+  stop. Where the first command on the marks prints a line, the sender read the answer 202 ahead of the copy, and this copy
+  lacks what its root had answered: take that as any other end.
+- `other` is sent, behind the good end of step 7: the root holds the id with another feed, or with another body where the line
+  holds `hash`. A root that holds an id under the same source drops a repeat of it, whatever its bytes, so such a body takes
+  an id of its own there.
+- `spooled`, `open` and `unbound` wait: the start of step 7 takes them up. They are sent only where this root starts no more,
+  and the write of an `open` one can stand at its destination already. There are two exceptions:
+  - While the store is paused, an `unbound` event waits for the pause to lift.
+  - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
+    delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
+    it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted. The line of
+    the run with no record tells which root this is, where builds of this page's revision alone served it and the root of the
+    copy: `cursors=2` is one that is configured for the agent, and `cursors=1` one that is not. At any other count, or where
+    another build served either, go by the deployment's record of the configuration. Where that does not say, hand each such
+    body to whoever owns the deployment ahead of any sending.
+- `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
+  bound, or a cancel.
+
+Where the root holds projects, where no sender has a record, where the `tod` takes none, or where the run with no record
+ended at a line of an older `tod` above, write into the deployment's record that this comparison was not made, apart from
+the reads that the word did not make, and go on. So do at `not judged: layout <n>`, but where the pending layout steps below
+bring the comparison behind their start.
 
 The arrivals since the copy are the loss that this step states.
 
@@ -614,12 +727,15 @@ counts as any other end. `tod status` prints no source there, so the deployment'
 
 Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
 ahead of any start. `tod status` has compared the files with their logs ahead of that line (`judge_with`), and a start writes
-the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). Then make the comparison with the
-senders above, or record that you cannot (not played). Then, only where the conditions at the end of this paragraph hold,
-take the act of that row: start the service once and read it as started healthy (step 7), stop it by step 1, run
-`tod status` again and go on from its result. Where the same line prints again, stop: that is any other end. The store
-loses nothing at this refusal. The act rests on the case that the row of step 5 names, and neither it nor this order was
-played on a host. Take that act only where that comparison found no id missing or stands recorded as not made, the
+the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). `tod check` judges no store of that
+layout ahead of that start, so the comparison with the senders above comes behind it (not played). Then take the act of that
+row: start the service once and read it as started healthy (step 7), and stop it by step 1. Record this directory as one that
+a start ran on. Say `tod check` on it again and, at its good end, make the comparison with the senders above. It tells what
+this root holds behind that start and not what the copy held: a delivery that was sent again meanwhile reads as held. Where
+the word still ends at `not judged: layout <n>`, record that the comparison was not made, and go on. Then run `tod status`
+again and go on from its result.
+Where the same line prints again, stop: that is any other end. The store loses nothing at this refusal. The act rests on
+the case that the row of step 5 names, and neither it nor this order was played on a host. Take that act only where the
 deployment's record shows that the root is not configured, the store was not paused at the refusal and no `tod cancel` was
 said since the copy, since the start can claim a task ahead of the pause and the cancels below (`step`,
 `crates/tod/src/serve/run.rs`). Where the root is configured, the store was paused, a cancel was said, or you cannot tell,

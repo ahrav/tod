@@ -16,6 +16,7 @@ use super::args::Region;
 use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
+use crate::render::UNHELD;
 use crate::triage::route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +124,9 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
+    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
+    /// `UNHELD`.
+    pub(super) unheld: bool,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -139,6 +143,7 @@ impl HealthFile {
             region,
             stops,
             last: None,
+            unheld: false,
             kept: None,
             staged: None,
             tried: None,
@@ -480,7 +485,7 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` reports `self.last.unwrap_or(Status::Starting)` regardless of `figures.unread`.
+    /// `document` derives `status` and `reason` solely from `last`, `unheld`, and `written`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
@@ -488,9 +493,10 @@ impl HealthFile {
 
     /// `listing` returns the document and the held compartments that its status covers. When `last` is
     /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
-    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the document
-    /// reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and `written`, and the slice
-    /// is empty.
+    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the slice is
+    /// empty: the document reads `degraded` with the reason `UNHELD` when `last` is `Status::Healthy` and `unheld` is
+    /// true, and otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
+    /// `written`.
     pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
@@ -499,7 +505,11 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let reason = reason(status, self.written);
+        let (word, reason) = if self.unheld && status == Status::Healthy {
+            ("degraded", Some(UNHELD.to_owned()))
+        } else {
+            (status.word(), reason(status, self.written))
+        };
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
         let degraded = status == Status::Healthy
@@ -508,7 +518,7 @@ impl HealthFile {
         let (word, reason, covered) = if degraded {
             ("degraded", Some("log_pass_held"), pass_held)
         } else {
-            (status.word(), reason.as_deref(), &pass_held[..0])
+            (word, reason.as_deref(), &pass_held[..0])
         };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
@@ -783,5 +793,48 @@ mod tests {
                 assert_eq!((text, covered), degraded, "{counts:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_unheld_operation_degrades_the_document_of_a_healthy_file_alone() {
+        let args = "--mode shadow --port 8443 --destination private --region r1";
+        let args = crate::serve::args::parse(args.split(' ').map(Into::into));
+        let args = args.unwrap_or_else(|_| panic!("the words of a start"));
+        let layout = crate::serve::layout::Layout::new(std::path::Path::new("/")).unwrap();
+        let at = tod_core::records::Timestamp::from_millis(1);
+        let clock = std::sync::Arc::new(tod_core::ports::clock::InMemoryClock::new(at));
+        let stops = std::sync::Arc::new(|_: crate::serve::stop::Stop<'_>| {});
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, stops);
+        let figures = Figures {
+            at_ms: Some(1),
+            paused: Some(false),
+            leases_held: 0,
+            state: "busy",
+            accepted: Some(1),
+            pending: Some(1),
+            oldest_pending_age_ms: Some(1),
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread: Some(0),
+            pending_after_ms: Some(1),
+            old_work: Some(false),
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 1,
+        };
+        let healthy = "\"status\":\"healthy\",\"reason\":null,";
+        let degraded = "\"status\":\"degraded\",\"reason\":\"operations_unheld\",";
+        let unhealthy = Status::Unhealthy(Reason::Stores);
+        let written = [Status::Starting, Status::Healthy, unhealthy].map(Some);
+        for last in [None].into_iter().chain(written) {
+            (file.last, file.unheld) = (last, false);
+            let sound = String::from_utf8(file.document(&figures).0).unwrap();
+            file.unheld = true;
+            let unheld = String::from_utf8(file.document(&figures).0).unwrap();
+            assert_eq!(unheld.contains(degraded), last == Some(Status::Healthy));
+            assert_eq!(unheld, sound.replace(healthy, degraded), "{last:?}");
+        }
+        let line = file.line(Status::Healthy, None, 1);
+        assert!(line.contains(healthy), "the file's word: {line}");
     }
 }

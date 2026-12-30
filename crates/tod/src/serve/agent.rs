@@ -21,6 +21,15 @@ pub const WAIT_BUDGET: Cost = Cost::from_billionths(0);
 /// `END_BOUND_MS` bounds a port call of the child-process runner that ends a run.
 const END_BOUND_MS: u64 = LEASE_TERM_MS / 3;
 const _: () = assert!(DEADLINE_MS + END_BOUND_MS < super::setup::STALE_AFTER_MS);
+#[cfg(feature = "agent")]
+const _: () = assert!(
+    DEADLINE_MS
+        + tod_model_cli::REAP_MS
+        + END_BOUND_MS
+        + tod_kernel::TAKE_IN_MS
+        + super::setup::STALE_AFTER_MS / tod_kernel::FRESH_SHARE
+        < super::setup::STALE_AFTER_MS
+);
 const TRIAGE_REQUESTS: u32 = 36;
 const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 

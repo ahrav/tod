@@ -515,6 +515,9 @@ pub fn run(
             for source in &stepper.worker_sources {
                 let _ = stepper.reader.raise_alerts(source);
             }
+            if let Ok(standing) = stepper.reader.unheld_alerts() {
+                health.unheld = !standing.is_empty();
+            }
             called = Some(now);
         }
         stepper.pass_held = faults.blobs.pass_held();

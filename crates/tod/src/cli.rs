@@ -15,7 +15,7 @@ pub enum Line {
     Hold(Hold),
     Version,
     ReplaceSpool(PathBuf),
-    Check(PathBuf),
+    Check(PathBuf, Option<PathBuf>),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -106,7 +106,7 @@ pub const VERSION_USAGE: &str = "usage: tod version";
 
 pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 
-pub const CHECK_USAGE: &str = "usage: tod check <root>";
+pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -256,7 +256,8 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     }
     if args.first().is_some_and(|word| word == "check") {
         return match &args[1..] {
-            [root] => Ok(Line::Check(root.into())),
+            [root] => Ok(Line::Check(root.into(), None)),
+            [root, record] => Ok(Line::Check(root.into(), Some(record.into()))),
             _ => Err(CHECK_USAGE),
         };
     }
@@ -413,11 +414,14 @@ mod tests {
         use super::{CHECK_USAGE, Line, line};
 
         let root = PathBuf::from("r");
-        assert_eq!(line(args(&["check", "r"])), Ok(Line::Check(root)));
-        for words in [args(&["check"]), args(&["check", "r", "x"])] {
+        assert_eq!(line(args(&["check", "r"])), Ok(Line::Check(root, None)));
+        let (root, record) = (PathBuf::from("r"), Some(PathBuf::from("x")));
+        let two = line(args(&["check", "r", "x"]));
+        assert_eq!(two, Ok(Line::Check(root, record)));
+        for words in [args(&["check"]), args(&["check", "r", "x", "y"])] {
             assert_eq!(line(words.clone()), Err(CHECK_USAGE), "{words:?}");
         }
-        assert_eq!(CHECK_USAGE, "usage: tod check <root>");
+        assert_eq!(CHECK_USAGE, "usage: tod check <root> [<record>]");
         assert_eq!(parse(args(&["check", "r"])), Err(Usage));
     }
 
