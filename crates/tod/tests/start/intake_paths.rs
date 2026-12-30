@@ -1810,6 +1810,8 @@ impl Service {
     /// prints `line`.
     fn writes(&self, act: &str, (line, was): (&str, u64), text: &str, key: &Key) -> Timestamp {
         let rows = || self.rows().into_iter().flatten().collect::<Vec<_>>();
+        let now = || self.records().now().expect("the store's time");
+        let ahead = now();
         let (before, answer) = (rows(), self.says(act));
         let said = format!("{line} was_billionths={was} written=yes\n");
         assert_eq!(answer, (Some(0), said, String::new()), "{act}");
@@ -1837,7 +1839,7 @@ impl Service {
             panic!("no scope of {key:?}");
         };
         let (at, body) = (note.created_at, ContentHash::of(text.as_bytes()));
-        assert!(at.as_millis() > START, "the store's time: {at:?}");
+        assert!((ahead..=now()).contains(&at), "the store's time: {at:?}");
         let (head, _) = body.as_bytes().split_first_chunk().expect("16 bytes");
         let id = NoteId::mint(at, u128::from_be_bytes(*head)).expect("an id");
         let mut want = Note::new(id, body, scope.scope, scope.compartment, at);
@@ -1910,13 +1912,14 @@ fn a_carry_raises_the_root_s_spend_alone_and_the_next_call_is_judged_against_it(
     let service = Service::new("paths-carry-first");
     service.served("fixed", BOTH, Vec::new());
     let own = label(ALPHA);
-    let first = |of: &str, act: &str, lines: [&str; 2]| {
+    let first = |of: &str, figure: u64, name: &str, lines: [&str; 2]| {
         let scope = service.scope(of);
-        service.repeats(&act.replace('5', "0"), lines[0], 0);
-        let (text, key) = ("tod spend v1: carry from 0 to 5", Key::Spend(scope.id));
-        let at = service.writes(act, (lines[1], 0), text, &key);
+        service.repeats(&format!("carry 0{name}"), lines[0], 0);
+        let text = format!("tod spend v1: carry from 0 to {figure}");
+        let (act, key) = (format!("carry {figure}{name}"), Key::Spend(scope.id));
+        let at = service.writes(&act, (lines[1], 0), &text, &key);
         let mut row = Spend::new(scope.id, scope.compartment, at);
-        row.settled = Cost::from_billionths(5);
+        row.settled = Cost::from_billionths(figure);
         assert_eq!(service.spend(of), Some(row));
     };
     let of_alpha = |settled| {
@@ -1924,11 +1927,11 @@ fn a_carry_raises_the_root_s_spend_alone_and_the_next_call_is_judged_against_it(
         let own = lines.into_iter().find(|line| line.ends_with(ALPHA));
         own.expect("the project's line")
     };
-    let act = format!("carry 5 {ALPHA}");
-    first(&own, &act, [&of_alpha(0), &of_alpha(5)]);
+    let name = format!(" {ALPHA}");
+    first(&own, 5, &name, [&of_alpha(0), &of_alpha(5)]);
     assert_eq!(service.spend("triage"), None);
     let line = |settled| root_line(&service, settled, 0, CAP);
-    first("triage", "carry 5", [&line(0), &line(5)]);
+    first("triage", 6, "", [&line(0), &line(6)]);
     service.finish();
 }
 
@@ -1964,6 +1967,9 @@ fn a_carry_never_lowers_passes_the_cap_and_leaves_every_other_row() {
     let text = format!("tod spend v1: carry from 20 to {most}");
     let line = root_line(&service, most, HELD, CAP);
     service.writes(&format!("carry {most}"), (&line, 20), &text, &key("triage"));
+    service.repeats(&format!("carry {most}"), &line, most);
+    planted(&service.records(), "triage", figure, &[3, 4]);
+    service.refuses(&format!("carry {figure}"), &passes);
     service.finish();
 }
 
@@ -2071,6 +2077,17 @@ fn a_spend_word_takes_the_road_of_the_stopped_root_s_words() {
     std::fs::remove_file(mark).expect("the mark is removed");
     let usage = (Some(2), String::new(), USAGE.to_owned());
     assert_eq!(service.says("cap 0"), usage);
+    let full = File::options().write(true).open("/dev/full");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("spend").arg(service.case.layout().data());
+    command.args(["carry", "5"]).env_clear();
+    let ran = command.stdout(full.expect("the full device")).output();
+    let ran = ran.expect("the word");
+    let text = String::from_utf8(ran.stderr).expect("UTF-8");
+    let unprinted = (ran.status.code(), String::new(), text);
+    assert_eq!(unprinted, ended(1, "standard output failed"));
+    let row = service.spend("triage").expect("the carry stands");
+    assert_eq!(row.settled.billionths(), 5);
     service.finish();
 
     let service = Service::new("paths-spend-no-triage");
@@ -2101,8 +2118,15 @@ fn a_spend_word_raises_no_store_so_a_carry_below_form_level_3_is_refused_whole()
     };
     meta("UPDATE meta SET form_level = 2 WHERE id = 1 RETURNING form_level");
     let refused = "tod spend: the store refused the commit, and nothing was written\n";
+    let data = service.case.layout().data().to_path_buf();
+    let rows = || {
+        let stores = tod::stores::open_as_found_on(&data, service.clock.host());
+        support::versioned(&stores.expect("the stores").records)
+    };
+    let before = rows();
     let carried = service.says("carry 5");
     assert_eq!(carried, (Some(1), String::new(), refused.to_owned()));
+    assert_eq!(rows(), before);
     assert_eq!(service.says(&format!("cap {}", CAP + 1)).0, Some(0));
     assert_eq!(meta("SELECT form_level FROM meta WHERE id = 1"), 2);
     assert_eq!(service.spend("triage"), None);

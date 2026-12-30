@@ -2,7 +2,8 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{Budget, Cost, Key, Note, NoteId, Spend};
 
-use super::projects::{Listed, admitted};
+use super::projects::{Listed, MOST, admitted};
+use super::setup::Opened;
 use super::status;
 use crate::cli::SpendAct;
 use crate::triage::projects::alias;
@@ -16,15 +17,33 @@ const UNTIMED: &str = "the store's time is past the range of an id";
 const UNKNOWN: &str = "the commit's outcome is unknown; tod status shows what stands";
 const REFUSED: &str = "the store refused the commit, and nothing was written";
 
-/// When `figure` changes, `write` commits the `Spend` for `SpendAct::Carry` or the `Scope` for `SpendAct::Cap` together
-/// with its `Note` in one `Transaction`. See
+/// When the act's figure differs from the stored one, `write` commits the `Spend` for `SpendAct::Carry` or the `Scope`
+/// for `SpendAct::Cap` together with its `Note` in one `Transaction`. See
 /// `docs/decisions/666-tod-spend-carries-a-spend-onto-a-stopped-root-and-moves-its.md`.
-pub fn write(
+///
+/// `write` returns the scope's `spend` line followed by `was_billionths` and `written`. An accepted act whose figure
+/// equals the stored one commits nothing and returns `written=no`.
+///
+/// `write` holds `opened.lease` until `write_locked` returns. The lease keeps `projects::gain` out between the listing
+/// of the stored projects and the commit, which checks the two rows of the act's scope.
+///
+/// # Errors
+///
+/// `write` returns the refusal's text. `UNKNOWN` can follow a commit that stands. After `UNSTORED`, `UNTIMED`,
+/// `UNKNOWN` or `REFUSED` the blob store can hold the note's text.
+pub fn write(opened: Opened, act: &SpendAct) -> Result<String, String> {
+    write_locked(&*opened.records, &*opened.blobs, act)
+}
+
+pub(super) fn write_locked(
     records: &dyn RecordStore,
     blobs: &dyn BlobStore,
     act: &SpendAct,
 ) -> Result<String, String> {
-    let whole = |listed: &Listed| !listed.root_unread && listed.named().is_some();
+    let whole = |listed: &Listed| {
+        let sound = listed.sound && listed.stored.len() <= MOST;
+        !listed.root_unread && sound && listed.named().is_some()
+    };
     let listed = admitted(records).filter(whole).ok_or(UNREAD)?;
     let root = listed.root.ok_or(ROOTLESS)?;
     let (source, id, project) = match act {
@@ -34,7 +53,9 @@ pub fn write(
             let (cursor, scope) = own.ok_or(UNNAMED)?;
             (cursor.source.clone(), scope.id, format!(" project={name}"))
         }
-        _ => (Source::Triage.id(), root.id, String::new()),
+        SpendAct::Carry(_, None) | SpendAct::Cap(_) => {
+            (Source::Triage.id(), root.id, String::new())
+        }
     };
     let (scope_key, spend_key) = (Key::Scope(id), Key::Spend(id));
     let read = |key| {
@@ -47,18 +68,18 @@ pub fn write(
     let now = records.now().map_err(|_| UNREAD)?;
     let (spend_at, mut spend) = match read(&spend_key)? {
         None => (Expect::Absent, Spend::new(id, scope.compartment, now)),
-        Some((at, Record::Spend(spend))) => (at, spend),
+        Some((at, Record::Spend(spend))) if spend.compartment == scope.compartment => (at, spend),
         Some(_) => return Err(UNREAD.to_owned()),
     };
     let wide = |cost: Cost| u128::from(cost.billionths());
     let held = spend.holds.iter().map(|hold| wide(hold.amount)).sum();
     let shares = listed.stored.iter();
     let shares = shares.map(|(_, scope)| wide(scope.budget.cap())).sum();
-    refused(act, wide(spend.settled), held, shares)?;
-    let (word, was, figure) = match *act {
-        SpendAct::Carry(figure, _) => ("carry", spend.settled, figure),
-        SpendAct::Cap(figure) => ("cap", scope.budget.cap(), figure),
+    let (word, was, figure) = match act {
+        SpendAct::Carry(figure, _) => ("carry", spend.settled, *figure),
+        SpendAct::Cap(figure) => ("cap", scope.budget.cap(), figure.get()),
     };
+    refused(act, figure, [wide(spend.settled), held, shares])?;
     let was = was.billionths();
     let (unread, written) = if figure == was {
         (UNREAD, "no")
@@ -95,24 +116,23 @@ pub fn write(
     ))
 }
 
-fn refused(act: &SpendAct, settled: u128, held: u128, shares: u128) -> Result<(), String> {
-    let both = settled + held;
-    let (SpendAct::Carry(figure, _) | SpendAct::Cap(figure)) = *act;
-    let wide = u128::from(figure);
-    Err(match act {
-        SpendAct::Carry(..) if wide < settled => {
-            format!("the carry {figure} is below the stored spend {settled}; a carry only raises")
-        }
-        SpendAct::Carry(..) if wide + held > u128::from(u64::MAX) => {
-            format!("the carry {figure} with the reserved sum {held} passes the range of a spend")
-        }
-        SpendAct::Cap(_) if wide < both => format!(
+fn refused(act: &SpendAct, figure: u64, sums: [u128; 3]) -> Result<(), String> {
+    let [settled, held, shares] = sums;
+    let (wide, both) = (u128::from(figure), settled + held);
+    match act {
+        SpendAct::Carry(..) if wide < settled => Err(format!(
+            "the carry {figure} is below the stored spend {settled}; a carry only raises"
+        )),
+        SpendAct::Carry(..) if wide + held > u128::from(u64::MAX) => Err(format!(
+            "the carry {figure} with the reserved sum {held} passes the range of a spend"
+        )),
+        SpendAct::Cap(_) if wide < both => Err(format!(
             "the cap {figure} is below the stored spend with its reserved sum, {both} (settled {settled}, \
              reserved {held})"
-        ),
-        SpendAct::Cap(_) if wide < shares => {
-            format!("the cap {figure} is below the sum of the stored projects' shares, {shares}")
-        }
-        _ => return Ok(()),
-    })
+        )),
+        SpendAct::Cap(_) if wide < shares => Err(format!(
+            "the cap {figure} is below the sum of the stored projects' shares, {shares}"
+        )),
+        SpendAct::Carry(..) | SpendAct::Cap(_) => Ok(()),
+    }
 }

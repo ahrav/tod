@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
@@ -27,10 +27,13 @@ pub enum Line {
     Serve(Vec<OsString>),
 }
 
+/// Each figure of `SpendAct` is in billionths of a dollar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpendAct {
+    /// The spend to carry, and the `<owner>/<name>` of the stored project whose row takes it. `None` names the triage
+    /// root.
     Carry(u64, Option<String>),
-    Cap(u64),
+    Cap(NonZeroU64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +250,7 @@ fn spend(args: &[OsString]) -> Option<Line> {
             let name = name.to_str().filter(|name| named(name))?;
             SpendAct::Carry(figure, Some(name.to_owned()))
         }
-        ("cap", []) if figure > 0 => SpendAct::Cap(figure),
+        ("cap", []) => SpendAct::Cap(NonZeroU64::new(figure)?),
         _ => return None,
     };
     (figure.to_string() == text).then(|| Line::Spend(root.into(), act))
@@ -455,18 +458,19 @@ mod tests {
 
     #[test]
     fn the_word_spend_takes_a_root_an_act_and_a_figure_as_it_prints() {
-        use super::{Line, SPEND_USAGE, SpendAct, line};
+        use super::{Line, NonZeroU64, SPEND_USAGE, SpendAct, line};
         use std::os::unix::ffi::OsStringExt;
 
         const MAX: &str = "18446744073709551615";
+        let cap = |figure| SpendAct::Cap(NonZeroU64::new(figure).expect("a cap"));
         let spend = |words: &[&str]| line(args(&[&["spend"], words].concat()));
         let named = SpendAct::Carry(7, Some("acme/alpha".to_owned()));
         for (words, act) in [
             (&["r", "carry", "0"][..], SpendAct::Carry(0, None)),
             (&["r", "carry", MAX], SpendAct::Carry(u64::MAX, None)),
             (&["r", "carry", "7", "acme/alpha"], named),
-            (&["r", "cap", "1"], SpendAct::Cap(1)),
-            (&["r", "cap", MAX], SpendAct::Cap(u64::MAX)),
+            (&["r", "cap", "1"], cap(1)),
+            (&["r", "cap", MAX], cap(u64::MAX)),
         ] {
             let parsed = Line::Spend(PathBuf::from("r"), act);
             assert_eq!(spend(words), Ok(parsed), "{words:?}");
@@ -481,10 +485,10 @@ mod tests {
             "r carry",
             "r cap",
             "r cap 0",
+            "r cap 5 acme/alpha",
+            "r cap 5 5",
+            "r carry 5 acme/alpha 5",
         ] {
-            refused(&words.split(' ').collect::<Vec<_>>());
-        }
-        for words in ["r cap 5 acme/alpha", "r cap 5 5", "r carry 5 acme/alpha 5"] {
             refused(&words.split(' ').collect::<Vec<_>>());
         }
         for figure in ",+5,-5, 5,5 ,5.0,05,00,5a,0x5,5_0,18446744073709551616".split(',') {

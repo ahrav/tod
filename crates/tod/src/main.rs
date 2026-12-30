@@ -156,17 +156,20 @@ fn main() -> ExitCode {
         Ok(ref line @ (Line::ReplaceSpool(ref root) | Line::Spend(ref root, _))) => {
             let (word, act) = match line {
                 Line::Spend(_, act) => ("spend", Some(act)),
-                _ => ("replace-spool", None),
+                Line::ReplaceSpool(_) => ("replace-spool", None),
+                _ => unreachable!("the arm takes these two words"),
             };
             let command = Command::Status { root: root.clone() };
             let failed = |text: String| (Exit::Failed, text);
             let answer = match leased(&command) {
                 Ok(Leased::Served(opened)) => {
-                    let now = tod_store_sqlite::system_clock();
-                    let exchange = tod_host_os::exchange::names;
                     let done = match act {
-                        Some(act) => spend::write(&*opened.records, &*opened.blobs, act),
-                        None => replace::replace(command.root(), opened, now, exchange),
+                        Some(act) => spend::write(opened, act),
+                        None => {
+                            let now = tod_store_sqlite::system_clock();
+                            let exchange = tod_host_os::exchange::names;
+                            replace::replace(command.root(), opened, now, exchange)
+                        }
                     };
                     done.map_err(failed)
                 }
