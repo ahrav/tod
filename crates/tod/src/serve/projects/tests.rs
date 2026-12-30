@@ -1327,3 +1327,119 @@ fn a_member_that_moves_ahead_of_any_read_of_a_spend_word_stands_behind_the_word(
         }
     }
 }
+
+#[test]
+fn each_of_eight_shares_is_raised_to_what_the_others_leave_at_the_version_first_read() {
+    let names = ["a/A", "a/a", "a/b", "a/c", "a/d", "a/e", "a/f", "a/g"];
+    let most = u64::MAX - 7;
+    for name in names {
+        let root = Root::new();
+        assert_eq!(root.gain(&names.map(|name| (name, 1))).0, Ok(()));
+        let raised = |figure, name: &str, (method, at), act| {
+            let figure = NonZeroU64::new(figure).expect("a share");
+            let fault = (method, at, Grant::Proceed);
+            root.said(&SpendAct::Share(figure, name.to_owned()), fault, act)
+        };
+        let (unnamed, _) = raised(most, "A/a", (Method::Get, 0), None);
+        let text = "the root holds no project of that name";
+        assert_eq!(unnamed, Err(text.to_owned()), "past the root's cap");
+        assert!(root.says(&cap(u64::MAX)).is_ok(), "the root's cap");
+        for (other, spent) in names.into_iter().zip(50..).filter(|own| own.0 != name) {
+            assert!(root.says(&named(spent, other)).is_ok(), "{other} spent");
+        }
+        let (past, reads) = raised(most + 1, name, (Method::Get, 0), None);
+        assert!(past.is_err(), "{name}: past the sum");
+        let key = Key::Scope(root.project(name).0.id);
+        let act: Act = Box::new(move |records| moved(records, &key));
+        let (answer, _) = raised(most, name, (Method::Get, reads), Some(act));
+        assert_eq!(answer, Err(SPEND_REFUSED.to_owned()), "{name} moves");
+        let (answer, commits) = raised(most, name, (Method::Commit, 0), None);
+        assert_eq!((answer.is_ok(), commits), (true, 1), "{name}: at the sum");
+        assert_eq!(root.project(name).0.budget.cap(), cost(most), "{name}");
+    }
+}
+
+fn share(figure: u64) -> SpendAct {
+    let figure = NonZeroU64::new(figure).expect("a share");
+    SpendAct::Share(figure, A.0.to_owned())
+}
+
+fn shared(stored: &[(&str, u64)], spent: Option<(u64, u64)>) -> Root {
+    let root = Root::new();
+    assert_eq!(root.gain(stored).0, Ok(()));
+    assert!(root.says(&named(9, B.0)).is_ok(), "the other's spend");
+    if let Some((settled, held)) = spent {
+        root.spend(settled, held);
+    }
+    root
+}
+
+#[test]
+fn a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken() {
+    for spent in [None, Some((5, 1)), Some((60, 0)), Some((u64::MAX, 1))] {
+        for figure in (2..=CAP).chain([u64::MAX - B.1]) {
+            let gained = shared(&[B], spent).gain(&[(A.0, figure), B]).0;
+            let want = gained
+                .map_err(|text| text.replace("shares of TOD_PROJECTS", "shares with this raise"));
+            let (raised, puts) = shared(&[(A.0, 1), B], spent).puts(&share(figure));
+            assert_eq!(puts, usize::from(raised.is_ok()), "{spent:?}: {figure}");
+            assert_eq!(raised.map(drop), want, "{spent:?}: {figure}");
+        }
+    }
+}
+
+#[test]
+fn a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its_commit() {
+    let made = || shared(&[(A.0, 30), B], Some((5, 1)));
+    let said = |method, at, grant| {
+        let (root, before) = (made(), made().rows());
+        let (answer, calls) = root.said(&share(54), (method, at, grant), None);
+        (answer, root.rows() == before, calls)
+    };
+    for method in [Method::Get, Method::RecordsWith, Method::Now] {
+        let (answer, still, calls) = said(method, 0, Grant::Proceed);
+        assert!(answer.is_ok() && !still && calls > 0, "{method:?}");
+        for at in 1..=calls {
+            let behind = method == Method::Get && at == calls;
+            let text = if behind { SPEND_UNKNOWN } else { SPEND_UNREAD };
+            let (answer, still, _) = said(method, at, Grant::FailBefore);
+            let want = (Err(text.to_owned()), !behind);
+            assert_eq!((answer, still), want, "{method:?} {at}");
+        }
+    }
+    for (grant, stays) in [(Grant::FailBefore, true), (Grant::ApplyAndFail, false)] {
+        let (answer, still, _) = said(Method::Commit, 1, grant);
+        assert_eq!((answer, still), (Err(SPEND_UNKNOWN.to_owned()), stays));
+    }
+    type Moves = fn(&InMemoryRecordStore, ScopeId);
+    let moves: [(bool, Moves); 3] = [
+        (false, |records, id| moved(records, &Key::Scope(id))),
+        (true, |records, id| moved(records, &Key::Spend(id))),
+        (false, |records, id| {
+            let row = Spend::new(id, CompartmentId::of(id), Timestamp::from_millis(1));
+            let first = Transaction::new().put(Record::Spend(row), Expect::Absent);
+            records.commit(first).expect("a first spend");
+        }),
+    ];
+    for (stands, moves) in moves {
+        let root = made();
+        if stands {
+            assert!(root.says(&named(3, A.0)).is_ok(), "the project's spend");
+        }
+        let id = root.project(A.0).0.id;
+        let act: Act = Box::new(move |records| moves(records, id));
+        let fault = (Method::Commit, 1, Grant::Proceed);
+        let answer = root.said(&share(54), fault, Some(act)).0;
+        assert_eq!(answer, Err(SPEND_REFUSED.to_owned()), "{stands}");
+        assert_eq!(root.project(A.0).0.budget.cap(), cost(30), "{stands}");
+    }
+    let (root, at) = (made(), Timestamp::from_millis(1));
+    let row = Spend::new(root.id, CompartmentId::of(root.project(A.0).0.id), at);
+    let put = Transaction::new().put(Record::Spend(row), Expect::Version(1));
+    root.family.record_store().commit(put).expect("a row");
+    root.reads_none(&[share(54)], "the root's row in another compartment");
+    for figure in [30, 29] {
+        let answer = root.says(&share(figure));
+        assert!(answer.is_ok(), "{figure} reads no such row: {answer:?}");
+    }
+}

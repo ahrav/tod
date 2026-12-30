@@ -1062,6 +1062,36 @@ fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
 }
 
 #[test]
+fn a_log_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("unread-log");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join(FILE_NAME);
+    let answer = super::preflight_by(&main, |log| {
+        assert_eq!(log, super::sidecar(&main, "-wal"), "the log's name");
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert_eq!(
+        answer,
+        Err(OpenError::Failed {
+            step: "check the log's length",
+            class: ErrorClass::Io,
+            code: 5,
+        })
+    );
+    remove(&dir);
+}
+
+#[test]
+fn time_remains_below_the_wait_and_none_at_it_or_past_it() {
+    use super::store::remains;
+    let wait = std::time::Duration::from_secs(5);
+    let step = std::time::Duration::from_nanos(1);
+    assert!(remains(wait - step, wait), "one nanosecond is left");
+    assert!(!remains(wait, wait), "the wait has passed");
+    assert!(!remains(wait + step, wait), "the wait passed before");
+}
+
+#[test]
 fn attachment_lookup_error_is_not_an_absent_database() {
     let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
     assert_eq!(

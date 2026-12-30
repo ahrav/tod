@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tod::carry;
 use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
@@ -226,6 +227,9 @@ fn main() -> ExitCode {
                     exit
                 }
             }
+        }
+        Ok(Line::Carry(directory)) => {
+            carry::carry(&directory, front(), Client::system(), &mut out, &mut err)
         }
         Ok(Line::Operator(command)) => match leased(&command) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),
@@ -531,12 +535,16 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
     )))
 }
 
-fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
-    let values = [
-        std::env::var_os("TOD_FRONT_FOR"),
+fn front() -> [Option<OsString>; 2] {
+    [
         std::env::var_os("TOD_FRONT"),
         std::env::var_os("TOD_FRONT_REGION"),
-    ];
+    ]
+}
+
+fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    let [front, region] = front();
+    let values = [std::env::var_os("TOD_FRONT_FOR"), front, region];
     forward::held(command, values, Client::system(), out, err)
 }
 

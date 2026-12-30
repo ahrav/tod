@@ -8,7 +8,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Key, Position, Scope, SourceId, Timestamp};
+use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
@@ -71,6 +71,7 @@ pub struct Stepper {
     took: bool,
     seeking: bool,
     passes: u64,
+    pass_held: Vec<CompartmentId>,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
@@ -127,6 +128,7 @@ impl Stepper {
             took: false,
             seeking: true,
             passes: 0,
+            pass_held: Vec::new(),
             jobs: None,
         })
     }
@@ -317,7 +319,7 @@ impl Board {
     ) -> Self {
         let listed = stepper.listed(&spool, refused());
         let projects = stepper.projects(&spool);
-        let mut shown = Shown::new(health.listing(&listed, &projects));
+        let mut shown = Shown::new(health.listing(&listed, &projects, &[]).0);
         shown.routed = listed.len() > 1;
         Self {
             shown,
@@ -327,7 +329,9 @@ impl Board {
     }
 
     /// `post` samples the figures at publication time and uses the board's status for the health document.
-    pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
+    /// `post` returns `stepper.pass_held` when `listing` selects `degraded` with reason `log_pass_held`, and an empty
+    /// slice otherwise.
+    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
         let mut listed = stepper.listed(&self.spool, (self.refused)());
         for (source, figures) in &mut listed {
             self.failing(&source.id(), figures);
@@ -336,7 +340,9 @@ impl Board {
         for (_, source, figures) in &mut projects {
             self.failing(source, figures);
         }
-        self.shown.show(health.listing(&listed, &projects));
+        let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
+        self.shown.show(document);
+        covered
     }
 
     fn failing(&self, source: &SourceId, figures: &mut Figures) {
@@ -480,6 +486,7 @@ pub fn run(
     #[cfg(feature = "agent")]
     let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen = vec![None; stepper.worker_sources.len()];
+    let mut told = Vec::new();
     loop {
         if stop_asked() {
             return 0;
@@ -513,7 +520,8 @@ pub fn run(
             }
             called = Some(now);
         }
-        board.post(&stepper, health);
+        stepper.pass_held = faults.blobs.pass_held();
+        tell(&mut told, board.post(&stepper, health));
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);
@@ -541,6 +549,27 @@ pub fn run(
             }
         }
     }
+}
+
+/// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered
+/// slice.
+fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    for line in turned(told, now) {
+        super::said(line);
+    }
+    *told = now.to_vec();
+}
+
+#[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
+fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
+    let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
+    let ended = "the service no longer reports a held pass";
+    let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
+    let begins = now.iter().filter(|at| !told.contains(at));
+    let ends = told.iter().filter(|at| !now.contains(at));
+    let begins = begins.map(|at| line(at, begun));
+    begins.chain(ends.map(|at| line(at, ended))).collect()
 }
 
 #[cfg(feature = "agent")]
@@ -630,10 +659,10 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, turned, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
-    use tod_core::records::{Position, Timestamp};
+    use tod_core::records::{CompartmentId, Position, ScopeId, Timestamp};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -705,5 +734,39 @@ mod tests {
         assert!(due(Some(at(below)), at(u64::MAX)));
         assert!(!due(Some(at(below + 1)), at(u64::MAX)));
         assert!(!due(Some(at(u64::MAX)), at(u64::MAX)));
+    }
+
+    #[test]
+    fn each_held_compartment_is_told_once_at_its_begin_and_once_at_its_end() {
+        let [a, b] = [0xa, 0xb].map(|draw| ScopeId::mint(at(0), draw).expect("an id"));
+        let [a, b] = [a, b].map(CompartmentId::of);
+        let begun = |digit| {
+            format!(
+                "blobs: compartment 0000000000000000000000000000000{digit}: a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands"
+            )
+        };
+        let ended = |digit| {
+            format!(
+                "blobs: compartment 0000000000000000000000000000000{digit}: the service no longer reports a held pass"
+            )
+        };
+        let mut told = Vec::new();
+        let mut pass = |now: &[CompartmentId]| {
+            let lines = turned(&told, now);
+            told = now.to_vec();
+            lines
+        };
+        let none = Vec::<String>::new();
+        assert_eq!(pass(&[]), none);
+        assert_eq!(pass(&[a]), [begun('a')]);
+        for _ in 0..9 {
+            assert_eq!(pass(&[a]), none);
+        }
+        assert_eq!(pass(&[]), [ended('a')]);
+        assert_eq!(pass(&[]), none);
+        assert_eq!(pass(&[a, b]), [begun('a'), begun('b')]);
+        assert_eq!(pass(&[b]), [ended('a')]);
+        assert_eq!(pass(&[a]), [begun('a'), ended('b')]);
+        assert_eq!(pass(&[a, b]), [begun('b')], "one joins the other");
     }
 }

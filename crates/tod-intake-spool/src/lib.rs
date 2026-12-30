@@ -1616,7 +1616,7 @@ fn run_checkpoint(
     let interrupt = connection.get_interrupt_handle();
     let started = std::time::Instant::now();
     let handler = move |_| {
-        if patient && started.elapsed() < wait {
+        if patient && remains(started.elapsed(), wait) {
             std::thread::sleep(STEP);
             return true;
         }
@@ -2098,7 +2098,7 @@ fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, F
         Some(None) => Err(held()),
         None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
-                Err(error) if busy(&error) && started.elapsed() < timeout => {
+                Err(error) if busy(&error) && remains(started.elapsed(), timeout) => {
                     std::thread::sleep(STEP);
                 }
                 begun => break begun,
@@ -2678,7 +2678,11 @@ fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -
         return false;
     }
     sleep(RETRY.min(remaining));
-    elapsed() < BUSY_TIMEOUT
+    remains(elapsed(), BUSY_TIMEOUT)
+}
+
+fn remains(elapsed: Duration, wait: Duration) -> bool {
+    elapsed < wait
 }
 
 fn gate(dir: &Path) -> Option<File> {

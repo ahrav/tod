@@ -3141,6 +3141,74 @@ mod an_effect_refused_for_a_missing_payload {
         drop(watch);
         case.finish();
     }
+
+    #[test]
+    fn a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in() {
+        use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+        use tod_core::records::Key;
+        let case = Case::new("serve-unheld-held-pass");
+        let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
+        let plant = |opened: &Opened| {
+            let made = unheld::plant(opened);
+            let (scope, home) = (made.operation.scope, made.operation.compartment);
+            let at = Timestamp::from_millis(START);
+            let note = made.alert().note(scope, home, at).expect("a note");
+            let noted = Transaction::new().put(Record::Note(note), Expect::Absent);
+            opened.records.commit(noted).expect("the noted operation");
+            made
+        };
+        let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+            watch.ran("pause", None);
+            let cursor = Key::SourceCursor(support::source());
+            let cursor = watch.opened.records.get(&cursor).expect("a read");
+            let Some(Record::SourceCursor(cursor)) = cursor.map(|row| row.into_record()) else {
+                panic!("the source's cursor");
+            };
+            let at = cursor.compartment;
+            let logged = watch.opened.blobs.put(at, b"a first payload");
+            logged.expect("a put into the log");
+            let file = format!("{}.db", at.scope());
+            let file = layout.data().join("blobs").join(file);
+            let reader = rusqlite::Connection::open(&file).expect("a reader");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            support::append(&layout, &["a"]);
+            let read = |watch: &Watch| {
+                let answer = support::exchange(watch.address, &watch.client, &support::admitted());
+                assert_eq!(support::parts(&answer).0, "HTTP/1.1 200 OK");
+                let document = support::document(&answer);
+                let unread = document["sources"][0]["unread"].as_u64();
+                let listed = watch
+                    .ran("status", None)
+                    .contains(&watch.made.line().into());
+                (told(&document), unread, listed)
+            };
+            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            vec![
+                Box::new(move || {
+                    let held = [json!("degraded"), json!("log_pass_held")];
+                    assert_eq!(read(&first), (held, Some(1), true), "both states stand");
+                    reader.execute_batch("COMMIT").expect("the reader's end");
+                }),
+                Box::new(move || {
+                    let unheld = (degraded(), Some(0), true);
+                    assert_eq!(read(&second), unheld, "the delivery is in");
+                    second.ran("cancel", Some(second.made.operation.task));
+                    second.clock.advance(30_000);
+                }),
+                Box::new(move || assert_eq!(read(&last), (healthy(), Some(0), false))),
+            ]
+        };
+        let watch = looped(&case, &clock, plant, stages);
+        assert_eq!(watch.since(), (vec![], vec![]), "each step stood paused");
+        drop(watch);
+        case.finish();
+    }
 }
 
 mod sv_23_the_loop_exits_on_a_stores_fault {
@@ -4170,6 +4238,499 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
         assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
+    }
+}
+
+mod the_lines_of_a_held_pass {
+    use super::*;
+    use tod::serve::run::{Faults, Stepper};
+    use tod::serve::wire;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ScopeId, Timestamp};
+
+    fn other() -> CompartmentId {
+        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id"))
+    }
+
+    fn told(line: &str, at: CompartmentId) -> bool {
+        line.starts_with(&format!("tod serve: blobs: compartment {}: ", at.scope()))
+    }
+
+    fn registered(case: &Case) -> CompartmentId {
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        CompartmentId::of(support::registered(&records))
+    }
+
+    #[test]
+    fn two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step() {
+        let name = "the_lines_of_a_held_pass::two_held_compartments_take_a_begin_line_each_ahead_of_the_loops_next_step";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(false);
+        }
+        let case = Case::new("serve-held-two");
+        let ran = support::spawn(name, "two", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let mut held = [registered(&case), other()];
+        held.sort_unstable();
+        let text = stderr(&ran);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(told(lines[0], held[0]) && told(lines[1], held[1]), "{text}");
+        assert_eq!(lines[2], "@1 \"degraded\" \"log_pass_held\"");
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop() {
+        let name = "the_lines_of_a_held_pass::a_standard_error_that_takes_no_byte_delays_no_document_and_does_not_stop_the_loop";
+        if support::role().is_some() {
+            return one_step_beside_held_compartments(true);
+        }
+        for drained in [true, false] {
+            let case = Case::new("serve-held-full");
+            let (unread, writer) = std::io::pipe().expect("a pipe");
+            let filled = support::fill(&writer);
+            let mut command = support::rerun(name, "full", case.root(), &LINE);
+            command.stderr(writer).stdout(std::process::Stdio::piped());
+            let mut child = support::Child::start(command, "full");
+            child.line(support::OUT, "@shown");
+            if drained {
+                let read = unread.try_clone().expect("the pipe's read end");
+                child.attach(support::ERR, read, filled + support::CAPTURE);
+            }
+            let ran = child.ended();
+            assert_eq!(ran.status.code(), Some(0), "drained {drained}: {ran:?}");
+            if drained {
+                let text = stderr(&ran);
+                let mut lines = text.lines().filter(|line| !line.is_empty());
+                let line = lines.next().expect("a line behind the document");
+                assert!(told(line, registered(&case)), "{line}");
+                assert_eq!(lines.next(), None);
+            }
+            drop(unread);
+            case.finish();
+        }
+    }
+
+    fn one_step_beside_held_compartments(full: bool) {
+        let root = std::env::current_dir().expect("the child's working directory");
+        let clock = StoreClock::at(START);
+        let mut wired = support::wired_at(&root, &clock);
+        let settled = wired.health.write(Status::Healthy);
+        settled.expect("the settled line");
+        let at = CompartmentId::of(support::registered(&*wired.opened.records));
+        let blobs = wired.layout.data().join("blobs");
+        let store = tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle");
+        let held = if full { vec![at] } else { vec![at, other()] };
+        let readers = held.iter().map(|at| {
+            let made = wired.opened.blobs.put(*at, b"a first payload");
+            made.expect("the compartment's file");
+            let file = blobs.join(format!("{}.db", at.scope()));
+            let [own, reader] =
+                [&file; 2].map(|file| rusqlite::Connection::open(file).expect("open"));
+            let unwaited = own.busy_timeout(std::time::Duration::ZERO);
+            unwaited.expect("a refused pass answers at once");
+            store.adopt(*at, own).expect("the adopted connection");
+            let logged = store.put(*at, b"a second payload");
+            logged.expect("a put into the log");
+            let begun = reader.execute_batch("BEGIN; SELECT count(*) FROM blob;");
+            begun.expect("the reader's word");
+            let log = std::fs::File::options()
+                .write(true)
+                .open(file.with_extension("db-wal"));
+            log.and_then(|log| log.set_len(1 << 28))
+                .expect("the log's length");
+            assert!(store.put(*at, b"a third payload").is_err());
+            reader
+        });
+        let readers: Vec<_> = readers.collect();
+        wired.opened.blobs = Arc::new(store);
+
+        let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        support::append(&wired.layout, &["a"]);
+        let shown = board.shown.clone();
+        if full {
+            let shown = shown.clone();
+            std::thread::spawn(move || {
+                while !String::from_utf8_lossy(&shown.bytes()).contains("log_pass_held") {
+                    std::thread::yield_now();
+                }
+                println!("\n@shown");
+            });
+        }
+        let stops = support::stops(move |stop| {
+            if let (Stop::Stepped(_), false) = (stop, full) {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&shown.bytes()).expect("JSON");
+                let [pass, status, reason] =
+                    ["passes", "status", "reason"].map(|name| &document[name]);
+                eprintln!("@{pass} {status} {reason}");
+            }
+        });
+        let (wait, stops) = support::guarded(support::done_at_first_wait(), stops);
+        let status = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(status, 0);
+        drop(readers);
+    }
+}
+
+mod a_reader_that_holds_the_pass_of_a_compartments_log {
+    use super::sv_19_the_step_reads_the_pause_first::misshapen;
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tod::serve::layout::Layout;
+    use tod::serve::run::{self, Faults, Stepper};
+    use tod::serve::wire::{self, Wired};
+    use tod_blob_fs::FsBlobStore;
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, EventStatus, Key, Scope, ScopeId, SourceId, Timestamp};
+    use tod_intake_spool::IntakeSpool;
+
+    const CUT: u64 = 1 << 28;
+
+    struct Held {
+        layout: Layout,
+        clock: StoreClock,
+        at: CompartmentId,
+        handle: Arc<FsBlobStore>,
+        producer: Arc<IntakeSpool>,
+        reader: rusqlite::Connection,
+    }
+
+    impl Held {
+        fn say(&self, sql: &str) {
+            self.reader.execute_batch(sql).expect("the reader's word");
+        }
+
+        fn begin(&self) {
+            assert_eq!(self.handle.pass_held(), []);
+            self.say("BEGIN; SELECT count(*) FROM blob;");
+            let name = format!("{}.db-wal", self.at.scope());
+            let log = std::fs::File::options()
+                .write(true)
+                .open(self.layout.data().join("blobs").join(name));
+            log.and_then(|log| log.set_len(CUT))
+                .expect("the log's length");
+        }
+
+        fn refused(&self, bytes: &[u8]) {
+            let refused = self
+                .handle
+                .put(self.at, bytes)
+                .map_err(|error| error.kind());
+            assert_eq!(refused.err(), Some(PortErrorKind::Unavailable));
+            assert_eq!(self.handle.pass_held(), [self.at]);
+            assert_eq!(self.handle.fault(), None, "the handle is left usable");
+        }
+
+        fn commits(&self, bytes: &[u8]) {
+            self.handle.put(self.at, bytes).expect("a commit");
+            assert_eq!(self.handle.pass_held(), []);
+        }
+
+        fn kill_the_producer(&self) {
+            let spool = support::spool_file(&self.layout);
+            let orphan = "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                          VALUES (x'6b', 1, x'6b', x'6b', x'', x'')";
+            spool.execute(orphan, []).expect("a row with no source");
+            let source = SourceId::new("k").expect("a source");
+            assert!(self.producer.last(&source).is_err() && self.producer.is_dead());
+            let repair = "DELETE FROM delivery WHERE source = x'6b'";
+            spool.execute(repair, []).expect("the damage goes");
+        }
+    }
+
+    fn lines(records: &dyn RecordStore) -> [String; 2] {
+        let scope = support::registered(records);
+        [
+            "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands",
+            "the service no longer reports a held pass",
+        ]
+        .map(|text| format!("tod serve: blobs: compartment {scope}: {text}\n"))
+    }
+
+    fn healthy(from: u64, to: u64, step: &str) -> String {
+        String::from_iter((from..=to).map(|n| format!("@{n} {step} \"healthy\" null 0\n")))
+    }
+
+    fn degraded(from: u64, to: u64, step: &str) -> String {
+        let word = r#""degraded" "log_pass_held" 1"#;
+        String::from_iter((from..=to).map(|n| format!("@{n} {step} {word}\n")))
+    }
+
+    fn read(document: &[u8]) -> (serde_json::Value, String) {
+        let document: serde_json::Value = serde_json::from_slice(document).expect("JSON");
+        let unread = &document["sources"][0]["unread"];
+        let word = format!("{} {} {unread}", document["status"], document["reason"]);
+        (document, word)
+    }
+
+    fn served(
+        first: &[&str],
+        waits: usize,
+        act: impl Fn(&Held, u64) -> bool + Send + Sync + 'static,
+    ) {
+        let root = std::env::current_dir().expect("the child's working directory");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            mut health,
+            mut opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = support::wired_at(&root, &clock);
+        health.write(Status::Healthy).expect("the settled line");
+        let settled = std::fs::read(layout.health()).expect("the health file");
+        let at = CompartmentId::of(support::registered(&*opened.records));
+        let blobs = layout.data().join("blobs");
+        let file = blobs.join(format!("{}.db", at.scope()));
+        let [own, reader] = [&file; 2].map(|file| rusqlite::Connection::open(file).expect("open"));
+        let unwaited = own.busy_timeout(std::time::Duration::ZERO);
+        unwaited.expect("a refused pass answers at once");
+        opened.blobs = Arc::new(FsBlobStore::open(&blobs).expect("a second handle"));
+        opened.blobs.adopt(at, own).expect("the adopted connection");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        support::append(&layout, first);
+        let (shown, handle) = (board.shown.clone(), Arc::clone(&opened.blobs));
+        let held = Mutex::new(Held {
+            layout,
+            clock,
+            at,
+            handle,
+            producer,
+            reader,
+        });
+        let asked = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&asked);
+        let stops = support::stops(move |at| {
+            let Stop::Stepped(stepped) = at else { return };
+            let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            let file = std::fs::read(held.layout.health()).expect("the health file");
+            assert_eq!(file, settled, "the health file keeps its bytes");
+            let (document, word) = read(&shown.bytes());
+            let pass = document["passes"].as_u64().expect("a count");
+            let step = match stepped {
+                Stepped::Paused(_) => "paused",
+                Stepped::Unread => "unread",
+                Stepped::Passed(_) => "passed",
+            };
+            eprintln!("@{pass} {step} {word}");
+            stop.store(act(&held, pass), Ordering::SeqCst);
+        });
+        let mut left = waits;
+        let wait = Box::new(move |_| {
+            left -= 1;
+            if left > 0 { Woke::Again } else { Woke::Done }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let asked: run::StopAsked = Arc::new(move || asked.load(Ordering::SeqCst));
+        let status = run::run(stepper, &faults, wait, &asked, &stops, &mut health, &board);
+        eprintln!("@end {status} {}", read(&board.shown.bytes()).1);
+    }
+
+    #[test]
+    fn the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::the_document_and_two_lines_tell_it_and_the_health_file_keeps_its_bytes";
+        if support::role().is_some() {
+            let put = std::sync::atomic::AtomicU64::new(0);
+            return served(&["a"], 5, move |held, pass| {
+                match pass {
+                    2 => {
+                        held.begin();
+                        held.refused(b"a put that nothing tries again");
+                        put.store(held.handle.puts(), Ordering::SeqCst);
+                    }
+                    3 => support::append(&held.layout, &["b"]),
+                    4 => assert_eq!(held.handle.puts(), put.load(Ordering::SeqCst)),
+                    5 | 11 => held.say("COMMIT"),
+                    10 | 16 => {
+                        held.begin();
+                        support::append(&held.layout, &[if pass == 10 { "c" } else { "d" }]);
+                    }
+                    _ => {}
+                }
+                false
+            });
+        }
+        let case = Case::new("serve-pass-held");
+        let ran = support::spawn(name, "held pass", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        support::ended(&records, 3);
+        let [begun, ended] = lines(&records);
+        let told = [
+            &healthy(1, 3, "passed"),
+            &begun,
+            &degraded(4, 5, "passed"),
+            &ended,
+            &healthy(6, 10, "passed"),
+            &begun,
+            &degraded(11, 11, "passed"),
+            &ended,
+            &healthy(12, 16, "passed"),
+            &begun,
+            &degraded(17, 17, "passed"),
+            "@end 0 \"degraded\" \"log_pass_held\" 1\n",
+        ];
+        assert_eq!(stderr(&ran), told.concat());
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::a_paused_and_an_unread_step_tell_it_and_a_stop_beside_it_prints_no_end";
+        if support::role().is_some() {
+            return served(&[], 11, |held, pass| {
+                let (layout, clock) = (&held.layout, &held.clock);
+                let records = support::open_records(layout, clock);
+                let commit = |record, expect| {
+                    let row = Transaction::new().put(record, expect);
+                    records.commit(row).expect("the store's scope row");
+                };
+                match pass {
+                    1 | 6 => {
+                        let expect = if pass == 1 {
+                            held.commits(b"the first use");
+                            Expect::Absent
+                        } else {
+                            let paused = records.get(&Key::Scope(ScopeId::STORE));
+                            let paused = paused.expect("a read").expect("the paused row");
+                            Expect::Version(paused.version())
+                        };
+                        commit(misshapen(), expect);
+                        support::append(layout, &["a"]);
+                        held.begin();
+                        held.refused(b"a put that nothing tries again");
+                    }
+                    2 => {
+                        held.say("COMMIT");
+                        held.commits(b"a commit with no step");
+                    }
+                    3 | 7 => {
+                        let planted = records.get(&Key::Scope(ScopeId::STORE));
+                        let planted = planted.expect("a read").expect("the planted row");
+                        let canonical = Scope::store(Timestamp::from_millis(START));
+                        commit(Record::Scope(canonical), Expect::Version(planted.version()));
+                        support::pause(layout, clock);
+                        if pass == 3 {
+                            held.begin();
+                        }
+                    }
+                    4 => held.say("COMMIT"),
+                    8 => {
+                        let still = "the repeat of a stored payload ends no hold";
+                        assert_eq!(held.handle.pass_held(), [held.at], "{still}");
+                        support::append(layout, &["b"]);
+                    }
+                    _ => {}
+                }
+                pass == 9
+            });
+        }
+        let case = Case::new("serve-pass-held-paused");
+        let ran = support::spawn(name, "held pass", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let [begun, ended] = lines(&records);
+        let told = [
+            &healthy(1, 1, "passed"),
+            &begun,
+            &degraded(2, 2, "unread"),
+            &ended,
+            "@3 unread \"healthy\" null 1\n",
+            &begun,
+            &degraded(4, 4, "paused"),
+            &ended,
+            &healthy(5, 6, "paused"),
+            &begun,
+            &degraded(7, 7, "unread"),
+            &ended,
+            &healthy(8, 8, "paused"),
+            &begun,
+            &degraded(9, 9, "paused"),
+            "@end 0 \"degraded\" \"log_pass_held\" 1\n",
+        ];
+        assert_eq!(stderr(&ran), told.concat());
+        let events = support::events(&records);
+        let pending = |event: &tod_core::records::Event| event.status == EventStatus::Pending;
+        assert!(
+            events.len() == 1 && events.iter().all(pending),
+            "{events:?}"
+        );
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end() {
+        let name = "a_reader_that_holds_the_pass_of_a_compartments_log::a_fault_beside_it_posts_from_the_last_reading_and_prints_no_end";
+        if let Some((role, _)) = support::role() {
+            return served(&[], 3, move |held, pass| {
+                match pass {
+                    1 => {
+                        held.commits(b"the first use");
+                        support::append(&held.layout, &["a"]);
+                        held.begin();
+                    }
+                    2 => {
+                        support::append(&held.layout, &["b"]);
+                        if role == "unwritten" {
+                            held.say("COMMIT");
+                            held.commits(b"a commit behind the last reading");
+                            let new = held.layout.health_new();
+                            std::fs::create_dir(new).expect("a directory at the new name");
+                        }
+                        held.kill_the_producer();
+                    }
+                    _ => panic!("a step behind the fault"),
+                }
+                false
+            });
+        }
+        let ends = [
+            (
+                "written",
+                "\"unhealthy\" \"stores\"",
+                support::unhealthy("stores"),
+            ),
+            (
+                "unwritten",
+                "\"degraded\" \"log_pass_held\"",
+                support::healthy(),
+            ),
+        ];
+        for (role, word, file) in ends {
+            let case = Case::new(&format!("serve-pass-held-fault-{role}"));
+            let ran = support::spawn(name, role, case.root(), &LINE);
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            let records = support::open_records(&case.layout(), &StoreClock::at(START));
+            let [begun, _] = lines(&records);
+            let end = format!("@end 1 {word} 2\n");
+            let told = [
+                &healthy(1, 1, "passed"),
+                &begun,
+                &degraded(2, 2, "passed"),
+                &end,
+            ];
+            assert_eq!(stderr(&ran), told.map(String::as_str).concat(), "{role}");
+            assert_eq!(support::status(&case.layout()), file, "{role}");
+            drop(records);
+            case.finish();
+        }
     }
 }
 
@@ -10327,16 +10888,13 @@ mod cq_17_a_root_has_one_owning_process {
             guarded(main),
             "the held arm and held stand as the guard reads them"
         );
-        let (first, second) = (
-            "std::env::var_os(\"TOD_FRONT_FOR\"),",
-            "std::env::var_os(\"TOD_FRONT\"),",
-        );
+        let (first, second) = ("std::env::var_os(\"TOD_FRONT_FOR\"),", "front,");
         let refused = [
             main.replace(
                 "Err(Unopened::Held) => held(&command, &mut out, &mut err),",
                 "Err(Unopened::Held) => { let _ = held(&command, &mut out, &mut err); leased(&command).err().map_or(Exit::Held, |_| Exit::Held) }",
             ),
-            main.replace(&format!("{first}\n        {second}"), &format!("{second}\n        {first}")),
+            main.replace(&format!("{first} {second}"), &format!("{second} {first}")),
             main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
         ];
         for planted in &refused {
@@ -10348,7 +10906,7 @@ mod cq_17_a_root_has_one_owning_process {
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
         let arm = "Err(Unopened::Held)=>held(&command,&mutout,&muterr),Err(Unopened::Refused(refusal))=>{";
-        let body = "fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),];forward::held(command,values,Client::system(),out,err)}";
+        let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(command,values,Client::system(),out,err)}";
         kept.matches(arm).count() == 1
             && kept.matches(body).count() == 1
             && kept.matches("held(").count() == 3

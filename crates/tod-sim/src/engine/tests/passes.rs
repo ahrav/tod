@@ -18,7 +18,9 @@ use crate::engine::{Run, after};
 use crate::liveness::PASS_CREDIT;
 use crate::plan_tasks::TaskPlan;
 use crate::plan_waits;
-use crate::ports::{Call, Engine, Grant, Keys, Leased, Method, PassMark, Slack, SlotId, hold};
+use crate::ports::{
+    Call, Engine, Grant, Keys, Leased, Method, PassMark, Slack, SlotId, Verb, hold,
+};
 use crate::report::{FailureId, Oracle, Report};
 use crate::roles::worker::Stepper;
 use crate::roles::{Did, Role};
@@ -717,6 +719,10 @@ impl Stage<'_> {
 }
 
 fn judged(act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
+    judged_at(0, act)
+}
+
+fn judged_at(seed: u64, act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
     let (hooks, handle) = run_handle();
     let none: Fault = Box::new(|_| None);
     let fault = Arc::new(Mutex::new(none));
@@ -743,7 +749,7 @@ fn judged(act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
         Ok(Did::Acted)
     });
     let case = scenario(vec![vec![role]], one_arrival());
-    let (report, _) = execute(case, CASE, 0, Oracle::On, hooks);
+    let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
     report
 }
 
@@ -1413,6 +1419,82 @@ fn a_grant_under_its_floor_or_a_lease_past_one_term_fails_the_run() {
     });
     let row = "a lease 1 ms past one term, put in a pass with no guard";
     ends(&report, &row, Some("lease.long"), &[]);
+    let detail = report.failure.expect("the failure").detail;
+    assert!(detail.contains("fence.owed"), "{row}: {detail}");
+}
+
+#[test]
+fn a_written_lease_under_one_term_from_its_start_mark_fails_the_run() {
+    use Road::{BehindAPass, Cancel, Claim, PassGrant, PassRenewal};
+    #[derive(Debug, Clone, Copy)]
+    enum Road {
+        Claim,
+        Cancel,
+        PassGrant,
+        PassRenewal,
+        BehindAPass,
+    }
+    const SEED: u64 = 5;
+    const FLOOR: Option<&str> = Some("lease.floor");
+    let rows = [
+        (Claim, 0, None),
+        (Claim, 1, FLOOR),
+        (Claim, 10_001, Some("grant.short")),
+        (PassGrant, 0, None),
+        (PassGrant, 1, FLOOR),
+        (PassRenewal, 0, None),
+        (PassRenewal, 1, FLOOR),
+        (Cancel, 1, None),
+        (BehindAPass, 1, None),
+    ];
+    for row @ (road, less, rule) in rows {
+        let report = judged_at(SEED, move |stage| {
+            let (_, lease) = stage.claim();
+            stage.tick(10_000);
+            let opened = stage.run.world.store_time();
+            assert_ne!(stage.ctx.clock(), opened, "two clocks");
+            let mut task = stage.run.world.task(lease.task).expect("the held task");
+            if !matches!(road, PassRenewal) {
+                task.grants_since_step += 1;
+                task.fencing_token = lease.token.successor().expect("a later token");
+            }
+            let ends = opened.as_millis() + 30_000 - less;
+            task.lease_expires_at = Some(Timestamp::from_millis(ends));
+            let held = stage.ctx.world().stored(&Key::Task(task.id));
+            let expect = Expect::Version(held.expect("the task").version());
+            let put = Transaction::new().put(Record::Task(task), expect);
+            let (run, store) = (Arc::clone(&stage.run), Arc::clone(stage.ctx.store()));
+            let write = |_: &Kernel| {
+                run.move_store(after(opened, 5));
+                store.commit(put).expect("the commit applies");
+            };
+            let verb = match road {
+                Claim => Verb::Claim(lease.task),
+                Cancel => Verb::CancelTask(lease.task),
+                PassGrant => return stage.pass(None, &[], write),
+                PassRenewal => return stage.pass(Some(&lease), &[], write),
+                BehindAPass => {
+                    stage.pass(None, &[], |_| {});
+                    return write(&stage.kernel);
+                }
+            };
+            let made = stage.ctx.call(verb, None, |kernel| {
+                write(kernel);
+                Ok(())
+            });
+            made.expect("the verb returns");
+        });
+        ends(&report, &row, rule, &[]);
+    }
+    let report = judged_at(SEED, |stage| {
+        let lease = stage.claimed();
+        stage.tick(10_000);
+        let mut task = stage.run.world.task(lease.task).expect("the held task");
+        task.lease_expires_at = Some(after(stage.run.world.store_time(), 29_999));
+        stage.bare(Record::Task(task));
+    });
+    let row = "a renewal 1 ms short in a pass with no guard";
+    ends(&report, &row, FLOOR, &[]);
     let detail = report.failure.expect("the failure").detail;
     assert!(detail.contains("fence.owed"), "{row}: {detail}");
 }

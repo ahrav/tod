@@ -39,10 +39,14 @@ pub struct Front {
 pub fn named(root: &Path, values: [Option<OsString>; 3]) -> Option<Front> {
     let [served, address, region] = values;
     let same_root = stores::resolved(Path::new(&served?)).ok()? == stores::resolved(root).ok()?;
+    front([address, region]).filter(|_| same_root)
+}
+
+pub(crate) fn front(values: [Option<OsString>; 2]) -> Option<Front> {
+    let [address, region] = values;
     let (address, region) = (address?.into_string().ok()?, region?.into_string().ok()?);
     let visible = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic());
-    let sound = same_root
-        && address.starts_with("https://")
+    let sound = address.starts_with("https://")
         && visible(&address)
         && !address.contains('@')
         && visible(&region)

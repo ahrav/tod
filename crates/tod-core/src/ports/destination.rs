@@ -448,15 +448,14 @@ fn race(
                     // The `released` gate keeps every worker out of `deliver` until all workers have returned
                     // from `barrier.wait()`. Workers can resume at different times after the barrier opens, and
                     // the gate raises the chance that the two handles' deliveries overlap.
-                    released.fetch_add(1, Ordering::SeqCst);
-                    while released.load(Ordering::SeqCst) < count {
-                        std::thread::yield_now();
-                    }
+                    pass_together(released, count, std::thread::yield_now);
+                    assert_eq!(released.load(Ordering::SeqCst), count, "every worker is in");
                     Some(handle.deliver(record, payload))
                 }));
                 permits.push(permit);
             }
         }
+        assert_eq!(running.len(), count, "every counted worker is spawned");
         for permit in permits {
             permit
                 .send(())
@@ -470,6 +469,13 @@ fn race(
         });
         joined.collect()
     })
+}
+
+fn pass_together(released: &AtomicUsize, count: usize, mut pause: impl FnMut()) {
+    released.fetch_add(1, Ordering::SeqCst);
+    while released.load(Ordering::SeqCst) < count {
+        pause();
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +521,20 @@ mod tests {
         let hash = ContentHash::of(payload);
         let operation = Operation::new(id, task, hash, tracker(), scope, compartment, at);
         [(operation.clone(), payload), (operation, payload)]
+    }
+
+    #[test]
+    fn the_gate_pauses_while_a_caller_is_away_and_opens_once_all_are_in() {
+        for (count, away) in [(2, 1), (3, 2)] {
+            let released = AtomicUsize::new(0);
+            let mut pauses = 0;
+            pass_together(&released, count, || {
+                pauses += 1;
+                assert!(pauses <= away, "no pause follows the last caller");
+                released.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(pauses, away, "a pause for each caller that is away");
+        }
     }
 
     #[test]

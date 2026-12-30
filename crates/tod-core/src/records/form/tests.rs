@@ -3018,6 +3018,56 @@ fn a_body_other_than_the_record_s_own_is_not_canonical() {
     );
 }
 
+#[test]
+fn an_unmatched_body_takes_its_own_bytes_and_no_others() {
+    use super::Unmatched;
+    use postcard::Error::SerializeBufferFull;
+    use postcard::ser_flavors::Flavor;
+
+    let encodings: [&[&[u8]]; 3] = [&[b"abcd"], &[b"ab", b"cd"], &[b"abcd", b""]];
+    let bodies: [(&[u8], _); 6] = [
+        (b"abcd", Ok(Ok(()))),
+        (b"xbcd", Err(SerializeBufferFull)),
+        (b"abCd", Err(SerializeBufferFull)),
+        (b"abcx", Err(SerializeBufferFull)),
+        (b"abcde", Ok(Err(SerializeBufferFull))),
+        (b"abc", Err(SerializeBufferFull)),
+    ];
+    for (body, expected) in bodies {
+        let mut left = Unmatched(body);
+        let pushed = b"abcd".iter().try_for_each(|byte| left.try_push(*byte));
+        let finalized = pushed.map(|()| left.finalize());
+        assert_eq!(finalized, expected, "pushes against {body:?}");
+        for parts in encodings {
+            let mut left = Unmatched(body);
+            let extended = parts.iter().try_for_each(|part| left.try_extend(part));
+            let finalized = extended.map(|()| left.finalize());
+            assert_eq!(finalized, expected, "{parts:?} against {body:?}");
+        }
+    }
+}
+
+#[test]
+fn destinations_apart_in_their_last_byte_alone_are_canonical_in_one_order() {
+    let stem = "d".repeat(DestinationId::MAX_LEN - 1);
+    let [first, second] = ["a", "b"].map(|end| text(DestinationId::new, &(stem.clone() + end)));
+    let Record::Scope(mut scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    scope.authority = Authority::empty()
+        .with_publish(first.clone())
+        .with_publish(second.clone());
+    let scope = Record::Scope(scope);
+    let body = encode(&scope).expect("a scope at the level encodes");
+    let in_order = stored(&[&first, &second]);
+    let swapped = spliced(&body, &in_order, &stored(&[&second, &first]));
+    assert_eq!(
+        decode(RecordKind::Scope, &swapped),
+        Err(FormError::NotCanonical)
+    );
+    assert_eq!(decode(RecordKind::Scope, &body), Ok(scope));
+}
+
 /// The plain scope's body with its empty alias set and its absent purpose, each one byte 0 behind the default
 /// name, replaced by `aliases` and `purpose`.
 fn plain_scope_with(aliases: &[u8], purpose: &[u8]) -> Vec<u8> {

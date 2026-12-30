@@ -20,6 +20,7 @@ use serde_json::json;
 use tod_reference_reader::{
     ARGUMENTS, BOUND, ENVIRONMENT, Ended, Fault, Kind, OVERRIDES, Reader, SEALED, Wait, Zeroizing,
 };
+use tod_reference_reader::{INTAKE_ARGUMENTS, INTAKE_MODEL};
 use tod_reference_reader::{MODEL, MODEL_PATH, OPERATOR_ARGUMENTS, OPERATOR_BOUND, Operated};
 
 const REGION: &str = "eu-north-1";
@@ -1684,4 +1685,159 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
 
 fn ended(status: Option<i32>, output: &[u8]) -> Operated {
     (status, Zeroizing::new(output.to_vec()))
+}
+
+const EVENT_BYTES: &[u8] = b"{\"v\":1,\r\n\"id\":\"\xff\"}\r\n";
+
+const EVENT_CALL: &str = "/bin/cat \"$HOME/event\" > \"{root}/event\"\n/bin/cat \"$HOME/.aws/models/tod-front/2026-12-19/service-2.json\" > \"{root}/model\"\n/bin/ls -A \"$HOME\" > \"{root}/entries\"\n";
+
+#[test]
+fn post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_text() {
+    const CASE: &str =
+        "post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_text";
+    const MASKED: &str = "TOD_READS_MASKED";
+    if std::env::var_os(MASKED).is_none() {
+        let ran = Command::new("/bin/sh")
+            .args(["-c", "umask 022 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", CASE, "--nocapture"])
+            .env(MASKED, "1")
+            .output()
+            .expect("the case's child starts");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && out.contains("test result: ok. 1 passed"),
+            "the case passes under the mask 022: {out}"
+        );
+        return;
+    }
+    let scratch = Scratch::new("intake-words");
+    let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/cwd /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n/usr/bin/stat -L -c %a \"$HOME/event\" > \"{root}/modes\"\necho told >&2\n";
+    let client = scratch.client("client", &[report, EVENT_CALL, CALL, "exit 254\n"].concat());
+    let home = scratch.home();
+    let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
+    let posted = guarded(&client, &home).post(FRONT, EVENT_BYTES);
+    written(writer);
+    assert_eq!(posted, Ok(ended(Some(254), b"the answer")));
+    let read = |name: &str| fs::read_to_string(scratch.path(name)).expect("a report");
+
+    let fixed = "tod-front intake --output json --no-cli-pager --cli-connect-timeout 2 --cli-read-timeout 30 --event fileb://event --region";
+    assert_eq!(INTAKE_ARGUMENTS.join(" "), fixed);
+    let mut words: Vec<&str> = fixed.split(' ').collect();
+    words.extend([REGION, "--endpoint-url", FRONT]);
+    assert_eq!(read("arguments").lines().collect::<Vec<_>>(), words);
+    assert_eq!(read("modes"), "600\n", "the copy");
+    let environ = read("environ");
+    let mut held: Vec<&str> = environ.split_terminator('\0').collect();
+    held.sort_unstable();
+    let fixed = ENVIRONMENT
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"));
+    let mut fixed: Vec<String> = fixed.chain([format!("HOME={}", home.display())]).collect();
+    fixed.sort_unstable();
+    assert_eq!(held, fixed);
+
+    assert_eq!(
+        fs::read(scratch.path("event")).expect("the copy"),
+        EVENT_BYTES
+    );
+    assert_eq!(read("model"), INTAKE_MODEL, "the model of the intake");
+    assert_eq!(read("entries"), ".aws\nevent\n", "no file of another name");
+    let home = home.display();
+    let descriptors = format!("{home}\n/dev/null\n/dev/null\n");
+    assert_eq!(read("descriptors"), descriptors);
+    let entries = fs::read_dir(scratch.home()).expect("the home").count();
+    assert_eq!(entries, 0, "behind the call the home holds no entry");
+}
+
+#[test]
+fn the_intake_model_holds_one_operation_with_the_event_as_its_payload() {
+    let model: serde_json::Value = serde_json::from_str(INTAKE_MODEL).expect("the model is JSON");
+    let operator: serde_json::Value = serde_json::from_str(MODEL).expect("the model is JSON");
+    assert_eq!(model["metadata"], operator["metadata"]);
+    let integer = json!({"shape": "Integer"});
+    let status = json!({"shape": "Integer", "location": "statusCode"});
+    let operations = json!({"Intake": {
+        "name": "Intake",
+        "http": {"method": "POST", "requestUri": "/v1/intake"},
+        "input": {"shape": "IntakeRequest"},
+        "output": {"shape": "IntakeAnswer"},
+    }});
+    let answer = json!({
+        "type": "structure",
+        "members": {"status": status, "answer": {"shape": "Body"}},
+        "payload": "answer",
+    });
+    let shapes = json!({
+        "IntakeRequest": {
+            "type": "structure",
+            "required": ["event"],
+            "members": {"event": {"shape": "Bytes"}},
+            "payload": "event",
+        },
+        "IntakeAnswer": answer,
+        "Body": {"type": "structure", "members": {"v": integer}},
+        "Bytes": {"type": "blob"},
+        "Integer": {"type": "integer"},
+    });
+    assert_eq!(model["operations"], operations);
+    assert_eq!(model["shapes"], shapes);
+}
+
+#[test]
+fn each_end_of_an_intake_child_leaves_no_entry_in_the_home() {
+    let scratch = Scratch::new("intake-ends");
+    let home = scratch.home();
+    let entries = || fs::read_dir(&home).expect("the home").count();
+    let post = |client: &Path| guarded(client, &home).post(FRONT, EVENT_BYTES);
+    let told = scratch.client("client-told", &[PID, "echo told >&2\nexit 7\n"].concat());
+    assert_eq!(post(&told), Ok(ended(Some(7), b"")));
+    assert_eq!(entries(), 0);
+    let killed = scratch.client(
+        "client-killed",
+        &[PID, "echo told >&2\nkill -9 $$\n"].concat(),
+    );
+    assert_eq!(post(&killed), Ok(ended(None, b"")));
+    assert_eq!(entries(), 0);
+    let past = format!("/usr/bin/head -c {} /dev/zero\n", OPERATOR_BOUND + 1);
+    let past = scratch.client("client-past", &past);
+    assert_eq!(post(&past).err(), Some(Fault::Long));
+    assert_eq!(entries(), 0);
+    let absent = scratch.path("absent");
+    assert_eq!(post(&absent).err(), Some(Fault::Start));
+    let unrunnable = scratch.client("client-unrunnable", CALL);
+    fs::set_permissions(&unrunnable, fs::Permissions::from_mode(0o600)).expect("the mode");
+    assert_eq!(post(&unrunnable).err(), Some(Fault::Start));
+    assert_eq!(entries(), 0, "the model and the copy removed");
+    let marked = scratch.client("client-marked", MARK);
+    let wait: Wait = Box::new(|_: &Ended, _: Duration| false);
+    let late = Reader::new(marked.clone(), REGION.to_owned(), home.clone(), GUARD, wait);
+    assert_eq!(late.post(FRONT, EVENT_BYTES).err(), Some(Fault::Late));
+    assert_eq!(entries(), 0);
+    let _ = fs::remove_file(scratch.path("marker"));
+    for name in [".aws", "event"] {
+        let held = scratch.own(&format!("home/{name}"));
+        fs::create_dir(&held).expect("an entry of the home");
+        assert_eq!(post(&marked).err(), Some(Fault::Home), "{name}");
+        assert_eq!(entries(), 1, "{name}: the entry stays and stands alone");
+        fs::remove_dir(&held).expect("the entry removed");
+    }
+    let (held, target) = (scratch.own("home/event"), scratch.own("target"));
+    fs::write(&target, b"kept").expect("a file outside the home");
+    for linked in [false, true] {
+        match linked {
+            true => std::os::unix::fs::symlink(&target, &held).expect("a link"),
+            false => fs::write(&held, b"kept").expect("a file"),
+        }
+        assert_eq!(post(&marked).err(), Some(Fault::Home), "a link: {linked}");
+        assert_eq!(entries(), 1, "the entry stays and stands alone");
+        let aim = fs::read_link(&held).ok();
+        assert_eq!(aim, linked.then(|| target.clone()));
+        assert_eq!(fs::read(&held).expect("its bytes"), b"kept");
+        fs::remove_file(&held).expect("the entry removed");
+    }
+    assert!(
+        !scratch.path("marker").exists(),
+        "no child in a home that holds an entry"
+    );
 }
