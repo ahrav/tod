@@ -1,6 +1,6 @@
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
-use tod_core::records::{Budget, Cost, Key, Note, NoteId, Spend};
+use tod_core::records::{Budget, Cost, Key, Note, NoteId, Scope, Spend};
 
 use super::projects::{Listed, MOST, admitted};
 use super::setup::Opened;
@@ -47,7 +47,7 @@ pub(super) fn write_locked(
     let listed = admitted(records).filter(whole).ok_or(UNREAD)?;
     let root = listed.root.ok_or(ROOTLESS)?;
     let (source, id, project) = match act {
-        SpendAct::Carry(_, Some(name)) => {
+        SpendAct::Carry(_, Some(name)) | SpendAct::Share(_, name) => {
             let mut stored = listed.stored.iter();
             let own = stored.find(|(_, scope)| alias(scope) == Some(name));
             let (cursor, scope) = own.ok_or(UNNAMED)?;
@@ -58,7 +58,7 @@ pub(super) fn write_locked(
         }
     };
     let (scope_key, spend_key) = (Key::Scope(id), Key::Spend(id));
-    let read = |key| {
+    let read = |key: &Key| {
         let row = records.get(key).map_err(|_| UNREAD)?;
         Ok::<_, &str>(row.map(|row| (Expect::Version(row.version()), row.into_record())))
     };
@@ -66,21 +66,35 @@ pub(super) fn write_locked(
         return Err(UNREAD.to_owned());
     };
     let now = records.now().map_err(|_| UNREAD)?;
-    let (spend_at, mut spend) = match read(&spend_key)? {
-        None => (Expect::Absent, Spend::new(id, scope.compartment, now)),
-        Some((at, Record::Spend(spend))) if spend.compartment == scope.compartment => (at, spend),
-        Some(_) => return Err(UNREAD.to_owned()),
+    let spend_of = |scope: &Scope| match read(&Key::Spend(scope.id))? {
+        None => Ok((Expect::Absent, Spend::new(scope.id, scope.compartment, now))),
+        Some((at, Record::Spend(row))) if row.compartment == scope.compartment => Ok((at, row)),
+        Some(_) => Err(UNREAD),
     };
+    let (spend_at, mut spend) = spend_of(&scope)?;
     let wide = |cost: Cost| u128::from(cost.billionths());
     let held = spend.holds.iter().map(|hold| wide(hold.amount)).sum();
     let shares = listed.stored.iter();
     let shares = shares.map(|(_, scope)| wide(scope.budget.cap())).sum();
     let (word, was, figure) = match act {
         SpendAct::Carry(figure, _) => ("carry", spend.settled, *figure),
-        SpendAct::Cap(figure) => ("cap", scope.budget.cap(), figure.get()),
+        SpendAct::Cap(figure) | SpendAct::Share(figure, _) => {
+            ("cap", scope.budget.cap(), figure.get())
+        }
     };
     refused(act, figure, [wide(spend.settled), held, shares])?;
     let was = was.billionths();
+    if matches!(act, SpendAct::Share(..)) && figure > was {
+        let spent = spend_of(&root)?.1.sum().map(Cost::billionths);
+        let cap = root.budget.cap().billionths();
+        let shares = shares + u128::from(figure - was);
+        if spent.is_none_or(|spent| shares + u128::from(spent) > u128::from(cap)) {
+            let spent = spent.map_or_else(|| "out of range".to_owned(), |spent| spent.to_string());
+            return Err(format!(
+                "the shares with this raise and the triage root's spend, {spent}, sum to more than its cap, {cap}"
+            ));
+        }
+    }
     let (unread, written) = if figure == was {
         (UNREAD, "no")
     } else {
@@ -96,7 +110,7 @@ pub(super) fn write_locked(
                 spend.settled = figure;
                 (scope_key, scope_at, Record::Spend(spend), spend_at)
             }
-            SpendAct::Cap(_) => {
+            SpendAct::Cap(_) | SpendAct::Share(..) => {
                 scope.budget = Budget::capped_at(figure);
                 (spend_key, spend_at, Record::Scope(scope.clone()), scope_at)
             }
@@ -126,13 +140,13 @@ fn refused(act: &SpendAct, figure: u64, sums: [u128; 3]) -> Result<(), String> {
         SpendAct::Carry(..) if wide + held > u128::from(u64::MAX) => Err(format!(
             "the carry {figure} with the reserved sum {held} passes the range of a spend"
         )),
-        SpendAct::Cap(_) if wide < both => Err(format!(
+        SpendAct::Cap(_) | SpendAct::Share(..) if wide < both => Err(format!(
             "the cap {figure} is below the stored spend with its reserved sum, {both} (settled {settled}, \
              reserved {held})"
         )),
         SpendAct::Cap(_) if wide < shares => Err(format!(
             "the cap {figure} is below the sum of the stored projects' shares, {shares}"
         )),
-        SpendAct::Carry(..) | SpendAct::Cap(_) => Ok(()),
+        SpendAct::Carry(..) | SpendAct::Cap(_) | SpendAct::Share(..) => Ok(()),
     }
 }
