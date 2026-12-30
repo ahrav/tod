@@ -314,6 +314,7 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_bundle_on_each_path_runs_to_one_report_line_under_its_own_project() {
     let service = Service::new("paths-rows");
     let bundles = [(FIRST, bundle("k", 1)), (SECOND, bundle("k", 2))];
@@ -563,6 +564,7 @@ fn a_held_body_that_names_a_task_and_a_correlation_id_stands_with_neither() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_session() {
     let service = Service::new("paths-grant");
     let (layout, clock) = (service.case.layout(), service.clock.clone());
@@ -603,6 +605,7 @@ fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_spent_cap_of_each_project_denies_its_own_calls_alone_under_the_root_s_cap() {
     let service = Service::new("paths-cap");
     let shares = [HOLD, HOLD + CHARGE / 2];
@@ -668,6 +671,7 @@ fn project_caps(service: &Service, shares: [u64; 2]) -> (Spend, String) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn denial_at_each_projects_exact_cap_preserves_its_versioned_spend_row() {
     let service = Service::new("paths-exact-cap");
     let shares = [2 * HOLD, 3 * HOLD];
@@ -1361,6 +1365,7 @@ fn taken(kept: &Kept) -> Vec<Vec<String>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn both_roads_of_status_print_the_stored_spend_of_the_root_and_of_each_project() {
     let service = Service::new("paths-spend");
     let one = vec![posts(&[(FIRST, bundle("k", 1))])];
@@ -1687,6 +1692,7 @@ fn a_paused_triage_root_leaves_the_event_of_each_project_unbound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn work_that_triage_took_ahead_of_the_first_gain_ends_under_its_root_with_the_landed_lines() {
     let service = Service::new("paths-ahead-of-gain");
     let paused: Phase<'static> = Box::new(|door| {
@@ -1742,6 +1748,7 @@ fn landed_line(event: &Event) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_delivery_handled_under_triage_and_sent_again_on_a_path_is_a_repeat_with_no_session() {
     let service = Service::new("paths-again");
     let landed = vec![posts(&[(LANDED, bundle("k", 1))])];

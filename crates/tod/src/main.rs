@@ -17,18 +17,24 @@ use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
-use tod::serve::{across, replace, spend, status, wire};
+use tod::serve::{account::Account, across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
-use tod_store_sqlite::{TreeFault, Trees};
+use tod_store_sqlite::{TreeFault, Trees, Value};
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
 }
 
+#[cfg(feature = "test-no-unit")]
 fn in_test() -> bool {
     std::env::var_os("TOD_SESSION_TEST_NO_UNIT").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(feature = "test-no-unit"))]
+const fn in_test() -> bool {
+    false
 }
 
 fn hosted(
@@ -203,10 +209,15 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Check(root)) => {
-            let written = check(&root).and_then(|line| {
-                let put = writeln!(out, "{line}").and_then(|()| out.flush());
-                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))
+        Ok(Line::Check(root, record)) => {
+            let written = check(&root, record.as_deref()).and_then(|checked| {
+                let (text, failure) = match checked {
+                    Checked::Whole(line) => (format!("{line}\n"), None),
+                    Checked::Unfinished { rows, counts } => (rows, Some(counts)),
+                };
+                let put = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+                put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))?;
+                failure.map_or(Ok(()), |line| Err((Exit::Failed, line)))
             });
             match written {
                 Ok(()) => Exit::Ran,
@@ -355,9 +366,20 @@ const fn class_name(class: TreeFault) -> &'static str {
     }
 }
 
+enum Checked {
+    Whole(String),
+    /// At least one line of the sender's record is outside `done`.
+    Unfinished {
+        rows: String,
+        counts: String,
+    },
+}
+
 // `misplaced` in `crates/tod/tests/serve.rs` reads this function's source text: each string of `STEPS` has to stand once,
 // in `STEPS` order.
-fn check(root: &Path) -> Result<String, (Exit, String)> {
+fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> {
+    let account = record.map(Account::of).transpose();
+    let mut account = account.map_err(|why| (Exit::Usage, format!("the record: {why}")))?;
     let failed = |text: String| (Exit::Failed, text);
     let unopened = |kind: Option<ErrorKind>| {
         let clause = kind.map(|kind| format!(": {}", stores::Error::Root(kind)));
@@ -454,12 +476,21 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     }
     let log = open(&stores::beside(&main, "-wal"))?;
     let mut stored = across::Stored::default();
-    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut |row| stored.row(row));
+    let mut each_row = |row: &[Value<'_>]| {
+        stored.row(row);
+        if let Some(account) = &mut account {
+            account.row(row);
+        }
+    };
+    let walked = tod_store_sqlite::read_trees(&file, log.as_ref(), &mut each_row);
     let across = match &walked {
         Ok(Trees { first: None, .. }) => Some(across::read(&data, &mains, stored, &open_file)),
         _ => None,
     };
     let across = across.transpose().map_err(|reason| unjudged(&reason))?;
+    let refusal = across.as_ref().and_then(across::Found::refusal);
+    let accounted = account.zip(across.as_ref()).filter(|_| refusal.is_none());
+    let accounted = accounted.map(|(account, across)| account.read(&data, across, &open_file));
     let handle = |file: &File| file.metadata().map(|at| stores::stamp(&at)).map_err(unread);
     let handles = [Some(handle(&file)?), log.as_ref().map(handle).transpose()?];
     let stands = |dir: &File| stores::stands_at(dir, &records);
@@ -471,12 +502,21 @@ fn check(root: &Path) -> Result<String, (Exit, String)> {
     let Some(first) = trees.first else {
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
-        if let Some(refusal) = across.refusal() {
+        if let Some(refusal) = refusal {
             return Err(failed(refusal));
         }
-        return Ok(format!(
+        let whole = format!(
             "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
-        ));
+        );
+        let Some(accounted) = accounted else {
+            return Ok(Checked::Whole(whole));
+        };
+        let accounted = accounted.map_err(|reason| unjudged(&reason))?;
+        let (rows, counts) = (accounted.rows, accounted.counts);
+        return Ok(match accounted.all_done {
+            true => Checked::Whole(format!("{whole} {counts}")),
+            false => Checked::Unfinished { rows, counts },
+        });
     };
     let tree = match first.tree() {
         "record" => "table",

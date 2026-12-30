@@ -1,14 +1,19 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::wiring::Ports;
 use tod_core::predicates::Tally;
+use tod_core::records::{Key, OperationState};
+use tod_kernel::{PassKind, WorkerPass};
 
 use super::{
-    CASE, Did, FailureId, Oracle, Phase, Push, RecordKind, RecordStore, SlotId, arrival, execute,
-    hold, one_arrival, run_handle, scenario, script, source, violation, wrappers,
+    CASE, Did, FailureId, Hooks, Oracle, Phase, Push, RecordKind, RecordStore, Report, Role,
+    SlotContext, SlotId, arrival, execute, hold, one_arrival, run_handle, scenario, script,
+    send_request, source, to, violation, wrappers,
 };
-use crate::liveness::{LOCAL_BOUND, RUN_BOUND};
-use crate::ports::Verb;
+use crate::liveness::{LOCAL_BOUND, PASS_CREDIT, PER_WAKE, RUN_BOUND};
+use crate::ports::{Engine, Stage, Verb};
 use crate::report::Failure;
 
 #[test]
@@ -399,4 +404,256 @@ fn a_nested_step_that_ends_at_the_run_cap_leaves_the_outer_commit_unapplied() {
             );
         }
     }
+}
+
+fn rungs(ctx: &SlotContext) -> Vec<Key> {
+    let ladders = ctx.world().ladders().iter().flatten();
+    ladders.copied().map(Key::Scope).collect()
+}
+
+fn read_row(ports: &Ports, key: &Key) {
+    let held = ports.record_store.get(key).expect("a read");
+    held.expect("a stored row");
+}
+
+fn read_rows(ctx: &mut SlotContext, ports: &Ports, keys: &[Key]) {
+    let read = ctx.call(Verb::Intake(source(0)), None, |_| {
+        keys.iter().for_each(|key| read_row(ports, key));
+        Ok(())
+    });
+    read.expect("the verb returns");
+}
+
+fn scan_to_the_cap(ports: &Ports) {
+    let mut scans = 0..3 * RUN_BOUND;
+    let end = scans.find(|_| ports.record_store.scan(RecordKind::Task).is_err());
+    assert!(end.is_some(), "the cap ends the scans");
+}
+
+fn on_ladders(slots: Vec<Vec<Box<dyn Role>>>, seed: u64, oracle: Oracle, hooks: Hooks) -> Report {
+    let mut setup = scenario(slots, vec![]);
+    setup.fixture.ladders = vec![2, 1];
+    setup.profile.drawn_crashes = false;
+    execute(setup, CASE, seed, oracle, hooks).0
+}
+
+fn credit(report: Report) -> u32 {
+    let calls = report.fault_calls + report.liveness_calls;
+    let detail = report.failure.expect("the cap ends the run").detail;
+    let cap = format!("the run reached its cap of {calls} port calls across both phases");
+    assert!(detail.starts_with(&cap), "{calls} calls: {detail}");
+    assert!(!detail.contains("pass credit"), "{detail}");
+    calls - RUN_BOUND
+}
+
+#[test]
+fn a_verb_s_first_read_of_each_rung_raises_the_run_s_cap_by_one_call() {
+    let rows: [(&[&[usize]], u32, &str); 5] = [
+        (&[&[0, 1, 2]], 3, "each rung once"),
+        (&[&[0, 0]], 1, "a rung twice in one verb"),
+        (&[&[0, 1, 2, 0, 1, 2]], 3, "the rungs twice in one verb"),
+        (&[&[0, 0], &[0]], 2, "the rung in the slot's next verb"),
+        (&[&[3, 4, 5]], 0, "the sources' scopes and the root"),
+    ];
+    for (verbs, credited, row) in rows {
+        let (hooks, cell) = run_handle();
+        let role = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let mut scopes = rungs(ctx);
+            let store = ctx.world().host().record_store();
+            let stored = store.scan(RecordKind::Scope).expect("a scan");
+            let keys = stored.iter().map(|row| row.record().key());
+            let others: Vec<Key> = keys.filter(|key| !scopes.contains(key)).collect();
+            assert_eq!(others.len(), 3, "the root and a scope for each source");
+            scopes.extend(others);
+            for verb in verbs {
+                let read: Vec<Key> = verb.iter().map(|at| scopes[*at].clone()).collect();
+                read_rows(ctx, &ports, &read);
+            }
+            scan_to_the_cap(&ports);
+            Ok(Did::Acted)
+        });
+        let report = on_ladders(vec![vec![role]], 0, Oracle::Off, hooks);
+        assert_eq!(credit(report), credited, "{row}");
+    }
+}
+
+#[test]
+fn a_rung_read_ahead_of_a_verb_or_behind_its_end_credits_nothing() {
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let rungs = rungs(ctx);
+        read_row(&ports, &rungs[0]);
+        read_rows(ctx, &ports, &rungs[1..2]);
+        read_row(&ports, &rungs[2]);
+        scan_to_the_cap(&ports);
+        Ok(Did::Acted)
+    });
+    let report = on_ladders(vec![vec![role]], 0, Oracle::Off, hooks);
+    assert_eq!(credit(report), 1);
+}
+
+#[test]
+fn a_bind_and_a_dispatch_each_raise_the_run_s_cap_by_the_rungs_of_their_chain() {
+    for oracle in [Oracle::Off, Oracle::On] {
+        let (hooks, cell) = run_handle();
+        let role = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let run = hold(&cell, "run").upgrade().expect("a live run");
+            let cursor = ctx.world().read(&Key::SourceCursor(source(0)));
+            let Some(Record::SourceCursor(cursor)) = cursor else {
+                panic!("the source's cursor");
+            };
+            let store = ctx.world().host().record_store();
+            let held = store.get(&Key::Scope(cursor.scope)).expect("a read");
+            let held = held.expect("the source's scope");
+            let Record::Scope(mut hung) = held.record().clone() else {
+                panic!("a scope row");
+            };
+            hung.parent = Some(ctx.world().ladders()[0][0]);
+            let put = Transaction::new().put(Record::Scope(hung), Expect::Version(held.version()));
+            store.commit(put).expect("the hang's put");
+            ctx.world().push(0, arrival("k0"));
+            let taken = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 1));
+            let event = taken.expect("an intake").stored[0];
+            let bound = ctx.call(Verb::Bind(event), None, |k| k.bind(event));
+            let task = bound.expect("a bind").expect("a new task");
+            assert_eq!(ctx.window(Stage::Size).is_some(), oracle == Oracle::On);
+            let lease = ctx.call(Verb::Claim(task), None, |k| k.claim(task));
+            let lease = lease.expect("a claim");
+            let sent = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |k| {
+                k.request_effect(&lease, send_request())
+            });
+            let sent = sent.expect("a request");
+            let state = ctx.call(Verb::Dispatch(sent), Some(&lease), |k| {
+                assert_eq!(run.found(SlotId(0)).is_some(), oracle == Oracle::On);
+                k.dispatch(&lease, sent)
+            });
+            assert_eq!(state.expect("a dispatch"), OperationState::Confirmed);
+            scan_to_the_cap(&ports);
+            Ok(Did::Acted)
+        });
+        let report = on_ladders(vec![vec![role]], 0, oracle, hooks);
+        assert_eq!(credit(report), 2 + 2, "{oracle:?}");
+    }
+}
+
+#[test]
+fn the_credits_of_passes_and_of_rungs_add_up_under_a_ceiling_each() {
+    const PASSES: u32 = PASS_CREDIT / PER_WAKE;
+    const VERBS: u32 = PER_WAKE / 3 + 1;
+    const { assert!(PASSES * PER_WAKE + 3 * VERBS > PASS_CREDIT) };
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        for _ in 0..PASSES {
+            ctx.marked(None, &[], || WorkerPass {
+                renewed: false,
+                did: PassKind::Started,
+            });
+        }
+        let rungs = rungs(ctx);
+        (0..VERBS).for_each(|_| read_rows(ctx, &ports, &rungs));
+        scan_to_the_cap(&ports);
+        Ok(Did::Acted)
+    });
+    let report = on_ladders(vec![vec![role]], 0, Oracle::Off, hooks);
+    assert_eq!(credit(report), PASSES * PER_WAKE + 3 * VERBS);
+}
+
+#[test]
+fn a_nested_verb_of_another_slot_leaves_the_outer_verb_s_second_read_of_a_rung_uncredited() {
+    const OUTER_READ: u8 = 1;
+    const INNER_ENDED: u8 = 2;
+    const SECOND_READ: u8 = 3;
+    for (seed, inner_reads) in [(1, 0), (1, 1), (1, 2), (6, 0), (6, 1), (6, 2)] {
+        let (hooks, cell) = run_handle();
+        let stage = Arc::new(AtomicU8::new(0));
+        let reached = Arc::clone(&stage);
+        let (inner_cell, seen) = (Arc::clone(&cell), Arc::clone(&stage));
+        let outer = script(move |ctx| {
+            let ports = wrappers(&cell, ctx, SlotId(0));
+            let rungs = rungs(ctx);
+            let read = ctx.call(Verb::Intake(source(0)), None, |_| {
+                ports.record_store.get(&rungs[0]).expect("the first read");
+                stage.store(OUTER_READ, Ordering::Relaxed);
+                while stage.load(Ordering::Relaxed) != INNER_ENDED {
+                    let scanned = ports.record_store.scan(RecordKind::Task);
+                    scanned.expect("slot 1 nests ahead of the cap");
+                }
+                ports.record_store.get(&rungs[0]).expect("the second read");
+                ports.record_store.get(&rungs[1]).expect("another rung");
+                stage.store(SECOND_READ, Ordering::Relaxed);
+                Ok(())
+            });
+            read.expect("the outer verb returns");
+            scan_to_the_cap(&ports);
+            Ok(Did::Acted)
+        });
+        let inner = script(move |ctx| {
+            if seen.load(Ordering::Relaxed) != OUTER_READ {
+                return Ok(Did::Idle);
+            }
+            let ports = wrappers(&inner_cell, ctx, SlotId(1));
+            let rungs = rungs(ctx);
+            read_rows(ctx, &ports, &rungs[..inner_reads]);
+            seen.store(INNER_ENDED, Ordering::Relaxed);
+            Ok(Did::Acted)
+        });
+        let report = on_ladders(vec![vec![outer], vec![inner]], seed, Oracle::Off, hooks);
+        let row = format!("seed {seed}, {inner_reads} nested reads");
+        assert_eq!(reached.load(Ordering::Relaxed), SECOND_READ, "{row}");
+        let reads = u32::try_from(inner_reads).expect("a count") + 2;
+        assert_eq!(credit(report), reads, "{row}");
+    }
+}
+
+fn across_the_phases(verbs: u32, fault_calls: u32) -> Report {
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        let run = hold(&cell, "run").upgrade().expect("a live run");
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let rungs = rungs(ctx);
+        let bound = run.liveness_bound();
+        if ctx.phase() == Phase::Fault {
+            for _ in 0..verbs {
+                read_rows(ctx, &ports, &rungs);
+            }
+            assert_eq!(run.liveness_bound(), bound, "the fault phase's reads");
+            for _ in run.spent()..fault_calls {
+                let scanned = ports.record_store.scan(RecordKind::Task);
+                scanned.expect("a scan below the cap");
+            }
+            return Ok(Did::Idle);
+        }
+        read_rows(ctx, &ports, &rungs[..1]);
+        assert_eq!(run.liveness_bound(), bound, "the liveness phase's bound");
+        scan_to_the_cap(&ports);
+        Ok(Did::Idle)
+    });
+    let report = on_ladders(vec![vec![role]], 0, Oracle::Off, hooks);
+    assert_eq!(report.fault_calls, fault_calls);
+    report
+}
+
+#[test]
+fn a_rung_read_in_the_liveness_phase_raises_the_cap_and_leaves_the_phase_s_bound() {
+    assert_eq!(credit(across_the_phases(0, RUN_BOUND - 1)), 1);
+}
+
+#[test]
+fn a_run_with_a_rung_credit_ends_at_the_liveness_phase_s_own_bound() {
+    let report = across_the_phases(0, 0);
+    assert_eq!(report.liveness_calls, 28);
+    let detail = report.failure.expect("the bound ends the run").detail;
+    let bound = "the liveness phase reached its bound of 28 port calls, where";
+    assert!(detail.starts_with(bound), "{detail}");
+}
+
+#[test]
+fn the_credit_of_a_run_s_rungs_stops_at_the_ceiling_across_both_phases() {
+    let verbs = PASS_CREDIT / 3 + 1;
+    let below = RUN_BOUND + PASS_CREDIT - 1;
+    assert_eq!(credit(across_the_phases(verbs, below)), PASS_CREDIT);
 }

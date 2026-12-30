@@ -23,7 +23,8 @@ pub(crate) enum Settlement<'a> {
 }
 
 /// `Unended` holds the `TraceLabel::Request` entry of a call whose hold is at the bound and for which `dead_charge`
-/// read no entry under any label in `ENDS`.
+/// read no entry under any label in `ENDS`. The `TraceLabel::Request` entry and its owner task share the settled row's
+/// `scope`, and the `TraceLabel::Request` entry has the owner task's `compartment`.
 enum Judged {
     Charged(Cost),
     Unended(Box<TraceEntry>),
@@ -258,7 +259,7 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            let judged = match self.dead_charge(task.id, run, &hold) {
+            let judged = match self.dead_charge(task.scope, task.id, run, &hold) {
                 Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
                 judged => judged?,
             };
@@ -311,6 +312,7 @@ impl Kernel {
     /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
     fn dead_charge(
         &self,
+        scope: ScopeId,
         task: TaskId,
         starting: RunId,
         hold: &Hold,
@@ -345,6 +347,14 @@ impl Kernel {
                 return Ok(Some(Judged::Charged(end.cost.min(hold.amount))));
             }
         }
-        Ok(at_bound.then(|| Judged::Unended(Box::new(request))))
+        let placed = owner.scope == scope
+            && request.scope == scope
+            && request.compartment == owner.compartment;
+        let unended = if placed {
+            Judged::Unended(Box::new(request))
+        } else {
+            Judged::Charged(hold.amount)
+        };
+        Ok(at_bound.then_some(unended))
     }
 }

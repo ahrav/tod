@@ -1287,6 +1287,23 @@ fn the_last_position_as_found_fails_at_a_damaged_page_of_its_table_and_at_an_abs
 }
 
 #[test]
+#[cfg_attr(
+    target_env = "musl",
+    ignore = "SQLite reads the double-slash path as a URI authority"
+)]
+fn the_last_position_as_found_accepts_two_leading_slashes() {
+    let mut case = case("last-as-found-slashes");
+    let (dir, handle) = spool(&mut case);
+    drop(handle);
+    let dir = std::fs::canonicalize(dir).expect("resolve the directory");
+    let twice = Path::new("//").join(dir.strip_prefix("/").unwrap());
+    let fed = source("producer");
+    assert_eq!(IntakeSpool::last_as_found(&dir, &fed), Ok(at(BASE)));
+    assert_eq!(IntakeSpool::last_as_found(&twice, &fed), Ok(at(BASE)));
+    case.remove();
+}
+
+#[test]
 fn the_last_position_as_found_is_the_one_an_open_then_reads_and_no_file_changes() {
     let mut case = case("last-as-found");
     let (dir, handle) = spool(&mut case);
@@ -14759,6 +14776,71 @@ mod a_first_block_not_as_written {
         recorded::FAULT.set(None);
         let error = std::io::Error::from_raw_os_error(5).kind();
         assert_eq!(failed, Err(error), "a refused read of a piece");
+        case.remove();
+    }
+
+    #[test]
+    fn past_zeros_passes_a_hole_and_answers_as_where_the_seek_fails() {
+        use recorded::unnoted::SEEK_FAULT;
+        use std::os::unix::fs::FileExt;
+        const MIB: u64 = 1 << 20;
+        const DATA: u64 = 70 * MIB + 400_000;
+        const LAST: u64 = DATA + 4 * MIB;
+        const EDGE: u64 = 70 * MIB + (6 << 16);
+        let mut case = case("first-block-hole");
+        let path = case.file(case.path().join("log"));
+        let passes = |end: u64, writes: &[(u64, &[u8])], answer: u64, read: &[u64]| {
+            let start = 4 * MIB;
+            std::fs::write(&path, [7; 32]).expect("make the log");
+            let file = File::options().read(true).write(true).open(&path);
+            let file = file.expect("open the log");
+            file.set_len(end + MIB).expect("set the length");
+            for (at, bytes) in [&[(start, &[0; 9_000][..])], writes].concat() {
+                file.write_all_at(bytes, at).expect("write the log");
+            }
+            let every = (start..end).step_by(1 << 20);
+            let every = every.map(|at| ("read", at, MIB.min(end - at) as usize));
+            let every: Vec<_> = every.collect();
+            let read: Vec<_> = read.iter().map(|n| every[*n as usize]).collect();
+            for (fault, expected) in [(None, read), (Some(rustix::io::Errno::INVAL), every)] {
+                SEEK_FAULT.set(fault);
+                drop(positioned());
+                let walked = super::super::past_zeros(&file, start..end);
+                SEEK_FAULT.set(None);
+                let walked = walked.expect("read the log");
+                assert_eq!(walked, answer, "to {end}; a failed seek: {fault:?}");
+                assert_eq!(positioned(), expected, "to {end}; a failed seek: {fault:?}");
+            }
+        };
+        let parts: &[(u64, &[u8])] = &[(DATA, &[0; 1 << 20]), (LAST, &[8])];
+        passes(DATA + 9, &[(DATA, &[8])], DATA, &[0, 66]);
+        passes(DATA, &[], DATA, &[0]);
+        passes(DATA, &[(DATA + (1 << 17), &[8])], DATA, &[0]);
+        passes(LAST + 1, parts, LAST, &[0, 66, 67, 70]);
+        passes(EDGE, &[(EDGE, &[8])], EDGE, &[0]);
+        case.remove();
+    }
+
+    #[test]
+    fn over_a_log_cut_inside_a_hole_past_zeros_ends_where_the_seek_finds_no_data() {
+        use recorded::unnoted::SEEK_FAULT;
+        const END: u64 = 32 + (10 << 20);
+        let mut case = case("first-block-cut-log");
+        let path = case.file(case.path().join("log"));
+        std::fs::write(&path, [0; 9_000]).expect("make the log");
+        let file = File::options().read(true).write(true).open(&path);
+        let file = file.expect("open the log");
+        file.set_len(3 << 20).expect("cut the log");
+        let asked = rustix::fs::seek(&file, rustix::fs::SeekFrom::Data(32 + (1 << 20)));
+        assert_eq!(asked, Err(rustix::io::Errno::NXIO), "a hole to the new end");
+        let short = Err(std::io::ErrorKind::UnexpectedEof);
+        for (fault, answer) in [(None, Ok(END)), (Some(rustix::io::Errno::INVAL), short)] {
+            SEEK_FAULT.set(fault);
+            let walked = super::super::past_zeros(&file, 32..END);
+            SEEK_FAULT.set(None);
+            let walked = walked.map_err(|error| error.kind());
+            assert_eq!(walked, answer, "a failed seek: {fault:?}");
+        }
         case.remove();
     }
 

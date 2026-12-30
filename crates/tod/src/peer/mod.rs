@@ -426,7 +426,9 @@ impl Hosting for LinkProcess {
     fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {
         let mut link = Command::new(self.image);
         link.arg("link").args(self.words).env_clear();
-        piped(link.env("TOD_SESSION_TEST_NO_UNIT", "1"))
+        #[cfg(feature = "test-no-unit")]
+        link.env("TOD_SESSION_TEST_NO_UNIT", "1");
+        piped(&mut link)
     }
 
     fn end(mut link: Child) -> io::Result<()> {

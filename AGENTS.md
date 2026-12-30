@@ -27,18 +27,20 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   that is not dumpable, the lease cases of `tod-host-os` and `tod` take a write lease with `F_SETLEASE`, and a case that
   starts a live link with no wrapper fails under a run as root, where the link refuses with
   `tod link: the link holds a capability`.
-  It passes where the host also lets a process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a
-  process of the same user (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in
-  `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed
-  program under a tracer seizes that program, and the case of a literal `{port}` starts `/bin/cp`; in
+  It passes where the host also lets a process with no privilege install a seccomp filter, grants `PTRACE_TRACEME`
+  (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/src/session.rs` the case of the
+  prompt's exclusive create installs such a filter on its own process, the traced cases of `tod-runner-child` start a
+  peer under `PTRACE_TRACEME`, and in `crates/tod/tests/serve.rs` two cases copy a store's files by `/bin/cp`. In
   `crates/tod/tests/serve.rs` three cases of the word `check` start it under `PTRACE_TRACEME`, read `/proc/<pid>/syscall` and
   `/proc/<pid>/mem` of that child and count its entries of `openat` and `statx`, so they need a build whose standard library
-  opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`; in
-  `crates/tod/src/session.rs` the case of the prompt's exclusive create installs such a filter on its own process. The
+  opens and reads metadata by those two calls, as on glibc, and a host whose kernel and filters grant `statx`. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
-  the key `link-own-procfs`; it is then passed over with a line on standard error. The case in
+  the key `link-own-procfs`; it is then passed over with a line on standard error. In `crates/tod/tests/serve.rs` the
+  case `a_command_meets_the_lease_of_its_own_root_alone` fails where this process opens a directory of mode 0300, unless
+  `TOD_SERVE_WAIVED_ARMS` lists the key `data-mode-0300`, which waives the arm that reads the refusal of that directory
+  and leaves a line on standard error. The case in
   `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs `localhost` to give
   `127.0.0.1` and port 2773 free on each loopback address of `localhost`, where two runs on one host can meet, and it
   fails on a refused bind unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`, with which it asserts nothing.
@@ -50,17 +52,35 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features agent --test start`, the cases behind the feature `agent`, which no default build
-  of `tod` holds: the child-process runner's descriptor check, the loop of `tod peer`, the wired cases of a session, the
-  cases of a service configured for the agent, the cases of the session's unit and those of the launch of a triage
-  session, which pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone and
+- `cargo nextest run -p tod --features agent --test start`, the 214 cases behind the feature `agent` that run without the
+  test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
+  need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
+  unit and those of the launch of a triage session. This run is a part of the check of `start` and no evidence for the
+  24 cases that it shows as ignored, so the check needs both this line and the line under `agent,test-no-unit` below.
+  The cases pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone and
   stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. The cases of the session's unit show or
   hide `/usr`, `/etc` and `/srv/tod/data` as their fixtures, so the resolved path of that directory stands below none of
   the three, and the launch's cases name `/opt/agent`, which is no link on the host
+- `cargo nextest run -p tod --features test-no-unit --test link --test session`, the cases that set the test variable
+  `TOD_SESSION_TEST_NO_UNIT`, under the switch that the feature `test-no-unit` compiles in. A build without the feature
+  shows those of `link` as ignored, and no build without debug assertions holds it. The line passes where the host lets a
+  process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a process of the same user (Yama's
+  `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/tests/link.rs` the cases of a refused kill
+  start the link under such a filter, the case of a killed program under a tracer seizes that program, and the case of a
+  literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
+  capability, and `unshare` or the key `link-own-procfs`
+- `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, the wired cases of a
+  session among them. The line of `start` under `agent` builds each case too, but it shows the 24 cases that need the
+  switch as ignored, all wired cases among them. Two cases in `crates/tod/tests/start/triage_arm.rs` and two in
+  `crates/tod/tests/start/session_unit.rs` run only their switch-independent rows there. A check of `start` needs both
+  lines. Both require the same target path and a process whose permitted and effective capability sets are empty, and, among other programs,
+  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls` besides
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
-  --test serve_failed_write --test shadow --test deploy_contract --test drill --test load`, the library's own cases and
-  the other test targets that start the service, in the build that holds the feature `agent`, where a service with no
-  agent configuration behaves as in the default build
+  --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
+  cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with
+  no agent configuration behaves as in the default build, and the target `link`, three of whose cases of a build
+  without the test switch reach the child-process runner there. The live links of `link` need here too no capability, and
+  `unshare` or the key `link-own-procfs`
 - `cargo nextest run --locked -p tod --no-default-features --lib`, the library's own cases in a build with no feature,
   among them those of the launch's read of the stored projects, which each build makes
 - `cargo nextest run --locked -p tod-kernel --features retrieval`, every case of the kernel with the retrieval
