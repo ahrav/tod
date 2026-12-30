@@ -195,6 +195,30 @@ mod comparison {
         assert_eq!(b, "new =0001 new =0001 new new refused =0001 new");
     }
 
+    fn label(case: &str, defect: &str, first: bool) -> Value {
+        json!({"case": case, "defect": defect, "first": first, "repeat_ok": false, "made": null})
+    }
+
+    #[test]
+    fn b_joins_by_its_rows_in_order_and_the_stronger_rule_by_the_defect() {
+        let laid = development().with("/labels/events/1", label("dev-0002", "d4", true));
+        let laid = laid.with("/labels/events/8", label("dev-0009", "d2", false));
+        let laid = laid.with("/labels/defects/3/family", json!("f1"));
+        let laid = laid.with("/manifest/events/8/failure", json!("I2.a"));
+        let laid = laid.with("/manifest/events/8/sim_case", json!("sim::i1::a"));
+        let plain = with_texts(&laid, []);
+        let texts = plain.evidence.keys().enumerate().map(|(nth, case)| {
+            let last = ["b0 B: s\n  c", "c B: s\n  b0"][nth / 2 % 2];
+            let detail = format!("\n  a B: s\n  {last} B: s");
+            (case.clone(), failed(CASE, 7, "I2.a", &detail, &[]))
+        });
+        let part = with_texts(&laid, texts);
+        let [a, b] = arms(&part).map(|records| said(&part, &records));
+        assert_eq!(b, "new =0001 =0001 new new new refused =0001 new");
+        assert_eq!(a, b.replacen("=0001", "new", 1));
+        assert_eq!(json!(stronger(&part).ok()), json!("A"));
+    }
+
     fn fixture() -> Part {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/triage-comparison/v1");
@@ -363,20 +387,19 @@ mod comparison {
     fn reported(held: &[Failing]) -> Value {
         let (mut laid, mut texts, mut rows) = (development(), Vec::new(), Vec::new());
         for (nth, (build, text)) in held.iter().enumerate().rev() {
-            let seed = format!("seed {}", 10 + nth);
-            let text = String::from_utf8_lossy(text).replacen("seed 7", &seed, 1);
-            let words: Vec<&str> = text.split_whitespace().take(9).collect();
+            let told = String::from_utf8_lossy(text);
+            let words: Vec<&str> = told.split_whitespace().take(9).collect();
             let defect = format!("d1{nth:02}");
             let defects = laid.0["labels"]["defects"].as_array_mut();
             defects
                 .expect("a list")
                 .push(json!({"id": defect, "kind": "own",
                 "family": format!("f1{nth:02}"), "severity": "s1", "fix": "x"}));
-            let failure = words[8].trim_end_matches(':');
-            laid.push(200, [build, words[6], failure], Some(&defect), None);
+            let (seed, failure) = ((10 + nth).to_string(), words[8].trim_end_matches(':'));
+            laid.push(200, [build, &seed, failure], Some(&defect), None);
             laid.0["manifest"]["events"][9 + texts.len()]["sim_case"] = json!(words[2]);
             let case: &str = format!("dev-{:04}", 10 + texts.len()).leak();
-            texts.push((case.to_owned(), text.into_bytes()));
+            texts.push((case.to_owned(), text.clone()));
             let (told, nth) = ((nth % 2 == 0).then_some("a"), nth as u64);
             rows.insert(0, (case, "new", told, 100 - nth, nth));
         }
@@ -554,6 +577,18 @@ mod comparison {
             fault,
         };
         assert_eq!(Root::read(&failing).map_err(|no| no.word), Err("root"));
+    }
+
+    #[test]
+    fn an_arm_s_cost_holds_an_equal_charge_a_fault_and_another_scope() {
+        let store = InMemoryRecordStore::new();
+        put_row(&store, entry(1, 1, 7));
+        if let Row::TraceEntry(mut row) = entry(1, 2, 7) {
+            row.kind = TraceKind::new("fault").expect("a kind");
+            row.scope = ScopeId::mint(row.created_at, 2).expect("an id");
+            put_row(&store, Row::TraceEntry(row));
+        }
+        assert_eq!(Root::read(&store).map(|root| root.cost_billionths), Ok(14));
     }
 
     #[test]

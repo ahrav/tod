@@ -33,8 +33,13 @@ pub fn longest() -> Vec<u8> {
 
 pub fn with_texts(laid: &Laid, texts: impl IntoIterator<Item = (String, Vec<u8>)>) -> Part {
     let mut files = laid.files();
-    let path = |(case, text)| (format!("evidence/{case}.txt"), text);
-    files.extend(texts.into_iter().map(path));
+    for (case, text) in texts {
+        let held = files.get_mut(&format!("evidence/{case}.txt"));
+        let (held, end) = (held.expect("a text"), |byte: &u8| *byte == b'\n');
+        let first = held.split_inclusive(end).next().expect("a first line");
+        let rest = text.split_inclusive(end).skip(1);
+        *held = [first].into_iter().chain(rest).collect::<Vec<_>>().concat();
+    }
     complete(&mut files).expect("the part completes");
     read(&files, None).expect("a sound part")
 }
