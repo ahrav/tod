@@ -60,9 +60,10 @@ read* is the transaction of a second connection that holds the log's end, and *a
    place, the next first open makes the index anew and the first use copies every frame again.
    The word is read ahead of the step's transaction and once more behind its `BEGIN IMMEDIATE`, since another handle can
    set it and copy every frame while the step waits for that lock. While the step holds the lock no copy of this crate
-   passes. A copy that the lock turns away sets the word for a moment, so the step can answer this refusal once with no copy
-   standing, and a later call goes on. A step that ends with a failure over a word that is set or does not read leaves the
-   close with no checkpoint.
+   passes: the engine would go on with a passive pass, and the busy handler of the pass function has interrupted the
+   connection by then, so that pass ends ahead of its first page. A copy that the lock turns away sets the word for a
+   moment, so the step can answer this refusal once with no copy standing, and a later call goes on. A step that ends with
+   a failure over a word that is set or does not read leaves the close with no checkpoint.
    A retry on the refused handle goes on where the setter syncs its copy and clears the word. Where the setter ended with
    the word set, the refused handle's own connection keeps the index too: every connection of the file, that one included,
    has to end with the log in place before an open makes the index anew.
@@ -208,6 +209,7 @@ stands there.
 - A copy that another handle makes at the first use's `BEGIN IMMEDIATE`, and leaves unsynced at its end, ends that first
   use with the refusal, no pass and a held close. The same handle stays refused, and a new one reads every payload.
 - A busy first use over a word that does not read holds the close of an adopted connection too.
+- A copy beside a write lock that another connection holds writes no page, leaves the mark and clears the word.
 - A first use over an index that ends ahead of the word is refused, and the three files keep their bytes to the last close.
 - A sync or a clearing that first fails at a close leaves the log and the word, and a second compartment of that handle
   still syncs its own copy.

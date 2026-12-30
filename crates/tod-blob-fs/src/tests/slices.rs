@@ -626,6 +626,42 @@ fn a_held_copy_writes_no_page_and_clears_the_word_and_a_nosync_store_makes_none(
     case.reads_all();
 }
 
+#[test]
+fn a_copy_beside_a_held_write_lock_writes_no_page_and_leaves_the_mark() {
+    let mut case = Case::new("slices_write_lock", Durability::Full);
+    let ahead = fs::read(&case.main).expect("the main file");
+    PEER.set(Some(case.peer()));
+    case.hook(|context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("FULL"),
+        } = context.action
+        {
+            let locked = PEER.with_borrow(|peer| {
+                let peer = peer.as_ref().expect("the peer");
+                peer.execute_batch("BEGIN IMMEDIATE")
+            });
+            locked.expect("the write lock behind the commit");
+            let (word, off) = (MAIN.with_borrow(|main| Stand::of(main)).word, true);
+            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
+        }
+        Authorization::Allow
+    });
+    assert_eq!(case.put(LARGE), Ok(()));
+    let (word, off) = (1, true);
+    assert_eq!(calls(), [Call::Cut { word, off }], "one copy, turned away");
+    let stand = case.stand();
+    assert!(i64::from(stand.frames) >= LONG, "{stand:?}");
+    assert_eq!((stand.word, stand.mark), (0, 0), "{stand:?}");
+    assert!(fs::read(&case.main).expect("the main file") == ahead);
+    assert_eq!(case.store().fault(), None, "a usable handle");
+    PEER.set(None);
+    case.hook(|_: AuthContext<'_>| Authorization::Allow);
+    assert_eq!(case.put(100), Ok(()));
+    assert!(case.stand().unsynced(), "the next put copies");
+    case.reads_all();
+}
+
 fn answered(
     answer: Authorization,
     name: &'static str,

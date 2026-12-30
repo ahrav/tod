@@ -286,7 +286,8 @@ impl Durability {
 }
 
 /// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
-/// `SyncRange` writes dirty pages in the range and waits for writeback to finish.
+/// `SyncRange` writes dirty pages in the range and waits for writeback to finish. It returns the error of an earlier failed
+/// write of the file for a range past the file's end too.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
 
 /// A handle on one blob store root. The first `put`, `get` or `put_batch` of a payload that names a compartment
