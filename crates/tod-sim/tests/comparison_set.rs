@@ -120,8 +120,7 @@ mod comparison {
             files.get_mut(TEXT).expect("a text").resize(length, b'x');
             read(&relisted(files), None)
         };
-        let part = read_at(65_536).expect("a text at the bound");
-        assert_eq!(part.evidence["dev-0001"].len(), 65_536);
+        read_at(65_536).expect("a text at the bound");
         refused(read_at(65_537), "evidence");
 
         let manifest: Value = serde_json::from_slice(&sound[MANIFEST]).expect("one object");
@@ -136,6 +135,8 @@ mod comparison {
         }
 
         let ahead = read(&sound, None).expect("a sound part");
+        let held = |(id, text): (&String, &Vec<u8>)| sound[&format!("evidence/{id}.txt")] == *text;
+        assert!(ahead.evidence.len() == 8 && ahead.evidence.iter().all(held));
         let sound = holdout().files();
         let unshifted = edited(&sound, MANIFEST, "/shift_ms", json!(null));
         refused(read(&unshifted, None), "form");
@@ -257,16 +258,13 @@ mod comparison {
             json!({"case": case, "at_ms": at, "build": "b1", "seed": seed,
             "sim_case": "sim::i2::a", "failure": "I2.a"})
         };
+        let one_build = event("dev-0005", 50, "4");
         for (word, pointer, to) in [
             ("no-seeds", "/manifest/events/1/build", json!("b4")),
             ("no-causes", "/manifest/events/3/failure", json!("I1.a")),
             ("no-causes", "/manifest/events/3/sim_case", json!("sim::b")),
             ("no-regression", "/labels/defects/2/family", json!("f4")),
-            (
-                "no-regression",
-                "/manifest/events/4",
-                event("dev-0005", 50, "4"),
-            ),
+            ("no-regression", "/manifest/events/4", one_build),
             ("no-flake", "/labels/events/5", label("dev-0006")),
             ("no-flake", "/manifest/events/5/build", json!("b1")),
             ("no-flake", "/manifest/events/5/seed", json!("1")),
@@ -296,14 +294,14 @@ mod comparison {
 
     #[test]
     fn a_window_holds_its_first_millisecond_and_not_its_last() {
-        let dev_0004_at_40_is_first = |from, to| {
+        let with_window = |from, to| {
             let laid = development().with("/manifest/quiet/0", window(from, to));
             read(&laid.files(), None).map(|_| ())
         };
-        assert_eq!(dev_0004_at_40_is_first(41, 50), Ok(()));
-        assert_eq!(dev_0004_at_40_is_first(30, 40), Ok(()));
+        assert_eq!(with_window(41, 50), Ok(()));
+        assert_eq!(with_window(30, 40), Ok(()));
         for (from, to) in [(40, 50), (30, 41)] {
-            let refusal = dev_0004_at_40_is_first(from, to).expect_err("a first event inside");
+            let refusal = with_window(from, to).expect_err("a first event at 40 inside");
             assert_eq!(refusal.word, "no-windows");
         }
     }
@@ -386,10 +384,7 @@ mod comparison {
     fn the_derived_files() {
         let root = env::var_os("TOD_COMPARISON_PART").expect("TOD_COMPARISON_PART names a part");
         let root = PathBuf::from(root);
-        assert!(
-            root.is_absolute(),
-            "TOD_COMPARISON_PART is an absolute path"
-        );
+        assert!(root.is_absolute(), "TOD_COMPARISON_PART is relative");
         let _ = fs::create_dir(root.join("cases"));
         let mut files = set::files(&root).expect("the directory reads");
         complete(&mut files).expect("the part completes");

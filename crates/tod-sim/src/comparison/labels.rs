@@ -96,7 +96,7 @@ impl Labels {
         }
         for (index, (event, label)) in events.iter().zip(&labels.events).enumerate() {
             let (case, bare) = (&label.case, label.defect.is_none());
-            let made = |made| label.made == Some(made);
+            let made = |word| label.made == Some(word);
             let no_failure = made(Made::Flake) || made(Made::Malformed);
             rule(bare == no_failure, "null-defect", case)?;
             let marked = event.malformed.is_some();
@@ -106,10 +106,10 @@ impl Labels {
             let later = !bare && !label.first;
             rule(later || !label.repeat_ok, "repeat-ok", case)?;
             let earlier = events.iter().zip(&labels.events).take(index);
-            let mut alike = earlier.filter(|(other, _)| other.body == event.body);
+            let alike = earlier.filter(|(other, _)| other.body == event.body);
             let one_defect = alike.clone().all(|(_, other)| other.defect == label.defect);
             rule(one_defect, "two-defects", case)?;
-            let founded = !made(Made::Repeat) || alike.next().is_some();
+            let founded = !made(Made::Repeat) || alike.clone().next().is_some();
             rule(founded, "made-repeat", case)?;
         }
         Ok(labels)

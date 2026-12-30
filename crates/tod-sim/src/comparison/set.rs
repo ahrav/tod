@@ -98,12 +98,11 @@ pub struct Freeze {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Part {
     pub digest: String,
     pub manifest: Manifest,
     pub labels: Labels,
-    pub evidence: Files,
+    pub evidence: BTreeMap<String, Vec<u8>>,
     pub freeze: Option<Freeze>,
 }
 
@@ -153,7 +152,7 @@ impl Manifest {
         let prefix = if holdout { "hold" } else { "dev" };
         for (event, number) in manifest.events.iter_mut().zip(1..) {
             let id = format!("{prefix}-{number:04}");
-            rule(event.case == id && number < 10_000, "form", &id)?;
+            rule(event.case == id, "form", &id)?;
             event.body = event.framed().ok_or_else(|| refusal("form", &id))?;
         }
         let ordered = manifest.events.is_sorted_by_key(|event| event.at_ms);
@@ -176,8 +175,8 @@ impl Manifest {
 
     fn covers(&self, files: &Files) -> Result<(), Refusal> {
         let hashes = self.listing(files);
-        let listed = self.files.iter().map(|file| &file.path);
-        rule(listed.eq(hashes.keys()), "files", MANIFEST)?;
+        let paths = self.files.iter().map(|file| &file.path);
+        rule(paths.eq(hashes.keys()), "files", MANIFEST)?;
         for (listed, (path, hash)) in iter::zip(&self.files, &hashes) {
             rule(listed.hash == *hash, "moved", path)?;
         }
@@ -194,15 +193,15 @@ pub fn read(files: &Files, beside: Option<(&Part, &[u8])>) -> Result<Part, Refus
     manifest.covers(files)?;
     let labels = Labels::read(text(files, LABELS), &manifest.events)?;
     controls(&manifest, &labels)?;
-    let mut evidence = Files::new();
+    let mut evidence = BTreeMap::new();
     for event in &manifest.events {
         if let (Some(sim_case), Some(failure)) = (&event.sim_case, &event.failure) {
             let first = format!("tod-sim: case {sim_case} failed at seed {}", event.seed);
             let opening = format!("{first}\nfailure: {failure}: ");
-            let named = opening.lines().count() == 2 && !failure.contains(": ");
+            let one_line = opening.lines().count() == 2 && !failure.contains(": ");
             let held = text(files, &format!("evidence/{}.txt", event.case));
-            let opens = held.starts_with(opening.as_bytes()) && held.len() <= LIMITS.text;
-            rule(named && opens, "evidence", &event.case)?;
+            let holds = held.starts_with(opening.as_bytes()) && held.len() <= LIMITS.text;
+            rule(one_line && holds, "evidence", &event.case)?;
             evidence.insert(event.case.clone(), held.to_vec());
         }
     }
@@ -257,37 +256,39 @@ type Row<'a> = (&'a Event, &'a Labelled);
 fn controls(manifest: &Manifest, labels: &Labels) -> Result<(), Refusal> {
     let rows: Vec<Row<'_>> = iter::zip(&manifest.events, &labels.events).collect();
     let count = |holds: &dyn Fn(Row<'_>) -> bool| rows.iter().filter(|row| holds(**row)).count();
-    let pairs = |holds: &dyn Fn(Row<'_>, Row<'_>) -> bool| -> usize {
-        rows.iter().map(|a| count(&|b| holds(*a, b))).sum()
+    let pair = |holds: &dyn Fn(Row<'_>, Row<'_>) -> bool| {
+        rows.iter().any(|a| rows.iter().any(|b| holds(*a, *b)))
     };
     let (quiet, defects) = (&manifest.quiet, &labels.defects);
 
-    let seeds = pairs(&|(a, of_a), (b, of_b)| {
+    let seeds = pair(&|(a, of_a), (b, of_b)| {
         let same_defect = of_a.defect.is_some() && of_a.defect == of_b.defect;
         same_defect && a.build == b.build && a.seed != b.seed
     });
-    rule(seeds > 0, "no-seeds", MANIFEST)?;
+    rule(seeds, "no-seeds", MANIFEST)?;
 
-    let causes = pairs(&|(a, of_a), (b, of_b)| {
+    let causes = pair(&|(a, of_a), (b, of_b)| {
         let families = labels.family(of_a).zip(labels.family(of_b));
         let same_text = a.sim_case == b.sim_case && a.failure == b.failure;
         same_text && families.is_some_and(|(family_a, family_b)| family_a != family_b)
     });
-    rule(causes > 0, "no-causes", MANIFEST)?;
+    rule(causes, "no-causes", MANIFEST)?;
 
-    let on_one_build = |one: &Defect, other: &Defect| {
-        pairs(&|(a, of_a), (b, of_b)| a.build == b.build && of_a.names(one) && of_b.names(other))
+    let share_build = |one: &Defect, other: &Defect| {
+        pair(&|(a, of_a), (b, of_b)| a.build == b.build && of_a.names(one) && of_b.names(other))
     };
     let regression = defects.iter().enumerate().any(|(index, defect)| {
         let mut ahead = defects[..index].iter();
-        ahead.any(|other| other.family == defect.family && on_one_build(other, defect) == 0)
+        ahead.any(|other| other.family == defect.family && !share_build(other, defect))
     });
     rule(regression, "no-regression", MANIFEST)?;
 
-    let flakes = pairs(&|(a, of_a), (b, _)| {
-        of_a.made == Some(Made::Flake) && (a.build == b.build || a.seed == b.seed)
+    let flakes = count(&|(_, label)| label.made == Some(Made::Flake));
+    let shared = pair(&|(a, of_a), (b, of_b)| {
+        let one_flake = of_a.made == Some(Made::Flake) && of_b.made != Some(Made::Flake);
+        one_flake && (a.build == b.build || a.seed == b.seed)
     });
-    rule(flakes == 1, "no-flake", MANIFEST)?;
+    rule(flakes == 1 && !shared, "no-flake", MANIFEST)?;
     let malformed = count(&|(event, _)| event.malformed.is_some());
     rule(malformed == 1, "no-malformed", MANIFEST)?;
 
