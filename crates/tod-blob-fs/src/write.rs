@@ -246,18 +246,19 @@ impl FsBlobStore {
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
-        let named = sidecar(&path, "-shm");
-        let word = || entry.share.as_ref()?.word(&named, None);
-        if held && word().is_some_and(|word| word > 0) {
+        let word = if held { entry.word(None) } else { Some(0) };
+        if word != Some(0) {
             if entry.close.is_none() {
                 let setting = entry.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
                 entry.close = Some(setting.map_err(|error| write_failure(EMPTY, &error, false))?);
             }
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
-            return Err(busy(EMPTY).usable());
+            if word.is_some() {
+                return Err(busy(EMPTY).usable());
+            }
         }
         let step = if held {
-            let index = || entry.share.as_ref()?.header(&named);
+            let index = || word.and_then(|_| entry.header());
             rewrite(&entry.connection, &log, index, sync, failed)
                 .and_then(|()| empty(&mut entry.connection, entry.wait))
         } else {

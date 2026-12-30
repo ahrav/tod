@@ -8463,7 +8463,7 @@ mod first_use {
                 );
                 let alias = dir.made_file(dir.join("alias"));
                 let reader = File::open(&index).expect("open the index");
-                let mut header = [0; 100];
+                let mut header = [0; 136];
                 reader
                     .read_exact_at(&mut header, 0)
                     .expect("read the index header");

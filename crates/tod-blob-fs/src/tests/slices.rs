@@ -765,6 +765,45 @@ fn a_whole_copy_that_answers_held_or_busy_ends_as_a_failed_one() {
 }
 
 #[test]
+fn a_first_use_over_a_word_that_does_not_read_gives_up_nothing_and_quarantines() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut case = Case::new("slices_unread", Durability::Full);
+    let peer = case.peer();
+    assert_eq!(case.put(LARGE), Ok(()));
+    drop(case.store.take());
+    plant(&case.main, 1);
+    let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+    let whole = fs::read(&index).expect("the index");
+    let count = |at: usize| u32::from_ne_bytes(whole[at..at + 4].try_into().expect("a word"));
+    assert_eq!(count(96), count(16), "every frame counts as copied");
+    fs::rename(&index, &aside).expect("the index leaves its name");
+    let mut options = File::options();
+    let short = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&index);
+    let laid = short.and_then(|short| short.write_all_at(&whole[..132], 0));
+    laid.expect("an index that ends ahead of the word");
+    let laid = bytes(&case.main);
+    let next = case.handle();
+    let stored = ContentHash::of(&case.rows[0]);
+    let error = next.get(at(), &stored).expect_err("the word does not read");
+    let detail = "compare the log with the engine's index failed: other error, code 0";
+    let told = (error.kind(), error.detail());
+    assert_eq!(told, (PortErrorKind::Unavailable, detail));
+    assert!(next.fault().is_some(), "the quarantine");
+    assert!(bytes(&case.main) == laid, "beside the peer");
+    drop(peer);
+    drop(next);
+    assert!(bytes(&case.main) == laid, "behind the last close");
+    fs::rename(&aside, &index).expect("the index is back");
+    assert_eq!(case.stand().word, 1);
+    case.reads_all();
+}
+
+#[test]
 fn a_sync_or_a_clearing_that_first_fails_at_the_close_keeps_the_log_and_the_word() {
     for (name, fails) in [("sync", "sync"), ("word", "")] {
         let mut case = Case::new(&format!("slices_close_{name}"), Durability::Full);

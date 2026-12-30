@@ -52,6 +52,9 @@ read* is the transaction of a second connection that holds the log's end, and *a
    counts every frame of the copy. A sync there would prove nothing, since the system reports a failed write once, to a
    descriptor that is gone. A commit there would start the log anew. Once the other process has ended with the log in
    place, the next first open makes the index anew and the first use copies every frame again.
+   A word that does not read beside a log that holds bytes ends the first use as an index that does not read ends it: the
+   refusal of `compare the log with the engine's index`, with the quarantine, ahead of any write. The close's checkpoint is
+   held off ahead of the step's first statement. Beside an empty log the word is not read.
 7. **Failures.** A copy, a range or a sync of the file that fails, a held or busy answer of a copy over a mark that moved, a
    level that does not read back and a word that does not clear each quarantine the handle at the step
    `copy the compartment's log`. The put answers `OutcomeUnknown` behind a commit and `Unavailable` at the bound. The close
@@ -174,6 +177,7 @@ stands there.
 - A whole copy that answers held, behind an interrupt, or busy, beside a sibling that locks the schema, ends as a failed one.
   No hook of the engine stands between the read back of the busy timeout and that of the level, so in the second row both
   fail.
+- A first use over an index that ends ahead of the word is refused, and the three files keep their bytes to the last close.
 - A sync or a clearing that first fails at a close leaves the log and the word, and a second compartment of that handle
   still syncs its own copy.
 - A copy that cannot be prepared gives way to the landed pass at the store's level. Among the causes is another file at the
@@ -189,9 +193,10 @@ from ahead of the copy, with none, one and four of the copy's ranges laid over i
 The same files at the word 0 and a log short of the copied count are refused by `index`, and the word beside no log is not
 read. `slices_run_the_host_s_call_...` of `crates/tod/src/stores.rs` runs a round through the host's call.
 
-Four landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one truncating pass more behind the commit, since
+Five landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one truncating pass more behind the commit, since
 the case lowers the bound to 1 byte. One reads that pass in the place of the full one. One sets its bound past twice the
-log's length.
+log's length. In `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` the file that stands in for an
+index takes 136 bytes of it in the place of 100, since the first use now needs a word that reads.
 
 ## The limits
 
