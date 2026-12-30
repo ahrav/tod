@@ -25,9 +25,10 @@ what to do at any other end, in a new shell and where the host restarted.
 ## 1. What no word undoes
 
 A project's name stands for the life of the root: no word and no page takes a project off it or renames it. A mistyped
-name that passes the form is a project for good, and keeps one of the root's 8 places. A project's share moves by
-`a-scope-at-its-cap.md` alone, so a share of 3 where 3,000,000,000 was meant is raised there. A share can be lowered to
-the project's spend with its reserved sum, and to no less than 1: what it gives up of `<cap>` is free for a later entry.
+name that passes the form is a project for good, and keeps one of the root's 8 places. A project's share moves by the
+word `tod spend <data> cap <share> <owner>/<name>` alone, so a share of 3 where 3,000,000,000 was meant is raised by it:
+`a-scope-at-its-cap.md` says how. A share can be lowered to the project's spend with its reserved sum, and to no less
+than 1: what it gives up of `<cap>` is free for a later entry.
 The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
 other project all work since, and each later gain. The root of two then stands moved beside `data`. An earlier build is
 no way back: one of form level 3 with no projects refuses such a root at its start, `status` and `replace-spool` with
@@ -155,9 +156,10 @@ record of the work since the copy: hand its path over, and remove it on a record
   more: at 50, five deaths in three orders cost five of the fifty, and no reservation was charged twice (outside plays).
   A reservation is `TOD_PRICE_IN` for each byte of the request's body and 1,024 more, and `TOD_PRICE_OUT` for each of
   2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code).
-- **A spent share** prints no line of its own. The project's source line stands at `state=busy` with `pending` above 0,
-  and behind the eighth grant of a task an alert, `alert kind=restarts subject=<task id>`, names it. The other projects'
-  bundles are worked meanwhile (an outside play).
+- **A spent share.** A call denied at a share prints `alert kind=budget subject=<the project's scope id>` in
+  `tod status`: go to `a-scope-at-its-cap.md`. The project's source line stands at `state=busy` with `pending` above 0,
+  and behind the eighth grant of a task a second alert, `alert kind=restarts subject=<task id>`, names the task. The
+  other projects' bundles are worked meanwhile (an outside play).
 - **A path word that moves.** Change a word only where the drain reads 0, by point 5, and move each sender to its
   project's new path in the same change. Behind a swap with a session dead and its bundle undone, the second post was
   worked and charged under the other project, and no start, word or answer told of it (an outside play).

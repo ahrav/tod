@@ -186,6 +186,14 @@ In "The sentences this file ends or narrows" and in the part on the runbook:
 - Old, on `README.md`: "It stands. The way on at a cap is the cap word and a start with the new value." New: the quoted entry
   "No page holds this state" ends, and the page above holds the way on.
 
+## The sentence of file 678 that ends
+
+In `678-a-root-that-holds-projects-is-read-as-drained-on-every-proje.md`, under "The rules":
+
+- Old: "No word takes a project out or changes its share, so that copy alone leads back from that gain, at the cost of every
+  other project's work since." New: its second clause, "or changes its share", ends, since the cap word with the project's
+  name changes it. Its first clause stands: no word takes a project out, so that copy alone leads back from that gain.
+
 ## The cases
 
 | Case | What it holds |

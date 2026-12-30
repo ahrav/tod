@@ -28,8 +28,10 @@ tell by the two points below which caps have to move, and have the owner name ea
 
 **The pause and the stop.** At the manager's default `KillMode` a stop inside a call charges its scope the call's whole
 reservation. So where the unit serves and the line `status` reads `paused=no`, say `tod pause`, and read the answer of
-`GET /v1/health` until it holds both `"paused":true` and `"leases_held":0`: the session that runs ends first. Then stop
-the unit by step 1 of the first procedure, and write down each `spend` line of this command:
+`GET /v1/health` until it holds both `"paused":true` and `"leases_held":0`. This sign has a bound of 60 s, since no call
+lasts so long: with no sign by then say `tod resume`, and stop. The stop behind the sign charges no other project, and
+the pause itself cuts the session at work: it runs anew behind the resume and pays its calls a second time (123 for a
+bundle of 82 in a play). Then stop the unit by step 1 of the first procedure, and write down each `spend` line of:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
@@ -39,6 +41,9 @@ is that pause. Hold each named cap against these figures too:
 - *The new cap* is the scope's settled and reserved figures, what the calls that you want cost, and two reservations, so
   that one cut call does not deny the scope again. Read a call's reservation as `reserved_billionths` while it is in
   flight. At most it is `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, 32 calls a session.
+  Where no figure of an earlier session of that project stands in the deployment's record, take for its calls 32 times a
+  reservation, the most that one session can hold, or start from three reservations and say the word again where the
+  next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41.
 - *The sum,* for a project alone: add `cap_billionths` of each project's line, the new share in the place of its own,
   and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
   `cap_billionths`, the root needs a new cap too, of the sum or more.
@@ -91,9 +96,9 @@ the wait is the pause and not that rest.
 ## What the word does not do, and what was measured
 
 It moves no cap of a running service, lowers no spend and takes no project out. A copy of `<data>` taken ahead of it
-holds the former cap. Each play was on one host at `59bb48cef745`, with sessions in units, a made provider and a made
-client for the front. By this page alone, twice: a project denied behind two cut calls came back, once behind a new
-root's cap, and the other's records stood. Then twice with a call of the other project in flight. The stop with no pause
-charged it a whole reservation. The stop behind the pause and its sign charged none, the word was written on the paused
-root, and no session ran behind the healthy start until `tod resume`; then both tasks were done. Not played: the words
-of this page since that head, the reload, the way back from a wrong cap, the refused commit.
+holds the former cap. Each play was on one host, with sessions in units, a made provider and a made client in the
+front's place. At `59bb48cef745`, twice by this page alone: a project denied behind two cut calls came back, once
+behind a new root's cap, and the other's records stood. Twice with a call of the other project in flight: the stop with
+no pause charged it a whole reservation; behind the pause and its sign it charged none, and no session ran until
+`tod resume`. At `9670529bf389`, once by this page alone, with such a call in flight: the denied task was done, no alert
+stood, and the cut call cost 41. Not played: the words since then, the way back from a wrong cap, the refused commit.
