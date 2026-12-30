@@ -32,6 +32,7 @@ use crate::peer::{self, GRACE, Part};
 use crate::peer_loop::{NO_FIFO, VARIABLE};
 use crate::support::{self, Case, Keys, Log, START, Seen, StoreClock};
 
+mod account;
 mod members;
 
 const ALPHA: &str = "acme/alpha";

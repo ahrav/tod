@@ -577,11 +577,47 @@ delivery in every store alike, and so does a whole copy of an earlier moment. Be
 `tod status` and of every start on this root but the one start of the pending layout steps below, hand the word the record of
 each sender, one record a run.
 
-Hand the word no record on a root that holds projects: a delivery that was posted on a project's path reads `absent`
-there, until the word accounts by project. On such a root pass this comparison over, as the end of this part says. A
-configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's
-record of the configuration says whether a project was named. Read that record whichever build served the root or the
-copy. Where it does not say, take the root as one that holds projects.
+On a root that holds projects each line of the record states `project`, and the word looks the delivery up by it.
+A configured start of this page's revision can store projects and takes deliveries on their paths. The deployment's record
+of the configuration says whether a project was named. Read that record whichever build served the root or the copy. Where
+it does not say, take the root as one that holds projects. What `project` holds (this part was not played):
+
+- **The project's name,** `<owner>/<name>`, for each delivery that a start took on a path while that path named the project.
+  Read the name in the deployment's record of each start's `TOD_PROJECTS`. The landed path `/v1/intake` is a project's path
+  too, where that start named a project with no path word.
+- **`null`,** for each delivery from ahead of the first start that named a project.
+- **One line for each place where it can stand, one with `null` among them,** for a delivery that the sender cannot place:
+  one with no answer read across such a start, or one behind a path word that moved. Send it only where each of its lines
+  reads `absent`: its mark of 202 is a stop in that case alone. Each line past its first adds one to the count of lines
+  below.
+
+Run these two in the place of the two extractions below, with the name in both. For `null` write `--argjson project null` in
+the place of `--arg project "<owner>/<name>"`:
+
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,$project,status:202} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+    jq -cse --arg project "<owner>/<name>" 'if length == 1 then .[0] | {id,feed,$project} else error("expected one posted body") end' "<posted body>" >> "$record" || exit 1
+
+A line with the wrong project's name reads `absent` although the root holds the delivery, so the name comes from the
+deployment's record and never from memory. An `absent` delivery is sent on the path that names its project now, and one whose
+line holds `null` on the path that its sender posts on now.
+
+Two ends at status 1 ask for another record. They are not the "Any other end" of the list below:
+
+- **`tod check: not judged: a stored project`:** the root holds a project, and a line has no `project`. Write the member on
+  each line, and run the word again.
+- **`tod check: not judged: a project of the record`:** the root lacks a project that a line names. Print the names of the
+  record, and set them beside those of the deployment's record:
+
+      jq -r '.project // empty' "<record>" | sort -u
+
+  Correct a name that differs, in the case of a letter too, and run the word again. Where they agree, the root is of a moment
+  ahead of that project's gain, the start that first named it: its lines are `absent` there, and the word runs on the record
+  without them:
+
+      jq -c --arg project "<owner>/<name>" 'select(.project != $project)' "<record>" > "<rest>"
+
+  The word does not say which name the root lacks. With `==` in the place of `!=` the command writes the lines of one name
+  alone, and the word ends so on them where the root lacks that name.
 
 The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
 those whose answer it never read among them. Start a fresh record in a private directory outside the data directory and the
@@ -609,7 +645,9 @@ a root with no event, gave a peak of 361 MB at 1,048,576 lines with ids of 14 by
 the tasks of the store ("Limits" of `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md`).
 Where the host lacks that room, split the record at its line ends ahead of the run, and take each part as a record of its own,
 with its lines counted from 1. A part lowers the share of the lines and of their events. Each part still walks the whole store
-and holds its tasks.
+and holds its tasks. A line with a project's name and an id of 14 bytes holds keys of 42 and 99 bytes, where a plain line
+holds 22 and 22: about 100 MB more at 1,048,576 lines, a count and no reading
+(`docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md`).
 
 Run the word once for each record, with both of its streams in a file that you keep:
 
@@ -626,10 +664,11 @@ record's lines. The word reads the record ahead of the root, takes the lease as 
   each line of the record that is not `done`. Go by the classes below, and then on as at status 0.
 - **Status 2 with `tod check: the record: `:** the word read no file of the root. Correct the record, and run the command
   again. `line <n>: ` names the first line at fault. `long` is a line past 4,096 bytes, and `many` a record past 1,048,576
-  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id`, `feed` or `hash` twice
-  or as no text, or holds `project`. `id` is an id of no byte or of more than 256. `hash` is one of other than 64 lowercase
-  hexadecimal digits. With no line named, `no line` is an empty file, and `a read failed: <kind>` one that does not open or
-  read.
+  lines, which the sender splits. `form` is a line that is no JSON object, has no `id`, holds `id`, `feed`, `hash` or
+  `project` twice, or holds one of them as no text, where `project` can also be null. `id` is an id of no byte or of more
+  than 256. `project` is a name that is not `<owner>/<name>`, each part 1 to 100 ASCII letters, digits, `-`, `_` and `.`.
+  `hash` is one of other than 64 lowercase hexadecimal digits. With no line named, `no line` is an empty file, and
+  `a read failed: <kind>` one that does not open or read.
 - **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
   shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
   `tod` that takes no record.
@@ -693,7 +732,7 @@ What each class says of sending the delivery again:
 - `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
   bound, or a cancel.
 
-Where the root holds projects, where no sender has a record, where the `tod` takes none, or where the run with no record
+Where no sender has a record, where the `tod` takes none, or where the run with no record
 ended at a line of an older `tod` above, write into the deployment's record that this comparison was not made, apart from
 the reads that the word did not make, and go on. So do at `not judged: layout <n>`, but where the pending layout steps below
 bring the comparison behind their start.

@@ -2,14 +2,15 @@
 //! a sender's record, and
 //! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines when `check` reports
 //! `a stored project`.
+//! `docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md` defines the member `project` of a
+//! record's line and when `check` reports `a project of the record`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::record_store::{DueIndex, Record, RecordKind as Kind};
 use tod_core::records::{
@@ -23,8 +24,10 @@ use tod_store_sqlite::{KEY_COLUMN, NotJudged, OPERATION_TASK_COLUMN, read_first_
 
 use super::across::{Found, Open, SPOOLED, kind_of, reason, record_of};
 use super::layout::SPOOL;
+use super::projects::{Project, source};
 use crate::stores;
 use crate::triage::envelope::object;
+use crate::triage::projects::named;
 use crate::triage::route::Source;
 
 const LINE_BYTES: usize = 4_096;
@@ -78,7 +81,7 @@ struct Posted {
     #[serde(default, deserialize_with = "given")]
     hash: Option<String>,
     #[serde(default, deserialize_with = "given")]
-    project: Option<IgnoredAny>,
+    project: Option<Option<String>>,
 }
 
 fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(member: D) -> Result<Option<T>, D::Error> {
@@ -158,6 +161,8 @@ struct Work {
 
 pub struct Account {
     lines: Vec<Line>,
+    unstated: bool,
+    projects: HashSet<SourceId>,
     keys: HashMap<Vec<u8>, usize>,
     finds: Vec<Find>,
     tasks: HashMap<TaskId, Work>,
@@ -203,6 +208,8 @@ impl Account {
         let mut record = BufReader::new(File::open(record).map_err(unread)?);
         let mut account = Self {
             lines: Vec::new(),
+            unstated: false,
+            projects: HashSet::new(),
             keys: HashMap::new(),
             finds: Vec::new(),
             tasks: HashMap::new(),
@@ -235,18 +242,28 @@ impl Account {
         if self.lines.len() == LINES {
             return Err("many");
         }
-        let posted = object::<Posted>(text).filter(|posted| posted.project.is_none());
-        let Posted { id, feed, hash, .. } = posted.ok_or("form")?;
+        let posted = object::<Posted>(text).ok_or("form")?;
+        let Posted { id, feed, hash, .. } = posted;
         let id = DeliveryKey::try_from(id).map_err(|_| "id")?;
+        self.unstated |= posted.project.is_none();
+        let (own, held) = match posted.project.flatten() {
+            None => (Source::Triage.id(), id.clone()),
+            Some(name) if named(&name) => {
+                let own = source(&name);
+                self.projects.insert(own.clone());
+                (own, Project::held_key_of(&name, &id))
+            }
+            Some(_) => return Err("project"),
+        };
         let hash = hash.map(|hash| digest(&hash).ok_or("hash")).transpose()?;
         let feed = match feed.map(|feed| EventKind::try_from(format!("feed.{feed}"))) {
             None => Feed::Unstated,
             Some(Ok(kind)) => Feed::Kind(kind),
             Some(Err(_)) => Feed::NoKind,
         };
-        let keys = [(Source::Held, id.clone()), (Source::Triage, id)].map(|(source, id)| {
+        let keys = [(Source::Held.id(), held), (own, id)].map(|(source, id)| {
             let next = self.keys.len();
-            let key = DeliveryId::new(source.id(), id).to_bytes();
+            let key = DeliveryId::new(source, id).to_bytes();
             *self.keys.entry(key).or_insert(next)
         });
         self.lines.push(Line { keys, hash, feed });
@@ -308,8 +325,11 @@ impl Account {
     }
 
     pub fn read(mut self, data: &Path, found: &Found, open: Open<'_>) -> Result<Accounted, String> {
-        if found.projects {
+        if self.unstated && !found.projects.is_empty() {
             return Err("a stored project".to_owned());
+        }
+        if !self.projects.is_subset(&found.projects) {
+            return Err("a project of the record".to_owned());
         }
         if self.undecoded {
             return Err("a stored body".to_owned());

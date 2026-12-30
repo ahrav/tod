@@ -73,8 +73,12 @@ impl Project {
 
     #[must_use]
     pub fn held_key(&self, id: &DeliveryKey) -> DeliveryKey {
+        Self::held_key_of(&self.name, id)
+    }
+
+    pub(super) fn held_key_of(name: &str, id: &DeliveryKey) -> DeliveryKey {
         let hash = ContentHash::of(id.as_str().as_bytes());
-        let mut key = label(&self.name);
+        let mut key = label(name);
         key.push('/');
         push_hex(&mut key, hash.as_bytes());
         DeliveryKey::new(&key).expect("91 bytes stand inside a key's bound")
@@ -157,7 +161,7 @@ fn summed(projects: &[Project], first: Cost) -> Option<Cost> {
     shares.try_fold(first, Cost::checked_add)
 }
 
-fn source(name: &str) -> SourceId {
+pub(super) fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
 }
 
