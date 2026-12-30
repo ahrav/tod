@@ -2179,6 +2179,13 @@ fn share_line(service: &Service, figures: [u64; 2], share: u64) -> String {
     line.replace(&format!("cap_billionths={landed} "), &own)
 }
 
+fn moves_share(service: &Service, figures: [u64; 2], was: u64, share: u64) {
+    let key = Key::Scope(service.scope(&label(ALPHA)).id);
+    let line = share_line(service, figures, share);
+    let text = format!("tod spend v1: cap from {was} to {share}");
+    service.writes(&format!("cap {share} {ALPHA}"), (&line, was), &text, &key);
+}
+
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_project_at_its_share_comes_back_behind_the_cap_word_and_its_denied_task_is_done() {
@@ -2206,10 +2213,7 @@ fn a_project_at_its_share_comes_back_behind_the_cap_word_and_its_denied_task_is_
         budget_alerts(&lines).join("\n")
     };
     assert_eq!(budgets(), budget_line(&own));
-    let text = format!("tod spend v1: cap from {former} to {share}");
-    let line = share_line(&service, [0; 2], share);
-    let (act, key) = (format!("cap {share} {ALPHA}"), Key::Scope(own.id));
-    service.writes(&act, (&line, former), &text, &key);
+    moves_share(&service, [0; 2], former, share);
     assert_eq!(budgets(), "", "behind the word");
     let role = format!("none|{ALPHA}:{former} {BETA}:{beside}");
     let dir = service.case.root();
@@ -2237,29 +2241,28 @@ fn a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap
     service.served("fixed", BOTH, Vec::new());
     let (own, share) = (label(ALPHA), SHARES[0]);
     let act = |figure: u64| format!("cap {figure} {ALPHA}");
-    let line = |figure| share_line(&service, [20, HELD], figure);
-    let writes = |was: u64, figure| {
-        let text = format!("tod spend v1: cap from {was} to {figure}");
-        let key = Key::Scope(service.scope(&own).id);
-        service.writes(&act(figure), (&line(figure), was), &text, &key);
-    };
     let over = |figure, cap: u64| {
-        let sum = "the stored shares and the triage root's spend, 27, sum to more than its cap";
-        service.refuses(&act(figure), &format!("{sum}, {cap}"));
+        let sum = "the shares with this raise and the triage root's spend, 27, sum to more than";
+        service.refuses(&act(figure), &format!("{sum} its cap, {cap}"));
     };
     service.refuses("cap 5 acme/other", "the root holds no project of that name");
     planted(&service.records(), "triage", 20, &[3, 4]);
-    planted(&service.records(), &own, 20, &[3, 4]);
-    service.repeats(&act(share), &line(share), share);
+    planted(&service.records(), &own, 10, &[1, 2]);
+    planted(&service.records(), &label(BETA), 9, &[2]);
+    service.repeats(&act(share), &share_line(&service, [10, 3], share), share);
+    let before = service.rows();
     let held = tod::stores::lock(service.case.layout().data()).expect("the lease");
-    assert_eq!(service.says(&act(share - 1)).0, Some(3), "a held root");
+    let text = "tod spend: the root is not stopped: another process holds its lease\n";
+    let refused = (Some(3), String::new(), text.to_owned());
+    assert_eq!(service.says(&act(share - 1)), refused, "a held root");
     drop(held);
-    writes(share, share - 1);
+    assert_eq!(service.rows(), before, "a held root");
+    moves_share(&service, [10, 3], share, share - 1);
     over(share, CAP);
     let (cap, spent) = (CAP + 20 + HELD + 5, share + 9);
     assert_eq!(service.says(&format!("cap {cap}")).0, Some(0));
     over(share + 6, cap);
-    writes(share - 1, share + 5);
+    moves_share(&service, [10, 3], share - 1, share + 5);
     planted(&service.records(), &own, spent, &[]);
     for figure in [share + 5, spent - 1] {
         let below = "is below the stored spend with its reserved sum";
@@ -2279,9 +2282,7 @@ fn a_share_at_the_spend_with_its_reserved_sum_is_written_and_denies_the_next_cal
     let below =
         "the cap 26 is below the stored spend with its reserved sum, 27 (settled 20, reserved 7)";
     service.refuses(&format!("cap 26 {ALPHA}"), below);
-    let text = format!("tod spend v1: cap from {} to 27", SHARES[0]);
-    let line = share_line(&service, [20, HELD], 27);
-    service.writes(&format!("cap 27 {ALPHA}"), (&line, SHARES[0]), &text, &key);
+    moves_share(&service, [20, 7], SHARES[0], 27);
     let projects = format!("{ALPHA}:27:first {BETA}:{}:second", SHARES[1]);
     let one = vec![posts(&[(FIRST, bundle("one", 1))])];
     let counts = service.sessions(Some(&projects), |_, _| denied(0), one);

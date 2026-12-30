@@ -1332,22 +1332,24 @@ fn share(figure: u64) -> SpendAct {
     SpendAct::Share(figure, A.0.to_owned())
 }
 
+fn shared(stored: &[(&str, u64)], spent: Option<(u64, u64)>) -> Root {
+    let root = Root::new();
+    assert_eq!(root.gain(stored).0, Ok(()));
+    assert!(root.says(&named(9, B.0)).is_ok(), "the other's spend");
+    if let Some((settled, held)) = spent {
+        root.spend(settled, held);
+    }
+    root
+}
+
 #[test]
 fn a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken() {
     for spent in [None, Some((5, 1)), Some((60, 0)), Some((u64::MAX, 1))] {
-        let made = |stored: &[(&str, u64)]| {
-            let root = Root::new();
-            assert_eq!(root.gain(stored).0, Ok(()));
-            if let Some((settled, held)) = spent {
-                root.spend(settled, held);
-            }
-            root
-        };
         for figure in (2..=CAP).chain([u64::MAX - B.1]) {
-            let gained = made(&[B]).gain(&[(A.0, figure), B]).0;
-            let want =
-                gained.map_err(|text| text.replace("shares of TOD_PROJECTS", "stored shares"));
-            let (raised, puts) = made(&[(A.0, 1), B]).puts(&share(figure));
+            let gained = shared(&[B], spent).gain(&[(A.0, figure), B]).0;
+            let want = gained
+                .map_err(|text| text.replace("shares of TOD_PROJECTS", "shares with this raise"));
+            let (raised, puts) = shared(&[(A.0, 1), B], spent).puts(&share(figure));
             assert_eq!(puts, usize::from(raised.is_ok()), "{spent:?}: {figure}");
             assert_eq!(raised.map(drop), want, "{spent:?}: {figure}");
         }
@@ -1356,27 +1358,26 @@ fn a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken() {
 
 #[test]
 fn a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its_commit() {
-    let made = || {
-        let root = Root::new();
-        assert_eq!(root.gain(&[(A.0, 30), B]).0, Ok(()));
-        root.spend(5, 1);
-        root
+    let made = || shared(&[(A.0, 30), B], Some((5, 1)));
+    let said = |method, at, grant| {
+        let (root, before) = (made(), made().rows());
+        let (answer, calls) = root.said(&share(54), (method, at, grant), None);
+        (answer, root.rows() == before, calls)
     };
     for method in [Method::Get, Method::RecordsWith, Method::Now] {
-        let said = |at, grant| {
-            let (root, before) = (made(), made().rows());
-            let (answer, calls) = root.said(&share(54), (method, at, grant), None);
-            (answer, root.rows() == before, calls)
-        };
-        let (answer, still, calls) = said(0, Grant::Proceed);
+        let (answer, still, calls) = said(method, 0, Grant::Proceed);
         assert!(answer.is_ok() && !still && calls > 0, "{method:?}");
         for at in 1..=calls {
             let behind = method == Method::Get && at == calls;
             let text = if behind { SPEND_UNKNOWN } else { SPEND_UNREAD };
-            let (answer, still, _) = said(at, Grant::FailBefore);
+            let (answer, still, _) = said(method, at, Grant::FailBefore);
             let want = (Err(text.to_owned()), !behind);
             assert_eq!((answer, still), want, "{method:?} {at}");
         }
+    }
+    for (grant, stays) in [(Grant::FailBefore, true), (Grant::ApplyAndFail, false)] {
+        let (answer, still, _) = said(Method::Commit, 1, grant);
+        assert_eq!((answer, still), (Err(SPEND_UNKNOWN.to_owned()), stays));
     }
     type Moves = fn(&InMemoryRecordStore, ScopeId);
     let moves: [(bool, Moves); 3] = [
@@ -1405,8 +1406,8 @@ fn a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its
     let put = Transaction::new().put(Record::Spend(row), Expect::Version(1));
     root.family.record_store().commit(put).expect("a row");
     root.reads_none(&[share(54)], "the root's row in another compartment");
-    assert!(
-        root.says(&share(29)).is_ok(),
-        "a lower share reads no such row"
-    );
+    for figure in [30, 29] {
+        let answer = root.says(&share(figure));
+        assert!(answer.is_ok(), "{figure} reads no such row: {answer:?}");
+    }
 }

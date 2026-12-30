@@ -91,7 +91,7 @@ pub(super) fn write_locked(
         if spent.is_none_or(|spent| shares + u128::from(spent) > u128::from(cap)) {
             let spent = spent.map_or_else(|| "out of range".to_owned(), |spent| spent.to_string());
             return Err(format!(
-                "the stored shares and the triage root's spend, {spent}, sum to more than its cap, {cap}"
+                "the shares with this raise and the triage root's spend, {spent}, sum to more than its cap, {cap}"
             ));
         }
     }

@@ -54,11 +54,12 @@ project's two rows and the clock are read ahead of the second, and the root's ro
 |---|---|---|
 | 1 | `the root holds no project of that name` | as for the carry |
 | 2 | `the cap <figure> is below the stored spend with its reserved sum, <both> (settled <spend>, reserved <sum>)` | the project's spend and its reserved sum, in the words of the root's cap |
-| 3 | `the stored shares and the triage root's spend, <spent>, sum to more than its cap, <cap>` | a raise alone |
+| 3 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | a raise alone |
 
 **The third is the rule that a gain of the same share meets.** It adds the shares of the stored projects, with the figure in
 the place of the named project's own, to what the root itself settled and holds. Where that is above the root's cap, the
-raise is refused. The words are those of the gain with `the stored shares` in the place of `the shares of TOD_PROJECTS`.
+raise is refused. The words are those of the gain with `the shares with this raise` in the place of `the shares of
+TOD_PROJECTS`. The stored shares can stand inside the cap where the raise is what passes it, so the line names the raise.
 Where the root's spend with its reserved sum passes the range of a spend, `<spent>` reads `out of range`, as the gain
 prints it. A share that a gain would not have written can therefore not come about by a raise.
 
@@ -188,10 +189,10 @@ In "The sentences this file ends or narrows" and in the part on the runbook:
 | Case | What it holds |
 |---|---|
 | `a_project_at_its_share_comes_back_behind_the_cap_word_and_its_denied_task_is_done` | the alert, the word, the start under each share, and the denied task done, each session by the loop of `tod peer` under the test switch |
-| `a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap` | each refusal at its bound and one past it, an equal and a lower figure over a sum above the cap |
-| `a_share_at_the_spend_with_its_reserved_sum_is_written_and_denies_the_next_call` | the lowest share |
+| `a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap` | the unknown name, the third refusal at its bound and one past it, an equal and a lower figure over a sum above the cap, the second refusal below its bound, and a root that another process holds |
+| `a_share_at_the_spend_with_its_reserved_sum_is_written_and_denies_the_next_call` | the second refusal at its bound, where 27 is written, and one below it, where 26 is refused, and the next call denied at that share |
 | `a_share_is_raised_exactly_where_a_gain_of_the_same_share_is_taken` | each figure from 2 to the cap, over four spends of the root, against a gain of that share, its line among them |
-| `a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its_commit` | the failed reads, the two checked rows, and a root's row in another compartment |
+| `a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its_commit` | the failed reads, a commit that fails ahead of its write and one that fails behind it, the two checked rows, and a root's row in another compartment, which an equal and a lower figure do not read |
 | `the_word_spend_takes_a_root_an_act_and_a_figure_as_it_prints` | the forms of the line, which gains rows |
 
 The first three and the last stand beside the cases of file 666 in `crates/tod/tests/start/intake_paths.rs` and
