@@ -3047,6 +3047,27 @@ fn an_unmatched_body_takes_its_own_bytes_and_no_others() {
     }
 }
 
+#[test]
+fn destinations_apart_in_their_last_byte_alone_are_canonical_in_one_order() {
+    let stem = "d".repeat(DestinationId::MAX_LEN - 1);
+    let [first, second] = ["a", "b"].map(|end| text(DestinationId::new, &(stem.clone() + end)));
+    let Record::Scope(mut scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    scope.authority = Authority::empty()
+        .with_publish(first.clone())
+        .with_publish(second.clone());
+    let scope = Record::Scope(scope);
+    let body = encode(&scope).expect("a scope at the level encodes");
+    let in_order = stored(&[&first, &second]);
+    let swapped = spliced(&body, &in_order, &stored(&[&second, &first]));
+    assert_eq!(
+        decode(RecordKind::Scope, &swapped),
+        Err(FormError::NotCanonical)
+    );
+    assert_eq!(decode(RecordKind::Scope, &body), Ok(scope));
+}
+
 /// The plain scope's body with its empty alias set and its absent purpose, each one byte 0 behind the default
 /// name, replaced by `aliases` and `purpose`.
 fn plain_scope_with(aliases: &[u8], purpose: &[u8]) -> Vec<u8> {
