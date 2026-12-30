@@ -449,6 +449,20 @@ This change edits no page. The later ticket of the pages takes these.
 - `README.md`: the last entry of the list, "No page holds this state: the service's health document reads `healthy`, and the
   service writes no report." It stands. The way on at a cap is the cap word and a start with the new value.
 
+## The cases
+
+A session that built none of the change added four cases. The first three stand in
+`crates/tod/src/serve/projects/tests.rs` and the fourth in `crates/tod/tests/start/intake_paths.rs`.
+
+- `a_carry_takes_the_project_whose_name_is_equal_in_each_byte`: of two projects whose names differ in the case of one letter,
+  each takes its own figure, and a third spelling is refused with every row as it stood.
+- `a_cap_is_held_to_the_shares_of_all_eight_projects`: with eight shares that sum to 36, a cap of 35 is refused and one of 36
+  is taken.
+- `a_member_that_moves_ahead_of_any_read_of_a_spend_word_stands_behind_the_word`: the row that the word puts is moved ahead of
+  each of its reads in turn, the spend row under a carry and the scope row under a cap, and the moved member stands each time.
+- `a_spend_word_holds_the_root_s_lease_at_each_reading_of_the_store_s_clock`: a carry holds the root's lease at each reading
+  of the store's clock, and the lease is free behind it.
+
 ## The ruling
 
 The decision panel ruled on 30 December 2026 that the form is admitted as built: both words with their notes, the carry
