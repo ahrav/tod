@@ -56,8 +56,9 @@ use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
-pub use trees::{BODY_COLUMN, FirstFault, KIND_COLUMN, NotJudged, TreeFault, Trees, Value};
-pub use trees::{TreeKind, read_cells, read_trees};
+pub use trees::{AT_RESTART_BOUND_COLUMN, BODY_COLUMN, CLAIMABLE_FROM_COLUMN, DELIVERY_COLUMN};
+pub use trees::{FirstFault, KEY_COLUMN, NotJudged, TreeFault, TreeKind, Trees, Value};
+pub use trees::{KIND_COLUMN, OPERATION_TASK_COLUMN, read_cells, read_first_values, read_trees};
 
 /// Each handle's `now` readings stay nondecreasing when this clock steps back. `now` calls the clock before
 /// it takes the handle's lock.
@@ -1776,7 +1777,7 @@ fn uncovered(size: u64, pages: u64, last: u32, named: &BTreeSet<u64>) -> bool {
 /// Returns the copied and admitted frame counts at bytes 96 and 16. Both counts are zero for an absent or short
 /// index, differing header copies, or salts from another log.
 /// Those cases yield `false`. After a successful header read with matching copies and salts, the third value reports
-/// whether the native-endian `u32` at byte 132 is nonzero.
+/// whether the native-endian `u32` at byte 132 is nonzero. A nonzero value marks a log copy awaiting sync.
 fn index_counts(
     index: &Path,
     named: Option<&fs::Metadata>,

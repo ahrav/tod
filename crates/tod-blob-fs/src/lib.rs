@@ -147,10 +147,10 @@
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
 //! `copy` defers a due pass while the handle's `noted` instant is less than 250 ms old.
-//! A long pass copies the log frames at `synchronous=OFF`. An index word records whether a log copy is awaiting sync.
+//! An index word marks a log copy awaiting sync. The handle that set the word clears it after syncing the copy.
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
-//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `word()` still equals `found`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
-//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `word()` differs from `Some(0)`, or `is_long` reports at least `LONG` uncopied WAL frames.
+//! Under [`Durability::Full`], `first_use` calls `empty` after `rewrite` succeeds if `uncopied < LONG` and `index(entry)` returns `Ok(Some(_))`. `empty` requests a `TRUNCATE` checkpoint when the compartment's WAL contains at least one byte.
+//! Under [`Durability::Full`], `Compartment::drop` requests that SQLite skip the close-time checkpoint if `slices` is `Some`, `clear()` returns `false`, or `is_long` reports at least `LONG` uncopied WAL frames.
 //! See `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 //! After a kill a whole batch can stand unreferenced where a put leaves one payload.
 //!
@@ -199,7 +199,7 @@
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error. Where the fault's step is one of `FIRST_USE`, a `get`
+//! answers and [`FsBlobStore::fault`] names the first error. A `get` of a compartment whose log copy or its sync failed returns `Unavailable`. Where the fault's step is one of `FIRST_USE`, a `get`
 //! of a compartment whose entry is not `used` returns that quarantine ahead of any open. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
@@ -289,6 +289,8 @@ impl Durability {
 }
 
 /// The arguments of a `SyncRange` function are the file, the range's byte offset and its byte length.
+/// `SyncRange` writes dirty pages in the range and waits for writeback to finish. It returns the error of an earlier failed
+/// write of the file for a range past the file's end too.
 pub type SyncRange = fn(&File, u64, u64) -> std::io::Result<()>;
 
 /// The arguments of a `ReadRange` function are the file, the range's byte offset and its byte length. `read_pieces`
@@ -322,6 +324,7 @@ struct State {
     /// file's page size.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
+    /// Under `Durability::Full`, `half` prevents `noted` from deferring a due pass when `standing >= bound / 2`.
     bound: u64,
     /// `noted` holds the clock reading of the last `arrivals` call, and `None` ahead of the first.
     noted: Option<Instant>,
@@ -357,7 +360,6 @@ impl std::fmt::Debug for FsBlobStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FsBlobStore")
             .field("durability", &self.durability)
-            .field("ranges", &self.range.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -386,6 +388,7 @@ impl FsBlobStore {
         }
     }
 
+    /// If `range` is `None`, `slice` calls `entry.settled(PortErrorKind::OutcomeUnknown)` directly.
     /// See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`.
     #[must_use]
     pub fn ranged(mut self, range: Option<SyncRange>) -> Self {

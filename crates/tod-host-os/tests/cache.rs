@@ -263,6 +263,11 @@ fn sync_range_leaves_no_dirty_page_in_its_range_and_answers_the_systems_error() 
     let file = File::open(&path).expect("the file opens");
     assert_ne!(resident(&file, LEN / 2), 0, "the control: resident pages");
     let half = u64::try_from(LEN / 2).expect("a length");
+    assert_eq!(sync_range(&file, 1 << 62, 1).ok(), Some(()), "past the end");
+    let long = file.metadata().expect("the file's length").len();
+    assert_eq!(long, 2 * half, "a range past the end adds no byte");
+    assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
+    assert_ne!(resident(&file, LEN / 2), 0, "it writes no dirty page");
     assert_eq!(sync_range(&file, 0, half).ok(), Some(()), "the range");
     assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
     let left = resident(&file, LEN / 2);

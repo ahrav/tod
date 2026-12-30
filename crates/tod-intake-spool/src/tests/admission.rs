@@ -842,6 +842,29 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
     case.remove();
 }
 
+#[test]
+fn the_repair_leaves_an_empty_log_whose_low_nine_bits_read_0600_at_one_of_its_two_reads() {
+    let mut case = case("repair-one-read");
+    let user = crate::run_user().expect("read the user");
+    let log = case.file(case.path().join("log"));
+    File::create_new(&log).expect("make an empty log");
+    for (first, second) in [
+        (0o600, 0o400),
+        (0o1600, 0o400),
+        (0o400, 0o600),
+        (0o400, 0o1600),
+    ] {
+        let row = format!("{first:o} at the first read and {second:o} at the second");
+        mode(&log, first);
+        let seen = fs::symlink_metadata(&log).expect("read the log's metadata");
+        mode(&log, second);
+        let before = found(case.path());
+        assert_eq!(crate::repair(&log, &seen, user), Ok(None), "{row}");
+        assert_eq!(found(case.path()), before, "{row}: the log as found");
+    }
+    case.remove();
+}
+
 const VIEW: &str = "an extra view that calls the size check";
 const LONG: &str = "an extra table with a cell of 2,000 bytes";
 const NULLABLE: &str = "delivery made again with a position that may be NULL";

@@ -1882,15 +1882,47 @@ mod tests {
 
     #[cfg(all(feature = "host-os", target_os = "linux"))]
     #[test]
-    fn each_road_hands_the_blob_store_the_host_s_sync_of_a_range() {
-        let case = scratch("ranged");
+    fn slices_run_the_host_s_call_on_the_store_s_descriptor_until_the_word_is_cleared() {
+        use std::os::unix::fs::FileExt as _;
+        use tod_core::ports::blob_store::BlobStore as _;
+        use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+        let case = scratch("sliced");
         let data = case.path().join("data");
-        for road in [super::create, super::open, super::open_as_found] {
-            let stores = road(&data).expect("the stores");
-            let shown = format!("{:?}", stores.blobs);
-            assert!(shown.contains("ranges: true"), "{shown}");
+        let stores = super::create(&data).expect("the stores");
+        let scope = ScopeId::mint(Timestamp::from_millis(7), 677).expect("a scope");
+        let compartment = CompartmentId::of(scope);
+        let long = vec![7; 2_200_000];
+        stores.blobs.put(compartment, &long).expect("a long put");
+        let index = data.join(BLOBS).join(format!("{scope}.db-shm"));
+        let index = File::open(index).expect("the live index");
+        let word = || {
+            let mut word = [0; 4];
+            index.read_exact_at(&mut word, 132).expect("the word");
+            u32::from_ne_bytes(word)
+        };
+        assert_eq!(word(), 1, "a copy stands unsynced");
+        let mut rows = vec![long];
+        while word() == 1 {
+            let n = rows.len();
+            assert!(n < 64, "the round ends");
+            let row = n.to_be_bytes().to_vec();
+            let stored = stores.blobs.put(compartment, &row);
+            assert!(stored.is_ok(), "slice {n}: {stored:?}");
+            rows.push(row);
         }
-        case.remove_stores(&data, &[])
+        assert_eq!(stores.blobs.fault(), None);
+        let read = stores.blobs.get(compartment, &ContentHash::of(&rows[0]));
+        assert!(read.is_ok_and(|read| read.as_ref() == rows.first()));
+        drop(stores);
+        drop(index);
+        let stores = super::open(&data).expect("the stores open again");
+        for row in rows {
+            let read = stores.blobs.get(compartment, &ContentHash::of(&row));
+            assert!(read == Ok(Some(row)), "a payload behind the close");
+        }
+        drop(stores);
+        case.remove_stores(&data, &[compartment])
             .expect("the stores are removed");
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's directory is removed");

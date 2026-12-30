@@ -147,6 +147,9 @@ pub fn lock_index(_: &File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// `sync_file_range` can succeed while file metadata and the device's write cache remain unsynced. Call `File::sync_all`
+/// before relying on the range after a power loss.
+///
 /// # Errors
 ///
 /// `sync_range` returns the OS error of a failed `sync_file_range` call, and `InvalidInput` where `at` or `length` is

@@ -193,6 +193,7 @@ impl FsBlobStore {
                 }
             }
         }
+        self.intact(entry)?;
         connection.execute_batch("COMMIT").map_err(|error| {
             Fault::engine(COMMIT, &error).quarantine(PortErrorKind::OutcomeUnknown)
         })?;
@@ -208,25 +209,21 @@ impl FsBlobStore {
             return Ok(());
         }
         let full = self.durability == Durability::Full;
-        let half = full && length >= bound / 2;
+        let standing = if length < cut { length } else { 0 };
+        let half = full && standing >= bound / 2;
         let statement = if half { TRUNCATE } else { FULL };
         if ended || length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
-            let (pass_at, mut long) = match (full, ended) {
-                (true, true) => (0, AGAIN),
-                (true, false) => (entry.pass_at(threshold), LONG),
-                _ => (entry.pass_at(threshold), i64::MAX),
-            };
+            let pass_at = if ended { 0 } else { entry.pass_at(threshold) };
+            let long = full.then_some(if ended { AGAIN } else { LONG });
             let age = |at| (self.clock)().saturating_duration_since(at);
             let put_off = || !ended && !half && noted.is_some_and(|at| age(at) < PUT_OFF);
-            loop {
-                let connection = &mut entry.connection;
-                let copied = copy(connection, pass_at, long, statement, entry.wait, put_off);
-                let unsynced = copied
-                    .map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
-                if !unsynced || self.copy_unsynced(entry)? {
-                    break;
-                }
-                long = i64::MAX;
+            let long_due = |entry: &mut Compartment, long| {
+                let (connection, own) = (&mut entry.connection, entry.wait);
+                copy(connection, pass_at, long, statement, own, put_off)
+                    .map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))
+            };
+            if long_due(entry, long)? && !self.copy_unsynced(entry)? {
+                long_due(entry, None)?;
             }
             if entry.catching_up && entry.slices.is_none() {
                 let counts = answer(&entry.connection, NOOP);
@@ -251,36 +248,36 @@ impl FsBlobStore {
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
-        let named = sidecar(&path, "-shm");
-        let word = || entry.share.as_ref()?.word(&named, None);
-        let found = held.then(&word).flatten();
-        if found > Some(0) {
-            if entry.close.is_none() {
-                let setting = entry.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
-                entry.close = Some(setting.map_err(|error| write_failure(EMPTY, &error, false))?);
-            }
-            drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
-            return Err(busy(EMPTY).usable());
-        }
+        let index = |entry: &Compartment| match entry.header() {
+            Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
+            index => Ok(index.and_then(|index| index.first_chunk().copied())),
+        };
         let mut uncopied = 0;
         let step = if held {
-            let index = || {
-                let header = entry.share.as_ref()?.header(&named)?;
-                let words = header.as_chunks::<4>().0;
-                let count = |at: usize| i64::from(u32::from_ne_bytes(words[at / 4]));
+            let ahead = index(entry);
+            if !matches!(ahead, Ok(Some(_))) {
+                entry.hold();
+            }
+            let mut again = |ahead: Option<[u8; 100]>| {
+                let header = ahead.and_then(|_| entry.header())?;
+                let count = |at: usize| i64::from(u32::from_ne_bytes(header.as_chunks().0[at / 4]));
                 uncopied = count(16) - count(96);
-                Some(header)
+                header.first_chunk().copied()
             };
-            let written = rewrite(&entry.connection, &log, index, sync, failed);
-            written.and_then(|()| match uncopied >= LONG {
-                _ if word() != found => Err(busy(EMPTY).usable()),
-                true => Ok(()),
-                false => empty(&mut entry.connection, entry.wait),
-            })
+            ahead
+                .and_then(|ahead| rewrite(&entry.connection, &log, || again(ahead), sync, failed))
+                .and_then(|()| match index(entry)? {
+                    None => Err(busy(EMPTY).usable()),
+                    Some(_) if uncopied >= LONG => Ok(()),
+                    Some(_) => empty(&mut entry.connection, entry.wait),
+                })
         } else {
             Ok(())
         };
         let step = step.and_then(|()| sync(&log).map_err(failed));
+        if held && step.is_err() && !matches!(index(entry), Ok(Some(_))) {
+            entry.hold();
+        }
         if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }
@@ -302,6 +299,12 @@ impl Compartment {
     /// the file's page size.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
+    }
+
+    fn hold(&mut self) {
+        let setting = self.connection.db_config(NO_CHECKPOINT_ON_CLOSE);
+        self.close = self.close.or(setting.ok());
+        drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
     }
 }
 
@@ -354,14 +357,14 @@ pub(crate) fn quarantined(fault: Fault) -> PortError {
 fn copy(
     connection: &mut Connection,
     pass_at: u64,
-    long: i64,
+    long: Option<i64>,
     statement: &str,
     own: Option<Duration>,
     put_off: impl FnOnce() -> bool,
 ) -> rusqlite::Result<bool> {
     let copied = match answer(connection, NOOP) {
         Ok((0, frames, mark)) if due(frames, mark, pass_at) && !put_off() => {
-            if frames - mark >= long {
+            if long.is_some_and(|long| frames - mark >= long) {
                 return Ok(true);
             }
             pass(connection, statement, false, own).map(drop)

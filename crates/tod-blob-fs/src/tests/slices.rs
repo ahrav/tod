@@ -5,7 +5,6 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags};
@@ -17,12 +16,11 @@ use super::directory_sync::posix_locks;
 use super::scratch::Scratch;
 use super::{compartment, created, fresh, made_store, numbered, open, synchronous};
 use crate::file::{open_file, sidecar};
-use crate::slices::{AGAIN, LONG, RANGE, SLICE};
-use crate::write::FIRST_USE;
+use crate::slices::{AGAIN, LONG, PAST, RANGE, SLICE, judged};
+use crate::write::{FIRST_USE, NO_CHECKPOINT_ON_CLOSE as NO_PASS, Pass};
 use crate::{Durability, FsBlobStore};
 
 const LARGE: usize = 2_200_000;
-const NO_PASS: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 const UNREAD: &str = "copy the compartment's log failed: I/O error, code 5";
 const HELD: &str = "empty the compartment's log failed: busy error, code 5";
 
@@ -33,8 +31,9 @@ enum Call {
     Log,
     Asked,
     Main { word: u32, frames: bool, held: bool },
-    Full { word: u32, open: usize },
-    Cut { word: u32 },
+    Full { word: u32, open: usize, off: bool },
+    Cut { word: u32, off: bool },
+    Close { word: u32, frames: bool },
 }
 
 thread_local! {
@@ -43,21 +42,33 @@ thread_local! {
     static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
     static FAILS: Cell<&'static str> = const { Cell::new("") };
     static PEER: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    static LOST: Cell<bool> = const { Cell::new(false) };
+    static SETTER: RefCell<Option<FsBlobStore>> = const { RefCell::new(None) };
 }
 
 fn now() -> Instant {
     NOW.get().expect("the case sets the clock")
 }
 
-fn called(call: Call, by: &str) -> io::Result<()> {
-    CALLS.with_borrow_mut(|calls| calls.push(call));
-    match FAILS.get() == by {
+fn failing(fails: bool) -> io::Result<()> {
+    match LOST.take() || fails {
         true => Err(io::Error::from_raw_os_error(5)),
         false => Ok(()),
     }
 }
 
-fn range(_: &File, at: u64, length: u64) -> io::Result<()> {
+fn called(call: Call, by: &str) -> io::Result<()> {
+    CALLS.with_borrow_mut(|calls| calls.push(call));
+    failing(FAILS.get() == by)
+}
+
+fn range(file: &File, at: u64, length: u64) -> io::Result<()> {
+    let main = MAIN.with_borrow(|main| fs::metadata(main))?;
+    assert_eq!(file.metadata()?.ino(), main.ino(), "the main file");
+    if at == PAST {
+        assert_eq!(length, 1, "one byte behind every page");
+        return failing(false);
+    }
     NOW.set(Some(now() + Duration::from_millis(5)));
     called(Call::Range { at, length }, "range")
 }
@@ -151,6 +162,7 @@ impl Case {
         MAIN.set(main.clone());
         FAILS.set("");
         PEER.set(None);
+        LOST.set(false);
         let mut case = Self {
             dir,
             root,
@@ -203,6 +215,31 @@ impl Case {
         entry.connection.authorizer(Some(hook)).expect("the hook");
     }
 
+    fn opened_beside(&self, of: CompartmentId) -> FsBlobStore {
+        let beside = open(&self.root);
+        let mut state = beside.lock();
+        let opened = beside.opened(&mut state, of).expect("the file opens");
+        assert!(opened.is_some(), "the compartment is open");
+        drop(state);
+        beside
+    }
+
+    fn traced(&self, of: CompartmentId) {
+        let main = self.store().path(of);
+        let closing = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Close(_) = event {
+                let Stand { word, log, .. } = Stand::of(&main);
+                let frames = log > 32;
+                CALLS.with_borrow_mut(|calls| calls.push(Call::Close { word, frames }));
+            }
+        };
+        let mut state = self.store().lock();
+        let entry = state.open.get_mut(&of).expect("the compartment is open");
+        let codes = TraceEventCodes::SQLITE_TRACE_CLOSE;
+        let traced = entry.connection.trace_v2(codes, Some(closing));
+        traced.expect("a trace of the close");
+    }
+
     fn reads_all(mut self) {
         drop(self.store.take());
         let store = open(&self.root);
@@ -218,20 +255,27 @@ impl Case {
 
 fn full(main: &Path) -> impl for<'c> FnMut(AuthContext<'c>) -> Authorization + Send + 'static {
     let main = main.to_path_buf();
+    let mut off = false;
     move |context: AuthContext<'_>| {
-        if let AuthAction::Pragma {
-            pragma_name: "wal_checkpoint",
-            pragma_value: Some(mode @ ("FULL" | "TRUNCATE")),
+        let AuthAction::Pragma {
+            pragma_name,
+            pragma_value: Some(value),
         } = context.action
-        {
+        else {
+            return Authorization::Allow;
+        };
+        if pragma_name == "synchronous" {
+            off = value == "OFF";
+        }
+        if pragma_name == "wal_checkpoint" && ["FULL", "TRUNCATE"].contains(&value) {
             let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
             let names = table.map(|entry| fs::read_link(entry.expect("an entry").path()));
             let real = fs::canonicalize(&main).expect("the main file's path");
             let open = names.filter(|name| name.as_ref().is_ok_and(|name| *name == real));
             let (word, open) = (Stand::of(&main).word, open.count());
-            let call = match mode {
-                "FULL" => Call::Full { word, open },
-                _ => Call::Cut { word },
+            let call = match value {
+                "FULL" => Call::Full { word, open, off },
+                _ => Call::Cut { word, off },
             };
             CALLS.with_borrow_mut(|calls| calls.push(call));
         }
@@ -252,6 +296,11 @@ const fn main_synced(held: bool) -> Call {
     Call::Main { word, frames, held }
 }
 
+const fn cut() -> Call {
+    let (word, off) = (0, false);
+    Call::Cut { word, off }
+}
+
 fn filling(ranges: u64) -> usize {
     let mut case = Case::new("slices_filling", Durability::NoSync);
     assert_eq!(case.put(LARGE), Ok(()));
@@ -265,6 +314,7 @@ fn filling(ranges: u64) -> usize {
 #[test]
 fn a_long_copy_is_synced_by_ranges_between_the_puts_and_then_the_log_is_let_go() {
     assert_eq!(SLICE, Duration::from_millis(10));
+    assert_eq!((LONG, AGAIN, RANGE), (4_096, 1_024, 262_144));
     let long = filling(9);
     let mut case = Case::new("slices", Durability::Full);
     case.hook(full(&case.main));
@@ -274,8 +324,9 @@ fn a_long_copy_is_synced_by_ranges_between_the_puts_and_then_the_log_is_let_go()
     assert!(copied.unsynced(), "{copied:?}");
     let length = fs::metadata(&case.main).expect("the main file").len();
     assert_eq!(length, 9 * RANGE, "whole ranges");
-    let open = Call::Full { word: 1, open: 4 };
-    assert_eq!(calls(), [open], "the engine's three and the store's own");
+    let (word, open, off) = (1, 4, true);
+    let copy = Call::Full { word, open, off };
+    assert_eq!(calls(), [copy], "the engine's three and the store's own");
     assert_eq!(synchronous(case.store(), at()), 2, "the level");
     for turn in 0..4 {
         assert_eq!(case.put(100), Ok(()));
@@ -289,16 +340,83 @@ fn a_long_copy_is_synced_by_ranges_between_the_puts_and_then_the_log_is_let_go()
     let ended = calls();
     assert_eq!(ended[..1], ranges(8..9));
     assert_eq!(ended[1], main_synced(true), "the read stands at the sync");
-    assert!(
-        matches!(ended[2..], [Call::Full { word: 0, .. }]),
-        "{ended:?}"
-    );
+    let last = |call: &Call| matches!(call, Call::Full { word: 0, off, .. } if !off);
+    assert!(ended.len() == 3 && last(&ended[2]), "{ended:?}");
     let stand = case.stand();
     assert_eq!((stand.word, stand.mark), (0, stand.frames), "the last pass");
     PEER.set(None);
     assert_eq!(case.put(100), Ok(()));
     assert!(case.stand().frames < copied.frames, "the log starts anew");
     assert_eq!(calls(), []);
+    case.reads_all();
+}
+
+#[test]
+fn a_long_batch_between_two_slices_begins_no_second_copy() {
+    let mut case = Case::new("slices_over", Durability::Full);
+    PEER.set(Some(case.peer()));
+    assert_eq!(case.put(LARGE), Ok(()));
+    let copied = case.stand();
+    assert!(copied.unsynced(), "{copied:?}");
+    assert_eq!(case.put(LARGE), Ok(()));
+    assert_eq!(calls(), ranges(0..2), "one slice");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (1, copied.mark), "{stand:?}");
+    assert_eq!(stand.salts, copied.salts, "the batch appends");
+    assert!(i64::from(stand.frames - stand.mark) >= LONG, "{stand:?}");
+    for turn in 1..4 {
+        assert_eq!(case.put(100), Ok(()));
+        assert_eq!(calls(), ranges(2 * turn..2 * turn + 2), "turn {turn}");
+    }
+    case.store().arrivals();
+    assert_eq!(case.put(100), Ok(()));
+    let ended = [ranges(8..9), vec![main_synced(true)]].concat();
+    assert_eq!(calls(), ended, "the first copy's sync");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (1, stand.frames), "a second copy");
+    PEER.set(None);
+    case.reads_all();
+}
+
+#[test]
+fn each_pass_but_a_copy_runs_at_the_stores_level() {
+    use std::sync::{Arc, Mutex};
+
+    let mut case = Case::new("slices_levels", Durability::Full);
+    case.store.as_mut().expect("the handle").range = None;
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let (seen, mut level) = (Arc::clone(&passes), "2".to_owned());
+    case.hook(move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name,
+            pragma_value: Some(value),
+        } = context.action
+        {
+            match (pragma_name, value) {
+                ("synchronous", set) => level = set.to_owned(),
+                ("wal_checkpoint", "FULL" | "TRUNCATE") => {
+                    let mut seen = seen.lock().expect("the passes");
+                    seen.push([value.to_owned(), level.clone()]);
+                }
+                _ => {}
+            }
+        }
+        Authorization::Allow
+    });
+    let ran = || std::mem::take(&mut *passes.lock().expect("the passes"));
+    assert_eq!(case.put(LARGE), Ok(()));
+    assert!(case.stand().unsynced(), "a copy");
+    assert_eq!(ran(), [["FULL", "OFF"]], "the copy");
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(ran(), [["FULL", "2"]], "the pass that ends the round");
+    assert_eq!(case.put(LARGE / 2), Ok(()));
+    assert_eq!(ran(), [["FULL", "2"]], "a pass short of a copy");
+    let mut state = case.store().lock();
+    (state.bound, state.threshold) = (1, 1);
+    drop(state);
+    assert_eq!(case.put(100), Ok(()));
+    let cut = ["TRUNCATE", "2"];
+    assert_eq!(ran(), [cut, cut], "at the bound and from half of it on");
     case.reads_all();
 }
 
@@ -338,7 +456,8 @@ fn a_copy_runs_from_4096_frames_and_again_from_1024() {
         let (word, left) = (u32::from(short == 0), AGAIN - i64::from(short == 1));
         assert_eq!(i64::from(stand.frames - copied), left, "{name}");
         assert_eq!((stand.word, stand.mark), (word, stand.frames), "{name}");
-        assert_eq!(calls(), [main_synced(false)], "{name}: no range function");
+        let whole = [main_synced(false); 2];
+        assert_eq!(calls(), whole, "{name}: ahead of the commit and behind it");
         assert_eq!(held(&case.peer()), short == 0, "{name}: the read anew");
         case.reads_all();
     }
@@ -354,10 +473,42 @@ fn the_pass_at_the_bound_syncs_the_main_file_and_clears_the_word_first() {
     PEER.set(Some(case.peer()));
     case.store().lock().bound = long.log;
     assert_eq!(case.put(100), Ok(()));
-    assert_eq!(calls(), [main_synced(true), Call::Cut { word: 0 }]);
+    assert_eq!(calls(), [main_synced(true), cut()]);
     assert!(case.stand().log < long.log, "the pass cuts the log");
     PEER.set(None);
     case.reads_all();
+}
+
+#[test]
+fn a_connection_that_turned_its_put_back_syncs_its_copy_ahead_of_its_close() {
+    use rusqlite::hooks::TransactionOperation::{Rollback, Unknown};
+
+    for (name, stuck) in [("slices_stuck", true), ("slices_turned_back", false)] {
+        let mut case = Case::new(name, Durability::Full);
+        assert_eq!(case.put(LARGE), Ok(()));
+        assert!(case.stand().unsynced(), "{name}: a copy");
+        case.hook(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Transaction { operation }
+                if operation == Unknown || (stuck && operation == Rollback) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        });
+        case.traced(at());
+        let beside = case.opened_beside(at());
+        let answer = case.put(100).map_err(|(kind, _)| kind);
+        assert_eq!(answer, Err(PortErrorKind::OutcomeUnknown), "no COMMIT");
+        case.rows.pop();
+        let closed = case.store().lock().open.is_empty();
+        assert_eq!(closed, stuck, "{name}: the put closes a stuck connection");
+        drop(case.store.take());
+        let (word, frames) = (0, true);
+        let ended = [main_synced(false), Call::Close { word, frames }];
+        assert_eq!(calls(), ended, "{name}");
+        drop(beside);
+        case.reads_all();
+    }
 }
 
 #[test]
@@ -408,6 +559,49 @@ fn a_first_use_that_finds_the_word_gives_up_nothing_and_writes_nothing() {
 }
 
 #[test]
+fn a_handle_refused_over_the_word_works_again_behind_the_setters_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut case = Case::new("slices_refused", Durability::Full);
+    let peer = case.peer();
+    assert!(!held(&peer) && case.stand().log == 0, "an empty log");
+    let next = case.handle();
+    let connection = open_file(&case.main).expect("a connection");
+    next.adopt(at(), connection).expect("adopt it");
+    drop(peer);
+    case.store.as_mut().expect("the handle").range = None;
+    assert_eq!(case.put(LARGE), Ok(()));
+    let stored = ContentHash::of(&case.rows[1]);
+    let begun = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&begun);
+    let hook = move |context: AuthContext<'_>| {
+        if let AuthAction::Transaction { .. } = context.action {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        Authorization::Allow
+    };
+    let mut state = next.lock();
+    let entry = state.open.get_mut(&at()).expect("the compartment is open");
+    entry.connection.authorizer(Some(hook)).expect("the hook");
+    drop(state);
+    let read = || {
+        let read = next.get(at(), &stored);
+        let read = read.map(|row| row.is_some());
+        read.map_err(|error| error.detail().to_owned())
+    };
+    assert_eq!(read(), Err(HELD.to_owned()), "the setter's copy");
+    assert_eq!(begun.load(Ordering::SeqCst), 0, "no transaction");
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(case.stand().word, 0, "the setter's sync");
+    assert_eq!(read(), Ok(true), "the same handle");
+    let close = next.lock().open[&at()].connection.db_config(NO_PASS);
+    assert_eq!(close, Ok(false), "its close copies, as at its admission");
+    drop(next);
+    case.reads_all();
+}
+
+#[test]
 fn a_held_copy_writes_no_page_and_clears_the_word_and_a_nosync_store_makes_none() {
     let mut case = Case::new("slices_held", Durability::Full);
     let reader = case.peer();
@@ -416,7 +610,8 @@ fn a_held_copy_writes_no_page_and_clears_the_word_and_a_nosync_store_makes_none(
     let ahead = fs::read(&case.main).expect("the main file");
     case.hook(full(&case.main));
     assert_eq!(case.put(LARGE), Ok(()));
-    let one = Call::Full { word: 1, open: 4 };
+    let (word, open, off) = (1, 4, true);
+    let one = Call::Full { word, open, off };
     assert_eq!(calls(), [one], "one pass, held");
     let stand = case.stand();
     assert_eq!((stand.word, stand.mark), (0, 0), "{stand:?}");
@@ -434,11 +629,50 @@ fn a_held_copy_writes_no_page_and_clears_the_word_and_a_nosync_store_makes_none(
     let stand = case.stand();
     assert!(i64::from(stand.frames) >= LONG, "{stand:?}");
     assert_eq!((stand.word, stand.mark), (0, stand.frames), "a landed pass");
-    assert_eq!(calls(), [Call::Full { word: 0, open: 1 }]);
+    let (word, open, off) = (0, 1, false);
+    assert_eq!(calls(), [Call::Full { word, open, off }]);
+    assert_eq!(synchronous(case.store(), at()), 1, "the level");
     case.reads_all();
 }
 
-fn denied(
+#[test]
+fn a_copy_beside_a_held_write_lock_writes_no_page_and_leaves_the_mark() {
+    let mut case = Case::new("slices_write_lock", Durability::Full);
+    let ahead = fs::read(&case.main).expect("the main file");
+    PEER.set(Some(case.peer()));
+    case.hook(|context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("FULL"),
+        } = context.action
+        {
+            let locked = PEER.with_borrow(|peer| {
+                let peer = peer.as_ref().expect("the peer");
+                peer.execute_batch("BEGIN IMMEDIATE")
+            });
+            locked.expect("the write lock behind the commit");
+            let (word, off) = (MAIN.with_borrow(|main| Stand::of(main)).word, true);
+            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
+        }
+        Authorization::Allow
+    });
+    assert_eq!(case.put(LARGE), Ok(()));
+    let (word, off) = (1, true);
+    assert_eq!(calls(), [Call::Cut { word, off }], "one copy, turned away");
+    let stand = case.stand();
+    assert!(i64::from(stand.frames) >= LONG, "{stand:?}");
+    assert_eq!((stand.word, stand.mark), (0, 0), "{stand:?}");
+    assert!(fs::read(&case.main).expect("the main file") == ahead);
+    assert_eq!(case.store().fault(), None, "a usable handle");
+    PEER.set(None);
+    case.hook(|_: AuthContext<'_>| Authorization::Allow);
+    assert_eq!(case.put(100), Ok(()));
+    assert!(case.stand().unsynced(), "the next put copies");
+    case.reads_all();
+}
+
+fn answered(
+    answer: Authorization,
     name: &'static str,
     value: Option<&'static str>,
     copied: u32,
@@ -450,7 +684,7 @@ fn denied(
         } if (pragma_name, pragma_value) == (name, value)
             && MAIN.with_borrow(|main| Stand::of(main).mark >= copied) =>
         {
-            Authorization::Deny
+            answer
         }
         _ => Authorization::Allow,
     }
@@ -473,7 +707,8 @@ fn a_copy_that_a_sibling_of_a_shared_cache_locks_is_held_and_leaves_the_handle_u
         {
             let read = sibling.execute_batch("BEGIN; SELECT count(*) FROM blob");
             read.expect("a sibling reads");
-            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word: 1 }));
+            let (word, off) = (1, true);
+            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
         }
     };
     let codes = TraceEventCodes::SQLITE_TRACE_PROFILE;
@@ -493,45 +728,54 @@ fn a_copy_that_a_sibling_of_a_shared_cache_locks_is_held_and_leaves_the_handle_u
 #[test]
 fn a_failure_quarantines_and_no_later_sync_clears_the_word_or_gives_up_the_log() {
     let code = |code: u32| format!("copy the compartment's log failed: other error, code {code}");
-    for (name, detail) in [
-        ("range", UNREAD.to_owned()),
-        ("sync", UNREAD.to_owned()),
-        ("bound", UNREAD.to_owned()),
-        ("copy", code(23)),
-        ("level", code(23)),
-        ("word", code(0)),
+    for (name, fails, detail) in [
+        ("range", "range", UNREAD.to_owned()),
+        ("sync", "sync", UNREAD.to_owned()),
+        ("bound", "sync", UNREAD.to_owned()),
+        ("copy", "", code(23)),
+        ("level", "", code(23)),
+        ("unrestored", "", code(0)),
+        ("word", "", code(0)),
+        ("bound_word", "", code(0)),
     ] {
         let mut case = Case::new(&format!("slices_failed_{name}"), Durability::Full);
         let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+        let (deny, ignore) = (Authorization::Deny, Authorization::Ignore);
+        let mut len = LARGE;
         match name {
-            "copy" => case.hook(denied("wal_checkpoint", Some("FULL"), 0)),
-            "level" => case.hook(denied("synchronous", None, 1_000)),
-            _ => assert_eq!(case.put(LARGE), Ok(()), "{name}"),
-        }
-        let mut len = 100;
-        match name {
-            "copy" | "level" => len = LARGE,
-            "bound" => case.store().lock().bound = 1,
-            "word" => {
-                fs::rename(&index, &aside).expect("the index leaves its name");
-                case.store.as_mut().expect("the handle").range = None;
+            "copy" => case.hook(answered(deny, "wal_checkpoint", Some("FULL"), 0)),
+            "level" => case.hook(answered(deny, "synchronous", None, 1_000)),
+            "unrestored" => case.hook(answered(ignore, "synchronous", Some("2"), 1_000)),
+            _ => {
+                assert_eq!(case.put(len), Ok(()), "{name}");
+                len = 100;
             }
-            _ => {}
         }
-        FAILS.set(if name == "bound" { "sync" } else { name });
+        let (bound, word) = (name.starts_with("bound"), name.ends_with("word"));
+        if bound {
+            case.store().lock().bound = 1;
+        }
+        if word {
+            fs::rename(&index, &aside).expect("the index leaves its name");
+            case.store.as_mut().expect("the handle").range = None;
+        }
+        FAILS.set(fails);
         let puts = if name == "sync" { 4 } else { 0 };
         for _ in 0..puts {
             assert_eq!(case.put(len), Ok(()), "{name}: a slice");
         }
-        let kind = match name {
-            "bound" => PortErrorKind::Unavailable,
-            _ => PortErrorKind::OutcomeUnknown,
+        let kind = match bound {
+            true => PortErrorKind::Unavailable,
+            false => PortErrorKind::OutcomeUnknown,
         };
         assert_eq!(case.put(len), Err((kind, detail)), "{name}");
         assert!(case.store().fault().is_some(), "{name}: the quarantine");
         FAILS.set("");
-        if name == "word" {
+        if word {
             fs::rename(&aside, &index).expect("the index is back");
+        }
+        if name == "unrestored" {
+            assert_eq!(synchronous(case.store(), at()), 0, "the level at OFF");
         }
         calls();
         let peer = case.peer();
@@ -548,26 +792,55 @@ fn a_failure_quarantines_and_no_later_sync_clears_the_word_or_gives_up_the_log()
 
 #[test]
 fn a_copy_that_cannot_write_the_word_first_gives_way_to_the_landed_pass() {
-    for (name, word, end) in [
-        ("slices_other", 1, None),
-        ("slices_unnamed", 0, Some("-shm")),
-        ("slices_moved", 0, Some("")),
+    for (name, word, end, rounds) in [
+        ("slices_other", 1, None, 0),
+        ("slices_unnamed", 0, Some("-shm"), 0),
+        ("slices_moved", 0, Some(""), 0),
+        ("slices_replaced", 0, Some(""), 0),
+        ("slices_replaced_later", 0, Some(""), 1),
     ] {
         let mut case = Case::new(name, Durability::Full);
+        case.store.as_mut().expect("the handle").range = None;
+        for _ in 0..rounds {
+            assert_eq!(case.put(LARGE), Ok(()), "{name}");
+            assert!(case.stand().unsynced(), "{name}: a round ahead");
+            assert_eq!(case.put(100), Ok(()), "{name}");
+        }
+        calls();
         plant(&case.main, word);
         let aside = sidecar(&case.main, "-aside");
         let named = end.map(|end| sidecar(&case.main, end));
         if let Some(named) = &named {
             fs::rename(named, &aside).expect("the file leaves its name");
         }
+        if name.starts_with("slices_replaced") {
+            fs::copy(&aside, &case.main).expect("another file of the store");
+        }
+        case.hook(|context: AuthContext<'_>| {
+            let AuthAction::Pragma {
+                pragma_name: "synchronous",
+                pragma_value: Some("OFF"),
+            } = context.action
+            else {
+                return Authorization::Allow;
+            };
+            let (word, off) = (0, true);
+            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
+            Authorization::Allow
+        });
         assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        assert_eq!(synchronous(case.store(), at()), 2, "{name}: the level");
+        case.hook(|_: AuthContext<'_>| Authorization::Allow);
         if let Some(named) = &named {
             fs::rename(&aside, named).expect("the file is back");
         }
         let stand = case.stand();
         assert_eq!((stand.word, stand.mark), (word, stand.frames), "{name}");
         assert!(!held(&case.peer()), "{name}: no read stands");
-        assert_eq!(calls(), [], "{name}: the engine's own sync");
+        assert_eq!(calls(), [], "{name}: no level at OFF, no sync of its own");
+        plant(&case.main, 0);
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        assert!(case.stand().unsynced(), "{name}: the handle copies again");
         case.reads_all();
     }
 }
@@ -596,26 +869,461 @@ fn from_half_the_bound_a_note_puts_nothing_off_and_the_pass_cuts_the_log() {
 
 #[test]
 fn the_end_of_a_handle_leaves_the_locks_of_the_handle_beside_it() {
-    let mut case = Case::new("slices_locks", Durability::Full);
+    let fails: crate::SyncRange = |_, at, _| match at {
+        PAST => Ok(()),
+        _ => Err(io::Error::from_raw_os_error(5)),
+    };
+    for (name, range) in [("slices_locks", None), ("slices_locks_failed", Some(fails))] {
+        let mut case = Case::new(name, Durability::Full);
+        drop(case.store.take());
+        let (one, other) = (open(&case.root).ranged(range), open(&case.root));
+        let row = numbered(9, LARGE);
+        assert_eq!(one.put(at(), &row), Ok(ContentHash::of(&row)));
+        let copied = one.lock().open[&at()].slices.is_some();
+        assert!(copied, "a copy, with the store's own descriptor open");
+        let mut state = other.lock();
+        let opened = other.opened(&mut state, at()).expect("the file opens");
+        assert!(opened.is_some(), "the compartment is open");
+        drop(state);
+        if range.is_some() {
+            let failed = one.put(at(), b"a row").map_err(|error| error.kind());
+            assert_eq!(failed, Err(PortErrorKind::OutcomeUnknown), "the range");
+            case.rows.push(b"a row".to_vec());
+        }
+        let locks = || ["", "-shm"].map(|end| posix_locks(&sidecar(&case.main, end)));
+        let (shared, attached) = ("READ 1073741826 1073742335", "READ 128 128");
+        let [main, index] = locks();
+        assert_eq!(main, [shared]);
+        assert!(index.iter().any(|lock| lock == attached), "{index:?}");
+        drop(one);
+        assert_eq!(locks(), [[shared], [attached]], "beside the other handle");
+        drop(other);
+        case.rows.push(row);
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_whole_copy_that_answers_held_or_busy_ends_as_a_failed_one() {
+    let failed = |told: &str| format!("copy the compartment's log failed: {told}");
+    let private = OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+    let sharing = OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+    for (name, cache, detail) in [
+        ("slices_interrupted", private, failed("other error, code 0")),
+        ("slices_schema", sharing, failed("busy error, code 262")),
+    ] {
+        let mut case = Case::new(name, Durability::Full);
+        case.store = Some(case.handle());
+        let connected = || {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | cache;
+            Connection::open_with_flags(&case.main, flags).expect("a connection")
+        };
+        let marked = || {
+            let (word, off) = (1, true);
+            CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
+        };
+        let mut adopted = connected();
+        let quiet = adopted.execute_batch("PRAGMA wal_autocheckpoint = 0");
+        quiet.expect("turn the engine's own pass off");
+        if name == "slices_interrupted" {
+            let (main, mut fired) = (case.main.clone(), false);
+            let interrupts = move || {
+                let fires = !fired && Stand::of(&main).unsynced();
+                fired |= fires;
+                fires.then(marked).is_some()
+            };
+            let set = adopted.progress_handler(1, Some(interrupts));
+            set.expect("the caller's progress handler");
+        } else {
+            let (main, sibling) = (case.main.clone(), connected());
+            let locking = move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, _) = event
+                    && statement.sql() == "PRAGMA main.wal_checkpoint(FULL)"
+                    && Stand::of(&main).unsynced()
+                {
+                    let locks = sibling.execute_batch("BEGIN; CREATE TABLE other (id)");
+                    locks.expect("a sibling locks the schema");
+                    marked();
+                }
+            };
+            let codes = TraceEventCodes::SQLITE_TRACE_PROFILE;
+            let traced = adopted.trace_v2(codes, Some(locking));
+            traced.expect("a trace of each statement's end");
+        }
+        let taken = case.store().adopt(at(), adopted);
+        taken.expect("adopt the connection");
+        let put = case.put(LARGE);
+        assert_eq!(put, Err((PortErrorKind::OutcomeUnknown, detail)), "{name}");
+        assert_eq!(calls().len(), 1, "{name}: once, behind the mark's move");
+        assert!(case.store().fault().is_some(), "{name}: the quarantine");
+        let stand = case.stand();
+        assert_eq!((stand.word, stand.mark), (1, stand.frames), "{name}");
+        let mut state = case.store().lock();
+        let entry = state.open.get_mut(&at()).expect("the compartment is open");
+        let none = None::<fn(TraceEvent<'_>)>;
+        let ended = entry.connection.trace_v2(TraceEventCodes::empty(), none);
+        ended.expect("the sibling closes with the trace that owns it");
+        drop(state);
+        assert!(held(&case.peer()), "{name}: the read stands");
+        let laid = bytes(&case.main);
+        drop(case.store.take());
+        assert_eq!(calls(), [], "{name}: the close syncs nothing");
+        assert!(bytes(&case.main) == laid, "{name}: the close");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_first_use_over_a_word_that_does_not_read_gives_up_nothing_and_quarantines() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut case = Case::new("slices_unread", Durability::Full);
+    let peer = case.peer();
+    assert_eq!(case.put(LARGE), Ok(()));
     drop(case.store.take());
-    let (one, other) = (open(&case.root), open(&case.root));
-    let row = numbered(9, LARGE);
-    assert_eq!(one.put(at(), &row), Ok(ContentHash::of(&row)));
-    let copied = one.lock().open[&at()].slices.is_some();
-    assert!(copied, "a copy, with the store's own descriptor open");
-    let mut state = other.lock();
-    let opened = other.opened(&mut state, at()).expect("the file opens");
-    assert!(opened.is_some(), "the compartment is open");
-    drop(state);
-    let locks = || ["", "-shm"].map(|end| posix_locks(&sidecar(&case.main, end)));
-    let (shared, attached) = ("READ 1073741826 1073742335", "READ 128 128");
-    let [main, index] = locks();
-    assert_eq!(main, [shared]);
-    assert!(index.iter().any(|lock| lock == attached), "{index:?}");
-    drop(one);
-    assert_eq!(locks(), [[shared], [attached]], "beside the other handle");
-    drop(other);
-    case.rows.push(row);
+    plant(&case.main, 1);
+    let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+    let whole = fs::read(&index).expect("the index");
+    let stand = case.stand();
+    assert_eq!(stand.mark, stand.frames, "every frame counts as copied");
+    fs::rename(&index, &aside).expect("the index leaves its name");
+    let mut options = File::options();
+    let short = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&index);
+    let laid = short.and_then(|short| short.write_all_at(&whole[..132], 0));
+    laid.expect("an index that ends ahead of the word");
+    let laid = bytes(&case.main);
+    let next = case.handle();
+    let stored = ContentHash::of(&case.rows[0]);
+    let error = next.get(at(), &stored).expect_err("the word does not read");
+    let detail = "compare the log with the engine's index failed: other error, code 0";
+    let told = (error.kind(), error.detail());
+    assert_eq!(told, (PortErrorKind::Unavailable, detail));
+    assert!(next.fault().is_some(), "the quarantine");
+    assert!(bytes(&case.main) == laid, "beside the peer");
+    drop(peer);
+    drop(next);
+    assert!(bytes(&case.main) == laid, "behind the last close");
+    fs::rename(&aside, &index).expect("the index is back");
+    assert_eq!(case.stand().word, 1);
+    case.reads_all();
+}
+
+#[test]
+fn a_sync_or_a_clearing_that_first_fails_at_the_close_keeps_the_log_and_the_word() {
+    for (name, fails) in [("sync", "sync"), ("word", "")] {
+        let mut case = Case::new(&format!("slices_close_{name}"), Durability::Full);
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        assert!(case.stand().unsynced(), "{name}: a copy");
+        let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+        let beside = case.opened_beside(at());
+        let laid = bytes(&case.main);
+        if name == "word" {
+            fs::rename(&index, &aside).expect("the index leaves its name");
+        }
+        FAILS.set(fails);
+        drop(case.store.take());
+        FAILS.set("");
+        if name == "word" {
+            fs::rename(&aside, &index).expect("the index is back");
+        }
+        assert_eq!(calls().len(), 1, "{name}: the close syncs once");
+        drop(beside);
+        assert_eq!(case.stand().word, 1, "{name}");
+        assert!(bytes(&case.main) == laid, "{name}: the three files");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_failed_compartment_leaves_the_sync_of_another_ones_copy_to_the_close() {
+    let mut case = Case::new("slices_beside", Durability::Full);
+    let beside = compartment(678);
+    let other = case.dir.made_database(case.store().path(beside));
+    let row = numbered(678, LARGE);
+    let stored = case.store().put(beside, &row);
+    assert_eq!(stored, Ok(ContentHash::of(&row)));
+    assert!(Stand::of(&other).unsynced(), "a copy of the other one");
+    assert_eq!(case.put(LARGE), Ok(()));
+    FAILS.set("range");
+    let failed = case.put(100).map_err(|(kind, _)| kind);
+    assert_eq!(failed, Err(PortErrorKind::OutcomeUnknown));
+    FAILS.set("");
+    case.traced(beside);
+    let second = case.opened_beside(beside);
+    calls();
+    MAIN.set(other);
+    drop(case.store.take());
+    let (word, frames) = (0, true);
+    assert_eq!(calls(), [main_synced(false), Call::Close { word, frames }]);
+    assert_eq!(case.stand().word, 1, "the failed one keeps its word");
+    MAIN.set(case.main.clone());
+    drop(second);
+    let next = open(&case.root);
+    let read = next.get(beside, &ContentHash::of(&row));
+    assert!(read == Ok(Some(row)), "the other one's payload");
+    drop(next);
+    case.reads_all();
+}
+
+#[test]
+fn a_round_that_ends_under_a_fresh_note_runs_its_last_pass_and_cuts_from_half_on() {
+    for (name, half) in [("slices_noted_half", true), ("slices_noted", false)] {
+        let mut case = Case::new(name, Durability::Full);
+        if half {
+            case.store().arrivals();
+            assert_eq!(case.put(LARGE), Ok(()));
+            let ahead = case.stand();
+            assert_eq!((ahead.word, ahead.mark), (0, 0), "{name}: put off");
+            case.store().lock().bound = 2 * ahead.log;
+        } else {
+            assert_eq!(case.put(LARGE), Ok(()));
+        }
+        while !case.stand().unsynced() {
+            case.store().arrivals();
+            assert_eq!(case.put(100), Ok(()));
+        }
+        case.hook(full(&case.main));
+        calls();
+        while case.stand().word == 1 {
+            case.store().arrivals();
+            assert_eq!(case.put(100), Ok(()));
+        }
+        let ran = calls();
+        let ended = &ran[ran.len() - 2..];
+        let stand = case.stand();
+        assert_eq!(ended[0], main_synced(false), "{name}");
+        if half {
+            assert_eq!((ended[1], stand.log), (cut(), 0), "{name}");
+        } else {
+            let pass = matches!(ended[1], Call::Full { word: 0, off, .. } if !off);
+            assert!(pass, "{name}: {ended:?}");
+            assert_eq!(stand.mark, stand.frames, "{name}");
+        }
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_page_that_writeback_lost_answers_no_read_and_enters_no_commit() {
+    for (name, ranged, reads) in [
+        ("slices_lost_read", true, true),
+        ("slices_lost_put", true, false),
+        ("slices_lost_read_whole", false, true),
+        ("slices_lost_put_whole", false, false),
+    ] {
+        let mut case = Case::new(name, Durability::Full);
+        if !ranged {
+            case.store.as_mut().expect("the handle").range = None;
+        }
+        let old = fs::read(&case.main).expect("the main file ahead of the copy");
+        assert_eq!(case.put(LARGE), Ok(()), "{name}");
+        let copied = case.stand();
+        assert!(copied.unsynced(), "{name}: {copied:?}");
+        let main = File::options().write(true).open(&case.main);
+        let laid = main.and_then(|main| main.write_all_at(&old, 0));
+        laid.expect("the volume's older pages");
+        let state = case.store().lock();
+        let freed = state.open[&at()].connection.release_memory();
+        freed.expect("the connection holds no page");
+        drop(state);
+        let stored = ContentHash::of(&case.rows[1]);
+        let sql = "SELECT count(*) FROM blob WHERE hash = ?1";
+        let hash = [&stored.as_bytes()[..]];
+        let found = case.peer().query_row(sql, hash, |row| row.get::<_, i64>(0));
+        assert_eq!(
+            found,
+            Ok(0),
+            "{name}: the control, a page that lacks the row"
+        );
+        LOST.set(true);
+        let lost = Err((PortErrorKind::Unavailable, UNREAD.to_owned()));
+        let told = |error: PortError| (error.kind(), error.detail().to_owned());
+        let read = |case: &Case| case.store().get(at(), &stored).map(drop).map_err(told);
+        let first = if reads { read(&case) } else { case.put(100) };
+        assert_eq!(first, lost, "{name}");
+        assert!(!LOST.get(), "{name}: the system tells the error once");
+        assert!(case.store().fault().is_some(), "{name}: the quarantine");
+        let kind = Err(PortErrorKind::Unavailable);
+        assert_eq!(read(&case).map_err(|(kind, _)| kind), kind, "{name}");
+        let within = case.store().get_within(at(), &stored, 1 << 30);
+        let within = within.map(drop).map_err(|error| error.kind());
+        assert_eq!(within, kind, "{name}: a bounded read");
+        assert_eq!(case.put(100).map_err(|(kind, _)| kind), kind, "{name}");
+        assert_eq!(case.stand(), copied, "{name}: no frame, no clearing");
+        assert!(held(&case.peer()), "{name}: the read stands");
+        calls();
+        drop(case.store.take());
+        assert_eq!(calls(), [], "{name}: the close syncs nothing");
+        assert_eq!(case.stand(), copied, "{name}: the close");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_first_use_that_a_copy_overtakes_at_its_begin_cuts_no_log_and_waits_for_a_new_handle() {
+    use rusqlite::hooks::TransactionOperation::Begin;
+
+    for (name, adopts) in [
+        ("slices_overtaken", false),
+        ("slices_overtaken_adopted", true),
+    ] {
+        let mut case = Case::new(name, Durability::Full);
+        let next = case.handle();
+        if adopts {
+            assert!(!held(&case.peer()) && case.stand().log == 0, "an empty log");
+            let connection = open_file(&case.main).expect("a connection");
+            next.adopt(at(), connection).expect("adopt it");
+            assert_eq!(case.put(100), Ok(()), "{name}: a log of one row");
+        }
+        let row = numbered(case.rows.len(), LARGE);
+        let (copied, main) = (row.clone(), case.main.clone());
+        let hook = move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Transaction { operation: Begin } => {
+                    if let Some(setter) = SETTER.take() {
+                        let stored = setter.put(at(), &copied);
+                        assert_eq!(stored, Ok(ContentHash::of(&copied)));
+                        assert!(Stand::of(&main).unsynced(), "a copy");
+                        FAILS.set("sync");
+                        drop(setter);
+                        FAILS.set("");
+                        calls();
+                    }
+                }
+                AuthAction::Pragma {
+                    pragma_name: "wal_checkpoint",
+                    ..
+                } => {
+                    let (word, off) = (Stand::of(&main).word, false);
+                    CALLS.with_borrow_mut(|calls| calls.push(Call::Cut { word, off }));
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        };
+        let mut state = next.lock();
+        let entry = next.opened(&mut state, at()).expect("the file opens");
+        let entry = entry.expect("the compartment is open");
+        entry.connection.authorizer(Some(hook)).expect("the hook");
+        let live = entry.connection.db_config(NO_PASS);
+        assert_eq!(live, Ok(!adopts), "{name}: the close at its admission");
+        drop(state);
+        SETTER.set(case.store.take());
+        case.rows.push(row);
+        for (turn, ran) in [("behind its lock", &[Call::Log][..]), ("ahead of it", &[])] {
+            let read = next.get(at(), &ContentHash::of(&case.rows[0]));
+            let error = read.expect_err("the word stands");
+            let told = (error.kind(), error.detail());
+            assert_eq!(told, (PortErrorKind::Unavailable, HELD), "{name}: {turn}");
+            assert_eq!(calls(), ran, "{name}: {turn}, no pass");
+            assert_eq!(next.fault(), None, "{name}: {turn}, a usable handle");
+            let close = next.lock().open[&at()].connection.db_config(NO_PASS);
+            assert_eq!(close, Ok(true), "{name}: {turn}, a close with no pass");
+        }
+        assert!(
+            SETTER.take().is_none(),
+            "{name}: the setter copied and ended"
+        );
+        let stand = case.stand();
+        assert_eq!((stand.word, stand.mark), (1, stand.frames), "{name}");
+        let laid = bytes(&case.main);
+        assert!(laid[1].len() > LARGE, "{name}: the log");
+        drop(next);
+        assert!(bytes(&case.main) == laid, "{name}: behind the last close");
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_busy_first_use_over_a_word_that_does_not_read_holds_its_close() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut case = Case::new("slices_unread_busy", Durability::Full);
+    let peer = case.peer();
+    assert!(!held(&peer) && case.stand().log == 0, "an empty log");
+    let next = case.handle();
+    let connection = open_file(&case.main).expect("a connection");
+    connection.busy_timeout(Duration::ZERO).expect("no wait");
+    next.adopt(at(), connection).expect("adopt it");
+    let close = || next.lock().open[&at()].connection.db_config(NO_PASS);
+    assert_eq!(close(), Ok(false), "its close copies, as at its admission");
+    assert_eq!(case.put(LARGE), Ok(()));
+    FAILS.set("sync");
+    drop(case.store.take());
+    FAILS.set("");
+    let stand = case.stand();
+    assert_eq!((stand.word, stand.mark), (1, stand.frames), "{stand:?}");
+    let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+    let whole = fs::read(&index).expect("the index");
+    fs::rename(&index, &aside).expect("the index leaves its name");
+    let mut options = File::options();
+    let options = options.write(true).create_new(true).mode(0o600);
+    let short = options.open(&index);
+    let laid = short.and_then(|short| short.write_all_at(&whole[..132], 0));
+    laid.expect("an index that ends ahead of the word");
+    let laid = bytes(&case.main);
+    let locked = peer.execute_batch("BEGIN IMMEDIATE");
+    locked.expect("a peer holds the write lock");
+    let read = next.get(at(), &ContentHash::of(&case.rows[0]));
+    let error = read.expect_err("the write lock is held");
+    let told = (error.kind(), error.detail());
+    assert_eq!(told, (PortErrorKind::Unavailable, HELD));
+    assert_eq!(next.fault(), None, "a usable handle");
+    assert_eq!(close(), Ok(true), "a close with no pass");
+    drop(peer);
+    drop(next);
+    assert!(bytes(&case.main) == laid, "behind the last close");
+    fs::rename(&aside, &index).expect("the index is back");
+    case.reads_all();
+}
+
+#[test]
+fn a_copy_counts_as_held_only_where_the_answer_and_the_mark_both_say_so() {
+    use rusqlite::{Error, ffi};
+
+    let coded = |code| Error::SqliteFailure(ffi::Error::new(code), None);
+    let whole = || Ok(Pass::Whole(9, 9));
+    for (n, (copied, restored, unmoved, told)) in [
+        (whole(), Ok(2), false, Ok(true)),
+        (Ok(Pass::Held), Ok(2), true, Ok(false)),
+        (Ok(Pass::Held), Ok(2), false, Err(0)),
+        (Err(coded(262)), Ok(2), true, Ok(false)),
+        (Err(coded(262)), Ok(2), false, Err(0)),
+        (Err(coded(5)), Ok(2), true, Ok(false)),
+        (Err(coded(5)), Ok(2), false, Err(0)),
+        (Err(coded(10)), Ok(2), true, Err(10)),
+        (whole(), Err(coded(262)), false, Err(262)),
+        (Ok(Pass::Held), Err(coded(5)), true, Err(5)),
+        (whole(), Ok(0), false, Err(0)),
+        (Ok(Pass::Held), Ok(0), true, Err(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let judged = judged(copied, restored, 2, || unmoved);
+        assert_eq!(judged.map_err(|fault| fault.code), told, "row {n}");
+    }
+}
+
+#[test]
+fn a_put_at_the_bound_reads_half_of_it_against_the_log_that_it_cut() {
+    let mut case = Case::new("slices_cut_once", Durability::Full);
+    case.store().lock().threshold = 1;
+    case.store().arrivals();
+    assert_eq!(case.put(600_000), Ok(()));
+    let ahead = case.stand();
+    assert_eq!(ahead.mark, 0, "put off");
+    case.store().lock().bound = ahead.log;
+    case.hook(full(&case.main));
+    assert_eq!(case.put(100), Ok(()));
+    assert_eq!(calls(), [cut()], "the pass at the bound alone");
+    let stand = case.stand();
+    assert_eq!(stand.mark, 0, "the note puts the next one off");
+    assert!(stand.frames > 0 && stand.log > 0, "{stand:?}");
     case.reads_all();
 }
 
@@ -700,7 +1408,12 @@ fn asked(context: AuthContext<'_>) -> Authorization {
 #[test]
 fn a_close_whose_reading_fails_runs_the_landed_pass() {
     let mut case = Case::long("close_unread");
-    case.hook(denied("wal_checkpoint", Some("NOOP"), 0));
+    case.hook(answered(
+        Authorization::Deny,
+        "wal_checkpoint",
+        Some("NOOP"),
+        0,
+    ));
     drop(case.store.take());
     assert!(!sidecar(&case.main, "-wal").exists(), "the log leaves");
     case.reads_all();
@@ -744,11 +1457,7 @@ fn a_close_leaves_a_long_log_and_an_unsynced_copy_with_no_sync_and_no_pass() {
             lay(&case.main, &laid);
             case.reopened(std::slice::from_ref(&(0..4_096)));
             assert_eq!(case.get(), Ok(()), "{name}");
-            let last = if stays {
-                Call::Log
-            } else {
-                Call::Cut { word: 0 }
-            };
+            let last = if stays { Call::Log } else { cut() };
             assert_eq!(calls(), [Call::Log, last], "{name}: the first use");
             if !stays {
                 case.store().lock().threshold = 1;
@@ -1007,7 +1716,7 @@ fn a_first_use_of_a_log_that_a_live_index_counts_as_copied_cuts_it() {
     let peer = case.peer();
     case.reopened(&[]);
     assert_eq!(case.get(), Ok(()));
-    assert_eq!(calls(), [Call::Log, Call::Cut { word: 0 }]);
+    assert_eq!(calls(), [Call::Log, cut()]);
     assert_eq!(case.stand().log, 0, "the pass cuts the log");
     drop(peer);
     case.reads_all();
@@ -1257,7 +1966,7 @@ fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last
         if name == "pieces_bound" {
             case.store().lock().bound = stand.log / 7 * 4;
             assert_eq!(case.put(100), Ok(()));
-            assert_eq!(calls(), [Call::Cut { word: 0 }], "{name}");
+            assert_eq!(calls(), [cut()], "{name}");
             assert!(case.stand().log < stand.log, "the pass cuts the log");
             assert_eq!(case.put(100), Ok(()));
             assert_eq!(calls(), [], "{name}: the pieces are dropped");
@@ -1325,7 +2034,7 @@ fn past_the_bound_the_rounds_behind_a_first_use_run_in_slices_until_a_short_one_
         assert_eq!(next >= LONG, round == 0, "round {round}: {next} frames");
     }
     assert!(case.stand().log < bound / 4 * 7, "under the longer cut");
-    assert_eq!(case.ran(100), [main_synced(false), Call::Cut { word: 0 }]);
+    assert_eq!(case.ran(100), [main_synced(false), cut()]);
     assert!(case.stand().log < bound, "the pass cuts the log");
     case.reads_all();
 }
@@ -1345,7 +2054,7 @@ fn each_landed_pass_behind_a_first_use_brings_the_cut_back_to_the_bound() {
         };
         let (mut case, bound) = Case::used(name, 100, named);
         let len = |bytes: u64| usize::try_from(bytes).expect("a length");
-        let cut = Call::Cut { word: 0 };
+        let cut = cut();
         if name == "cut_unprepared" {
             let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
             fs::rename(&index, &aside).expect("the index leaves its name");
@@ -1388,7 +2097,7 @@ fn a_held_pass_behind_a_first_use_leaves_the_longer_cut() {
     for turn in 0..4 {
         if turn == 2 {
             fs::rename(&index, &aside).expect("the index leaves its name");
-            let landed = [Call::Cut { word: 0 }];
+            let landed = [cut()];
             assert_eq!(case.ran(100), landed, "in the place of the copy");
             fs::rename(&aside, &index).expect("the index is back");
         } else {
@@ -1421,7 +2130,7 @@ fn from_half_the_bound_a_note_puts_nothing_off_and_a_pass_cuts_while_the_cut_is_
             case.store().arrivals();
             ran = case.ran(100);
         }
-        let ended = [main_synced(false), Call::Cut { word: 0 }];
+        let ended = [main_synced(false), cut()];
         assert!(ran.ends_with(&ended), "{name}: the last pass: {ran:?}");
         assert_eq!(case.stand().log, 0, "{name}: the pass cuts the log");
         case.reads_all();

@@ -310,6 +310,7 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_bundle_on_each_path_runs_to_one_report_line_under_its_own_project() {
     let service = Service::new("paths-rows");
     let bundles = [(FIRST, bundle("k", 1)), (SECOND, bundle("k", 2))];
@@ -559,6 +560,7 @@ fn a_held_body_that_names_a_task_and_a_correlation_id_stands_with_neither() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_session() {
     let service = Service::new("paths-grant");
     let (layout, clock) = (service.case.layout(), service.clock.clone());
@@ -599,6 +601,7 @@ fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_spent_cap_of_each_project_denies_its_own_calls_alone_under_the_root_s_cap() {
     let service = Service::new("paths-cap");
     let shares = [HOLD, HOLD + CHARGE / 2];
@@ -664,6 +667,7 @@ fn project_caps(service: &Service, shares: [u64; 2]) -> (Spend, String) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn denial_at_each_projects_exact_cap_preserves_its_versioned_spend_row() {
     let service = Service::new("paths-exact-cap");
     let shares = [2 * HOLD, 3 * HOLD];
@@ -1318,7 +1322,7 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
     };
     let mut projects = [ALPHA, BETA].map(|name| (label(name), name));
     projects.sort_unstable();
-    let refused = |found: &str| {
+    let refused = |text: &str, found: &str| {
         let read = || {
             let sources = [&label(ALPHA), &label(BETA), "triage", "intake"];
             (service.rows(), lasts(&service.spool(), &sources), spools())
@@ -1326,23 +1330,24 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
         let before = read();
         let (code, lines, err) = word_lines(&service, "replace-spool");
         assert_eq!((code, lines), (Some(1), vec![]));
-        let opens = format!("tod replace-spool: {found} found=");
-        assert!(err.starts_with(&opens), "{err}");
+        assert_eq!(err, format!("tod replace-spool: {text} found={found}\n"));
         assert_eq!(read(), before, "nothing is exchanged");
     };
     let whole = "the spool's whole range is left (left=1048576); nothing is to replace";
+    let mut found = "-".to_owned();
     for (at, name) in [ALPHA, BETA].into_iter().enumerate() {
-        refused(whole);
+        refused(whole, &found);
         let id = format!("left-{at}");
         fill(&service.case.layout(), name, [id].into_iter());
         let own = label(name);
         let last = lasts(&service.spool(), &[&own])[0];
-        refused(&format!(
+        let unread = format!(
             "deliveries of the spool's source {own} are not acknowledged (acknowledged={} \
              last={last} project={name}); run the configured service to acknowledge the deliveries, stop it, and retry \
              replace-spool",
             last - 1
-        ));
+        );
+        refused(&unread, &found);
         service.served("fixed", BOTH, none());
         let read = |of: &str| lasts(&service.spool(), &[of])[0];
         let ahead = [read("intake"), read(&projects[0].0), read(&projects[1].0)];
@@ -1356,8 +1361,14 @@ fn replace_spool_waits_for_each_project_s_deliveries_and_exchanges_a_range_that_
                 read(of)
             )
         };
-        let opens = format!("{} retired=spool-retired-", line("intake", ahead[0], false));
-        assert!(lines[0].starts_with(&opens), "{lines:?}");
+        let new = |name: &String| name.starts_with("spool-retired-") && *name != found;
+        let retired = spools().into_iter().find(new).expect("the retired spool");
+        let intake = line("intake", ahead[0], false);
+        assert_eq!(
+            lines[0],
+            format!("{intake} retired={retired} found={found}")
+        );
+        found = retired;
         for ((own, project), (line_read, ahead)) in
             projects.iter().zip(lines[1..].iter().zip(&ahead[1..]))
         {
@@ -1394,6 +1405,7 @@ fn a_paused_triage_root_leaves_the_event_of_each_project_unbound() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn work_that_triage_took_ahead_of_the_first_gain_ends_under_its_root_with_the_landed_lines() {
     let service = Service::new("paths-ahead-of-gain");
     let paused: Phase<'static> = Box::new(|door| {
@@ -1449,6 +1461,7 @@ fn landed_line(event: &Event) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_delivery_handled_under_triage_and_sent_again_on_a_path_is_a_repeat_with_no_session() {
     let service = Service::new("paths-again");
     let landed = vec![posts(&[(LANDED, bundle("k", 1))])];

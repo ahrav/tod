@@ -782,6 +782,7 @@ impl HostSide for Watching {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_link_of_a_session_holds_the_test_variable_alone_and_the_null_device_as_its_error_stream() {
     let post = Act::Post {
         body: "one".into(),
@@ -809,6 +810,7 @@ fn the_link_of_a_session_holds_the_test_variable_alone_and_the_null_device_as_it
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_built_peer_exits_0_behind_stepped_and_failed_where_its_input_ends_in_place_of_that_reply() {
     for (reply, status) in [(None, 1), (Some(RunReply::Stepped), 0)] {
         guarded("the built peer", move || {

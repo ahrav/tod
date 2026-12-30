@@ -1,19 +1,20 @@
 //! See `docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md` and
 //! `docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`.
 
+use std::cell::Cell;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::Connection;
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::PortErrorKind::{self, OutcomeUnknown, Unavailable};
 
 use crate::error::{Failure, Fault};
 use crate::file::{Share, open_file, sidecar};
 use crate::write::{COPY, FULL, NO_CHECKPOINT_ON_CLOSE, Pass, busy_class, is_long, pass};
-use crate::{Compartment, Durability, FsBlobStore, ReadRange, SyncRange};
+use crate::{Compartment, Durability, FsBlobStore, ReadRange};
 
 /// At 512 bytes per page, `LONG` pages total 2 MiB.
 /// `is_long` returns `true` when `answer(connection, NOOP)` returns `Ok((0, frames, mark))` with `frames - mark >= LONG`.
@@ -23,15 +24,16 @@ pub const LONG: i64 = 4_096;
 pub(crate) const AGAIN: i64 = 1_024;
 pub const RANGE: u64 = 1 << 18;
 pub(crate) const SLICE: Duration = Duration::from_millis(10);
+pub(crate) const PAST: u64 = 1 << 62;
+
+type Sync = fn(&File) -> std::io::Result<()>;
 
 pub(crate) struct Slices {
     /// `prepared` begins a read transaction on this connection. Any connection holding a read mark above 0 blocks SQLite
     /// from restarting the log.
     _reader: Connection,
-    main: Arc<File>,
-    sync: fn(&File) -> std::io::Result<()>,
-    at: u64,
-    failed: bool,
+    sync: Cell<Option<Sync>>,
+    at: Cell<u64>,
     long: bool,
 }
 
@@ -47,10 +49,11 @@ impl FsBlobStore {
 
     pub(crate) fn read_pieces(&self, entry: &mut Compartment) -> Option<()> {
         let (mut pieces, read) = entry.named.take()?;
-        let main = entry.share.as_mut()?.main(&entry.path)?;
+        entry.share.as_mut()?.main(&entry.path)?;
+        let main = entry.share.as_ref()?.2.as_ref()?;
         let began = (self.clock)();
         for piece in pieces.by_ref() {
-            read(&main, piece.start, piece.end.saturating_sub(piece.start)).ok()?;
+            read(main, piece.start, piece.end.saturating_sub(piece.start)).ok()?;
             if (self.clock)().saturating_duration_since(began) >= SLICE {
                 break;
             }
@@ -60,15 +63,13 @@ impl FsBlobStore {
     }
 
     pub(crate) fn copy_unsynced(&self, entry: &mut Compartment) -> Result<bool, Failure> {
-        let Some((main, reader)) = entry.prepared() else {
+        let Some((reader, ahead)) = entry.prepared() else {
             return Ok(false);
         };
         entry.slices = Some(Slices {
             _reader: reader,
-            main,
-            sync: self.sync,
-            at: 0,
-            failed: false,
+            sync: Cell::new(Some(self.sync)),
+            at: Cell::new(0),
             long: is_long(&entry.connection),
         });
         let (level, wait) = (self.durability.synchronous(), entry.wait);
@@ -79,85 +80,113 @@ impl FsBlobStore {
         let restored = connection
             .execute_batch(&format!("PRAGMA synchronous = {level}"))
             .and_then(|()| connection.query_one("PRAGMA synchronous", [], |row| row.get(0)));
-        let fault = match (copied, restored) {
-            (Err(error), _) if !busy_class(&error) => Fault::engine(COPY, &error),
-            (_, Err(error)) => Fault::engine(COPY, &error),
-            (_, Ok(read)) if level != read => Fault::other(COPY),
-            (Ok(Pass::Whole(..)), _) => return Ok(true),
-            _ => return entry.cleared(PortErrorKind::OutcomeUnknown).map(|()| true),
-        };
-        Err(entry.unsynced(fault, PortErrorKind::OutcomeUnknown))
+        let whole = judged(copied, restored, level, || entry.mark() == Some(ahead));
+        if !whole.map_err(|fault| entry.unsynced(fault, OutcomeUnknown))? {
+            entry.cleared(OutcomeUnknown)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn slice(&self, entry: &mut Compartment) -> Result<bool, Failure> {
         let began = (self.clock)();
-        let spent = || (self.clock)().saturating_duration_since(began) >= SLICE;
-        let ranged = match (&mut entry.slices, self.range) {
-            (Some(slices), Some(range)) => slices.ranged(range, spent),
-            _ => Ok(false),
+        let run = || -> std::io::Result<bool> {
+            let (Some((_, main, at)), Some(range)) = (entry.round(), self.range) else {
+                return Ok(false);
+            };
+            let length = main.metadata()?.len();
+            while at.get() < length {
+                range(main, at.get(), RANGE)?;
+                at.set(at.get() + RANGE);
+                if (self.clock)().saturating_duration_since(began) >= SLICE {
+                    break;
+                }
+            }
+            Ok(at.get() < length)
         };
-        let left = ranged.map_err(|error| {
-            entry.unsynced(Fault::io(COPY, &error), PortErrorKind::OutcomeUnknown)
-        })?;
+        let left =
+            run().map_err(|error| entry.unsynced(Fault::io(COPY, &error), OutcomeUnknown))?;
         if !left {
             let long = entry.slices.as_ref().is_some_and(|slices| slices.long);
-            entry.settled(PortErrorKind::OutcomeUnknown)?;
+            entry.settled(OutcomeUnknown)?;
             entry.catching_up &= long;
         }
         Ok(left)
     }
+
+    pub(crate) fn intact(&self, entry: &Compartment) -> Result<(), Failure> {
+        let told = match (entry.round(), self.range) {
+            _ if entry.slices.is_none() => return Ok(()),
+            (Some((_, main, _)), Some(range)) => range(main, PAST, 1),
+            (Some((sync, main, _)), None) => sync(main),
+            _ => Err(ErrorKind::Other.into()),
+        };
+        told.map_err(|error| entry.unsynced(Fault::io(COPY, &error), Unavailable))
+    }
 }
 
-impl Slices {
-    fn ranged(&mut self, range: SyncRange, spent: impl Fn() -> bool) -> std::io::Result<bool> {
-        let length = self.main.metadata()?.len();
-        while self.at < length {
-            range(&self.main, self.at, RANGE)?;
-            self.at += RANGE;
-            if spent() {
-                break;
-            }
-        }
-        Ok(self.at < length)
+pub(crate) fn judged(
+    copied: rusqlite::Result<Pass>,
+    restored: rusqlite::Result<i64>,
+    level: i64,
+    unmoved: impl FnOnce() -> bool,
+) -> Result<bool, Fault> {
+    match (copied, restored) {
+        (Err(error), _) if !busy_class(&error) => Err(Fault::engine(COPY, &error)),
+        (_, Err(error)) => Err(Fault::engine(COPY, &error)),
+        (Ok(Pass::Whole(..)), Ok(read)) if level == read => Ok(true),
+        (_, Ok(read)) if level == read && unmoved() => Ok(false),
+        _ => Err(Fault::other(COPY)),
     }
 }
 
 impl Compartment {
-    fn prepared(&mut self) -> Option<(Arc<File>, Connection)> {
-        let share = self.share.as_mut()?;
-        let main = share.main(&self.path)?;
+    fn prepared(&mut self) -> Option<(Connection, [u8; 4])> {
+        self.share.as_mut()?.main(&self.path)?;
         let reader = open_file(&self.path).ok()?;
-        reader
-            .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
-            .and_then(|_| reader.execute_batch("BEGIN; SELECT id FROM meta"))
-            .ok()?;
-        let word = share.word(&sidecar(&self.path, "-shm"), Some(1));
-        (word == Some(1)).then_some((main, reader))
+        reader.set_db_config(NO_CHECKPOINT_ON_CLOSE, true).ok()?;
+        reader.execute_batch("BEGIN; SELECT id FROM meta").ok()?;
+        self.share.as_mut()?.main(&self.path)?;
+        let ahead = self.mark()?;
+        self.set_word(1).map(|()| (reader, ahead))
+    }
+
+    fn mark(&self) -> Option<[u8; 4]> {
+        self.header()?[96..100].try_into().ok()
+    }
+
+    pub(crate) fn header(&self) -> Option<[u8; 136]> {
+        self.share.as_ref()?.header(&sidecar(&self.path, "-shm"))
+    }
+
+    fn set_word(&self, word: u32) -> Option<()> {
+        let share = self.share.as_ref()?;
+        share.set_word(&sidecar(&self.path, "-shm"), word)
+    }
+
+    fn round(&self) -> Option<(Sync, &File, &Cell<u64>)> {
+        let (slices, share) = self.slices.as_ref().zip(self.share.as_ref())?;
+        Some((slices.sync.get()?, share.2.as_ref()?, &slices.at))
     }
 
     pub(crate) fn settled(&mut self, kind: PortErrorKind) -> Result<(), Failure> {
-        let Some(slices) = self.slices.as_ref().filter(|slices| !slices.failed) else {
+        let Some((sync, main, _)) = self.round() else {
             return Ok(());
         };
-        if let Err(error) = (slices.sync)(&slices.main) {
-            return Err(self.unsynced(Fault::io(COPY, &error), kind));
-        }
+        sync(main).map_err(|error| self.unsynced(Fault::io(COPY, &error), kind))?;
         self.cleared(kind)
     }
 
     fn cleared(&mut self, kind: PortErrorKind) -> Result<(), Failure> {
-        let index = sidecar(&self.path, "-shm");
-        let share = self.share.as_ref();
-        if share.and_then(|share| share.word(&index, Some(0))) != Some(0) {
+        if self.set_word(0).is_none() {
             return Err(self.unsynced(Fault::other(COPY), kind));
         }
         self.slices = None;
         Ok(())
     }
 
-    fn unsynced(&mut self, fault: Fault, kind: PortErrorKind) -> Failure {
-        if let Some(slices) = &mut self.slices {
-            slices.failed = true;
+    fn unsynced(&self, fault: Fault, kind: PortErrorKind) -> Failure {
+        if let Some(slices) = &self.slices {
+            slices.sync.set(None);
         }
         drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         fault.quarantine(kind)
@@ -167,11 +196,10 @@ impl Compartment {
 impl Drop for Compartment {
     fn drop(&mut self) {
         if self.share.as_ref().is_some_and(Share::beside_another) {
-            drop(self.settled(PortErrorKind::Unavailable));
+            drop(self.settled(Unavailable));
         }
-        let index = sidecar(&self.path, "-shm");
-        let word = || self.share.as_ref()?.word(&index, None);
-        let owed = || self.slices.is_some() || word() != Some(0) || is_long(&self.connection);
+        let clear = || self.header().is_some_and(|index| index[132..] == [0; 4]);
+        let owed = || self.slices.is_some() || !clear() || is_long(&self.connection);
         if self.durability == Durability::Full && owed() {
             drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }

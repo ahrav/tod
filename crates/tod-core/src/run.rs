@@ -987,6 +987,17 @@ mod tests {
     }
 
     #[test]
+    fn plain_job_output_keeps_capacity_below_twice_its_rendered_length() {
+        let result = render_tool_result(correlation(7), &[b'x'; 4096]);
+        assert!(
+            result.capacity() < 2 * result.len(),
+            "{} bytes reserved for {} bytes",
+            result.capacity(),
+            result.len()
+        );
+    }
+
+    #[test]
     fn the_longest_job_read_renders_into_one_frame() {
         let widest = render_tool_result(correlation(7), b"<").len();
         assert_eq!(widest, 76 + 4, "the header and the footer take 76 bytes");
