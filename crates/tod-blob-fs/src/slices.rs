@@ -24,7 +24,7 @@ pub const LONG: i64 = 4_096;
 pub(crate) const AGAIN: i64 = 1_024;
 pub const RANGE: u64 = 1 << 18;
 pub(crate) const SLICE: Duration = Duration::from_millis(10);
-pub(crate) const PAST: u64 = 1 << 62;
+pub(crate) const PAST: u64 = 1 << 43;
 
 type Sync = fn(&File) -> std::io::Result<()>;
 

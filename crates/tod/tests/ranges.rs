@@ -48,7 +48,7 @@ fn each_road_syncs_a_copys_ranges_through_the_hosts_call_on_the_main_file() {
         let main = data.join("blobs").join(format!("{scope}.db"));
         let main = fs::canonicalize(main).expect("the main file");
         let ranges = RANGES.take();
-        let asked = (main.clone(), 1 << 62, 1, 7);
+        let asked = (main.clone(), 1 << 43, 1, 7);
         let first = (main.clone(), 0, 256 << 10, 7);
         assert_eq!(ranges.get(..2), Some(&[asked, first][..]), "{road}");
         let all = ranges.iter().all(|(name, ..)| *name == main);

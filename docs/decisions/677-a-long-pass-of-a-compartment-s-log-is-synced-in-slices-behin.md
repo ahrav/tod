@@ -44,9 +44,19 @@ read* is the transaction of a second connection that holds the log's end, and *a
    While the copy stands unsynced the engine reads copied pages from the main file, and the system can drop a page whose
    write failed. So behind the last read of a put's transaction and ahead of its COMMIT, and behind the statement of each
    read, the handle asks whether the system has told its descriptor of a failed write. It asks by the range function, with
-   one byte at 2^62, where no page lies, so the call writes nothing. A store with no range function asks by its sync. The
-   system records the error ahead of the page's drop, so an answer behind the read covers every page that the read took.
-   An error turns the put back with no frame in the log, and the put or the read ends by rule 7.
+   one byte at 2^43, where no page lies, so the call writes nothing. A store with no range function asks by its sync.
+   Where the write fails at its completion, the system records the error ahead of the page's drop, since it sets the error
+   before the writeback ends (`iomap_finish_ioend_buffered` in `fs/iomap/ioend.c` of Linux 6.18). So an answer behind the
+   read covers every page that the read took. An error turns the put back with no frame in the log, and the put or the
+   read ends by rule 7.
+   The place of the question stands between two bounds, and a case checks both when it compiles:
+   - *Above 2^41 bytes, the end of the greatest main file.* The engine gives a file at most 4,294,967,294 pages
+     (`sqlite3.c` 15037, 145989), so at 512 bytes a page the file ends below 2^32 pages, 2^41 bytes. A handle takes no file
+     of that length or more at any page size (`BOUND` in `crates/tod-blob-fs/src/file.rs`). At a lower place a page of the
+     file could lie, and the question would write it and wait for it.
+   - *Below 2^44 bytes, the reach of a 32-bit page index at pages of 4,096 bytes.* A 32-bit Linux answers a range that
+     begins at 2^32 pages or later with success and with no look at the pending error (`sync_file_range` in `fs/sync.c`
+     246 to 254 of Linux 6.18). From there on a failed write would go unheard.
 4. **From half on a pass truncates.** The pass behind a commit takes the truncating statement where the log's file
    held half the bound or more ahead of the write, and the full statement below. The handle reads the file's length and no
    count of live frames. A full pass keeps that length, so behind one long log the note would put nothing off in any
@@ -233,7 +243,7 @@ stands there.
 - The end of a handle leaves the record locks of a second handle in the process, behind a failed range too.
 
 `a26_the_word_of_an_unsynced_copy_...` of `crates/tod-store-sqlite/src/tests.rs` reads both of the start's reads over laid
-files at the word 0, 1 and 4,294,967,295. Four cases S20 of `crates/tod/tests/serve.rs` start the service's stores over a
+files at the word 0, 1 and 4,294,967,295. Six cases S20 of `crates/tod/tests/serve.rs` start the service's stores over a
 copy that the store made, with the log and the index as they stood at the first range of a later put's slice. The main file
 from ahead of the copy, with none, one and four of the copy's ranges laid over it, comes up with every event and payload.
 So does that file with each second range alone, with the last range alone, and the whole copy beside the word.
@@ -264,6 +274,10 @@ two put `^` for one `|` between its three flags, each a bit of its own, and are 
 - **A failed write that no descriptor of the handle hears of.** The question of rule 3 covers what the system reports to
   the handle's own descriptor. It covers no write that the device lost with no report, and no read of the same file by a
   second handle or a process from outside while a copy stands unsynced.
+  A kernel ahead of about 5.19 could drop a page whose mapping failed at submission a few instructions ahead of the
+  error's record. Nobody here read that in the kernel's source.
+  One row is owed, *the question over a device whose writes fail*: a descriptor that was opened ahead of the failed write
+  gets the error once, and the next call answers 0.
 - **A handle that ended with the word set and no frame behind its copy,** quarantined or by a sync that failed at its
   close. Its own close leaves the log. A process from outside or a second handle that closes last then lets the log go with
   no sync of the main file, as the first limit says behind a kill.
@@ -373,10 +387,14 @@ The panel ruled on 30 December 2026 on the form as fixed behind round 1 of the r
 answer of a copy is taken as nothing copied only where the index's mark says so too, by rule 2. A first use beside a log
 that holds bytes is refused where the word does not read, by rule 6.
 
-Round 2 of the review changed the form behind that ruling in three points: the question for a failed write ahead of each
-commit and behind each read while a copy stands unsynced, by rule 3; the `get` that is refused behind such a failure, by
-rule 7; and the second reading of the word, by rule 6. These three points are before the panel, and a later step writes its
-ruling here.
+Round 2 of the review changed the form behind that ruling in three points. The panel ruled on them on 30 December 2026 and
+admitted the form with one change, the place of the question: 2^43 in the place of 2^62, by the two bounds of rule 3.
+Admitted are:
+
+- The question for a failed write while a copy stands unsynced, behind the last read of a put and ahead of its commit, and
+  behind each read, by rule 3.
+- The `get` that is refused where the compartment's copy has failed, by rule 7.
+- The second reading of the word in a first use, by rule 6.
 
 The truncating statement of rule 4 and the quarantine behind a word that does not clear, in rule 7, are this entry's own:
 issue 677 states neither. The three points of round 2 are this entry's own too.
