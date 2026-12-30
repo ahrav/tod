@@ -251,10 +251,16 @@ The same files at the word 0 and a log short of the copied count are refused by 
 read. `slices_run_the_host_s_call_...` of `crates/tod/src/stores.rs` runs a round through the host's call.
 `crates/tod/tests/ranges.rs` records that call and its descriptor on each road that opens the stores.
 
-Five landed cases of `crates/tod-blob-fs/src/tests.rs` change. Two read one truncating pass more behind the commit, since
-the case lowers the bound to 1 byte. One reads that pass in the place of the full one. One sets its bound past twice the
-log's length. In `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` the file that stands in for an
-index takes 136 bytes of it in the place of 100, since the first use now needs a word that reads.
+Five landed cases of `crates/tod-blob-fs/src/tests.rs` change in what they lay, and every landed assertion of the five
+stands. In three the fixture's bound moved from 1 byte to 2: half of 1 is 0 in whole numbers, so at a bound of 1 every put
+stood from half on and ran one truncating pass more, which no real bound does. The three are
+`the_pass_at_the_bound_runs_inside_the_window`,
+`the_pass_at_the_bound_inside_the_window_runs_again_behind_a_peers_checkpoint` and
+`a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer`. In
+`a_put_inside_the_window_runs_no_pass_and_a_close_copies_its_rows` the two rows of a `Full` store double the bound, since
+the hold of such a store ends at half, and the row of a `NoSync` store keeps the landed one, a byte past the log's length.
+In `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` the file that stands in for an index takes
+136 bytes of it in the place of 100, since the first use now needs a word that reads.
 
 A mutation run over the changed lines leaves three mutants, all of `sync_range` in `crates/tod-host-os/src/cache.rs`:
 two put `^` for one `|` between its three flags, each a bit of its own, and are equal builds, and the third answers
