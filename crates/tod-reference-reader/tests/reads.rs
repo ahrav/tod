@@ -1753,12 +1753,19 @@ fn post_hands_the_child_the_event_as_a_file_and_the_null_device_for_its_error_te
 #[test]
 fn post_with_a_path_word_changes_the_models_request_path_alone() {
     let scratch = Scratch::new("intake-path");
-    let client = scratch.client("client", EVENT_CALL);
+    let report = "printf '%s\\0' \"$@\" > \"{root}/arguments\"\n/usr/bin/sort -z /proc/$$/environ > \"{root}/environ\"\n";
+    let client = scratch.client("client", &[report, EVENT_CALL].concat());
     let home = scratch.home();
+    let handed = |word: Option<&str>| {
+        let posted = guarded(&client, &home).post(FRONT, word, EVENT_BYTES);
+        assert_eq!(posted, Ok(ended(Some(0), b"")), "{word:?}");
+        ["arguments", "environ", "entries", "event"]
+            .map(|name| fs::read(scratch.path(name)).expect("a report"))
+    };
+    let bare = handed(None);
     let longest = "b".repeat(64);
-    for word in ["beta", "b-2", &longest] {
-        let posted = guarded(&client, &home).post(FRONT, Some(word), EVENT_BYTES);
-        assert_eq!(posted, Ok(ended(Some(0), b"")), "{word}");
+    for word in ["beta", "b-2", "--help", &longest] {
+        assert_eq!(handed(Some(word)), bare, "{word}");
         let model = fs::read_to_string(scratch.path("model")).expect("the call's model");
         let model: serde_json::Value = serde_json::from_str(&model).expect("the model is JSON");
         let mut due: serde_json::Value = serde_json::from_str(INTAKE_MODEL).expect("JSON");

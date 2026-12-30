@@ -5472,6 +5472,19 @@ mod held_words_go_through_the_front {
         }
 
         #[test]
+        fn a_path_word_outside_its_rule_makes_no_record_and_no_call() {
+            let sender = Sender::new();
+            sender.file("a.json", b"a");
+            let usage = "usage: tod carry <directory> [<path word>]\n".to_owned();
+            for word in ["Beta", "", "beta\n", "a/b", "\""] {
+                let due = (Exit::Usage, String::new(), usage.clone());
+                assert_eq!(sender.pass_to(Some(word), 0, taken), due, "{word:?}");
+                assert!(!sender.record().exists(), "{word:?}");
+            }
+            sender.finish();
+        }
+
+        #[test]
         fn a_record_stands_for_the_path_that_its_first_line_names() {
             let sender = Sender::new();
             for (own, other) in [
@@ -5479,6 +5492,7 @@ mod held_words_go_through_the_front {
                 (Some("beta"), None),
                 (Some("beta"), Some("bet")),
                 (Some("bet"), Some("beta")),
+                (Some("--help"), Some("-")),
             ] {
                 let row = format!("the record of {own:?} under {other:?}");
                 sender.file("a.json", b"a");
@@ -5489,26 +5503,31 @@ mod held_words_go_through_the_front {
                 let again = sender.pass_to(own, 0, taken);
                 assert_eq!(again, ran([1, 1, 0, 0, 0, 0], None), "{row}: its own path");
                 sender.file("b.json", b"no line rules this file");
+                let cut = record + "202";
+                sender.place_record(cut.as_bytes(), 0o644);
                 let found = sender.pass_to(other, 0, taken);
                 assert_eq!(found, unrun("the record is another path's"), "{row}");
+                let kept = (sender.recorded(), sender.mode());
+                assert_eq!(kept, (cut.clone(), 0o644), "{row}: each byte and the mode");
                 let front = format!("{ADDRESS}/other");
                 let found = sender.ran_to(&front, other, sender.client(taken));
                 let due = unrun("the record is another front's");
                 assert_eq!(found, due, "{row}: another front and another path");
-                assert_eq!(sender.recorded(), record, "{row}: each byte kept");
+                assert_eq!(sender.recorded(), cut, "{row}: each byte kept");
                 fs::remove_file(sender.record()).expect("the record moved away");
                 fs::remove_file(sender.events.join("b.json")).expect("the file goes");
             }
             let long = "b".repeat(65);
             for path in [long.as_str(), "Beta", "", "beta bet"] {
                 for place in ["/stage", "/other"] {
-                    let record = headed(Some(path)).replace("/stage", place);
-                    sender.place_record(record.as_bytes(), 0o600);
+                    let record = headed(Some(path)).replace("/stage", place) + "202";
+                    sender.place_record(record.as_bytes(), 0o644);
                     for word in [None, Some("beta")] {
                         let found = sender.pass_to(word, 0, taken);
                         let due = unrun("the record did not read");
                         assert_eq!(found, due, "{record:?} under {word:?}");
                         assert_eq!(sender.recorded(), record);
+                        assert_eq!(sender.mode(), 0o644);
                     }
                 }
             }
@@ -5521,14 +5540,18 @@ mod held_words_go_through_the_front {
             let sender = Sender::new();
             sender.file("big.json", &vec![b'x'; BOUND + 1]);
             let address = format!("{ADDRESS}/{}", "x".repeat(8_260));
-            for (word, due) in [
-                ("beta", ran([1, 0, 0, 0, 1, 0], None)),
-                ("beta", ran([1, 1, 0, 0, 0, 0], None)),
-                ("betas", unrun("the record is another path's")),
-                ("bet", unrun(UNRECORDED)),
+            let found = |word| sender.ran_to(&address, Some(word), sender.client(taken));
+            for due in [[1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 0, 0]] {
+                assert_eq!(found("beta"), ran(due, None));
+            }
+            let cut = sender.recorded() + "over";
+            sender.place_record(cut.as_bytes(), 0o644);
+            for (word, text) in [
+                ("betas", "the record is another path's"),
+                ("bet", UNRECORDED),
             ] {
-                let found = sender.ran_to(&address, Some(word), sender.client(taken));
-                assert_eq!(found, due, "the record of beta under {word}");
+                assert_eq!(found(word), unrun(text), "the record of beta under {word}");
+                assert_eq!((sender.recorded(), sender.mode()), (cut.clone(), 0o644));
             }
             sender.finish();
         }
@@ -5873,10 +5896,13 @@ mod held_words_go_through_the_front {
                 (Some(0), out.clone(), err.clone())
             );
             assert_eq!(sender.recorded(), format!("{HEAD}over 1048577 big.json\n"));
-            fs::remove_file(sender.record()).expect("the record moved away");
-            assert_eq!(binary(names, &[events, "beta"]), (Some(0), out, err));
-            let record = headed(Some("beta")) + "over 1048577 big.json\n";
-            assert_eq!(sender.recorded(), record, "the path word on line 1");
+            for word in ["beta", "--help"] {
+                fs::remove_file(sender.record()).expect("the record moved away");
+                let due = (Some(0), out.clone(), err.clone());
+                assert_eq!(binary(names, &[events, word]), due, "{word}");
+                let record = headed(Some(word)) + "over 1048577 big.json\n";
+                assert_eq!(sender.recorded(), record, "{word} on line 1");
+            }
             sender.finish();
         }
     }

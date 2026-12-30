@@ -229,8 +229,8 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Carry(directory, word)) => {
-            let (word, client) = (word.as_deref(), Client::system());
-            carry::carry(&directory, word, front(), client, &mut out, &mut err)
+            let (path, client) = (word.as_deref(), Client::system());
+            carry::carry(&directory, path, front(), client, &mut out, &mut err)
         }
         Ok(Line::Operator(command)) => match leased(&command) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),

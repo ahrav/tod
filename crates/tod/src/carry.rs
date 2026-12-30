@@ -12,6 +12,7 @@ use tod_core::records::ContentHash;
 use tod_listener_https::Action;
 use tod_reference_reader::{Ended, Fault, Reader};
 
+use crate::cli::CARRY_USAGE;
 use crate::forward::{self, Client, Front};
 use crate::operator::Exit;
 use crate::serve::endpoints::object;
@@ -46,6 +47,10 @@ pub fn carry(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
+    if !word.is_none_or(worded) {
+        let _ = writeln!(err, "{CARRY_USAGE}");
+        return Exit::Usage;
+    }
     let passed = pass(directory, word, values, client).and_then(|(line, last)| {
         let written = writeln!(out, "{line}").and_then(|()| out.flush());
         written.map_err(|_| "standard output failed")?;
@@ -298,8 +303,8 @@ fn read(
 
 fn named(line: &str) -> Option<(Front, Option<&str>)> {
     let mut parts = line.strip_prefix(FORM)?.splitn(3, ' ');
-    let front = [parts.next(), parts.next()].map(|part| part.map(OsString::from));
-    let (front, word) = (forward::front(front)?, parts.next());
+    let (address, region, word) = (parts.next()?, parts.next()?, parts.next());
+    let front = forward::front([Some(address.into()), Some(region.into())])?;
     word.is_none_or(worded).then_some((front, word))
 }
 

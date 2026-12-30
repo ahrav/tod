@@ -15,9 +15,9 @@ the record, the lines and the statuses. The one line that changes for it is the 
 
 `tod carry <directory> [<path word>]`. The rule of a path word is the one that a start judges `TOD_PROJECTS` by: 1 to 64
 bytes of lowercase ASCII letters, digits and `-`. The function `worded` holds it. It stands in
-`crates/tod/src/triage/projects.rs` beside `named`, where a build with no store features reaches it. Three functions call
-it: `line` of `cli.rs`, the start's `project` of `serve/projects.rs`, and `named` of `carry.rs`, which reads line 1 of a
-record.
+`crates/tod/src/triage/projects.rs` beside `named`, where a build with no store features reaches it. Four functions call
+it: `line` of `cli.rs`, the start's `project` of `serve/projects.rs`, and in `carry.rs` the word's own `carry`, which
+ends at the usage line ahead of any read for each caller, and `named`, which reads line 1 of a record.
 
 A path word outside the rule, an empty one among them, and a third word print
 `usage: tod carry <directory> [<path word>]` at status 2, with no file read. So an operator's variable that is empty and
@@ -32,7 +32,9 @@ With a path word the client posts to `/v1/intake/<path word>`. `Reader::post` ta
 model that it writes for that call is `INTAKE_MODEL` with `/v1/intake/<path word>` as its one `requestUri`. With none it
 writes `INTAKE_MODEL` itself.
 
-- The client's words are the same with a path word and without one, so no word of a process names the path.
+- The client's words at one front are the same with a path word and without one, so no word of the client's process names
+  the path. The line of `tod carry` itself holds the path word, and the list of processes shows it there for the length
+  of a pass.
 - `post` takes the judged word and no path. The crate `tod-reference-reader` depends on no workspace crate, so it cannot
   reach the rule, and its caller judges the word first. No byte that the rule admits is escaped in JSON or in a request's
   path, so `post` writes the word as it stands.
@@ -65,8 +67,8 @@ a build of `030b7999ccc6`, on a directory whose one file is above the bound.
 ## The forms weighed
 
 - **A second operation of the model, with the word as a label of its `requestUri`.** The client takes the value of a label
-  as a parameter of the command. That puts the path into the client's words, which the list of processes shows, and the
-  client then takes two commands for one act.
+  as a parameter of the command. The path would then stand in the client's words too, and the client would take two
+  commands for one act.
 - **The path in `TOD_FRONT`.** The path of that address is the front's own stage, and the client puts the operation's
   `requestUri` behind it. The same name also serves the operator's words on a held root, which would then miss
   `/v1/operator`.
@@ -122,8 +124,9 @@ of the service.
   of a moved word (SL5 of file 606). The operator moves the record away with such a change.
 - With no path word on a root that serves projects, a pass posts to the one project that has no word, whichever sender
   wrote the files. The word cannot see it, since it reads no configuration of the service. The page says it.
-- A mistyped path word that the rule admits, `--help` among them, is posted to. The gate answers 403 and each file is left,
-  and the record that the pass made names that word, so a pass with the right word ends at `the record is another path's`
-  until the operator moves the record away.
+- A mistyped path word that the rule admits, `--help` among them, is posted to. Where no project has that word, the gate
+  answers 403 and each file is left. Where another project has it and the front admits the host to that path, that
+  project takes the files, and no line tells of it. The record that the pass made names that word, so a pass with the
+  right word ends at `the record is another path's` until the operator moves the record away.
 - The cases run the word with a made client, which reads the path from the model of its call's home. The word with a path
   word did not run with the platform's client, and no deployment's front was measured.

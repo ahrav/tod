@@ -12,22 +12,26 @@ link. It reads no byte of a file as JSON: the deployment's intake judges the bod
 
 ## Set the names
 
-    IFS= read -r -d '' events < <(realpath -ez -- "<the sender's directory>") && test -d "$events" && printf '%q\n' "$events" && printenv TOD_FRONT TOD_FRONT_REGION
+    unset word; IFS= read -r -d '' events < <(realpath -ez -- "<the sender's directory>") && test -d "$events" && printf '%q\n' "$events" && printenv TOD_FRONT TOD_FRONT_REGION
 
 Run this command in Bash. Good end: status 0 with three nonempty lines: the shell-quoted path, the front's address and its region. `TOD_FRONT` opens
 with `https://`, holds no `@`, and holds the stage where the front has one. A region does not open with `-`. Where the
 path stands alone or a line is empty, a name is not in the environment: set and export it from the deployment's
-configuration. Where no path is printed, correct the path. Run the command again in each new shell, since every later
-command uses `events`. The word does not read `TOD_FRONT_FOR`. Name the sender's directory and never `<data>`.
+configuration. Where no path is printed, correct the path. The word does not read `TOD_FRONT_FOR`. Name the sender's
+directory and never `<data>`.
 
-    word='<path word>' && echo "/v1/intake${word:+/$word}"
+    word='<path word>' && printf '%q to /v1/intake%s\n' "${events:?}" "${word:+/$word}"
 
 The *path word* is 1 to 64 bytes of lowercase letters, digits and `-`: the last part of the sender's path where the
 root serves projects (point 2 of `a-configured-root-gains-projects.md`). Leave it empty, as `word=''`, where the sender's
-path is `/v1/intake`. Good end: the sender's path, as the deployment's record has it. Run this command too in each new
-shell. On a root that serves projects, a pass with no path word lands each file under the one project that has none,
-whichever sender wrote it, and no line of the word tells of it. Where every project has a path word, that pass lands no
-file: each post is answered 403, and each file is left.
+path is `/v1/intake`. Good end: one line with the directory and its sender's path, both as the deployment's record has
+them. Compare the two here: where no record stands beside a directory, a pass takes each path word inside the rule and
+tells no wrong one. On a root that serves projects, a pass with no path word lands each file under the one project that
+has none, whichever sender wrote it, and no line of the word tells of it. Where every project has a path word, that pass
+lands no file: each post is answered 403, and each file is left.
+
+Run both commands again for each directory and in each new shell, since every later command uses `events`. The first one
+takes `word` away, so that step 1 starts no pass for a new directory until the second one has run.
 
 Run each pass as one user, the owner of the record, who can write beside the directory, on a host whose identity the
 front admits to `POST /v1/intake`, or with a path word to `POST /v1/intake/<path word>`. The host runs Linux on aarch64,
@@ -36,7 +40,11 @@ command here holds one.
 
 ## 1. The word
 
-    tod carry "$events" ${word?}
+    : "${word?}" && tod carry "${events:?}" ${word:+"$word"}
+
+Type it as it stands. An empty `word` then gives no last word, for `/v1/intake`, where a quoted empty one ends at the
+usage line. A line of the shell that ends with `word: parameter not set` is none of `tod`: no pass started, so run the
+second command of "Set the names" for this directory.
 
 Good end: status 0 with one line on standard output that ends with `left=0`:
 
@@ -53,8 +61,12 @@ reads each retired file, so its time grows with the directory. The sender decide
 directory. Step 3 can post no file that has left it.
 
 At status 1, find the text here and do its act. Each new run posts the files left again. The event of a file that was
-posted may stand at the service by then: a repeat with the same bytes to the same path of the same front stores no second
-event, and each repeat that the service stores takes one more position of its spool.
+posted may stand at the service by then. A repeat with the same bytes to the same path of the same front stores no second
+event while the root holds the first one and the path still stands for the same project, or for none on a root with no
+project. It is a second event where the path word was given to another project since, where `/v1/intake` went to another
+project, and where the root gained its first project since (SL5 and SL7 of
+`docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`). Each repeat that the service
+stores takes one more position of its spool.
 
 | Text behind `tod carry: ` | The counts line | Act |
 |---|---|---|
@@ -67,7 +79,7 @@ event, and each repeat that the service stores takes one more position of its sp
 | `the directory did not read` | none | Run `find "${events:?}" -type d > /dev/null` as the user of the pass: each line on standard error names a directory that does not read. Correct the path or the rights, then run the word again. |
 | `the record did not read` | none | Read step 2. The word made no call. |
 | `the record is another front's` | none | Line 1 of the record names the front that it stands for. Set the names of that front, or take step 3. |
-| `the record is another path's` | none | Line 1 of the record names the path that it stands for, by the read of step 2. Set `word` to the path word that line 1 names, or to nothing where it names none, and run the word again. Take step 3 only where the directory is to go to the other path: each file that the first path took then stands under both projects and is charged under both. Where line 1 names a mistyped word and is the only line, no path took a file: take step 3. Never edit line 1. |
+| `the record is another path's` | none | Line 1 of the record names the path that it stands for, by the read of step 2. Where that path is the sender's, set `word` to the path word that line 1 names, or to nothing where it names none, and run the word again. Take step 3 only where the directory is to go to the other path. Where the two paths are of two projects, each file that the first path took and that is sent again then stands under both projects and is charged under both, so take each file that is not to be sent again out of the directory first, by step 3. Where line 1 names a mistyped word that no project had when its passes ran, each post was answered 403 and no path took a file: take step 3. Where another project had that word, it can hold files with and without a line in the record: choose them by step 3. Never edit line 1. |
 | `another pass holds the record` | none | Read "A pass that runs", then run the word again. |
 | `standard output failed` | none | The pass ran and its record stands. Run the word again to read the counts. |
 
@@ -178,12 +190,19 @@ At `the record did not read`, the entry or the host is at fault. Find the state 
 - The entry is a regular file of this user with one name that no group and no other can write, and its mode lacks the
   owner's read or write bit. The word opens the record for both. Run `chmod 600 -- "${events:?}.carried"`, then run the
   word again.
-- A line has another form or another outcome, a whole line holds bytes that are no UTF-8, or a line is longer than 8,260
-  bytes with its line end, also where its line end is missing. Find the line by the read below and correct it by "A copy
-  in the record's place", ahead of step 3, which posts every file again. Where the long line is line 1 and names this
-  front and this path, it is no fault, since its length is the bound of line 1 alone and each later line keeps the bound
-  of 8,260 bytes; where it names another front, it is no fault either: take the act of `the record is another front's`;
-  where it names this front and another path word, take the act of `the record is another path's`.
+- A line behind line 1 has another form or another outcome, a whole line holds bytes that are no UTF-8, or a line is
+  longer than 8,260 bytes with its line end, also where its line end is missing. Find the line by the read below and
+  correct it by "A copy in the record's place", ahead of step 3, which posts every file again. Where the long line is
+  line 1, read it whole by the `cat` above, since the print of one line below cuts at 200 characters: with five parts it
+  ends in the path word, and with four it names none. Where it names this front and this path, it is no fault, since its
+  length is the bound of line 1 alone and each later line keeps the bound of 8,260 bytes; where it names another front,
+  it is no fault either: take the act of `the record is another front's`; where it names this front and another path
+  word, take the act of `the record is another path's`.
+- Line 1 has another form and its line end: the read below prints `1: another form`. Take step 3. No edit of line 1 is
+  safe, and without it the next line is read as line 1.
+- Line 1 is sound and names a path word, and `tod carry` with nothing behind it prints `usage: tod carry <directory>`
+  alone: that `tod` is of a build ahead of issue 719's change and reads no path word. Run a later build. Step 3 would
+  post every file again.
 - The entry is empty or each of its lines is sound, and none of the above holds: the file system failed at the pass's
   start. It is mounted to be read alone, or a change of the mode, a cut, the write of line 1 or a sync failed. Read the
   mount, the space and the health of that file system, then run the word again. Step 3 cures nothing here. A later sync
@@ -193,12 +212,13 @@ At `the record did not read`, the entry or the host is at fault. Find the state 
 
 This read prints the number of each line at fault, first by its form and then by its bytes:
 
-    test ! -L "${events:?}.carried" && test -f "$events.carried" && LC_ALL=C awk 'length($0) > 8259 { print FNR ": too long"; next } FNR > 1 && (!/^(202 [0-9a-f]{64}|over (0|[1-9][0-9]*)) .*\.json$/ || /[\001-\037\177]/ || /\302[\200-\237]/) { print FNR ": another form" }' "$events.carried"
+    test ! -L "${events:?}.carried" && test -f "$events.carried" && LC_ALL=C awk 'length($0) > 8259 { print FNR ": too long"; next } FNR == 1 && !/^tod-carry 1 https:\/\/[!-?A-~]* [!-,.-~][!-~]*( [a-z0-9-]{1,64})?$/ { print "1: another form" } FNR > 1 && (!/^(202 [0-9a-f]{64}|over (0|[1-9][0-9]*)) .*\.json$/ || /[\001-\037\177]/ || /\302[\200-\237]/) { print FNR ": another form" }' "$events.carried"
     test ! -L "${events:?}.carried" && test -f "$events.carried" && LC_ALL=C.UTF-8 grep -naxv '.*' -- "$events.carried" | cut -d : -f 1
 
 The second command needs the locale `C.UTF-8`, as the third list of step 1 does. Print one line by
 `sed -n '<number>p' -- "${events:?}.carried" | cut -c 1-200 | cat -v`. A last line with no line end that is no longer than
-8,260 bytes is no fault: the word drops it. The two commands are a screen, and the word's own read decides.
+8,260 bytes is no fault, line 1 among them: the word drops it. The two commands are a screen, and the word's own read
+decides. They judge no form of a line that is too long.
 
 A record that the word refuses for its kind, its owner, its mode, its names, its lock, its front, its path or a line keeps
 every byte. Where the file system failed at the pass's start, the record can have mode 0600 by then, a last line with no
@@ -217,8 +237,9 @@ Good end: status 0 with the name of the copy, a new file of this user with mode 
 record, a user who can prints it into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
-   fault. Where you do not know its true form, take the line out: the next pass posts that one file again. Never write a
-   digest that you did not compute, and never write this front's names or this path's word over those of another record.
+   fault. Where you do not know its true form, take the line out: the next pass posts that one file again. Never take
+   line 1 out: where it is at fault, take step 3 and no copy. Never write a digest that you did not compute, and never
+   write this front's names or this path's word over those of another record.
 2. Read the copy's entry by `ls -l -- "${from:?}"`, since an editor can put another file in its place: a regular file of
    this user, mode 0600, one name.
 3. Move the old record away by the move of step 3. The count of step 3 is not needed, since the lines are kept.
@@ -243,7 +264,18 @@ line in `tod status`. Another sender can use positions behind that read. Where t
 
 Hold off whatever starts a pass, and wait until no pass runs ("A pass that runs"). Keep passes held off until the last act
 of this step has ended. The lock below tells a pass that is running. It does not hold off a pass that starts during the
-move. Then:
+move.
+
+Then choose the files, unless a copy goes in place of the record. A file that a path took is a second event, and can be
+charged again, where it is sent to a path of another project and in the cases that step 1 names. Take each such file that
+is not to be sent again out of the directory and of each directory below it, ahead of the move, and keep it for whoever
+decides on it. The `202` lines of the record name files that the path took. It can have taken a posted file with no line
+too: behind `no answer was read`, behind an answer that was no 202 with `v` 1, behind a line that the record did not
+take, and behind a pass that was ended. Where you cannot tell, take that file out too. No file has to leave where the root
+was made anew or lost its events, where no project had the first path's word when the passes ran, or where the other path
+is the same project's own new one: there a file sent again is a repeat.
+
+Then move the record:
 
     at=$(date -u +%Y%m%dT%H%M%SZ) && test -f "${events:?}.carried" && test ! -L "$events.carried" && test ! -e "$events.carried-$at" && flock -n "$events.carried" mv -T -- "$events.carried" "$events.carried-$at" && sync "$(dirname -- "$events")" && echo "moved $events.carried-$at"
 
@@ -264,9 +296,11 @@ another one. At any other end, read the names by `ls -ld -- "${events:?}.carried
   again ahead of the next pass.
 - `events: parameter null or not set`: run "Set the names" in this shell.
 
-Then let passes start again, unless a copy or the old record is to go in place first. The first pass behind the move
-prints `retired=0`. Another count says that the old record stands again: stop, and read the names. The kernel stores no
-second event where a file comes again with the same bytes to the same path and the root holds its event.
+Then run the second command of "Set the names" for the path that the directory is to go to: no record stands now that
+would refuse a `word` of another path. Then let passes start again, unless a copy or the old record is to go in place
+first. The first pass behind the move prints `retired=0`. Another count says that the old record stands again: stop, and
+read the names. The kernel stores no second event where a file comes again with the same bytes to the same path, the root
+holds its event and the path still stands for the same project: step 1 names the cases where it does not.
 
 ### Put a record in place
 
@@ -313,17 +347,22 @@ A record that step 3 moved away is kept as long as its deployment is of interest
   by `cmp`, one of them of 1,048,576 bytes. The client ended at 0 for 202 and 200, at 254 for 400, 403, 429, 502, 503 and
   504, and at 255 for a closed connection and a read timeout. Each row at 254 leaves its file.
 - **The commands of this page:** on 29 December 2026 on one host (aarch64) with GNU tools, bash and `b3sum` 1.8.9, in a made
-  directory, each as it stands here. "Set the names". The first list with no record, an empty one, line 1 alone and a
+  directory, each as it stands here but for "Set the names", the command of step 1 and the first read of step 2, which the
+  next item holds. The first list with no record, an empty one, line 1 alone and a
   record with lines; the second with a file written anew, one that shrank to 1,048,576 bytes and unchanged ones; the third
   with the locale and with an absent one; the fourth; and the read of the holders on a made holder. Step 2 on a sound
   record and on one with eight lines at fault, and the copy up to a pass that reads it. Step 3 with a lock held, a second
   attempt behind a good move, several old records, a record and a link at the old name, another shell and a last sync that
   failed. Each command with `events` unset and empty in another directory: none ended at status 0. The cleanup of a made
   directory.
-- **The path word:** on 30 December 2026 on one host (aarch64), in a made directory with one file above the bound, so with
-  no call to a front. `word` unset, empty and `beta` at the command of step 1; three words outside the rule; the record of
-  `/v1/intake` under `beta`, back under no path word, and moved away by step 3 with a pass to `beta` behind it. Each ended
-  as this page has it.
+- **The path word:** on 30 December 2026 on one host (aarch64), each command as it stands here, in an interactive Bash and
+  in two made directories with one file above the bound each, so with no call to a front. Step 1 with nothing set; a pass
+  to `beta`; the second directory in the same shell, where step 1 started no pass and made no record until `word` was set;
+  the same behind an empty `word`; a pass with an empty `word`; the record of `beta` under no path word, then moved away
+  by step 3 with a pass to `gamma` behind it; a `word` of two parts and one of `*`, each ended at the usage line; and
+  `events` unset under a set `word`, where neither command ran. The first read of step 2 over 17 made records: it printed
+  nothing on four sound forms of line 1, `1: another form` on eleven others, `1: too long` on a long one, and
+  `2: another form` on a bad second line. The choice of the files in step 3 was not played.
 - **A sync that fails:** the case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
 
