@@ -27,10 +27,11 @@ what to do at any other end, in a new shell and where the host restarted.
 A project's name and its share stand for the life of the root: no word and no page takes a project off it, renames it or
 changes its share. A mistyped name that passes the form is a project for good, and so is a share of 3 where
 3,000,000,000 was meant. Such a project keeps one of the root's 8 places and its share of `<cap>`, which no later entry
-can use, since the value names every stored project and all shares are summed. The one road from two projects to one is
-the copy of point 4 laid back. It costs the triage root and every other project all work since, and each later gain. The
-root of two then stands beside `data` as the moved directory. An earlier build is no way back: before ticket 605 its
-start, `status` and `replace-spool` refuse such a root with `the store holds another count of source cursors than one`.
+can use. The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
+other project all work since, and each later gain. The root of two then stands moved beside `data`. An earlier build is
+no way back: one of form level 3 with no projects refuses such a root at its start, `status` and `replace-spool` with
+`the store holds another count of source cursors than one`, and opens it at `pause`, `resume` and `cancel`. One of form
+level 2 refuses all six with the line `the record store's form level 3 is newer than this binary's form level 2`.
 
 ## 2. The entries
 
@@ -135,10 +136,11 @@ starts a sender: no line. A delivery from ahead of the first gain, sent again, i
    new one gains the projects again. At a line with `TOD_PROJECTS lacks` ahead of act 3 here, add no entry.
 3. Take step 6 with that copy: it pauses a configured root. Where it lays nothing, the new value alone serves the root.
 4. Take what point 10 of the first start's page asks of that copy and of the directory that step 6 moved. Take step 7.
-5. Run the word of point 6. Good end: the projects of the earlier value and no other. Else keep the pause, and stop.
-6. `tod resume` lifts the pause, on the word of whoever owns the deployment. Each sender goes back to its path beside
-   the earlier value, and one with none stays stopped: `/v1/intake` can be another project's, and no line tells of it.
-   That owner decides on each delivery answered since the copy: sent again it is a new event with its own charge.
+5. Take step 1, run the word of point 6, and leave the unit stopped until act 6. Good end: status 0 with the projects of
+   the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
+6. `tod resume` lifts the pause, on the word of whoever owns the deployment. Then take step 7. Each sender goes back to
+   its path beside the earlier value; one with none stays stopped: `/v1/intake` can be another project's, and no line
+   tells of it. That owner decides on each delivery answered since the copy: a resend is a new event, charged anew.
 
 "Cleanup after recovery" of the first procedure keeps and removes each copy of point 4, behind a good gain too, on that
 owner's recorded word and as the user that the record names for it. The directory that step 6 moved can hold the only
@@ -163,7 +165,9 @@ record of the work since the copy: hand its path over, and remove it on a record
 ## What was measured
 
 An *outside play* is one run on one host by a reader that built none of the service, with a made provider and a test
-agent in the place of a session's program. All are of 29 December 2026: at `92e8ff88e7e2`, but the share under two
-reservations at `0202098278b6`, the four refusal lines at `2fd956c5420e`, and the 40 starts, the kills, the stopped call
-and the pause at `ea7c52eec9b6`, `b5929201c023` or `76af531c655c`. No figure is a bound. **Not played:** this page as a
-whole; the acts of the table but the recorded value set again; the copy laid back; a real provider, agent or sender.
+agent. This page alone was played once, on 30 December 2026 at `5cce90d38e8f`, on a release build of `85e779b3e27b`: 26
+compared ends, two places set right since (point 1, the laid copy), three acts with no line here: the value set in the
+unit's file, the read of what a start will receive, the word through a running service. The others are of 29 December:
+at `92e8ff88e7e2`, but the share under two reservations at `0202098278b6`, the four refusal lines at `2fd956c5420e`, and
+the 40 starts, the kills, the stopped call and the pause at `ea7c52eec9b6`, `b5929201c023` or `76af531c655c`. No figure
+is a bound. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
