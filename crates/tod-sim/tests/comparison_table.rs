@@ -1,19 +1,36 @@
+#[path = "support/bundle_directory.rs"]
+mod bundle_directory;
+#[path = "support/comparison_documents.rs"]
+#[allow(dead_code, reason = "the table reads a part of the arms' support")]
+mod comparison_documents;
 #[path = "support/comparison_part.rs"]
 #[allow(dead_code, reason = "the scores read a part of the set's support")]
 mod comparison_part;
 
 mod comparison {
-    use std::collections::BTreeSet;
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsString;
+    use std::fmt::Debug;
+    use std::path::{Path, PathBuf};
+    use std::{env, fs, iter};
 
     use serde_json::{Value, json};
-    use tod_sim::comparison::arm::{Decision, Record, exact, grouped};
+    use tod_sim::comparison::arm::{Decision, Record, Rule, exact, grouped, stronger};
     use tod_sim::comparison::labels::Defect;
     use tod_sim::comparison::labels::Severity::{S1, S2};
     use tod_sim::comparison::marks::{Export, Marks, export};
+    use tod_sim::comparison::paired::{Paired, is_rare, ratio_holds};
+    use tod_sim::comparison::reports::{Root, records};
     use tod_sim::comparison::scores::scores;
-    use tod_sim::comparison::set::{Event, Part, Refusal, read};
+    use tod_sim::comparison::set::{self, Event, Files, Part, Refusal, read};
+    use tod_sim::comparison::table::{Facts, Inputs, Lines, OnMiss, Pass, Reading, Run};
+    use tod_sim::comparison::table::{gate, nearest_rank, part_line, pass_reading};
+    use tod_sim::comparison::table::{review_minutes, run_reading};
 
-    use crate::comparison_part::{Laid, development, hash, put};
+    use crate::bundle_directory::create;
+    use crate::comparison_documents::{document, root, sealed};
+    use crate::comparison_part::{self, Laid, development, freeze, hash, put};
 
     fn part(laid: &Laid) -> Part {
         read(&laid.files(), None).expect("a sound part")
@@ -320,5 +337,504 @@ mod comparison {
             assert_eq!(read(&two, 3), (actionable, supported));
             assert_eq!(read(&one, 6), (actionable, false));
         }
+    }
+
+    const RULED: &str = r#"{"v":1,"ruling":"a made question","critical":["s1"],"deadline_ms":100,"budget_billionths":1000,"rule":"B","minutes":{"useful":10,"supported":6,"unsupported":15,"redundant":3,"false":10,"missed":60},"bar":{"ratio_per_mille":800,"on_miss":"rule-wins"}}"#;
+
+    fn ruled(pointer: &str, to: Value) -> String {
+        let mut value = serde_json::from_str(RULED).expect("one object");
+        put(&mut value, pointer, to);
+        value.to_string()
+    }
+
+    #[test]
+    fn an_inputs_file_under_which_silence_could_cost_less_is_refused() {
+        let part = part(&development());
+        for (word, pointer, to) in [
+            ("missed", "/minutes/missed", json!(30)),
+            ("missed", "/minutes/missed", json!(35)),
+            ("sound", "/minutes/missed", json!(36)),
+            ("supported", "/minutes/supported", json!(11)),
+            ("useful", "/minutes/useful", json!(16)),
+            ("critical", "/critical", json!(["s2", "s3"])),
+            ("sound", "/critical", json!(["s2", "s1"])),
+            ("ratio", "/bar/ratio_per_mille", json!(0)),
+            ("ratio", "/bar/ratio_per_mille", json!(1_001)),
+            ("sound", "/bar/ratio_per_mille", json!(1_000)),
+            ("ruling", "/ruling", json!("")),
+            ("version", "/v", json!(2)),
+            ("inputs", "/note", json!(1)),
+        ] {
+            let read = Inputs::read(&part, ruled(pointer, to).as_bytes());
+            let read = read.map_or_else(|refusal| refusal.word, |_| "sound");
+            assert_eq!(read, word, "{pointer}");
+        }
+    }
+
+    #[test]
+    fn review_minutes_are_a_fixed_sum_by_unit() {
+        let mut laid = development();
+        for seed in ["11", "12", "13", "14", "15", "16", "17"] {
+            laid.push(110, ["b1", seed, "I6.c, I6.d"], Some("d4"), None);
+        }
+        let part = part(&laid);
+        let made = Inputs::read(&part, RULED.as_bytes()).expect("a sound file");
+        let eight = "none none none none none none none none new=no new new new new new new new";
+        for (words, expected) in [
+            ("new none none new new quiet none none new", [0, 20, 10, 10]),
+            ("new=yes none none new=no new=one", [0, 21, 15, 60]),
+            ("new=yes new new none none new=yes new", [10, 72, 60, 60]),
+            ("new+101=yes new+101 new+81 new+101=yes", [0, 120, 60, 60]),
+            (eight, [0, 120, 60, 36]),
+            (&["quiet"; 16].join(" "), [0, 120, 60, 60]),
+        ] {
+            let records = answers(&part, words);
+            let export = export(&part, &[&records]).expect("an export");
+            let own = |item: &Value, family: &str| match item["cause"].as_str() {
+                Some(cause) => cause == "yes" || cause == "one" && family == "a",
+                None => true,
+            };
+            let marks = intake(&export, &marked(&export, own)).expect("the marks");
+            let scores = scores(&part, &records, made.deadline_ms).expect("scores");
+            let units = review_minutes(&scores, Some(&marks), &made.minutes);
+            let expected = iter::zip(["flake", "f1", "f2", "f3"], expected);
+            assert_eq!(units, expected.collect(), "{words}");
+        }
+    }
+
+    fn repeated(count: usize, one: i64, rest: &[i64]) -> Vec<i64> {
+        [&vec![one; count][..], rest].concat()
+    }
+
+    #[test]
+    fn the_paired_counts_equal_the_pinned_rows() {
+        let paired = |row: &[i64]| Paired::new(row).expect("the counts");
+        for (row, counts, ends) in [
+            (repeated(6, 4, &[]), [1, 64], json!([4, 4])),
+            (repeated(8, 4, &[-5, 0]), [20, 1_006], json!([1, 4])),
+            (repeated(7, -4, &[0]), [256, 2], json!([-4, -2])),
+            (repeated(9, 4, &[-50]), [513, 512], json!([-14, 4])),
+            (repeated(5, 4, &[]), [1, 32], json!(["none", "none"])),
+            (
+                repeated(1, -100, &[1, 2, -1, -3, 2, -2, -1]),
+                [220, 54],
+                json!([-49, 1]),
+            ),
+            (repeated(6, 0, &[1; 6]), [64, 4_096], json!([1, 0])),
+        ] {
+            let own = paired(&row);
+            assert_eq!([own.low, own.high], counts, "{row:?}");
+            assert_eq!(json!([own.lo, own.hi]), ends, "{row:?}");
+            let of = |set: u64| (0..).zip(&row).filter(move |(nth, _)| set >> nth & 1 == 1);
+            let is_level = |set: &u64| of(*set).map(|(_, one)| one).sum::<i64>() == 0;
+            let level = (0..1 << own.n).filter(is_level).count() as u64;
+            assert_eq!(own.low + own.high, (1 << own.n) + level, "{row:?}");
+            let negated = paired(&row.iter().map(|one| -one).collect::<Vec<_>>());
+            assert_eq!([negated.high, negated.low], counts, "{row:?}");
+            let further = paired(&repeated(1, 0, &row));
+            assert_eq!([further.low, further.high], counts.map(|one| 2 * one));
+            let sides = |own: Paired| [own.low, own.high].map(|count| is_rare(count, own.n));
+            assert_eq!((further.k, sides(further)), (own.k, sides(own)), "{row:?}");
+        }
+        let forty = paired(&[1; 40]);
+        assert_eq!((forty.low, forty.high), (1, 1 << 40));
+        assert_eq!(Paired::new(&[1; 41]).map_err(|no| no.word), Err("units"));
+    }
+
+    const OPEN: &str = "not conclusive";
+    const MORE: [i64; 7] = [50, 50, 50, 50, 50, 50, -50];
+
+    /// `words` defaults to arm D with a passing ratio; `c` selects arm C and `over` marks a failing ratio.
+    fn read_as(words: &str, differences: &[i64]) -> Reading {
+        let holds = |word| words.split(' ').any(|own| own == word);
+        let on_miss = [OnMiss::RuleWins, OnMiss::NotConclusive];
+        pass_reading(&Facts {
+            is_d: !holds("c"),
+            capped: holds("cap"),
+            critical_miss: holds("miss"),
+            lower_recall: holds("recall"),
+            on_miss: on_miss[usize::from(holds("open"))],
+            paired: Paired::new(differences).expect("the counts"),
+            ratio_holds: !holds("over"),
+        })
+    }
+
+    #[test]
+    fn a_pass_reads_by_the_first_rule_that_matches() {
+        let [ahead, behind] = [4, -4].map(|one| repeated(6, one, &[]));
+        let [five, apart] = [repeated(5, 4, &[0]), repeated(3, 4, &[-4; 3])];
+        let falsifier = repeated(6, 4, &MORE);
+        for (words, differences, reading, reason) in [
+            ("cap", &ahead, OPEN, "cap"),
+            ("cap miss recall", &behind, OPEN, "cap"),
+            ("miss", &falsifier, "B wins", "critical-miss"),
+            ("miss recall", &five, "B wins", "critical-miss"),
+            ("miss open", &falsifier, OPEN, "critical-miss"),
+            ("recall", &ahead, "B wins", "recall"),
+            ("recall", &five, "B wins", "recall"),
+            ("recall open", &ahead, OPEN, "recall"),
+            ("", &five, OPEN, "few-units"),
+            ("c over open", &behind, "B wins", "interval"),
+            ("", &falsifier, "D wins", "bar"),
+            ("c", &ahead, OPEN, "not-run"),
+            ("over", &ahead, OPEN, "bar-missed"),
+            ("c over", &ahead, OPEN, "bar-missed"),
+            ("", &apart, OPEN, "no-side"),
+        ] {
+            assert_eq!(read_as(words, differences), (reading, reason), "{words}");
+        }
+        let holds = [(800, 800, 1_000), (799, 800, 1_000), (1_000, 0, 0)];
+        let holds = holds.map(|(ratio, agent, rule)| ratio_holds(ratio, [agent, rule]));
+        assert_eq!(holds, [true, false, false]);
+
+        let null = ruled("/ruling", json!(null));
+        for (value, word) in [
+            (&*null.replace("\"B\"", "\"A\""), "no-ruling"),
+            (&*ruled("/rule", json!("A")), "rule"),
+            (RULED, "no-arm"),
+        ] {
+            let public = tabled(value, [None; 4], true).0.public;
+            assert!(public.ends_with(&format!("}}\nnone {word}\n")), "{public}");
+            let made = Inputs::read(&dev(), value.as_bytes()).expect("a sound file");
+            assert_eq!(gate(&dev(), Some(&made), Rule::B, true), Some("dev-part"));
+        }
+    }
+
+    #[test]
+    fn the_run_reads_a_win_only_where_both_passes_read_it() {
+        for reason in "cap critical-miss recall few-units bar-missed no-side not-run".split(' ') {
+            assert_eq!(run_reading([Some((OPEN, reason)); 2]), (OPEN, reason));
+        }
+        let first = read_as("", &[&repeated(6, 4, &MORE)[..12], &[0]].concat());
+        let second = read_as("miss", &repeated(6, 4, &MORE));
+        for (one, two, expected) in [
+            (first, first, ("D wins", "both")),
+            (("B wins", "interval"), second, ("B wins", "both")),
+            (first, second, (OPEN, "passes-differ")),
+            (first, (OPEN, "no-side"), (OPEN, "passes-differ")),
+            ((OPEN, "cap"), second, (OPEN, "passes-differ")),
+            ((OPEN, "cap"), (OPEN, "no-side"), (OPEN, "passes-differ")),
+        ] {
+            assert_eq!(run_reading([Some(one), Some(two)]), expected);
+            assert_eq!(run_reading([Some(two), Some(one)]), expected);
+            assert_eq!(run_reading([Some(one), None]), (OPEN, "not-run"));
+            assert_eq!(run_reading([None, Some(two)]), (OPEN, "not-run"));
+        }
+        let of_c = tabled(RULED, [None, Some((D1, 0, false)), None, None], true)
+            .0
+            .public;
+        let places = r#""passes":["not-run",["not conclusive","not-run"]],"run":["not conclusive","not-run"]"#;
+        assert!(of_c.contains(places), "{of_c}");
+        assert_eq!(of_c.matches(r#""low":"#).count(), 1, "{of_c}");
+    }
+
+    fn dev() -> Part {
+        part(&development().with("/manifest/events/3/build", json!("b4")))
+    }
+
+    fn twelve() -> Files {
+        let mut laid = comparison_part::holdout();
+        for (id, family, build) in [("d5", "f7", "b6"), ("d6", "f8", "b7"), ("d7", "f9", "b8")] {
+            let defects = laid.0["labels"]["defects"].as_array_mut();
+            let defects = defects.expect("a list");
+            defects.push(
+                json!({"id": id, "family": family, "kind": "own", "severity": "s1", "fix": id}),
+            );
+            laid.push(1_110, [build, "1", "I2.a"], Some(id), None);
+        }
+        let laid = laid.with("/manifest/events/3/at_ms", json!(1_049));
+        let laid = laid.with("/manifest/events/3/build", json!("b4"));
+        let laid = laid.with("/labels/defects/3/severity", json!("s2"));
+        laid.with("/manifest/shift_ms", json!(1_050)).files()
+    }
+
+    fn sealing(inputs: &str) -> Vec<u8> {
+        let mut freeze = freeze(&twelve());
+        freeze["inputs"] = json!(hash(inputs.as_bytes()));
+        freeze.to_string().into_bytes()
+    }
+
+    type Made<'a> = Option<(&'a str, u64, bool)>;
+
+    const D1: &str = "new+1=lease quiet repeat=hold-0001 new+1=lease new+1=lease quiet none repeat=hold-0001 new+1=lease new+1=lease new+1=lease new+1=lease";
+    const FOUR: [Made<'_>; 4] = [
+        Some((
+            "new+5=lease new repeat=hold-0001 quiet quiet new=noise",
+            1_000,
+            false,
+        )),
+        Some(("new none new new+101", 1_001, false)),
+        Some((D1, 1_000, false)),
+        Some(("new=lease new none quiet new new none none new", 11, true)),
+    ];
+
+    fn told(part: &Part, words: &str, cost: u64) -> Vec<u8> {
+        let answers = answers(part, words);
+        let rows = iter::zip(&part.manifest.events, &answers).filter_map(|(event, own)| {
+            let mut verdicts = ["new", "repeat", "quiet"].into_iter();
+            let verdict = verdicts.find(|verdict| json!(own.decision) == *verdict)?;
+            let at_ms = event.at_ms + own.elapsed_ms;
+            Some((&*own.event, verdict, own.cause.as_deref(), at_ms, cost))
+        });
+        sealed(document(part, &rows.collect::<Vec<_>>()))
+    }
+
+    fn arms(part: &Part, [c1, c2, d1, d2]: [Option<Pass>; 4]) -> [Option<Pass>; 6] {
+        let rules = rule_arms(part).map(|records| (records, Root::default()));
+        let [a, b] = rules.map(|(records, root)| Some(Pass { records, root }));
+        [a, b, c1, c2, d1, d2]
+    }
+
+    fn exported<'a>(part: &'a Part, arms: &'a [Option<Pass>]) -> Export<'a> {
+        let arms = arms.iter().flatten().map(|pass| &*pass.records);
+        export(part, &arms.collect::<Vec<_>>()).expect("an export")
+    }
+
+    fn tabled(inputs: &str, made: [Made<'_>; 4], favors: bool) -> (Lines, Vec<u8>) {
+        let part = read(&twelve(), Some((&dev(), &sealing(inputs))));
+        let part = &part.expect("a sound part");
+        let passes = made.map(|made| {
+            let (words, spend, capped) = made?;
+            let mut root = root(part);
+            (root.cost_billionths, root.capped) = (spend, capped);
+            let records = records(part, &told(part, words, spend), &root);
+            let records = records.expect("a sound document");
+            Some(Pass { records, root })
+        });
+        let arms = &arms(part, passes);
+        let export = exported(part, arms);
+        let marks = marked(&export, |item, _| match item["cause"].as_str() {
+            Some(cause) => favors && cause == "lease",
+            None => favors && item["bundle"]["build"] != "b8",
+        });
+        let text = marks.to_string().into_bytes();
+        let marks = Marks::read(&export, &text).expect("the marks");
+        let inputs = &Inputs::read(part, inputs.as_bytes()).expect("a sound file");
+        let (rule, marks) = (stronger(&dev()), Some((&marks, &*text)));
+        let lines = Run {
+            part,
+            rule,
+            inputs,
+            arms,
+            marks,
+        }
+        .lines();
+        (lines.expect("the lines"), text)
+    }
+
+    const KEYS: &str = "defects found late missed accepted critical_misses useful redundant false supported unsupported minutes times p95_ms right_ahead right_behind wrong_ahead wrong_behind none";
+    const WORDS: &str = "two passes of the agent arm, on planted defects of one simulation, through a host wrapper, under the release prompt, which names neither added member, with labels and marks by model seats and review minutes as a stand-in for a person's time; the reading admits a later ticket alone";
+
+    fn row(place: &str, keys: &str, values: &str) -> String {
+        let figures = iter::zip(keys.split(' '), values.split(' '));
+        let figures = figures.map(|(key, value)| format!(r#""{key}":{value}"#));
+        let figures = figures.collect::<Vec<_>>().join(",");
+        format!(r#"{{"arm":{place},"figures":{{{figures}}}}}"#)
+    }
+
+    #[test]
+    fn the_table_prints_each_column_for_each_arm_and_pass() {
+        let (lines, marks) = tabled(RULED, FOUR, true);
+        let own = hash(&twelve()["manifest.json"]);
+        let [rubric, ruled, marks_hash] = [b"rubric", RULED.as_bytes(), &marks].map(hash);
+        let expected = [
+            format!(r#"{{"part":"holdout","digest":"{own}","events":12,"defects":7,"families":6,"units":7}}"#),
+            row(r#""A","pass":null"#, KEYS, "7 7 0 0 6 0 8 0 1 0 0 83 7 0 1 1 0 0 0"),
+            row(r#""B","pass":null"#, KEYS, "7 7 0 0 6 0 7 0 1 0 0 80 7 0 2 1 0 0 0"),
+            row(r#""C","pass":1"#, KEYS, "7 1 0 6 1 5 2 0 1 1 1 379 1 5 1 0 1 1 5"),
+            row(r#""C","pass":2"#, KEYS, "7 1 1 5 1 5 2 1 0 0 0 373 2 101 0 0 0 0 8"),
+            row(r#""D","pass":1"#, KEYS, "7 7 0 0 6 0 7 0 0 7 0 42 7 1 2 2 0 0 0"),
+            row(r#""D","pass":2"#, KEYS, "7 3 0 4 3 4 4 0 1 1 0 279 3 0 0 0 1 0 5"),
+            r#"{"arm":"D","pass":1,"rule":"B","n":7,"k":7,"sum":38,"low":1,"high":128,"lo":4,"hi":8,"ratio_holds":true}"#.to_owned(),
+            r#"{"arm":"D","pass":2,"rule":"B","n":7,"k":5,"sum":-199,"low":124,"high":8,"lo":-50,"hi":0,"ratio_holds":false}"#.to_owned(),
+            format!(r#"{{"rule":"B","passes":[["D wins","bar"],["{OPEN}","cap"]],"run":["{OPEN}","passes-differ"],"part":"{own}","rubric":"{rubric}","inputs":"{ruled}","marks":"{marks_hash}","words":"{WORDS}"}}"#),
+        ];
+        assert_eq!(lines.public.lines().collect::<Vec<_>>(), expected);
+        assert_eq!(tabled(RULED, FOUR, true), (lines, marks));
+    }
+
+    #[test]
+    fn the_public_output_holds_no_cost() {
+        let keys = "spend_billionths budget_billionths accepted quotient_billionths";
+        let over = "spend_billionths budget_billionths over accepted quotient_billionths";
+        let [marked, unmarked] = [true, false].map(|favors| tabled(RULED, FOUR, favors).0);
+        let expected = [
+            row(r#""C","pass":1"#, keys, "1000 1000 1 1000"),
+            row(r#""C","pass":2"#, over, "1001 1000 true 1 1001"),
+            row(r#""D","pass":1"#, keys, "1000 1000 6 167"),
+            row(r#""D","pass":2"#, keys, "11 1000 3 4"),
+        ];
+        assert_eq!(marked.private.lines().collect::<Vec<_>>(), expected);
+        let undefined = row(r#""D","pass":2"#, keys, r#"11 1000 0 "undefined""#);
+        assert_eq!(unmarked.private.lines().last(), Some(&*undefined));
+
+        let dearer = FOUR.map(|made| made.map(|(words, spend, capped)| (words, spend + 7, capped)));
+        let dearer = tabled(RULED, dearer, true).0;
+        assert_eq!(dearer.public, marked.public);
+        assert_ne!(dearer.private, marked.private);
+        let less = ruled("/budget_billionths", json!(999));
+        let public = tabled(&less, FOUR, true).0.public;
+        let [less, more] = [&*less, RULED].map(|text| hash(text.as_bytes()));
+        assert_eq!(public.replace(&less, &more), marked.public);
+    }
+
+    #[test]
+    fn the_nearest_rank_holds_at_five_counts() {
+        let ranks = [0, 1, 19, 20, 21, 100].map(|count| nearest_rank((1..=count).rev().collect()));
+        assert_eq!(json!(ranks), json!(["none", 1, 19, 19, 20, 95]));
+    }
+
+    const NAMES: [&str; 9] = [
+        "HOLDOUT", "FREEZE", "RULED", "MARKS", "EXPORT", "C1", "C2", "D1", "D2",
+    ];
+
+    type Held<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+    fn entry(held: Held<'_>, dev: &Part) -> Result<String, String> {
+        if NAMES.iter().all(|name| held(name).is_none()) {
+            let word = gate(dev, None, stronger(dev), false).expect("a word of the gate");
+            return Ok(format!("{}none {word}\n", part_line(dev)));
+        }
+        let last = Cell::new("");
+        let path = |name| {
+            last.set(name);
+            PathBuf::from(held(name).unwrap_or_default())
+        };
+        let read = lines_of(&path, held("MARKS").is_some(), dev);
+        read.map_err(|fault| format!("TOD_COMPARISON_{}: {fault}", last.get()))
+    }
+
+    fn said(fault: impl Debug) -> String {
+        format!("{fault:?}")
+    }
+
+    fn lines_of(
+        path: &dyn Fn(&'static str) -> PathBuf,
+        marked: bool,
+        dev: &Part,
+    ) -> Result<String, String> {
+        let not_run = Path::new("not-run");
+        for name in NAMES.into_iter().filter(|name| marked || *name != "MARKS") {
+            let own = path(name);
+            let left_out = name.len() == 2 && own == not_run;
+            if !(left_out || own.is_absolute() && own.exists()) {
+                return Err("no absolute path that stands".to_owned());
+            }
+        }
+        let freeze = fs::read(path("FREEZE")).map_err(said)?;
+        let files = set::files(&path("HOLDOUT")).map_err(said)?;
+        let part = &read(&files, Some((dev, &freeze))).map_err(said)?;
+        let ruled = fs::read(path("RULED")).map_err(said)?;
+        let inputs = &Inputs::read(part, &ruled).map_err(said)?;
+        let mut passes = [const { None }; 4];
+        for (own, name) in iter::zip(&mut passes, &NAMES[5..]) {
+            let folder = path(name);
+            if folder != not_run {
+                let document = fs::read(folder.join("reports.json")).map_err(said)?;
+                let stores = tod::stores::open_as_found(&folder.join("data")).map_err(said)?;
+                let root = Root::read(&stores.records).map_err(said)?;
+                let records = records(part, &document, &root).map_err(said)?;
+                *own = Some(Pass { records, root });
+            }
+        }
+        let arms = &arms(part, passes);
+        let export = exported(part, arms);
+        let text = marked.then(|| fs::read(path("MARKS"))).transpose();
+        let text = text.map_err(said)?;
+        let marks = text.as_ref().map(|text| Marks::read(&export, text));
+        let marks = marks.transpose().map_err(said)?;
+        let run = Run {
+            part,
+            rule: stronger(dev),
+            inputs,
+            arms,
+            marks: marks.as_ref().zip(text.as_deref()),
+        };
+        let lines = run.lines().map_err(said)?;
+        let (name, text) = match marked {
+            true => ("costs.jsonl", lines.private),
+            false => ("export.json", export.text()),
+        };
+        fs::write(path("EXPORT").join(name), text).map_err(said)?;
+        Ok(lines.public)
+    }
+
+    #[test]
+    fn the_entry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = set::files(&root.join("../../fixtures/triage-comparison/v1"));
+        let fixture = files.map(|files| read(&files, None).expect("a whole part"));
+        let prefix = "TOD_COMPARISON_";
+        let is_set = env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with(prefix));
+        assert!(fixture.is_ok() || !is_set, "no development part");
+        let dev = fixture.unwrap_or_else(|_| dev());
+        let lines = entry(&|name| env::var_os(format!("{prefix}{name}")), &dev).expect("the lines");
+        print!("{lines}");
+        let expected = part_line(&dev) + "none dev-part\n";
+        assert!(is_set || lines == expected, "{lines}");
+    }
+
+    #[test]
+    fn the_entry_names_the_variable_that_fails() {
+        let root = create(Path::new(env!("CARGO_TARGET_TMPDIR")), "comparison-entry");
+        for folder in ["HOLDOUT/cases", "HOLDOUT/evidence"]
+            .iter()
+            .chain(&NAMES[4..])
+        {
+            fs::create_dir_all(root.join(folder)).expect("a directory");
+        }
+        let write = |path: &str, text: &[u8]| fs::write(root.join(path), text).expect("a file");
+        for (path, text) in twelve() {
+            write(&format!("HOLDOUT/{path}"), &text);
+        }
+        write("FREEZE", &sealing(RULED));
+        write("RULED", RULED.as_bytes());
+        write("moved", RULED.replace("1000", "1001").as_bytes());
+        let at = |name: &str| Some(root.join(name).into_os_string());
+        let mut whole = BTreeMap::from(NAMES.map(|name| (name, at(name))));
+        let read = |held: &BTreeMap<_, _>| entry(&|name| Option::clone(&held[name]), &dev());
+
+        let [export, moved, bare] = ["EXPORT", "moved", "C1"].map(at);
+        let mut faults = vec![("HOLDOUT", export), ("RULED", moved), ("C1", bare)];
+        for name in NAMES {
+            let values = [Some("".into()), Some("relative".into()), at("absent"), None];
+            faults.extend(values.map(|value| (name, value)));
+        }
+        faults.retain(|fault| *fault != ("MARKS", None));
+        write("MARKS", b"");
+        for (name, value) in faults {
+            let mut held = whole.clone();
+            held.insert(name, value);
+            let refusal = read(&held).expect_err(name);
+            let named = format!("TOD_COMPARISON_{name}: ");
+            assert!(refusal.starts_with(&named), "{refusal}");
+        }
+
+        whole.insert("MARKS", None);
+        for name in &NAMES[5..] {
+            whole.insert(name, Some("not-run".into()));
+        }
+        let ahead = read(&whole).expect("the lines ahead of the run");
+        assert_eq!(ahead.matches(r#""accepted":"none""#).count(), 2, "{ahead}");
+        assert!(ahead.ends_with("}\nnone no-arm\n"), "{ahead}");
+
+        write("D1/reports.json", br#"{"v":1,"reports":[],"facts":[]}"#);
+        drop(tod::stores::create(&root.join("D1/data")).expect("both stores are made"));
+        whole.insert("D1", at("D1"));
+        let ran = read(&whole).expect("the lines ahead of the marks");
+        assert_eq!(ran + "none no-arm\n", ahead);
+        let (lines, marks) = tabled(RULED, [None, None, Some(("none", 0, false)), None], true);
+        write("MARKS", &marks);
+        whole.insert("MARKS", at("MARKS"));
+        let places =
+            r#""passes":[["B wins","critical-miss"],"not-run"],"run":["not conclusive","not-run"]"#;
+        assert!(lines.public.contains(places), "{}", lines.public);
+        assert_eq!(read(&whole), Ok(lines.public));
+        let written = |name| fs::read(root.join("EXPORT").join(name)).expect("a file");
+        assert_eq!(written("costs.jsonl"), lines.private.into_bytes());
+        let items = serde_json::from_slice::<Value>(&written("export.json")).expect("one object");
+        let reports = items["reports"].as_array().map(Vec::len);
+        assert_eq!(reports, Some(9), "{items}");
+        fs::remove_dir_all(root).expect("the directory is removed");
     }
 }
