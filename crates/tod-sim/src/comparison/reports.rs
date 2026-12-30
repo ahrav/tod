@@ -117,8 +117,8 @@ pub(super) fn answers(part: &Part, text: &[u8]) -> Result<Vec<Answer>, Refusal> 
         let index = index.ok_or_else(|| refusal("unknown", case))?;
         let event = &part.manifest.events[index];
         rule(event.malformed.is_none(), "malformed", case)?;
-        let same = delivery.payload == digest(event.envelope().as_bytes());
-        rule(same, "envelope", case)?;
+        let frozen = event.envelope().map(|text| digest(text.as_bytes()));
+        rule(frozen.as_ref() == Some(&delivery.payload), "envelope", case)?;
         let first = answers.iter().all(|answer| answer.index != index);
         rule(first, "twice", case)?;
         let mut record = Record::unanswered(event);

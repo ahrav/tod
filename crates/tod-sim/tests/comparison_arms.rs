@@ -50,7 +50,7 @@ mod comparison {
 
     use crate::bundle_directory::create;
     use crate::comparison_documents::{CASE, apart, delivery, document, event, failed, longest};
-    use crate::comparison_documents::{framed, root, sealed, with_rows};
+    use crate::comparison_documents::{enveloped, framed, root, sealed, with_rows, with_texts};
     use crate::comparison_part::{self, development, hash, put};
     use crate::eval_world::{RowFault, Rows};
     use crate::hosting::Script;
@@ -174,10 +174,11 @@ mod comparison {
             let made = made.then_some("repeat");
             laid.push(200, ["b1", seed, "I2.a"], Some("d1"), made);
         }
-        let mut part = apart(&laid, "60");
-        let held = part.evidence["dev-0013"].clone();
-        part.evidence.insert("dev-0007".to_owned(), held);
-        let [a, b] = arms(&part).map(|records| said(&part, &records));
+        let part = apart(&laid, "60");
+        let mut evidence = part.evidence.clone();
+        evidence.insert("dev-0007".to_owned(), evidence["dev-0013"].clone());
+        let events = &part.manifest.events;
+        let [a, b] = [exact(events), grouped(events, &evidence)].map(|one| said(&part, &one));
         let ends = "new new refused =0001 new =0002";
         assert_eq!(a, format!("new new =0001 new {ends} new =0011 new"));
         assert_eq!(b, format!("new =0001 =0001 =0001 {ends} =0001 =0011 new"));
@@ -254,8 +255,7 @@ mod comparison {
     }
 
     fn envelopes(part: &Part) -> Vec<String> {
-        let events = part.manifest.events.iter();
-        events.map(Event::envelope).collect()
+        part.manifest.events.iter().map(enveloped).collect()
     }
 
     #[test]
@@ -333,12 +333,10 @@ mod comparison {
         assert_eq!(of(&held["D1"]), Ok(written(&["dev-0001"])));
         held.insert("D1", text(&[new("dev-0001", None, 20), two, again]));
         assert_eq!(of(&held["D1"]), Ok(written(&["dev-0005", "dev-0001"])));
-        let mut lacking = part.clone();
-        lacking.evidence.remove("dev-0001");
-        for (case, document) in [("dev-0001", EMPTY), ("dev-0009", &*held["D1"])] {
-            let refusal = handed(&lacking, event(&part, case), document).expect_err("no text");
-            assert_eq!((refusal.word, &*refusal.place), ("no-file", "dev-0001"));
-        }
+        let mut foreign = event(&part, "dev-0001").clone();
+        foreign.case = "dev-0099".to_owned();
+        let refusal = handed(&part, &foreign, EMPTY).expect_err("no text");
+        assert_eq!((refusal.word, &*refusal.place), ("no-file", "dev-0099"));
         let malformed = handed(&part, event(&part, "dev-0007"), &held["D1"]);
         assert_eq!(malformed.expect_err("no file").word, "no-file");
         assert_eq!(of(b"{}").expect_err("no file").word, "document");
@@ -347,17 +345,29 @@ mod comparison {
     type Failing = (String, Vec<u8>);
 
     fn reported(held: &[Failing]) -> Value {
-        let (mut part, mut rows) = (made(), Vec::new());
-        for ((build, text), nth) in held.iter().zip(10..) {
-            let case: &str = format!("dev-{nth:04}").leak();
-            let mut event = part.manifest.events[0].clone();
-            (event.case, event.build) = (case.to_owned(), build.clone());
-            part.manifest.events.insert(0, event);
-            part.evidence.insert(case.to_owned(), text.clone());
-            rows.push((case, "new", (nth % 2 == 0).then_some("a"), 100 - nth, nth));
+        let (mut laid, mut texts, mut rows) = (development(), Vec::new(), Vec::new());
+        for (nth, (build, text)) in held.iter().enumerate().rev() {
+            let seed = format!("seed {}", 10 + nth);
+            let text = String::from_utf8_lossy(text).replacen("seed 7", &seed, 1);
+            let words: Vec<&str> = text.split_whitespace().take(9).collect();
+            let [defect, family] = ["d1", "f1"].map(|one| format!("{one}{nth:02}"));
+            let mut more = laid.0["labels"]["defects"][0].clone();
+            (more["id"], more["family"]) = (json!(defect), json!(family));
+            let defects = laid.0["labels"]["defects"].as_array_mut();
+            defects.expect("a list").push(more);
+            let failure = words[8].trim_end_matches(':');
+            laid.push(200, [build, words[6], failure], Some(&defect), None);
+            laid.0["manifest"]["events"][9 + texts.len()]["sim_case"] = json!(words[2]);
+            let case: &str = format!("dev-{:04}", 10 + texts.len()).leak();
+            texts.push((case.to_owned(), text.into_bytes()));
+            let (told, nth) = ((nth % 2 == 0).then_some("a"), nth as u64);
+            rows.insert(0, (case, "new", told, 100 - nth, nth));
         }
+        laid.push(300, ["b1", "77", "I2.a"], Some("d1"), None);
+        let part = with_texts(&laid, texts);
         let document = sealed(document(&part, &rows));
-        let file = handed(&part, event(&part, "dev-0001"), &document).expect("a file");
+        let last = part.manifest.events.last().expect("an event");
+        let file = handed(&part, last, &document).expect("a file");
         let mut file: Value = serde_json::from_str(&file).expect("one object");
         file["reported"].take()
     }
@@ -416,7 +426,7 @@ mod comparison {
         let sound = document(&part, &rows);
         let (f, r) = (&sound["facts"], &sound["reports"]);
         let loud = hex(r[0]["payload"].to_string().as_bytes()).to_uppercase();
-        let spaced = event(&part, "dev-0002").envelope() + " ";
+        let spaced = enveloped(event(&part, "dev-0002")) + " ";
         let [spaced, not_new] = [&*spaced, "dev-0002"].map(|text| json!(hash(text.as_bytes())));
         let [malformed, first] = ["dev-0007", "dev-0001"].map(|case| delivery(&part, case));
         let places = "document - - next facts @1 @2 @1 @1 @2 @3 @1 x @2 @7 @1 @3 @2";
@@ -558,7 +568,7 @@ mod comparison {
     fn answer(world: &mut World, event: &Event, act: &str, late_ms: u64) {
         let (bodies, document) = (vec![b"{}".to_vec()], act.to_owned());
         world.host(Some(Script { bodies, document }));
-        world.deliver(&event.envelope());
+        world.deliver(&enveloped(event));
         world.take_in_held();
         world.step_until(|pass| matches!(pass, PassKind::Claimed | PassKind::Idle));
         world.set_clock(Timestamp::from_millis(world.now().as_millis() + late_ms));
@@ -619,7 +629,7 @@ mod comparison {
         let long = development().with("/manifest/events/4/build", json!("b".repeat(256)));
         for part in [apart(&long, "3")].into_iter().chain(fixture()) {
             for event in &part.manifest.events {
-                let body = event.envelope();
+                let body = enveloped(event);
                 let routed = route(body.as_bytes()).expect("the door takes the envelope");
                 assert_eq!(routed.arrival.key().as_str(), event.case);
                 let given = (routed.source, routed.arrival.subjects());
@@ -667,7 +677,7 @@ mod comparison {
         let document = fs::read(value(DOCUMENT)).map_err(unread(DOCUMENT))?;
         let file = handed(&part, event, &document);
         let file = file.map_err(|refusal| format!("{DOCUMENT}: {refusal:?}"))?;
-        let envelope = |event: &Event| (format!("{}.envelope.json", event.case), event.envelope());
+        let envelope = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
         let file = (format!("{}.bundle.json", event.case), file);
         for (name, text) in events.iter().map(envelope).chain([file]) {
             fs::write(value(INPUTS).join(name), text).map_err(unread(INPUTS))?;
@@ -714,7 +724,7 @@ mod comparison {
         texts.remove("document");
         let file = texts.remove(&format!("{}.bundle.json", first.case));
         assert_eq!(file, handed(&part, first, EMPTY).ok());
-        let named = |event: &Event| (format!("{}.envelope.json", event.case), event.envelope());
+        let named = |event: &Event| (format!("{}.envelope.json", event.case), enveloped(event));
         assert!(texts.into_iter().eq(part.manifest.events.iter().map(named)));
     }
 

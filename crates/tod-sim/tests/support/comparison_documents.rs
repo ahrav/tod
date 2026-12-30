@@ -31,22 +31,26 @@ pub fn longest() -> Vec<u8> {
     failed(&"c".repeat(55), 7, &"f".repeat(200), &rows, &EVERY)
 }
 
-pub fn with_rows(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
+pub fn with_texts(laid: &Laid, texts: impl IntoIterator<Item = (String, Vec<u8>)>) -> Part {
     let mut files = laid.files();
-    for event in read(&files, None).expect("a sound part").manifest.events {
+    let path = |(case, text)| (format!("evidence/{case}.txt"), text);
+    files.extend(texts.into_iter().map(path));
+    complete(&mut files).expect("the part completes");
+    read(&files, None).expect("a sound part")
+}
+
+pub fn with_rows(laid: &Laid, pair: impl Fn(&Event) -> String) -> Part {
+    let mut texts = Vec::new();
+    for event in &with_texts(laid, []).manifest.events {
         if let (Some(case), Some(failure)) = (&event.sim_case, &event.failure) {
             let seed: u64 = event.seed.parse().expect("a seed");
             let words = &EVERY[..usize::try_from(seed % 8).expect("a cohort").min(5)];
-            let detail = format!(
-                "1 violation(s) at snapshot {seed}\n{}: {seed}",
-                pair(&event)
-            );
+            let detail = format!("1 violation(s) at snapshot {seed}\n{}: {seed}", pair(event));
             let text = failed(case, seed, failure, &detail, words);
-            files.insert(format!("evidence/{}.txt", event.case), text);
+            texts.push((event.case.clone(), text));
         }
     }
-    complete(&mut files).expect("the part completes");
-    read(&files, None).expect("a sound part")
+    with_texts(laid, texts)
 }
 
 pub fn apart(laid: &Laid, seed: &str) -> Part {
@@ -64,8 +68,12 @@ fn arrival(case: &str) -> String {
     hash(case.as_bytes())[..32].to_owned()
 }
 
+pub fn enveloped(event: &Event) -> String {
+    event.envelope().expect("an event of a part")
+}
+
 pub fn delivery(part: &Part, case: &str) -> Value {
-    let payload = hash(event(part, case).envelope().as_bytes());
+    let payload = hash(enveloped(event(part, case)).as_bytes());
     json!({"key": case, "event": arrival(case), "payload": payload})
 }
 

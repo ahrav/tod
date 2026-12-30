@@ -45,7 +45,7 @@ pub fn lines(records: &[Record]) -> String {
 
 #[must_use]
 pub fn exact(events: &[Event]) -> Vec<Record> {
-    answered(events, bundle)
+    answered(events, Event::key)
 }
 
 #[must_use]
@@ -54,17 +54,13 @@ pub fn grouped(events: &[Event], evidence: &BTreeMap<String, Vec<u8>>) -> Vec<Re
     answered(events, group)
 }
 
-fn bundle(event: &Event) -> (&str, &str, Option<String>) {
-    (&event.build, &event.seed, event.invariant())
-}
-
 fn answered<'a, K: Ord>(events: &'a [Event], group: impl Fn(&'a Event) -> K) -> Vec<Record> {
     let (mut by_bundle, mut by_group) = (BTreeMap::new(), BTreeMap::new());
     let mut records = Vec::new();
     for event in events {
         let mut record = Record::unanswered(event);
         if event.malformed.is_none() {
-            let (own, group) = (bundle(event), group(event));
+            let (own, group) = (event.key(), group(event));
             let earlier = by_bundle.get(&own).or_else(|| by_group.get(&group));
             record.with = earlier.cloned();
             record.decision = Decision::Repeat;
