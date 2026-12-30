@@ -1363,6 +1363,7 @@ fn taken(kept: &Kept) -> Vec<Vec<String>> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn both_roads_of_status_print_the_stored_spend_of_the_root_and_of_each_project() {
     let service = Service::new("paths-spend");
     let one = vec![posts(&[(FIRST, bundle("k", 1))])];

@@ -52,11 +52,11 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 
   The case `a_set_at_the_most_bytes_is_admitted_and_one_byte_more_is_refused` of `tod-sim` reserves 2^30 bytes twice,
   one after the other, so the run needs a host that grants such a reservation.
-- `cargo nextest run -p tod --features agent --test start`, the 210 cases behind the feature `agent` that run without the
+- `cargo nextest run -p tod --features agent --test start`, the 214 cases behind the feature `agent` that run without the
   test switch, which no default build of `tod` holds: the child-process runner's descriptor check, and, as far as they
   need no switch, the loop of `tod peer`, the cases of a service configured for the agent, the cases of the session's
   unit and those of the launch of a triage session. This run is a part of the check of `start` and no evidence for the
-  23 cases that it shows as ignored, so the check needs both this line and the line under `agent,test-no-unit` below.
+  24 cases that it shows as ignored, so the check needs both this line and the line under `agent,test-no-unit` below.
   The cases pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone and
   stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. The cases of the session's unit show or
   hide `/usr`, `/etc` and `/srv/tod/data` as their fixtures, so the resolved path of that directory stands below none of
@@ -70,7 +70,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
   capability, and `unshare` or the key `link-own-procfs`
 - `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, the wired cases of a
-  session among them. The line of `start` under `agent` builds each case too, but it shows the 23 cases that need the
+  session among them. The line of `start` under `agent` builds each case too, but it shows the 24 cases that need the
   switch as ignored, all wired cases among them. Two cases in `crates/tod/tests/start/triage_arm.rs` and two in
   `crates/tod/tests/start/session_unit.rs` run only their switch-independent rows there. A check of `start` needs both
   lines. Both require the same target path and a process whose permitted and effective capability sets are empty, and, among other programs,
