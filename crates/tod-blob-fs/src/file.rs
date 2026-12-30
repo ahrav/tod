@@ -319,6 +319,7 @@ impl FsBlobStore {
                 connection,
                 synced: false,
                 used: false,
+                catching_up: false,
                 page,
                 close: deferred.then_some(close),
                 wait: saved.is_none().then_some(BUSY_TIMEOUT),

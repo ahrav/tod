@@ -1255,7 +1255,7 @@ fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last
         let stand = case.stand();
         assert_eq!((stand.word, stand.mark), (0, 0), "{name}: no copy");
         if name == "pieces_bound" {
-            case.store().lock().bound = stand.log;
+            case.store().lock().bound = stand.log / 7 * 4;
             assert_eq!(case.put(100), Ok(()));
             assert_eq!(calls(), [Call::Cut { word: 0 }], "{name}");
             assert!(case.stand().log < stand.log, "the pass cuts the log");
@@ -1273,6 +1273,157 @@ fn the_named_pieces_are_read_behind_the_puts_and_the_copy_begins_behind_the_last
         assert_eq!(ran[..2], last, "{ran:?}");
         assert!(matches!(ran[2..], [Call::Full { word: 1, .. }]), "{ran:?}");
         assert!(case.stand().unsynced(), "the copy behind the last piece");
+        case.reads_all();
+    }
+}
+
+impl Case {
+    fn used(name: &str, more: usize, pieces: &[std::ops::Range<u64>]) -> (Self, u64) {
+        let mut case = Self::long(name);
+        assert_eq!(case.put(more), Ok(()), "{name}");
+        case.reopened(pieces);
+        assert_eq!(case.get(), Ok(()), "{name}: the first use");
+        let bound = case.stand().log + 1;
+        case.store().lock().bound = bound;
+        calls();
+        (case, bound)
+    }
+
+    fn ran(&mut self, len: usize) -> Vec<Call> {
+        assert_eq!(self.put(len), Ok(()));
+        calls()
+    }
+}
+
+fn copies(ran: &[Call]) -> bool {
+    matches!(ran, [Call::Full { word: 1, .. }])
+}
+
+fn slices(ran: &[Call]) -> bool {
+    let range = |call: &Call| matches!(call, Call::Range { .. });
+    !ran.is_empty() && ran.iter().all(range)
+}
+
+#[test]
+fn past_the_bound_the_rounds_behind_a_first_use_run_in_slices_until_a_short_one_ends() {
+    let (mut case, bound) = Case::used("cut_rounds", 3_000_000, &[]);
+    assert!(copies(&case.ran(100)), "the first copy");
+    for (round, len) in [LARGE, 600_000, 600_000].into_iter().enumerate() {
+        let copied = case.stand();
+        assert!(copied.unsynced() && copied.log >= bound, "{copied:?}");
+        let mut ran = case.ran(len);
+        while case.stand().mark == copied.mark {
+            assert!(slices(&ran), "round {round}: {ran:?}");
+            ran = case.ran(100);
+        }
+        let settled = matches!(
+            ran[..],
+            [.., Call::Main { word: 1, .. }, Call::Full { word: 1, .. }]
+        );
+        assert!(settled, "round {round}: {ran:?}");
+        let next = i64::from(case.stand().mark - copied.mark);
+        assert_eq!(next >= LONG, round == 0, "round {round}: {next} frames");
+    }
+    assert!(case.stand().log < bound / 4 * 7, "under the longer cut");
+    assert_eq!(case.ran(100), [main_synced(false), Call::Cut { word: 0 }]);
+    assert!(case.stand().log < bound, "the pass cuts the log");
+    case.reads_all();
+}
+
+#[test]
+fn each_landed_pass_behind_a_first_use_brings_the_cut_back_to_the_bound() {
+    let pieces: Vec<_> = (0..8_u64).map(|n| n * 4_096..(n + 1) * 4_096).collect();
+    let read = |n: u64| Call::Piece {
+        at: n * 4_096,
+        length: 4_096,
+    };
+    for name in ["cut_slices", "cut_pieces", "cut_unprepared"] {
+        let named = if name == "cut_pieces" {
+            &pieces[..]
+        } else {
+            &[]
+        };
+        let (mut case, bound) = Case::used(name, 100, named);
+        let len = |bytes: u64| usize::try_from(bytes).expect("a length");
+        let cut = Call::Cut { word: 0 };
+        if name == "cut_unprepared" {
+            let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+            fs::rename(&index, &aside).expect("the index leaves its name");
+            assert_eq!(case.ran(100), [cut], "{name}: in the place of the copy");
+            fs::rename(&aside, &index).expect("the index is back");
+        } else {
+            let first = case.ran(100);
+            assert!(case.stand().log >= bound, "{name}: past the bound");
+            let second = case.ran(len(bound / 4 * 3));
+            assert!(case.stand().log >= bound / 4 * 7, "{name}: the longer cut");
+            let third = case.ran(100);
+            if name == "cut_pieces" {
+                assert_eq!([first, second].concat(), [0, 1, 2, 3].map(read), "{name}");
+                assert_eq!(third, [cut], "{name}: with pieces left");
+            } else {
+                assert!(copies(&first) && slices(&second), "{name}: {second:?}");
+                assert_eq!(third, [main_synced(false), cut], "{name}: with slices left");
+            }
+        }
+        assert!(case.stand().log < bound, "{name}: the pass cuts the log");
+        assert!(copies(&case.ran(len(bound))), "{name}: a later copy");
+        let log = case.stand().log;
+        assert!((bound..bound / 4 * 7).contains(&log), "{name}: {log}");
+        assert_eq!(
+            case.ran(100),
+            [main_synced(false), cut],
+            "{name}: the bound"
+        );
+        case.reads_all();
+    }
+}
+
+#[test]
+fn a_held_pass_behind_a_first_use_leaves_the_longer_cut() {
+    let (mut case, bound) = Case::used("cut_held", 100, &[]);
+    let reader = case.peer();
+    let snapshot = "BEGIN; SELECT count(*) FROM blob";
+    reader.execute_batch(snapshot).expect("a reader's snapshot");
+    let (index, aside) = (sidecar(&case.main, "-shm"), sidecar(&case.main, "-aside"));
+    for turn in 0..4 {
+        if turn == 2 {
+            fs::rename(&index, &aside).expect("the index leaves its name");
+            let landed = [Call::Cut { word: 0 }];
+            assert_eq!(case.ran(100), landed, "in the place of the copy");
+            fs::rename(&aside, &index).expect("the index is back");
+        } else {
+            assert!(copies(&case.ran(100)), "turn {turn}: a held copy");
+        }
+        let stand = case.stand();
+        assert_eq!((stand.word, stand.mark), (0, 0), "turn {turn}: {stand:?}");
+        assert!(stand.log >= bound, "turn {turn}: past the bound");
+    }
+    reader.execute_batch("COMMIT").expect("the reader ends");
+    assert!(
+        copies(&case.ran(100)) && case.stand().unsynced(),
+        "the copy"
+    );
+    assert!(slices(&case.ran(100)), "no pass past the bound");
+    drop(reader);
+    case.reads_all();
+}
+
+#[test]
+fn from_half_the_bound_a_note_puts_nothing_off_and_a_pass_cuts_while_the_cut_is_longer() {
+    for (name, quarters) in [("cut_half", 5), ("cut_past", 3)] {
+        let (mut case, log) = Case::used(name, 100, &[]);
+        case.store().lock().bound = log / 4 * quarters;
+        case.store().arrivals();
+        assert!(copies(&case.ran(100)), "{name}: the note puts nothing off");
+        let mut ran = case.ran(100);
+        while case.stand().word == 1 {
+            assert!(slices(&ran), "{name}: {ran:?}");
+            case.store().arrivals();
+            ran = case.ran(100);
+        }
+        let ended = [main_synced(false), Call::Cut { word: 0 }];
+        assert!(ran.ends_with(&ended), "{name}: the last pass: {ran:?}");
+        assert_eq!(case.stand().log, 0, "{name}: the pass cuts the log");
         case.reads_all();
     }
 }

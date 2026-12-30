@@ -142,7 +142,7 @@
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
 //! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
-//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= bound` and, under `Full`, in a pass behind a commit when `length >= bound / 2`,
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` in `empty`, when `length >= cut` and, under `Full`, in a pass behind a commit when `length >= bound / 2`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
@@ -338,6 +338,7 @@ struct Compartment {
     /// since it opened the compartment.
     synced: bool,
     used: bool,
+    catching_up: bool,
     /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
     /// of 512 bytes.
     page: u64,

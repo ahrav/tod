@@ -150,11 +150,12 @@ impl FsBlobStore {
             return Ok(());
         }
         let length = entry.share.as_ref().map_or(0, |share| share.log_length());
-        if length >= bound {
+        let cut = bound + u64::from(entry.catching_up) * (bound / 4 * 3);
+        if length >= cut {
             entry.named = None;
             entry.settled(PortErrorKind::Unavailable)?;
             match pass(&mut entry.connection, TRUNCATE, true, entry.wait) {
-                Ok(Pass::Whole(..)) => {}
+                Ok(Pass::Whole(..)) => entry.catching_up = false,
                 Ok(Pass::Held) => return Err(busy(COPY).usable()),
                 Err(error) if busy_class(&error) => {
                     return Err(Fault::engine(COPY, &error).usable());
@@ -227,6 +228,10 @@ impl FsBlobStore {
                 }
                 long = i64::MAX;
             }
+            if entry.catching_up && entry.slices.is_none() {
+                let counts = answer(&entry.connection, NOOP);
+                entry.catching_up = !matches!(counts, Ok((0, log, mark)) if log == mark);
+            }
         }
         Ok(())
     }
@@ -257,8 +262,8 @@ impl FsBlobStore {
             drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
             return Err(busy(EMPTY).usable());
         }
+        let mut uncopied = 0;
         let step = if held {
-            let mut uncopied = 0;
             let index = || {
                 let header = entry.share.as_ref()?.header(&named)?;
                 let words = header.as_chunks::<4>().0;
@@ -286,6 +291,7 @@ impl FsBlobStore {
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
             restored.map_err(|error| write_failure(EMPTY, &error, false))?;
         }
+        entry.catching_up = uncopied >= LONG;
         entry.used = true;
         Ok(())
     }

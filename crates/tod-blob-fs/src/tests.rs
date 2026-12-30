@@ -10838,6 +10838,7 @@ mod first_use {
                     connection: Connection::open_in_memory().expect("open a connection"),
                     synced: false,
                     used: false,
+                    catching_up: false,
                     page,
                     close: None,
                     wait: None,

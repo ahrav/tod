@@ -32,6 +32,7 @@ pub(crate) struct Slices {
     sync: fn(&File) -> std::io::Result<()>,
     at: u64,
     failed: bool,
+    long: bool,
 }
 
 pub(crate) type Named = (std::vec::IntoIter<Range<u64>>, ReadRange);
@@ -68,6 +69,7 @@ impl FsBlobStore {
             sync: self.sync,
             at: 0,
             failed: false,
+            long: is_long(&entry.connection),
         });
         let (level, wait) = (self.durability.synchronous(), entry.wait);
         let connection = &mut entry.connection;
@@ -98,7 +100,9 @@ impl FsBlobStore {
             entry.unsynced(Fault::io(COPY, &error), PortErrorKind::OutcomeUnknown)
         })?;
         if !left {
+            let long = entry.slices.as_ref().is_some_and(|slices| slices.long);
             entry.settled(PortErrorKind::OutcomeUnknown)?;
+            entry.catching_up &= long;
         }
         Ok(left)
     }
