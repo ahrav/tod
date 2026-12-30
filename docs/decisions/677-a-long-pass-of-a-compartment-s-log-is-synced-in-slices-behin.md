@@ -205,13 +205,23 @@ index takes 136 bytes of it in the place of 100, since the first use now needs a
   a slice, or is the last to close the file, it starts the log anew or removes it with no sync of the main file. A
   power loss right behind that, or a write of the main file that failed ahead of it, can lose those pages. So behind a
   start that a first use refused over the word, such a process is ended by KILL, which leaves the log.
+- **A handle that ended with the word set and no frame behind its copy,** quarantined or by a sync that failed at its
+  close. Its own close leaves the log. A process from outside or a second handle that closes last then lets the log go with
+  no sync of the main file, as the first limit says behind a kill.
+- **A handle that adopted a connection beside an empty log or none, ahead of its first use.** The connection keeps the
+  caller's checkpoint on close until that first use reads the word. Where another handle has since set the word and ended, by
+  a kill or as in the limit above, with no frame behind its copy, and the adopted connection closes last, its close lets
+  the log go in the same way.
 - A connection outside the service that writes below the store's level leaves frames that no sync of the log covers, and a
   copy syncs no log. The crate's text asks the store's level of every writer.
 - Two handles that set the word in one moment from two processes can both read it as 0. A handle's later copy can then
   stand under a word that the other clears. Handles of one process take turns by the lock of `INDEXES`.
 - **The clearing is not synced.** Until the system writes that page of the index back, about 35 s at its default settings,
   a power cut can leave the word at 1 beside a synced file. That start comes up, and its `index` tells no lost pass.
-- An earlier build does not know the word, so behind a power cut in a slice it refuses the root by `index`.
+- An earlier build does not know the word, so behind a power cut in a slice it refuses the root by `index`. On the way back
+  to such a build a start of this one alone does not clear the word. The start itself reads one payload in the compartment of
+  the intake's root scope, and of triage's where the root holds one. Any other compartment's file opens at its first put or
+  get. The word reads 0 behind a first use of each compartment whose log holds bytes.
 - **The stop.** Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the
   earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once. Where frames were committed
   behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file.
@@ -245,6 +255,17 @@ Ruled by the decision panel on 29 December 2026: slices from 128 MiB with the cu
 stands unsynced, as a word of the engine's index; a first use that finds the word set gives up nothing; and nothing in
 this change on a reader from outside the service. That ruling asked for the sentence on the engine's version under "Why the
 word stands in the index", and for the second handle in the first limit.
+
+The panel ruled on 29 December 2026 on the form as built, and admitted it with one change: a first use beside a log that
+holds bytes is refused where the word does not read, by rule 6. Admitted are:
+
+- The three points that issue 677 names: the mark as a word of the index; what a start does where the word stands beside no
+  log, and beside fewer valid frames than the index counts as copied; and a log that is let go only behind the sync and the
+  clearing.
+- Four differences from the measured form: the sync of the file goes through the store's own function; a failure ahead of the
+  copy gives way to the landed pass; a busy error at the level's restore quarantines; and a failed handle keeps its read.
+- Two readings of the issue: from half on the pass behind a round's last slice takes the truncating statement; and a handle
+  that failed keeps the word and the log of the compartment whose sync failed, while its other compartments close as before.
 
 The truncating statement of rule 4 and the quarantine behind a word that does not clear, in rule 7, are this entry's own:
 issue 677 states neither.
