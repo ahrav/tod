@@ -55,11 +55,13 @@ before, and under 3 ms on this one. What a stop inside a slice moves to the next
    are those of the index header that the write-again compared under the write lock. A first put then appends to the log,
    and the copy is due by the rules of entries 600 and 677. A shorter log is emptied by the truncating pass, as landed.
    - A reader from outside holds up no first use of a long log, since no pass asks for its lock.
-   - A first use that finds the word answers `Unavailable`, by rule 6 of entry 677. The ruling on issue 677 adds that a word
-     that does not read, beside a log that holds bytes, ends the first use with the refusal of the step
-     `compare the log with the engine's index`.
-   - The word is read again behind the write-again and ahead of the pass. Where it no longer reads as it did, another handle
-     has made a copy meanwhile. The first use then answers `Unavailable` too, cuts nothing and stays owed.
+   - A first use that finds the word answers `Unavailable`, by rule 6 of entry 677. A word that does not read, beside a log
+     that holds bytes, ends the first use with the refusal of the step `compare the log with the engine's index`, by the same
+     rule.
+   - The word is read again behind the `ROLLBACK` of the write-again and right ahead of the pass. Where it is set or does not
+     read by then, another handle has made a copy meanwhile. The first use then answers `Unavailable` too, cuts nothing and
+     stays owed. This reading stands in the place of the second one of entry 677, behind the step's `BEGIN IMMEDIATE`. It sees
+     all that the other sees, and the gap up to the `ROLLBACK`. The write-again has then written the log's own bytes again.
    - A failed read, write or sync of the write-again quarantines the handle as landed, and its close leaves the log.
 3. **The read back.** `stores::read_named_blocks` counts the frames of its walk. Where a compartment's log holds 4,096 or
    more, it reads none of the named blocks and answers their runs, parted at each multiple of 256 KiB. That is the length
@@ -149,6 +151,16 @@ its next commit could start the log anew once the closing handle's read has ende
 handle stands in the crate's list of a file from ahead of its connection's open to behind its connection's close. One that
 can commit is past its first use, so the look sees it. One that opens the file behind the look finds the word at its first use
 and answers `Unavailable`.
+
+The same sync closes a gap of entry 677 for handles of one process. A handle in its first use has the file open while it waits
+for the locks of its pass. Another handle can copy the log and end in that gap. Its close sees the waiting handle, syncs the
+main file and clears the word ahead of the end of its read, so the pass that follows gives up no frame that lacks a sync.
+
+**The question for a failed write stands on every road here.** By rule 3 of entry 677 a handle asks its own descriptor of the
+main file while its copy stands unsynced, ahead of each commit and behind each read. It does so past 256 MiB under the longer
+cut too. The pass at either cut and a close beside another handle ask by their sync of the main file. A close that is alone
+asks nothing and gives nothing up. A handle that was told of a failed write keeps the word and the log at each of its closes,
+and each later `get` of that compartment stays refused.
 
 **A longer cut behind a first use.** The pieces and the slices come ahead of the end of the first round, and the log grows
 meanwhile. With the cut at 256 MiB, 64 puts a second behind a stop at 262 MB met the pass there first, and it copied and
@@ -287,8 +299,20 @@ long log until its rounds have caught up, and else 256 MiB.
 | The same entry, rule 6: "Once the other process has ended with the log in place, the next first open makes the index anew and the first use copies every frame again." | The first use leaves them to the copy behind later puts. |
 | The same entry, rule 7: "The handle's other compartments close as entry 292 has it, each by its own descriptor." | They close by rule 1 above. |
 | The same entry, on entry 600: "It does. Where a round is unfinished the close first syncs the main file, clears the word and ends the read." | A close beside an unfinished round does so beside another handle of the process alone. Else it leaves the log and the word. |
-| The same entry, the limits: "Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once, at most that build's sync." | A stop runs that pass below 4,096 uncopied frames alone, about 2 MB of log. A stop inside slices syncs nothing. |
+| The same entry, the limits: "Below 128 MiB under arrivals a stop runs one whole pass with its sync, about 11 s on the deep root by the earlier build's figure at 105 MB. A stop inside the first slices syncs what is left at once. Where frames were committed behind the copy, the last close then copies them with a sync of its own, so such a stop runs two syncs of the main file." | A stop runs that pass below 4,096 uncopied frames alone, about 2 MB of log. A stop inside slices copies and syncs nothing. |
 | The same entry, the limits: "No put comes to an idle compartment, so its copy stays unsynced until the next put or the close." | It stays unsynced past the close. |
+| The same entry, rule 4: "The length stands as it was ahead of the write, and as 0 behind a put's own pass at the bound." | It counts as 0 behind the pass at the cut that stands. Between 256 MiB and the longer cut no pass has run, so the length counts as it is. |
+| The same entry, rule 6: "The word is read ahead of the step's transaction and once more behind its `BEGIN IMMEDIATE`, since another handle can set it and copy every frame while the step waits for that lock." | The second reading stands behind the `ROLLBACK`, right ahead of the pass, by rule 2 above. |
+| The same entry, rule 6: "It changes no byte of the main file and of the log, and in the index nothing but the engine's own locks and read marks." | It holds where the first reading finds the word. Where the second one does, the write-again has written the log's own bytes once more and synced them. |
+| The same entry, rule 6: "Where the setter ended with the word set, the refused handle's own connection keeps the index too: every connection of the file, that one included, has to end with the log in place before an open makes the index anew." | It stands. A setter that closes in the refused handle's process still syncs its copy and clears the word, so the retry goes on. One that is alone in another process now ends with the word set. |
+| The same entry, on `38-two-durability-modes.md`: "The cost is one descriptor of the main file for each handle that prepared a copy of the compartment." | A handle that reads a piece opens that descriptor too, by rule 3 above. |
+| The same entry, the cases: "The pass at the bound and a close each sync the main file with the word at 1, and the engine's call finds it at 0." | A close does so beside another handle of the process alone. |
+| The same entry, the cases: "Behind a put whose COMMIT is refused the close still syncs the copy and clears the word first: at that put where its ROLLBACK is refused too, and else at the handle's end." | It does so beside another handle of the process alone. |
+| The same entry, the cases: "A sync or a clearing that first fails at a close leaves the log and the word, and a second compartment of that handle still syncs its own copy." | The first half stands for a close that syncs. The second compartment does so where another handle of the process has its file open. |
+| The same entry, the limits: "The other is the pass of a first use whose word read 0 behind `BEGIN IMMEDIATE`: another handle's copy can start between that step's `ROLLBACK` and the locks of its pass. Where the copy's owner then ends with no sync while the pass waits, the pass cuts the log." | The gap begins behind the second reading of rule 2 above. It is closed for handles of one process, whose close syncs beside the waiting handle, but where that sync fails. What stays is an owner in a process from outside. |
+| The same entry, the limits: "A process from outside or a second handle that closes last then lets the log go with no sync of the main file, as the first limit says behind a kill." | A process from outside does. A second handle of this crate reads the word at its close and leaves the log, by rule 1 above. |
+| The same entry, the limits: "Where another handle has since set the word and ended, by a kill or as in the limit above, with no frame behind its copy, and this connection closes last, its close lets the log go in the same way." | That close reads the word and leaves the log, by rule 1 above. |
+| The same entry, the limits: "A start behind a kill in a round first writes the copy's dirty pages at its advice on the main file, and the first use then copies the log again." | The start spares that advice by rule 6 above, and the first use leaves a long log to the copy behind later puts. |
 | The same entry, the limits: "Where it commits behind a kill in a slice, or is the last to close the file, it starts the log anew or removes it with no sync of the main file." | It does so behind a stop in a slice too. A handle of this crate that closes last leaves the log, by rule 1 above. |
 | The same entry, "The figures": "**The cut at 256 MiB** is the landed bound." | Behind a first use of a long log the cut is 448 MiB, by rule 5 above. |
 | The same entry, on "The price" of entry 600: "Behind that the slices and the arrivals run beside each other, and the bound cuts the log where the slices do not reach its end." | The cut that stands does. |
@@ -324,6 +348,13 @@ too.
 - `a_first_use_reads_the_word_again_...`: another handle copies the whole log and closes with a failing sync, once as the
   first use begins its write-again and once behind its end. Each first use answers `Unavailable`, and the log and the word
   stay.
+- `a_copy_behind_the_second_reading_is_synced_by_its_owners_close_...`: another handle copies a long payload and closes as the
+  first use asks for its pass. The main file is synced with the word at 1, and the pass finds the word at 0 and cuts the log.
+- `a_handle_refused_over_the_word_works_again_behind_the_setters_close`: the setter closes beside the handle that it had
+  refused. Its sync clears the word, and the same handle's next `get` ends its first use.
+- `a_failed_write_under_the_longer_cut_ends_the_handle_...`: behind a first use of a long log a slice runs past the bound, and
+  the system then tells a failed write, once ahead of a put's commit and once behind a `get`. Each answers `Unavailable` and
+  so does a later `get`. The close, alone and beside another handle, syncs nothing and keeps the log and the word.
 - `a_put_over_a_torn_commit_behind_a_long_log_...`: a commit cut ahead of its mark, and one with a failing frame ahead of its
   whole mark, each stand behind a long log. A shorter put writes over the first frames, and the next first use passes with
   every answered payload and without the torn one. The third leg lays the second cut of "Two power cuts" below.
@@ -354,7 +385,10 @@ too.
   an adopted connection over a long log with no copy, a connection retired inside its transaction over its own unsynced copy, a
   handle refused over the word of another, and a handle over its own unsynced copy. At the last two the index stands away from
   its name, so no word reads. Two tests of the code keep the log at each of these two, the word that does not read and either the
-  setting of the refusal or the handle's own copy. The case fails there where both are gone.
+  setting of the refusal or the handle's own copy. The case fails there where both are gone. The setting of the refusal is
+  `hold` of entry 677. Without it this case passes, and two cases of that entry fail at their look at the setting itself:
+  `a_first_use_that_a_copy_overtakes_at_its_begin_...` and `a_busy_first_use_over_a_word_that_does_not_read_...`. The one state
+  of the files that rests on it is a log left in place where the other handle has synced its copy ahead of this close.
 - `a_close_empties_a_settled_log_and_one_restarted_behind_a_first_use`: over a log of 4,096 frames or more that are all copied and
   synced, a close runs its pass and the log leaves. So it does behind a first use of a long log, once the slices have ended and a
   put has started the log anew, since that first use gives the engine's own checkpoint on close back.
@@ -399,10 +433,13 @@ system. A read past the cache leaves no page there, a dirty page comes whole, an
 ended and behind one that failed. The case `a26_the_word_of_an_unsynced_copy_...` of entry 677 now tells the silent read over
 the word from the silent read without it.
 
-Three landed cases change. `with_no_drop_the_long_log_answers_ok` reads the log's bytes kept, where it read an empty log.
+Landed cases change. `with_no_drop_the_long_log_answers_ok` reads the log's bytes kept, where it read an empty log.
 Two cases of entry 677 change at the close: the one of the pass at the bound no longer reads a sync there, and the one of a
 first use over the word reads the word at 1 behind the close. There the leg of the adopted connection has a second handle
-beside that close, whose sync it lets fail.
+beside that close, whose sync it lets fail. Three more cases of a close of that entry open a second handle beside it, since a
+handle that is alone syncs nothing. They are the one of a put that was turned back, the one of a sync or a clearing that fails
+at the close, and the one of a failed compartment beside another one. The case of a copy that overtakes a first use at its
+`BEGIN IMMEDIATE` now reads the sync of the write-again ahead of the refusal.
 
 ## The limits
 
@@ -480,9 +517,11 @@ beside that close, whose sync it lets fail.
   or removes it with no sync of the main file, as entry 677 says behind a kill in a slice. It can also make a whole copy and
   end in one of three gaps of a handle here: between a close's test and the close, between a first use's second reading of the
   word and its pass, and between the reading and the pass of a put from half the bound on. The log then leaves with no sync of
-  the main file. A handle of the same process that copies there holds its read, and its close sees the first handle.
+  the main file. A handle of this crate in another process counts as such a process: the look of a close sees the handles of
+  its own process alone. A handle of the same process that copies there holds its read, and its close sees the first handle.
 - **Two handles of the process on one file.** Where the sync of a close fails, or a range or a sync failed ahead of it, the
-  word stays at 1, and the next commit of the other handle can start the log anew, as on the build before. A handle that opens
+  word stays at 1. The next commit of the other handle can then start the log anew, and the pass of its first use can cut the
+  log in the gap behind the second reading, as on the build before. A handle that opens
   the file behind the look of a close can keep the index alive by its own connection. It then answers `Unavailable` until it
   ends itself. Read from the code. The service holds one handle.
 - **ext4.** On its default mount a sync behind a failed one can pass and leave the pages off the disk (entries 292 and 294). The

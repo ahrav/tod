@@ -1784,6 +1784,57 @@ fn a_first_use_reads_the_word_again_behind_its_write_and_ahead_of_its_pass() {
 }
 
 #[test]
+fn a_copy_behind_the_second_reading_is_synced_by_its_owners_close_ahead_of_the_first_uses_pass() {
+    let mut case = Case::new("used_passed", Durability::Full);
+    let next = case.handle();
+    let row = numbered(case.rows.len(), LARGE);
+    let (copied, mut passes) = (row.clone(), full(&case.main));
+    SETTER.set(case.store.replace(next));
+    let mut state = case.store().lock();
+    let opened = case.store().opened(&mut state, at());
+    assert!(opened.expect("the file opens").is_some());
+    drop(state);
+    case.hook(move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            pragma_value: Some("TRUNCATE"),
+        } = context.action
+            && let Some(setter) = SETTER.take()
+        {
+            assert_eq!(setter.put(at(), &copied), Ok(ContentHash::of(&copied)));
+            let stand = MAIN.with_borrow(|main| Stand::of(main));
+            assert!(stand.unsynced(), "a copy: {stand:?}");
+            calls();
+            drop(setter);
+        }
+        passes(context)
+    });
+    case.rows.push(row);
+    assert_eq!(case.get(), Ok(()), "the first use");
+    assert_eq!(calls(), [main_synced(false), cut()]);
+    assert_eq!(case.stand().log, 0, "the pass cuts the log");
+    case.reads_all();
+}
+
+#[test]
+fn a_handle_refused_over_the_word_works_again_behind_the_setters_close() {
+    let mut case = Case::new("close_beside_refused", Durability::Full);
+    assert_eq!(case.put(LARGE), Ok(()));
+    assert!(case.stand().unsynced(), "a copy");
+    let next = case.handle();
+    let setter = case.store.replace(next);
+    let refused = case.get().map_err(|error| error.detail().to_owned());
+    assert_eq!(refused, Err(HELD.to_owned()), "the setter's copy");
+    calls();
+    drop(setter);
+    assert_eq!(calls(), [main_synced(false)], "the setter's close");
+    assert_eq!(case.stand().word, 0, "the setter's sync");
+    assert_eq!(case.get(), Ok(()), "the same handle");
+    assert_eq!(case.stand().log, 0, "its first use cuts a copied log");
+    case.reads_all();
+}
+
+#[test]
 fn a_put_over_a_torn_commit_behind_a_long_log_is_admitted_and_one_torn_as_well_is_refused() {
     let frame = 24 + 512;
     for (name, marked, torn) in [
@@ -2116,6 +2167,44 @@ fn a_held_pass_behind_a_first_use_leaves_the_longer_cut() {
     assert!(slices(&case.ran(100)), "no pass past the bound");
     drop(reader);
     case.reads_all();
+}
+
+#[test]
+fn a_failed_write_under_the_longer_cut_ends_the_handle_and_its_close_leaves_the_log() {
+    for (name, reads) in [("cut_lost_put", false), ("cut_lost_read", true)] {
+        let (mut case, bound) = Case::used(name, 100, &[]);
+        assert!(copies(&case.ran(100)), "{name}: the copy");
+        assert!(slices(&case.ran(100)), "{name}: a slice past the bound");
+        let copied = case.stand();
+        assert!(
+            copied.unsynced() && copied.log >= bound,
+            "{name}: {copied:?}"
+        );
+        LOST.set(true);
+        let told = |error: PortError| (error.kind(), error.detail().to_owned());
+        let first = if reads {
+            case.get().map_err(told)
+        } else {
+            case.put(100)
+        };
+        let lost = Err((PortErrorKind::Unavailable, UNREAD.to_owned()));
+        assert_eq!(first, lost, "{name}");
+        assert!(!LOST.get(), "{name}: the system tells the error once");
+        let again = case.get().map_err(|error| error.kind());
+        assert_eq!(
+            again,
+            Err(PortErrorKind::Unavailable),
+            "{name}: a later read"
+        );
+        assert_eq!(case.stand(), copied, "{name}: no frame, no clearing");
+        let beside = reads.then(|| case.opened_beside(at()));
+        calls();
+        drop(case.store.take());
+        drop(beside);
+        assert_eq!(calls(), [], "{name}: the close syncs nothing");
+        assert_eq!(case.stand(), copied, "{name}: behind the last close");
+        case.reads_all();
+    }
 }
 
 #[test]
