@@ -183,15 +183,25 @@ copy of the root.
 | `an_operation_whose_payload_its_compartment_s_file_lacks_is_refused` | an earlier compartment's file beside a later record store, with the operation dispatched and confirmed; the payload in the log alone, which passes; that log cut short of the commit |
 | `an_operation_is_read_in_each_state` | each of the five states alone, and five operations on one payload |
 | `each_row_is_read_against_the_file_of_its_own_compartment` | an operation of another compartment whose bytes stand in the root's own file alone, with no file of its own and beside one that lacks them; a trace entry of each of the two compartments whose bytes stand in the other's file alone |
+| `each_row_of_a_cancelled_task_is_read_in_its_own_compartment_and_counts` | an operation and a trace entry of a cancelled task, both of another compartment than the task's, on a hash that an event of the task's compartment names and that this compartment's file holds; an entry on the blob of no bytes; both counts from 1 and 1 to 2 and 2; the pass behind the last put |
+| `a_commit_that_the_log_holds_in_part_brings_no_payload` | the commit of an operation's payload whole in the compartment's log, which passes; the log without that commit's last frame, where the page of the index that names the payload still stands, which is refused |
+| `a_compartment_s_file_is_known_by_its_id_and_read_by_its_index` | a copy of one compartment's file under another's name, which is not judged; the index's page of an earlier moment under a later table, which is refused |
 | `a_trace_entry_without_its_bytes_is_refused_and_a_fetchable_one_passes` | the service's own entries, of which one names stored bytes at the least; one and two entries on absent bytes; a fetchable one; both counts above 0 |
 | `a_landed_end_keeps_its_line_beside_what_the_fourth_read_would_tell` | `payload`, `position`, `receipt`, `shared` and `not judged: a receipt`, each beside absent payloads, undecoded entries and a file of another layout; each of the three alone as the control; undecoded entries beside an absent payload and beside a file of another layout; that file beside an absent payload |
 | `a_refusal_by_receipt_and_one_by_shared_each_name_the_task_that_they_count` | one id for each class; one task twice, where both counted operations are its own |
 | `a_refusal_that_counts_three_operations_names_the_tasks_of_the_first_two` | two ids of three, for each class |
+| `a_refusal_names_no_task_that_another_class_counts` | `lineless=1 shared=1` beside each of three classes: `receipt` names the task that it counts alone, and `position` and `payload` name none |
 | `a_file_that_changes_during_a_read_is_told_ahead_of_what_the_read_found` | under the tracer: another directory laid at `blobs` while the word opens the compartment's file for the first read and for the fourth, once of another layout and once with no payload of the operation; the same directory from the start on, whose reason or class is told |
 | `an_account_runs_on_no_root_that_the_fourth_read_refuses` | a record beside a refusal by `operation`, on a root that the account alone does not judge; no open of the spool beyond those of a run with no record |
+| `an_account_runs_on_no_root_that_a_trace_entry_alone_refuses` | a record beside a refusal by `trace`, of one line that is done and with one that is absent; the same refusal on a root that the account alone does not judge |
 | `a_record_on_a_root_that_holds_a_project_is_not_judged` | a project with no delivery; a line held under the project's source, one that is done and one of no delivery; no open of the spool beyond those of a run with no record; a refused record; the order beside the account's other reasons and beside a class; the triage pair with no project, which is judged |
 | `a_record_beside_a_cursor_of_no_project_is_not_judged` | two cursors, one of a source that is no project's |
+| `a_cursor_of_any_further_source_ends_a_record_behind_each_landed_class` | a cursor of the source `elsewhere`: its end ahead of the account's other reasons, and behind `payload`, `position`, `receipt` and `shared` |
 | `a_root_that_holds_a_project_reads_as_any_whole_root_with_no_record` | the line of a whole root, with three cursors |
+
+Two wrong builds are red by the case over the sources alone,
+`the_word_keeps_the_order_of_its_steps_and_is_the_reader_s_one_caller_by_the_sources`: a torn root that goes on into the reads,
+and a landed class told ahead of a changed file.
 
 In `crates/tod/src/serve/across.rs`,
 `an_unlisted_file_of_an_operation_s_compartment_ends_the_fourth_read_unopened` holds the list ahead of the read, an entry that
@@ -221,7 +231,9 @@ made operations name.
   of a compartment and a hash of an operation or of a trace entry, and it decodes the body of every trace entry. Such an entry
   takes the bytes that entry 620 reckons for an event's, 56 to 112 in a large map, and stands from the walk to the fourth
   read. A model call stores several trace entries, so these can outnumber the events'. The entry of each receipt holds its
-  operation's task too, and so does each operation that `receipt` or `shared` counts. No time and no memory is measured here.
+  operation's task too, and so does each operation that `receipt` or `shared` counts. Outside readings of the whole word, warm,
+  at `f237283fb6a6` beside `85e779b3e27b`: 75 ms beside 53 on a root of 0.6 GB and 300 ms beside 245 on one of 114,104 rows,
+  with 1.6 to 2.5 MB more of peak memory; on another host 0.49 s beside 0.34 s on 100,000 trace entries, with about 6 MiB more.
 - No read of the word tells what the service says of an effect that is refused with `PayloadMissing`, a record store of an
   older life under positions of the spool that agree, or a sink of a later moment than the record store.
 - A compartment's log can hold whole commits behind a frame that fails. The word reads a compartment through the log's valid
