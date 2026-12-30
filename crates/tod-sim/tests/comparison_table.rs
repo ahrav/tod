@@ -144,13 +144,18 @@ mod comparison {
         assert_eq!((refusal.word, &*refusal.place), ("overflow", "dev-0002"));
     }
 
+    fn texts(export: &Export<'_>) -> [String; 2] {
+        [export.reports_text(), export.causes_text()]
+    }
+
     fn marked(export: &Export<'_>, favors: impl Fn(&Value, &str) -> bool) -> Value {
-        let items: Value = serde_json::from_str(&export.text()).expect("one object");
+        let [reports, causes] = texts(export);
         let mut marks = Vec::new();
-        for (list, words) in [
-            ("reports", ["not-actionable", "actionable"]),
-            ("causes", ["unsupported", "supported"]),
+        for (text, list, words) in [
+            (reports, "reports", ["not-actionable", "actionable"]),
+            (causes, "causes", ["unsupported", "supported"]),
         ] {
+            let items: Value = serde_json::from_str(&text).expect("one object");
             for item in items[list].as_array().expect("a list") {
                 for family in ["a", "b"] {
                     let mark = words[usize::from(favors(item, family))];
@@ -225,17 +230,17 @@ mod comparison {
         let passes = [a, b, answers(&part, one), answers(&part, two)];
         let read = |order: [usize; 4]| {
             let arms = order.map(|nth| &*passes[nth]);
-            export(&part, &arms).expect("an export").text()
+            texts(&export(&part, &arms).expect("an export"))
         };
-        let text = read([0, 1, 2, 3]);
+        let both = read([0, 1, 2, 3]);
         let orders = (0..256).map(|nth| [nth / 64, nth / 16 % 4, nth / 4 % 4, nth % 4]);
         let orders = orders.filter(|order| BTreeSet::from(*order).len() == 4);
         assert_eq!(orders.clone().count(), 24);
         for order in orders {
-            assert_eq!(read(order), text, "{order:?}");
+            assert_eq!(read(order), both, "{order:?}");
         }
 
-        let items: Value = serde_json::from_str(&text).expect("one object");
+        let items: Value = serde_json::from_str(&both[0]).expect("one object");
         let place = |item: &Value| {
             let [build, seed] = ["build", "seed"].map(|key| &item["bundle"][key]);
             let mut events = part.manifest.events.iter();
@@ -289,9 +294,10 @@ mod comparison {
             cause(1, r#""clock","fix":"end_work keeps the lease""#),
         ]);
         let read = export(&part, &arms.each_ref().map(Vec::as_slice));
-        let text = read.expect("an export").text();
-        let expected = format!(r#"{{"v":1,"reports":[{reports}],"causes":[{causes}]}}"#);
-        assert_eq!(text, expected);
+        let read = texts(&read.expect("an export"));
+        let reports = format!(r#"{{"v":1,"reports":[{reports}]}}"#);
+        let causes = format!(r#"{{"v":1,"causes":[{causes}]}}"#);
+        assert_eq!(read, [reports, causes]);
     }
 
     fn ends<T>(read: impl FnOnce() -> T) -> String {
@@ -308,9 +314,10 @@ mod comparison {
         let [mut c, d] = ["new=lease new new new new", "new=Lease"].map(|own| answers(&part, own));
         c[1].cause = Some([" ", &"\u{e9}".repeat(2_047), " "].concat());
         let export = export(&part, &[&c, &d]).expect("an export");
-        let text = export.text();
-        assert!(text.contains(&json!(c[1].cause).to_string()));
-        assert_eq!(text.matches(&"f".repeat(512)).count(), 5);
+        let both = texts(&export);
+        assert!(both[1].contains(&json!(c[1].cause).to_string()));
+        let fixes = both.map(|text| text.matches(&"f".repeat(512)).count());
+        assert_eq!(fixes, [2, 3]);
         let marks = marked(&export, |item, _| item["cause"] != "lease");
         let marks = intake(&export, &marks).expect("the marks");
         let [c, d] = [&c, &d].map(|list| scores(&part, list, 100).expect("scores"));
@@ -333,11 +340,12 @@ mod comparison {
         let rows = scores(&part, &beyond, 100).expect("scores").rows;
         let (report, cause) = (rows[1].0, rows[3].0);
         assert!(marks.actionable(&cause));
-        let other: Value = serde_json::from_str(&other.text()).expect("one object");
-        for (ended, list, seed) in [
-            (ends(|| marks.actionable(&report)), "reports", "2"),
-            (ends(|| marks.supported(&cause)), "causes", "3"),
+        let [reports, causes] = texts(&other);
+        for (ended, text, list, seed) in [
+            (ends(|| marks.actionable(&report)), reports, "reports", "2"),
+            (ends(|| marks.supported(&cause)), causes, "causes", "3"),
         ] {
+            let other: Value = serde_json::from_str(&text).expect("one object");
             let mut items = other[list].as_array().expect("a list").iter();
             let item = items.find(|item| item["bundle"]["seed"] == seed);
             let id = item.expect("an item")["item"].as_str().expect("an id");
