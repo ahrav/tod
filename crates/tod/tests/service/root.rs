@@ -119,6 +119,7 @@ pub fn fns() -> HostFns {
         advise: |_| Ok(false),
         read_range: |_, _, _| Ok(0),
         leased: |_| Ok(false),
+        read_direct: |_, _| Err(std::io::ErrorKind::Unsupported.into()),
         read_pair: |_| None,
     }
 }

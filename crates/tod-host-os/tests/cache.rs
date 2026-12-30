@@ -5,7 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tod_host_os::cache::{drop_cached, leased, lock_index, sole, sync_range};
+use tod_host_os::cache::{drop_cached, leased, lock_index, read_direct, sole, sync_range};
 
 const CHILD: &str = "cache-open-child";
 const LEASE: &str =
@@ -278,6 +278,64 @@ fn sync_range_leaves_no_dirty_page_in_its_range_and_answers_the_systems_error() 
     drop((file, writer, pipe, write));
     fs::remove_file(&path).expect("the file is removed");
     fs::remove_dir(&dir).expect("the case's directory is removed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_direct_gives_a_dirty_page_whole_caches_nothing_and_leaves_the_flag_off() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    let dir = scratch("direct");
+    let path = dir.join("file");
+    let mut bytes: Vec<u8> = (0..3 * 65_536 + 700_u32)
+        .map(|n| n.to_le_bytes()[1])
+        .collect();
+    fs::write(&path, &bytes).expect("a regular file of the case");
+    let writer = OpenOptions::new().write(true).open(&path);
+    let writer = writer.expect("the file opens for writing");
+    writer.sync_all().expect("the file syncs");
+    let file = nonblocking(&path).expect("the file opens");
+    let flags = |file: &File| {
+        // SAFETY: `fcntl` with `F_GETFL` takes no further argument and reads no memory of the caller; the descriptor
+        // stays open across the call, since `file` is borrowed for it.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) }
+    };
+    let before = flags(&file);
+    assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
+    let block = |at: usize| {
+        let read = read_direct(&file, at as u64);
+        assert_eq!(flags(&file), before, "the flags behind a read at {at}");
+        read.map_err(|error| error.raw_os_error())
+    };
+    assert_eq!(block(8_192), Ok(bytes[8_192..12_288].to_vec()));
+    assert_eq!(resident(&file, bytes.len()), 0, "a read past the cache");
+    bytes[9_000..9_100].fill(0xee);
+    writer
+        .write_all_at(&bytes[9_000..9_100], 9_000)
+        .expect("a dirty page");
+    assert_ne!(
+        resident(&file, bytes.len()),
+        0,
+        "the control: a cached page"
+    );
+    assert_eq!(block(8_192), Ok(bytes[8_192..12_288].to_vec()), "dirty");
+    let last = bytes.len() / 4_096 * 4_096;
+    assert_eq!(block(last), Ok(bytes[last..].to_vec()), "the last block");
+    assert_eq!(block(1), Err(Some(libc::EINVAL)), "a read that fails");
+    let status = File::open("/proc/self/status").expect("a file with no direct read");
+    let refused = read_direct(&status, 0).map_err(|error| error.raw_os_error());
+    assert_eq!(refused, Err(Some(libc::EINVAL)), "a refused flag");
+    drop((file, writer));
+    fs::remove_file(&path).expect("the file is removed");
+    fs::remove_dir(&dir).expect("the case's directory is removed");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn read_direct_answers_unsupported_off_linux() {
+    let file = File::open(".").expect("a directory opens");
+    let refused = read_direct(&file, 0).map_err(|error| error.kind());
+    assert_eq!(refused, Err(ErrorKind::Unsupported));
 }
 
 #[cfg(not(target_os = "linux"))]

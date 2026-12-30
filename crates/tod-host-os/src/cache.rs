@@ -62,6 +62,39 @@ pub fn drop_cached(_: &File) -> io::Result<bool> {
     Ok(false)
 }
 
+/// `read_direct` sets `O_DIRECT` on `file`'s open description, reads up to 4,096 bytes at `at` and then clears the flag,
+/// even if the read fails.
+///
+/// # Errors
+///
+/// `read_direct` returns the OS error of a failed `fcntl` call or of the failed read.
+#[cfg(target_os = "linux")]
+pub fn read_direct(file: &File, at: u64) -> io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    #[repr(align(4096))]
+    struct Block([u8; 4_096]);
+    let call = |command, flags: libc::c_int| {
+        // SAFETY: `fcntl` with `F_GETFL` or `F_SETFL` takes at most one integer argument and reads no memory of the
+        // caller; the descriptor stays open across the call, since `file` is borrowed for it.
+        match unsafe { libc::fcntl(file.as_raw_fd(), command, flags) } {
+            -1 => Err(io::Error::last_os_error()),
+            answer => Ok(answer),
+        }
+    };
+    let flags = call(libc::F_GETFL, 0)? & !libc::O_DIRECT;
+    call(libc::F_SETFL, flags | libc::O_DIRECT)?;
+    let mut block = Box::new(Block([0; 4_096]));
+    let read = file.read_at(&mut block.0, at);
+    call(libc::F_SETFL, flags)?;
+    Ok(block.0[..read?].to_vec())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_direct(_: &File, _: u64) -> io::Result<Vec<u8>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// `leased` returns `Ok(true)` when `F_GETLEASE` reports a write lease on `file`.
 ///
 /// # Errors

@@ -23,6 +23,7 @@ pub struct HostFns {
     pub advise: fn(&File) -> io::Result<bool>,
     /// `read_range` takes an offset and a length and returns the number of bytes it read.
     pub read_range: fn(&File, u64, u64) -> io::Result<u64>,
+    pub read_direct: tod_store_sqlite::ReadBlock,
     pub leased: fn(&File) -> io::Result<bool>,
     pub read_pair: fn(&Path) -> Option<&'static str>,
 }
@@ -44,12 +45,16 @@ impl HostFns {
             advise: tod_host_os::cache::drop_cached,
             #[cfg(feature = "host-os")]
             leased: tod_host_os::cache::leased,
+            #[cfg(feature = "host-os")]
+            read_direct: tod_host_os::cache::read_direct,
             #[cfg(not(feature = "host-os"))]
             sole: |_| Ok(None),
             #[cfg(not(feature = "host-os"))]
             advise: |_| Ok(false),
             #[cfg(not(feature = "host-os"))]
             leased: |_| Ok(false),
+            #[cfg(not(feature = "host-os"))]
+            read_direct: |_, _| Err(io::ErrorKind::Unsupported.into()),
             read_range,
             read_pair: tod_store_sqlite::read_pair,
         }
@@ -69,7 +74,12 @@ impl HostFns {
         let lock = tod_host_os::cache::lock_index;
         #[cfg(not(feature = "host-os"))]
         let lock = |_: &File| Err(io::ErrorKind::Unsupported.into());
-        stores::drop_logs_advised(mains, self.sole, self.advise, self.leased, read, lock)
+        let (sole, advise, leased) = (self.sole, self.advise, self.leased);
+        let direct = |main: &Path| {
+            let system = main.parent().and_then(self.file_system);
+            (system.as_deref() == Some(XFS)).then_some(self.read_direct)
+        };
+        stores::drop_logs_advised(mains, sole, advise, leased, read, lock, direct)
     }
 
     /// `read_pairs` calls `read_pair` on each path of `mains` in order and stops at the first `Some(read)`. It returns

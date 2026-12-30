@@ -293,7 +293,7 @@ pub fn drop_logs(
     read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
-    drop_logs_advised(mains, sole, advise, leased, read, lock).map(drop)
+    drop_logs_advised(mains, sole, advise, leased, read, lock, |_| None).map(drop)
 }
 
 pub fn drop_logs_advised(
@@ -303,6 +303,7 @@ pub fn drop_logs_advised(
     leased: fn(&File) -> io::Result<bool>,
     read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
+    direct: impl Fn(&Path) -> Option<tod_store_sqlite::ReadBlock>,
 ) -> Result<Vec<PathBuf>, Error> {
     let mut held = Vec::new();
     for main in mains {
@@ -331,7 +332,7 @@ pub fn drop_logs_advised(
         if let Some(word) = found.and_then(HeldRead::word) {
             return Err(Error::Told((*main).clone(), word));
         }
-        judged.push(found.is_some());
+        judged.push(found);
     }
     let read_back = |main: &PathBuf, main_lease, log_lease| {
         let both = leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false);
@@ -340,6 +341,18 @@ pub fn drop_logs_advised(
     let firsts = digests.into_iter().zip(judged);
     for ((main, main_lease, log_lease), (first, judged)) in held.iter().zip(firsts) {
         read_back(main, main_lease, log_lease)?;
+        let compartment = main
+            .file_name()
+            .is_some_and(tod_blob_fs::is_compartment_file);
+        let taken = compartment && judged == Some(HeldRead::Unsynced);
+        if let Some(direct) = taken.then(|| direct(main)).flatten() {
+            advise(log_lease).map_err(|error| log_error(main, error))?;
+            let again = digest(log_lease).map_err(|error| log_error(main, error))?;
+            let read = || tod_store_sqlite::read_direct(main_lease, log_lease, main, direct);
+            if again == first && read() == judged {
+                continue;
+            }
+        }
         for lease in [main_lease, log_lease] {
             advise(lease).map_err(|error| log_error(main, error))?;
         }
@@ -350,7 +363,7 @@ pub fn drop_logs_advised(
         if digest(log_lease).map_err(|error| log_error(main, error))? != first {
             return Err(Error::Moved((*main).clone()));
         }
-        if judged {
+        if judged.is_some() {
             read_back(main, main_lease, log_lease)?;
             if after == Some(HeldRead::ShortIndex) {
                 return Err(Error::Told((*main).clone(), "index"));
@@ -2522,7 +2535,7 @@ mod tests {
         let listed = |sole| {
             let (advise, leased) = (|_: &File| Ok(true), |_: &File| Ok(true));
             let read = |_: &File, _: &File, _: &Path| Some(Silent);
-            super::drop_logs_advised(&mains, sole, advise, leased, read, |_| Ok(()))
+            super::drop_logs_advised(&mains, sole, advise, leased, read, |_| Ok(()), |_| None)
         };
         assert_eq!(
             listed(|path| File::open(path).map(Some)),
