@@ -842,13 +842,14 @@ with the store paused throughout (each word played once, this order not):
 
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again by row 3 of "The refusal lines"
    of `a-first-configured-start-on-a-fresh-root.md`, with no start behind it.
-2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record. A project that
-   the unit's `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry: write its line into the
-   record for act 4. Where another one is absent here, take step 7 and then step 1: that start gains each project of
-   `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped root by points
-   1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start named there is
-   act 4 here: the unit stays stopped until then. Where none is absent, the copy that was laid serves in its place.
-3. Run this once with no name, for the root, and once for each other project that has such a line:
+2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record, and with the
+   unit's `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry:
+   write its line into the record for act 4. Where another one is absent here, take step 7 and then step 1: that start gains
+   each project of `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped
+   root by points 1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start
+   named there is act 4 here: the unit stays stopped until then. Where none is absent, the copy that was laid serves in its
+   place.
+3. Run this once with no name, for the root, and once for each other project of `TOD_PROJECTS`:
 
        tod spend "${data:?}" carry <billionths> [<owner>/<name>]
 
@@ -861,7 +862,7 @@ with the store paused throughout (each word played once, this order not):
    each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
    carry holds.
 
-- **No line gives a figure:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
+- **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a project's spend. Lay the copy of act 2 by this step, with a new `at`.
 - **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
   word that was killed had written with no line in 22 of 25 tries on one host.
@@ -887,6 +888,7 @@ played). Hand over:
   be said too.
 - Each missing task id with the key and source you handed over, and whether redelivery is blocked. Keep any such block
   in place until reconciliation.
+- Each carry of the spend with its figure and the time of the line that gave it, and each scope that has none.
 - At the line of the pending layout steps: that its one start is barred while a cancel is unsaid, the store was paused at
   the refusal or you cannot tell. This build refuses each word on that store until a start runs the steps, and no line
   gives another way to say the cancels there.
@@ -971,7 +973,7 @@ restart policy (`systemd` 252).
   At either, something outside the program ended it. Name that first. The kernel's lines, where your user may read them,
   name the control group whose ceiling was met, or the host's memory, which no ceiling of the unit cures:
 
-      journalctl -k --since "<an earlier time>" -g 'Killed process|out of memory'
+      journalctl -k --since "<an earlier time>" -g 'oom-kill:|Killed process'
 
   Where you cannot name the cause, where it is a process of someone else, or where the kills began with a new build, stop,
   and hand these lines over. Else end the cause, run `systemctl reset-failed <unit>`, and take this step again once

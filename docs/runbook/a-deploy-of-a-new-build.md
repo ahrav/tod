@@ -94,10 +94,10 @@ refused, and the journal holds `tod peer: task <id> ended with no result: call-d
 
     tod pause "${data:?}"
 
-Good end: status 0 with `paused=yes` and a `paused_at_ms` equal to the `at_ms` of the same line: this word set the pause.
-Write it down. At a lower one a pause stood already. There, and at any other end, run `tod status "${data:?}"`. At
-`paused=yes` ask who else can have said it: where someone did, stop, and leave its end to them; where nobody did, write its
-`paused_at_ms` down and go on. At `paused=no` say the pause once more, and at `paused=no` again stop.
+Good end: status 0 with `paused=yes` and a `paused_at_ms` equal to the `at_ms` of the same line. With nobody else at the
+root this word set that pause: write it down. At a lower one a pause stood already. There, and at any other end, run
+`tod status "${data:?}"`. At `paused=yes` ask who else can have said it: where someone did, stop, and leave its end to them;
+where nobody did, write its `paused_at_ms` down and go on. At `paused=no` say the pause once more, and at a second one stop.
 
 **The sign.** Read the document until one answer holds both `"paused":true` and `"leases_held":0`. Then no session is at
 work. A call in flight ends within 47 s (`DEADLINE_MS`, `crates/tod/src/serve/agent.rs`; `REAP_MS`,
@@ -171,9 +171,9 @@ start" of step 7, and take the first row that fits:
 | any other text | "The line of a refusal" of step 5 |
 
 A changed `TOD_PROJECTS` can gain a project for good: without a copy of point 4 change no entry, and take point 9. With one
-take no second copy, and read `paused=yes` there as this page's own. The row there on an unknown outcome holds as it stands.
-Behind a healthy start by one of these pages come back to point 6. Where a cure is not at hand, or the start ended with no
-line, take point 9, but not at the first row. Where `<earlier tod>` is refused there, stop.
+take no second copy, and go on at `paused=yes` there only where it is this page's own pause. The row there on an unknown
+outcome holds as it stands. Behind a healthy start by one of these pages come back to point 6. Where a cure is not at hand,
+or the start ended with no line, take point 9, but not at the first row. Where `<earlier tod>` is refused there, stop.
 
 ## 6. Behind the start
 
@@ -241,7 +241,7 @@ page of a gain says which builds refuse the root. In a new shell take "The two b
 1. Where the new build runs and answers, take point 2 from "The front's names" on, and then point 3. Where its start was
    refused, where it ends again and again, or where no answer or no sign comes inside 60 s, take step 1 at once, at the
    price of "What a stop without the sign costs". Behind either stop read the unit's lines since the new build's first
-   start, each restart's among them, by `journalctl -r -o cat -u <unit>`. Where one holds a text of the first row of the
+   start, each restart's among them, by `journalctl -r -o short-iso -u <unit>`. Where one holds a text of the first row of the
    table in point 5, run no word, start neither build, and take the first procedure from its start: no status 0 clears that
    line, and an earlier build can empty the log that it names.
 2. Run one status word of the new build on the stopped root:
