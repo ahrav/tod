@@ -503,13 +503,9 @@ mod comparison {
         let holds = holds.map(|(ratio, agent, rule)| ratio_holds(ratio, [agent, rule]));
         assert_eq!(holds, [true, false, false]);
 
-        let null = ruled("/ruling", json!(null));
+        let null = ruled("/ruling", json!(null)).replace("\"B\"", "\"A\"");
         for (text, own, word) in [
-            (
-                &*null.replace("\"B\"", "\"A\""),
-                Some((D1, 0, false)),
-                "no-ruling",
-            ),
+            (&*null, Some((D1, 0, false)), "no-ruling"),
             (&*ruled("/rule", json!("A")), None, "rule"),
             (RULED, None, "no-arm"),
         ] {
@@ -664,7 +660,7 @@ mod comparison {
         let by_a = r#""rule":"A","n":6,"k":6,"sum":41,"low":1,"high":64,"lo":4,"hi":11,"ratio_holds":true"#;
         let read_by_a = r#"{"rule":"A","passes":[["D wins","bar"],"not-run"]"#;
         for (dev, text, words, expected) in [
-            (dev(), open, less, [recall, ""]),
+            (dev(), open, less, [recall, r#""rule":"B","n":6"#]),
             (
                 part(&development()),
                 ruled("/rule", json!("A")),
@@ -729,8 +725,8 @@ mod comparison {
         for name in NAMES.into_iter().filter(|name| marked || *name != "MARKS") {
             let own = path(name);
             let left_out = NAMES[5..].contains(&name) && own == not_run;
-            let mut is_first = |own: PathBuf| own.canonicalize().is_ok_and(|own| taken.insert(own));
-            if !(left_out || own.is_absolute() && is_first(own)) {
+            let real = own.canonicalize().ok().filter(|_| own.is_absolute());
+            if !(left_out || real.is_some_and(|real| taken.insert(real))) {
                 return Err(said(name)("no absolute path of its own that stands"));
             }
         }
@@ -816,7 +812,7 @@ mod comparison {
             ("HOLDOUT", at("other"), "frozen"),
             ("FREEZE", at("moved"), "freeze"),
             ("RULED", at("moved"), "frozen"),
-            ("D2", at("D1"), "of its own"),
+            ("D2", at("C1/../D1"), "of its own"),
             ("C1", at("C1"), "NotFound"),
         ];
         for name in NAMES {
@@ -851,8 +847,10 @@ mod comparison {
         assert_eq!(ran + "none no-arm\n", ahead);
         let passes = [None, None, Some(("none", 0, false)), None];
         let (lines, marks) = tabled(&dev(), RULED, passes, true);
-        write("MARKS", &marks);
         whole.insert("MARKS", at("MARKS"));
+        let refusal = entry(&whole).expect_err("an empty marks file");
+        assert!(refusal.starts_with("TOD_COMPARISON_MARKS"), "{refusal}");
+        write("MARKS", &marks);
         let places =
             r#""passes":[["B wins","critical-miss"],"not-run"],"run":["not conclusive","not-run"]"#;
         assert!(lines.public.contains(places), "{}", lines.public);
