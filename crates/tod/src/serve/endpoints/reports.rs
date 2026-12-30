@@ -72,10 +72,13 @@ pub(super) fn answer(endpoints: &Endpoints, query: Query) -> Answer {
 fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     let file = opened(sink)?;
     let (limit, offset) = (query.limit.unwrap_or(LINES), query.offset.unwrap_or(0));
+    if !(1..=MOST).contains(&limit) {
+        return Some(refused());
+    }
     let Cutoff { bytes: end, lines } = query.cutoff.or_else(|| counted(sink, &file))?;
     let length = file.metadata().ok()?.len();
     let formed = boundary(&file, end, length)? && boundary(&file, offset, end)?;
-    if !formed || !(1..=MOST).contains(&limit) {
+    if !formed {
         return Some(refused());
     }
     let bytes = read_lines(&file, offset, end, limit)?;

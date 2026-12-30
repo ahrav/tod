@@ -115,9 +115,10 @@ stop the readers that walk or poll ahead of it, and start them again behind both
 | a carried cutoff that is no boundary, or lies past the sink's length | 400 with 0 bytes, no store call |
 | an unreadable sink, a failed store read, a refused reservation | 503 with 0 bytes, as landed |
 
-Where two of them hold, the gate goes ahead of the handler, and the 503 of an unreadable sink goes ahead of a 400. A
-cursor made for another sink reads 400 where its numbers name no boundary, and else that slice. No refusal names a path,
-a byte of the sink or a stored row.
+Where two of them hold, the gate goes ahead of the handler, and the 503 of a sink that fails its opening or its admission
+goes ahead of a 400. The handler judges `limit` behind both and ahead of the sink's first byte, so a `limit` out of its
+range reads 400 over a sink whose bytes fail to read. A cursor made for another sink reads 400 where its numbers name no
+boundary, and else that slice. No refusal names a path, a byte of the sink or a stored row.
 
 What a reader does next:
 
