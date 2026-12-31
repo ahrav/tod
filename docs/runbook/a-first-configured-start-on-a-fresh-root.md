@@ -250,7 +250,7 @@ name first, by `checked="${data:?}" && echo "$checked"`, which prints that data 
 
 The class `absent` is an absent id, `other` an unsettled one, and each
 other class, `open` among them, a held one. Status 0 of `tod check` does not say that a start admits the root (point 4 of the
-copy page). Where a sender has no record, take `<stop>` too (`tod check` is played, this compare is not).
+copy page). Where a sender has no record, take `<stop>` too (an outside operator played the entry from here, once on a made root).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no
@@ -600,7 +600,7 @@ a stand-in provider.
 - **An early stop:** the word read `pending=889` at status 0, and one repeat of the cure read 0 and 0.
 - **The refusals:** rows 1 to 3 and two lines of row 4, each line as quoted.
 
-**Not played:** the compare by a landed word; a session's unit, but for its state behind a clean end of the service;
+**Not played:** a transfer behind the compare by a landed word; a session's unit, but for its state behind a clean end of the service;
 a real provider, agent or sender; the default build's
 binary as the standing service; the system's manager; a read of the holders with root's rights; a boot. Of this page's
 own acts the rows of neither play name these, and the list names the main ones alone:

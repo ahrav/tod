@@ -17,10 +17,10 @@ first command. With one of them missing go back to the caller (`README.md` lists
 - `<when>`: the caller's rule on which `absent` and `other` are sent, and from which moment. Send none outside it, and none ahead of it.
   What a caller bars is sent by no class and by no exception of this page.
 
-*The run with no record* is the caller's `tod check` ahead of this page. Take its `tod` here. Where the caller has none take the one that
-the root's unit starts, and say `tod check "${checked:?}"` with it once: at another end than status 0 go by the list of "The run". *The
-copy* is the one that `<checked>` is. Where it is none, "ahead of the copy" and "when the copy was taken" mean the stop of its unit, "this
-copy" is `<checked>`, and no line of a `<lacking>` counts as `absent`. A fault that `sed`, `sort`, `awk` or `wc` prints is no good end.
+*The run with no record* is the caller's `tod check` ahead of this page. Take its `tod` here. The pages of a first start and of the way
+back have none: take the `tod` of the unit whose root is compared, and the kind of that root from the deployment's record. *The copy* is
+the one that `<checked>` is. Where it is none, "ahead of the copy" and "when the copy was taken" mean the stop of its unit, "this copy" is
+`<checked>`, and no line of a `<lacking>` counts as `absent`. A fault that `sed`, `sort`, `awk` or `wc` prints is no good end.
 
 ## The probe
 
@@ -344,10 +344,10 @@ the pending layout steps.
 *Played* on 31 December 2026 by the release build of `0bb44927d`, once each on one host, on a made root of two projects: every command
 line of this page, over a record with `done`, `absent`, `other` and `unbound`, a wrong name, a delivery with three lines and a project
 that the root lacks, and three bad records, at `form`, `no line` and `a read failed: `. Once each on further roots of that kind: the
-probe at an absent, an empty and a malformed file, and made anew; `<send>` by the right `<told>`, by that of the first run and by none; the
-lines of `<elsewhere>` with none in `<told>`; the look at `other`; and, at a marked `absent`, the word on the root of the copy, which lacked
-one such delivery and held another. *Walked* on that day by outside readers from two callers, the page of a copy and the first procedure, as
-written: on roots of no project, of two and of eight, once in units and twice without. Earlier plays stand in "What was measured" of two
-pages: the probe by an older `tod` and a comparison by a build that refuses `project` in `a-copy-of-the-data-directory.md`, and
-`cursors=` in `a-start-refused-by-the-word-rows.md`. No record names the build of the two sendings under a wrong name. **Not played** in these
-runs: any other sending, a split record, an older `tod`, two posts of one id behind `added=`, other classes and ends, and a root that is no copy.
+probe at an absent, an empty and a malformed file; `<send>` by the right `<told>`, by that of the first run and by none; the lines of
+`<elsewhere>` with none in `<told>`; the look at `other`; and at a marked `absent` the word on the root of the copy. *Walked* on that day by
+outside readers from the page of a copy and the first procedure, as written: on roots of no project, of two and of eight, once in units and
+twice without. *Played outside* once each, on made roots: a split record, an older `tod` at the probe, and the entry from the page of a
+first start. Earlier plays stand in "What was measured" of two pages: a comparison by a build that refuses `project` in
+`a-copy-of-the-data-directory.md`, and `cursors=` in `a-start-refused-by-the-word-rows.md`. No record names the build of the two sendings
+under a wrong name. **Not played** here: any other sending, two posts of one id behind `added=`, and other classes and ends.

@@ -667,8 +667,8 @@ name first, and read one line, the data directory of the laid root:
 - `<back>`: "Then run `tod status`", below. Check 1 of step 5 comes behind it.
 - `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop, unless the root
   that the copy was made from lacks the delivery too: act 2 printed where it stands.
-- `<when>`: behind the good end of step 7. *`spooled`, `open` and `unbound`* wait for the start of step 7, which takes them up, on a
-  configured root once the pause is lifted. A body that no start finishes goes by "The classes" there.
+- `<when>`: behind the good end of step 7. *`spooled`, `open` and `unbound`* wait for that start, and on a configured root for the lift of the
+  pause: under it `open` reads `halted`, and behind the paused start `spooled` reads `unbound`. A body that no start finishes: "The classes" there.
 - *`cursors=<n>`* goes by the builds that served this root and each root that its data came from. At
   *`not judged: layout <n>`* the pending layout steps below bring the comparison behind their start.
 
