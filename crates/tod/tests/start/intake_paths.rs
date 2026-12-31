@@ -1112,8 +1112,16 @@ fn append_failure(lines: &[String], source: &str) -> String {
 
 #[test]
 fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status() {
-    for (path, name, sibling, other) in [(FIRST, ALPHA, SECOND, BETA), (SECOND, BETA, FIRST, ALPHA)]
-    {
+    let own = |name: &str| match name {
+        "intake" | "triage" => (name.to_owned(), String::new()),
+        _ => (label(name), format!(" project={name}")),
+    };
+    let none = configured::names();
+    for (set, path, name, sibling, feed, other) in [
+        (names(BOTH), FIRST, ALPHA, SECOND, "dst", BETA),
+        (names(BOTH), SECOND, BETA, FIRST, "dst", ALPHA),
+        (none, LANDED, "triage", LANDED, "mail", "intake"),
+    ] {
         let service = Service::new("paths-append");
         let (layout, stepped) = (service.case.layout(), service.clock.clone());
         let lifted = service.case.layout();
@@ -1122,14 +1130,13 @@ fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status()
             let member = |kind: &str, age: &str| {
                 format!("append_failure_kind={kind} append_failure_age_ms={age}")
             };
-            let own = format!("{} project={name}", member(kind, age));
-            assert_eq!(append_failure(&lines, &label(name)), own);
-            let other = (
-                label(other),
-                format!("{} project={other}", member("-", "-")),
-            );
-            assert_eq!(append_failure(&lines, &other.0), other.1);
+            for (row, reads) in [(name, member(kind, age)), (other, member("-", "-"))] {
+                let (source, end) = own(row);
+                assert_eq!(append_failure(&lines, &source), reads + &end);
+            }
             assert_eq!(append_failure(&lines, "intake"), member("-", "-"));
+            let refused = lines.iter().filter(|line| line.contains("=refused "));
+            assert_eq!(refused.count(), usize::from(kind == "refused"), "{lines:?}");
         };
         let empty = |id: &str| envelope("dst", id, "null");
         let phases: Vec<Phase<'static>> = vec![
@@ -1137,7 +1144,7 @@ fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status()
                 let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
                 let planted = support::spool_file(&layout).execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                    rusqlite::params![label(name).as_bytes(), ceiling],
+                    rusqlite::params![own(name).0.as_bytes(), ceiling],
                 );
                 planted.expect("a source at its ceiling");
                 let answer = door.post(path, empty("a").as_bytes());
@@ -1145,19 +1152,19 @@ fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status()
             }),
             Box::new(move |door| {
                 read(door, "refused", "0");
-                accept(door, sibling, &empty("b"));
+                accept(door, sibling, &envelope(feed, "b", "null"));
                 stepped.advance(7);
             }),
             Box::new(move |door| {
                 read(door, "refused", "7");
                 let sql = "DELETE FROM source WHERE name = ?1";
-                let gone = support::spool_file(&lifted).execute(sql, [label(name).as_bytes()]);
+                let gone = support::spool_file(&lifted).execute(sql, [own(name).0.as_bytes()]);
                 assert_eq!(gone, Ok(1), "the ceiling is lifted");
                 accept(door, path, &empty("a"));
             }),
             Box::new(move |door| read(door, "-", "-")),
         ];
-        service.served("fixed", BOTH, phases);
+        configured::served(&service.case, &service.clock, "fixed", set, phases).finish();
         service.finish();
     }
 }
@@ -1291,6 +1298,9 @@ fn the_further_lines_of_status_stand_between_the_spool_s_landed_line_and_the_sto
         lines[first].starts_with("spool source=intake "),
         "{lines:?}"
     );
+    let (first, own) = (first + 1, &lines[first + 1]);
+    assert!(own.starts_with("spool source=triage "), "{own}");
+    assert!(!own.contains(" project="), "{own}");
     let further = &lines[first + 1..first + 3];
     let project = |line: &String| line.split(" project=").nth(1).map(str::to_owned);
     let mut named: Vec<_> = further.iter().filter_map(project).collect();
