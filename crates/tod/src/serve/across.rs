@@ -138,7 +138,7 @@ pub struct Found {
     unheld: u64,
     pending: u64,
     pub(super) serves: bool,
-    pub(super) projects: bool,
+    pub(super) projects: HashSet<SourceId>,
     cursors: usize,
     apart: u64,
     lines: u64,
@@ -209,8 +209,9 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     first.try_for_each(known)?;
     let mut found = Found::default();
     (found.serves, found.cursors) = (serves, stored.cursors.len());
-    let further = |(source, _): &(SourceId, Position)| !landed().contains(source);
-    found.projects = stored.cursors.iter().any(further);
+    let sources = stored.cursors.iter().map(|(source, _)| source);
+    let further = sources.filter(|source| !landed().contains(source));
+    found.projects = further.cloned().collect();
     let of_blobs = |why| format!("blobs: {}", reason(why));
     payloads(&named, stored.payloads, open, &mut found).map_err(of_blobs)?;
     if serves {

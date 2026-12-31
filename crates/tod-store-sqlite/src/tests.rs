@@ -52,6 +52,7 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
 }
 
 mod cells;
+mod held;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
@@ -1059,6 +1060,36 @@ fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
     );
     fs::remove_file(&main).expect("remove the long name");
     remove(&dir);
+}
+
+#[test]
+fn a_log_whose_metadata_cannot_be_read_fails_the_preflight() {
+    let dir = fresh("unread-log");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join(FILE_NAME);
+    let answer = super::preflight_by(&main, |log| {
+        assert_eq!(log, super::sidecar(&main, "-wal"), "the log's name");
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert_eq!(
+        answer,
+        Err(OpenError::Failed {
+            step: "check the log's length",
+            class: ErrorClass::Io,
+            code: 5,
+        })
+    );
+    remove(&dir);
+}
+
+#[test]
+fn time_remains_below_the_wait_and_none_at_it_or_past_it() {
+    use super::store::remains;
+    let wait = std::time::Duration::from_secs(5);
+    let step = std::time::Duration::from_nanos(1);
+    assert!(remains(wait - step, wait), "one nanosecond is left");
+    assert!(!remains(wait, wait), "the wait has passed");
+    assert!(!remains(wait + step, wait), "the wait passed before");
 }
 
 #[test]
@@ -16402,6 +16433,60 @@ mod directory_sync {
                     let of_three = format!("{copied} copied of 3 frames");
                     assert_eq!((read, read_pair(&main)), (answer, None), "{of_three}");
                     remove(&dir);
+                }
+            }
+
+            #[test]
+            fn a26_the_word_of_an_unsynced_copy_leaves_index_no_frame_and_needs_every_counted_one()
+            {
+                use crate::HeldRead::{Mismatch, ShortIndex, Silent};
+
+                let (first, passed) = lives(3, Second::Passes);
+                let (older, grown) = older_main();
+                let (before, anew) = lives(4, Second::PassesAndCommits);
+                let beside = |main: &[u8], of: &Files, frames: usize| {
+                    let mut files = of.clone();
+                    files.main = main.to_vec();
+                    files.log.truncate(files.frame(frames).0.min(of.log.len()));
+                    files
+                };
+                let mut other = beside(&passed.main, &passed, 2);
+                for at in [32, 80] {
+                    other.index[at] ^= 1;
+                }
+                let mut apart = beside(&passed.main, &passed, 2);
+                apart.index[48] ^= 1;
+                let mut more = passed.clone();
+                more.count(4);
+                let [index, cover, tail] =
+                    ["index", "cover", "tail"].map(|word| Some(Mismatch(word)));
+                let (silent, short) = (Some(Silent), Some(ShortIndex));
+                let rows = [
+                    (beside(&first.main, &passed, 3), index, silent),
+                    (beside(&passed.main, &passed, 3), silent, silent),
+                    (beside(&passed.main, &passed, 2), short, short),
+                    (more, None, short),
+                    (beside(&first.main, &passed, 2), short, short),
+                    (beside(&older, &grown, 99), cover, cover),
+                    (beside(&before.main, &anew, 99), tail, tail),
+                    (other, silent, silent),
+                    (apart, silent, silent),
+                ];
+                for (at, (files, unset, set)) in rows.into_iter().enumerate() {
+                    for (word, answer) in [(0, unset), (1, set), (u32::MAX, set)] {
+                        let mut index = files.index.clone();
+                        index[132..136].copy_from_slice(&word.to_ne_bytes());
+                        let dir = image(&files.main, &files.log, &index);
+                        let (main, log) = (dir.join(FILE_NAME), super::log(&dir));
+                        let held = [&main, &log].map(|path| File::open(path).expect("a held file"));
+                        let read = read_held(&held[0], &held[1], &main);
+                        assert_eq!(read, answer, "row {at} at the word {word}");
+                        let named = answer.and_then(crate::HeldRead::word);
+                        assert_eq!(read_pair(&main), named, "row {at} at the word {word}");
+                        fs::remove_file(&log).expect("take the log away");
+                        assert_eq!(read_pair(&main), None, "row {at}: beside no log");
+                        remove(&dir);
+                    }
                 }
             }
 

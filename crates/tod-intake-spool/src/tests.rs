@@ -1,5 +1,6 @@
 mod admission;
 mod failing_frame;
+mod held;
 mod held_log;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]

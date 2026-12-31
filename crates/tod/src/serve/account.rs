@@ -1,15 +1,16 @@
 //! `docs/decisions/626-the-word-check-accounts-for-a-sender-s-record-of-its-deliver.md` defines how `check` accounts for
-//! a sender's record, and
-//! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines when `check` reports
-//! `a stored project`.
+//! a sender's record.
+//! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` adds the reason
+//! `a stored project`, and
+//! `docs/decisions/707-the-word-check-accounts-for-a-sender-s-record-by-project.md` defines the member `project` of a
+//! record's line and when `check` reports `a stored project` and `a project of the record`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::record_store::{DueIndex, Record, RecordKind as Kind};
 use tod_core::records::{
@@ -23,6 +24,7 @@ use tod_store_sqlite::{KEY_COLUMN, NotJudged, OPERATION_TASK_COLUMN, read_first_
 
 use super::across::{Found, Open, SPOOLED, kind_of, reason, record_of};
 use super::layout::SPOOL;
+use super::projects::{self, Project};
 use crate::stores;
 use crate::triage::envelope::object;
 use crate::triage::route::Source;
@@ -77,8 +79,9 @@ struct Posted {
     feed: Option<String>,
     #[serde(default, deserialize_with = "given")]
     hash: Option<String>,
+    /// `None`: the line has no member `project`. `Some(None)`: the member is null.
     #[serde(default, deserialize_with = "given")]
-    project: Option<IgnoredAny>,
+    project: Option<Option<String>>,
 }
 
 fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(member: D) -> Result<Option<T>, D::Error> {
@@ -158,6 +161,8 @@ struct Work {
 
 pub struct Account {
     lines: Vec<Line>,
+    project_unstated: bool,
+    projects: HashSet<SourceId>,
     keys: HashMap<Vec<u8>, usize>,
     finds: Vec<Find>,
     tasks: HashMap<TaskId, Work>,
@@ -192,6 +197,7 @@ fn agrees(values: &[Value<'_>], record: &Record) -> bool {
             due(CLAIMABLE_FROM_COLUMN, DueIndex::ClaimableFrom)
                 && due(AT_RESTART_BOUND_COLUMN, DueIndex::AtRestartBound)
         }
+        Record::SourceCursor(_) => true,
         _ => false,
     };
     indexed && stated(KEY_COLUMN) == Some(&record.key().to_bytes())
@@ -203,6 +209,8 @@ impl Account {
         let mut record = BufReader::new(File::open(record).map_err(unread)?);
         let mut account = Self {
             lines: Vec::new(),
+            project_unstated: false,
+            projects: HashSet::new(),
             keys: HashMap::new(),
             finds: Vec::new(),
             tasks: HashMap::new(),
@@ -235,18 +243,32 @@ impl Account {
         if self.lines.len() == LINES {
             return Err("many");
         }
-        let posted = object::<Posted>(text).filter(|posted| posted.project.is_none());
-        let Posted { id, feed, hash, .. } = posted.ok_or("form")?;
+        let Posted {
+            id,
+            feed,
+            hash,
+            project,
+        } = object::<Posted>(text).ok_or("form")?;
         let id = DeliveryKey::try_from(id).map_err(|_| "id")?;
+        self.project_unstated |= project.is_none();
+        let (source, held_key) = match project {
+            None | Some(None) => (Source::Triage.id(), id.clone()),
+            Some(Some(name)) if crate::triage::projects::named(&name) => {
+                let source = projects::source(&name);
+                self.projects.insert(source.clone());
+                (source, Project::held_key_of(&name, &id))
+            }
+            Some(Some(_)) => return Err("project"),
+        };
         let hash = hash.map(|hash| digest(&hash).ok_or("hash")).transpose()?;
         let feed = match feed.map(|feed| EventKind::try_from(format!("feed.{feed}"))) {
             None => Feed::Unstated,
             Some(Ok(kind)) => Feed::Kind(kind),
             Some(Err(_)) => Feed::NoKind,
         };
-        let keys = [(Source::Held, id.clone()), (Source::Triage, id)].map(|(source, id)| {
+        let keys = [(Source::Held.id(), held_key), (source, id)].map(|(source, id)| {
             let next = self.keys.len();
-            let key = DeliveryId::new(source.id(), id).to_bytes();
+            let key = DeliveryId::new(source, id).to_bytes();
             *self.keys.entry(key).or_insert(next)
         });
         self.lines.push(Line { keys, hash, feed });
@@ -270,7 +292,7 @@ impl Account {
                 self.undecoded |= Key::from_bytes(kind, key).is_err();
                 return;
             }
-            Kind::Event | Kind::Task | Kind::Operation | Kind::Scope => {}
+            Kind::Event | Kind::Task | Kind::Operation | Kind::Scope | Kind::SourceCursor => {}
             _ => return,
         }
         let record = record_of(kind, values).ok();
@@ -288,6 +310,7 @@ impl Account {
                 work.unconfirmed |= !confirmed;
             }
             (Some(Record::Scope(scope)), _) => self.paused = scope.paused_at.is_some(),
+            (Some(Record::SourceCursor(_)), _) => {}
             _ => self.undecoded = true,
         }
     }
@@ -308,11 +331,14 @@ impl Account {
     }
 
     pub fn read(mut self, data: &Path, found: &Found, open: Open<'_>) -> Result<Accounted, String> {
-        if found.projects {
+        if self.project_unstated && !found.projects.is_empty() {
             return Err("a stored project".to_owned());
         }
         if self.undecoded {
             return Err("a stored body".to_owned());
+        }
+        if !self.projects.is_subset(&found.projects) {
+            return Err("a project of the record".to_owned());
         }
         let apart = |work: &Work| work.state == Some(TaskState::Done) && work.unconfirmed;
         let unjudged = |work: &Work| work.named && (work.state.is_none() || apart(work));
@@ -409,7 +435,7 @@ mod tests {
     use super::Class::{Spooled, Unbound};
     use super::{Blob, DeliveryId, DeliveryKey, KEY_COLUMN, Record, ScopeId, SourceId, TaskId};
     use super::{TaskState, Value, agrees, is_delivery, least_far};
-    use tod_core::records::{CompartmentId, Serves, SourceCursor, Task, Timestamp};
+    use tod_core::records::{CompartmentId, Serves, Spend, Task, Timestamp};
 
     #[test]
     fn a_delivery_column_reads_at_each_length_of_its_source() {
@@ -433,9 +459,8 @@ mod tests {
         let id = TaskId::mint(now, 1).expect("an id");
         let mut task = Task::new(id, Serves::Goal, own, CompartmentId::of(own), now);
         task.state = TaskState::Done;
-        let source = SourceId::new("s").expect("a source");
-        let cursor = SourceCursor::new(source, 1, own, CompartmentId::of(own), now);
-        let records = [Record::Task(task), Record::SourceCursor(cursor)];
+        let spend = Spend::new(own, CompartmentId::of(own), now);
+        let records = [Record::Task(task), Record::Spend(spend)];
         let agreed = records.map(|record| {
             let key = record.key().to_bytes();
             let mut values = vec![Value::Null; 19];

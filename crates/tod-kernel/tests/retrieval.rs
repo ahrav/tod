@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::Record;
-use tod_core::ports::retrieval::{Fault, Hit, Logged, MemoryKey, Refusal, Revision};
+use tod_core::ports::retrieval::{Fault, Hit, Logged, MemoryKey, Refusal, Retrieval, Revision};
 use tod_core::records::{Cause, Key};
 use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Item, KernelError, Reason, Retention};
 
@@ -1606,6 +1606,36 @@ fn a_reply_behind_the_deadline_is_dropped_and_one_at_the_deadline_is_taken() {
 }
 
 #[test]
+fn a_find_that_carries_a_candidate_is_sent_where_the_clock_reads_the_deadline() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tod_core::ports::record_store::RecordStore;
+    let world = World::new();
+    let subject = retrieval::subject();
+    let kept = world.claim(subject, TOKEN, world.rig.scope);
+    let clock = world.rig.worker_store();
+    let ran = world.on_call("bind", move || clock.advance(DEADLINE_MS));
+    let retriever = tod_listed(&world, true);
+    retriever.enable();
+    let called = world.call(&retriever, &world.about(subject, &[], 8));
+    let want = Gathered::Whole {
+        items: vec![retrieval::record_item(&kept, TOKEN)],
+        more: false,
+    };
+    assert_eq!(
+        called.result,
+        Ok(want),
+        "a Find at the deadline is sent and its reply is taken"
+    );
+    assert_eq!(ran.load(SeqCst), 1, "the clock moved inside the Bind");
+    assert_eq!(world.logged(), ["bind", "find"]);
+    let [_, Logged::Find(find)] = &world.provider.requests()[..] else {
+        panic!("a Find follows the Bind");
+    };
+    let now = world.rig.worker_store().now().unwrap();
+    assert_eq!(now, find.call.deadline, "the clock reads the deadline");
+}
+
+#[test]
 fn a_binding_that_grants_no_source_gets_no_find_and_each_source_is_denied() {
     let world = World::new();
     let _ = world.record("memo", "key-1", TOKEN);
@@ -1787,6 +1817,58 @@ fn an_off_state_answers_ahead_of_the_rows_of_the_identity() {
             Err(KernelError::Unavailable),
             "wired {wired}: the same fault ends a call that reads the identity"
         );
+        assert_eq!(world.store.ran().read_faults, 1, "wired {wired}");
+        assert_eq!(
+            world.logged(),
+            Vec::<&str>::new(),
+            "wired {wired}: no request leaves"
+        );
+    }
+}
+
+fn tod_listed(world: &World, wired: bool) -> tod_kernel::Retriever {
+    let provider = wired.then(|| world.wrapper.clone() as std::sync::Arc<dyn Retrieval>);
+    let mut list = retrieval::list();
+    list.insert(name("tod"), Retention::Durable);
+    tod_kernel::Retriever::new(provider, list)
+}
+
+#[test]
+fn an_off_state_answers_a_subject_with_no_claim_ahead_of_the_scope_chain() {
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::record_store::IndexEntry;
+    for (wired, kind) in [(false, ABSENT), (true, OFF)] {
+        let world = World::new();
+        world
+            .store
+            .fail_get_of(Key::Scope(world.rig.scope), PortErrorKind::Unavailable);
+        let query = world.about(retrieval::subject(), &["memo"], 8);
+        let entry = IndexEntry::ResultOf(retrieval::subject());
+        let looked = || {
+            let reads = world.store.page_reads();
+            reads.iter().filter(|(read, _)| *read == entry).count()
+        };
+        let retriever = tod_listed(&world, wired);
+        if !wired {
+            retriever.enable();
+        }
+        let called = world.call(&retriever, &query);
+        assert_eq!(
+            called.result,
+            Ok(lacking(&[("memo", kind)])),
+            "wired {wired}: the off state answers and the store's fault is not met"
+        );
+        assert_eq!(world.store.ran().read_faults, 0, "wired {wired}");
+        assert_eq!(looked(), 1, "wired {wired}: the subject's claims are read");
+        let retriever = tod_listed(&world, true);
+        retriever.enable();
+        let called = world.call(&retriever, &query);
+        assert_eq!(
+            called.result,
+            Err(KernelError::Unavailable),
+            "wired {wired}: the same fault ends a call that reads the chain"
+        );
+        assert_eq!(looked(), 1, "wired {wired}: the chain is read first");
         assert_eq!(world.store.ran().read_faults, 1, "wired {wired}");
         assert_eq!(
             world.logged(),

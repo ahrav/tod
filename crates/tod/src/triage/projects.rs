@@ -13,6 +13,7 @@ const PART: usize = 100;
 pub(crate) const NAME_MAX: usize = 2 * PART + 1;
 const _: () = assert!(NAME_MAX <= Alias::MAX_LEN);
 const LABEL: &str = "p-";
+const WORD: usize = 64;
 
 pub(crate) type Projects = Vec<(ScopeId, String)>;
 
@@ -21,6 +22,11 @@ pub(crate) fn named(text: &str) -> bool {
     let part = |part: &str| matches!(part.len(), 1..=PART) && part.bytes().all(allowed);
     text.split_once('/')
         .is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+pub(crate) fn worded(text: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    matches!(text.len(), 1..=WORD) && text.bytes().all(allowed)
 }
 
 pub(super) fn tabled(pairs: &[(ScopeId, String)]) -> bool {

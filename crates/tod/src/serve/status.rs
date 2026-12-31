@@ -53,9 +53,13 @@ pub fn projects(
         Some(format!("{line} project={}", alias(scope)?))
     });
     let spend_lines = root.into_iter().chain(own).collect::<Option<_>>()?;
-    let read = |(name, source)| (name, read_of(spool, &source, failure(&source)));
-    let named = named.into_iter().map(read).collect();
-    Some(Listing { named, spend_lines })
+    let read = |source: &SourceId| read_of(spool, source, failure(source));
+    let of_project = |(name, source)| (name, read(&source));
+    Some(Listing {
+        triage: listed.root.is_some().then(|| read(&triage)),
+        named: named.into_iter().map(of_project).collect(),
+        spend_lines,
+    })
 }
 
 /// When the scope's spend row is missing, `spend` reports `settled_billionths=0` and `reserved_billionths=0`.

@@ -12,16 +12,19 @@ use tod_core::records::ContentHash;
 use tod_listener_https::Action;
 use tod_reference_reader::{Ended, Fault, Reader};
 
+use crate::cli::CARRY_USAGE;
 use crate::forward::{self, Client, Front};
 use crate::operator::Exit;
 use crate::serve::endpoints::object;
 use crate::serve::setup::SINK_FLAGS;
+use crate::triage::projects::worded;
 use crate::{load, stores};
 
 const UNNAMED: &str = "no front is named";
 const UNLISTED: &str = "the directory did not read";
 const UNRECORDED: &str = "the record did not read";
 const ANOTHER: &str = "the record is another front's";
+const ELSEWHERE: &str = "the record is another path's";
 const LOCKED: &str = "another pass holds the record";
 const ANSWERED: &str = "the front or the service answered with a refusal or an error";
 const UNREAD: &str = "no answer was read";
@@ -38,12 +41,17 @@ const LINE: usize = "202  \n".len() + 64 + 4_094 + 1 + 4_095;
 
 pub fn carry(
     directory: &Path,
+    word: Option<&str>,
     values: [Option<OsString>; 2],
     client: Client,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    let passed = pass(directory, values, client).and_then(|(line, last)| {
+    if !word.is_none_or(worded) {
+        let _ = writeln!(err, "{CARRY_USAGE}");
+        return Exit::Usage;
+    }
+    let passed = pass(directory, word, values, client).and_then(|(line, last)| {
         let written = writeln!(out, "{line}").and_then(|()| out.flush());
         written.map_err(|_| "standard output failed")?;
         last.map_or(Ok(()), Err)
@@ -59,14 +67,15 @@ type Passed = (String, Option<&'static str>);
 
 fn pass(
     directory: &Path,
+    word: Option<&str>,
     values: [Option<OsString>; 2],
     client: Client,
 ) -> Result<Passed, &'static str> {
     let front = forward::front(values).ok_or(UNNAMED)?;
     let directory = directory.canonicalize().map_err(|_| UNLISTED)?;
     let files = listed(&directory).map_err(|_| UNLISTED)?;
-    let mut record = Record::open(&directory, &front, &files)?;
-    let post = poster(client, front);
+    let mut record = Record::open(&directory, &front, word, &files)?;
+    let post = poster(client, front, word);
     let (mut retired, mut posted, mut accepted, mut refused) = (0, 0, 0, 0);
     let (mut last, mut ended) = (None, None);
     for file in &files {
@@ -189,6 +198,7 @@ impl Record {
     fn open(
         directory: &Path,
         front: &Front,
+        word: Option<&str>,
         files: &BTreeSet<OsString>,
     ) -> Result<Self, &'static str> {
         let mut options = OpenOptions::new();
@@ -200,9 +210,10 @@ impl Record {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNRECORDED,
         })?;
-        let head = format!("{FORM}{} {}\n", front.address, front.region);
+        let path = word.map_or_else(String::new, |word| format!(" {word}"));
+        let head = format!("{FORM}{} {}{path}\n", front.address, front.region);
         let bounds = [PIECE, LINE.max(head.len())];
-        let (whole, ruling) = read(&file, bounds, front, files)?;
+        let (whole, ruling) = read(&file, bounds, front, word, files)?;
         let mut record = Self { file, ruling };
         let made = record.make(directory, whole, &head);
         made.map_err(|_| UNRECORDED)?;
@@ -259,6 +270,7 @@ fn read(
     record: impl Read,
     [piece, first]: [usize; 2],
     front: &Front,
+    word: Option<&str>,
     files: &BTreeSet<OsString>,
 ) -> Result<(u64, Ruling), &'static str> {
     let mut record = BufReader::with_capacity(piece, record);
@@ -278,16 +290,22 @@ fn read(
             if files.contains(OsStr::new(path)) {
                 ruling.insert(path.to_owned(), digest.map(str::to_owned));
             }
-        } else if named(text).ok_or(UNRECORDED)? != *front {
-            return Err(ANOTHER);
+        } else {
+            match named(text).ok_or(UNRECORDED)? {
+                (held, _) if held != *front => return Err(ANOTHER),
+                (_, path) if path != word => return Err(ELSEWHERE),
+                _ => {}
+            }
         }
         whole += read as u64;
     }
 }
 
-fn named(line: &str) -> Option<Front> {
-    let (address, region) = line.strip_prefix(FORM)?.split_once(' ')?;
-    forward::front([Some(address.into()), Some(region.into())])
+fn named(line: &str) -> Option<(Front, Option<&str>)> {
+    let mut parts = line.strip_prefix(FORM)?.splitn(3, ' ');
+    let (address, region, word) = (parts.next()?, parts.next()?, parts.next());
+    let front = forward::front([Some(address.into()), Some(region.into())])?;
+    word.is_none_or(worded).then_some((front, word))
 }
 
 fn ruled(line: &str) -> Option<(&str, Option<&str>)> {
@@ -311,7 +329,7 @@ enum End {
     Unsent,
 }
 
-fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> (End, bool) {
+fn poster(client: Client, front: Front, word: Option<&str>) -> impl Fn(&[u8]) -> (End, bool) {
     let wait = Arc::new(client.wait);
     move |event| {
         let mut posted = None;
@@ -320,7 +338,7 @@ fn poster(client: Client, front: Front) -> impl Fn(&[u8]) -> (End, bool) {
             let wait = Arc::clone(&wait);
             let wait = Box::new(move |ended: &Ended, deadline| wait(ended, deadline));
             let reader = Reader::new(program, region, home.into(), client.deadline, wait);
-            posted = Some(reader.post(&front.address, event));
+            posted = Some(reader.post(&front.address, word, event));
             Ok::<(), io::Error>(())
         });
         let cleanup_failed = posted.is_some() && home.is_err();
@@ -414,7 +432,7 @@ mod tests {
             largest: 0,
             taken: 0,
         };
-        let read = read(&mut source, [piece, LINE], &front, &files);
+        let read = read(&mut source, [piece, LINE], &front, None, &files);
         (read, source.largest, source.taken)
     }
 

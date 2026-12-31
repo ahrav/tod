@@ -7,14 +7,27 @@ sends events to one. One file holds one procedure:
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
   `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
   `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
+- The same page, its step 7: the unit reads `ActiveState=failed` while `tod status` ends at status 0 with
+  `service status=healthy ... process=gone`. The process has ended, and `health.json` is its last word. Set the names there,
+  and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no refusal among those of the last process, as
+  that step tells one, start the unit by it: it has the look at the start limit. At a refusal read "The line of a refusal"
+  of its step 5.
+- The same page: the health document reads `degraded` with `log_pass_held`, or a line of the running service holds
+  `refused the pass at its log's cut length`: set the names there, and read "A held log" of its step 7.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
+- `a-deploy-of-a-new-build.md`: the unit serves a root by one build of `tod` and is to serve the same root by another. Or
+  the unit was changed to the new build, and the earlier one is to serve again: set the names there and go to its point 9.
+  Or a kill of the service fell into a provider call: read its point 7.
 - `a-simulation-failure-as-a-stored-event.md`: one failing run of the simulation is to be shown as one stored event on a
   made root of each region.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `the-senders-records.md`: the compare of what each sender posted with a stopped root. No procedure begins there: its callers are point
+  4 of `a-copy-of-the-data-directory.md`, step 6 of `a-start-refused-by-the-word-rows.md`, point 7 of
+  `a-first-configured-start-on-a-fresh-root.md` and point 4 of `the-way-back-from-a-configured-root.md`. Begin at yours.
 - `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
 - `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
   one with none. Or a start ends with a line that holds
@@ -27,12 +40,23 @@ sends events to one. One file holds one procedure:
 - `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
   kept aside again. Or the line of a refused start ends with
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
-- No page holds this state: the service's health document reads `healthy`, and the service writes no report. Ask
-  `tod status`, beside a running service at the operator's endpoint. A call denied at a cap stands there as the line
-  `alert kind=budget`, and the lines `spend` show each scope's settled sum, reserved sum and cap.
+- No page holds this state: `tod status` at the operator's endpoint ends with `tod status: the status read failed`,
+  and the service ends `unhealthy` with `stores` behind it, for example at a damaged spend row of an idle scope. Say no
+  further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
+  the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
+- `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
+  `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
+  service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
+  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`, where that share is to change or a cap
+  word was said on this root. Behind a cap word the lines
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
+  `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
+  entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root; the
+sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for
+`the-senders-records.md` its caller sets `checked`); the
 steps, each with its command, its good end and what its other
 ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
@@ -59,10 +83,26 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
   prints the same line for a link with no target.
-- *End* a process that a read names: the unit's main process by the stop of step 1 of
-  `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
-  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
+- *End* a process that a read names at or below a data directory, or at `<root>/var/tod` alone, where the lock of a start stands.
+  The unit's main process ends by the stop of step 1 of `a-start-refused-by-the-word-rows.md` alone. Each other one, but a service that
+  a hand started, ends by `kill -KILL <pid>` alone: at every file, on a stopped root and beside a running service. Root's rights change
+  what the read names, and not the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own last close can take
+  a log away with no sync of the main file, and a later loss of power or an earlier failed write of that file can then lose answered
+  payloads (decision file 677, "The limits"). KILL leaves the log and costs a reader nothing. A mount point is a stop by the step alone.
+  - *Ahead of the signal,* since an id can pass to another process: right behind the read write down the id with the line that
+    `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
+    it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
+    the two. Where `kill` prints an error, stop. Good end: the read said again names the process no more (`ps` can still print it as `<defunct>`).
+  - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
+    KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
+    (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
+    pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md` first. With no front say no pause (not played).
+  - *Another person's program:* stop, since its owner ends it, by this rule too. The read changed nothing on the root.
+    Write its process id and the line of that `ps` into the deployment's record, ask whose it is, and hand this rule over with it.
+
+  Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
+  `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
+  *played* or *measured* of an end is of the rule at its play: a plain `kill <pid>`, but for a compartment's file on a stopped root.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
@@ -72,5 +112,6 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
   last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
   `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
-  needs a stopped root: beside a running service that form ends at status 3 with no such line. No line of these pages and no
-  code gives a command that reads the document.
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No bound stands on the
+  document's age: it can read `healthy` while it is old, so read its `host_ms` against the clock. No line of these pages
+  and no code gives a command that reads the document.
