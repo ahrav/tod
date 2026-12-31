@@ -47,6 +47,7 @@ says how to read `<root>` and `<data>`.
 
 ## 1. Stop every program that opens the spool
 
+On a configured root that still serves take the pause and its sign first, by step 1 of `a-scope-at-its-cap.md`.
 Stop the unit by step 1 of `a-start-refused-by-the-word-rows.md`, and then each other program that opens
 `<data>/spool`. The service's lease (step 3 of that file) does not bind a program that opens the spool by its path: while
 the word runs on a spool with range left, such a writer can be answered a position for a delivery that then stands unread
@@ -103,9 +104,8 @@ At status 1 or 3, find the text here and do its act. The texts of `replaced` and
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
 
 **The pause of a configured root.** A start takes the deliveries in and begins their sessions: with no pause one start began
-five (an outside run). A stop inside a call can then charge a whole reservation. Where the unit still serves at step 1, take
-the pause and its sign ahead of that stop, by step 1 of `a-scope-at-its-cap.md`. Else say this once on the stopped root, ahead
-of the start of either row:
+five (an outside run). A stop inside a call can then charge a whole reservation. Where no pause was said ahead of the stop of
+step 1, say this once on the stopped root, ahead of the start of either row:
 
     env -u TOD_FRONT_FOR tod pause "${data:?}"
 

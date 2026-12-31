@@ -1060,7 +1060,7 @@ apart, on a paused root.)
    carry holds.
 
 - **`the root holds no project of that name`:** nothing was written. Where a `spend` line of this root names the project, type
-  the name as that line has it. Else this root lacks it: go on at act 2, whose start gains it.
+  the name as that line has it. Else this root lacks it: go on at act 2, whose start gains it where `TOD_PROJECTS` names it.
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a spend. The sign is a `settled_billionths` above the figure that act 3 wrote
   down. The word ends at status 0 all the same. Above its `cap_billionths` it has each later call of that scope denied, and no
@@ -1228,10 +1228,10 @@ the service as it runs, and run this with root's rights:
 It names the service, which is the unit's `MainPID`, at each file that it has opened, and an outside process at `<id>.db`. End
 the outside one by the rule of `README.md`. Good end: the read names the service alone, and the next line of that compartment
 holds `the service no longer reports a held pass`, which comes with its next commit. Where the read names the service alone
-from the start, stop. Read no store's file of a running root yourself. The document shows `log_pass_held` about 5 s behind the
-cut with one fed source, and up to 5 s later for each further one: on a root with many projects read its `host_ms` against the
-clock first (`README.md`). From about a minute into the hold `tod status` through the front gives no answer until the reader
-has ended, since it stores the alerts of the stale sources in that compartment: go by the document and the unit's lines.
+from the start, look for that line a minute on, and stop where it is absent. Read no store's file of a running root yourself.
+The document shows `log_pass_held` about 5 s behind the cut with one fed source, and up to 5 s later for each further one: on a
+root with many projects read its `host_ms` against the clock first (`README.md`). From about a minute into the hold `tod status`
+through the front can end with no answer or `an alert's record failed`: go by the document and the unit's lines.
 
 ## Cleanup after recovery
 

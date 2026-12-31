@@ -17,7 +17,7 @@ with the landed step behind a `sync`, one run of each form on a root with a long
 18.57 s, and the start then took 1.44 s to its start line, and 1.38 s with one `tod status` ahead.
 
 **`670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md`.** Its rule 3 bounds the word's end by one wait of 5 s and
-the rest of the pass at work. The word's begin waits too, 5 s for each source with a delivery at the cut, since each such put
+the rest of the pass at work. The word's begin waits too, up to 5 s for each source with a delivery at the cut: each such put
 waits out its busy time. Step 7 of `docs/runbook/a-start-refused-by-the-word-rows.md` has the act, and its last part the readings.
 
 **`695-four-arms-answer-one-frozen-event-list-in-one-record-form.md`.** It bounds a page of the reports by its count of lines.

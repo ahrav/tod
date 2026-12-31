@@ -238,7 +238,7 @@ into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
    fault. Where you do not know its true form, take the line out by its number, with `sed -i <n>d -- "${from:?}"`: the next
-   pass posts that one file again. Good end: status 0, and `wc -l < "$from"` prints one less than ahead of it. `sed` puts a new
+   pass posts that one file again. Good end: status 0, and `wc -l < "$from"`, run ahead of it too, prints one less. `sed` puts a new
    file at the name, which act 2 reads. Never take
    line 1 out: where it is at fault, take step 3 and no copy. Never write a digest that you did not compute, and never
    write this front's names or this path's word over those of another record.

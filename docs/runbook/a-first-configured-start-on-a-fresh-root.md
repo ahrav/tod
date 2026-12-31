@@ -446,7 +446,7 @@ waits for the recorded word of whoever owns the deployment.
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
   Where `alert kind=unheld` names the same task, its operation lost its payload, and it came here by one grant each 30 s: take
   the act above. On a stopped root `operations_unheld=` above 0 on the line of `tod check` tells the same (read in the code).
-  Else wait: the task is claimed again behind its rest.
+  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Else wait: the task is claimed again behind its rest.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
