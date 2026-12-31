@@ -77,9 +77,10 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 | 1 | `the root holds no project of that name` | Type the name as the `spend` line has it behind `project=`. |
 | 1 | `the cap <figure> is below the stored spend with its reserved sum, <both> (...)` | Ask the owner for a cap as step 1 has it, above `<both>`. |
 | 1 | `the cap <figure> is below the sum of the stored projects' shares, <sum>` | This is the root's cap. Where you meant a share, the name is missing: say the second line. Otherwise ask the owner for `<sum>` or more. |
-| 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
+| 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | At a spend that a slip carried to the largest figure no cap leaves room: raise none, and take the one road in the last part of this page. Else hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
 | 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. Say the same word again: two words with the same two figures for two scopes inside one millisecond of the store's clock meet this line. At this line again, stop, and hand over `store_ahead_ms` of the line `status` too: above 0 it is how far the host's clock stands behind the store. |
 | 1 | `the commit's outcome is unknown; tod status shows what stands`, or `standard output failed` | The cap can stand: read it by the command of step 1. Where it does not, say the word again. |
+| any | none: the word was killed inside its run | It has written all of its change or none. Say the same word again: `written=yes` or `written=no`, and the cap stands in both (23 words killed so, outside readings on one host). |
 | any | any other end | Read the figures by the command of step 1, and stop. Hand them over with the line of each word that wrote, and say whether the pause of step 1 stands. Where a cap moved, the unit starts no more with its former values: the way on is step 3 with the caps that stand, and the way back is the act of the first row. |
 
 ## 3. The settings and the start
@@ -122,5 +123,6 @@ no pause charged it a whole reservation; behind the pause and its sign it charge
 `tod resume`. At `9670529bf389`, once by this page alone, with such a call in flight: the denied task was done, no alert
 stood, and the cut call cost 41. Later, at `6841b20aeba6`, once each with no unit: a TERM to the service inside a call charged 41, and a kill left
 17,384 reserved, which stood 46 s behind it beside its done task and was charged whole by another task's run 75 s behind it;
-and each sentence above on a row at its cap. The two other ends of a cut call are read in the code. Not
+and each sentence above on a row at its cap. The two other ends of a cut call are read in the code. An outside operator played the
+kill and these sentences too, at `32798ce13`, once each, in units. Not
 played: the words since then, the way back from a wrong cap, the refused commit.

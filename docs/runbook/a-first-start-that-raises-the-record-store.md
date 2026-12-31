@@ -134,7 +134,8 @@ status word tells it by `form_level` where it prints its `store` line: at status
 
 On a stopped root of the earlier build the new build's `tod spend` ends at status 1 with
 `the root holds no triage root, so no spend and no cap`, ahead of the raise and behind it. On the root whose level a hand had set `cap` was
-written, and a `carry` to another figure met `the store refused the commit, and nothing was written` ahead of a raise (each played so).
+written, and a `carry` to another figure met `the store refused the commit, and nothing was written` ahead of a raise and was written
+behind one (each played so; at `32798ce13` once each by an outside operator too, in units).
 
 ## 6. The earlier build on a raised, stopped root
 

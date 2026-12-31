@@ -379,6 +379,7 @@ deployment is of interest.
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
 - **Later on 30 December 2026, once each:** the cleanup beside a process at work in a made directory and behind its end; the
   `sed` on one line and, a day later, on two, up to a pass that reads the copy; and one file on two projects' paths in turn, the second report a `repeat`.
+  An outside operator played the cleanup and "A copy in the record's place" too, at `32798ce13`, once each.
 
 *Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a path word
 under the platform's client; a front of a deployment; whether a front hands the service a body with no content type

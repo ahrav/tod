@@ -30,15 +30,15 @@ end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights and end each other program that the read names, by
-the good end, mount-point and holder rules of step 6, act 1:
+Take step 1 to its good end. Then read the holders with root's rights, and end each by the mount-point rule, *End* and the good
+end of step 6, act 1:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
-only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. For a
-program that the record alone names, these lines give no command: how to stop it is that program's own. Where the record
-does not say that it is stopped, stop.
+only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. How to stop a
+program that the record alone names is that program's own, but one that holds a compartment's file ends by "A holder of a
+compartment's file" of step 5, by its id in the record. Where the record lacks that id, its files or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
@@ -186,7 +186,8 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy: check 1
   of step 5, and `tod check` on the record store, alone look for a damaged page. So ahead of a start on a copy take `tod check` as
   point 4 has it. Of four copies of a live root one passed `tod status` and ended `tod check` at `class=receipt`, and a start on it
-  wrote further reports behind the missing line (an outside run). `tod status` writes on a stopped root too:
+  wrote further reports behind the missing line (an outside run). From its next report on, that word reads `class=shared` there in
+  the place of `class=receipt` (played). `tod status` writes on a stopped root too:
   for each alert that it records anew a note in `records/` and the alert's text in the source's file below `blobs/`, the
   onset of old work on the source's row, the store's clock mark, and `spool/spool.db-shm` at each run. So a copy on which
   it ran differs from its source in these, and in the logs that the first run used: a compartment's log of 4,096 frames or
@@ -516,8 +517,9 @@ count does not show that the two files are of one run, so go by the two paths th
 
 **A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
 project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
-of any sending and ahead of the stop that a mark of 202 names. `tod status` uses the logs, so the root is then no longer as
-laid, and a compartment's log of 4,096 frames or more stays beside its main file.
+of any sending and ahead of the stop that a mark of 202 names. A run of `tod status` at status 0 uses the logs, so the root is then no longer as
+laid, and a compartment's log of 4,096 frames or more stays beside its main file. At a refusal ahead of the stores' writes each
+main file and each log that holds bytes stands as laid, and an index can change.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
@@ -810,6 +812,7 @@ lines on `absent` and on the marks each ended as stated. Three bad records ended
 `a read failed: entity not found`. *Later that day* at `6841b20aeba6`, once each on made roots configured for the agent: the probe
 by that build and by one ahead of the member `project`, which print one line at `tod version`; a copy whose sink lacks its last
 line, at status 0 of `tod status` and at `class=receipt`; and a root at `class=operation` that a start admitted, with its report.
+An outside operator played that copy, that root and the reading of `cursors=` too, at `32798ce13`, once each, in units.
 
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.

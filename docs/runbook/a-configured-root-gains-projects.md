@@ -214,7 +214,8 @@ record of the work since the copy: hand its path over, and remove it on a record
   paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
   of a minute sooner. A pause, a cancel or a kill that falls into one project's session costs that project alone (not
-  played).
+  played). So a share bounds what the first sightings of a project cost, and a project at its share still gets the judgment of a
+  failure that another has paid for.
 - **A long backlog.** Post it in parts, and wait one provider call's length or more between two parts: a part is served apart from the
   one ahead only where a call ended between them. The projects are served in runs of up to 64 bundles, in the order of their source
   labels. A project that posts behind a busy one stands behind that one's whole backlog of the moment, and every project is served.
@@ -236,4 +237,6 @@ unit's file, the read of what a start will receive, the word through a running s
 at `92e8ff88e7e2`, but the share under two reservations at `0202098278b6`, the four refusal lines at `2fd956c5420e`, and
 the 40 starts, the kills, the stopped call and the pause at `ea7c52eec9b6`, `b5929201c023` or `76af531c655c`. No figure
 is a bound. On 30 December 2026 at `6841b20aeba6`, once each with no unit: a gain over a sum that a kill had left, the later gain that it refused, and act 3 of
-"The copy laid back". **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
+"The copy laid back". An outside operator played these at `32798ce13` too, once each, in units. Six outside runs of a test build, on a
+root of eight with no session unit, played the first three sentences of "One failure that several projects post": there
+`accepted` counts answered posts and no events. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
