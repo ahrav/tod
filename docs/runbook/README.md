@@ -23,6 +23,7 @@ sends events to one. One file holds one procedure:
   the unit was changed to the new build, and the earlier one is to serve again: set the names there and go to its point 9.
   Or a kill of the service fell into a provider call: read its point 7.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `the-senders-records.md`: a page sends you there to compare what each sender posted with a stopped root. Begin at that page.
 - `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
 - `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
   one with none. Or a start ends with a line that holds
@@ -50,9 +51,9 @@ sends events to one. One file holds one procedure:
   entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root; the
-steps, each with its command, its good end and what its other
-ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
+sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root, or `checked`
+in `the-senders-records.md`, by a line of the page that sends you there; the steps, each with its command, its good end and what
+its other ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
 
 - `<unit>` is the name of the service's unit under `systemd`, whose main process is the service itself. A unit of a

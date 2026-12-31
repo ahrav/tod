@@ -241,11 +241,16 @@ that discrepancy before a transfer. The compare passes only when every 202 is he
 classified as held or absent. A read that fails or leaves one unsettled is a stop. Record the held ids and the absent ids still
 queued at each sender: point 9 uses both lists.
 
-`tod check "${data:?}" "<record>"` makes the compare on the stopped root, one record a run. "The senders' records" of step 6
-says how a record is made and what each end means. The class `absent` is an absent id, `other` an unsettled one, and each
-other class, `open` among them, a held one. Status 0 of this word does not say that a start admits the root (point 4 of the
-copy page). At a stop, and where a sender has no record, send nothing again and take no first
-configured start (the word is played, this compare is not).
+`the-senders-records.md` makes the compare on the stopped root. It says how a record is made and what each end means. Set its
+name first, by `checked="${data:?}" && echo "$checked"`, which prints that data directory:
+
+- `<checked>`: the path that this printed. `<second>`: `<new>`, which stays as point 1 left it.
+- `<back>`: point 8, with every id settled. `<stop>`: send nothing again, and take no first configured start.
+- `<when>`: at point 9 alone, for an `absent` id that is still queued at its sender. No `other` is sent: it is a stop.
+
+The class `absent` is an absent id, `other` an unsettled one, and each other class, `open` among them, a held one. Status 0 of
+this word does not say that a start admits the root (point 4 of the copy page). Where a sender has no record, take `<stop>`.
+The word is played, this compare is not.
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no

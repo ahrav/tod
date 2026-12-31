@@ -267,7 +267,7 @@ as in act 3 of point 2. At status 0 of act 3 take the first of these that holds,
    stays paused until `tod resume`.
    On a root that holds projects the compare
    of point 4 covers a body held from a project's path where the record's line names that project in `project`, by "What
-   `project` holds" in "The senders' records" of point 4 of the copy page (`Project::held_key`,
+   `project` holds" in `the-senders-records.md` (`Project::held_key`,
    `crates/tod/src/serve/projects.rs`; read in the code).
 5. **`pending` or `unread` above 0:** the root is to run sessions again. Read two things in the deployment's record
    first. Where one is not so or the record does not say, leave the root paused, and stop.
@@ -296,10 +296,16 @@ end of a holder run the same word again. At every other line stop.
 ## 4. The compare, and the stop
 
 **Make the compare here. Until it is made send nothing again, and take no first configured start.** It compares each
-sender's acknowledged ids with the keys of the configured root. `tod check "$data" "<record>"` makes it, one record a
-run on the stopped root: "The senders' records" of step 6 says how a record is made and what each class says. This root
-is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be sent,
-and no line reads `open`. Where that part passes the comparison over, or where the word refuses or does not judge the
+sender's acknowledged ids with the keys of the configured root. `the-senders-records.md` makes it on the stopped root. It says
+how a record is made and what each class says. Set its name first, by `checked="${data:?}" && echo "$checked"`:
+
+- `<checked>`: the path that this printed, that of the configured root. `<second>`: `<root>`. `<back>`: "What the play compared".
+- `<stop>`: hand the compare to whoever owns the deployment, and start neither unit.
+- `<when>`: at act 6 behind the compare, for the bodies on the checked send list alone. The lists below and the check of the
+  standing root's key decide on an `absent` and an `other`, and not the class.
+
+This root is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be
+sent, and no line reads `open`. Where that page passes the comparison over, or where the word refuses or does not judge the
 root, it accounts for no id: hand the compare to whoever owns the deployment (none of these runs is played here). Hand
 over with the compare each other id that a sender posted to the configured root, and for every id its feed and the
 answer that the sender read. The new unit stands stopped with its root paused, and the standing unit stands stopped.
