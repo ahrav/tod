@@ -76,8 +76,9 @@ no landed line gives a command for any of them.
   The start sets a `var/tod/client` of its own user that this user cannot enter to mode 0700, and refuses one with any right
   for the group or for others.
 - *The programs and the room.* The absolute path of the `tod` that each unit starts, since the copy page and act 4 behind
-  the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, and what
-  stops it. Once the names are set, take the three host reads of point 1 of the copy page, and see that `xfs_io` knows
+  the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, what holds off
+  whatever starts it, and who reads its process id at the stop: point 1 of the copy page ends a running one by *End*, and
+  by no quit of its own. Once the names are set, take the reads of that point ahead of a stop, and see that `xfs_io` knows
   `syncfs` (step 3). On a volume that shares no blocks the room is for two copies, since point 3 can lead to a second.
   Point 2 takes these reads again behind the stop.
 - *A boot.* What keeps the standing unit off and what lifts that, and what keeps the new unit off from act 4 of point 2
@@ -151,7 +152,9 @@ needs it.
   build was run. A kill had left those roots: on a root at rest such a word changes the spool's index alone. An earlier
   build with an agent configuration serves a root with no project that a later build served. One whose document knows no
   `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
-  such a build of form level 3 too, and counts from the carried figure (the last four not played).
+  such a build of form level 3 too, and counts from the carried figure (played once, on a root with two projects; the other three
+  not played). A build ahead of `tod spend` has no word for a cap, and one ahead of issue 665's change prints no `spend` line. So read the
+  stored cap ahead of the way back by the later build's `tod status`, or from the line of a start that the cap refuses.
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 
@@ -267,7 +270,7 @@ as in act 3 of point 2. At status 0 of act 3 take the first of these that holds,
    stays paused until `tod resume`.
    On a root that holds projects the compare
    of point 4 covers a body held from a project's path where the record's line names that project in `project`, by "What
-   `project` holds" in "The senders' records" of point 4 of the copy page (`Project::held_key`,
+   `project` holds" in `the-senders-records.md` (`Project::held_key`,
    `crates/tod/src/serve/projects.rs`; read in the code).
 5. **`pending` or `unread` above 0:** the root is to run sessions again. Read two things in the deployment's record
    first. Where one is not so or the record does not say, leave the root paused, and stop.
@@ -296,11 +299,17 @@ end of a holder run the same word again. At every other line stop.
 ## 4. The compare, and the stop
 
 **Make the compare here. Until it is made send nothing again, and take no first configured start.** It compares each
-sender's acknowledged ids with the keys of the configured root. `tod check "$data" "<record>"` makes it, one record a
-run on the stopped root: "The senders' records" of step 6 says how a record is made and what each class says. This root
-is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be sent,
-and no line reads `open`. Where that part passes the comparison over, or where the word refuses or does not judge the
-root, it accounts for no id: hand the compare to whoever owns the deployment (none of these runs is played here). Hand
+sender's acknowledged ids with the keys of the configured root. `the-senders-records.md` makes it on the stopped root. It says
+how a record is made and what each class says. Set its name first, by `checked="${data:?}" && echo "$checked"`:
+
+- `<checked>`: the path that this printed, that of the configured root. `<second>`: `<root>`. `<back>`: "What the play compared".
+- `<stop>`: hand the compare to whoever owns the deployment, and start neither unit. An `absent` line marked 202 is that stop.
+- `<when>`: at act 6 behind the compare, for the bodies on the checked send list alone. For each other `absent` and `other` the lists
+  below and the check of the standing root's key decide, and not the class.
+
+This root is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be
+sent, and no line reads `open`. Where that page passes the comparison over, or where `tod check` refuses or does not judge the
+root, it accounts for no id: take `<stop>` (none of these runs is played here). Hand
 over with the compare each other id that a sender posted to the configured root, and for every id its feed and the
 answer that the sender read. The new unit stands stopped with its root paused, and the standing unit stands stopped.
 Start neither before the compare. If act 1 behind the compare invalidates it, follow that act for the new unit alone. If
@@ -340,8 +349,17 @@ sender read. Where two different bodies were posted under one id, the third kind
   a later body behind a 202, so at most one body of an id is sent.
 
 Before putting any body on the send list, check the standing root's `intake` key for that id, across all feeds, by the
-`tod` of the standing unit: `tod check "<root>/var/tod/data" "<record>"`. There `absent` is an absent key, and at a `tod`
-that takes no record, status 2 with `usage: `, nothing reads it. Only an absent key permits a send. With an
+`tod` of the standing unit. That root holds no project, so the member `project` goes first: with it the word ends at
+`tod check: not judged: a project of the record` or `tod check: the record: line 1: form`, and tells nothing of a key. For each record,
+with new files as `<bare>` and `<answer>`:
+
+1. `jq -c 'del(.project)' "<record>" > "<bare>"; echo "$?"; wc -l "<record>" "<bare>"`. Good end: 0, and two equal counts.
+2. `tod check "<root>/var/tod/data" "<bare>" > "<answer>" 2>&1; echo "$?"; tail -n 1 "<answer>"`. Keep `<answer>`. Good end: status 1 or 0 with
+   the counts. At any other end, such as status 2 with `usage: ` of a `tod` that takes no record, nothing reads a key: send nothing.
+3. Match each `line=<n> class=<class>` of `<answer>` with line `<n>` of `<bare>`, by `sed -n '<n>p' "<bare>"`. `class=absent` alone is an
+   absent key. A line with no such row is `done`, and at status 0 each is: that allows no send (the three played once).
+
+Only an absent key permits a send. With an
 identical stored body, hold the resend: record the existing task's outcome, or hand it over if it is not done. With a
 different stored body, or if the key or bytes cannot be verified, send nothing for that id and record it as unresolved.
 A 202 on a repeat cannot replace the stored body. Apply this check to the bodies set apart too.
@@ -485,7 +503,8 @@ of the second commit on one host, with sessions at work: in 158 ends of 158 the 
 that was not done, and point 3 ran to each branch, branch 5 whole, in 57 typed acts. The next list keeps branch 1.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
-XFS, each of the three roots once.
+XFS, each of the three roots once. *The root behind `tod spend`* (point 1): one outside play on a test build with a made provider and
+no session unit; no line here names the commit of either build.
 
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
