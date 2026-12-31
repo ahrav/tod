@@ -123,10 +123,19 @@ killed behind the raise's commit. A line does not always tell the two
 apart: a later log step prints its store's own words. The record store's own later step can fail ahead of the raise's
 commit or behind it, and its line opens as the line of its open does.
 
-In the play a start refused at the listener left `store form_level=3`. So from the first start of the new build on,
+In the play a start refused at the listener left `store form_level=3`. The stored cap's two lines are
+`the root holds intake alone, and a configured service needs a fresh root`, on a root of the earlier build, and
+`TOD_SPEND_CAP is unset or differs from the stored triage cap` (`capped`, `crates/tod/src/serve/wire.rs`). At both the level
+stayed at 2, on roots whose level a hand had set to 2 with no other row changed (played). A build ahead of that ticket raised the
+store at both (the second played at `6841b20aeba6`). So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
 status word tells it by `form_level` where it prints its `store` line: at status 0, and it can at status 1 too (`status`,
 `crates/tod/src/operator.rs`). What it tells changes no act here.
+
+On a stopped root of the earlier build the new build's `tod spend` ends at status 1 with
+`the root holds no triage root, so no spend and no cap`, ahead of the raise and behind it. On the root whose level a hand had set `cap` was
+written, and a `carry` to another figure met `the store refused the commit, and nothing was written` ahead of a raise and was written
+behind one (each played so; at `32798ce13` once each by an outside operator too, in units).
 
 ## 6. The earlier build on a raised, stopped root
 
@@ -223,7 +232,7 @@ printed. The text marks what it took from this play as "second play". A row is o
 - **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
   rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
 
-**Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`; a read of the holders with root's rights; a
+**Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`, but for those marked as played; a read of the holders with root's rights; a
 host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`
 among them; a pause, resume or cancel at status 0; a refused start of the new build under a unit on this page; the drain;
 the room that a kept copy by reference takes later.

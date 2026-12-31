@@ -24,7 +24,7 @@ Good end: status 0 with the path. Any other end: the path is wrong; correct it a
 **Ahead of the stop** read in the deployment's record what sets the unit's values, what reads those that its next start
 receives, what says `tod status`, `tod pause` and `tod resume` at the operator's endpoint, and what reads the answer of
 `GET /v1/health`. Where it lacks one, stop: nothing is changed yet. While the unit serves, take the `spend` lines there,
-tell by the two points below which caps have to move, and have the owner name each new cap.
+tell by *The new cap* and *The sum* below which caps have to move, and have the owner name each new cap.
 
 **The pause and the stop.** At the manager's default `KillMode` a stop inside a call charges its scope the call's whole
 reservation. So where the unit serves and the line `status` reads `paused=no`, say `tod pause`, and read the answer of
@@ -43,10 +43,21 @@ is that pause. Hold each named cap against these figures too:
   flight. At most it is `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, 32 calls a session.
   Where no figure of an earlier session of that project stands in the deployment's record, take for its calls 32 times a
   reservation, the most that one session can hold, or start from three reservations and say the word again where the
-  next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41.
+  next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41. A cap of exactly
+  the settled and reserved figures denies each call, since a call needs the room of one reservation above them.
 - *The sum,* for a project alone: add `cap_billionths` of each project's line, the new share in the place of its own,
   and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
   `cap_billionths`, the root needs a new cap too, of the sum or more.
+
+*What a kill left* is a reserved figure with no call in flight. The cut task's next run releases a call whose request was not
+written yet at nothing, and charges one whose end was written at its cost. One with its request written and no end stays or is
+charged whole, by the 60 s of point 7 of `a-deploy-of-a-new-build.md`. Under a backlog the cut bundle can come last, so the
+figure can stand for minutes. A TERM that reaches the service alone leaves none ("What a stop without the sign costs" there).
+Where the new cap has to be low and can wait, start the unit as it was, and say `tod resume` where this step said the pause. Let
+a task of that scope run 60 s or more behind the kill, take this step again, and say the word at `reserved_billionths=0`. That
+can allow a lower cap at the first two ends alone: a whole charge moves the sum to settled. On the line `source=triage` of a root
+with projects the wait can have no end (point 5 of `a-configured-root-gains-projects.md`). So set a longest wait with the owner,
+and at its end take this step again and say the word over the figures as they stand.
 
 ## 2. The word
 
@@ -66,9 +77,10 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 | 1 | `the root holds no project of that name` | Type the name as the `spend` line has it behind `project=`. |
 | 1 | `the cap <figure> is below the stored spend with its reserved sum, <both> (...)` | Ask the owner for a cap as step 1 has it, above `<both>`. |
 | 1 | `the cap <figure> is below the sum of the stored projects' shares, <sum>` | This is the root's cap. Where you meant a share, the name is missing: say the second line. Otherwise ask the owner for `<sum>` or more. |
-| 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
+| 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | At a spend that a slip carried to the largest figure no cap leaves room: raise none, and take the one road in the last part of this page. Else hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
 | 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. Say the same word again: two words with the same two figures for two scopes inside one millisecond of the store's clock meet this line. At this line again, stop, and hand over `store_ahead_ms` of the line `status` too: above 0 it is how far the host's clock stands behind the store. |
 | 1 | `the commit's outcome is unknown; tod status shows what stands`, or `standard output failed` | The cap can stand: read it by the command of step 1. Where it does not, say the word again. |
+| any | none: the word was killed inside its run | It has written all of its change or none. Say the same word again: `written=yes` or `written=no`, and the cap stands in both (23 words killed so, outside readings on one host). |
 | any | any other end | Read the figures by the command of step 1, and stop. Hand them over with the line of each word that wrote, and say whether the pause of step 1 stands. Where a cap moved, the unit starts no more with its former values: the way on is step 3 with the caps that stand, and the way back is the act of the first row. |
 
 ## 3. The settings and the start
@@ -96,9 +108,21 @@ the wait is the pause and not that rest.
 ## What the word does not do, and what was measured
 
 It moves no cap of a running service, lowers no spend and takes no project out. A copy of `<data>` taken ahead of it
-holds the former cap. Each play was on one host, with sessions in units, a made provider and a made client in the
+holds the former cap.
+
+Each call is held against the cap of its own scope alone. So a carry onto the root's row up to its cap ends the root's own
+calls and no project's (point 3 of `a-configured-root-gains-projects.md` has the bound of both together). Where a project's carry
+was typed too high and nothing ran behind it, take "A figure was typed too high" in step 6 of the first procedure. Else raise
+that share: its alert stands until then. Where the figure stands past several shares, the root's cap goes first, by the sum of
+step 1. At the largest figure, 18446744073709551615, no cap leaves room: the copy of the paused root is the one road.
+
+Each play was on one host, with sessions in units, a made provider and a made client in the
 front's place. At `59bb48cef745`, twice by this page alone: a project denied behind two cut calls came back, once
 behind a new root's cap, and the other's records stood. Twice with a call of the other project in flight: the stop with
 no pause charged it a whole reservation; behind the pause and its sign it charged none, and no session ran until
 `tod resume`. At `9670529bf389`, once by this page alone, with such a call in flight: the denied task was done, no alert
-stood, and the cut call cost 41. Not played: the words since then, the way back from a wrong cap, the refused commit.
+stood, and the cut call cost 41. Later, at `6841b20aeba6`, once each with no unit: a TERM to the service inside a call charged 41, and a kill left
+17,384 reserved, which stood 46 s behind it beside its done task and was charged whole by another task's run 75 s behind it;
+and each sentence above on a row at its cap. The two other ends of a cut call are read in the code. An outside operator played the
+kill and these sentences too, at `32798ce13`, once each, in units. Not
+played: the words since then, the way back from a wrong cap, the refused commit.

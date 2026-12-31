@@ -30,15 +30,15 @@ end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights and end each other program that the read names, by
-the good end and the mount-point rules of step 6, act 1:
+Take step 1 to its good end. Then read the holders with root's rights, and end each by the mount-point rule, *End* and the good
+end of step 6, act 1:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
-only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. For a
-program that the record alone names, these lines give no command: how to stop it is that program's own. Where the record
-does not say that it is stopped, stop.
+only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. How to stop a
+program that the record alone names is that program's own, but one that holds a compartment's file ends by "A holder of a
+compartment's file" of step 5, by its id in the record. Where the record lacks that id, its files or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
@@ -94,7 +94,8 @@ symbolic link: it must be a regular file with one hard link that the service's u
 is unusable or you cannot establish those facts, keep the copy unchanged and stop before starting the root. The name
 alone and status 0 from `tod status` do not establish that the second open will succeed.
 
-The command does not copy a root that a service holds (step 3). For `rsync -a` and `tar` these lines give no command.
+The command does not copy a root that a service holds (step 3). A program that has a store open by the engine beside the running
+service, such as `sqlite3`, can hold its log back (for a compartment "A held log" of step 7). For `rsync -a` and `tar` these lines give no command.
 "What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
 point 5 discards.
 
@@ -183,7 +184,10 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
 "Set the names" of the first procedure, then the word again.
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy: check 1
-  of step 5, and `tod check` on the record store, alone look for a damaged page. The word writes on a stopped root too:
+  of step 5, and `tod check` on the record store, alone look for a damaged page. So ahead of a start on a copy take `tod check` as
+  point 4 has it. Of four copies of a live root one passed `tod status` and ended `tod check` at `class=receipt`, and a start on it
+  wrote further reports behind the missing line (an outside run). From its next report on, that word reads `class=shared` there in
+  the place of `class=receipt` (played). `tod status` writes on a stopped root too:
   for each alert that it records anew a note in `records/` and the alert's text in the source's file below `blobs/`, the
   onset of old work on the source's row, the store's clock mark, and `spool/spool.db-shm` at each run. So a copy on which
   it ran differs from its source in these, and in the logs that the first run used: a compartment's log of 4,096 frames or
@@ -270,7 +274,7 @@ other end: stop.
 
 Where `<new>` is to serve (below), say `tod check` on the new data directory between the mark's removal and the start, and
 ahead of every word that opens the stores. Use the `tod` that the new unit starts, by the path that its own unit
-configuration names (the good end and status 3 are played, the other ends are not):
+configuration names (the good end, status 3, `class=receipt` and `class=operation` are played, the other ends are not):
 
     tod check "${new:?}/var/tod/data"
 
@@ -311,7 +315,10 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   One case has another end for `<root>`: it served with that row ahead of this copy, and its health document, not
   `health.json`, read `healthy` ahead of the stop of point 1. The service no longer needs the row then, as behind a
   `tod cancel` that `alert kind=unheld` asked for: the stored operation stays, `tod status` passes it, and this word refuses
-  the root from then on. No word makes such a root whole: plan a new one. Stop the new unit, lay the mark on `<new>` again,
+  the root from then on. A start still admits the root, and it serves. Write each task that was so cancelled, with its
+  delivery's key, into the deployment's record. No word makes such a root whole: plan a new one at a quiet hour. Until it serves,
+  step 6 of the first procedure stops at this line on each copy of `<root>` taken since the payload was lost, though that copy
+  closed at status 0 of `tod status`: write so beside each. Now stop the new unit, lay the mark on `<new>` again,
   record that path as at any other end, and take "`<root>` serves on" of "Which root serves". Where the first reading of step
   1 or the new unit's lines show that a start ran on `<new>` meanwhile, both units stay stopped as at status 3.
 
@@ -380,7 +387,7 @@ on a root with projects. So first hand the `tod` of the comparison a file outsid
 
 **Good end:** `tod check: the record: line 1: project` and status 2. The word refuses that file ahead of the root, so this
 says nothing of a delivery. At any other end, `form` and a usage line among them, the `tod` is an older one, and its classes
-do not show that the root holds no project.
+do not show that the root holds no project. `tod version` can print one line for both, so this probe alone tells them apart.
 
 What `project` holds (this part was played once on made roots, with the word alone, and without the sending, a split record,
 the correction of a name and the addition of a line):
@@ -510,8 +517,9 @@ count does not show that the two files are of one run, so go by the two paths th
 
 **A second look at each `absent` line, on a root that holds projects** (played as above). A line with the name of another
 project that the root holds reads `absent` too, and no class tells it. So take this look behind the runs of all records, ahead
-of any sending and ahead of the stop that a mark of 202 names. `tod status` uses the logs, so the root is then no longer as
-laid, and a compartment's log of 4,096 frames or more stays beside its main file.
+of any sending and ahead of the stop that a mark of 202 names. A run of `tod status` at status 0 uses the logs, so the root is then no longer as
+laid, and a compartment's log of 4,096 frames or more stays beside its main file. At a refusal ahead of the stores' writes each
+main file and each log that holds bytes stands as laid, and an index can change.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line:
 
@@ -599,9 +607,11 @@ What the classes say of sending a delivery again, where `<new>` serves:
   - On a root that is configured for the agent, a `spooled` or an `unbound` body that is neither a bundle nor an empty
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
     it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted. The line of
-    the run with no record tells which root this is, where builds of this page's revision alone served `<root>`: `cursors=2`
-    is one that is configured for the agent, and `cursors=1` one that is not. At any other count, or where another build
-    served it, go by the deployment's record of the configuration. Where that does not say, hand each such body to whoever
+    the run with no record tells which root this is, where builds of this page's revision alone served `<root>`. `cursors=1`
+    is one that is not configured for the agent. A configured one reads 2, and one more for each project that the root held
+    when the copy was taken, by the deployment's record. A lower count is a source whose cursor is gone. `tod check` passes it
+    at status 0, and `tod status` prints no line for that project: hand the root to whoever owns the deployment ahead of any
+    sending. At a higher count, or where another build served it, go by that record. Where it does not say, hand each such body to whoever
     owns the deployment ahead of any sending.
 - `halted` and `cancelled` are settled first by whoever operates the deployment.
 
@@ -799,7 +809,10 @@ root of a service with no configuration that had taken five deliveries. `tod che
 with no record and with a record of four done lines. A record of four lines ended it at status 1, with one line each of
 `unbound`, `absent` and `other`. Beside a running service it ended at status 3. The two `jq` lines on a record, the
 lines on `absent` and on the marks each ended as stated. Three bad records ended at status 2 with `form`, `no line` and
-`a read failed: entity not found`.
+`a read failed: entity not found`. *Later that day* at `6841b20aeba6`, once each on made roots configured for the agent: the probe
+by that build and by one ahead of the member `project`, which print one line at `tod version`; a copy whose sink lacks its last
+line, at status 0 of `tod status` and at `class=receipt`; and a root at `class=operation` that a start admitted, with its report.
+An outside operator played that copy, that root and the reading of `cursors=` too, at `32798ce13`, once each, in units.
 
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.
@@ -865,5 +878,5 @@ any line but `are not of one life`, and the acts behind it, the refusals of poin
 and `stands above the stored cursor` among them; `rsync -a`, `tar` and a copy without the lease (measured above); a
 pause, resume or cancel at status 0; the read of a sender's first sending and of a clock's error; a bad end of the flush
 or of the room check; a root without `spool.lock`; the time of a read back on a fed root; a root configured for the
-agent; both roots serving; a dangling symbolic link at the copy's name; the room that a kept copy by reference takes
+agent, but for the plays that name one; both roots serving; a dangling symbolic link at the copy's name; the room that a kept copy by reference takes
 later.

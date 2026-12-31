@@ -67,7 +67,8 @@ posted may stand at the service by then. A repeat with the same bytes to the sam
 event while the root holds the first one and the path still stands for the same project, or for none on a root with no
 project. It can be a second event, charged anew, where the path word was given to another project since, where
 `/v1/intake` went to another project, and where the root gained its first project since (SL5 and SL7 of
-`docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`).
+`docs/decisions/606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`). Where the root holds a report of that
+failure already, such an event ends as a `repeat` that cites it, at no charge, and its project gets no `new` report.
 
 | Text behind `tod carry: ` | The counts line | Act |
 |---|---|---|
@@ -104,7 +105,9 @@ left: read the second list then.
     test -f "${events:?}.carried" && find "$events" -type f -name '*.json' -size -1048577c -printf '%P\n' | LC_ALL=C awk 'FILENAME == ARGV[1] { if (FNR > 1) { over = $1 == "over"; sub(/^[^ ]+ [^ ]+ /, ""); due[$0] = over } next } due[$0]' "$events.carried" - | cat -v
 
 The first command takes the newest line of each path and prints `<path>: FAILED` where the file's bytes are not the
-retired ones. It needs `b3sum`, the BLAKE3 project's own program, which a base system does not hold. The second prints the
+retired ones. It needs `b3sum`, the BLAKE3 project's own program, which a base system does not hold. With none it ends at
+`b3sum: command not found`, and no list names a file that was written anew behind its `202` line: the next pass posts it, as
+it should. Go on with the second, which prints the
 files that were above the bound and no longer are. A file found so changed since its line. That alone is no refusal, since
 a pass that ended early may not have reached it.
 
@@ -234,7 +237,10 @@ where no other user can write the parent directory. Where this user cannot read 
 into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
-   fault. Where you do not know its true form, take the line out: the next pass posts that one file again. Never take
+   fault. Where you do not know its true form, take the line out by its number in the copy. Take all such lines out in one
+   command, each number once, since a removal moves each later number: `sed -i '<n>d;<m>d' -- "${from:?}"`. Print each ahead of
+   it, by the `sed -n` above on `$from`. The next pass posts those files again. Good end: status 0, and `wc -l < "$from"`, run
+   ahead of it too, prints less by the count of those lines. `sed` puts a new file at the name, which act 2 reads. Never take
    line 1 out: where it is at fault, take step 3 and no copy. Never write a digest that you did not compute, and never
    write this front's names or this path's word over those of another record.
 2. Read the copy's entry by `ls -l -- "${from:?}"`, since an editor can put another file in its place: a regular file of
@@ -272,7 +278,8 @@ names such a path where another project had it. No file has to leave where the r
 where no project had the first path's word when the passes ran, or where the other path is the same project's new one.
 
 What another project's path took by mistake stands as that project's events, is worked and charged on its share. No act
-here takes it back. The `202` lines of the moved record name the files. Hand them to whoever decides for that project.
+here takes it back. Where the right project's path takes the same file later, tell its sender which project's report to read
+(step 1). The `202` lines of the moved record name the files. Hand them to whoever decides for that project.
 
 Then move the record:
 
@@ -327,10 +334,14 @@ model and a copy of one event. The forwarded words, `tod load` and `tod drill` u
 keeps its directory on purpose, so take one directory by its whole name:
 
     ls -l /proc/[0-9]*/cwd 2>/dev/null | grep -F '/var/tmp/tod-<pid>-<number>'
+
+Run it as the user of the pass, alone. **Good end:** status 1 with no line. Where it prints a line, a client of the ended pass
+still works in the directory, and the tests of the second command do not tell it. Wait for its end, which its own limits
+bring, 2 s for the connection and 30 s for a read, and run this command again. Only behind its good end type the second:
+
     test ! -e /proc/<pid> && test -f /var/tmp/tod-<pid>-<number>/event && grep -q '"Intake"' /var/tmp/tod-<pid>-<number>/.aws/models/tod-front/2026-12-19/service-2.json && rm -r -- /var/tmp/tod-<pid>-<number>
 
-Run them as the user of the pass. Where the first command prints a line, a client still works in the directory: wait for
-its end, which its own limits bring, 2 s for the connection and 30 s for a read. Good end of the second: status 0 with no
+Good end of the second: status 0 with no
 line. At status 1 it removed nothing: a process has that id, or the directory is not shown to be a home of `tod carry`.
 Keep it then, and look again once no process has the id. A record that step 3 moved away is kept as long as its
 deployment is of interest.
@@ -366,6 +377,9 @@ deployment is of interest.
   interactive shell, the second to the fourth list, "A copy in the record's place" and "Put a record in place".
 - **A sync that fails:** the case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
+- **Later on 30 December 2026, once each:** the cleanup beside a process at work in a made directory and behind its end; the
+  `sed` on one line and, a day later, on two, up to a pass that reads the copy; and one file on two projects' paths in turn, the second report a `repeat`.
+  An outside operator played the cleanup and "A copy in the record's place" too, at `32798ce13`, once each.
 
 *Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a path word
 under the platform's client; a front of a deployment; whether a front hands the service a body with no content type

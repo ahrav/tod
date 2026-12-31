@@ -12,6 +12,8 @@ sends events to one. One file holds one procedure:
   and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no refusal among those of the last process, as
   that step tells one, start the unit by it: it has the look at the start limit. At a refusal read "The line of a refusal"
   of its step 5.
+- The same page: the health document reads `degraded` with `log_pass_held`, or a line of the running service holds
+  `refused the pass at its log's cut length`: set the names there, and read "A held log" of its step 7.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
@@ -75,7 +77,10 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
   prints the same line for a link with no target.
-- *End* a process that a read names: the unit's main process by the stop of step 1 of
+- *End* a process that a read names. On a stopped root one read, with root's rights, goes ahead of ending any process but the
+  unit's own: `fuser -v "${data:?}"/blobs/*`. A process that it names at a compartment's file, `<id>.db` with its `-wal` and
+  `-shm`, ends by `kill -KILL <pid>` alone, whichever read sent you here: take "A holder of a compartment's file" in step 5 of
+  `a-start-refused-by-the-word-rows.md`. Each other one ends so: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
   printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
   line into the deployment's record and ask whose it is, since no line of these pages ends another's process.

@@ -65,7 +65,7 @@ its own act of point 7 is done. A pass in between can end at status 0 with `left
 another project, and another sender then meets a 403 (the play in `the-carry-word.md`).
 
 What stops each sender and keeps it off until point 7: no line. Set a longest wait, and read the drain by act 3 of point
-2 of the way back's page. Read `paused` in the same document or print: a paused service claims no task, so at a pause
+2 of the way back's page. Read `paused` in the same print: a paused service claims no task, so at a pause
 stop, and leave its end to whoever set it. Go on with point 4 once the drain reads 0, or at the end of the wait,
 whatever it reads. A root with an undone bundle under a spent share never reads 0. A stop inside a provider call has its
 price by the unit's `KillMode` ("What a stop without the sign costs" of `a-deploy-of-a-new-build.md`),
@@ -85,6 +85,16 @@ ran inside the minute behind that call's begin, and as settled spend where it ra
 plays).
 
 ## 5. The one start with the name set
+
+**Where the closing word of point 4 prints `reserved_billionths` above 0 on the line `spend source=triage`,** a kill left a
+call's reservation there, which takes its room from each later gain (point 4). Behind the gain no new post makes a task under
+`triage`, so once the last of those has ended the sum stays for good. Where no project stands yet you can settle it first. Take
+act 1 below ahead of that start too, for the copy of point 4 and each other one. With the senders still off start the unit once
+more with the earlier value, and let one bundle under `triage` run 60 s or more behind the kill: the cut one, or one that the
+owner has a single sender post. With neither, leave this run out. Then take points 3 and 4 again with a new `at`: that copy is
+the copy of point 4 from then on, by its path in the record, and the earlier one stays out of a session's reach until the
+cleanup. Good end: `reserved_billionths=0`. Room comes back only where the call wrote no request or had its end written
+(`a-scope-at-its-cap.md`, *What a kill left*). Else write the sum into the deployment's record, and go on.
 
 In this order, at each start of this page with a changed value:
 
@@ -158,7 +168,11 @@ report's line names the project under which the delivery was worked (not played)
 1. The senders stopped: set the names again, and take step 1. Change the user of the copy of point 4 back, and no more.
 2. Set the earlier value, or take the name out where there was none, by acts 2 and 3 of point 5, since a start with the
    new one gains the projects again. At a line with `TOD_PROJECTS lacks` ahead of act 3 here, add no entry.
-3. Take step 6 with that copy: it pauses a configured root. Where it lays nothing, the new value alone serves the root.
+3. Take step 6 with that copy: it pauses a configured root. Where it lays nothing, as at `class=operation` (point 4 of the copy page),
+   the new value alone serves the root. In its carry of the spend the root's figure takes in each project that this copy drops: add the
+   `settled_billionths` and the `reserved_billionths` of its `spend` line, on the root that step 6 moved aside, to the root's own, and
+   say the sum once with no name: `tod spend "${data:?}" carry <the sum>`. It is the root's own spend from then on, so a later gain has
+   that much less room. Behind such a gain carry nothing by that project's name: it would count twice.
 4. Take what point 10 of the first start's page asks of that copy and of the directory that step 6 moved. Take step 7.
 5. Take step 1, run the word of point 6, and leave the unit stopped until act 6. Good end: status 0 with the projects of
    the earlier value and no other, so with no line of a project where it named none. Else keep the pause, and stop.
@@ -184,7 +198,9 @@ record of the work since the copy: hand its path over, and remove it on a record
   A reservation is `TOD_PRICE_IN` for each byte of the request's body and 1,024 more, and `TOD_PRICE_OUT` for each of
   2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`; read in the code). A share
   with room for one reservation beside its expected spend denies each later call once a cut call has cost that one (point 7
-  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it.
+  of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it. *What a kill left* of `a-scope-at-its-cap.md` says what a kill leaves there, until when.
+- **The room for a log.** Every project writes into the one compartment of the triage root. So the room that decision file 682
+  names for a compartment, 448 MiB and one transaction more, is taken once for the root and not once for each project.
 - **A spent share.** A call denied at a share prints `alert kind=budget subject=<the project's scope id>` in
   `tod status`: go to `a-scope-at-its-cap.md`. The project's source line stands at `state=busy` with `pending` above 0,
   and behind the eighth grant of a task a second alert, `alert kind=restarts subject=<task id>`, names the task. The
@@ -198,9 +214,13 @@ record of the work since the copy: hand its path over, and remove it on a record
   paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
   of a minute sooner. A pause, a cancel or a kill that falls into one project's session costs that project alone (not
-  played).
-- **A long backlog.** Post it in parts. The projects are served in runs of up to 64 bundles, in the order of their source
-  labels. On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
+  played). So a share bounds what the first sightings of a project cost, and a project at its share still gets the judgment of a
+  failure that another has paid for.
+- **A long backlog.** Post it in parts, and wait one provider call's length or more between two parts: a part is served apart from the
+  one ahead only where a call ended between them. The projects are served in runs of up to 64 bundles, in the order of their source
+  labels. A project that posts behind a busy one stands behind that one's whole backlog of the moment, and every project is served.
+  The busy one's line `source=<label>` shows it by its `pending`, and from 60 s on the waiting one has its own `alert kind=pending`.
+  On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
   and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
   names no project.
 - **A cancelled task** (`tod cancel`) keeps what it spent on its project's share. Its bundle stands in no report, and the
@@ -216,4 +236,7 @@ compared ends, two places set right since (point 1, the laid copy), three acts w
 unit's file, the read of what a start will receive, the word through a running service. The others are of 29 December:
 at `92e8ff88e7e2`, but the share under two reservations at `0202098278b6`, the four refusal lines at `2fd956c5420e`, and
 the 40 starts, the kills, the stopped call and the pause at `ea7c52eec9b6`, `b5929201c023` or `76af531c655c`. No figure
-is a bound. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
+is a bound. On 30 December 2026 at `6841b20aeba6`, once each with no unit: a gain over a sum that a kill had left, the later gain that it refused, and act 3 of
+"The copy laid back". An outside operator played these at `32798ce13` too, once each, in units. Six outside runs of a test build, on a
+root of eight with no session unit, played the first three sentences of "One failure that several projects post": there
+`accepted` counts answered posts and no events. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
